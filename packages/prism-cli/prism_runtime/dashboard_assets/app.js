@@ -37,8 +37,9 @@ const NODE_INFO = {
   edv: ['Branch', 'EDV · 分岐', 'HG2 の NextEpoch 裁定から分岐する次世代知見抽出です。出荷許可は発行せず、次 Epoch の入力になります。'],
 };
 function dagSpec(profile) {
-  const works = WORK_BY_PROFILE[profile] || WORK_BY_PROFILE['dac4-tran/v1'];
-  const integTitle = INTEGRATION_BY_PROFILE[profile] || '統合・物理';
+  const works = (view && Array.isArray(view.work_nodes) && view.work_nodes.length)
+    ? view.work_nodes : (WORK_BY_PROFILE[profile] || WORK_BY_PROFILE['dac4-tran/v1']);
+  const integTitle = (view && view.integration_label) || INTEGRATION_BY_PROFILE[profile] || '統合・物理';
   const nodes = [
     {id: 'skeleton', col: 1, row: 1, kind: NODE_INFO.skeleton[0], title: NODE_INFO.skeleton[1], info: NODE_INFO.skeleton[2]},
     {id: 'hg1', col: 2, row: 1, kind: NODE_INFO.hg1[0], title: NODE_INFO.hg1[1], info: NODE_INFO.hg1[2]},
@@ -74,11 +75,13 @@ const labels = {
   measured: '公称測定', receipt_matched: '記録照合', external_matched: '外部照合', Unverified: '未検証',
   Incomplete: '未完了', Pending: '保留', mock_draft: '草案', false: '提出不可',
   unfrozen: '未凍結', Stale: '要再検証', Valid: '有効',
+  Pass: '合格', Fail: '不合格', READY_WITH_WAIVERS: 'Waiver 裁定待ち',
+  READY_FOR_HUMAN: '人間裁定待ち', BLOCKED_REVIEWER: 'Reviewer 差戻', BLOCKED_LAYER0: 'CI 失格',
 };
 const metrics = {
   area_um2: ['面積', 'µm²'], power_uw: ['消費電力', 'µW'], noise_uv: ['雑音', 'µV'],
   i_tx_ua: ['送信電流', 'µA'], static_na: ['静止電流', 'nA'], static_nw: ['静的電力', 'nW'],
-  idd_ua: ['電源電流', 'µA'], power_nw_at_1320mv: ['電力 @ 1.32 V', 'nW'],
+  idd_ua: ['電源電流', 'µA'], iq_ua: ['静止電流 (IQ)', 'µA'], power_nw_at_1320mv: ['電力 @ 1.32 V', 'nW'],
   tokens: ['トークン', 'tokens'], costUsd: ['費用', 'USD'], durationMs: ['経過時間', 'ms'], agentLaunches: ['起動数', '回'],
 };
 const bases = {
@@ -89,7 +92,7 @@ const bases = {
   forecast: ['予測 / 全体上限', '未測定ブロックの見積もりを含みます。雑音は監査結果の RSS 値です。'],
   measured: ['全体実測 / 上限', '監査結果の集計値です。雑音は RSS で合成しています。'],
 };
-let view, selected, currentProfile, dagButtons = new Map(), currentDag = null, busy = false, sending = false;
+let view, selected, currentProfile, dagButtons = new Map(), currentDag = null, busy = false, sending = false, activeDossier = 'hg1';
 const receipts = new Map();
 const statuses = { sending: '送信中', queued: '次のターン待ち', forwarded: 'Pi に引き渡し済み',
   expired: '期限切れ', rejected: '受信拒否' };
@@ -180,9 +183,10 @@ function drawEdges() {
 }
 function stages() {
   const profile = view.profile in WORK_BY_PROFILE ? view.profile : (view.mode === 'mock' ? 'mock' : 'dac4-tran/v1');
+  const dagKey = profile + ':' + (view.work_nodes || []).join(',') + ':' + (view.integration_label || '');
   const container = $('route');
-  if (currentProfile !== profile) {
-    currentProfile = profile;
+  if (currentProfile !== dagKey) {
+    currentProfile = dagKey;
     currentDag = dagSpec(profile);
     dagButtons = new Map();
     container.replaceChildren();
@@ -213,7 +217,7 @@ function stages() {
       container.append(group);
     }
   }
-  $('dagProfile').textContent = PROFILE_LABEL[profile] || 'Atomic Gate DAG';
+  $('dagProfile').textContent = (view && view.dag_label) || PROFILE_LABEL[profile] || 'Atomic Gate DAG';
   if (!dagButtons.has(selected)) {
     selected = currentDag.nodes[0].id;
   }
@@ -267,7 +271,7 @@ function bar(ratio) {
 function drawChart(container, chart) {
   container.append(make('h3', chart.label));
   for (const {metric, value, limit, kind} of chart.rows) {
-    const [label, unit] = metrics[metric];
+    const [label, unit] = metrics[metric] || [metric, ''];
     const row = make('div', null, 'metric');
     const ratio = value !== null && limit > 0 ? value / limit : null;
     const format = n => n.toLocaleString('ja-JP', { maximumFractionDigits: 8 }) + ' ' + unit;
@@ -316,7 +320,8 @@ function paint(data) {
     data.approval_mode === 'trustful' ? '　·　trustful / 端末鍵' : '';
   $('origin').textContent = source[data.source] + (data.commit ? '　·　' + data.commit.slice(0, 12) : '') + method + '　·　観測のみ';
   $('origin').title = data.commit || '';
-  $('bench').textContent = data.profile === 'dac4-tran/v1' ?
+  $('bench').textContent = data.project ? data.project + '　·　' + data.profile :
+    data.profile === 'dac4-tran/v1' ?
     (data.source === 'waiting' ? '参考　' : '') + 'DAC4　·　analog/tb_dac4' :
     data.profile === 'sensor-dc/v1' ? '温度センサー　·　DC sweep' : '対象ベンチ未接続';
   stages();
@@ -338,6 +343,7 @@ function paint(data) {
     $('agents').append(line);
   }
   $('chatState').textContent = data.chat ? 'Pi 接続中' : 'Pi 未接続';
+  renderDossier(data);
   if (!receipts.size) $('messages').textContent = data.chat ?
     '次の Pi ターンに渡します。有効期限は 5 分です。送信内容は Pi の会話に残ります。' :
     'Pi で /prism-dashboard を実行し、表示された URL を開くと送信できます。';
@@ -390,6 +396,61 @@ document.querySelector('form').onsubmit = async event => {
     $('feedback').textContent = e.message === '429' ? '指示が 8 件待機中です。次のターンをお待ちください。' : '送信結果を確認できません。Pi の状態を確認してください。';
   } finally { sending = false; controls(); }
 };
+function renderDossier(data) {
+  const dossiers = data.dossiers || {};
+  for (const btn of document.querySelectorAll('.tab-btn')) {
+    const key = btn.dataset.dossier;
+    btn.setAttribute('aria-selected', String(key === activeDossier));
+    btn.disabled = !(key in dossiers);
+  }
+  const body = $('dossierBody');
+  if (body) body.textContent = dossiers[activeDossier] || 'このゲートの Dossier は未生成です。';
+  const sign = data.signing || null;
+  if ($('signMode')) {
+    $('signMode').textContent = sign?.mode || (data.approval_mode === 'strict' ? 'Strict / YubiKey' : data.approval_mode || '—');
+  }
+  if ($('signMeta')) {
+    if (sign) {
+      const rows = [];
+      if (sign.gate) rows.push('Gate: ' + sign.gate);
+      if (sign.repo) rows.push('Repo: ' + sign.repo + (sign.repo_id ? ' (ID ' + sign.repo_id + ')' : ''));
+      if (sign.subject_sha256) rows.push('Subject SHA-256: ' + sign.subject_sha256);
+      $('signMeta').textContent = rows.join('\n') || '署名情報を待機中';
+    } else {
+      $('signMeta').textContent = '署名対象のゲート情報が届くとここに表示されます。';
+    }
+  }
+  if ($('approveCmd')) {
+    $('approveCmd').textContent = sign?.approve_cmd || '—';
+    $('copyApprove').disabled = !sign?.approve_cmd;
+  }
+  if ($('rejectCmd')) {
+    $('rejectCmd').textContent = sign?.reject_cmd || '—';
+    $('copyReject').disabled = !sign?.reject_cmd;
+  }
+  if ($('signNote') && sign?.note) {
+    $('signNote').textContent = sign.note;
+  }
+}
+for (const btn of document.querySelectorAll('.tab-btn')) {
+  btn.onclick = () => { activeDossier = btn.dataset.dossier; if (view) renderDossier(view); };
+}
+function bindCopy(btnId, preId) {
+  const btn = $(btnId);
+  if (!btn) return;
+  btn.onclick = async () => {
+    const text = $(preId)?.textContent || '';
+    if (!text || text === '—') return;
+    try {
+      await navigator.clipboard.writeText(text);
+      const prev = btn.textContent;
+      btn.textContent = 'コピーしました';
+      setTimeout(() => { btn.textContent = prev; }, 1400);
+    } catch (_) {}
+  };
+}
+bindCopy('copyApprove', 'approveCmd');
+bindCopy('copyReject', 'rejectCmd');
 $('refresh').onclick = refresh;
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 setInterval(() => { if (!document.hidden) refresh(); }, 2500);

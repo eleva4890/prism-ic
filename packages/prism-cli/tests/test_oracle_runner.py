@@ -141,8 +141,15 @@ class OracleRunnerTests(unittest.TestCase):
                 encoding='utf-8',
             )
             cand_pass = _commit(root, 'builder: valid sizing')
-            res = run_work_oracle(root, frozen, cand_pass, 'W_analog', expected_oracle_sha256=oracle_sha)
+            # Without HG1 Freeze (--repo-id) or explicit dry-run, Work execution is blocked fail-closed.
+            with self.assertRaisesRegex(ValueError, 'HG1 Freeze required'):
+                run_work_oracle(root, frozen, cand_pass, 'W_analog', expected_oracle_sha256=oracle_sha)
+
+            res = run_work_oracle(root, frozen, cand_pass, 'W_analog',
+                                  allow_unfrozen_dry_run=True, expected_oracle_sha256=oracle_sha)
             self.assertEqual(res['gate']['result'], 'Pass')
+            self.assertIs(res['freeze_verified'], False)
+            self.assertIs(res['work_released'], False)
             self.assertEqual(res['gate']['margins'], {'area_um2': 1000, 'idd_ua': 2})
             self.assertEqual(res['changed_files'], ['workspace/cells/W_analog/design.json'])
 
@@ -152,7 +159,8 @@ class OracleRunnerTests(unittest.TestCase):
                 encoding='utf-8',
             )
             cand_over = _commit(root, 'builder: over area budget')
-            res_over = run_work_oracle(root, frozen, cand_over, 'W_analog', expected_oracle_sha256=oracle_sha)
+            res_over = run_work_oracle(root, frozen, cand_over, 'W_analog',
+                                       allow_unfrozen_dry_run=True, expected_oracle_sha256=oracle_sha)
             self.assertEqual(res_over['gate']['result'], 'Fail')
             self.assertIn('budget_exceeded:area_um2', res_over['gate']['reasons'])
 
@@ -165,7 +173,7 @@ class OracleRunnerTests(unittest.TestCase):
             (root / 'verify/run_work.py').write_text('print("{}")\n', encoding='utf-8')
             tampered_oracle = _commit(root, 'builder: tamper oracle')
             with self.assertRaisesRegex(ValueError, 'change outside write_scope: verify/run_work.py'):
-                run_work_oracle(root, frozen, tampered_oracle, 'W_analog')
+                run_work_oracle(root, frozen, tampered_oracle, 'W_analog', allow_unfrozen_dry_run=True)
 
             # Reset and try tampering with governance/budget.yaml.
             _git(root, 'reset', '--hard', frozen)
@@ -176,12 +184,13 @@ class OracleRunnerTests(unittest.TestCase):
             )
             tampered_gov = _commit(root, 'builder: tamper budget')
             with self.assertRaisesRegex(ValueError, 'change outside write_scope: governance/budget.yaml'):
-                run_work_oracle(root, frozen, tampered_gov, 'W_analog')
+                run_work_oracle(root, frozen, tampered_gov, 'W_analog', allow_unfrozen_dry_run=True)
 
             # Wrong expected_oracle_sha256 is rejected.
             _git(root, 'reset', '--hard', frozen)
             with self.assertRaisesRegex(ValueError, 'oracle tree hash mismatch'):
-                run_work_oracle(root, frozen, frozen, 'W_analog', expected_oracle_sha256='f' * 64)
+                run_work_oracle(root, frozen, frozen, 'W_analog',
+                                allow_unfrozen_dry_run=True, expected_oracle_sha256='f' * 64)
             self.assertEqual(len(oracle_tree_digest({'verify/a.py': b'x'})), 64)
 
     def test_cli_oracle_l1_and_oracle_work_commands(self):
@@ -197,11 +206,39 @@ class OracleRunnerTests(unittest.TestCase):
             self.assertIs(l1['can_promote'], False)
             sha = l1['oracle_tree_sha256']
 
+            # Without --repo-id or --dry-run-unfrozen, CLI oracle-work fails closed (exit 2).
+            buf_block = StringIO()
+            with redirect_stdout(buf_block):
+                rc_block = main(['oracle-work', '--root', str(root), '--frozen', frozen,
+                                 '--work', 'W_analog', '--oracle-sha256', sha, '--json'])
+            self.assertEqual(rc_block, 2)
+            self.assertEqual(json.loads(buf_block.getvalue())['result'], 'Blocked')
+
+            # Explicit --dry-run-unfrozen succeeds for diagnostics with work_released=False.
             buf2 = StringIO()
             with redirect_stdout(buf2):
                 rc2 = main(['oracle-work', '--root', str(root), '--frozen', frozen,
-                            '--work', 'W_analog', '--oracle-sha256', sha, '--json'])
+                            '--work', 'W_analog', '--dry-run-unfrozen', '--oracle-sha256', sha, '--json'])
             self.assertEqual(rc2, 0)
             work_res = json.loads(buf2.getvalue())
             self.assertEqual(work_res['gate']['result'], 'Pass')
+            self.assertIs(work_res['work_released'], False)
             self.assertIs(work_res['can_promote'], False)
+
+            # Dashboard progress rejects contradictory unapproved HG1 + frozen/Work Pass fail-closed.
+            from prism_runtime.dashboard_view import project
+            bad_progress = {
+                'schema': 'prism.chip-progress/v1', 'domain': 'undine', 'can_promote': False,
+                'can_tapeout': False, 'project': 'test', 'profile': 'test/v1', 'commit_sha': frozen,
+                'work_nodes': ['W_analog'], 'states': {'hg1': 'ready_for_checkpoint', 'freeze': 'frozen'},
+            }
+            with self.assertRaises(ValueError):
+                project('undine', bad_progress)
+            bad_unfrozen_work = {
+                'schema': 'prism.chip-progress/v1', 'domain': 'undine', 'can_promote': False,
+                'can_tapeout': False, 'project': 'test', 'profile': 'test/v1', 'commit_sha': frozen,
+                'work_nodes': ['W_analog'], 'states': {'hg1': 'ready_for_checkpoint', 'freeze': 'unfrozen'},
+                'work': {'W_analog': 'Pass'},
+            }
+            with self.assertRaises(ValueError):
+                project('undine', bad_unfrozen_work)

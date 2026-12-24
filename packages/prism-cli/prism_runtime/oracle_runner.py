@@ -13,6 +13,7 @@ from prism_core.work_contract import (
     validate_l1_measurement,
     validate_oracle_path,
 )
+from . import approval
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities
 from .git_snapshot import Revision
 
@@ -115,12 +116,27 @@ def run_work_oracle(
     candidate_revision,
     work_id,
     *,
+    repo_id=None,
+    allow_unfrozen_dry_run=False,
     expected_oracle_sha256=None,
     timeout=120,
 ):
     """Execute HG1-frozen verify/ oracle against a write_scope-checked Work candidate."""
     frozen_commit = commit_sha(frozen_revision)
     candidate_commit = commit_sha(candidate_revision)
+
+    freeze_verified = False
+    if repo_id is not None:
+        if allow_unfrozen_dry_run:
+            raise ValueError('cannot combine --repo-id with --dry-run-unfrozen')
+        approval.verify_oracle_freeze(root, repo_id, frozen_commit, work_id)
+        freeze_verified = True
+    elif not allow_unfrozen_dry_run:
+        raise ValueError(
+            'HG1 Freeze required before Work execution: pass --repo-id for verified Personal HG1 Freeze '
+            '(or --dry-run-unfrozen for non-authoritative local diagnostics)'
+        )
+
     frozen_files = Revision.at(root, frozen_commit).read_head()
     candidate_files = Revision.at(root, candidate_commit).read_head()
 
@@ -174,6 +190,8 @@ def run_work_oracle(
         'work': work_id,
         'frozen_commit': frozen_commit,
         'candidate_commit': candidate_commit,
+        'freeze_verified': freeze_verified,
+        'work_released': freeze_verified,
         'plan_sha256': plan_sha,
         'oracle_cmd': oracle_cmd,
         'oracle_tree_sha256': oracle_sha,

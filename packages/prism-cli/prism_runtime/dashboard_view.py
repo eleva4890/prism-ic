@@ -121,6 +121,90 @@ def _work(view, report):
     view.update(basis='nominal', charts=[{'label': 'W_dac', 'rows': _rows(DAC, measured, limits)}])
 
 
+def _chip_progress(view, report):
+    """Project chip-agnostic live progress JSON (prism.chip-progress/v1). Never grants authority."""
+    _require(isinstance(report.get('project'), str) and 0 < len(report['project']) <= 120)
+    _require(isinstance(report.get('profile'), str) and 0 < len(report['profile']) <= 80)
+    work_nodes = report.get('work_nodes')
+    _require(isinstance(work_nodes, list) and 1 <= len(work_nodes) <= 12
+             and all(isinstance(w, str) and w.startswith('W_') for w in work_nodes))
+    view['commit'] = commit_sha(report['commit_sha'])
+    view['project'] = report['project']
+    view['profile'] = report['profile']
+    view['work_nodes'] = list(work_nodes)
+    if isinstance(report.get('integration_label'), str) and report['integration_label']:
+        view['integration_label'] = report['integration_label'][:80]
+    if isinstance(report.get('dag_label'), str) and report['dag_label']:
+        view['dag_label'] = report['dag_label'][:160]
+    raw_states = report.get('states')
+    _require(isinstance(raw_states, dict))
+    for key, val in raw_states.items():
+        if key in ('skeleton', 'hg1', 'freeze', 'work', 'budget', 'physical', 'hg2', 'edv') and isinstance(val, str):
+            view['states'][key] = val[:40]
+    raw_work = report.get('work')
+    if isinstance(raw_work, dict):
+        view['work'] = {k: str(v)[:40] for k, v in raw_work.items() if k in work_nodes}
+    # Fail closed on impossible HG1 -> Freeze -> Work/HG2 phase combinations.
+    unapproved_hg1 = {'ready_for_review', 'ready_for_checkpoint', 'awaiting_human_signature',
+                      'approved_pending_merge', 'rejected', 'blocked', 'vetoed'}
+    hg1_state = view['states'].get('hg1')
+    frozen = view['states'].get('freeze') == 'frozen'
+    if frozen:
+        _require(hg1_state not in unapproved_hg1)
+    else:
+        _require(not any(v in ('Pass', 'Valid', 'measured', 'receipt_matched', 'external_matched')
+                         for v in view.get('work', {}).values()))
+        _require(view['states'].get('budget') not in ('Pass', 'Valid'))
+        _require(view['states'].get('hg2') not in ('READY_FOR_HUMAN', 'READY_WITH_WAIVERS'))
+    basis = report.get('basis', 'measured')
+    _require(basis in ('reference', 'allocation', 'nominal', 'trial', 'forecast', 'measured'))
+    view['basis'] = basis
+    charts = []
+    for item in report.get('charts', []):
+        _require(isinstance(item, dict) and isinstance(item.get('label'), str) and isinstance(item.get('rows'), list))
+        rows = []
+        for row in item['rows']:
+            _require(isinstance(row, dict) and isinstance(row.get('metric'), str))
+            rows.append({
+                'metric': row['metric'][:40],
+                'value': None if row.get('value') is None else _number(row['value']),
+                'limit': None if row.get('limit') is None else _number(row['limit']),
+            })
+        charts.append({'label': item['label'][:60], 'rows': rows})
+    view['charts'] = charts
+    if isinstance(report.get('agents'), list):
+        view['agents'] = [
+            {'number': _number(a['number']), 'run': _number(a['run']), 'role': str(a['role'])[:24],
+             'state': str(a['state'])[:24], 'attempt': _number(a['attempt'])}
+            for a in report['agents'][:16] if isinstance(a, dict)
+        ]
+    if isinstance(report.get('workers'), list):
+        view['workers'] = [
+            {'id': str(w['id'])[:16], 'role': str(w['role'])[:24], 'state': str(w['state'])[:24]}
+            for w in report['workers'][:16] if isinstance(w, dict)
+        ]
+    raw_dossiers = report.get('dossiers')
+    if isinstance(raw_dossiers, dict):
+        dossiers = {}
+        for key in ('hg1', 'reviewer_audit', 'hg2'):
+            val = raw_dossiers.get(key)
+            if isinstance(val, str) and val:
+                dossiers[key] = val[:48000]
+        if dossiers:
+            view['dossiers'] = dossiers
+    raw_sign = report.get('signing')
+    if isinstance(raw_sign, dict):
+        sign = {}
+        for key in ('gate', 'mode', 'repo', 'subject_sha256', 'approve_cmd', 'reject_cmd', 'note'):
+            val = raw_sign.get(key)
+            if isinstance(val, str) and val:
+                sign[key] = val[:400]
+        if type(raw_sign.get('repo_id')) is int and raw_sign['repo_id'] > 0:
+            sign['repo_id'] = raw_sign['repo_id']
+        if sign:
+            view['signing'] = sign
+
+
 def project(mode, report, *, build=None, live=False):
     """Only whitelisted labels and numeric fields may reach the browser."""
     _require(report['domain'] == mode and report['can_promote'] is False
@@ -131,6 +215,9 @@ def project(mode, report, *, build=None, live=False):
     if mode == 'undine' and 'approval_mode' in report:
         _require(report['approval_mode'] in MODES.values())
         view['approval_mode'] = report['approval_mode']
+    if schema == 'prism.chip-progress/v1':
+        _chip_progress(view, report)
+        return view
     if schema == 'prism.workflow/v1':
         _review(view, report, live=live)
     elif mode == 'undine' and schema == 'prism.personal-hg1-state/v1':

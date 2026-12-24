@@ -45,6 +45,7 @@ def _oracle_work(args):
     cand = args.candidate or git(args.root, 'rev-parse', 'HEAD').decode().strip()
     report = run_work_oracle(
         args.root, args.frozen, cand, args.work,
+        repo_id=args.repo_id, allow_unfrozen_dry_run=args.dry_run_unfrozen,
         expected_oracle_sha256=args.oracle_sha256, timeout=args.timeout,
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
@@ -584,6 +585,9 @@ def main(argv=None):
     o_work.add_argument('--frozen', required=True, help='HG1-frozen Git commit SHA')
     o_work.add_argument('--candidate', help='Work candidate Git commit SHA (default: HEAD)')
     o_work.add_argument('--work', required=True, help='Work node ID (e.g. W_analog)')
+    o_work.add_argument('--repo-id', type=int, help='Personal ledger repository ID for verified HG1 Freeze')
+    o_work.add_argument('--dry-run-unfrozen', action='store_true',
+                        help='diagnostic-only local run without HG1 Freeze (sets work_released=false)')
     o_work.add_argument('--oracle-sha256', help='expected HG1-frozen verify/ tree SHA-256')
     o_work.add_argument('--timeout', type=int, default=120)
     o_work.add_argument('--json', action='store_true')

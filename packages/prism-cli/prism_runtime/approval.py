@@ -79,6 +79,22 @@ def active_freeze(folder, owner, revision, ci, merged, request, head):
     return anchor
 
 
+def verify_oracle_freeze(root, repo_id, merged, work_id):
+    """Verify an already-activated Personal HG1 Freeze (Strict YubiKey or trustful) for Work execution."""
+    with personal.locked(root, repo_id) as (folder, owner):
+        _live(owner)
+        last, _, phase = personal.history(folder, owner)
+        if not last or not last['checkpoint'] or last['response']['signed']['decision'] != 'Approve':
+            raise ValueError('no active Personal HG1 approval')
+        vote = last['response']['signed']
+        anchor = _anchor(owner['repo_id'], last, merged)
+        stored = read_file(safe_path(folder, f"freeze-{vote['sequence']:08d}.json"))
+        hg1.authority(phase, owner, last, anchor, stored=stored, merged=merged, activate=False)
+        if work_id not in anchor['work']:
+            raise ValueError(f'work {work_id} is not unlocked by the active HG1 Freeze')
+        return anchor
+
+
 def decide(root, repo_id, engine, revision, ci, *, activate=False, status=False,
            export_response=None, latest=False):
     if (export_response is not None) + activate + status + latest > 1:

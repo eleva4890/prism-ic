@@ -83,7 +83,9 @@ class Monitor:
     def state(self):
         view = snapshot(self.mode, self.report) if self.report else self.view
         with self.lock:
-            return {**view, 'agents': list(self.agents.values()), 'workers': list(self.workers.values()),
+            return {**view,
+                    'agents': list(self.agents.values()) or view.get('agents', []),
+                    'workers': list(self.workers.values()) or view.get('workers', []),
                     'usage': self.usage, 'chat': self.send is not None,
                     'receipts': self.receipts.copy()}
 
