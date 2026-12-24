@@ -351,6 +351,8 @@ def main(argv=None):
     sources = dashboard.add_mutually_exclusive_group()
     sources.add_argument('--report', type=Path, help='watch one explicitly selected PRISM JSON report')
     sources.add_argument('--pi', action='store_true', help=argparse.SUPPRESS)
+    dashboard.add_argument('--instruction-queue', type=Path,
+                           help='optional JSONL queue file to persist user instructions when running without --pi')
     init = commands.add_parser('init', help='initialize a local Mock or pinned Undine Phase 0 chip')
     init.add_argument('--spec', type=Path, help='Undine only: absolute path to the pinned Stage 0 or Stage 1 specification')
     sync = commands.add_parser('sync', help='regenerate managed files or compare their exact bytes')

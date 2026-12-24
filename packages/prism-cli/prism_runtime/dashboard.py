@@ -1,4 +1,5 @@
 """Local, ephemeral development console. No project filesystem or command API."""
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -194,8 +195,29 @@ def _receive(server):
         server.shutdown()
 
 
+def queue_sender(path: Path, monitor: Monitor):
+    """Persist standalone dashboard instructions to a local JSONL queue and mark receipt forwarded."""
+    queue_path = Path(path)
+
+    def _enqueue(message):
+        queue_path.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            'id': message['id'],
+            'text': message['text'],
+            'ts_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        }
+        with queue_path.open('a', encoding='utf-8') as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+        monitor.observe({'type': 'receipt', 'id': message['id'], 'state': 'forwarded'})
+
+    return _enqueue
+
+
 def serve(args):
     monitor = Monitor(args.mode, args.report, _send if args.pi else None)
+    queue_path = getattr(args, 'instruction_queue', None)
+    if not args.pi and queue_path is not None:
+        monitor.send = queue_sender(queue_path, monitor)
     with Server(monitor) as server:
         url = server.origin + '/#' + server.token
         if args.pi:

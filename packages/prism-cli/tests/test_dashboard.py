@@ -11,7 +11,7 @@ from prism_core.canonical import canonical, digest
 from prism_core.dac_work import audit
 from prism_fixtures import FRONT, commit, create_chip
 from prism_runtime.audit import audit_project
-from prism_runtime.dashboard import Monitor, Server
+from prism_runtime.dashboard import Monitor, Server, queue_sender
 from prism_runtime.dashboard_view import empty, project, snapshot
 from prism_runtime.gate import gate_check
 from prism_runtime.reviews import review_project
@@ -198,3 +198,46 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(state['receipts'][key], 'forwarded')
         self.assertNotIn('電力を確認', str(state))
         self.assertEqual(Monitor('mock').instruction({'text': 'test'})[0], 409)
+
+    def test_queue_sender_and_undine_readonly_and_trajectory(self):
+        with TemporaryDirectory() as directory:
+            queue = Path(directory) / 'instructions.jsonl'
+            monitor = Monitor('undine')
+            monitor.send = queue_sender(queue, monitor)
+            status, payload = monitor.instruction({'text': 'HG1 の面積マージンを確認'})
+            self.assertEqual(status, 202)
+            state = monitor.state()
+            self.assertTrue(state['chat'])
+            self.assertEqual(state['receipts'][payload['id']], 'forwarded')
+            records = [json.loads(line) for line in queue.read_text(encoding='utf-8').splitlines()]
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]['id'], payload['id'])
+            self.assertEqual(records[0]['text'], 'HG1 の面積マージンを確認')
+
+        base = dict(
+            domain='undine', schema='prism.chip-progress/v1', can_promote=False, can_tapeout=False,
+            project='GF180MCU Hybrid LDO', profile='gf180mcuD-ldo/v1', commit_sha='a' * 40,
+            work_nodes=['W_analog', 'W_digital'], states={'skeleton': 'Valid', 'hg1': 'ready_for_checkpoint', 'freeze': 'unfrozen'},
+            basis='allocation', charts=[],
+            undine_ui={'url': 'http://127.0.0.1:8788/?readonly=1', 'readonly': True, 'label': 'Undine Read-Only'},
+            trajectory=[
+                {'ts': '21:10', 'role': 'Architect', 'model': 'google-ai-ultra/gemini-4-carbon',
+                 'action': 'HG1 Dossier 生成', 'outcome': 'DONE', 'summary': 'DAG と契約バジェットを確定'},
+                {'ts': '21:14', 'role': 'Oracle', 'model': 'ngspice + Yosys',
+                 'action': 'L1 Walking Skeleton', 'outcome': 'PASS', 'summary': 'blockers: 0'},
+            ],
+        )
+        view = project('undine', base)
+        self.assertEqual(view['project'], 'GF180MCU Hybrid LDO')
+        self.assertEqual(view['undine_ui']['url'], 'http://127.0.0.1:8788/?readonly=1')
+        self.assertTrue(view['undine_ui']['readonly'])
+        self.assertEqual(len(view['trajectory']), 2)
+        self.assertEqual(view['trajectory'][0]['role'], 'Architect')
+
+        for bad_ui in (
+            {'url': 'https://evil.example/', 'readonly': True},
+            {'url': 'javascript:alert(1)', 'readonly': True},
+            {'url': 'http://127.0.0.1:8788/', 'readonly': False},
+        ):
+            filtered = project('undine', dict(base, undine_ui=bad_ui))
+            self.assertNotIn('undine_ui', filtered)

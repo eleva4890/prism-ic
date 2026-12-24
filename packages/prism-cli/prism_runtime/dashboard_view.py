@@ -203,6 +203,34 @@ def _chip_progress(view, report):
             sign['repo_id'] = raw_sign['repo_id']
         if sign:
             view['signing'] = sign
+    raw_undine = report.get('undine_ui')
+    if isinstance(raw_undine, dict) and raw_undine.get('readonly') is True:
+        url = raw_undine.get('url')
+        if (isinstance(url, str) and len(url) <= 200
+                and (url.startswith('http://127.0.0.1:') or url.startswith('http://localhost:'))):
+            view['undine_ui'] = {
+                'url': url,
+                'readonly': True,
+                'label': str(raw_undine.get('label') or 'Undine 読み取り専用 UI')[:80],
+            }
+    raw_traj = report.get('trajectory')
+    if isinstance(raw_traj, list):
+        traj = []
+        for item in raw_traj[:24]:
+            if not isinstance(item, dict):
+                continue
+            entry = {
+                'ts': str(item.get('ts') or '')[:32],
+                'role': str(item.get('role') or 'System')[:24],
+                'model': str(item.get('model') or '')[:64],
+                'action': str(item.get('action') or '')[:80],
+                'outcome': str(item.get('outcome') or '')[:24],
+                'summary': str(item.get('summary') or '')[:240],
+            }
+            if entry['action'] or entry['summary']:
+                traj.append(entry)
+        if traj:
+            view['trajectory'] = traj
 
 
 def project(mode, report, *, build=None, live=False):

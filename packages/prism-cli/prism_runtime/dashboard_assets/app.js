@@ -312,6 +312,9 @@ function paint(data) {
     }
   }
   view = data;
+  const chipTitle = data.project || 'Atomic Gate';
+  if ($('chipTitle')) $('chipTitle').textContent = chipTitle;
+  document.title = data.project ? data.project + ' · PRISM' : 'PRISM · 開発モニター';
   $('mode').textContent = data.mode === 'mock' ? 'MOCK' : 'UNDINE';
   $('alert').hidden = data.source !== 'invalid';
   $('alert').textContent = 'レポートを読めません。形式、モード、対応する測定ファイルを確認してください。';
@@ -343,6 +346,9 @@ function paint(data) {
     $('agents').append(line);
   }
   $('chatState').textContent = data.chat ? 'Pi 接続中' : 'Pi 未接続';
+  $('chatState').className = data.chat ? 'tag active' : 'tag';
+  renderUndine(data);
+  renderTrajectory(data);
   renderDossier(data);
   if (!receipts.size) $('messages').textContent = data.chat ?
     '次の Pi ターンに渡します。有効期限は 5 分です。送信内容は Pi の会話に残ります。' :
@@ -396,6 +402,50 @@ document.querySelector('form').onsubmit = async event => {
     $('feedback').textContent = e.message === '429' ? '指示が 8 件待機中です。次のターンをお待ちください。' : '送信結果を確認できません。Pi の状態を確認してください。';
   } finally { sending = false; controls(); }
 };
+function renderUndine(data) {
+  const link = $('undineLink');
+  if (!link) return;
+  const undine = data.undine_ui && data.undine_ui.readonly === true && data.undine_ui.url ? data.undine_ui : null;
+  if (undine) {
+    link.href = undine.url;
+    link.className = 'undine-btn';
+    link.removeAttribute('aria-disabled');
+    link.textContent = (undine.label || 'Undine 読み取り専用 UI') + ' を開く ↗';
+    if ($('undineTag')) { $('undineTag').textContent = 'Read-Only 接続可'; $('undineTag').className = 'tag active'; }
+    if ($('undineNote')) $('undineNote').textContent = '編集禁止の読み取り専用モード（loopback）で接続されています。';
+  } else {
+    link.removeAttribute('href');
+    link.className = 'undine-btn disabled';
+    link.setAttribute('aria-disabled', 'true');
+    link.textContent = '読み取り専用 UI は未起動';
+    if ($('undineTag')) { $('undineTag').textContent = 'Undine'; $('undineTag').className = 'tag'; }
+    if ($('undineNote')) $('undineNote').textContent = 'Undine 読み取り専用サーバー（--readonly）が起動されると、ここから安全に開けます。';
+  }
+}
+function renderTrajectory(data) {
+  const box = $('trajectory');
+  if (!box) return;
+  const items = Array.isArray(data.trajectory) ? data.trajectory : [];
+  if ($('trajTag')) {
+    $('trajTag').textContent = items.length ? 'Trajectory · ' + items.length + ' 件' : 'Trajectory';
+    $('trajTag').className = items.length ? 'tag active' : 'tag';
+  }
+  box.replaceChildren();
+  for (const item of items) {
+    const out = item.outcome || '';
+    const tone = /BLOCK|FAIL|REJECT/i.test(out) ? 'bad' : /ESCALATE|WARN|WAIT|PENDING/i.test(out) ? 'warn' : '';
+    const card = make('div', null, 'traj-item' + (tone ? ' ' + tone : ''));
+    const head = make('div', null, 'traj-head');
+    head.append(make('span', item.role || 'System', 'traj-role'));
+    if (item.model) head.append(make('span', item.model, 'traj-model'));
+    if (out) head.append(make('span', out, 'traj-outcome' + (tone ? ' ' + tone : '')));
+    if (item.ts) head.append(make('span', item.ts, 'traj-ts'));
+    card.append(head);
+    if (item.action) card.append(make('div', item.action, 'traj-action'));
+    if (item.summary) card.append(make('div', item.summary, 'traj-summary'));
+    box.append(card);
+  }
+}
 function renderDossier(data) {
   const dossiers = data.dossiers || {};
   for (const btn of document.querySelectorAll('.tab-btn')) {
