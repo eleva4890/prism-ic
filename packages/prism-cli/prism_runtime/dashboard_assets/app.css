@@ -451,9 +451,18 @@ footer{text-align:center;padding:20px;color:#6f8897}
 }
 .schematic-title{
   padding:7px 12px;border-bottom:1px solid var(--line);background:rgba(6,13,20,.65);
-  font:600 11.5px var(--mono);color:#9cc0d0;display:flex;justify-content:space-between;align-items:center;
+  font:600 11.5px var(--mono);color:#9cc0d0;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;
 }
-.schematic-box svg{display:block;width:100%;height:210px}
+.schematic-tools{display:inline-flex;align-items:center;gap:4px}
+.xsch-btn{
+  padding:2px 8px;border-radius:5px;font:700 11px var(--mono);color:#cbe4ee;
+  background:rgba(15,30,42,.9);border:1px solid rgba(118,176,204,.28);cursor:pointer;transition:all .12s;
+}
+.xsch-btn:hover{border-color:rgba(45,212,191,.55);color:#5eead4}
+.xsch-viewport{position:relative;overflow:hidden;cursor:grab;background:#071019}
+.xsch-viewport.dragging{cursor:grabbing}
+.xsch-viewport svg{display:block;width:100%;height:310px;user-select:none}
+.schematic-box > svg{display:block;width:100%;height:210px}
 .undine-frame{width:100%;height:260px;border:0;background:#09121a}
 .bench-foot{display:flex;flex-direction:column;gap:6px}
 .bench-foot p{margin:0}

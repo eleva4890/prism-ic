@@ -282,3 +282,29 @@ class HG2DossierTests(unittest.TestCase):
         self.assertNotIn('<script>alert(1)</script>', html_doc)
         self.assertIn('<figure class="visual"><svg ', html_doc)
         self.assertIn('<details class="manifest-drawer">', html_doc)
+
+    def test_xschem_svg_renderer_escapes_xml_and_draws_junctions(self):
+        from prism_runtime.xschem_svg import normalize_xschem_render, render_xschem_svg
+
+        raw = {
+            'bbox': [-40.0, -40.0, 120.0, 80.0],
+            'lines': [[4, -20.0, 0.0, 20.0, 0.0]],
+            'boxes': [[5, -2.0, -2.0, 2.0, 2.0, 1]],
+            'polys': [[4, 1, [0.0, 0.0, 10.0, 5.0, 0.0, 10.0]]],
+            'arcs': [[4, 10.0, 10.0, 12.0, 0.0, 90.0, 0], [4, 30.0, 10.0, 6.0, 0.0, 360.0, 1]],
+            'wires': [[0.0, 0.0, 100.0, 0.0, False, 'VOUT<1>', 'w0'], [50.0, 0.0, 50.0, 50.0, False, '', 'w1']],
+            'texts': [{'s': '<script>bad</script>', 'x': 10.0, 'y': 20.0, 'rot': 0, 'flip': 0, 'size': 10.0,
+                       'layer': 3, 'hc': False, 'vc': False, 'bold': False, 'italic': False}],
+            'insts': [{'id': 'X1'}],
+            'missing': [],
+        }
+        norm = normalize_xschem_render(raw, title='Top <sch>')
+        svg = render_xschem_svg(norm)
+        self.assertTrue(svg.startswith('<svg '))
+        self.assertTrue(svg.endswith('</svg>'))
+        self.assertNotIn('<script>bad</script>', svg)
+        self.assertIn('&lt;script&gt;bad&lt;/script&gt;', svg)
+        self.assertIn('<polygon ', svg)
+        self.assertIn('A 12.0 12.0 0 0 0', svg)
+        # T-junction at (50.0, 0.0) should produce a junction dot.
+        self.assertIn('cx="50.0" cy="0.0"', svg)

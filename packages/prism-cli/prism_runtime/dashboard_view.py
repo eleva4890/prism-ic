@@ -8,6 +8,7 @@ from prism_core.l1 import DAC, SENSOR
 from prism_core.review import DISTILL, HG1, HG2
 
 from .documents import load_json, parse_quantities, read_file
+from .xschem_svg import validate_xschem_doc
 
 AXES = {
     'mock': ('area_um2', 'i_tx_ua', 'power_uw', 'noise_uv'),
@@ -262,6 +263,12 @@ def _chip_progress(view, report):
                 'blocks': blocks,
                 'wires': wires,
             }
+    raw_xschem = report.get('xschem')
+    if isinstance(raw_xschem, dict):
+        try:
+            view['xschem'] = validate_xschem_doc(raw_xschem)
+        except INVALID:
+            pass
     raw_traj = report.get('trajectory')
     if isinstance(raw_traj, list):
         traj = []

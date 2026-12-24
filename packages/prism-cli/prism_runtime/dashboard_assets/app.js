@@ -92,7 +92,7 @@ const bases = {
   forecast: ['予測 / 全体上限', '未測定ブロックの見積もりを含みます。雑音は監査結果の RSS 値です。'],
   measured: ['全体実測 / 上限', '監査結果の集計値です。雑音は RSS で合成しています。'],
 };
-let view, selected, currentProfile, dagButtons = new Map(), currentDag = null, busy = false, sending = false, activeDossier = 'hg1', selectedTraj = -1, targetRole = 'main', benchMode = 'svg', mountedUndineUrl = '';
+let view, selected, currentProfile, dagButtons = new Map(), currentDag = null, busy = false, sending = false, activeDossier = 'hg1', selectedTraj = -1, targetRole = 'main', benchMode = 'auto', mountedUndineUrl = '', mountedBenchKey = '';
 const receipts = new Map();
 const statuses = { sending: '送信中', queued: '次のターン待ち', forwarded: 'Pi に引き渡し済み',
   expired: '期限切れ', rejected: '受信拒否' };
@@ -582,9 +582,225 @@ function renderPerf(data) {
     wBox.append(card);
   }
 }
+function xschemTextBox(t, w, h, scale) {
+  const tx = t.x / scale, ty = t.y / scale;
+  let x1 = tx, y1 = ty;
+  const r = t.rot, f = t.flip;
+  if (t.hc) {
+    const d = w / 2;
+    if (r === 0) x1 += f ? d : -d;
+    else if (r === 1) y1 += f ? d : -d;
+    else if (r === 2) x1 += f ? -d : d;
+    else y1 += f ? -d : d;
+  }
+  if (t.vc) {
+    const d = h / 2;
+    if (r === 0) y1 -= d;
+    else if (r === 1) x1 += d;
+    else if (r === 2) y1 += d;
+    else x1 -= d;
+  }
+  const px = x1 + w, py = y1 + h;
+  const xx = f ? 2 * tx - px : px;
+  let rx, ry;
+  if (r === 0) { rx = xx; ry = py; }
+  else if (r === 1) { rx = tx - py + ty; ry = ty + xx - tx; }
+  else if (r === 2) { rx = 2 * tx - xx; ry = 2 * ty - py; }
+  else { rx = tx + py - ty; ry = ty - xx + tx; }
+  return [Math.min(x1, rx), Math.min(y1, ry), Math.max(x1, rx), Math.max(y1, ry)];
+}
+function xschemJunctions(wires) {
+  const deg = new Map();
+  const pts = [];
+  const segs = [];
+  const key = (x, y) => x + ',' + y;
+  for (const w of wires) {
+    const [x1, y1, x2, y2] = w;
+    const k1 = key(x1, y1), k2 = key(x2, y2);
+    deg.set(k1, (deg.get(k1) || 0) + 1);
+    deg.set(k2, (deg.get(k2) || 0) + 1);
+    pts.push([x1, y1, k1], [x2, y2, k2]);
+    segs.push([x1, y1, x2, y2]);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const [px, py, k] of pts) {
+    if (seen.has(k)) continue;
+    if (deg.get(k) >= 3) { seen.add(k); out.push([px, py]); continue; }
+    for (const [x1, y1, x2, y2] of segs) {
+      if ((px === x1 && py === y1) || (px === x2 && py === y2)) continue;
+      if (x1 === x2 && x1 === px && py > Math.min(y1, y2) && py < Math.max(y1, y2)) {
+        seen.add(k); out.push([px, py]); break;
+      }
+      if (y1 === y2 && y1 === py && px > Math.min(x1, x2) && px < Math.max(x1, x2)) {
+        seen.add(k); out.push([px, py]); break;
+      }
+    }
+  }
+  return out;
+}
+function renderXschemSvg(xsch) {
+  const box = $('schematicBox');
+  if (!box) return;
+  const key = 'xschem:' + [xsch.title, ...(xsch.bbox || []), (xsch.lines || []).length,
+    (xsch.boxes || []).length, (xsch.wires || []).length, (xsch.texts || []).length].join('|');
+  if (mountedBenchKey === key) return;
+  mountedBenchKey = key;
+  mountedUndineUrl = '';
+  box.replaceChildren();
+  const scale = xsch.scale || 10;
+  const colors = xsch.colors || ['#000000', '#6fcfd9', '#4f6f78', '#cfe3e7', '#8fd6b5', '#e9929a'];
+  const col = l => colors[l] || '#cccccc';
+  const [bx0, by0, bx1, by1] = xsch.bbox.map(v => v / scale);
+  const bw = Math.max(bx1 - bx0, 40), bh = Math.max(by1 - by0, 40);
+  const pad = Math.max(bw, bh) * 0.055 + 10;
+  const baseVb = { x: bx0 - pad, y: by0 - pad, w: bw + 2 * pad, h: bh + 2 * pad };
+  let curVb = { ...baseVb };
+  const strokeUnit = Math.max(baseVb.w, baseVb.h) / 540;
+  const swSym = Math.max(1.1, strokeUnit * 1.15);
+  const swWire = Math.max(1.4, strokeUnit * 1.55);
+  const swBus = Math.max(3.0, strokeUnit * 3.4);
+  const jRad = Math.max(2.4, strokeUnit * 2.5);
+
+  const bar = make('div', null, 'schematic-title');
+  const metaTxt = `${xsch.title || 'Undine Schematic'}  (${xsch.inst_count || 0} 素子 · ${(xsch.wires || []).length} 配線)`;
+  bar.append(make('span', metaTxt));
+  const tools = make('div', null, 'schematic-tools');
+  const btnOut = make('button', '−', 'xsch-btn'); btnOut.type = 'button'; btnOut.title = '縮小';
+  const btnFit = make('button', 'Fit', 'xsch-btn'); btnFit.type = 'button'; btnFit.title = '全体表示';
+  const btnIn = make('button', '+', 'xsch-btn'); btnIn.type = 'button'; btnIn.title = '拡大';
+  tools.append(btnOut, btnFit, btnIn);
+  bar.append(tools);
+  box.append(bar);
+
+  const vp = make('div', null, 'xsch-viewport');
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  const mk = (tag, attrs, txt) => {
+    const el = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    if (txt != null) el.textContent = txt;
+    return el;
+  };
+  const applyVb = () => svg.setAttribute('viewBox', `${curVb.x.toFixed(1)} ${curVb.y.toFixed(1)} ${curVb.w.toFixed(1)} ${curVb.h.toFixed(1)}`);
+  applyVb();
+
+  const defs = mk('defs', {});
+  const step = Math.max(10, Math.round(baseVb.w / 42));
+  const pat = mk('pattern', {id: 'xsch-dot-grid', width: step, height: step, patternUnits: 'userSpaceOnUse'});
+  pat.append(mk('circle', {cx: 1, cy: 1, r: Math.max(0.6, strokeUnit * 0.5).toFixed(2), fill: 'rgba(125,211,252,0.14)'}));
+  defs.append(pat);
+  svg.append(defs);
+  svg.append(mk('rect', {x: baseVb.x - baseVb.w, y: baseVb.y - baseVb.h, width: baseVb.w * 3, height: baseVb.h * 3, fill: 'url(#xsch-dot-grid)'}));
+
+  const g = mk('g', {'stroke-linecap': 'round', 'stroke-linejoin': 'round'});
+  for (const [l, x1, y1, x2, y2] of (xsch.lines || [])) {
+    g.append(mk('line', {x1: (x1 / scale).toFixed(1), y1: (y1 / scale).toFixed(1),
+      x2: (x2 / scale).toFixed(1), y2: (y2 / scale).toFixed(1), stroke: col(l), 'stroke-width': swSym.toFixed(2)}));
+  }
+  for (const [l, x1, y1, x2, y2, fill] of (xsch.boxes || [])) {
+    const rx = Math.min(x1, x2) / scale, ry = Math.min(y1, y2) / scale;
+    const rw = Math.abs(x2 - x1) / scale, rh = Math.abs(y2 - y1) / scale;
+    const c = col(l);
+    const attrs = {x: rx.toFixed(1), y: ry.toFixed(1), width: rw.toFixed(1), height: rh.toFixed(1),
+      stroke: c, 'stroke-width': swSym.toFixed(2), fill: fill ? c : 'none'};
+    if (fill && l !== 5 && fill !== 2) attrs['fill-opacity'] = '0.33';
+    g.append(mk('rect', attrs));
+  }
+  for (const [l, fill, pts] of (xsch.polys || [])) {
+    const c = col(l);
+    const pList = [];
+    for (let i = 0; i < pts.length; i += 2) pList.push((pts[i] / scale).toFixed(1) + ',' + (pts[i + 1] / scale).toFixed(1));
+    g.append(mk(fill ? 'polygon' : 'polyline', {points: pList.join(' '), fill: fill ? c : 'none',
+      stroke: c, 'stroke-width': swSym.toFixed(2)}));
+  }
+  for (const [l, cxi, cyi, ri, ai, bi, fill] of (xsch.arcs || [])) {
+    const cx = cxi / scale, cy = cyi / scale, r = ri / scale, a = ai / scale, b = bi / scale;
+    if (r <= 0) continue;
+    const c = col(l);
+    if (Math.abs(b) >= 360) {
+      g.append(mk('circle', {cx: cx.toFixed(1), cy: cy.toFixed(1), r: r.toFixed(1),
+        fill: fill ? c : 'none', stroke: c, 'stroke-width': swSym.toFixed(2)}));
+    } else {
+      const ar = (a * Math.PI) / 180, er = ((a + b) * Math.PI) / 180;
+      const sx = cx + r * Math.cos(ar), sy = cy - r * Math.sin(ar);
+      const ex = cx + r * Math.cos(er), ey = cy - r * Math.sin(er);
+      const large = Math.abs(b) > 180 ? 1 : 0, sweep = b >= 0 ? 0 : 1;
+      g.append(mk('path', {d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} A ${r.toFixed(1)} ${r.toFixed(1)} 0 ${large} ${sweep} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
+        fill: fill ? c : 'none', stroke: c, 'stroke-width': swSym.toFixed(2)}));
+    }
+  }
+  const wireCol = col(1);
+  for (const [x1, y1, x2, y2, bus, lab] of (xsch.wires || [])) {
+    g.append(mk('line', {x1: (x1 / scale).toFixed(1), y1: (y1 / scale).toFixed(1),
+      x2: (x2 / scale).toFixed(1), y2: (y2 / scale).toFixed(1), stroke: wireCol,
+      'stroke-width': (bus ? swBus : swWire).toFixed(2)}));
+    if (lab) {
+      g.append(mk('text', {x: ((x1 + x2) / (2 * scale)).toFixed(1), y: ((y1 + y2) / (2 * scale) - Math.max(2, strokeUnit * 2.2)).toFixed(1),
+        'text-anchor': 'middle', fill: '#9cc0d0', 'font-size': Math.max(8.5, strokeUnit * 9).toFixed(1),
+        'font-family': 'Consolas,monospace'}, lab));
+    }
+  }
+  for (const [jx, jy] of xschemJunctions(xsch.wires || [])) {
+    g.append(mk('circle', {cx: (jx / scale).toFixed(1), cy: (jy / scale).toFixed(1), r: jRad.toFixed(2), fill: wireCol}));
+  }
+  for (const t of (xsch.texts || [])) {
+    const fs = t.size / scale;
+    const rawLines = String(t.s).split('\n');
+    const estW = Math.max(...rawLines.map(s => s.length), 1) * fs * 0.60;
+    const estH = rawLines.length * fs * 1.16;
+    const [tx1, ty1, , ty2] = xschemTextBox(t, estW, estH, scale);
+    const tg = mk('g', {
+      transform: (t.rot & 1) ? `translate(${tx1.toFixed(1)} ${ty2.toFixed(1)}) rotate(-90)` : `translate(${tx1.toFixed(1)} ${ty1.toFixed(1)})`,
+      fill: col(t.layer), 'font-family': 'Consolas,Segoe UI,sans-serif', 'font-size': fs.toFixed(1),
+      ...(t.bold ? {'font-weight': '600'} : {}), ...(t.italic ? {'font-style': 'italic'} : {}),
+    });
+    rawLines.forEach((ln, idx) => tg.append(mk('text', {x: 0, y: (idx * fs * 1.16 + fs * 0.92).toFixed(1)}, ln)));
+    g.append(tg);
+  }
+  svg.append(g);
+  vp.append(svg);
+  box.append(vp);
+
+  const zoom = factor => {
+    const nw = Math.max(baseVb.w * 0.12, Math.min(baseVb.w * 2.5, curVb.w * factor));
+    const nh = Math.max(baseVb.h * 0.12, Math.min(baseVb.h * 2.5, curVb.h * factor));
+    curVb.x += (curVb.w - nw) / 2;
+    curVb.y += (curVb.h - nh) / 2;
+    curVb.w = nw; curVb.h = nh;
+    applyVb();
+  };
+  btnIn.onclick = () => zoom(0.75);
+  btnOut.onclick = () => zoom(1.33);
+  btnFit.onclick = () => { curVb = { ...baseVb }; applyVb(); };
+  vp.addEventListener('wheel', e => {
+    e.preventDefault();
+    zoom(e.deltaY > 0 ? 1.15 : 0.87);
+  }, { passive: false });
+  let drag = null;
+  vp.addEventListener('pointerdown', e => {
+    drag = { sx: e.clientX, sy: e.clientY, vx: curVb.x, vy: curVb.y };
+    vp.classList.add('dragging');
+    vp.setPointerCapture(e.pointerId);
+  });
+  vp.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    curVb.x = drag.vx - (e.clientX - drag.sx) * (curVb.w / rect.width);
+    curVb.y = drag.vy - (e.clientY - drag.sy) * (curVb.h / rect.height);
+    applyVb();
+  });
+  const endDrag = () => { drag = null; vp.classList.remove('dragging'); };
+  vp.addEventListener('pointerup', endDrag);
+  vp.addEventListener('pointercancel', endDrag);
+}
 function renderSchematicSvg(sch) {
   const box = $('schematicBox');
   if (!box) return;
+  const key = 'block:' + (sch ? (sch.title + '|' + (sch.blocks || []).length + '|' + (sch.wires || []).length) : 'none');
+  if (mountedBenchKey === key) return;
+  mountedBenchKey = key;
   mountedUndineUrl = '';
   box.replaceChildren();
   if (!sch || !Array.isArray(sch.blocks) || !sch.blocks.length) {
@@ -653,7 +869,11 @@ function renderUndine(data) {
   const link = $('undineLink');
   if (!link) return;
   const undine = data.undine_ui && data.undine_ui.readonly === true && data.undine_ui.url ? data.undine_ui : null;
+  const hasXschem = Boolean(data.xschem && Array.isArray(data.xschem.bbox));
+  if ($('benchModeXschem')) $('benchModeXschem').hidden = !hasXschem;
   if ($('benchModeIframe')) $('benchModeIframe').disabled = !undine;
+  if (benchMode === 'auto') benchMode = hasXschem ? 'xschem' : 'svg';
+  if (benchMode === 'xschem' && !hasXschem) benchMode = 'svg';
   if (undine) {
     link.href = undine.url;
     link.className = 'undine-btn';
@@ -662,14 +882,22 @@ function renderUndine(data) {
     if ($('undineTag')) { $('undineTag').textContent = 'Read-Only 接続可'; $('undineTag').className = 'tag active'; }
     if ($('undineNote')) $('undineNote').textContent = '読み取り専用モード（loopback）で接続可能。上のタブで Undine ライブ画面の直接埋め込みへ切替できます。';
   } else {
-    if (benchMode === 'iframe') benchMode = 'svg';
+    if (benchMode === 'iframe') benchMode = hasXschem ? 'xschem' : 'svg';
     link.removeAttribute('href');
     link.className = 'undine-btn disabled';
     link.setAttribute('aria-disabled', 'true');
     link.textContent = '読み取り専用 UI は未起動';
-    if ($('undineTag')) { $('undineTag').textContent = 'Undine'; $('undineTag').className = 'tag'; }
-    if ($('undineNote')) $('undineNote').textContent = 'Undine 読み取り専用サーバー（--readonly）が起動されると、ここから直接埋め込み／別タブ閲覧できます。';
+    if ($('undineTag')) {
+      $('undineTag').textContent = hasXschem ? 'xschem.render()' : 'Undine';
+      $('undineTag').className = hasXschem ? 'tag active' : 'tag';
+    }
+    if ($('undineNote')) {
+      $('undineNote').textContent = hasXschem
+        ? 'Undine xschem.render() プリミティブを決定論的 SVG で直接描画中（ドラッグで移動・ホイール／ボタンで拡大縮小可）。'
+        : 'Undine 読み取り専用サーバー（--readonly）が起動されると、ここから直接埋め込み／別タブ閲覧できます。';
+    }
   }
+  if ($('benchModeXschem')) $('benchModeXschem').setAttribute('aria-selected', String(benchMode === 'xschem'));
   if ($('benchModeSvg')) $('benchModeSvg').setAttribute('aria-selected', String(benchMode === 'svg'));
   if ($('benchModeIframe')) $('benchModeIframe').setAttribute('aria-selected', String(benchMode === 'iframe'));
   const box = $('schematicBox');
@@ -677,6 +905,7 @@ function renderUndine(data) {
   if (benchMode === 'iframe' && undine) {
     if (mountedUndineUrl !== undine.url) {
       mountedUndineUrl = undine.url;
+      mountedBenchKey = 'iframe:' + undine.url;
       box.replaceChildren();
       const bar = make('div', null, 'schematic-title');
       bar.append(make('span', 'Undine 読み取り専用 UI（埋め込み）'), make('span', undine.url));
@@ -688,10 +917,13 @@ function renderUndine(data) {
       frame.setAttribute('referrerpolicy', 'no-referrer');
       box.append(bar, frame);
     }
+  } else if (benchMode === 'xschem' && hasXschem) {
+    renderXschemSvg(data.xschem);
   } else {
     renderSchematicSvg(data.schematic);
   }
 }
+if ($('benchModeXschem')) $('benchModeXschem').onclick = () => { benchMode = 'xschem'; if (view) renderUndine(view); };
 if ($('benchModeSvg')) $('benchModeSvg').onclick = () => { benchMode = 'svg'; if (view) renderUndine(view); };
 if ($('benchModeIframe')) $('benchModeIframe').onclick = () => { benchMode = 'iframe'; if (view) renderUndine(view); };
 function renderGantt(data) {

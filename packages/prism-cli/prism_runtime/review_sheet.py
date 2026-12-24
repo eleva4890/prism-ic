@@ -11,6 +11,22 @@ from html import escape
 import json
 import re
 
+from .xschem_svg import normalize_xschem_render, render_xschem_svg, validate_xschem_doc
+
+__all__ = [
+    'compile_review_html',
+    'hg1_review_md',
+    'hg2_review_md',
+    'normalize_xschem_render',
+    'render_budget_breakdown_svg',
+    'render_dag_topology_svg',
+    'render_margin_heatmap_svg',
+    'render_schematic_svg',
+    'render_waveform_svg',
+    'render_xschem_svg',
+    'validate_xschem_doc',
+]
+
 
 def _esc(text: object) -> str:
     return escape(str(text), quote=True)

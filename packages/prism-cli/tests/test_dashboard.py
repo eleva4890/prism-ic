@@ -259,3 +259,49 @@ class DashboardTests(unittest.TestCase):
         ):
             filtered = project('undine', dict(base, undine_ui=bad_ui))
             self.assertNotIn('undine_ui', filtered)
+
+    def test_chip_progress_projects_validated_xschem_and_drops_malformed(self):
+        from prism_core.canonical import canonical
+        from prism_runtime.xschem_svg import normalize_xschem_render
+
+        raw_render = {
+            'bbox': [-100.5, -50.25, 220.0, 140.75],
+            'colors': ['#000000', '#6fcfd9', '#4f6f78', '#cfe3e7', '#8fd6b5', '#e9929a'],
+            'lines': [[4, -20.0, 0.0, 20.0, 0.0]],
+            'boxes': [[5, -2.5, -2.5, 2.5, 2.5, 1]],
+            'polys': [[4, 1, [0.0, 0.0, 10.0, 5.0, 0.0, 10.0]]],
+            'arcs': [[4, 10.0, 10.0, 15.0, 0.0, 180.0, 0], [4, 40.0, 10.0, 8.0, 0.0, 360.0, 1]],
+            'wires': [[0.0, 0.0, 100.0, 0.0, False, 'VOUT', 'w0'], [50.0, 0.0, 50.0, 60.0, False, '', 'w1']],
+            'texts': [{'s': 'MP_A <tag>', 'x': 12.5, 'y': -10.0, 'rot': 1, 'flip': 0, 'size': 10.4,
+                       'layer': 3, 'hc': True, 'vc': False, 'bold': True, 'italic': False}],
+            'insts': [{'id': 'MP_A'}],
+            'missing': [],
+        }
+        norm = normalize_xschem_render(raw_render, title='ldo_top.sch', scale=10)
+        canonical(norm)  # Must contain zero floats.
+
+        base = {
+            'schema': 'prism.chip-progress/v1',
+            'domain': 'undine',
+            'can_promote': False,
+            'can_tapeout': False,
+            'project': 'GF180MCU Hybrid LDO',
+            'profile': 'gf180-ldo/v1',
+            'commit_sha': 'a' * 40,
+            'work_nodes': ['W_analog', 'W_digital'],
+            'states': {'skeleton': 'Valid', 'hg1': 'frozen', 'freeze': 'frozen'},
+            'charts': [],
+            'xschem': norm,
+        }
+        view = project('undine', base)
+        self.assertEqual(view['xschem']['schema'], 'prism.xschem-svg/v1')
+        self.assertEqual(view['xschem']['inst_count'], 1)
+        self.assertEqual(len(view['xschem']['wires']), 2)
+
+        for bad_xschem in (
+            {'schema': 'prism.xschem-svg/v1', 'scale': 10, 'bbox': [0, 0, 10, 10], 'colors': ['javascript:x']},
+            {'schema': 'prism.xschem-svg/v1', 'scale': 10, 'bbox': [10, 0, 0, 10], 'colors': ['#ffffff']},
+            {'schema': 'wrong/v1', 'scale': 10, 'bbox': [0, 0, 10, 10], 'colors': ['#ffffff']},
+        ):
+            filtered = project('undine', dict(base, xschem=bad_xschem))
+            self.assertNotIn('xschem', filtered)
