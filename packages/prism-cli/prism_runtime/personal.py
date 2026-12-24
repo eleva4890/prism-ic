@@ -1,0 +1,278 @@
+"""Single-user Personal store. The PC and its owner are trusted, chip files are not."""
+import base64
+import fcntl
+import os
+import pwd
+import re
+import subprocess
+from contextlib import contextmanager
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep, time
+
+from prism_core import hg1
+from prism_core.attestation import (
+    REJECT_TAGS,
+    positive_id,
+    signature_challenge,
+    validate_decision,
+    validate_revocation,
+)
+from prism_core.canonical import canonical, commit_sha, digest, fields, hex_digest
+
+from .documents import load_json, read_file, safe_path
+from .git_snapshot import require_external
+from .github import require_origin
+
+NAMESPACE = 'prism-personal-hg1-v1'
+TRUSTFUL_NAMESPACE = 'prism-trustful-hg1-v1'
+YUBIKEY = hg1.YUBIKEY
+TRUSTFUL = hg1.TRUSTFUL
+LEGACY = 'prism.personal-owner/v1'
+KEYGEN = '/usr/bin/ssh-keygen'
+KEY_ENV = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}
+RP = hg1.RP
+LOCK_WAIT = 20.0
+
+
+def receipt_time(earliest, clock=None):
+    """Wait out a backwards second boundary. Never round a future instant into validity."""
+    clock = clock or time
+    now = int(clock())
+    if type(earliest) is int and earliest == now + 1:
+        deadline = monotonic() + 1.1
+        while now < earliest and monotonic() < deadline:
+            sleep(0.025)
+            now = int(clock())
+    return now
+
+
+def directory(root, repo_id):
+    if pwd.getpwuid(os.geteuid()).pw_name == 'prism-worker':
+        raise ValueError('the Pi controller cannot access Personal state')
+    folder = Path.home()/'.local/state/prism/personal-v1'/str(positive_id(repo_id))
+    require_external(root, folder)
+    require_external(root, Path('/tmp'))
+    return folder
+
+
+def store(path, value):
+    # A partial record fails closed. Never replace a previous vote or anchor.
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as stream:
+        stream.write(canonical(value))
+        stream.flush()
+        os.fsync(stream.fileno())
+    parent = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
+def register_owner(root, profile):
+    repo_id = positive_id(profile['repo_id'])
+    require_origin(root, profile['repo'], mode='undine')
+    folder = directory(root, repo_id)
+    if profile['schema'] == TRUSTFUL:
+        fields(profile, {'schema', 'repo', 'repo_id', 'approver'}, 'trustful enrollment')
+        if not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', profile['approver']):
+            raise ValueError('invalid trustful approver')
+        if folder.exists():
+            raise FileExistsError('existing Personal registration')
+    else:
+        check_yubikey(profile)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=False)
+    if profile['schema'] == TRUSTFUL:
+        # Only generate inside the newly claimed private folder. Never import a caller-supplied key.
+        proc = subprocess.run([KEYGEN, '-q', '-t', 'ed25519', '-N', '', '-C', 'PRISM-trustful', '-f', 'signer'],
+                              cwd=folder, env=KEY_ENV, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        if proc.returncode:
+            raise ValueError('trustful key generation failed')
+        public = ' '.join(read_file(safe_path(folder, 'signer.pub')).decode('ascii').split()[:2])
+        profile = dict(profile, public_key=public, fingerprint=_fingerprint(public))
+        check_trustful(profile)
+    store(folder/'owner.json', profile)
+    return {'status': 'registered', 'repo': profile['repo'], 'repo_id': repo_id, 'fingerprint': profile['fingerprint'],
+            'approval_mode': hg1.MODES[profile['schema']]}
+
+
+def check_yubikey(owner):
+    fields(owner, {'schema', 'repo', 'repo_id', 'approver', 'fingerprint', 'rp', 'credential', 'user_id'},
+           'Personal YubiKey owner')
+    identity = {key: owner[key] for key in ('rp', 'credential', 'user_id')}
+    if (owner['schema'] != YUBIKEY or owner['rp'] != RP
+            or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', owner['approver'])
+            or not re.fullmatch('[a-f0-9]{64}', owner['user_id'])
+            or not re.fullmatch('[a-f0-9]{2,8192}', owner['credential']) or len(owner['credential']) % 2
+            or owner['fingerprint'] != digest(identity)):
+        raise ValueError('invalid Personal YubiKey registration')
+
+
+@contextmanager
+def locked(root, repo_id):
+    folder = directory(root, repo_id)
+    if not folder.is_dir() or folder.stat().st_uid != os.geteuid() or folder.stat().st_mode & 0o077:
+        raise ValueError('expected a private Personal registration directory')
+    fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        deadline = monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if monotonic() >= deadline:
+                    raise ValueError('Personal ledger busy, timed out waiting for lock') from None
+                sleep(0.05)
+        if not os.path.samestat(os.fstat(fd), folder.lstat()):
+            raise ValueError('changed Personal registration during lock wait')
+        owner = load_json(safe_path(folder, 'owner.json'))
+        if positive_id(owner['repo_id']) != repo_id:
+            raise ValueError('wrong Personal registration')
+        if owner['schema'] == YUBIKEY:
+            check_yubikey(owner)
+        elif owner['schema'] == TRUSTFUL:
+            check_trustful(owner)
+        elif owner['schema'] == LEGACY:
+            fields(owner, {'schema', 'repo', 'repo_id', 'public_key', 'approver', 'fingerprint'}, 'Personal owner')
+            _signer(owner)
+        else:
+            raise ValueError('unknown Personal registration')
+        require_origin(root, owner['repo'], mode='undine')
+        yield folder, owner
+    finally:
+        os.close(fd)
+
+
+def check_trustful(owner):
+    fields(owner, {'schema', 'repo', 'repo_id', 'approver', 'fingerprint', 'public_key'},
+           'trustful registration')
+    if owner['schema'] != TRUSTFUL:
+        raise ValueError('trustful registration required')
+    _signer(owner)
+
+
+def _fingerprint(key):
+    if not isinstance(key, str) or not re.fullmatch('ssh-ed25519 [a-zA-Z0-9+/]{68}', key):
+        raise ValueError('invalid Ed25519 public key')
+    blob = base64.b64decode(key.split()[1], validate=True)
+    if not blob.startswith(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20'):
+        raise ValueError('invalid Ed25519 public key')
+    return 'SHA256:' + base64.b64encode(sha256(blob).digest()).decode().rstrip('=')
+
+
+def _signer(policy):
+    if policy.get('schema') not in (LEGACY, TRUSTFUL):
+        raise ValueError('not an Ed25519 Personal registration')
+    principal, key = policy['approver'], policy['public_key']
+    if not isinstance(principal, str) or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', principal):
+        raise ValueError('invalid HG1 signer')
+    if _fingerprint(key) != policy['fingerprint']:
+        raise ValueError('different Ed25519 public key fingerprint')
+    return principal, key
+
+
+def _signature(policy, payload, signature):
+    # Match only a single plain Ed25519 key and a literal principal (no signer patterns/options).
+    principal, key = _signer(policy)
+    namespace = TRUSTFUL_NAMESPACE if policy['schema'] == TRUSTFUL else NAMESPACE
+    if not 0 < len(signature) <= 4096 or not 0 < len(payload) <= 32768:
+        raise ValueError('invalid HG1 document size')
+    with TemporaryDirectory(prefix='prism-signature-', dir='/tmp') as scratch:
+        folder = Path(scratch)
+        (folder/'signers').write_text(f'{principal} namespaces="{namespace}" {key}\n', encoding='ascii')
+        (folder/'signature').write_bytes(signature)
+        proc = subprocess.run([KEYGEN, '-Y', 'verify', '-f', 'signers', '-I', principal,
+                               '-n', namespace, '-s', 'signature'], input=payload, cwd=folder, capture_output=True,
+                              env=KEY_ENV, timeout=10)
+    if proc.returncode:
+        raise ValueError('invalid human HG1 signature')
+
+
+def signed_ballot(owner, bundle):
+    if owner['schema'] == YUBIKEY:
+        from .webauthn import verify
+        check_yubikey(owner)
+        return verify(owner, bundle)
+    software = owner['schema'] == TRUSTFUL
+    if software:
+        check_trustful(owner)
+    fields(bundle, {'signed', 'signature', 'binding'} if software else {'signed', 'signature'}, 'Personal signed response')
+    vote, sig = bundle['signed'], bundle['signature']
+    if not isinstance(vote, dict) or not isinstance(sig, str) or not sig:
+        raise ValueError('invalid Personal signed response')
+    payload = signature_challenge(owner, vote, bundle['binding']) if software else canonical(vote)
+    _signature(owner, payload, sig.encode('ascii'))
+    return vote
+
+
+def check_owner(owner, vote):
+    if vote.get('decision') not in ('Approve', 'Reject') or not isinstance(vote.get('subject'), dict):
+        raise ValueError('expected a Personal Approve or Reject decision')
+    subject = vote['subject']
+    ci = subject['ci']
+    if (subject['fingerprint'] != owner['fingerprint'] or subject['approver'] != owner['approver']
+            or ci['repository'] != owner['repo'] or positive_id(ci['repository_id']) != owner['repo_id']):
+        raise ValueError('wrong Personal signer or project')
+    return commit_sha(ci['base_sha'])
+
+
+def original_vote(vote):
+    return {**vote, **(dict.fromkeys(REJECT_TAGS, '') if vote['decision'] == 'Reject' else {})}
+
+
+def history(folder, owner, *, candidate=None):
+    """Verify every available local record. The Gatekeeper owns the ledger and its retention."""
+    prior = None
+    seen: set[str] = set()
+    last = None
+    records = []
+    for i, path in enumerate(sorted(folder.glob('event-*.json')), start=1):
+        if path != safe_path(folder, f'event-{i:08d}.json'):
+            raise ValueError('Personal sequence gap')
+        records.append(load_json(path))
+    if candidate is not None:
+        records.append(candidate)
+    for i, last in enumerate(records, start=1):
+        fields(last, {'response', 'recorded_at', 'checkpoint'}, 'Personal record')
+        vote = signed_ballot(owner, last['response'])
+        recorded = last['recorded_at']
+        if type(recorded) is not int or not 0 < recorded <= receipt_time(recorded):
+            raise ValueError('invalid receipt time')
+        if vote['decision'] == 'Revoke':
+            validate_revocation(vote, prior, recorded)
+            if last['checkpoint'] is not None:
+                raise ValueError('unexpected checkpoint for revocation')
+        else:
+            base = check_owner(owner, vote)
+            proof = last['checkpoint']
+            if owner['schema'] in hg1.MODES and proof is None:
+                raise ValueError('missing foreground checkpoint')
+            if proof is not None:
+                fields(proof, {'journal_sha256', 'vote'}, 'Personal checkpoint')
+                hex_digest(proof['journal_sha256'], 'checkpoint journal')
+                if canonical(proof['vote']) != canonical(original_vote(vote)):
+                    raise ValueError('changed checkpoint')
+            validate_decision(vote['subject'], vote, recorded if proof else vote['issued_at'],
+                              sequence=i, previous=digest(prior) if prior else None)
+            if base in seen or (prior and prior['decision'] == 'Approve') or vote['issued_at'] > recorded:
+                raise ValueError('duplicate decision or changed checkpoint')
+            seen.add(base)
+        prior = vote
+    phase = hg1.replay(owner, records) if owner['schema'] in hg1.MODES else None
+    return last, seen, phase
+
+
+def append(folder, owner, response, now, checkpoint):
+    """Validate under the caller's exclusive lock before committing one signed receipt."""
+    if owner['schema'] not in hg1.MODES:
+        raise ValueError('read-only HG1 registration')
+    row = {'response': response, 'recorded_at': now, 'checkpoint': checkpoint}
+    _, _, phase = history(folder, owner, candidate=row)
+    vote = response['signed']
+    dispatch = receipt_time(now)
+    if dispatch < now or not hg1.timely(vote['issued_at'], dispatch):
+        raise ValueError('invalid commit time or expired HG1 decision')
+    store(folder/f"event-{vote['sequence']:08d}.json", row)
+    return phase

@@ -1,0 +1,20 @@
+#!/bin/bash
+# Only the rehearsal appliance installs these hooks. No secrets or GitHub checkout.
+set -euo pipefail
+umask 077
+[[ $(id -u) = 1100 && ! -w /opt/prism && ! -e /qualification/chip.bundle ]]
+base=/opt/prism/bank
+[[ ! -w $base/input && ! -w $base/engine.sha && ! -w $base/venv ]]
+case ${0##*/} in
+  prism-bank)
+    [[ $1 = offline && ! -e /dev/vde && $(ls /sys/class/net) = lo ]]
+    mkdir actions
+    (cd actions && tar -xzf /run/eda/runner.tar.gz --no-same-owner && ./bin/Runner.Listener --version)
+    mode=offline ;;
+  bank-start.sh|bank-complete.sh)
+    [[ $RUNNER_TEMP = /home/runner/actions/_work/_temp && -b /dev/vde ]]
+    [[ $(findmnt -n -o FSTYPE -T "$RUNNER_TEMP") = tmpfs ]]
+    mode=${0##*/} ;;
+  *) exit 2 ;;
+esac
+exec "$base/venv/bin/python" -IB /usr/local/lib/bank_guest.py "$mode"

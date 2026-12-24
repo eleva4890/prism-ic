@@ -1,0 +1,27 @@
+#!/bin/bash
+# Read-only VM hook. The sole chip identity and run selector come from the operator, not the checkout.
+set -euo pipefail
+umask 077
+selector=$(grep -oE 'prism_stage0=[^ ]+' /proc/cmdline)
+[[ $selector =~ ^prism_stage0=([1-9][0-9]*):([1-9][0-9]*):([0-9a-f]{40}):(hg1|work):([0-9a-f]{40})$ ]]
+run=${BASH_REMATCH[1]} pr=${BASH_REMATCH[2]} merge=${BASH_REMATCH[3]}
+gate=${BASH_REMATCH[4]} base=${BASH_REMATCH[5]}
+[[ $(id -u) = 1100 && ! -w /opt/prism && ! -e /qualification/chip.bundle ]]
+[[ $GITHUB_ACTIONS = true && $GITHUB_EVENT_NAME = pull_request && $GITHUB_REPOSITORY = eleva4890/prism-stage0-dac4 ]]
+[[ $GITHUB_REPOSITORY_ID = 1504426213 && $GITHUB_ACTOR = eleva4890 && $GITHUB_RUN_ATTEMPT = 1 ]]
+[[ $GITHUB_RUN_ID = "$run" && $GITHUB_REF = refs/pull/"$pr"/merge && $GITHUB_SHA = "$merge" ]]
+[[ $GITHUB_BASE_REF = main && $GITHUB_HEAD_REF = prism/"$gate"-1-"$base" ]]
+[[ $RUNNER_NAME = prism-stage0-"$run" && $RUNNER_TEMP = /home/runner/actions/_work/_temp ]]
+[[ $(findmnt -n -o FSTYPE -T "$RUNNER_TEMP") = tmpfs ]]
+free=$(df -BM --output=avail "$RUNNER_TEMP" | tail -1 | tr -cd '0-9')
+[[ $free =~ ^[0-9]+$ && $free -ge 512 ]]
+case ${0##*/} in
+  prism-start.sh) [[ ! -e $HOME/started && ! -e $RUNNER_TEMP/prism-eda ]]; echo "$run" > "$HOME/started" ;;
+  prism-complete.sh)
+    [[ $(<"$HOME/started") = "$run" ]]
+    manifest=$RUNNER_TEMP/prism-eda/evidence/ReviewManifest.json
+    [[ -s $manifest && ! -L $manifest ]]
+    value=$(sha256sum "$manifest")
+    printf '%s %s %s\n' "$run" "${value%% *}" "$free" > "$HOME/chip-result" ;;
+  *) exit 2 ;;
+esac

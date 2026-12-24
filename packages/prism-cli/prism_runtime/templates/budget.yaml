@@ -1,0 +1,13 @@
+schema: prism.budget/v1
+epoch: 1
+rules: {area_um2: Sum, i_tx_ua: Sum, power_uw: Sum, noise_uv: RSS}
+# Independent, synthetic RMS noise contributions. No correlated noise model.
+total: {area_um2: 1800, i_tx_ua: 150, power_uw: 180, noise_uv: 60}
+allocations:
+  W_frontend: {area_um2: 900, i_tx_ua: 85, power_uw: 100, noise_uv: 36}
+  W_qualifier: {area_um2: 800, i_tx_ua: 65, power_uw: 80, noise_uv: 48}
+estimates:
+  W_frontend: {area_um2: 750, i_tx_ua: 70, power_uw: 85, noise_uv: 32}
+  W_qualifier: {area_um2: 650, i_tx_ua: 60, power_uw: 72, noise_uv: 40}
+max_eco_per_pair: 2
+eco_history: []

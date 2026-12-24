@@ -1,0 +1,116 @@
+name: PRISM engine regression
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  hg1-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Build Lean and compare the HG1, HG2, budget and DAG proofs with Core
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/lean.tar.zst"
+          curl --fail --location --silent --show-error --retry 3 -o "$archive" \
+            https://github.com/leanprover/lean4/releases/download/v4.14.0/lean-4.14.0-linux.tar.zst
+          echo "320f18e7d58271d95fced740522b5a5ed41b85b2af5bf0e8ab9a8dbc380e450a  $archive" | sha256sum -c -
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/lean-4.14.0-linux/bin:$PATH"
+          for package in hg1 hg2 budget dag; do
+            /usr/bin/python3.12 -I -B "formal/$package/check.py" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+  e2e-a:
+    needs: hg1-proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: M9 A with disposable credentials and offline service fixtures
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-cryptography
+          /usr/bin/python3.12 -I -B tools/yubikey/prepare.py --hg1
+          /usr/bin/python3.12 -I -m venv --system-site-packages "$RUNNER_TEMP/verifier"
+          py="$RUNNER_TEMP/verifier/bin/python"
+          "$py" -I -m pip --isolated install --no-index --no-deps .artifacts/yubikey/wheels/*.whl
+          "$py" -IB tools/yubikey/e2e.py "$RUNNER_TEMP/m9"
+      - name: Retain only the test journal
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m9-a-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/m9/run.json
+          if-no-files-found: error
+          retention-days: 14
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.3'
+      - name: Install locked development dependencies
+        run: |
+          /usr/bin/python3.12 -I -m venv "$RUNNER_TEMP/toolchain"
+          printf '%s\n' 'uv==0.10.12 --hash=sha256:101481a1f48db6becf219914a591a588c0b3bfd05bef90768a5d04972bd6455e' > "$RUNNER_TEMP/uv.txt"
+          "$RUNNER_TEMP/toolchain/bin/python" -I -m pip --isolated install --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/uv.txt"
+          echo "$RUNNER_TEMP/toolchain/bin" >> "$GITHUB_PATH"
+          npm ci --prefix ci/pi --ignore-scripts --no-audit --no-fund
+          npm ci --prefix packages/pi-extension --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - name: Static analysis with verified development tools
+        run: |
+          set -euo pipefail
+          python3 -I -m pip --isolated install --no-deps --only-binary=:all: --require-hashes -r ci/static-requirements.txt
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz -o actionlint.tar.gz
+          echo '023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  actionlint.tar.gz' | sha256sum -c -
+          tar xzf actionlint.tar.gz -C toolchain/bin actionlint
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends acl python3-cryptography
+          apt-get download shellcheck=0.9.0-1
+          echo 'eadf78f4dfcb1a271f47a9be5e38d124dffe9d4fea74956fab34e8c3e322a854  shellcheck_0.9.0-1_amd64.deb' | sha256sum -c -
+          dpkg-deb -x shellcheck_0.9.0-1_amd64.deb check
+          cd "$GITHUB_WORKSPACE"
+          PATH="$RUNNER_TEMP/check/usr/bin:$PATH" bash tools/check-static.sh
+      - name: Python including contracts, PR replay and documentation
+        working-directory: packages/prism-cli
+        run: |
+          uv sync --locked --python /usr/bin/python3.12
+          .venv/bin/python -m unittest discover -s tests -v
+          .venv/bin/python -m unittest discover -s ../../ci/undine -v
+      - name: Separate Linux identities and real kernel peer credentials
+        run: |
+          sudo useradd --system --no-create-home prism-worker
+          sudo useradd --system --no-create-home prism-gate
+          sudo packages/prism-cli/.venv/bin/python -I -B ci/uid_handoff.py
+      - name: YubiKey verifier with disposable test credentials
+        run: |
+          /usr/bin/python3.12 -I -B tools/yubikey/prepare.py --hg1
+          /usr/bin/python3.12 -I -m venv --system-site-packages "$RUNNER_TEMP/verifier"
+          py="$RUNNER_TEMP/verifier/bin/python"
+          "$py" -I -m pip --isolated install --no-index --no-deps .artifacts/yubikey/wheels/*.whl
+          for suite in test_probe test_hg1 test_hg2_ceremony test_hg2_display test_acceptance; do
+            "$py" -I -B "tools/yubikey/$suite.py" -v
+          done
+      - name: Pi unit, type and real host tests with simulated agents
+        working-directory: packages/pi-extension
+        env:
+          PI_OFFLINE: '1'
+          npm_config_offline: 'true'
+        run: |
+          export PI_NODE_MODULES="$GITHUB_WORKSPACE/ci/pi/node_modules"
+          export PATH="$GITHUB_WORKSPACE/packages/prism-cli/.venv/bin:$PATH"
+          export PRISM_CLI="$GITHUB_WORKSPACE/packages/prism-cli/.venv/bin/prism"
+          bash -n start.sh
+          npm test
+          npm run typecheck -- --baseUrl "$PI_NODE_MODULES"
+          node tests/host.mjs

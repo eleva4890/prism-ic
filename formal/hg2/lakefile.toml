@@ -1,0 +1,10 @@
+name = "prism_hg2"
+version = "0.1.0"
+defaultTargets = ["HG2", "hg2"]
+
+[[lean_lib]]
+name = "HG2"
+
+[[lean_exe]]
+name = "hg2"
+root = "Main"

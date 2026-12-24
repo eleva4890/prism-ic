@@ -1,0 +1,115 @@
+"""Check the source guides against public interfaces without running their examples."""
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+import tomllib
+import unittest
+
+from prism_runtime.cli import main
+from prism_runtime.release import render_workflow
+from prism_runtime.scaffold import MODELS, WORKFLOW, WRAPPERS, initialize
+
+CLI = Path(__file__).resolve().parents[1]
+ROOT = CLI.parents[1]
+PI = CLI.parent / 'pi-extension'
+
+
+def guides():
+    # Only first-party guides. Role Markdown is executable prompt content, not documentation.
+    for pattern in ('*.md', 'docs/**/*.md', 'packages/*/README*.md',
+                    'packages/prism-cli/adapters/**/*.md', 'packages/prism-cli/examples/**/*.md'):
+        yield from ROOT.glob(pattern)
+
+
+class DocumentationTests(unittest.TestCase):
+    def test_guide_links_and_bash_syntax(self):
+        pages = {p: p.read_text(encoding='utf-8') for p in guides()}
+        visited = set()
+        pending = [ROOT / 'README.md']
+        while pending:
+            page = pending.pop()
+            if page in visited:
+                continue
+            visited.add(page)
+            text = pages[page]
+            with self.subTest(page=page.relative_to(ROOT)):
+                self.assertEqual(text.count('```') % 2, 0, 'unclosed fence')
+                for script in re.findall(r'^```bash\n(.*?)^```$', text, re.M | re.S):
+                    proc = subprocess.run(['bash', '--noprofile', '--norc', '-n'], input=script,
+                                          capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'})
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                for link in re.findall(r'\]\(([^)\s]+)\)', text):
+                    if '://' in link:
+                        continue
+                    path, _, anchor = link.partition('#')
+                    target = (page.parent / path).resolve() if path else page
+                    self.assertTrue(target.is_relative_to(ROOT) and target.exists(), link)
+                    if target in pages:
+                        pending.append(target)
+                    if anchor:
+                        titles = re.findall(r'^#+ (.+)$', pages[target], re.M)
+                        self.assertIn(anchor, [t.lower().replace(' ', '-') for t in titles], link)
+        self.assertEqual(visited, set(pages), 'unreachable guide')
+
+    def test_maintenance_map_covers_test_files(self):
+        guide = (ROOT / 'CONTRIBUTING.md').read_text(encoding='utf-8')
+        table = '\n'.join(line for line in guide.splitlines() if line.startswith('| '))
+        listed = set(re.findall(r'`(test_\w+\.py|[\w.-]+\.mjs)`', table))
+        tests = {p.name for p in (CLI / 'tests').glob('test_*.py')}
+        tests.update(p.name for p in (PI / 'tests').glob('*.mjs'))
+        self.assertEqual(listed, tests)
+
+    def test_cli_index_covers_actual_commands_once(self):
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as stop:
+            main(['--help'])
+        self.assertEqual(stop.exception.code, 0)
+        choices = re.search(r'\{([a-z0-9,-]+)\}', output.getvalue())
+        self.assertIsNotNone(choices, 'expected subcommand choices in prism --help')
+        commands = choices[1].split(',')
+        for filename, heading in (('README.md', '## Command Reference'),
+                                  ('README.ja.md', '## コマンド早見表')):
+            guide = (CLI / filename).read_text(encoding='utf-8')
+            index = guide.split(heading, 1)[1].split('\n## ', 1)[0]
+            self.assertCountEqual(re.findall(r'^\| `([a-z0-9-]+)` \|', index, re.M), commands)
+
+    def test_pi_table_maps_generated_wrappers_to_registered_names(self):
+        guide = (PI / 'README.md').read_text(encoding='utf-8')
+        rows = re.findall(r'^\| `workflows/([\w-]+)\.js` \| `(\w+)` \|', guide, re.M)
+        self.assertCountEqual(rows, WRAPPERS.items())
+
+    def test_runbook_tracks_release_and_scaffold(self):
+        book = (ROOT / 'BOOTSTRAP.md').read_text(encoding='utf-8')
+        self.assertIn(len(book.splitlines()), range(80, 101))
+        project = tomllib.loads((CLI / 'pyproject.toml').read_text())['project']
+        self.assertIn(project['version'], book.splitlines()[0])
+        pins = re.findall(r'^export PRISM_(ENGINE|CI)_SHA=([a-f0-9]{40})$', book, re.M)
+        self.assertCountEqual([key for key, _ in pins], ['ENGINE', 'CI'])
+        engine, ci = dict(pins)['ENGINE'], dict(pins)['CI']
+        self.assertNotEqual(engine, ci)
+        self.assertEqual((ROOT / WORKFLOW).read_bytes(), render_workflow(engine))
+        from prism_core.hg2_ci import CALLER
+        from prism_runtime.hg2_rehearsal import workflow
+        self.assertEqual((ROOT / CALLER).read_bytes(), workflow(engine))
+        package = json.loads((PI / 'package.json').read_bytes())
+        self.assertIn('Python ' + project['requires-python'].removeprefix('>=') + '+', book)
+        self.assertIn('Node ' + package['engines']['node'].removeprefix('>=') + '+', book)
+        self.assertIn('Pi ' + package['peerDependencies']['@earendil-works/pi-coding-agent'], book)
+        for model in set(MODELS.values()):
+            self.assertIn(f'`{model}`', book)
+        with TemporaryDirectory() as folder:
+            initial = initialize(Path(folder) / 'chip', 'mock', ci, MODELS)
+        self.assertRegex(book, rf'ls-files .* -eq {initial["files"]}\b')
+        from prism_runtime.undine_phase0 import inputs, PROFILES, MODELS as native_models
+        from prism_runtime.scaffold import generated
+        for bench in PROFILES:
+            count = len(inputs(bench)) + 2 + len(generated({'schema': 'prism.project/v1', 'mode': 'undine',
+                                                           'ci_sha': ci, 'models': native_models}))
+            self.assertRegex(book, rf'ls-files .* -eq {count}\b')
+        self.assertIn('--spec', book)
+        for model in native_models.values():
+            self.assertIn(f'`{model}`', book)

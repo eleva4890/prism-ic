@@ -1,0 +1,32 @@
+import HG1
+
+#print axioms HG1.table_refines
+#print axioms HG1.product_step
+#print axioms HG1.product_traces
+#print axioms HG1.initial_safe
+#print axioms HG1.approval_record
+#print axioms HG1.append_order
+#print axioms HG1.preserve
+#print axioms HG1.reachable
+#print axioms HG1.work_requires_approval
+#print axioms HG1.freeze_requires_approval
+#print axioms HG1.no_replay
+#print axioms HG1.retained
+#print axioms HG1.nonce_spent
+#print axioms HG1.log_grows
+#print axioms HG1.stale_work
+#print axioms HG1.revoked_never_resumes
+#print axioms HG1.race
+#print axioms HG1.revoke_clears
+#print axioms HG1.non_authority
+#print axioms HG1.worker_inert
+#print axioms HG1.parallel_workers_inert
+#print axioms HG1.revoked_job_blocked
+#print axioms HG1.normal_path
+#print axioms HG1.rebuild_step
+#print axioms HG1.ledger_rebuilds
+#print axioms HG1.ledger_decides
+#print axioms HG1.unrecorded_reset_revives
+#print axioms HG1.approval_matches_mode
+#print axioms HG1.wrong_signer_denied
+#print axioms HG1.trustful_path

@@ -1,0 +1,98 @@
+#!/bin/bash
+# PID 1 in a disposable x86_64 guest. No login shell or host mounts.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
+stop() {
+  trap - EXIT
+  echo "PRISM_GUEST_EXIT=$1"
+  /usr/bin/busybox poweroff -f || /bin/busybox poweroff -f
+  exit 1
+}
+trap 'stop "$?"' EXIT
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+[[ $(findmnt -n -o FSTYPE /dev) = devtmpfs ]]
+ln -s /proc/self/fd /dev/fd
+ln -s /proc/self/fd/0 /dev/stdin
+ln -s /proc/self/fd/1 /dev/stdout
+ln -s /proc/self/fd/2 /dev/stderr
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o nodev,nosuid,mode=1777 tmpfs /dev/shm
+mount -t tmpfs -o nodev,nosuid tmpfs /run
+mount -t tmpfs -o nodev,nosuid,mode=1777 tmpfs /tmp
+mount -t tmpfs -o nodev,nosuid,mode=0700,uid=1100,gid=1100 tmpfs /home/runner
+app=
+if grep -qw prism_hg2 /proc/cmdline; then app=hg2; fi
+if grep -qw prism_bank /proc/cmdline; then
+  [[ -z $app ]]
+  app=bank
+fi
+if [[ -n $app ]]; then
+  ! grep -q 'prism_stage0=' /proc/cmdline || exit 1
+  [[ ! -e /dev/vdf && ! -e /qualification/chip.bundle ]]
+  mkdir /run/eda
+  mount -t squashfs -o ro,nodev,nosuid /dev/vdb /run/eda
+  mount -t squashfs -o ro,nodev,nosuid /dev/vdc /opt/prism
+  mount --bind /run/eda/undine /opt/prism/undine
+  mount --bind /run/eda/pdk /opt/prism/pdk
+  mount -t squashfs -o ro,nodev,nosuid,noexec /dev/vdd "/opt/prism/$app/input"
+else
+  mount -t squashfs -o ro,nodev,nosuid /dev/vdb /opt/prism
+fi
+[[ ! -e /dev/kvm && ! -e /var/run/docker.sock ]]
+paths=(/ /opt/prism)
+if [[ -n $app ]]; then
+  paths+=(/run/eda /opt/prism/undine /opt/prism/pdk "/opt/prism/$app/input")
+  config=/dev/vde
+  mode=$app
+elif grep -q 'prism_stage0=' /proc/cmdline; then
+  grep -qw prism_egress /proc/cmdline
+  [[ ! -e /dev/vdd && ! -e /qualification/chip.bundle ]]
+  config=/dev/vdc
+  mode=chip
+else
+  mount -t squashfs -o ro,nodev,nosuid /dev/vdc /qualification
+  paths+=(/qualification)
+  config=/dev/vdd
+  mode=jit
+fi
+for path in "${paths[@]}"; do
+  [[ $(findmnt -n -o OPTIONS "$path") = ro,* ]]
+done
+cd /home/runner
+# Only the fixed operator script runs as PID 1. No repository code runs as root.
+run=(setpriv --reuid=1100 --regid=1100 --clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all
+     env -i HOME=/home/runner USER=runner PATH=/usr/bin:/bin LC_ALL=C.UTF-8 /bin/bash)
+if grep -qw prism_egress /proc/cmdline; then
+  proxy=$(grep -oE 'prism_proxy=[0-9.]+' /proc/cmdline)
+  proxy=${proxy#*=}
+  [[ $proxy =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+  modprobe nf_tables
+  nft -f - <<RULES
+table inet prism {
+  chain output {
+    type filter hook output priority 0; policy drop;
+    oifname "lo" accept
+    oifname "eth0" ip daddr $proxy tcp dport 3128 accept
+  }
+}
+RULES
+  ip link set lo up
+  ip link set eth0 up
+  ip addr add 10.0.2.15/24 dev eth0
+  ip route add "$proxy/32" via 10.0.2.2 dev eth0
+  [[ -z $(ip route show default) ]]
+  if [[ -b $config ]]; then
+    chmod 600 "$config"
+    "${run[@]}" /usr/local/lib/prism-network "$mode" "$proxy" <"$config"
+  else
+    "${run[@]}" /usr/local/lib/prism-network network-check "$proxy"
+  fi
+elif [[ $mode = hg2 || $mode = bank ]]; then
+  [[ ! -e /dev/vde && $(ls /sys/class/net) = lo ]]
+  "${run[@]}" "/usr/local/lib/prism-$mode" offline
+else
+  [[ ! -e /dev/vdd && $(ls /sys/class/net) = lo ]]
+  "${run[@]}" /usr/local/lib/prism-check offline
+fi

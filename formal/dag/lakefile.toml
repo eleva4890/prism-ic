@@ -1,0 +1,10 @@
+name = "prism_dag"
+version = "0.1.0"
+defaultTargets = ["Dag", "dag"]
+
+[[lean_lib]]
+name = "Dag"
+
+[[lean_exe]]
+name = "dag"
+root = "Main"

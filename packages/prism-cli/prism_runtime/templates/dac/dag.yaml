@@ -1,0 +1,25 @@
+schema: prism.dag/v1
+nodes:
+  - {id: C_if, kind: Contract, ports: [spec]}
+  - {id: C_budget, kind: Contract, ports: [W_dac, total]}
+  - {id: C_floorplan, kind: Contract, ports: [regions]}
+  - {id: G1_walking_skeleton, kind: Integration, ports: [status]}
+  - id: W_dac
+    kind: Work
+    level: L3
+    ports: [budget, voltage]
+    write_scope: [workspace/cells/W_dac/design.json]
+  - {id: A_budget_check, kind: Check, ports: []}
+  - {id: I_dac, kind: Integration, ports: [status]}
+edges:
+  - {kind: bind, from: C_if, port: spec, to: G1_walking_skeleton}
+  - {kind: bind, from: C_floorplan, port: regions, to: G1_walking_skeleton}
+  - {kind: bind, from: C_budget, port: total, to: G1_walking_skeleton}
+  - {kind: unlock, from: G1_walking_skeleton, requires: Frozen, to: W_dac}
+  - {kind: bind, from: C_if, port: spec, to: W_dac}
+  - {kind: bind, from: C_floorplan, port: regions, to: W_dac}
+  - {kind: bind, from: C_budget, port: W_dac, to: W_dac}
+  - {kind: bind, from: C_budget, port: total, to: A_budget_check}
+  - {kind: bind, from: W_dac, port: budget, to: A_budget_check}
+  - {kind: bind, from: W_dac, port: voltage, to: I_dac}
+  - {kind: unlock, from: A_budget_check, requires: Pass, to: I_dac}

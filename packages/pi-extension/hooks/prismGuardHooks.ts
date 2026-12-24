@@ -1,0 +1,52 @@
+import type { WorkflowExtension } from 'pi-extensible-workflows/types';
+
+export const roles = new Set(['prism-architect', 'prism-builder', 'prism-reviewer']);
+const modes = {
+  plan_charter: ['prism-architect', 'Define distinct topology classes, trade-off anchors and quantitative pruning.'],
+  edv_distill: ['prism-architect', 'Use only provided evidence to propose scoped deltas. Do not verify them.'],
+  edv_verify: ['prism-reviewer', 'Apply the four EDV veto tests to each delta. No rewriting.'],
+  hg1_audit: ['prism-reviewer', 'Challenge L1 connectivity, frozen boundaries, initial budgets and watchlist.'],
+  hg2_audit: ['prism-reviewer', 'Audit measured L3 closure, ratchet, residual risks and waivers.'],
+} as const;
+
+export const prismGuardHooks: Pick<WorkflowExtension, 'agentPreparationHooks' | 'agentSetupHooks'> = {
+  agentPreparationHooks: {
+    prismGuard: {
+      priority: 20,
+      optionsSchema: { type: 'object', properties: { prismMode: { type: 'string', enum: Object.keys(modes) } }, additionalProperties: true },
+      prepare(config, context) {
+        const { role, prismMode } = context.options;
+        if (typeof role !== 'string' || !roles.has(role)) {
+          if (prismMode !== undefined || (typeof role === 'string' && role.startsWith('prism-'))) {
+            throw new Error('Unknown PRISM role');
+          }
+          return;
+        }
+        if (!context.projectTrusted) throw new Error('PRISM requires a trusted launch project');
+        const model = context.defaults.modelAliases[role];
+        if (!model) throw new Error(`Missing model alias: ${role}`);
+        config.model = model;
+        config.skills.push('!*');
+        config.extensions.push('!*');
+        config.contextFiles = [];
+        if (prismMode !== undefined) {
+          if (typeof prismMode !== 'string' || !Object.hasOwn(modes, prismMode)) throw new Error('Unknown prismMode');
+          const [owner, instruction] = modes[prismMode as keyof typeof modes];
+          if (owner !== role) throw new Error('Wrong role for prismMode');
+          config.systemPromptAppend += `\n${instruction}`;
+        }
+      },
+    },
+  },
+  agentSetupHooks: {
+    prismGuard: {
+      priority: 10,
+      setup({ options, sessionInput }) {
+        if (typeof options.role !== 'string' || !roles.has(options.role)) return;
+        // The host supplies resultTool separately. A tool name cannot confer its authority.
+        sessionInput.tools = [];
+        if (sessionInput.customTools) sessionInput.customTools = [];
+      },
+    },
+  },
+};

@@ -1,0 +1,54 @@
+{
+  "format": 1,
+  "libraries": {},
+  "osdi_sha256": {
+    "cap_cmomf.osdi": "40e80ecac6aa6fbe0e383846928cc285d990f0ee05fc9f434c2afc5833916429",
+    "cap_cmomi.osdi": "9d283f97df8fce9fd7e5a9b63ecedf0b7a5bc4dfd74d1a22eb7708adddfbed8d",
+    "mosvar.osdi": "a65c21b0635006e69ab24bc9d34c28ed67881b813cc949e492d3b9bb7f8276d9",
+    "psp103.osdi": "608eb00a1efa629bf3da66bb4601c19fb539c83928ef1dace18b8fb203433d5a",
+    "psp103_nqs.osdi": "6c62cf402be1bd56ab3c198328c17023a4304dad239199042e4fe8bc6fe40fc7",
+    "r3_cmc.osdi": "9b41facf3c49d2266e542406547ed00677304f09c1dd281f3bf90414ee053828"
+  },
+  "pdk": "ihp-sg13g2@e73adb404573",
+  "pdk_pin": {
+    "commit": "e73adb4045731ddec21634146d536380057f6a26",
+    "family": "ihp-sg13",
+    "id": "ihp-sg13g2@e73adb404573",
+    "libraries": [
+      "sg13g2_io",
+      "sg13g2_pr",
+      "sg13g2_sram",
+      "sg13g2_stdcell"
+    ],
+    "source": "ciel static-web:https://fossi-foundation.github.io/ciel-releases",
+    "tree": {
+      "libs.doc": "sha256:d8589ea71e9b6f0cf2cd57b149fee6e0fcceab267a5648a5976ec2ed5c335e08",
+      "libs.qa": "sha256:9a83ec9a27f9e23a50d0494a632cace4e651a6ab135c405dec211f3494233b2b",
+      "libs.ref/sg13g2_io": "sha256:d90525759f4a1356dc385e4300ada4302748962ee1e13cec05a02965a79fe963",
+      "libs.ref/sg13g2_pr": "sha256:805bc2545ef6343c0054067d9064a916ccb0913e2710c955715b958a983219a5",
+      "libs.ref/sg13g2_sram": "sha256:75a129ee342d1da156eaa20407d4a3f9d24a1645ba825e4380437df2abc54436",
+      "libs.ref/sg13g2_stdcell": "sha256:2a354226a5adc36f21a4f66a6d56e087ac40dba0cf3ee583a29da1647961129a",
+      "libs.tech": "sha256:82ff7ff36a1638c85b20dc616612674e2c6c3d440dd473631fab1f2a357af853"
+    },
+    "variant": "ihp-sg13g2"
+  },
+  "tools": {
+    "iverilog": "Icarus Verilog version 12.0 (stable) ()",
+    "klayout": "KLayout 0.28.16",
+    "magic": "8.3.678",
+    "netgen": "Netgen 1.5.272",
+    "ngspice": "ngspice-47 : Circuit level simulation program",
+    "vvp": "Icarus Verilog runtime version 12.0 (stable) ()",
+    "xschem": "XSCHEM V3.4.5",
+    "yosys": "Yosys 0.33 (git sha1 2584903a060)"
+  },
+  "tools_sha256": {
+    "iverilog": "a6071e4b4a68feafca0c8ee0e6aa275eee9a43a108c62801cfd1eca6eab6d8a3",
+    "ngspice": "7c59f23b3346070288b071c72c2a4bf2261a926797b7e37e27876ff31c2fc630",
+    "vvp": "a10bd7d4a0850308ac8c2c98115b6a3084f9be978307610f2a521190c28f4023",
+    "yosys": "88c0a12bb814a1a8716b1ae10b482e35d3005ed558e1f5f626b3dc983ea3abd0",
+    "yosys-abc": "001a99fb8648794076dd238e42f3bd8c5112a4b8bd89660883325a7e0d006043"
+  },
+  "undine_commit": "63adcbc2c5d018c87fb9de7162d0418077b10cb3",
+  "undine_sha256": "ae6d02cd2d7da591f7182a40e99f5fec47843bcbfdb5bc1cc018223252652b0e"
+}

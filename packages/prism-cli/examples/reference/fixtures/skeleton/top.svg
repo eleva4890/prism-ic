@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="320" viewBox="0 0 980 320" role="img" aria-label="WalkingSkeleton L1 one-way signal flow">
+  <rect width="980" height="320" fill="#f6f8fa"/>
+  <defs><marker id="tip" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#18445a"/></marker></defs>
+  <g font-family="sans-serif" fill="#183242" text-anchor="middle" font-size="16">
+    <text x="490" y="39" font-size="22">WalkingSkeleton · L1 / one-way sampled model</text>
+    <rect x="96" y="90" width="220" height="140" rx="8" fill="#b8e9e3"/>
+    <rect x="382" y="90" width="216" height="140" rx="8" fill="#ffe8ab"/>
+    <rect x="664" y="90" width="220" height="140" rx="8" fill="#c2dbff"/>
+    <text x="206" y="75">AVDD</text><text x="774" y="75">DVDD</text>
+    <text x="206" y="125" font-weight="bold">frontend</text><text x="206" y="166">Gm = 1 mS · C = 1 nF</text><text x="206" y="201">τ = 1 µs</text>
+    <text x="490" y="125" font-weight="bold">sampled_mv</text><text x="490" y="166">Ideal 10-bit sampler</text><text x="490" y="201">1 mV · 500 ns</text>
+    <text x="774" y="125" font-weight="bold">qualifier</text><text x="774" y="166">RTL · ≥ 750 mV</text><text x="774" y="201">2 consecutive highs</text>
+    <text x="48" y="147">IN</text><text x="348" y="147">OUT</text><text x="630" y="147">[9:0]</text><text x="932" y="147">READY</text>
+    <path d="M15 163H94 M316 163H380 M598 163H662 M884 163H966" fill="none" stroke="#18445a" stroke-width="2" marker-end="url(#tip)"/>
+    <text x="490" y="276">Domain labels are planning assumptions. No supply, ADC loading, CDC or parasitics simulated.</text>
+  </g>
+</svg>

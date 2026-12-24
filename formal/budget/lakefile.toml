@@ -1,0 +1,10 @@
+name = "prism_budget"
+version = "0.1.0"
+defaultTargets = ["Budget", "budget"]
+
+[[lean_lib]]
+name = "Budget"
+
+[[lean_exe]]
+name = "budget"
+root = "Main"

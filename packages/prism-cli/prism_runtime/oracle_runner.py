@@ -1,0 +1,183 @@
+"""Isolated chip-agnostic Oracle executor bound strictly to HG1-frozen verify/ trees."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from prism_core.canonical import commit_sha, digest, hex_digest
+from prism_core.dag import compile_dag
+from prism_core.plan import PLAN_PATH, validate_plan
+from prism_core.work_contract import (
+    evaluate_work_gate,
+    validate_l1_measurement,
+    validate_oracle_path,
+)
+from .documents import file_hashes, parse_dag, parse_json, parse_quantities
+from .git_snapshot import Revision
+
+ORACLE_PREFIX = 'verify/'
+GOVERNANCE_PREFIX = 'governance/'
+
+
+def oracle_tree_digest(files):
+    """Deterministic SHA-256 over all verify/* files in a Git commit."""
+    selected = {k: v for k, v in files.items() if k.startswith(ORACLE_PREFIX)}
+    if not selected:
+        raise ValueError('repository has no verify/ oracle files')
+    return digest(file_hashes(selected))
+
+
+def verify_write_scope(frozen_files, candidate_files, write_scope):
+    """Fail closed if candidate modifies, adds, or deletes any path outside write_scope."""
+    allowed = set(write_scope)
+    all_keys = set(frozen_files) | set(candidate_files)
+    changed = sorted(k for k in all_keys if frozen_files.get(k) != candidate_files.get(k))
+    violations = [k for k in changed if k not in allowed]
+    if violations:
+        raise ValueError('change outside write_scope: ' + ', '.join(violations))
+    return changed
+
+
+def _write_tree(scratch, entries, *, readonly=False):
+    for rel, content in entries.items():
+        if rel.startswith('/') or '..' in Path(rel).parts:
+            raise ValueError(f'unsafe relative path: {rel}')
+        target = scratch / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        if readonly:
+            mode = 0o500 if rel.endswith(('.py', '.sh')) else 0o400
+            os.chmod(target, mode)
+
+
+def _exec_oracle(scratch, oracle_rel, extra_env, *, timeout):
+    oracle_path = scratch / oracle_rel
+    cmd = [sys.executable, str(oracle_path)] if oracle_rel.endswith('.py') else ['/bin/bash', str(oracle_path)]
+    fake_home = scratch / '.oracle_home'
+    fake_home.mkdir(mode=0o700, exist_ok=True)
+    env = {
+        'PATH': os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'),
+        'LC_ALL': 'C',
+        'HOME': str(fake_home),
+        **extra_env,
+    }
+    proc = subprocess.run(
+        cmd,
+        cwd=scratch,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.decode('utf-8', errors='replace').strip()[:200]
+        raise ValueError(f'oracle exited non-zero ({proc.returncode}): {detail}')
+    if not proc.stdout:
+        raise ValueError('oracle produced empty output')
+    return parse_json(proc.stdout)
+
+
+def run_l1_oracle(root, revision, *, oracle_cmd='verify/run_l1.py', timeout=120):
+    """Execute a chip repo's verify/ L1 Walking Skeleton oracle in an isolated scratch directory."""
+    commit = commit_sha(revision)
+    validate_oracle_path(oracle_cmd)
+    files = Revision.at(root, commit).read_head()
+    if oracle_cmd not in files:
+        raise ValueError(f'missing L1 oracle in commit: {oracle_cmd}')
+    oracle_sha = oracle_tree_digest(files)
+
+    with TemporaryDirectory(prefix='prism-l1-oracle-', dir='/tmp') as td:
+        scratch = Path(td)
+        _write_tree(scratch, {k: v for k, v in files.items() if k.startswith(GOVERNANCE_PREFIX)}, readonly=True)
+        _write_tree(scratch, {k: v for k, v in files.items() if k.startswith(ORACLE_PREFIX)}, readonly=True)
+        _write_tree(scratch, {k: v for k, v in files.items()
+                              if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))}, readonly=True)
+        measurement = _exec_oracle(
+            scratch,
+            oracle_cmd,
+            {'PRISM_STAGE': 'L1', 'PRISM_COMMIT': commit},
+            timeout=timeout,
+        )
+    meas_sha = validate_l1_measurement(measurement)
+    return {
+        'commit_sha': commit,
+        'oracle_cmd': oracle_cmd,
+        'oracle_tree_sha256': oracle_sha,
+        'measurement_sha256': meas_sha,
+        'measurement': measurement,
+    }
+
+
+def run_work_oracle(
+    root,
+    frozen_revision,
+    candidate_revision,
+    work_id,
+    *,
+    expected_oracle_sha256=None,
+    timeout=120,
+):
+    """Execute HG1-frozen verify/ oracle against a write_scope-checked Work candidate."""
+    frozen_commit = commit_sha(frozen_revision)
+    candidate_commit = commit_sha(candidate_revision)
+    frozen_files = Revision.at(root, frozen_commit).read_head()
+    candidate_files = Revision.at(root, candidate_commit).read_head()
+
+    nodes = compile_dag(parse_dag(frozen_files['governance/dag.yaml']))
+    budget = parse_quantities(frozen_files['governance/budget.yaml'])
+    plan = parse_json(frozen_files[PLAN_PATH])
+    plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
+
+    if work_id not in plan['atomic_gates']:
+        raise ValueError(f'unknown work_id in frozen plan: {work_id}')
+    oracle_cmd = plan['atomic_gates'][work_id].get('oracle_cmd')
+    if not oracle_cmd:
+        raise ValueError(f'frozen plan missing atomic_gates.{work_id}.oracle_cmd')
+    validate_oracle_path(oracle_cmd)
+    if oracle_cmd not in frozen_files:
+        raise ValueError(f'frozen commit missing oracle: {oracle_cmd}')
+
+    oracle_sha = oracle_tree_digest(frozen_files)
+    if expected_oracle_sha256 is not None:
+        if hex_digest(expected_oracle_sha256, 'expected_oracle_sha256') != oracle_sha:
+            raise ValueError('oracle tree hash mismatch against HG1 freeze')
+
+    scope = plan['subagent_tasks'][work_id]['write_scope']
+    changed = verify_write_scope(frozen_files, candidate_files, scope)
+
+    with TemporaryDirectory(prefix='prism-work-oracle-', dir='/tmp') as td:
+        scratch = Path(td)
+        # Always populate governance/ and verify/ strictly from the HG1-frozen commit!
+        _write_tree(scratch, {k: v for k, v in frozen_files.items() if k.startswith(GOVERNANCE_PREFIX)}, readonly=True)
+        _write_tree(scratch, {k: v for k, v in frozen_files.items() if k.startswith(ORACLE_PREFIX)}, readonly=True)
+        # Populate workspace files from frozen base, then overlay ONLY the allowed write_scope from candidate.
+        base_ws = {k: v for k, v in frozen_files.items() if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))}
+        cand_scope = {k: candidate_files[k] for k in scope if k in candidate_files}
+        _write_tree(scratch, {**base_ws, **cand_scope}, readonly=True)
+        measurement = _exec_oracle(
+            scratch,
+            oracle_cmd,
+            {
+                'PRISM_STAGE': 'WORK',
+                'PRISM_WORK_ID': work_id,
+                'PRISM_FROZEN_COMMIT': frozen_commit,
+                'PRISM_CANDIDATE_COMMIT': candidate_commit,
+            },
+            timeout=timeout,
+        )
+
+    gate = evaluate_work_gate(plan, budget, measurement)
+    if gate['work'] != work_id:
+        raise ValueError('oracle returned measurement for a different work_id')
+    return {
+        'work': work_id,
+        'frozen_commit': frozen_commit,
+        'candidate_commit': candidate_commit,
+        'plan_sha256': plan_sha,
+        'oracle_cmd': oracle_cmd,
+        'oracle_tree_sha256': oracle_sha,
+        'changed_files': changed,
+        'gate': gate,
+        'measurement': measurement,
+    }

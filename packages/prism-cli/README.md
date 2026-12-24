@@ -1,0 +1,102 @@
+**English** · [日本語](README.ja.md)
+
+# PRISM CLI Reference
+
+[Overview](../../README.md) · [Bootstrap](../../BOOTSTRAP.md) · [Pi Extension](../pi-extension/README.md) · [Contributing](../../CONTRIBUTING.md)
+
+The [CLI entry point](prism_runtime/cli.py) is `prism_runtime.cli:main`. Run `--help` or `<subcommand> --help` for full flags. During development run `uv run --locked prism` inside `packages/prism-cli`; in pinned operations use `"$PRISM_CLI"` outside the chip repo. `python3 -m prism_runtime` shares the same entry point, but provenance checks require an installed package.
+
+## Command Reference
+
+`--mode` lists accepted values; parenthesized values are optional and `—` means none. `sync` reads the project manifest; `dag-status` and `budget-audit` are Mock-only. **Exit code 0 means only that the operation succeeded.** Exit 1 indicates a policy/check stop; exit 2 indicates invalid input or execution failure. Argument parse errors go to stderr rather than JSON. Agents and CI must verify both result kind and target SHA, not just exit code.
+
+| Command | `--mode` | `--json` | Purpose & Target | Writes & Caveats |
+|---|---|---|---|---|
+| `dashboard` | mock / undine | — | Launch the [development dashboard](../../docs/dashboard.md) | Optional `--report` selects target; standalone mode is read-only |
+| `init` | mock / undine | optional | Scaffold a Mock or SKY130A / SG13G2 chip in an empty directory | Git init only; no passes, commits, or remotes. [Bootstrap](../../BOOTSTRAP.md) only |
+| `sync` | — | optional | Verify or repair managed generated files | `--check` is read-only (exit 1 on diff); without it, repairs known managed files |
+| `doctor` | (mock / undine) | optional | Diagnose Git, dependencies, provenance, and Pi registration | Runs in a temp env; use `--strict` in ops. Omits `--mode` → `mode_source=project`, explicit → `explicit`. Exit 1 on failure; no inference |
+| `launch` | mock / undine | — | Used by [Pi start.sh](../pi-extension/start.sh) | Verifies [Worker isolation](../../docs/worker-isolation.md) in the strict temp env, then launches Pi and forwards its exit code |
+| `dag-status` | — | optional | Compute validity from `--dag`, `--snapshot`, and optional `--passes` | Read-only; omitting passes means no passes. Exit 0 on successful parse even if `Stale` |
+| `gate-check` | mock | optional | [Single-Work measurement](examples/atomic/README.md) | `--output` must be a new external directory. Exit 1 on Fail; `--fast` issues no receipt |
+| `budget-audit` | — | optional | [Chip budget and ECO candidates](examples/atomic/BUDGET.md) | Read-only. Exit 1 if `flags` non-empty; exit 0 on clean `Pending` |
+| `eco` | mock | required | [Verify Level 1 reallocation](examples/atomic/BUDGET.md#isolated-level-1-demo) | Dry-run uses unreferenced Git objects; `--branch` creates local proposal ref only. No push or merge |
+| `prepare` | mock | required | Fetch search inputs; `--charter` validates strategy | Read-only. Exit 0 even when baseline measurement fails |
+| `try-design` | mock | required | Run candidate trials in linked worktrees | Creates unreferenced Git objects; inspect `lane.status`, not just exit code |
+| `select-winner` | mock | required | Reconstruct Git trials, re-measure all candidates, select, and audit | `ready_for_audit` precedes recommendation; `exhausted` / `vetoed` exit 1 |
+| `work-pr` | mock | required | [Re-verify and publish recommendation](../../docs/work-pr.md) | Dry-run by default; `--branch` creates local branch; `--publish` pushes externally |
+| `hg1-intake` | undine | required | Verify foreground Pi review record, measurement, and briefs on base | Writes an intake record per PR test merge; does not decide HG1 |
+| `tt-stage` | — | required | [Stage reference shuttle submission](adapters/undine/README.md#reference-shuttle-staging-and-origin-verification) | Outputs workflow YAML and manifest outside Git; builds source ZIP only with license. Offline |
+| `tt-origin` | — | required | [Verify reference shuttle origin](adapters/undine/README.md#reference-shuttle-staging-and-origin-verification) | Compares GitHub GETs against local ZIP and saves pins outside Git. No launch, push, or approval |
+| `tt-rebuild` | — | required | [Rebuild from design source](adapters/undine/README.md#rebuilding-from-design-source) | Rebuilds reference ZIP, independent LVS, GDS/OASIS checks, and test ZIP from width + pinned DEF. No promote/ship authority |
+| `tt-inspect` | — | required | [Re-inspect reference shuttle](adapters/undine/README.md#reference-shuttle-re-inspection) | Verifies optional submission ZIP and independent LVS against reference ZIP; writes XML, diff, and [test ZIP](adapters/undine/README.md#test-zip) outside chip |
+| `undine-work` | undine | required | Check unlock, measure, and verify receipts/CI for [Personal DAC Work](../../docs/undine-work.md) | Read-only on design; saves outside chip. Nominal results only; no L3 pass |
+| `hg1-decision` | undine | required | [Personal HG1 state and authority](../../docs/personal.md) | Prepares unapproved card by default; [handoff](../../docs/worker-isolation.md#hg1-foreground-confirmation), [post-intake check](../../docs/undine-hg1.md), and [ledger check](../../docs/yubikey-hg1.md#checking-the-ledger) are separate |
+| `hg1-trustful` | undine | required | [trustful device-key operations](../../docs/trustful-hg1.md) | Interactive Gatekeeper terminal enrollment, decision, and revocation. Cannot be used on Strict registrations |
+| `hg1-request` | mock / undine | required | Create HG1 verification request ([Mock](../../docs/phase0-ci.md) · [Undine](../../docs/undine-hg1.md)) | Requires submission and external pins. Dry-run default; `--branch` creates local ref only. No approval/unlock |
+| `work-receipt` | mock | required | [Pre-change full-corner measurement](../../docs/work-pr.md) | Regenerates Mock receipt only. Dry-run default; `--branch` local only. Isolated tests only |
+| `gate-ci` | mock / undine | optional | Re-measure PR test merge ([Mock](../../docs/work-pr.md) · [Undine](../../docs/undine-hg1.md)) | Detects Mock HG1/Work/receipt/Level 1 and Undine HG1/DAC Work from diff. Exit 1 on fail/block, 2 on invalid input. `--actions-receipt` for pinned runners only |
+| `ci-verify` | mock / undine | required | External CI verification ([Mock](../../docs/phase0-ci.md#verifying-the-latest-external-run) · [Undine HG1](../../docs/undine-hg1.md)) | Reads GitHub; requires pinned engine, local replay, and latest attempt match. Exit 2 on mismatch/unknown. Agreement is not approval |
+| `review` | mock / undine | optional | Mechanical HG1 / HG2 check and review brief | Read-only on chip; [Undine HG1](adapters/undine/README.md) saves measurements outside chip. `--dac-numerics` is diagnostic-only. Exit 1 on `blocked`/`vetoed` |
+| `distill` | mock | optional | Extract valid measurements with `--extract` | Read-only. Zero measurements → `blocked`, exit 1 |
+| `epoch-init` | mock | optional | Preview an already-declared next-epoch HG1 | Read-only; does not mutate state or history. Same exit codes as `review` |
+| `oracle-l1` | — | optional | Run chip `verify/` L1 oracle (`prism.l1-measurement/v1`) in read-only sandbox | Read-only on chip. Exit 0 when `blockers: []`, 1 on blockers, 2 on error. No approval authority |
+| `oracle-work` | — | optional | Run HG1-frozen `verify/` Work oracle (`prism.work-measurement/v1`) | Enforces `write_scope` and frozen `verify/` hash. Exit 0 on `Pass`, 1 on `Fail`, 2 on violation/error |
+| `hg2-dossier` | — | optional | Build Canonical JSON `hg2_manifest.json`, `REVIEWER_AUDIT.md`, and `HG2_DOSSIER.md` | Pure 3-layer projection; never stores approval state. Exit 0 when ready/waivers, 1 when blocked |
+
+Undine `review` supports Epoch 1 `hg1_skeleton` only. `--dac-numerics` is DAC-only and requires `--json`. Follow mode-specific guides for extra flags on `hg1-request` and `ci-verify`. Use `undine-work --receipt` for external DAC Work verification.
+
+## Configuration and Invalidation
+
+- **Managed boundary**: `generated()` in [scaffold.py](prism_runtime/scaffold.py) renders `AGENTS.md`, `SKILL.md`, `.gitattributes`, `.worktreeinclude`, Pi config, 4 wrappers, and the CI caller from `governance/project.json`. Unknown files under `.pi/`, `workflows/`, or `.github/workflows/`, or symlinks at managed paths, are stop conditions. `sync` never edits designs, budgets, or `AGENTS.local.md`.
+- **Trust roots**: `sync --check --ci-sha` compares chip manifests against external expectations; omitting `--ci-sha` checks internal consistency only. [doctor](prism_runtime/doctor.py) checks pinned Git blobs, dependencies, and full workflow text, rebuilding an offline temp env from the verified npm lockfile. Before the initial commit it checks initial inputs and file counts; afterwards it checks Git history and review inputs. Keep scratch files outside the chip regardless of `.gitignore`. Listing models is not an API connectivity test.
+- **Unlock and validity**: In [dag.yaml](prism_runtime/templates/dag.yaml), `unlock` defines execution order and `bind(port)` defines validity dependencies; combined cycles are forbidden. Tightly coupled blocks belong in one Work. Every unlock path to L2/L3 Work must pass through `G1_walking_skeleton`, requiring `Frozen` at G1. [Floorplan](prism_runtime/templates/floorplan.yaml) and knowledge files also affect G1.
+- **Re-verification**: [Merkle evaluation](prism_core/merkle.py) checks design, published values, kind, level, recipe, environment, directly bound port sets/values, and upstream validity. Missing history → `Unverified → verify`; invalidated → `Stale → reverify`; match → `Valid → keep`; locked or unverified upstream → `next: wait`. Inspect `locked_by` and `waiting_on` separately. A Git SHA change alone does not invalidate everything; if upstream re-passes with identical published values, downstream stays reusable.
+- **Supported scope**: DAG syntax and executable circuit models are distinct. Mock measurements cover L3, one designated `design.json`, `C_if.spec`, own Work allocation, and published `budget` only. Inter-Work `bind(budget)` is allowed (budget-value dependency, not coupled electrical loading). Mock init/launch and HG1/HG2 target the 2-cell, 6-node signal model and cannot judge arbitrary circuits or real EDA.
+- **Records**: `prism.snapshot/v1` and `prism.passes/v1` are Mock-only; Undine rejects non-empty pass histories. `records` keeps at most one latest pass per node. Work re-verifies inputs and measurements; budget checks re-verify conservation. Declaration receipts never substitute for Work passes.
+- **Data format**: [Document loading](prism_runtime/documents.py) and [canonicalization](prism_core/canonical.py) enforce UTF-8, sorted JSON keys, preserved array order, and integers within ±(2⁵³−1). Floats, duplicate keys, explicit YAML tags, and aliases are forbidden. DAG scalars are strings; only budget and floorplan parse unquoted non-negative decimal integers as numbers.
+
+The default Sol → Astra pair is a Mock-only exception with a warning. Otherwise PRISM checks known model families—OpenAI (`openai` / `openai-codex` / `azure-openai-responses`), Anthropic (`anthropic`), and Google (`google` / `google-vertex` / `google-ai-ultra` / `google-gemini-cli`)—rejecting unknown relays or same-family Reviewers. Name checks are not execution-host attestation.
+
+The two OpenRouter models in [Bootstrap](../../BOOTSTRAP.md) map to Google; relay names alone never establish a separate vendor. `auto` and mutable aliases are rejected. Authenticate personally in Pi, verify via `pi --offline --list-models`, and never pass API keys into chips or GitHub Actions.
+
+When `doctor --strict` fails, inspect the first failing check in `checks`: `engine` / `workflow` → external checkout, installed version, and SHAs; `workflow_host` / `entrypoints` → offline npm cache, registration order, and wrappers; `models` / `vendors` → Pi model list and role pairing. Never auto-repair `sync` diffs before checking trust roots and cause.
+
+## Post-Init Mechanical Checks (Mock)
+
+`CHIP` is a clean chip Git root; `PRISM_CLI` and `PRISM_CI_SHA` are pinned from [Bootstrap](../../BOOTSTRAP.md). These Epoch 1 checks are read-only and call no models.
+
+```bash
+"$PRISM_CLI" review --gate hg1_skeleton --mode mock --epoch 1 --root "$CHIP" --ci-sha "$PRISM_CI_SHA" --json
+```
+
+Initial status is `ready_for_review`. Once G1 is frozen or Work history exists, re-running HG1 stops with `phase0_already_closed`. **On a fresh chip, both commands below normally exit 1**—do not chain them under `set -e`:
+
+```bash
+"$PRISM_CLI" distill --extract --mode mock --epoch 1 --root "$CHIP" --ci-sha "$PRISM_CI_SHA" --json
+```
+
+```bash
+"$PRISM_CLI" review --gate hg2_tapeout --mode mock --epoch 1 --root "$CHIP" --ci-sha "$PRISM_CI_SHA" --json
+```
+
+[Review runtime](prism_runtime/reviews.py) reconstructs Git state, unlock conditions, write scope, and BuildSpec, then cross-checks an independent Mock re-measurement. `--submission` reads `facts_sha256` and structured responses from stdin (up to 64 KiB; response JSON up to 256 KiB) and rejects HEAD changes mid-review. See [Pi Extension](../pi-extension/README.md) for AI workflows, EDV, and artifacts.
+
+Epochs range from 1 to 32. `epoch-init --mode mock --epoch 2 --root "$CHIP" --ci-sha "$PRISM_CI_SHA" --from governance/knowledge/epoch_001.json` applies only when Epoch 2 declarations and the prior `KnowledgePacket.json` envelope (`packet`, `votes`, `sha256`) are committed. Relative paths resolve from `--root`; all prior Git history and votes are re-verified.
+
+## Search Inputs and Outputs
+
+These three commands are invoked by [Pi Type A search](../pi-extension/README.md). All require `--mode mock --node <Work> --base <pre-change SHA> --ci-sha <external workflow SHA> --json` (stdin JSON ≤ 100 KiB). `--base` and `--ci-sha` belong to different repositories.
+
+| Operation | Input | Decision & Output |
+|---|---|---|
+| `prepare` | none | Baseline full-corner measurement (Stage 1), contracts, DUT, pinned TB, env, and applicable knowledge as `context` + `context_sha256` |
+| `prepare --charter` | stdin `{context_sha256, charter}` | Validates matching Stage 1 Fail and search strategy; required by later calls |
+| `try-design` | adds `topology_class, proposals` | Only `retry` allows another attempt; `passed`, `early_abort`, `infeasible`, `exhausted` are terminal |
+| `select-winner --candidates -` | adds `lanes`; audit adds `audit: {selection_sha256, report}` | File path also supported. Re-verifies parents, charter, proposal history, designs, and measurements. `winner` is null before audit |
+
+`prepare` returns `prism.search-context/v2` plus charter/audit `schemas`; `prepare --charter` returns per-strategy proposal schemas (`review`/`distill` also return `schemas` when analyzable). Schemas aid generation; final validation belongs to the CLI.
+
+On retry, include the prior `retry` object on stdin and pass the host-held `retry_sha256` via `--retry-sha256`. Only the prior failure is re-projected from saved traces; Stage 1 and history are re-checked on every call, and `select-winner` / `work-pr` re-measure all trials without trusting the cache.
+
+[Selection policy](prism_core/search.py) compares only terminal lanes passing all corners, builds the Pareto set over 4-axis cost and worst relative margin, and picks the maximum worst relative margin (tie-break: ascending area, current, power, noise, topology name). If the final full-corner failure violates budget only, ECO candidates are derived from the same measurements—never substituting for a pass.

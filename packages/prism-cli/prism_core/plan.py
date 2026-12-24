@@ -1,0 +1,103 @@
+"""Development Plan contract (DAG, Atomic Gates, and Subagent Tasks) required for HG1."""
+from .analysis import text
+from .canonical import digest, fields
+from .dag import G1
+from .work_contract import validate_oracle_path
+
+SCHEMA = 'prism.development-plan/v1'
+PLAN_PATH = 'governance/plan.json'
+
+
+def _unique_strings(value, label, *, allow_empty=False):
+    if not isinstance(value, list) or (not allow_empty and not value):
+        raise ValueError(f'expected non-empty string list: {label}')
+    seen = set()
+    for item in value:
+        cleaned = text(item, label)
+        if cleaned != item or cleaned in seen:
+            raise ValueError(f'invalid or duplicate entry in {label}')
+        seen.add(cleaned)
+    return seen
+
+
+def _int_range(value, label, low, high):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f'invalid {label}: expected integer in [{low}, {high}]')
+    return value
+
+
+def _validate_compute_and_abort(plan):
+    cb = plan['compute_budget']
+    fields(cb, {'hard_cap_usd_cents', 'max_tokens', 'max_cpu_minutes', 'reserve_pct', 'warn_pct', 'stop_pct'},
+           'compute_budget')
+    _int_range(cb['hard_cap_usd_cents'], 'compute_budget.hard_cap_usd_cents', 1, 100_000_000)
+    _int_range(cb['max_tokens'], 'compute_budget.max_tokens', 1000, 10_000_000_000)
+    _int_range(cb['max_cpu_minutes'], 'compute_budget.max_cpu_minutes', 1, 1_000_000)
+    _int_range(cb['reserve_pct'], 'compute_budget.reserve_pct', 5, 40)
+    warn = _int_range(cb['warn_pct'], 'compute_budget.warn_pct', 50, 99)
+    stop = _int_range(cb['stop_pct'], 'compute_budget.stop_pct', 100, 100)
+    if warn >= stop:
+        raise ValueError('compute_budget.warn_pct must be less than stop_pct')
+
+    ap = plan['abort_policy']
+    fields(ap, {'stagnation_limit', 'physical_impossibility_pct', 'max_oracle_failures'}, 'abort_policy')
+    _int_range(ap['stagnation_limit'], 'abort_policy.stagnation_limit', 1, 10)
+    _int_range(ap['physical_impossibility_pct'], 'abort_policy.physical_impossibility_pct', 5, 100)
+    _int_range(ap['max_oracle_failures'], 'abort_policy.max_oracle_failures', 1, 5)
+
+
+def validate_plan(plan, nodes, budget=None, *, epoch=1):
+    """Verify DevelopmentPlan matches the compiled DAG, write_scope, budget axes, and compute/abort policy."""
+    fields(plan, {'schema', 'epoch', 'dag', 'atomic_gates', 'subagent_tasks', 'compute_budget', 'abort_policy'},
+           'development plan')
+    if plan['schema'] != SCHEMA or type(plan['epoch']) is not int or plan['epoch'] != epoch:
+        raise ValueError('unsupported development plan schema or epoch')
+    _validate_compute_and_abort(plan)
+
+    works = {n.id: n for n in nodes if n.kind == 'Work'}
+    integrations = {n.id for n in nodes if n.kind == 'Integration' and n.id != G1}
+    if not works:
+        raise ValueError('DAG must declare at least one Work node')
+
+    dag_section = plan['dag']
+    fields(dag_section, {'work_nodes', 'integration_nodes'}, 'plan dag')
+    if _unique_strings(dag_section['work_nodes'], 'work_nodes') != works.keys():
+        raise ValueError('plan work_nodes must match DAG Work nodes')
+    if _unique_strings(dag_section['integration_nodes'], 'integration_nodes', allow_empty=True) != integrations:
+        raise ValueError('plan integration_nodes must match DAG Integration nodes')
+
+    gates = plan['atomic_gates']
+    tasks = plan['subagent_tasks']
+    fields(gates, works.keys(), 'atomic_gates')
+    fields(tasks, works.keys(), 'subagent_tasks')
+
+    allocations = budget.get('allocations') if isinstance(budget, dict) else None
+    for work_id, node in works.items():
+        gate = gates[work_id]
+        allowed_gate_keys = {'recipe', 'testbench', 'corners', 'required_checks', 'budget_axes'}
+        if 'oracle_cmd' in gate:
+            allowed_gate_keys.add('oracle_cmd')
+            validate_oracle_path(gate['oracle_cmd'])
+        fields(gate, allowed_gate_keys, f'atomic_gates.{work_id}')
+        text(gate['recipe'], f'atomic_gates.{work_id}.recipe')
+        text(gate['testbench'], f'atomic_gates.{work_id}.testbench')
+        _unique_strings(gate['corners'], f'atomic_gates.{work_id}.corners')
+        _unique_strings(gate['required_checks'], f'atomic_gates.{work_id}.required_checks')
+        axes = _unique_strings(gate['budget_axes'], f'atomic_gates.{work_id}.budget_axes')
+        if isinstance(allocations, dict) and work_id in allocations:
+            allowed_axes = set(allocations[work_id].keys())
+            if not axes <= allowed_axes:
+                raise ValueError(f'unknown budget axes for {work_id}')
+
+        task = tasks[work_id]
+        fields(task, {'write_scope', 'architect', 'builder', 'reviewer', 'max_attempts', 'escalation'},
+               f'subagent_tasks.{work_id}')
+        scope = task['write_scope']
+        if not isinstance(scope, list) or tuple(scope) != node.write_scope:
+            raise ValueError(f'subagent write_scope must match DAG for {work_id}')
+        for role_key in ('architect', 'builder', 'reviewer', 'escalation'):
+            text(task[role_key], f'subagent_tasks.{work_id}.{role_key}')
+        if type(task['max_attempts']) is not int or not 1 <= task['max_attempts'] <= 8:
+            raise ValueError(f'invalid max_attempts for {work_id}')
+
+    return digest(plan)

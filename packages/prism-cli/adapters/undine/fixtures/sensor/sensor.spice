@@ -1,0 +1,20 @@
+Vrail vdd 0 1.08
+Ipl vdd pl 500n
+Vcpl cpl 0 0
+XQpl cpl 0 pl pnpMPA a=2p p=6u
+Iph vdd ph 4u
+Vcph cph 0 0
+XQph cph 0 ph pnpMPA a=2p p=6u
+Inl vdd nl 500n
+Vcnl nl cnl 0
+XQnl cnl nl 0 0 npn13G2 Nx=1 mm_ok=0
+Inh vdd nh 4u
+Vcnh nh cnh 0
+XQnh cnh nh 0 0 npn13G2 Nx=1 mm_ok=0
+.lib @HBT@ hbt_typ
+.dc temp -40 125 1
+.meas dc cold_pl find v(pl) at=-40
+.meas dc cold_ph find v(ph) at=-40
+.meas dc cold_nl find v(nl) at=-40
+.meas dc cold_nh find v(nh) at=-40
+.end

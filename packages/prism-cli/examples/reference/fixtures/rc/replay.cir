@@ -1,0 +1,17 @@
+* PRISM independent replay of the fixed RC testbench
+X1 IN OUT 0 rc_filter
+Vin IN 0 PULSE(0 1 10n 1n 1n 10u 20u)
+.tran 20n 5u
+.meas tran out_final FIND v(OUT) AT=4.9u
+.meas tran out_peak MAX v(OUT)
+.subckt rc_filter IN OUT VSS
+R1 OUT IN 1k m=1
+C1 OUT VSS 1n m=1
+.ends
+.save IN OUT i(Vin) v(OUT)
+.control
+run
+write out.raw
+quit
+.endc
+.end

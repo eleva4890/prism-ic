@@ -1,0 +1,18 @@
+v {xschem version=3.4.5 file_version=1.2}
+G {}
+K {type=vsource
+format="@name @pinlist @value"
+template="name=Vin value=0"}
+V {}
+S {}
+E {}
+L 4 0 -30 0 -12 {}
+L 4 0 12 0 30 {}
+L 4 -5 -5 5 -5 {}
+L 4 0 -10 0 0 {}
+L 4 -5 6 5 6 {}
+A 4 0 0 12 0 360 {}
+B 5 -2.5 -32.5 2.5 -27.5 {name=plus dir=inout}
+B 5 -2.5 27.5 2.5 32.5 {name=minus dir=inout}
+T {@name} 18 -15 0 0 0.2 0.2 {}
+T {@value} 18 8 0 0 0.2 0.2 {}

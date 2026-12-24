@@ -1,0 +1,26 @@
+{
+  "schema": "prism.sensor/v1",
+  "source_sha256": "15b7c1d143f32211683857dbbf2bcc3aa8cd9d95b035c32e7be2f9b13e177c6b",
+  "shuttle": "TTIHP27a", "process": "ihp-sg13g2", "tiles": "1x2", "analog_pins": 0,
+  "provisional_def_nm": [202080, 312660], "official_def_verified": false,
+  "rails": ["VPWR", "VGND"], "nominal_mv": 1200,
+  "columns": ["must", "target", "stretch"],
+  "limits": {
+    "temp_c": [[-40,125],[-40,125],[-55,150]], "supply_mv": [[1140,1260],[1080,1320],[1050,1350]],
+    "uncalibrated_3sigma_mc": [3000,1500,1000], "one_point_3sigma_mc": [1000,400,200],
+    "effective_lsb_uc": [125000,31250,15600], "signed_bits": [12,16,16], "conversion_us": [50000,8200,2000],
+    "line_mc_per_v": [1000,300,100], "idd_ua": [100,40,20], "i2c_khz": [100,400,400], "rfom_nj_k2": [50,5,1]
+  },
+  "interface": {
+    "sda": "uio[0] open drain", "scl": "uio[1] input", "address": [72,73,74,75],
+    "registers": ["TEMP_DATA big endian Q0.16 raw", "CONFIG", "TRIM_CTRL", "STATUS_ID"],
+    "osr": [1024,2048,4096,8192], "clk_div": [8,16,32,64], "clk_mhz": [4,16],
+    "test_bs_en": "ui_in[2]", "chop_dem_dis": "ui_in[3]", "debug": ["DATA_RDY","DBG_BS","DBG_FS_CLK"]
+  },
+  "l1": {"vdd_mv": 1080, "temps_c": [-40,125,1], "bias_na": [500,4000], "alpha": 12, "n": 4096,
+         "fs_khz": 500, "cold_vbe_max_uv": 880000, "headroom_min_uv": 200000, "primary": "pnpMPA"},
+  "gate1": {"resolution_uc": 30000, "placed_digital_max_um2": 24000, "utilization_percent": [65,70]},
+  "gate2": {"temp_c": [-40,0,27,85,125], "vdd_mv": [1080,1200,1320], "mos": ["tt","ss","ff","sf","fs"],
+            "mc_min": 100, "noise_rms_mc": 30, "bus_pf": 50, "pullup_ohm": 4700},
+  "gate3": ["DRC", "LVS", "RC PEX", "custom_gds", "precheck"]
+}

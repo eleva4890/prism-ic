@@ -1,0 +1,108 @@
+"""Static invariants that also apply when no Pi or EDA runtime is installed."""
+import ast
+from pathlib import Path
+import tomllib
+import unittest
+
+PACKAGE = Path(__file__).parents[1]
+ENGINE = PACKAGE.parents[1]
+
+
+class ArchitectureTests(unittest.TestCase):
+    def test_kernel_is_pure_and_the_cli_belongs_to_runtime(self):
+        scripts = tomllib.loads((PACKAGE / 'pyproject.toml').read_text())['project']['scripts']
+        self.assertEqual(scripts, {'prism': 'prism_runtime.cli:main'})
+        for path in (PACKAGE / 'prism_core').rglob('*.py'):
+            with self.subTest(module=path.name):
+                for node in ast.walk(ast.parse(path.read_text())):
+                    if isinstance(node, ast.ImportFrom) and not node.level:
+                        self.assertIn(node.module, {'collections', 'dataclasses', 'math', 'typing'})
+                    elif isinstance(node, ast.Import):
+                        for alias in node.names:
+                            self.assertIn(alias.name, {'hashlib', 'json', 'heapq', 're'})
+                    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                        self.assertNotIn(node.func.id, {'open', 'exec', 'eval', '__import__'})
+
+    def test_adapters_cannot_import_decision_policy_or_the_runtime(self):
+        for path in (PACKAGE / 'adapters').rglob('*.py'):
+            for node in ast.walk(ast.parse(path.read_text())):
+                modules = []
+                if isinstance(node, ast.ImportFrom) and not node.level:
+                    modules = [node.module]
+                elif isinstance(node, ast.Import):
+                    modules = [alias.name for alias in node.names]
+                for module in modules:
+                    if module.split('.')[0] in {'prism_core', 'prism_runtime'}:
+                        self.assertEqual(module, 'prism_core.canonical', path)
+
+    def test_reference_benches_are_outside_the_installed_packages(self):
+        adapter = PACKAGE / 'adapters/undine'
+        for retired in ('measure.py', 'netlist.py', 'skeleton.py', 'fixtures/rc', 'fixtures/skeleton'):
+            self.assertFalse((adapter / retired).exists(), retired)
+        for package in ('prism_runtime', 'adapters'):
+            for path in (PACKAGE / package).rglob('*.py'):
+                for node in ast.walk(ast.parse(path.read_text())):
+                    if isinstance(node, ast.ImportFrom):
+                        self.assertNotEqual((node.module or '').split('.')[0], 'examples', path)
+                    elif isinstance(node, ast.Import):
+                        for alias in node.names:
+                            self.assertNotEqual(alias.name.split('.')[0], 'examples', path)
+
+    def test_exactly_one_distribution_and_no_parallel_javascript_policy(self):
+        for key in ['package.json', 'package-lock.json', 'prism_core/cli.js', 'release/promote.js',
+                    'pi-extension/index.js', '.github/workflows/prism-v031-gate.yml']:
+            self.assertFalse((ENGINE / key).exists(), key)
+        self.assertFalse((PACKAGE / 'prism_core/cli.py').exists())
+        extension = ENGINE / 'packages/pi-extension'
+        for folder in ('functions', 'hooks', 'actions'):
+            for source in (extension / folder).rglob('*.ts'):
+                code = source.read_text()
+                if source == extension / 'functions/prismSkeletonGate.ts':
+                    self.assertEqual(code.count('checkpoint('), 1)
+                    self.assertLess(code.index('hg1-decision --mode undine'), code.index('ctx.checkpoint('))
+                    self.assertLess(code.index('ready_for_checkpoint'), code.index('ctx.checkpoint('))
+                    for option in ('--activate', '--signature', '--decision', 'ssh-keygen'):
+                        self.assertNotIn(option, code)
+                else:
+                    self.assertNotIn('checkpoint(', code, 'only the enrolled Undine HG1 path may ask a human')
+
+    def test_generic_core_and_oracle_runner_are_chip_and_pdk_agnostic(self):
+        generic_core = {
+            '__init__', '_hg1_table', 'analysis', 'assurance', 'atomic',
+            'budget', 'canonical', 'dag', 'decision', 'floorplan', 'gates',
+            'hg1', 'hg2_dossier', 'knowledge', 'merkle', 'meso', 'plan', 'review',
+            'search', 'work_contract',
+        }
+        # Two bridge modules still reference legacy DAC/buffer_bank helpers until external extraction.
+        legacy_bridge_core = {'attestation', 'epoch'}
+        # Frozen legacy reference modules kept only until extracted to an external reference-chips repo.
+        # New chips/PDKs must live in prism-chip-template-derived repositories, never in prism_core.
+        legacy_reference_core = {
+            'bank_ci', 'bank_gates', 'buffer_bank', 'dac', 'dac_bias', 'dac_density',
+            'dac_gates', 'dac_layout', 'dac_lvs', 'dac_micro', 'dac_pex', 'dac_physical',
+            'dac_rail', 'dac_rehearsal', 'dac_release', 'dac_source', 'dac_submission',
+            'dac_test', 'dac_work', 'hg2', 'hg2_ci', 'l1', 'sensor', 'tt_origin',
+        }
+        actual_core = {p.stem for p in (PACKAGE / 'prism_core').glob('*.py')}
+        self.assertEqual(actual_core, generic_core | legacy_bridge_core | legacy_reference_core)
+
+        forbidden = ('dac', 'sensor', 'bank', 'buffer_bank', 'sky130', 'sg13g2', 'tt_', 'adapters')
+        checked = [PACKAGE / 'prism_core' / f'{name}.py' for name in sorted(generic_core)]
+        checked.append(PACKAGE / 'prism_runtime/oracle_runner.py')
+        for path in checked:
+            with self.subTest(module=path.name):
+                for node in ast.walk(ast.parse(path.read_text())):
+                    targets = []
+                    if isinstance(node, ast.ImportFrom):
+                        if node.module:
+                            targets.append(node.module)
+                        targets.extend(alias.name for alias in node.names)
+                    elif isinstance(node, ast.Import):
+                        targets.extend(alias.name for alias in node.names)
+                    for target in targets:
+                        parts = target.split('.')
+                        for part in parts:
+                            self.assertFalse(
+                                part.startswith(forbidden),
+                                f'{path.name} must stay chip/PDK-agnostic; forbidden import {target!r}',
+                            )

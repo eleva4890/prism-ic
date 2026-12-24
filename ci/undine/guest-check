@@ -1,0 +1,65 @@
+#!/bin/bash
+# Only local, sealed inputs. No checkout from GitHub, no chip actions, no credentials needed.
+set -euo pipefail
+umask 077
+[[ $(id -u) = 1100 && ! -w /opt/prism && ! -w /qualification && ! -w /etc ]]
+export PYTHONDONTWRITEBYTECODE=1
+if [[ $1 = offline ]]; then
+  export RUNNER_TEMP=$HOME/temp GITHUB_WORKSPACE=$HOME/work
+  export GITHUB_OUTPUT=$RUNNER_TEMP/receipt
+  mkdir "$RUNNER_TEMP" "$GITHUB_WORKSPACE" actions
+  cd actions
+  tar -xzf /opt/prism/runner.tar.gz --no-same-owner
+  ./bin/Runner.Listener --version
+elif [[ $1 = qualification ]]; then
+  [[ $GITHUB_ACTIONS = true && $GITHUB_REPOSITORY = eleva4890/prism-eda-qualification ]]
+  [[ $GITHUB_EVENT_NAME = workflow_dispatch && $GITHUB_REF = refs/heads/main ]]
+  [[ $GITHUB_WORKSPACE = /home/runner/actions/_work/* && $RUNNER_TEMP = /home/runner/actions/_work/* ]]
+  [[ ! -e $GITHUB_WORKSPACE/engine && ! -e $GITHUB_WORKSPACE/chip ]]
+  [[ $GITHUB_ACTOR = eleva4890 && $GITHUB_RUN_ATTEMPT = 1 && $RUNNER_NAME = prism-dac-qa-"$GITHUB_RUN_ID" ]]
+  # Only a diagnostic marker and independent manifest digest may leave this machine.
+  exec 3>&1 >"$RUNNER_TEMP/qualification.log" 2>&1
+  trap 'echo PRISM_QUALIFICATION_FAILED >&3' ERR
+else
+  exit 2
+fi
+cd "$GITHUB_WORKSPACE"
+cp -r /qualification/engine engine
+git init -q --template= -b qualification chip
+git -C chip -c core.hooksPath=/dev/null fetch -q --no-tags /qualification/chip.bundle HEAD
+git -C chip -c core.hooksPath=/dev/null checkout --detach -q FETCH_HEAD
+read -r MERGE_SHA BASE_SHA HEAD_SHA < <(git -C chip rev-list --parents -1 HEAD)
+export MERGE_SHA BASE_SHA HEAD_SHA REQUESTED_MODE=undine PRISM_ENGINE_SHA
+read -r PRISM_ENGINE_SHA < /qualification/engine-sha
+if [[ $1 = offline ]]; then
+  export GITHUB_SHA=$MERGE_SHA GITHUB_REF=refs/pull/7/merge GITHUB_EVENT_NAME=pull_request
+  export GITHUB_REPOSITORY=eleva4890/prism-stage0-dac4 GITHUB_REPOSITORY_ID=123 GITHUB_RUN_ID=42 GITHUB_RUN_ATTEMPT=2
+  touch "$GITHUB_OUTPUT"
+fi
+cd engine/packages/prism-cli
+printf 'PRISM_GUEST uid=%s base=%s merge=%s\n' "$(id -u)" "$BASE_SHA" "$MERGE_SHA"
+bash -euo pipefail /qualification/install
+export PRISM_UNDINE_ROOT=/opt/prism/undine PRISM_PDK_ROOT=/opt/prism/pdk
+/opt/prism/undine/.pixi/envs/default/bin/python -IB -c 'import undine,numpy; print("native Python ready",undine.__file__)'
+if [[ $1 = qualification ]]; then
+  # This is a runner trial, not a chip PR. Never forge an event or emit an Actions receipt here.
+  py=$RUNNER_TEMP/prism-env/bin/python
+  "$py" -m prism_runtime sync --check --root "$GITHUB_WORKSPACE/chip" --json
+  "$py" -m prism_runtime gate-ci --mode undine --root "$GITHUB_WORKSPACE/chip" --base "$BASE_SHA" --head "$HEAD_SHA" \
+    --merge "$MERGE_SHA" --engine-sha "$PRISM_ENGINE_SHA" --output "$RUNNER_TEMP/prism-eda" --json
+  manifest=$RUNNER_TEMP/prism-eda/evidence/ReviewManifest.json
+  [[ -s $manifest ]]
+  value=$(sha256sum "$manifest")
+  # Runner 2.339.1 checks / (read-only SquashFS); check the actual ephemeral job filesystem too.
+  [[ $(findmnt -n -o FSTYPE -T "$RUNNER_TEMP") = tmpfs ]]
+  free=$(df -BM --output=avail "$RUNNER_TEMP" | tail -1 | tr -cd '0-9')
+  [[ $free =~ ^[0-9]+$ && $free -ge 512 ]]
+  printf '%s %s %s\n' "$GITHUB_RUN_ID" "${value%% *}" "$free" > "$HOME/qa-result"
+  printf 'PRISM_DAC_QA_ONLY Pass manifest=%s free_mib=%s\n' "${value%% *}" "$free" >&3
+  exit 0
+fi
+bash -euo pipefail /qualification/verify
+export SUBJECT
+SUBJECT=$(cut -d= -f2 < "$GITHUB_OUTPUT")
+bash -euo pipefail /qualification/receipt
+printf 'PRISM_OFFLINE_RECEIPT=%s\n' "$SUBJECT"

@@ -1,0 +1,6 @@
+schema: prism.floorplan/v1
+# Initial mock-only envelopes; not a layout or a sign-off check.
+die_um: [60, 30]
+regions_um:
+  W_frontend: [0, 0, 30, 30]
+  W_qualifier: [30, 0, 30, 30]

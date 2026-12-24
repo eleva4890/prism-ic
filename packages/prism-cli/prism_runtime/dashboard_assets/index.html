@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PRISM · 開発モニター</title>
+<link rel="stylesheet" href="/app.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <svg viewBox="0 0 40 40" width="35" height="35" fill="none" aria-hidden="true">
+      <path d="M3 33 20 4l17 29H3Z M12 33l12-21 M21 33l8-14" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round"/>
+    </svg>
+    <strong>PRISM</strong><span class="divider"></span><span class="product">開発モニター</span>
+    <span id="mode">接続中</span><span id="clock" role="status">—</span>
+    <button id="refresh" title="今すぐ更新" aria-label="今すぐ更新">↻</button>
+  </div>
+</header>
+<main class="wrap">
+  <div id="alert" role="alert" hidden></div>
+  <div class="hero">
+    <div><h1>Atomic Gate <span class="dag-pill">DAG</span></h1><div id="origin">観測データを確認中</div></div>
+    <div class="lock"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3" fill="none" stroke="currentColor" stroke-width="2"/></svg>can_tapeout <b>false</b></div>
+  </div>
+  <section class="map" aria-label="Atomic Gate DAG（Walking Skeleton から can_tapeout・EDV 分岐まで）">
+    <div class="dag-head">
+      <span id="dagProfile" class="dag-profile">DAG</span>
+      <div class="dag-legend" aria-label="エッジ凡例">
+        <span><i class="lg bind"></i>依存 (bind)</span>
+        <span><i class="lg unlock"></i>解放 (unlock)</span>
+        <span><i class="lg branch"></i>世代分岐 (EDV)</span>
+      </div>
+    </div>
+    <nav id="route" class="dag" aria-label="DAG ノードごとの観測結果"></nav>
+    <div class="focus" aria-live="polite"><b id="stage"></b><div id="explain"></div></div>
+  </section>
+  <div class="grid">
+    <section class="budget">
+      <div class="title"><h2>設計バジェット</h2><span id="basis" class="tag"></span></div>
+      <div id="charts"></div>
+      <p id="legend"></p>
+    </section>
+    <section class="chat">
+      <div class="title"><h2>追加指示</h2><span class="tag" id="chatState">Pi 未接続</span></div>
+      <div id="messages" role="log" aria-label="送信状況"></div>
+      <form>
+        <label for="text">宛先　Pi メインエージェント</label>
+        <textarea id="text" rows="3" maxlength="1000" placeholder="次のターンで確認してほしいことを入力…" disabled></textarea>
+        <div class="controls"><small id="count">0 / 1000</small><button id="send" disabled>指示を送る　↑</button></div>
+        <p id="feedback" role="status"></p>
+      </form>
+    </section>
+    <section>
+      <div class="title"><h2>エージェント</h2><span class="tag">Trajectory</span></div>
+      <div id="workers" aria-live="polite"></div>
+      <div id="agents"></div>
+      <div id="usage"></div>
+      <p>同じ Pi セッションの状態イベントのみ表示。詳細は Pi で <code>/workflow trajectory</code></p>
+    </section>
+    <section>
+      <div class="title"><h2>テストベンチ</h2><span class="tag">Undine</span></div>
+      <div id="bench"></div>
+      <button class="disabled" disabled>読み取り専用 UI は利用不可</button>
+      <p>編集を禁止するサーバー設定が確認できるまで、Undine UI の起動を停止しています。</p>
+    </section>
+  </div>
+  <footer>ローカル観測専用　·　この画面から承認、マージ、提出はできません。</footer>
+</main>
+</body>
+</html>

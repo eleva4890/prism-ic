@@ -1,0 +1,17 @@
+name: PRISM isolated SKY130A runner qualification
+on: workflow_dispatch
+permissions: {}
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'eleva4890/prism-eda-qualification' && github.event.repository.private &&
+      github.actor == 'eleva4890' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: prism-dac-qa-${{ github.run_id }}
+    timeout-minutes: 10
+    steps:
+      - name: Verify sealed DAC fixture (no chip PR or approval)
+        shell: bash
+        run: |
+          test "${{ runner.environment }}" = self-hosted
+          test "$RUNNER_NAME" = "prism-dac-qa-$GITHUB_RUN_ID"
+          /usr/local/lib/prism-check qualification

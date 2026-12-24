@@ -1,0 +1,36 @@
+schema: prism.dag/v1
+nodes:
+  - {id: C_if, kind: Contract, ports: [spec]}
+  - {id: C_budget, kind: Contract, ports: [W_analog, W_digital, total]}
+  - {id: C_floorplan, kind: Contract, ports: [regions]}
+  - {id: G1_walking_skeleton, kind: Integration, ports: [status]}
+  - id: W_analog
+    kind: Work
+    level: L3
+    ports: [budget, bitstream]
+    write_scope: [workspace/cells/W_analog/design.json]
+  - id: W_digital
+    kind: Work
+    level: L3
+    ports: [budget, bus]
+    write_scope: [workspace/cells/W_digital/design.json]
+  - {id: A_budget_check, kind: Check, ports: []}
+  - {id: I_sensor, kind: Integration, ports: [status]}
+edges:
+  - {kind: bind, from: C_if, port: spec, to: G1_walking_skeleton}
+  - {kind: bind, from: C_floorplan, port: regions, to: G1_walking_skeleton}
+  - {kind: bind, from: C_budget, port: total, to: G1_walking_skeleton}
+  - {kind: unlock, from: G1_walking_skeleton, requires: Frozen, to: W_analog}
+  - {kind: unlock, from: G1_walking_skeleton, requires: Frozen, to: W_digital}
+  - {kind: bind, from: C_if, port: spec, to: W_analog}
+  - {kind: bind, from: C_if, port: spec, to: W_digital}
+  - {kind: bind, from: C_floorplan, port: regions, to: W_analog}
+  - {kind: bind, from: C_floorplan, port: regions, to: W_digital}
+  - {kind: bind, from: C_budget, port: W_analog, to: W_analog}
+  - {kind: bind, from: C_budget, port: W_digital, to: W_digital}
+  - {kind: bind, from: C_budget, port: total, to: A_budget_check}
+  - {kind: bind, from: W_analog, port: budget, to: A_budget_check}
+  - {kind: bind, from: W_digital, port: budget, to: A_budget_check}
+  - {kind: bind, from: W_analog, port: bitstream, to: I_sensor}
+  - {kind: bind, from: W_digital, port: bus, to: I_sensor}
+  - {kind: unlock, from: A_budget_check, requires: Pass, to: I_sensor}

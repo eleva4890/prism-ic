@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "libraries": {},
+  "pdk": null,
+  "tools": {
+    "klayout": "KLayout 0.28.16",
+    "magic": "8.3.678",
+    "netgen": "Netgen 1.5.272",
+    "ngspice": "ngspice-47 : Circuit level simulation program",
+    "xschem": "XSCHEM V3.4.5"
+  }
+}

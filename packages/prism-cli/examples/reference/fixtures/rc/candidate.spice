@@ -1,0 +1,5 @@
+* Reference DUT from an exploration run (not passed to ngspice).
+.subckt rc_filter input output vss
+C1 output vss 1n
+R1 input output 1k
+.ends rc_filter

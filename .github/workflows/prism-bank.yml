@@ -1,0 +1,45 @@
+name: PRISM reference buffer bank
+on:
+  workflow_call:
+    inputs:
+      request_sha256:
+        description: SHA-256 of the protected reference request
+        required: true
+        type: string
+permissions: {}
+jobs:
+  prism-bank:
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.event.repository.private &&
+      github.repository == 'eleva4890/prism-dac4-hg2-rehearsal' && github.actor == 'eleva4890' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+    runs-on: [self-hosted, prism-undine-ephemeral-v1]
+    timeout-minutes: 20
+    outputs:
+      proof: ${{ steps.measure.outputs.proof }}
+    steps:
+      - name: Rebuild reference bank
+        id: measure
+        env:
+          PRISM_ENGINE_SHA: 3b75940ad4ca3f99fcf91124f3d0c9adc4f10d45
+          PRISM_REQUEST_SHA256: ${{ inputs.request_sha256 }}
+          PRISM_UNDINE_ROOT: /opt/prism/undine
+          PRISM_PDK_ROOT: /opt/prism/pdk
+        run: |
+          set -euo pipefail
+          [[ "${{ runner.environment }}" = self-hosted ]]
+          [[ "$PRISM_REQUEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ ! -w /opt/prism/bank && ! -w /opt/prism/bank/engine.sha ]]
+          [[ "$(< /opt/prism/bank/engine.sha)" == "$PRISM_ENGINE_SHA" ]]
+          /opt/prism/bank/venv/bin/python -IB -m prism_runtime.bank_ci
+  receipt:
+    needs: prism-bank
+    name: PRISM bank proof ${{ needs.prism-bank.outputs.proof }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Check comparison
+        env:
+          PROOF: ${{ needs.prism-bank.outputs.proof }}
+        run: |
+          [[ "$PROOF" =~ ^[0-9a-f]{64}$ ]]

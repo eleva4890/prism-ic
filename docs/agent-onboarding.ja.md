@@ -1,0 +1,113 @@
+[English](agent-onboarding.md) · **日本語**
+
+# コーディングエージェント起点のチップ開発立ち上げガイド
+
+[概要](../README.ja.md) · [Bootstrap 手順書](../BOOTSTRAP.ja.md) · [CLI リファレンス](../packages/prism-cli/README.ja.md) · [Pi 拡張](../packages/pi-extension/README.ja.md) · [ダッシュボード](dashboard.ja.md)
+
+このガイドは、**Claude Code / Codex / Antigravity などのホストエージェント**経由で PRISM リポジトリを開いた利用者と、それを支援するエージェント向けの手順です。**ホストエージェントによる導入支援**と、**Pi ガバナンス下での回路探索**の境界を明確にします。
+
+## 3 層の役割分担
+
+| 層 | 役割 | やること／やらないこと |
+|---|---|---|
+| **ホストエージェント**（Claude Code / Codex / Antigravity） | 導入・環境整備アシスタント | 環境確認、Pi の認証済みモデル確認、チップ雛形の生成（`prism init` / `sync` / `doctor`）、ダッシュボード起動までを担当。**PRISM 本体の改変や、HG1/HG2 を迂回した設計の直接編集は行わない。** |
+| **PRISM CLI**（`prism`） | 決定論的検証器 | Git 固定された原本だけから合否・予算・DAG 状態・HG1/HG2 Dossier を再現し、HG1 凍結済みのチップ側 `verify/` オラクルを隔離実行する。 |
+| **チップリポジトリ**（`prism-chip-template` 派生） | チップ固有の開発環境 | 対象 PDK・`governance/{dag,contract,budget,floorplan,plan.json}`・`verify/` オラクル（`prism.l1-measurement/v1`, `prism.work-measurement/v1`）・`workspace/cells/<WorkID>/` DUT を所有する。 |
+| **Pi + PRISM 拡張** | ガバナンス付き設計環境 | 隔離された Worktree と Rootless Docker Worker 上で `Architect` / `Builder` / 異種ベンダー `Reviewer` を動かし、監査可能な資料と証跡を生成する。 |
+
+## 推奨ワークフロー：PRISM 本体とチップテンプレートの分離
+
+PRISM 本体は **チップ・PDK 非依存** のガバナンスエンジンです。チップ固有の PDK 設定やテストベンチは PRISM 本体へ入れず、必ずテンプレート派生のチップリポジトリ側へ置きます：
+
+1. **チップリポジトリ作成**: ネイティブ Linux 領域に `prism-chip-template` から独立したチップリポジトリを作成する。
+2. **Pre-HG1 準備**: `governance/{dag.yaml, contract.json, budget.yaml, floorplan.yaml, plan.json}`（`compute_budget`・`abort_policy`・各 Work の `oracle_cmd` を含む）と `prism.json`（異ベンダーモデル）を定義し、`verify/run_l1.py` / `verify/run_work.py` に対象 PDK/EDA を接続する。
+3. **HG1 審査と凍結**: 決定論的に生成された `HG1_DOSSIER.md` と `hg1_manifest.json` を確認し、チャット承認 `trustful`（`prism hg1-trustful --decision Approve --confirm-subject <subject_sha256>`）または YubiKey `Strict`（`prism hg1-yubikey`）で署名・凍結する。
+4. **Micro / Meso ループ**: Builder は `workspace/cells/<WorkID>/` のみ編集可能。PRISM 本体は HG1 凍結コミットの `verify/` だけを読出専用で隔離実行して Atomic Gate・予算保存則・Level 1 ECO を判定する（`verify/` や `governance/` への変更は実行前に fail-closed 拒否）。
+5. **3 層 HG2 テープアウト裁定**: Layer 0 決定論的 CI（`CanTapeout`）→ Layer 1 異ベンダー Reviewer（`REVIEWER_AUDIT.md`, Veto 権のみ）→ Layer 2 人間最終裁定（`HG2_DOSSIER.md`: `APPROVE_TAPEOUT` / `SCRAP_AND_REBUILD` / `ECO_ROLLBACK_TO_HG1` / `REJECT_TO_ITERATE` / `ABORT_PROJECT`、チップ外 YubiKey 署名）。
+
+## 2 つの始め方
+
+1. **まずはローカル体験（Pi・PDK・モデル認証すべて不要）**
+   - 最小デモと DAG ダッシュボードで PRISM の判定フローを確認する：
+
+```bash
+(cd packages/prism-cli && uv run --locked python -m examples.atomic.demo)
+```
+
+```bash
+(cd packages/prism-cli && uv run --locked prism dashboard --mode undine)
+```
+
+2. **新規チッププロジェクトの立ち上げ（ホストエージェントと対話しながら）**
+   - PRISM 本体のファイルは変更せず、以下の Step 1〜4 に進む。
+
+## Step 1: 環境と認証済みモデルの確認（推論ゼロ・読取専用）
+
+ホストエージェントはまずツールと Pi の認証済みモデル一覧を確認する：
+
+```bash
+uname -s
+git --version
+uv --version
+python3 --version
+node --version
+pi --version
+pi --offline --list-models
+```
+
+- **Windows + WSL2 利用者**：チップは必ず **WSL2 内のネイティブ Linux ファイルシステム**（例 `~/chips/my-dac`）に作成する。`/mnt/c/...`、シンボリックリンク、既存 Git リポジトリ内は不可。
+- 必須ツールが不足している場合は、不足名だけ報告して停止する。
+
+## Step 2: 利用者と 3 点だけ確認する
+
+`prism init` の前に、ホストエージェントは次の 3 点を 1 ターンで確認する：
+
+1. **モード**：
+   - `mock` — 合成 2 セル／6 ノード（PDK 不要。Pi・ダッシュボード・予算／ECO の流れを最短で試せる）。
+   - `undine` — 実 EDA 測定（`Stage 0` SKY130A 4-bit DAC または `Stage 1` SG13G2 温度センサー。`PRISM_UNDINE_ROOT`・`PRISM_PDK_ROOT`・`PRISM_SPEC` が必要）。
+2. **作成先ディレクトリ（`CHIP`）**：
+   - 空の専用 Linux パス（例 `$HOME/chips/my-dac`）。
+3. **お気に入りモデルの割り当て（`Architect` / `Builder` / `Reviewer`）**：
+   - `pi --offline --list-models` に出たモデルから `provider/model:thinking` 形式（例 `:medium`、`:high`）で選ぶ。
+   - **異種ベンダー監査ルール**：`Reviewer` は `Architect`・`Builder` のどちらとも**異なるベンダー系列**にする必要がある。
+
+### 対応プロバイダとベンダー分類
+
+| ベンダー系列 | 受理される `provider/model` パターン |
+|---|---|
+| **OpenAI** | `openai/gpt-*`、`openai/o1*`、`openai/o3*`、`openai/o4*`、`openai-codex/gpt-*`、`azure-openai-responses/gpt-*` |
+| **Anthropic** | `anthropic/claude-*` |
+| **Google** | `google/gemini-*`、`google-vertex/gemini-*`、`google-ai-ultra/gemini-*`、`google-gemini-cli/gemini-*`、および固定 ID `openrouter/google/gemini-4-carbon`・`openrouter/google/gemini-4-neon` |
+
+`openrouter/auto` や `-latest` のような可変エイリアス・未知の中継プロバイダは Fail-Closed で拒否される。
+
+**異種ベンダー組み合わせ例**：
+- Google（`google-ai-ultra/gemini-4-carbon:high` ＋ `google-ai-ultra/gemini-4-neon:medium`）→ OpenAI Reviewer（`openai-codex/gpt-6.3-astra:high`）
+- Anthropic（`anthropic/claude-...:high`）→ Google または OpenAI Reviewer
+- OpenAI（`openai-codex/...:medium`）→ Anthropic または Google Reviewer
+- **1 社しか認証がない場合の Mock 例外**：OpenAI Codex のみで `mock` を試す場合は、既定構成（`openai-codex/gpt-6.2-sol:medium` ＋ Reviewer `openai-codex/gpt-6.3-astra:high`）が `vendors: WARN` 付きで許可される。
+
+## Step 3: 雛形生成・厳格診断・ダッシュボード起動
+
+[Bootstrap](../BOOTSTRAP.ja.md) の §2〜6 に従って隔離環境へ固定エンジンを導入し、`prism init` → `prism sync --check` → `prism doctor --strict` → 初回コミット（`bootstrap/prism-v031`）を完了する。
+
+初期化後、進捗を視覚的に追うにはローカル専用のダッシュボードを起動する：
+
+```bash
+"$PRISM_CLI" dashboard --mode "$PRISM_MODE"
+```
+
+## Step 4: Pi へのハンドオフ
+
+初回コミットが `doctor --strict` を通ったら、ホストエージェントはチップリポジトリの操作を終え、[Pi 拡張](../packages/pi-extension/README.ja.md) の起動手順を利用者に渡す：
+
+- [Worker 隔離](worker-isolation.ja.md) に沿って環境変数（`PRISM_ENGINE_SHA`、`PRISM_CI_SHA`、`PRISM_MODE`、`PRISM_CLI`、`PRISM_WORKER_IMAGE`）を設定し、`bash "$ENGINE/packages/pi-extension/start.sh"` で Pi を起動。
+- Pi 内で `/prism-status`（4 ワークフロー登録確認）と `/prism-dashboard` を確認し、`workflows/phase0-skeleton.js`（`{"epoch":1}`）から開始する。
+- **承認モードの選び方**：YubiKey なしでローカル HG1 を進める場合は [trustful モード](trustful-hg1.ja.md)（Gatekeeper の専用ソフトウェア鍵）が手軽。高保証な HG1 および HG2 には [Strict（YubiKey）](yubikey-hg1.ja.md) を使う。
+
+## あとからモデルを変更する場合
+
+審査・凍結の途中でない既存チップでモデルを切り替える場合：
+1. `governance/project.json` の `models` を更新する（異種ベンダー Reviewer 制約を維持）。
+2. `"$PRISM_CLI" sync --root "$CHIP"` で `.pi/pi-extensible-workflows/settings.json` を再生成する。
+3. `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode "$PRISM_MODE" --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` で再確認する。

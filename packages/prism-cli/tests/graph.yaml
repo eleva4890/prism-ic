@@ -1,0 +1,23 @@
+schema: prism.dag/v1
+nodes:
+  - {id: C_if_sampled_mv, kind: Contract, ports: [spec]}
+  - {id: C_budget, kind: Contract, ports: [frontend, qualifier, total]}
+  - {id: G1_walking_skeleton, kind: Check, ports: [status]}
+  - {id: W_frontend, kind: Work, level: L3, ports: [logical, physical, budget], write_scope: [workspace/cells/W_frontend/layout.json]}
+  - {id: W_qualifier, kind: Work, level: L2, ports: [rtl, budget], write_scope: [workspace/cells/W_qualifier/qualifier.sv]}
+  - {id: A_integration, kind: Integration, ports: [status]}
+  - {id: A_budget_check, kind: Check, ports: [status]}
+edges:
+  - {kind: bind, from: C_if_sampled_mv, port: spec, to: G1_walking_skeleton}
+  - {kind: bind, from: C_budget, port: total, to: G1_walking_skeleton}
+  - {kind: unlock, from: G1_walking_skeleton, requires: Frozen, to: W_frontend}
+  - {kind: unlock, from: G1_walking_skeleton, requires: Frozen, to: W_qualifier}
+  - {kind: bind, from: C_if_sampled_mv, port: spec, to: W_frontend}
+  - {kind: bind, from: C_if_sampled_mv, port: spec, to: W_qualifier}
+  - {kind: bind, from: C_budget, port: frontend, to: W_frontend}
+  - {kind: bind, from: C_budget, port: qualifier, to: W_qualifier}
+  - {kind: bind, from: W_frontend, port: logical, to: A_integration}
+  - {kind: bind, from: W_qualifier, port: rtl, to: A_integration}
+  - {kind: bind, from: W_frontend, port: budget, to: A_budget_check}
+  - {kind: bind, from: W_qualifier, port: budget, to: A_budget_check}
+  - {kind: bind, from: C_budget, port: total, to: A_budget_check}

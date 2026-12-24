@@ -1,0 +1,200 @@
+"""Read-only projections and loopback API. No live chip, user logs or external services."""
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+
+from adapters.mock import design
+from prism_core.canonical import canonical, digest
+from prism_core.dac_work import audit
+from prism_fixtures import FRONT, commit, create_chip
+from prism_runtime.audit import audit_project
+from prism_runtime.dashboard import Monitor, Server
+from prism_runtime.dashboard_view import empty, project, snapshot
+from prism_runtime.gate import gate_check
+from prism_runtime.reviews import review_project
+
+
+class ProjectionTests(unittest.TestCase):
+    def test_active_worker_survives_history_eviction(self):
+        monitor = Monitor('undine')
+        for i in range(40):
+            monitor.observe(dict(type='worker', id=f'{i:08x}-0123-4567-89ab-000000000000', role='prism-builder',
+                                 state='running' if i == 0 else 'completed'))
+        workers = monitor.state()['workers']
+        self.assertEqual(len(workers), 32)
+        self.assertEqual(workers[0]['state'], 'running')
+
+    def test_worker_projection_is_bounded_and_has_no_authority(self):
+        monitor = Monitor('undine')
+        for i in range(40):
+            monitor.observe(dict(type='worker', id=f'{i:08x}-0123-4567-89ab-000000000000', role='prism-builder',
+                                 state='completed', prompt='secret', can_tapeout=True))
+        monitor.observe(dict(type='worker', id='x'*36, role='prism-builder', state='running'))
+        view = monitor.state()
+        self.assertEqual(len(view['workers']), 32)
+        self.assertEqual(view['workers'][-1], dict(id='00000027', role='builder', state='completed'))
+        self.assertNotIn('secret', json.dumps(view))
+        self.assertFalse(view['can_tapeout'])
+
+    def test_checkpoint_event_does_not_carry_a_vote_or_release_work(self):
+        monitor = Monitor('undine')
+        for status in ('ready_for_checkpoint', 'awaiting_human_signature'):
+            monitor.observe(dict(type='checkpoint_status', status=status, commit='b'*40,
+                                 approval_mode='trustful', text='do-not-display'))
+            state = monitor.state()
+            self.assertEqual(state['approval_mode'], 'trustful')
+            self.assertEqual(state['states'], {'hg1': status})
+            self.assertFalse(state['can_tapeout'])
+            self.assertNotIn('do-not-display', json.dumps(state))
+        monitor.observe(dict(type='checkpoint_status', status='frozen', commit='b'*40, approval_mode='strict'))
+        monitor.observe(dict(type='checkpoint_status', status='ready_for_checkpoint', commit='b'*40, approval_mode='auto'))
+        self.assertEqual(monitor.state()['states'], {'hg1': 'awaiting_human_signature'})
+
+    def test_personal_snapshot_is_bound_to_the_report_not_the_current_chip(self):
+        subject = {'ci': {'merge_sha': 'a'*40}}
+        report = dict(domain='undine', schema='prism.personal-hg1-state/v1', status='ready_for_checkpoint',
+                      can_promote=False, can_tapeout=False, g1_frozen=False, work_released=False,
+                      subject=subject, subject_sha256=digest(subject))
+        self.assertEqual(project('undine', report)['states'], {'hg1': 'ready_for_checkpoint'})
+        for mode in ('strict', 'trustful'):
+            self.assertEqual(project('undine', dict(report, approval_mode=mode))['approval_mode'], mode)
+        with self.assertRaises(ValueError):
+            project('undine', dict(report, approval_mode='untrusted label'))
+        report['work_released'] = True
+        with self.assertRaises(ValueError):
+            project('undine', report)
+        report['work_released'] = False
+        subject['ci']['merge_sha'] = 'b'*40
+        with self.assertRaises(ValueError):
+            project('undine', report)
+
+    def test_real_mock_outputs_replacement_and_unmatched_build(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            root = folder / 'chip'
+            base = create_chip(root)
+            for label, fingers, outcome in [('over', 25, 'Fail'), ('pass', 20, 'Pass')]:
+                (root / FRONT).write_bytes(canonical(design(fingers)))
+                commit(root, label)
+                gate_check(root, base, 'W_frontend', output=folder / label)
+                path = folder / label / 'GateResult.json'
+                view = snapshot('mock', path)
+                self.assertEqual(view['states']['work'], 'full · ' + outcome)
+                self.assertNotIn('freeze', view['states'])
+                self.assertFalse(view['can_tapeout'])
+                rows = view['charts'][0]['rows']
+                self.assertEqual([r['metric'] for r in rows if r['value'] > r['limit']],
+                                 ['i_tx_ua', 'power_uw'] if label == 'over' else [])
+                self.assertEqual(snapshot('undine', path)['source'], 'invalid')
+            budget = project('mock', audit_project(root))
+            self.assertEqual(budget['basis'], 'forecast')
+            self.assertEqual(budget['states'], {'budget': 'Pending'})
+            review = project('mock', review_project(root, 'hg2_tapeout', 1))
+            self.assertEqual(review['states'], {'skeleton': 'Valid', 'freeze': 'frozen', 'work': '0 / 2 Valid',
+                                                'budget': 'Unverified', 'hg2': 'blocked'})
+            self.assertEqual(review['basis'], 'forecast')
+            path.write_bytes((folder / 'over/GateResult.json').read_bytes())
+            self.assertEqual(snapshot('mock', path)['source'], 'invalid')
+            path.write_text('{"domain":"mock","domain":"undine"}')
+            self.assertEqual(snapshot('mock', path)['charts'], [])
+            path.unlink()
+            self.assertEqual(snapshot('mock', path)['states'], {})
+
+    def test_nominal_never_closes_work_or_physical(self):
+        caps = {'static_na': 500000, 'static_nw': 900000}
+        plan = {'allocations': {'W_dac': caps}, 'total': caps}
+        screen = dict(schema='prism.dac-screen/v1', node='W_dac', domain='undine', work_result='Unverified',
+                      result='Pass', can_tapeout=False, pvt={'measured': ['TT'], 'missing': ['SS', 'FF']},
+                      physical={'status': 'Unverified'}, budget_audit=audit(plan, 123, 1800))
+        report = dict(domain='undine', can_promote=False, node='W_dac', can_tapeout=False, work_released=True,
+                      commit_sha='a'*40, freeze_sha256='b'*64, status='measured', screen=screen)
+        view = project('undine', report)
+        self.assertEqual(view['states'], dict(freeze='frozen', work='measured', budget='Incomplete', physical='Unverified'))
+        self.assertEqual(view['pvt'], [1, 2])
+        self.assertEqual([r['value'] for r in view['charts'][0]['rows']], [None, 123, 222])
+        self.assertFalse(view['can_tapeout'])
+        screen['can_tapeout'] = True
+        with self.assertRaises(ValueError):
+            project('undine', report)
+
+    def test_reference_and_review_filter(self):
+        self.assertEqual(empty('undine')['basis'], 'reference')
+        facts = dict(domain='undine', recipe='dac4-tran/v1', gate_type='hg1_skeleton', commit_sha='a'*40,
+                     budget={'total': {'area_um2': 10, 'static_na': 50, 'static_nw': 90},
+                             'allocations': {'W_dac': {'area_um2': 5, 'static_na': 30, 'static_nw': 54}}},
+                     private_context='should-not-appear')
+        report = dict(domain='undine', gate_type='hg1_skeleton', schema='prism.workflow/v1', facts=facts,
+                      facts_sha256=digest(facts), status='blocked', can_promote=False, can_tapeout=False)
+        view = project('undine', report)
+        self.assertEqual(view['states'], {'hg1': 'blocked', 'skeleton': 'observed'})
+        self.assertNotIn('should-not-appear', json.dumps(view))
+        facts['commit_sha'] = 'b'*40
+        with self.assertRaises(ValueError):
+            project('undine', report)
+        report['can_tapeout'] = True
+        with self.assertRaises(ValueError):
+            project('undine', report, live=True)
+
+
+class DashboardTests(unittest.TestCase):
+    def setUp(self):
+        self.sent: list[dict] = []
+        self.monitor = Monitor('mock', send=self.sent.append)
+        self.server = Server(self.monitor)
+        thread = Thread(target=self.server.serve_forever, args=(0.02,))
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+
+    def request(self, path='/api/state', body=None, **headers):
+        conn = HTTPConnection(self.server.host, timeout=2)
+        try:
+            conn.request('POST' if body is not None else 'GET', path, body=body, headers={
+                'X-Prism-Session': self.server.token, 'Origin': self.server.origin,
+                'Content-Type': 'application/json', **headers})
+            response = conn.getresponse()
+            self.assertEqual(response.getheader('Cache-Control'), 'no-store')
+            self.assertIsNone(response.getheader('Access-Control-Allow-Origin'))
+            self.assertIn("frame-ancestors 'none'", response.getheader('Content-Security-Policy'))
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def test_routes_host_token_and_origin(self):
+        for path in ('/', '/app.js', '/app.css'):
+            status, body = self.request(path)
+            self.assertEqual(status, 200)
+            self.assertNotIn(self.server.token.encode(), body)
+        self.assertIn(b'dag-legend', self.request('/')[1])
+        js = self.request('/app.js')[1]
+        self.assertIn(b'dagSpec', js)
+        self.assertIn(b'drawEdges', js)
+        self.assertEqual(self.request('/../cli.py')[0], 404)
+        self.assertEqual(self.request(Host='other.example')[0], 403)
+        self.assertEqual(self.request(**{'X-Prism-Session': 'other'})[0], 403)
+        for headers in ({'Origin': 'null'}, {'Origin': 'http://localhost'}, {'X-Prism-Session': ''}):
+            self.assertEqual(self.request('/api/instructions', b'{"text":"test"}', **headers)[0], 403)
+        self.assertEqual(self.request('/api/approve', b'{}')[0], 404)
+        self.assertFalse(self.sent)
+
+    def test_bounded_instructions_only_receipts_returned(self):
+        path = '/api/instructions'
+        for bad in ({'text': ' '}, {'text': 'x'*1001}, {'text': '\x1b'}, {'text': 'test', 'target': 'reviewer'}):
+            self.assertEqual(self.request(path, canonical(bad))[0], 400)
+        self.assertEqual(self.request(path, b' '*8193)[0], 413)
+        self.assertEqual(self.request(path, b'{}', **{'Content-Type': 'text/plain'})[0], 400)
+        message = canonical({'text': '電力を確認'})
+        for _ in range(8):
+            self.assertEqual(self.request(path, message)[0], 202)
+        self.assertEqual(self.request(path, message)[0], 429)
+        key = self.sent[0]['id']
+        self.monitor.observe({'type': 'receipt', 'id': key, 'state': 'forwarded'})
+        self.assertEqual(self.request(path, message)[0], 202)
+        state = json.loads(self.request()[1])
+        self.assertEqual(state['receipts'][key], 'forwarded')
+        self.assertNotIn('電力を確認', str(state))
+        self.assertEqual(Monitor('mock').instruction({'text': 'test'})[0], 409)

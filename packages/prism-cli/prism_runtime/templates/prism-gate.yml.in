@@ -1,0 +1,103 @@
+name: PRISM v0.3.1 external gate
+on:
+  workflow_call:
+    inputs:
+      mode:
+        required: true
+        type: string
+    secrets:
+      PRISM_ENGINE_TOKEN:
+        required: true
+permissions:
+  contents: read
+jobs:
+  prism-gate:
+    # Ineligible requests fail on a hosted runner before checkout, never dispatch native EDA.
+    runs-on: >-
+      ${{ inputs.mode == 'undine' && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.repository.private && github.base_ref == 'main' &&
+      (github.repository == 'eleva4890/prism-stage0-dac4' ||
+      github.repository == 'eleva4890/prism-stage1-temperature') &&
+      'prism-undine-ephemeral-v1' || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    outputs:
+      subject: ${{ steps.verify.outputs.subject }}
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      MERGE_SHA: ${{ github.sha }}
+    steps:
+      - name: Require a same-repository pull request
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REQUESTED_MODE: ${{ inputs.mode }}
+        run: |
+          if [[ "$REQUESTED_MODE" != mock ]]; then
+            test "$REQUESTED_MODE" = undine
+            test "${{ runner.environment }}" = self-hosted
+            test -x /opt/prism/undine/.pixi/envs/default/bin/python
+            test -d /opt/prism/pdk/ciel
+          else
+            test "${{ runner.environment }}" = github-hosted
+          fi
+          test "$GITHUB_EVENT_NAME" = pull_request
+          test "$HEAD_REPO" = "$GITHUB_REPOSITORY"
+          [[ "$GITHUB_REF" =~ ^refs/pull/[0-9]+/merge$ ]]
+      - name: Check out trusted PRISM engine
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: __ENGINE_REPOSITORY__
+          ref: __ENGINE_SHA__
+          token: ${{ secrets.PRISM_ENGINE_TOKEN }}
+          path: engine
+          persist-credentials: false
+      - name: Install only the locked Python 3.12 Linux wheel
+        working-directory: engine/packages/prism-cli
+        run: |
+          /usr/bin/python3.12 -I -m venv "$RUNNER_TEMP/prism-env"
+          printf '%s\n' '__CI_REQUIREMENT__' > "$RUNNER_TEMP/prism-wheel.txt"
+          wheels=()
+          if [[ "${{ runner.environment }}" = self-hosted ]]; then
+            wheels=(--no-index --find-links /opt/prism/wheels)
+          fi
+          "$RUNNER_TEMP/prism-env/bin/python" -I -m pip --isolated install "${wheels[@]}" --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/prism-wheel.txt"
+      - name: Check out chip test merge and measurement ancestry as data only
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          path: chip
+          persist-credentials: false
+      - name: Verify managed files and independently replay the requested gate
+        id: verify
+        env:
+          REQUESTED_MODE: ${{ inputs.mode }}
+          PRISM_ENGINE_SHA: __ENGINE_SHA__
+        working-directory: engine/packages/prism-cli
+        run: |
+          unset PYTHONPATH PYTHONHOME
+          py="$RUNNER_TEMP/prism-env/bin/python"
+          "$py" -m prism_runtime sync --check --root "$GITHUB_WORKSPACE/chip" --json
+          extra=()
+          if [[ "$REQUESTED_MODE" = undine ]]; then
+            export PRISM_UNDINE_ROOT=/opt/prism/undine PRISM_PDK_ROOT=/opt/prism/pdk PRISM_OSDI_STORE=/opt/prism/store
+            extra=(--engine-sha "$PRISM_ENGINE_SHA" --output "$RUNNER_TEMP/prism-eda")
+          fi
+          "$py" -m prism_runtime gate-ci --mode "$REQUESTED_MODE" --root "$GITHUB_WORKSPACE/chip" --base "$BASE_SHA" --head "$HEAD_SHA" --merge "$MERGE_SHA" --json --actions-receipt "${extra[@]}"
+  receipt:
+    needs: prism-gate
+    name: PRISM receipt ${{ needs.prism-gate.outputs.subject }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name: Require a complete machine digest
+        env:
+          SUBJECT: ${{ needs.prism-gate.outputs.subject }}
+        run: |
+          if [[ "${{ inputs.mode == 'undine' }}" = true ]]; then
+            [[ "$SUBJECT" =~ ^[a-f0-9]{64}\.[a-f0-9]{64}$ ]]
+          else
+            [[ "$SUBJECT" =~ ^[a-f0-9]{64}$ ]]
+          fi

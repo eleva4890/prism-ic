@@ -1,0 +1,185 @@
+"""Project one observation for display. Never merge reports or issue permissions."""
+from pathlib import Path
+
+from prism_core.canonical import commit_sha, digest, hex_digest
+from prism_core.dag import G1
+from prism_core.hg1 import MODES
+from prism_core.l1 import DAC, SENSOR
+from prism_core.review import DISTILL, HG1, HG2
+
+from .documents import load_json, parse_quantities, read_file
+
+AXES = {
+    'mock': ('area_um2', 'i_tx_ua', 'power_uw', 'noise_uv'),
+    DAC: ('area_um2', 'static_na', 'static_nw'),
+    SENSOR: ('area_um2', 'idd_ua', 'power_nw_at_1320mv'),
+}
+NODES = {'mock': ('W_frontend', 'W_qualifier'), DAC: ('W_dac',), SENSOR: ('W_analog', 'W_digital')}
+GATES = {HG1: 'hg1', DISTILL: 'edv', HG2: 'hg2'}
+INVALID = (ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError, OSError)
+
+
+def _require(test):
+    if not test:
+        raise ValueError('invalid dashboard observation')
+
+
+def _number(value):
+    _require(type(value) is int and 0 <= value < 2**53)
+    return value
+
+
+def _rows(profile, values, limits):
+    return [{'metric': k, 'value': None if values.get(k) is None else _number(values[k]),
+             'limit': None if limits.get(k) is None else _number(limits[k])} for k in AXES[profile]]
+
+
+def _allocations(profile, plan):
+    for key in AXES[profile]:
+        _number(plan['total'][key])
+        for node in NODES[profile]:
+            _number(plan['allocations'][node][key])
+    return [{'label': node, 'rows': _rows(profile, plan['allocations'][node], plan['total'])}
+            for node in NODES[profile]]
+
+
+def empty(mode, source='waiting'):
+    """An explicit reference plan, never the alleged state of an existing chip."""
+    profile = 'mock' if mode == 'mock' else DAC
+    folder = Path(__file__).with_name('templates')
+    path = (folder if mode == 'mock' else folder / 'dac') / 'budget.yaml'
+    return {'mode': mode, 'source': source, 'states': {}, 'commit': None, 'profile': profile,
+            'basis': 'reference', 'charts': _allocations(profile, parse_quantities(read_file(path)))
+            if source == 'waiting' else [], 'can_tapeout': False}
+
+
+def _forecast(view, audit, limits):
+    used = {k: _number(audit['forecast'][k]['used_ceil']) for k in AXES['mock']}
+    caps = {k: _number(limits[k]) for k in AXES['mock']}
+    view.update(basis='measured' if audit.get('all_measured') is True else 'forecast',
+                charts=[{'label': 'Chip', 'rows': _rows('mock', used, caps)}])
+
+
+def _review(view, report, *, live):
+    facts = report['facts']
+    gate, status = report['gate_type'], report['status']
+    _require(facts['domain'] == view['mode'] and facts['gate_type'] == gate and report['can_tapeout'] is False)
+    if not live:
+        _require(digest(facts) == report['facts_sha256'])
+    _require(status in ('ready_for_review', 'blocked') or
+             (gate == DISTILL and status == 'mock_draft') or
+             (gate != DISTILL and status in ('pending_external_ci', 'vetoed')))
+    view['commit'] = commit_sha(facts['commit_sha'])
+    states = view['states']
+    if gate == HG1:
+        states['skeleton'] = 'observed'
+    if view['mode'] == 'undine':
+        _require(gate == HG1 and facts['recipe'] in (DAC, SENSOR))
+        profile = view['profile'] = facts['recipe']
+        view['charts'] = _allocations(profile, facts['budget'])
+        view['basis'] = 'allocation'
+    else:
+        nodes = facts['states']
+        for node in (G1, *NODES['mock'], 'A_budget_check'):
+            _require(nodes[node]['status'] in ('Valid', 'Unverified', 'Stale'))
+        states['skeleton'] = nodes[G1]['status']
+        states['freeze'] = 'frozen' if nodes[G1]['frozen'] else 'unfrozen'
+        view['work'] = {node: nodes[node]['status'] for node in NODES['mock']}
+        states['work'] = f"{list(view['work'].values()).count('Valid')} / {len(view['work'])} Valid"
+        states['budget'] = nodes['A_budget_check']['status']
+        _forecast(view, facts['budget'], facts['limits'])
+    states[GATES[gate]] = status
+
+
+def _work(view, report):
+    _require(report['node'] == 'W_dac' and report['work_released'] is True and report['can_tapeout'] is False)
+    hex_digest(report['freeze_sha256'], 'freeze')
+    status = report['status']
+    _require(status in ('work_released', 'measured', 'receipt_matched', 'external_matched'))
+    states = view['states']
+    states.update(freeze='frozen', work=status)
+    if status == 'work_released':
+        return
+    screen = report['screen']
+    _require(screen['schema'] == 'prism.dac-screen/v1' and screen['node'] == 'W_dac'
+             and screen['domain'] == 'undine' and screen['work_result'] == 'Unverified'
+             and screen['result'] in ('Pass', 'Fail') and screen['can_tapeout'] is False)
+    view['screen'] = screen['result']
+    pvt = screen['pvt']
+    _require(isinstance(pvt['measured'], list) and isinstance(pvt['missing'], list))
+    view['pvt'] = [len(pvt['measured']), len(pvt['missing'])]
+    audit = screen['budget_audit']
+    _require(audit['status'] in ('Fail', 'Incomplete') and screen['physical']['status'] == 'Unverified')
+    states.update(budget=audit['status'], physical='Unverified')
+    rows = audit['allocation']
+    measured, limits = {}, {}
+    for key in ('static_na', 'static_nw'):
+        measured[key] = _number(rows[key]['used_ceil'])
+        rest = rows[key]['remaining_floor']
+        _require(type(rest) is int)
+        limits[key] = measured[key] + rest
+    view.update(basis='nominal', charts=[{'label': 'W_dac', 'rows': _rows(DAC, measured, limits)}])
+
+
+def project(mode, report, *, build=None, live=False):
+    """Only whitelisted labels and numeric fields may reach the browser."""
+    _require(report['domain'] == mode and report['can_promote'] is False
+             and report.get('can_tapeout', False) is False)
+    view = empty(mode, 'pi' if live else 'file')
+    schema = report.get('schema')
+    states = view['states']
+    if mode == 'undine' and 'approval_mode' in report:
+        _require(report['approval_mode'] in MODES.values())
+        view['approval_mode'] = report['approval_mode']
+    if schema == 'prism.workflow/v1':
+        _review(view, report, live=live)
+    elif mode == 'undine' and schema == 'prism.personal-hg1-state/v1':
+        status = report['status']
+        _require(status in ('ready_for_checkpoint', 'awaiting_human_signature', 'approved_pending_merge',
+                            'rejected', 'frozen') and report['can_tapeout'] is False
+                 and report['g1_frozen'] is (status == 'frozen') and report['work_released'] is (status == 'frozen'))
+        _require(digest(report['subject']) == report['subject_sha256'])
+        view['commit'] = commit_sha(report['subject']['ci']['merge_sha'])
+        view['profile'] = 'undine'
+        states['hg1'] = status
+        if status == 'frozen':
+            _require(report['signature_verified'] is True)
+            states.update(freeze='frozen', work='work_released')
+    else:
+        view['commit'] = commit_sha(report['commit_sha'])
+        if mode == 'undine' and schema is None:
+            _work(view, report)
+        elif mode == 'mock' and schema == 'prism.gate-result/v1':
+            node = report['node']
+            _require(node in NODES['mock'] and report['run'] in ('fast', 'full') and report['result'] in ('Pass', 'Fail'))
+            states['work'] = report['run'] + ' · ' + report['result']
+            limits = {}
+            if build is not None:
+                _require(build['schema'] == 'prism.build/v1' and all(
+                    report[k] == build[k] for k in ('domain', 'node', 'base_sha', 'commit_sha', 'run', 'undine_lock_hash')))
+                limits = build['contracts']['C_budget.' + node]
+            view.update(basis='trial', charts=[{'label': node, 'rows': _rows('mock', report['budget'], limits)}])
+            if 'budget_audit' in report:
+                check = report['budget_audit']['check']
+                _require(check in ('Pass', 'Fail', 'Pending'))
+                states['budget'] = check
+        elif mode == 'mock' and schema == 'prism.budget-audit/v1':
+            _require(report['check'] in ('Pass', 'Fail', 'Pending') and type(report['all_measured']) is bool)
+            states['budget'] = report['check']
+            _forecast(view, report, report['limits'])
+        else:
+            raise ValueError('unsupported report')
+    return view
+
+
+def snapshot(mode, path):
+    try:
+        report = load_json(path)
+        build = None
+        if report.get('schema') == 'prism.gate-result/v1' and path.name == 'GateResult.json':
+            sidecar = path.with_name('BuildSpec.json')
+            if sidecar.exists():
+                build = load_json(sidecar)
+        return project(mode, report, build=build)
+    except INVALID:
+        return empty(mode, 'invalid')

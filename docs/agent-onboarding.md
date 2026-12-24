@@ -1,0 +1,113 @@
+**English** · [日本語](agent-onboarding.ja.md)
+
+# Starting a Chip Project with a Coding Agent
+
+[Overview](../README.md) · [Bootstrap Runbook](../BOOTSTRAP.md) · [CLI Reference](../packages/prism-cli/README.md) · [Pi Extension](../packages/pi-extension/README.md) · [Dashboard](dashboard.md)
+
+This guide is for users opening PRISM through a **host coding agent** (such as **Claude Code**, **Codex**, or **Antigravity**) and for the agent assisting them. It separates **host-agent setup** from **Pi-governed IC exploration**.
+
+## Why Three Layers?
+
+| Layer | Role | What It Should / Should Not Do |
+|---|---|---|
+| **Host Coding Agent** (Claude Code / Codex / Antigravity) | Onboarding assistant | Check prerequisites, list your authenticated Pi models, scaffold the chip repo (`prism init` / `sync` / `doctor`), and launch the local dashboard. **Never** edit PRISM Core or bypass HG1/HG2 to edit chip designs directly. |
+| **PRISM CLI** (`prism`) | Deterministic verifier | Computes pass/fail, budgets, DAG state, HG1/HG2 Dossiers, and executes frozen `verify/` chip oracles strictly from Git-pinned inputs. |
+| **Chip Repository** (`prism-chip-template`) | Chip-specific workspace | Owns target PDK, `governance/{dag,contract,budget,floorplan,plan.json}`, `verify/` oracles (`prism.l1-measurement/v1` & `prism.work-measurement/v1`), and `workspace/cells/<WorkID>/` DUTs. |
+| **Pi + PRISM Extension** | Governed design workspace | Runs `Architect`, `Builder`, and cross-vendor `Reviewer` inside isolated worktrees and Rootless Docker workers to produce verifiable review briefs and evidence. |
+
+## Recommended Workflow: Engine + Chip Template Separation
+
+PRISM Core is **chip- and PDK-agnostic**. Never add chip-specific PDKs or testbenches to the `prism` engine repository:
+
+1. **Derive a chip repository** from `prism-chip-template` (`feat/v1-generic-template`) on a native Linux filesystem.
+2. **Pre-HG1 Setup**: Define `governance/{dag.yaml, contract.json, budget.yaml, floorplan.yaml, plan.json}` (including `compute_budget`, `abort_policy`, and per-Work `oracle_cmd`), connect your PDK/EDA toolchain in `verify/run_l1.py` and `verify/run_work.py`, and configure cross-vendor models in `prism.json`.
+3. **HG1 Review & Freeze**: Generate the deterministic `HG1_DOSSIER.md` and Canonical JSON `hg1_manifest.json`. Approve via chat-delegated `trustful` (`prism hg1-trustful --decision Approve --confirm-subject <subject_sha256>`) or hardware `Strict` (`prism hg1-yubikey`), then merge to freeze `governance/` and `verify/`.
+4. **Micro & Meso Loops**: Builders edit **only** `workspace/cells/<WorkID>/`. PRISM extracts `verify/` read-only from the HG1-frozen commit to evaluate Atomic Gates and Level 1 physical budget ECOs (any edit to `verify/` or `governance/` is rejected fail-closed).
+5. **3-Layer HG2 Tapeout Gate**: Layer 0 deterministic CI (`CanTapeout`) → Layer 1 cross-vendor Reviewer (`REVIEWER_AUDIT.md`, Veto-only) → Layer 2 human sovereign decision (`HG2_DOSSIER.md`: `APPROVE_TAPEOUT` / `SCRAP_AND_REBUILD` / `ECO_ROLLBACK_TO_HG1` / `REJECT_TO_ITERATE` / `ABORT_PROJECT`, signed externally via YubiKey).
+
+## Two Paths to Start
+
+1. **Try Locally First (No Pi, PDK, or Model Auth Needed)**
+   - Run the zero-dependency Atomic Gate demo and inspect the live DAG dashboard:
+
+```bash
+(cd packages/prism-cli && uv run --locked python -m examples.atomic.demo)
+```
+
+```bash
+(cd packages/prism-cli && uv run --locked prism dashboard --mode undine)
+```
+
+2. **Initialize a New Chip Project (Guided by Your Coding Agent)**
+   - Follow Steps 1–4 below without modifying files inside the PRISM repository itself.
+
+## Step 1: Check Environment and Available Models
+
+The host agent checks tools and lists the user's already-authenticated Pi models (zero inference, read-only):
+
+```bash
+uname -s
+git --version
+uv --version
+python3 --version
+node --version
+pi --version
+pi --offline --list-models
+```
+
+- **Windows + WSL2 users**: Always create chip repositories on a **native Linux filesystem inside WSL2** (e.g., `~/chips/my-dac`), never under `/mnt/c/...`, symlinks, or an existing Git repo.
+- If any tool is missing, report only the missing tool names and stop.
+
+## Step 2: Confirm Three Choices with the User
+
+Before running `prism init`, confirm these three items with the user in one turn:
+
+1. **Mode**:
+   - `mock` — Synthetic 2-cell / 6-node benchmark (no PDK needed; fastest way to try the full Pi + Dashboard + Budget/ECO flow).
+   - `undine` — Real EDA measurements (`Stage 0` SKY130A 4-bit DAC or `Stage 1` SG13G2 Temperature Sensor; requires `PRISM_UNDINE_ROOT`, `PRISM_PDK_ROOT`, and `PRISM_SPEC`).
+2. **Target Directory (`CHIP`)**:
+   - An empty, dedicated native Linux path (e.g. `$HOME/chips/my-dac`).
+3. **Favorite Model Pairing (`Architect` / `Builder` / `Reviewer`)**:
+   - Pick from the models actually returned by `pi --offline --list-models` in `provider/model:thinking` format (e.g. `:medium` or `:high`).
+   - **Cross-Vendor Reviewer Rule**: `Reviewer` must come from a **different vendor family** than both `Architect` and `Builder`.
+
+### Supported Model Providers
+
+| Vendor Family | Accepted `provider/model` Patterns |
+|---|---|
+| **OpenAI** | `openai/gpt-*`, `openai/o1*`, `openai/o3*`, `openai/o4*`, `openai-codex/gpt-*`, `azure-openai-responses/gpt-*` |
+| **Anthropic** | `anthropic/claude-*` |
+| **Google** | `google/gemini-*`, `google-vertex/gemini-*`, `google-ai-ultra/gemini-*`, `google-gemini-cli/gemini-*`, plus pinned `openrouter/google/gemini-4-carbon` & `openrouter/google/gemini-4-neon` |
+
+Floating router aliases (`openrouter/auto`, `-latest`, etc.) and unrecognized brokers are rejected fail-closed.
+
+**Example Cross-Vendor Pairings**:
+- Google (`google-ai-ultra/gemini-4-carbon:high` + `google-ai-ultra/gemini-4-neon:medium`) → OpenAI Reviewer (`openai-codex/gpt-6.3-astra:high`)
+- Anthropic (`anthropic/claude-...:high`) → Google or OpenAI Reviewer
+- OpenAI (`openai-codex/...:medium`) → Anthropic or Google Reviewer
+- **Single-provider Mock fallback**: If only OpenAI Codex is authenticated and you want to try `mock` first, the bundled default (`openai-codex/gpt-6.2-sol:medium` with Reviewer `openai-codex/gpt-6.3-astra:high`) is allowed in Mock mode with `vendors: WARN`.
+
+## Step 3: Scaffold, Verify, and Open the Dashboard
+
+Follow [Bootstrap](../BOOTSTRAP.md) sections 2–6 to install the pinned engine in an isolated directory, run `prism init`, `prism sync --check`, `prism doctor --strict`, and create the initial bootstrap commit (`bootstrap/prism-v031`).
+
+Once initialized, optionally start the read-only local dashboard so the user can watch the Atomic Gate DAG live:
+
+```bash
+"$PRISM_CLI" dashboard --mode "$PRISM_MODE"
+```
+
+## Step 4: Hand Off to Pi
+
+After the initial commit passes `doctor --strict`, the host agent stops editing the chip repository and hands the user the launch command for [Pi Extension](../packages/pi-extension/README.md):
+
+- Launch Pi via `bash "$ENGINE/packages/pi-extension/start.sh"` (with `PRISM_ENGINE_SHA`, `PRISM_CI_SHA`, `PRISM_MODE`, `PRISM_CLI`, `PRISM_WORKER_IMAGE` set per [Worker Isolation](worker-isolation.md)).
+- Inside Pi, verify `/prism-status` shows all 4 registered workflows, run `/prism-dashboard` to connect the live monitor, and start `workflows/phase0-skeleton.js` with `{"epoch":1}`.
+- **Approval mode tip**: For local personal HG1 without a hardware key, use [trustful mode](trustful-hg1.md) (dedicated software key on Gatekeeper). Reserve [Strict YubiKey mode](yubikey-hg1.md) for high-assurance HG1 and HG2.
+
+## Changing Your Models Later
+
+To switch models on an existing chip repository (outside an active review/freeze):
+1. Update `models` in `governance/project.json` (keeping cross-vendor Reviewer separation).
+2. Run `"$PRISM_CLI" sync --root "$CHIP"` to regenerate `.pi/pi-extensible-workflows/settings.json`.
+3. Re-verify with `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode "$PRISM_MODE" --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json`.

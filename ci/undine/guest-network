@@ -1,0 +1,71 @@
+#!/bin/bash
+# The only guest route is a restricted CONNECT forward on an isolated virtual subnet.
+set -euo pipefail
+umask 077
+export https_proxy=http://$2:3128 http_proxy=http://$2:3128
+python3 -IB - "$2" <<'PY'
+import socket, ssl, sys, urllib.request
+for ip in ('10.0.2.2', '10.0.2.3', '169.254.169.254'):
+    try:
+        socket.create_connection((ip, 443), timeout=1).close()
+    except OSError:
+        continue
+    raise ValueError('unrestricted network route')
+allowed = ('github.com', 'api.github.com', 'productionresultssa0.blob.core.windows.net')
+if 'prism_stage0=' in open('/proc/cmdline').read():
+    allowed += ('codeload.github.com',)
+for host in (*allowed, 'example.org', '127.0.0.1', 'productionresultssa20.blob.core.windows.net',
+             'unrelated.blob.core.windows.net', 'github.com.example.org'):
+    with socket.create_connection((sys.argv[1], 3128), timeout=10) as sock:
+        sock.sendall(f'CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n'.encode())
+        code = sock.makefile('rb').readline().split()[1]
+        if code != (b'200' if host in allowed else b'403'):
+            raise ValueError('unexpected proxy policy')
+with urllib.request.urlopen('https://api.github.com/zen', context=ssl.create_default_context(), timeout=20) as response:
+    if response.status != 200:
+        raise ValueError('TLS check failed')
+PY
+echo PRISM_EGRESS_OK
+if [[ $1 = network-check ]]; then exit 0; fi
+[[ $(id -u) = 1100 ]]
+archive=/opt/prism/runner.tar.gz
+if [[ $1 = hg2 || $1 = bank ]]; then
+  archive=/run/eda/runner.tar.gz
+  export ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/$1-start.sh
+  export ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/lib/$1-complete.sh
+  [[ -x $ACTIONS_RUNNER_HOOK_JOB_STARTED && -x $ACTIONS_RUNNER_HOOK_JOB_COMPLETED ]]
+elif [[ $1 = chip ]]; then
+  [[ ! -e /qualification/chip.bundle ]]
+  export ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/prism-start.sh
+  export ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/lib/prism-complete.sh
+  [[ -x $ACTIONS_RUNNER_HOOK_JOB_STARTED && -x $ACTIONS_RUNNER_HOOK_JOB_COMPLETED ]]
+else
+  [[ $1 = jit && -f /qualification/chip.bundle ]]
+fi
+mkdir -m 700 actions
+cd actions
+tar -xzf "$archive" --no-same-owner
+[[ $(./bin/Runner.Listener --version) = 2.339.1 ]]
+IFS= read -r config
+config=${config%$'\r'}
+[[ $config =~ ^[A-Za-z0-9+/=]+$ && ${#config} -lt 100000 ]]
+# JIT config and the listener's logs never go to the host console or a persistent disk.
+echo PRISM_LISTENER_START
+if ! timeout -k 10 780 ./run.sh --jitconfig "$config" > "$HOME/listener.log" 2>&1; then
+  for stage in 'Connected to GitHub' 'Listening for Jobs' 'Running job' 'completed with result' 'Forbidden' 'timed out'; do
+    if grep -Fiq "$stage" "$HOME/listener.log"; then echo "PRISM_LISTENER_STAGE=$stage"; fi
+  done
+  exit 1
+fi
+unset config
+# Read only the local summary, never listener output or the raw traces.
+if [[ $1 = hg2 || $1 = bank ]]; then
+  read -r run manifest free < "$HOME/$1-result"
+elif [[ $1 = chip ]]; then
+  read -r run manifest free < "$HOME/chip-result"
+else
+  read -r run manifest free < "$HOME/qa-result"
+fi
+[[ $run =~ ^[1-9][0-9]*$ && $manifest =~ ^[a-f0-9]{64}$ && $free =~ ^[0-9]+$ ]]
+printf 'PRISM_VM_RESULT run=%s manifest=%s free_mib=%s\n' "$run" "$manifest" "$free"
+echo PRISM_LISTENER_EXIT

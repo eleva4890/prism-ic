@@ -1,0 +1,9 @@
+schema: prism.dac4-budget/v1
+epoch: 1
+max_eco_per_pair: 2
+eco_history: []
+# Conservatively rounded down to whole microns. Static only, not a peak or PDN claim.
+total: {area_um2: 36225, static_na: 500000, static_nw: 900000}
+allocations:
+  W_dac: {area_um2: 24000, static_na: 500000, static_nw: 900000}
+reserve_um2: 12225

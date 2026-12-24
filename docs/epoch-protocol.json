@@ -1,0 +1,44 @@
+{
+  "schema": "prism.epoch-comparison/v1",
+  "environment": "0250427ac0c5bcd50694fc9b3849b0361129b2353db9d826781ae0a6864f9a44",
+  "work": "W_clock",
+  "pairs": 1,
+  "order": [
+    "baseline",
+    "knowledge"
+  ],
+  "primary": "all_checks_passed_candidates / candidates_per_arm",
+  "candidates_per_arm": 2,
+  "grid_width_um_stages": [
+    [
+      4,
+      4
+    ],
+    [
+      2,
+      2
+    ],
+    [
+      4,
+      2
+    ]
+  ],
+  "baseline": "first two in grid",
+  "knowledge": "champion first, skip repeated counterexamples, then grid order",
+  "solver": "deterministic, no inference",
+  "bench": "prism.buffer-bank/v1",
+  "lanes": 6,
+  "points_per_candidate": 54,
+  "stopping": "fixed budget, no retry or early stop",
+  "secondary": [
+    "worst_extracted_delay_margin_ps",
+    "area_nm2",
+    "static_na",
+    "peak_na",
+    "points",
+    "external_charge_usd_micros",
+    "elapsed_ns"
+  ],
+  "scope": "direct API charges only, excludes local machine, power and preparation",
+  "acceptance": "one recorded pair, no improvement threshold"
+}

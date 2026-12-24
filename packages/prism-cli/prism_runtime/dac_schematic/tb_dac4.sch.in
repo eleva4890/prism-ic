@@ -1,0 +1,57 @@
+v {xschem version=3.4.5 file_version=1.2}
+G {}
+K {}
+V {}
+S {}
+E {}
+T {4-bit DAC    /    DC transfer and settling} -570 -710 0 0 0.8 0.8 {layer=4}
+T {TT    1.8 V    27 C    /    50 us per code    /    0 to 15, zero, full scale} -570 -650 0 0 0.42 0.42 {layer=8}
+B 2 -580 -590 770 -270 {flags=graph
+y1=0
+y2=1.8
+divy=6
+x1=0
+x2=0.0009
+divx=9
+subdivx=2
+color="4 7"
+node="ua0
+out"
+logx=0
+logy=0
+}
+C {devices/launcher.sym} 580 -630 0 0 {name=load
+descr="Load transient"
+tclcommand="xschem raw_read $netlist_dir/out.raw tran"}
+C {dac4.sym} 0 0 0 0 {name=Xdut}
+C {devices/lab_pin.sym} 0 -150 0 0 {name=lv lab=vdd}
+C {devices/lab_pin.sym} 0 150 0 0 {name=lg lab=0}
+N 180 0 270 0 {}
+N 270 0 370 0 {}
+N 430 0 540 0 {}
+N 540 0 740 0 {}
+C {devices/lab_wire.sym} 230 0 0 0 {name=l0 lab=ua0}
+C {devices/lab_wire.sym} 500 0 0 0 {name=l1 lab=out}
+C {devices/res.sym} 400 0 3 0 {name=Rpath value=500}
+C {devices/capa.sym} 270 90 0 0 {name=Cpath value=5p}
+C {devices/capa.sym} 540 90 0 0 {name=Cload value=50p}
+C {devices/res.sym} 740 90 0 0 {name=Rload value=1meg}
+N 270 0 270 60 {}
+N 540 0 540 60 {}
+N 740 0 740 60 {}
+N 270 120 270 180 {}
+N 540 120 540 180 {}
+N 740 120 740 180 {}
+N 270 180 540 180 {}
+N 540 180 740 180 {}
+C {devices/lab_pin.sym} 270 180 0 0 {name=l2 lab=0}
+C {devices/vsource.sym} -510 -90 0 0 {name=Vrail value=1.8}
+C {devices/lab_pin.sym} -510 -120 0 0 {name=l3 lab=vdd}
+C {devices/lab_pin.sym} -510 -60 0 0 {name=l4 lab=0}
+C {devices/lab_pin.sym} -180 -90 0 0 {name=l5 lab=d0}
+C {devices/lab_pin.sym} -180 -30 0 0 {name=l6 lab=d1}
+C {devices/lab_pin.sym} -180 30 0 0 {name=l7 lab=d2}
+C {devices/lab_pin.sym} -180 90 0 0 {name=l8 lab=d3}
+T {Code sources    /    editable PWL} -540 250 0 0 0.42 0.42 {layer=4}
+@SOURCES@
+C {devices/code_shown.sym} 230 270 0 0 {name=analysis only_toplevel=true value="@COMMANDS@"}

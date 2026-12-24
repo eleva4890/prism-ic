@@ -1,0 +1,4 @@
+set XSCHEM_LIBRARY_PATH "[pwd]:$env(PDKPATH)/libs.tech/xschem:$XSCHEM_SHAREDIR/xschem_library:$XSCHEM_SHAREDIR/xschem_library/devices"
+set lvs_netlist 1
+set spiceprefix 1
+set netlist_type spice

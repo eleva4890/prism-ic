@@ -1,0 +1,55 @@
+{
+  "abort_policy": {
+    "max_oracle_failures": 2,
+    "physical_impossibility_pct": 30,
+    "stagnation_limit": 3
+  },
+  "atomic_gates": {
+    "W_analog": {
+      "budget_axes": ["area_um2", "idd_ua", "power_nw_at_1320mv"],
+      "corners": ["tt", "ss", "ff", "sf", "fs"],
+      "recipe": "sensor-dc/v1",
+      "required_checks": ["cold_headroom", "bjt_curvature", "delta_sigma_resolution", "drc", "lvs", "pex"],
+      "testbench": "workspace/testbenches/tb_sensor.sch"
+    },
+    "W_digital": {
+      "budget_axes": ["area_um2", "idd_ua", "power_nw_at_1320mv"],
+      "corners": ["tt", "ss", "ff"],
+      "recipe": "sensor-dc/v1",
+      "required_checks": ["i2c_readback", "sinc2_decimation", "placed_area_limit", "drc", "lvs"],
+      "testbench": "workspace/testbenches/tb_sensor.sv"
+    }
+  },
+  "compute_budget": {
+    "hard_cap_usd_cents": 2500,
+    "max_cpu_minutes": 240,
+    "max_tokens": 6000000,
+    "reserve_pct": 15,
+    "stop_pct": 100,
+    "warn_pct": 80
+  },
+  "dag": {
+    "integration_nodes": ["I_sensor"],
+    "work_nodes": ["W_analog", "W_digital"]
+  },
+  "epoch": 1,
+  "schema": "prism.development-plan/v1",
+  "subagent_tasks": {
+    "W_analog": {
+      "architect": "Define 1.2V charge-balance BJT/PTAT/SC-DeltaSigma sizing and headroom plan on IHP SG13G2 1x2",
+      "builder": "Propose W_analog parameters strictly within workspace/cells/W_analog/design.json",
+      "escalation": "hg1_rebudget_or_human_review",
+      "max_attempts": 3,
+      "reviewer": "Audit W_analog cold headroom, BJT mismatch, chopper/DEM, noise, and TB integrity",
+      "write_scope": ["workspace/cells/W_analog/design.json"]
+    },
+    "W_digital": {
+      "architect": "Define low-area I2C slave, Sinc2 decimator, and DEM/chopper control synthesis targets within 1x2 tile",
+      "builder": "Propose W_digital RTL/macro parameters strictly within workspace/cells/W_digital/design.json",
+      "escalation": "hg1_rebudget_or_human_review",
+      "max_attempts": 3,
+      "reviewer": "Audit W_digital open-drain I2C timing, Sinc2 accuracy, area utilization, and substrate coupling",
+      "write_scope": ["workspace/cells/W_digital/design.json"]
+    }
+  }
+}

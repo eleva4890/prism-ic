@@ -1,0 +1,6 @@
+# Conservative inner rectangle of the provisional SG13G2 1x2 fallback DEF; not TTIHP27a signoff.
+schema: prism.floorplan/v1
+die_um: [202, 310]
+regions_um:
+  W_analog: [0, 0, 185, 100]
+  W_digital: [0, 106, 200, 120]

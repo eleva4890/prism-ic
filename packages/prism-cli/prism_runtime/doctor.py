@@ -1,0 +1,250 @@
+"""Offline diagnostics. Never import chip code or send a prompt to a model."""
+from importlib import metadata
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+import yaml
+
+from adapters import mock
+from prism_core.dag import compile_dag
+from prism_core.review import DISTILL, HG1
+from . import release
+from .documents import parse_dag, parse_json, read_file, resolve_root, safe_path
+from .gate import DAG, HISTORY, project
+from .git_snapshot import git, working_paths
+from .reviews import review_project
+from .scaffold import MODELS, PROJECT, WRAPPERS, check_model_policy, generated, mock_inputs, read_declaration, sync
+
+ERRORS = (OSError, ValueError, yaml.YAMLError, RecursionError, subprocess.TimeoutExpired, metadata.PackageNotFoundError)
+
+
+def _toolchain():
+    with TemporaryDirectory(prefix='prism-uv-') as folder:
+        proc = subprocess.run(['uv', '--no-config', '--version'], cwd=folder, capture_output=True, timeout=10)
+    version = re.match(rb'uv 0\.10\.(\d+)(?:\s|$)', proc.stdout)
+    if proc.returncode or not version or int(version[1]) < 12:
+        raise ValueError('expected uv >=0.10.12,<0.11')
+    if sys.version_info < (3, 11) or not metadata.version('prism-eda'):
+        raise ValueError('unexpected CLI installation')
+
+
+def _worktree(root):
+    if Path(git(root, 'rev-parse', '--show-toplevel').decode().strip()).resolve() != root:
+        raise ValueError('not the worktree root')
+    git(root, 'worktree', 'list', '--porcelain')
+    # Never check out chip code or run its hooks, even after the bootstrap commit.
+    with TemporaryDirectory(prefix='prism-doctor-') as folder:
+        scratch = Path(folder)
+        git(scratch, 'init', '-q', '--template=', '-b', 'probe')
+        args = ('-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false',
+                '-c', 'user.name=PRISM doctor', '-c', 'user.email=probe@example.invalid')
+        git(scratch, *args, 'commit', '-qm', 'worktree probe', '--allow-empty')
+        git(scratch, *args, 'worktree', 'add', '-q', '--detach', 'detached', 'HEAD')
+        if git(scratch / 'detached', 'rev-parse', 'HEAD') != git(scratch, 'rev-parse', 'HEAD'):
+            raise ValueError('worktree probe mismatch')
+        git(scratch, *args, 'worktree', 'remove', 'detached')
+
+
+def _pi_args(paths):
+    return ['pi', '--no-extensions', *(arg for path in paths for arg in ('-e', str(path)))]
+
+
+def _pi_rpc(paths):
+    # Pi resolves credentials. Never read them, load project extensions or echo raw output.
+    args = [*_pi_args(paths), '--offline', '--no-session', '--no-skills', '--no-context-files',
+            '--no-prompt-templates', '--no-themes', '--mode', 'rpc']
+    requests = ('get_commands', 'get_available_models')
+    with TemporaryDirectory(prefix='prism-pi-') as folder:
+        proc = subprocess.run(args, cwd=folder, text=True, capture_output=True, timeout=35,
+                              input=''.join(json.dumps({'id': k, 'type': k}) + '\n' for k in requests))
+    if proc.returncode or proc.stderr.strip():
+        raise ValueError('Pi startup reported errors')
+    replies = {}
+    for line in proc.stdout.splitlines():
+        event = json.loads(line)
+        if not isinstance(event, dict) or event.get('type') == 'extension_error':
+            raise ValueError('Pi RPC load error')
+        if event.get('type') == 'response':
+            key, data = event.get('id'), event.get('data')
+            if event.get('success') is not True or key not in requests or key in replies or not isinstance(data, dict):
+                raise ValueError('invalid or duplicate Pi RPC response')
+            replies[key] = data
+    try:
+        commands = {x['name']: x.get('description', '') for x in replies['get_commands']['commands']}
+        models = {f'{m["provider"]}/{m["id"]}' for m in replies['get_available_models']['models']}
+    except (TypeError, KeyError) as exc:
+        raise ValueError('incomplete Pi RPC response') from exc
+    if paths and not {'workflow', 'agents'} <= commands.keys():
+        raise ValueError('workflow host not registered')
+    description = commands.get('prism-status', '')
+    if not isinstance(description, str):
+        raise ValueError('invalid PRISM registration')
+    prefix = 'PRISM workflows: '
+    registered = set(description[len(prefix):].split(', ')) if description.startswith(prefix) else set()
+    return models, registered
+
+
+def _mock(root, config):
+    template = mock_inputs()
+    inputs = {k: read_file(safe_path(root, k)) for k in (*template, *generated(config), PROJECT)}
+    dag = parse_dag(inputs[DAG])
+    nodes = compile_dag(dag)
+    paths = working_paths(root)
+    expected = set(inputs) | {'AGENTS.local.md'}
+    if expected - paths or any(not k.startswith('governance/knowledge/') for k in paths - expected):
+        raise ValueError('unexpected or missing mock project files')
+    if not git(root, 'rev-list', '--all', '--max-count=1').strip():
+        if paths != expected or any(inputs[k] != data for k, data in template.items()):
+            raise ValueError('unexpected bootstrap inputs')
+        project(nodes, inputs, None)  # No synthetic SHA or approval.
+    else:
+        declarations, passes = parse_json(inputs['governance/inputs.json']), parse_json(inputs[HISTORY])
+        epoch = declarations.get('epoch')
+        stage = DISTILL if passes.get('records') else HG1
+        # Rebuild and verify evidence. A valid but failing design must still be diagnosable.
+        review_project(root, stage, epoch, ci_sha=config['ci_sha'])
+    for node in nodes:
+        if node.kind == 'Work':
+            mock.validate_design(parse_json(inputs[node.write_scope[0]]))
+
+
+def doctor(root, *, mode=None, strict=False, expected_ci=None, engine=None, engine_sha=None):
+    with TemporaryDirectory(prefix='prism-pi-deps-') as folder:
+        return _diagnose(root, Path(folder), mode=mode, strict=strict, expected_ci=expected_ci,
+                         engine=engine, engine_sha=engine_sha)[0]
+
+
+def launch(root, engine, engine_sha, ci_sha, args, *, mode):
+    """Keep the exact offline RPC probe tree alive for the interactive child."""
+    if mode not in ('mock', 'undine'):
+        raise ValueError('explicit PRISM mode required')
+    if any(arg.startswith(('-e', '--extension')) for arg in args):
+        raise ValueError('additional Pi extensions are not permitted')
+    with TemporaryDirectory(prefix='prism-pi-deps-') as folder:
+        report, paths = _diagnose(root, Path(folder), mode=mode, strict=True, expected_ci=ci_sha,
+                                  engine=engine, engine_sha=engine_sha)
+        if not report['ok'] or not paths:
+            failures = ', '.join(c['name'] for c in report['checks'] if c['status'] == 'FAIL')
+            raise ValueError(f'strict launch check failed: {failures}; run doctor --strict')
+        executable = Path(sys.argv[0]).resolve(strict=True)
+        if executable.is_relative_to(root.resolve()) or not os.access(executable, os.X_OK):
+            raise ValueError('launch requires an installed external prism executable')
+        env = dict(os.environ, PRISM_CLI=str(executable), PRISM_ENGINE_SHA=engine_sha, PRISM_CI_SHA=ci_sha,
+                   PRISM_ENGINE_ROOT=str(engine.resolve()), PRISM_MODE=mode)
+        # Only the pinned, offline-tested extension may launch a Worker. Do not give
+        # the probe model credentials or inherit project-specific Node options.
+        preflight = subprocess.run(['/usr/bin/node', str(paths[-1]/'worker-check.mjs')], cwd='/',
+                                   env={'PATH': '/usr/bin:/bin', 'PRISM_WORKER_IMAGE': env.get('PRISM_WORKER_IMAGE', '')},
+                                   stdout=subprocess.DEVNULL, timeout=60)
+        if preflight.returncode:
+            raise ValueError('Worker isolation preflight failed')
+        return subprocess.run([*_pi_args(paths), *args], cwd=root, env=env).returncode
+
+
+def review_preflight(root, config, engine, revision, ci, bench, *, resume):
+    """The first measurement itself verifies the native lock/export. A resume never launches Pi."""
+    if resume:
+        from .undine_phase0 import probe_bench
+        _toolchain()
+        release.verify_local(root, engine, revision, ci)
+        probe_bench(root, config, bench)
+        return
+    with TemporaryDirectory(prefix='prism-pi-deps-') as folder:
+        report, _ = _diagnose(root, Path(folder), mode='undine', strict=True, expected_ci=ci,
+                              engine=engine, engine_sha=revision, measuring=True)
+        if not report['ok']:
+            raise ValueError('strict Undine diagnosis failed; run doctor --strict')
+
+
+def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=None, engine_sha=None,
+              measuring=False):
+    root = resolve_root(root)
+    engine = (engine or Path(__file__).resolve().parents[3]).resolve()
+    expected_ci = expected_ci or os.environ.get('PRISM_CI_SHA')
+    engine_sha = engine_sha or os.environ.get('PRISM_ENGINE_SHA')
+    checks = []
+
+    def check(key, success, ok, failure, *, prerequisite=False):
+        status = 'PASS' if success else 'WARN' if prerequisite and not strict else 'FAIL'
+        checks.append({'name': key, 'status': status, 'detail': ok if success else failure})
+        return success
+
+    def probe(key, fn, ok, failure, *, prerequisite=False):
+        try:
+            fn()
+        except ERRORS as exc:
+            # Avoid printing file contents, arbitrary document keys, environment values or child stderr.
+            return check(key, False, ok, f'{failure} ({type(exc).__name__})', prerequisite=prerequisite)
+        return check(key, True, ok, failure)
+
+    config = read_declaration(root)
+    matching = mode is None or mode == config['mode']
+    source = 'project' if mode is None else 'explicit'
+    check('mode', matching, f"{config['mode']} ({source})", 'requested mode mismatch; no fallback')
+    pin = config['ci_sha']
+    check('ci_pin', pin == expected_ci, 'externally matched', 'provide the correct trusted --ci-sha',
+          prerequisite=expected_ci is None)
+    try:
+        synced = sync(root, check=True)['ok']
+    except ValueError:
+        synced = False
+    check('sync', synced, 'managed files match', 'managed files changed or missing')
+    probe('toolchain', _toolchain, 'Python 3.11+, uv >=0.10.12,<0.11 and installed prism-eda',
+          'use the pinned uv and installed CLI environment', prerequisite=True)
+    probe('worktree', lambda: _worktree(root), 'Git root and isolated add/remove OK', 'Git worktree unavailable')
+    if matching and config['mode'] == 'undine' and not measuring:
+        from .undine_phase0 import diagnose
+        probe('undine', lambda: diagnose(root, config, engine_sha), 'PDK lock, tools, TB export and Phase 0 contracts match',
+              'verify external Undine/PDK paths, pinned environment, views and chip inputs')
+    elif matching and config['mode'] == 'mock':
+        probe('mock', lambda: _mock(root, config), 'lock, TB, DAG, floorplan, budgets and data parsed', 'invalid mock inputs')
+    verified = probe('engine', lambda: release.identity(root, engine, engine_sha), 'installed files match engine SHA',
+                     'provide a trusted --engine-root and --engine-sha matching the installed CLI',
+                     prerequisite=engine_sha is None)
+    if verified:
+        probe('dependencies', lambda: release.locked(engine, engine_sha), 'versions match uv.lock',
+              'installed CLI or PyYAML differs from uv.lock')
+    if verified and pin == expected_ci:
+        probe('workflow', lambda: release.workflow(engine, engine_sha, pin), 'reusable workflow pins Python engine',
+              'missing, legacy or mismatched v0.3.1 Python gate', prerequisite=True)
+    else:
+        check('workflow', False, '', 'cannot verify engine/workflow pair', prerequisite=True)
+
+    paths = []
+    host_error = 'engine not verified'
+    if verified:
+        try:
+            paths = release.extensions(engine, engine_sha, scratch)
+            host_error = 'check workflow and role registration'
+        except ERRORS as exc:
+            host_error = f'check extension pin and offline npm cache ({type(exc).__name__})'
+    try:
+        available, registered = _pi_rpc(paths)
+        live = True
+    except ERRORS:
+        available, registered, live = set(), set(), False
+    check('pi', live, 'offline Pi RPC', 'Pi RPC startup failed', prerequisite=True)
+    check('workflow_host', live and bool(paths), 'workflow + roles loaded',
+          host_error, prerequisite=True)
+    loaded = bool(paths and registered)
+    check('prism_extension', loaded, 'pinned PRISM extension loaded',
+          'PRISM extension or role files not verified', prerequisite=True)
+    missing_functions = sorted(set(WRAPPERS.values()) - registered)
+    check('entrypoints', loaded and not missing_functions, 'all chip workflows registered',
+          'missing workflow registrations: ' + ', '.join(missing_functions), prerequisite=True)
+    models = config['models']
+    missing = [role for role, value in models.items() if value.rsplit(':', 1)[0] not in available]
+    check('models', not missing, 'three aliases resolved', 'unavailable: ' + ', '.join(missing), prerequisite=True)
+    if models == MODELS and config['mode'] == 'mock':
+        checks.append({'name': 'vendors', 'status': 'WARN', 'detail': 'Sol -> Astra: mock development exception only'})
+    else:
+        probe('vendors', lambda: check_model_policy(config), 'distinct known vendor families',
+              'unknown vendor family or same-vendor pairing')
+    return {'operation': 'doctor', 'strict': strict, 'checks': checks, 'can_promote': False,
+            'mode': config['mode'] if mode is None else mode, 'mode_source': source,
+            'ok': not any(x['status'] == 'FAIL' for x in checks)}, paths

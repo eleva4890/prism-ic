@@ -1,0 +1,14 @@
+{
+  "schema": "prism.dac4/v1",
+  "source_sha256": "99718c2a39a9a42f1048d872bfbbe40e3d07efef0f5789ed2042c1c432514d36",
+  "reference_shuttle": "ttsky26e",
+  "reference_only": true,
+  "tapeout_commit": "51d1d025dd23c37dedcdcf88b06b74bea10da922",
+  "def_sha256": "042803101760925474f602e69119f497922eb912c37a6651bed030164bb576af",
+  "die_nm": [161000, 225760],
+  "interface": {"top": "tt_um_eleva4890_dac4", "input": "ui_in[3:0]", "output": "ua[0]", "clock_hz": 0, "tiles": "1x2", "uses_vapwr": false, "analog_pins": 1},
+  "architecture": {"kind": "R-2R", "unit_count": 13, "unit_width_nm": 1410, "unit_length_nm": 40000, "mos_count": 16, "inverters_per_bit": 2},
+  "l1": {"corner": "tt", "vdd_mv": 1800, "temp_c": 27, "hold_us": 50, "sample_us": [40,48], "path_ohm": 500, "ua_pf": 5, "load_ohm": 1000000, "load_pf": 50},
+  "limits": {"min_step_uv": 25000, "max_error_uv": 168750, "max_drift_uv": 25000, "max_static_na": 500000, "max_path_na": 4000000},
+  "post_hg1": {"corners": ["tt","ss","ff"], "vdd_mv": [1710,1800,1890], "temp_c": [0,27,70], "physical": ["DRC","LVS","PEX","antenna","density","custom_gds","precheck"]}
+}

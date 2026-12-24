@@ -1,0 +1,322 @@
+import './worker-fixture.mjs';
+import test from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import assert from 'node:assert/strict';
+const { prismSkeletonGate } = await import('../functions/prismSkeletonGate.ts');
+const { prismTapeoutGate } = await import('../functions/prismTapeoutGate.ts');
+const { prismDistillEpoch } = await import('../functions/prismDistillEpoch.ts');
+
+const { canonical } = await import('../functions/analysis.ts');
+
+// Compare actual shell calls with the literal records accepted by the Python importer.
+const [measure, bind, checkpoint] = JSON.parse(execFileSync('python3', ['-E', '-s', '-B', '-c', [
+  'import json',
+  'from prism_runtime import intake',
+  'print(json.dumps([intake.MEASURE, intake.BIND, intake.CHECKPOINT_COMMAND]))',
+].join('\n')], { cwd: new URL('../../prism-cli/', import.meta.url), encoding: 'utf8' }));
+
+function assertReviewPrompts(prompts, facts) {
+  const expected = JSON.parse(execFileSync('python3', ['-E', '-s', '-B', '-c', [
+    'import json, sys',
+    'from prism_runtime.intake import review_prompts',
+    'print(json.dumps(review_prompts(json.load(sys.stdin), {})))',
+  ].join('\n')], { cwd: new URL('../../prism-cli/', import.meta.url), input: JSON.stringify(facts), encoding: 'utf8' }));
+  const actual = prompts.map(prompt => {
+    const boundary = prompt.lastIndexOf('\n');
+    return [prompt.slice(0, boundary), JSON.parse(prompt.slice(boundary + 1))];
+  });
+  assert.deepEqual(actual, expected);
+}
+
+const workflows = [prismSkeletonGate, prismTapeoutGate, prismDistillEpoch];
+const pin = 'b'.repeat(40);
+process.env.PRISM_MODE = 'mock';
+process.env.PRISM_CI_SHA = pin;
+process.env.PRISM_CLI = '/trusted/prism';
+const disabled = { can_checkpoint: false, can_tapeout: false, can_transition: false, can_promote: false };
+function snapshot(gate) {
+  const common = { ...disabled, gate_type: gate, domain: 'mock' };
+  return { ...common, schema: 'prism.workflow/v1', status: 'ready_for_review', facts_sha256: 'c'.repeat(64),
+    facts: { ...common, epoch: 1, ci_sha: pin, commit_sha: 'a'.repeat(40) }, extraction: {},
+    schemas: Object.fromEntries(['audit', 'narrative'].map(k => [k, { type: 'object', properties: {}, additionalProperties: false }])) };
+}
+const bridge = { run: {signal: new AbortController().signal}, phase() {}, evidence: async () => ({ ref: 'local', sha256: 'c'.repeat(64) }), agent() { assert.fail('unexpected model'); },
+  checkpoint() { assert.fail('unexpected checkpoint'); } };
+
+test('archive bytes use numeric-looking strings and Unicode code point order, not JS property order', () => {
+  const value = { '😀': '日本', '\uE000': [true, null], '2': 0, '10': { '3': 1, '11': -1 } };
+  assert.equal(canonical(value), '{"10":{"11":-1,"3":1},"2":0,"\uE000":[true,null],"😀":"日本"}');
+  for (const v of [0.01, 2 ** 53, '\udc00']) assert.throws(() => canonical(v), /Invalid canonical/);
+});
+
+function undineTest(name, run) {
+  test(name, async t => {
+    const old = { ...process.env };
+    t.after(() => {
+      for (const key of ['PRISM_MODE', 'PRISM_ENGINE_SHA', 'PRISM_ENGINE_ROOT', 'PRISM_HG1_REPO_ID', 'PRISM_GATE_UID']) {
+        if (old[key] === undefined) delete process.env[key]; else process.env[key] = old[key];
+      }
+    });
+    process.env.PRISM_MODE = 'undine';
+    process.env.PRISM_ENGINE_ROOT = '/trusted/engine';
+    process.env.PRISM_ENGINE_SHA = 'd'.repeat(40);
+    const data = snapshot('hg1_skeleton');
+    data.domain = data.facts.domain = 'undine';
+    data.facts.engine_sha = process.env.PRISM_ENGINE_SHA;
+    data.measurement = { path: '/tmp/native-1', manifest_sha256: 'e'.repeat(64) };
+    await run(data, t);
+  });
+}
+
+undineTest('Work audit refuses unassigned, foreign or changed requests before inference', async (_data, t) => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const temp = mkdtempSync(join(tmpdir(), 'work-audit-'));
+  const file = join(temp, 'request.json');
+  const previous = { ...process.env };
+  t.after(() => {
+    rmSync(temp, { recursive: true, force: true });
+    for (const k of ['PRISM_WORK_REVIEW_SHA256', 'PRISM_WORK_REVIEW_FILE']) {
+      if (previous[k] === undefined) delete process.env[k]; else process.env[k] = previous[k];
+    }
+  });
+  const sha = data => createHash('sha256').update(data).digest('hex');
+  const facts = { schema: 'prism.work-review-facts/v1', checks: {} };
+  const request = { schema: 'prism.work-review-request/v1', facts, facts_sha256: sha(canonical(facts)),
+    engine_sha: process.env.PRISM_ENGINE_SHA, ci_sha: pin };
+  const launch = () => prismTapeoutGate.run({ work_review_sha256: process.env.PRISM_WORK_REVIEW_SHA256 }, bridge);
+  process.env.PRISM_WORK_REVIEW_FILE = file;
+  process.env.PRISM_WORK_REVIEW_SHA256 = sha(canonical(request));
+  writeFileSync(file, 'changed', {mode: 0o600});
+  await assert.rejects(launch(), /Changed Work review/);
+  await assert.rejects(prismTapeoutGate.run({ work_review_sha256: 'a'.repeat(64) }, bridge), /Unassigned/);
+  for (const change of [{engine_sha: 'a'.repeat(40)}, {ci_sha: 'a'.repeat(40)}, {facts_sha256: sha('foreign')}]) {
+    const raw = canonical({...request, ...change});
+    writeFileSync(file, raw);
+    process.env.PRISM_WORK_REVIEW_SHA256 = sha(raw);
+    await assert.rejects(launch(), /Different Work review/);
+  }
+  process.env.PRISM_MODE = 'mock';
+  await assert.rejects(launch(), /Unassigned/);
+});
+
+undineTest('missing mode or untrusted pins stop before shell, agent and checkpoint', async () => {
+  const ctx = { ...bridge, shell() { assert.fail('unexpected shell'); } };
+  delete process.env.PRISM_MODE;
+  await assert.rejects(prismSkeletonGate.run({}, ctx), /PRISM_MODE/);
+  process.env.PRISM_MODE = 'undine';
+  for (const value of [pin, '0'.repeat(40), 'short']) {
+    process.env.PRISM_ENGINE_SHA = value;
+    await assert.rejects(prismSkeletonGate.run({}, ctx), /engine and CI pins/);
+  }
+  process.env.PRISM_ENGINE_SHA = 'd'.repeat(40);
+  delete process.env.PRISM_ENGINE_ROOT;
+  await assert.rejects(prismSkeletonGate.run({}, ctx), /engine and CI pins/);
+});
+
+undineTest('only verified native CI reaches the human checkpoint, neither answer is an approval', async () => {
+  process.env.PRISM_HG1_REPO_ID = '123';
+  process.env.PRISM_GATE_UID = '1000';
+  const sha = data => createHash('sha256').update(data).digest('hex');
+  const ci = {domain: 'undine', gate: 'prism.undine-hg1-ci/v1', repository_id: 123, pr: 7,
+    repository: 'eleva4890/prism-stage0-dac4', merge_sha: 'a'.repeat(40), run_id: 321, attempt: 1,
+    ci_sha: pin, engine_sha: process.env.PRISM_ENGINE_SHA};
+  const subject = {schema: 'prism.personal-hg1-subject/v1', domain: 'undine', ci, approver: 'chief', verdict: 'WARN'};
+  const subject_sha256 = sha(canonical(subject));
+  const report = {...disabled, schema: 'prism.personal-hg1-state/v1', domain: 'undine', status: 'ready_for_checkpoint',
+    can_checkpoint: true, human_decision: null, work_released: false, g1_frozen: false, can_merge: false,
+    subject, subject_sha256, approval_mode: 'strict', context: '電流余裕 395495 nA',
+    intent: {schema: 'prism.personal-hg1/v1', issued_at: 123, subject, subject_sha256, sequence: 1, previous: null, approver: 'chief'}};
+  const args = {epoch: 1, checkpoint: true};
+  let reply = report, calls = 0, choice, vote;
+  const ctx = {...bridge, run: {...bridge.run, runId: '12345678-0000-4000-8000-123456789012'},
+    async shell(command, { timeoutMs }) {
+      assert.equal(command, checkpoint);
+      assert.equal(timeoutMs, 240_000);
+      assert.doesNotMatch(command, /--signature|--decision|--activate/);
+      return {exitCode: 0, stdout: JSON.stringify(reply)};
+    },
+    async checkpoint(card) {
+      calls++;
+      assert.ok(Buffer.byteLength(card.prompt) <= 1024 && Buffer.byteLength(JSON.stringify(card.context)) <= 4096);
+      assert.equal(card.context.subject, subject_sha256);
+      assert.match(card.prompt, reply.approval_mode === 'strict' ? /Strict（YubiKey）/ : /trustful（端末の専用鍵）/);
+      return choice;
+    },
+    async evidence(payload) { vote = JSON.parse(payload); return {sha256: sha(payload)}; }};
+  for (const bad of [{approval_mode: 'unknown'}, {approval_mode: undefined},
+                     {schema: 'prism.hg1-state/v1'}, {intent: {...report.intent, sequence: 0}},
+                     {intent: {...report.intent, subject: {}}}, {can_checkpoint: false}, {status: 'matched'}, {domain: 'mock'}, {subject_sha256: 'a'.repeat(64)},
+                     {subject: {...subject, verdict: 'VETO'}}, {work_released: true}, {context: 'あ'.repeat(1400)}]) {
+    reply = {...report, ...bad};
+    await assert.rejects(prismSkeletonGate.run(args, ctx));
+  }
+  assert.equal(calls, 0);
+  for (const approval_mode of ['strict', 'trustful']) for (choice of [true, false]) {
+    reply = {...report, approval_mode};
+    const res = await prismSkeletonGate.run(args, ctx);
+    assert.equal(res.report.approval_mode, approval_mode);
+    assert.equal(res.report.status, 'awaiting_human_signature');
+    assert.equal(res.report.human_decision, null);
+    assert.equal(vote.decision, choice ? 'Approve' : 'Reject');
+    assert.equal(vote.checkpoint_run_id, ctx.run.runId);
+    assert.equal(vote.subject_sha256, subject_sha256);
+    assert.equal('追加制約' in vote, !choice);
+  }
+  process.env.PRISM_MODE = 'mock';
+  await assert.rejects(prismSkeletonGate.run(args, ctx));
+  assert.equal(calls, 4);
+});
+
+undineTest('Undine HG1 pins one native run across review, rejects fallback and never enters HG2',
+  async data => {
+    const { measurement } = data;
+    let calls = 0;
+    const roles = [];
+    const prompts = [];
+    const ctx = { ...bridge, agent: async (prompt, options) => {
+      prompts.push(prompt);
+      roles.push(options.role);
+      assert.equal(options.timeoutMs, 600_000);
+      assert.equal(options.retries, 0);
+      assert.deepEqual(options.tools, ['!*']);
+      assert.equal('maxTokens' in options, false);
+      assert.equal('budget' in options, false);
+      return {};
+    }, shell: async (cmd, {env, timeoutMs}) => {
+      calls++;
+      assert.equal(timeoutMs, 240_000);
+      const final = calls === 3;
+      assert.equal(cmd, final ? bind : measure);
+      assert.equal(cmd.includes('--evidence'), final);
+      if (final) {
+        assert.equal(env.PRISM_EVIDENCE, measurement.path);
+        assert.equal(env.PRISM_MANIFEST, measurement.manifest_sha256);
+        data.status = 'pending_external_ci';
+        Object.assign(data, { audit: {}, narrative: {}, brief: {}, submission_sha256: 'c'.repeat(64) });
+      }
+      return { exitCode: 0, stdout: JSON.stringify(calls === 1 ? snapshot('hg1_skeleton') : data) };
+    } };
+    await assert.rejects(prismTapeoutGate.run({}, ctx), /Unsupported/);
+    await assert.rejects(prismSkeletonGate.run({}, ctx), /Unexpected/);
+    const { report } = await prismSkeletonGate.run({}, ctx);
+    assert.equal(calls, 3);
+    assert.deepEqual(roles, ['prism-architect', 'prism-reviewer']);
+    assertReviewPrompts(prompts, data.facts);
+    assert.equal(report.can_checkpoint, false);
+    assert.deepEqual(report.measurement, measurement);
+  });
+
+undineTest('DAC HG1 uses DAC evidence scope for both roles and never archives a vetoed submission', async data => {
+  data.facts.recipe = 'dac4-tran/v1';
+  const prompts = [];
+  const ctx = { ...bridge,
+    async agent(prompt) { prompts.push(prompt); return {}; },
+    async shell(cmd) {
+      const final = cmd.includes('--submission');
+      const audited = { ...data, status: 'vetoed', audit: { verdict: 'VETO' }, narrative: {}, brief: {} };
+      return { exitCode: final ? 1 : 0, stdout: JSON.stringify(final ? audited : data) };
+    } };
+  const {report, archive} = await prismSkeletonGate.run({epoch: 1}, ctx);
+  assert.equal(prompts.length, 2);
+  assertReviewPrompts(prompts, data.facts);
+  for (const prompt of prompts) {
+    assert.match(prompt, /Local L1 DAC only/);
+    assert.doesNotMatch(prompt, /ideal bias|partial RTL/);
+  }
+  assert.equal(report.status, 'vetoed');
+  assert.equal(report.can_checkpoint, false);
+  assert.ok(!('HG1Submission.json' in archive));
+});
+
+undineTest('Undine HG1 timeout at either role stops without retry, submission or partial audit',
+  async data => {
+    for (const stop of [1, 2]) {
+      const agents = [], saved = [];
+      let reads = 0;
+      const timeout = Object.assign(new Error('Agent attempt timed out'), { code: 'AGENT_TIMEOUT' });
+      const ctx = { ...bridge,
+        async shell(cmd) {
+          assert.doesNotMatch(cmd, /--submission/);
+          reads++;
+          return { exitCode: 0, stdout: JSON.stringify(data) };
+        },
+        async evidence(bytes) { saved.push(bytes); return bridge.evidence(); },
+        async agent(_, options) {
+          agents.push(options.role);
+          if (agents.length === stop) throw timeout;
+          return {};
+        },
+      };
+      await assert.rejects(prismSkeletonGate.run({epoch: 1}, ctx), error => error === timeout);
+      assert.equal(reads, 1);
+      assert.deepEqual(agents, ['prism-architect', 'prism-reviewer'].slice(0, stop));
+      assert.deepEqual(saved, [canonical(data.facts)]);
+    }
+  });
+
+test('missing CLI schema stops before inference', async () => {
+  const shell = async () => ({ exitCode: 0, stdout: JSON.stringify({ ...snapshot('hg1_skeleton'), schemas: {} }) });
+  await assert.rejects(prismSkeletonGate.run({}, { ...bridge, shell }), /Missing CLI schema/);
+});
+
+test('no caller-supplied authority, mode, model, evidence paths or command input', async () => {
+  for (const wf of workflows) {
+    for (const bad of [{epoch: 0}, {epoch: '1'}, {epoch: 33}, {epoch: 1, model: 'other'}, {epoch: 1, approved: true},
+      {epoch: 1, can_checkpoint: true}, {epoch: 1, mode: 'official'}, {epoch: 1, evidence: '../fake.json'},
+      {epoch: 1, timeoutMs: null}, {epoch: 1, maxTokens: 4096}]) {
+      await assert.rejects(wf.run(bad, bridge), /Invalid epoch/);
+    }
+    await assert.rejects(wf.run({epoch: 1}, {}), /evidence storage/);
+  }
+  await assert.rejects(prismDistillEpoch.run({}, bridge), /Invalid epoch/);
+});
+
+test('invalid response, stale pin or grant attempt stops before AI or a human gate', async () => {
+  for (const change of [r => r.can_checkpoint = true, r => r.facts.can_tapeout = true,
+    r => r.domain = 'official', r => r.gate_type = 'hg2_tapeout', r => r.facts.ci_sha = 'a'.repeat(40),
+    r => r.facts.epoch++, r => r.status = 'approved']) {
+    const r = snapshot('hg1_skeleton');
+    change(r);
+    const shell = async () => ({ exitCode: 0, stdout: JSON.stringify(r) });
+    await assert.rejects(prismSkeletonGate.run({}, { ...bridge, shell }), /Unexpected/);
+  }
+});
+
+test('tampered machine archive stops before inference', async () => {
+  const shell = async () => ({ exitCode: 0, stdout: JSON.stringify(snapshot('hg1_skeleton')) });
+  const evidence = async () => ({ sha256: '0'.repeat(64) });
+  await assert.rejects(prismSkeletonGate.run({}, { ...bridge, shell, evidence }), /archive mismatch/);
+});
+
+test('machine blockers prevent all agent calls; advisory output stays separate from facts', async () => {
+  for (const [i, gate] of ['hg1_skeleton', 'hg2_tapeout', 'distill_epoch'].entries()) {
+    const shell = async () => ({ exitCode: 1, stdout: JSON.stringify({ ...snapshot(gate), status: 'blocked' }) });
+    const { report, archive } = await workflows[i].run({epoch: 1}, { ...bridge, shell });
+    assert.equal(report.status, 'blocked');
+    assert.deepEqual(Object.keys(archive), ['MachineFacts.json', 'ReviewManifest.json']);
+  }
+});
+
+test('AI text is data, never a shell command; snapshot drift during review fails closed', async () => {
+  const data = snapshot('hg1_skeleton');
+  const calls = [];
+  const ctx = { ...bridge, agent: async (_, options) => {
+    calls.push([options.role, options.prismMode]);
+    assert.equal(options.timeoutMs, 120_000);
+    assert.deepEqual(options.tools, ['!*']);
+    return { text: '$(do-not-run)' };
+  }, shell: async (cmd, {env}) => {
+    assert.ok(!cmd.includes('do-not-run'));
+    if (cmd.includes('--submission')) {
+      assert.equal(JSON.parse(env.PRISM_INPUT).narrative.text, '$(do-not-run)');
+      data.facts.commit_sha = 'e'.repeat(40);
+      data.status = 'pending_external_ci';
+    }
+    return { exitCode: 0, stdout: JSON.stringify(data) };
+  } };
+  await assert.rejects(prismSkeletonGate.run({}, ctx), /snapshot changed/);
+  assert.deepEqual(calls, [['prism-architect', undefined], ['prism-reviewer', 'hg1_audit']]);
+});

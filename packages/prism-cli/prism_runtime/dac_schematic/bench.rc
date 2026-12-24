@@ -1,0 +1,3 @@
+source [file join [pwd] lvs.rc]
+set lvs_netlist 0
+set netlist_dir [pwd]

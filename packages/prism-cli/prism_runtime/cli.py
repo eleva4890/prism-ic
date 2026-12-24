@@ -1,0 +1,613 @@
+"""Development CLI. The local mock gate has no official promotion authority."""
+import argparse
+import sys
+from pathlib import Path
+from subprocess import TimeoutExpired
+
+import yaml
+
+from prism_core.canonical import canonical
+from prism_core.merkle import evaluate
+from prism_core.review import DISTILL, HG1, HG2
+
+from .audit import audit_project
+from .ci import gate_ci, write_runner_digest
+from .documents import load_dag, load_json, parse_json, read_file
+from .gate import gate_check
+from .git_snapshot import require_external
+from .receipts import work_receipt
+from .reviews import review_project
+from .scaffold import MODELS, initialize, sync
+from .search import search
+
+
+def _dashboard(args):
+    from .dashboard import serve
+    return serve(args)
+
+
+def _oracle_l1(args):
+    from .git_snapshot import git
+    from .oracle_runner import run_l1_oracle
+    rev = args.revision or git(args.root, 'rev-parse', 'HEAD').decode().strip()
+    report = run_l1_oracle(args.root, rev, oracle_cmd=args.oracle_cmd, timeout=args.timeout)
+    payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    else:
+        print(f'ORACLE L1 · {report["commit_sha"][:12]} · blockers={report["measurement"]["blockers"]}')
+    return 0 if not report['measurement']['blockers'] else 1
+
+
+def _oracle_work(args):
+    from .git_snapshot import git
+    from .oracle_runner import run_work_oracle
+    cand = args.candidate or git(args.root, 'rev-parse', 'HEAD').decode().strip()
+    report = run_work_oracle(
+        args.root, args.frozen, cand, args.work,
+        expected_oracle_sha256=args.oracle_sha256, timeout=args.timeout,
+    )
+    payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    else:
+        print(f'ORACLE WORK · {args.work}: {report["gate"]["result"]} · margins={report["gate"]["margins"]}')
+    return 0 if report['gate']['result'] == 'Pass' else 1
+
+
+def _hg2_dossier(args):
+    from prism_core.canonical import digest
+    from prism_core.hg2_dossier import build_manifest
+    from .brief import hg2_dossier, hg2_reviewer_audit
+    from .documents import publish
+    layer0 = load_json(args.layer0)
+    audit = load_json(args.audit)
+    models_doc = load_json(args.models)
+    models = models_doc['models'] if isinstance(models_doc, dict) and 'models' in models_doc else models_doc
+    manifest = build_manifest(layer0, audit, models)
+    audit_md = hg2_reviewer_audit(manifest, audit)
+    dossier_md = hg2_dossier(manifest, audit)
+    if args.output is not None:
+        publish(args.output, {
+            'hg2_manifest.json': canonical(manifest),
+            'REVIEWER_AUDIT.md': audit_md.encode('utf-8'),
+            'HG2_DOSSIER.md': dossier_md.encode('utf-8'),
+        })
+    payload = {
+        'manifest': manifest,
+        'manifest_sha256': digest(manifest),
+        'escalation_state': manifest['escalation_state'],
+        'required_waiver_ids': manifest['required_waiver_ids'],
+        'can_promote': False,
+        'can_approve_from_file': False,
+    }
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    else:
+        print(f'HG2 DOSSIER · {manifest["candidate_id"]} · {manifest["escalation_state"]} · '
+              f'waivers={manifest["required_waiver_ids"]}')
+    return 0 if manifest['escalation_state'] in ('READY_FOR_HUMAN', 'READY_WITH_WAIVERS') else 1
+
+
+def _status(args):
+    report = evaluate(load_dag(args.dag), load_json(args.snapshot),
+                      load_json(args.passes) if args.passes else None)
+    if args.json:
+        print(canonical(report).decode('utf-8'))
+    else:
+        print(f'MOCK · epoch {report["epoch"]} · inspection only (no promotion)')
+        for key, state in report['nodes'].items():
+            notes = state['reasons'] + [f'locked:{u}' for u in state['locked_by']]
+            if state['status'] == 'Unverified':
+                notes.extend(f'waiting:{u}' for u in state['waiting_on'])
+            print(f'{key:26} {state["status"]:11} {state["next"]:10} {", ".join(notes)}'.rstrip())
+    return 0  # Inspection succeeded; this does not indicate all nodes passed.
+
+
+def _gate(args):
+    report = gate_check(args.root, args.base, args.node, fast=args.fast, output=args.output)
+    if args.json:
+        print(canonical(report).decode('utf-8'))
+    else:
+        print(f'MOCK · {report["run"]} · {args.node}: {report["result"]} (no promotion)')
+        print('budget:', report['budget'])
+        if report['failures']:
+            print('failures:', ', '.join(report['failures']))
+    return 0 if report['result'] == 'Pass' else 1
+
+
+def _receipt(args):
+    return work_receipt(args.root, args.base, args.node, args.ci_sha, branch=args.branch)
+
+
+def _ci(args):
+    report = gate_ci(args.root, args.base, args.head, args.merge, mode=args.mode,
+                     engine_sha=args.engine_sha, output=args.output)
+    if args.actions_receipt and report['result'] == 'Pass':
+        write_runner_digest(args.root, report, args.output)
+    if args.json:
+        print(canonical(report).decode('utf-8'))
+    else:
+        print(f'{args.mode.upper()} PR merge {args.merge} · {report["node"]}: {report["result"]} (no promotion)')
+    return 0 if report['result'] == 'Pass' else 1
+
+
+def _enroll(args):
+    from .approval import enroll
+    return enroll(args)
+
+
+def _trustful(args):
+    from .trustful import run
+    return run(args)
+
+
+def _tt_stage(args):
+    from .tt_origin import stage
+    return stage(args)
+
+
+def _tt_origin(args):
+    from .tt_origin import verify
+    return verify(args)
+
+
+def _tt_rebuild(args):
+    from .dac_rebuild import run
+    return run(args)
+
+
+def _tt_inspect(args):
+    from .tt_inspect import run
+    return run(args)
+
+
+def _undine_work(args):
+    from .undine_work import run
+    return run(args)
+
+
+def _decision(args):
+    from . import gate_card
+    if args.serve_card:
+        return gate_card.serve(args)
+    if args.request_card is not None:
+        return gate_card.request(args)
+    from .approval import decide
+    return decide(args.root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha,
+                  activate=args.activate, status=args.status,
+                  export_response=args.export_response, latest=args.latest)
+
+
+def _hg1_request(args):
+    if args.mode == 'undine':
+        from .undine_ci import request_branch
+        return request_branch(args.root, args.base, args.epoch, args.ci_sha, args.engine_root, args.engine_sha,
+                              args.submission, args.sha256, args.evidence, args.manifest_sha256, branch=args.branch)
+    if any((args.evidence, args.manifest_sha256, args.engine_root, args.engine_sha)):
+        raise ValueError('native options require explicit Undine mode')
+    from .phase0 import hg1_request
+    return hg1_request(args.root, args.base, args.epoch, args.ci_sha, args.submission, args.sha256,
+                       branch=args.branch)
+
+
+def _observe(args):
+    from .observe import verify_external
+    return verify_external(args.root, args.base, args.head, args.merge, repo=args.repo, repo_id=args.repo_id,
+                           number=args.pr, engine=args.engine_root, engine_sha=args.engine_sha,
+                           ci_sha=args.ci_sha, submission=args.submission, sha256_pin=args.sha256,
+                           feedback=args.feedback, mode=args.mode, evidence=args.evidence,
+                           manifest_pin=args.manifest_sha256)
+
+
+def _json_command(args):
+    result = args.operation(args)
+    print(canonical(result).decode('utf-8'))
+    return 1 if args.command == 'undine-work' and result.get('screen', {}).get('result') == 'Fail' else 0
+
+
+def _budget(args):
+    report = audit_project(args.root, gate=args.gate, exhausted=args.exhausted, evidence_sha=args.evidence_sha256)
+    if args.json:
+        print(canonical(report).decode('utf-8'))
+    else:
+        print(f'MOCK · A_budget_check: {report["check"]} (no promotion or ECO approval)')
+        for key, row in report['blocks'].items():
+            source = 'measured' if row['measured'] is not None else 'estimate'
+            print(f'{key}: {source} {row["effective"]} · slack {row["slack"]}')
+        for metric, total in report['forecast'].items():
+            print(f'{metric} ({report["rules"][metric]}): {total["used_ceil"]}/{report["limits"][metric]}'
+                  f' · remaining {total["remaining_floor"]}')
+        for signal in report['eco']:
+            print(f'ECO: {signal["receiver"]} · {signal["route"]} · {signal["deficit"]}')
+        if report['flags']:
+            print('flags:', ', '.join(report['flags']))
+    return 1 if report['flags'] else 0
+
+
+def _eco(args):
+    from .eco import MAX_REQUEST, eco
+    path = None if args.request == '-' else Path(args.request)
+    if args.branch and (path is None or not args.sha256):
+        raise ValueError('branch requires an external request archive and trusted SHA-256')
+    if path:
+        require_external(args.root, path)
+    raw = read_file(path) if path else sys.stdin.buffer.read(MAX_REQUEST + 1)
+    if len(raw) > MAX_REQUEST:
+        raise ValueError('ECO request exceeds 64 KiB')
+    request = parse_json(raw)
+    if path and raw != canonical(request):
+        raise ValueError('expected exact canonical ECO archive')
+    return eco(args.root, args.base, args.ci_sha, request, branch=args.branch, sha256_pin=args.sha256)
+
+
+def _work_pr(args):
+    from .work_pr import work_pr
+    if args.publish is not None:
+        from . import release
+        if not args.engine_root or not args.engine_sha:
+            raise ValueError('publishing requires external --engine-root and --engine-sha')
+        release.verify_engine(args.root, args.engine_root, args.engine_sha, args.ci_sha)
+    return work_pr(args.root, args.node, args.base, args.ci_sha, args.candidates, args.sha256,
+                   branch=args.branch, publish=args.publish, head=args.head)
+
+
+def _search(args):
+    request = None
+    if args.command != 'prepare' or args.charter:
+        path = getattr(args, 'candidates', '-')
+        if path != '-':
+            require_external(args.root, Path(path))
+        raw = sys.stdin.buffer.read(102401) if path == '-' else read_file(Path(path))
+        if len(raw) > 102400:
+            raise ValueError('search request exceeds 100 KiB')
+        request = parse_json(raw)
+    report = search(args.root, args.node, args.base, args.ci_sha, args.command, request,
+                    retry_sha=getattr(args, 'retry_sha256', None))
+    print(canonical(report).decode('utf-8'))
+    return 1 if report.get('status') in ('exhausted', 'vetoed') else 0
+
+
+def _review(args):
+    diagnostic = args.command == 'review' and args.dac_numerics
+    if diagnostic and (args.mode != 'undine' or not args.json or args.submission or args.evidence or args.sha256):
+        raise ValueError('--dac-numerics requires --mode undine --json and no submission or evidence')
+    if args.command == 'epoch-init':
+        # Only the exact, versioned packet in this checkout may be a compilation input.
+        source = args.previous if args.previous.is_absolute() else args.root / args.previous
+        expected = args.root / f'governance/knowledge/epoch_{args.epoch - 1:03}.json'
+        if args.epoch <= 1 or source.absolute() != expected.absolute():
+            raise ValueError('expected the preceding committed Epoch packet under governance/knowledge')
+    submission = None
+    if args.submission:
+        data = sys.stdin.buffer.read(65537)
+        if len(data) > 65536:
+            raise ValueError('review submission exceeds 64 KiB')
+        submission = parse_json(data)
+    if args.mode == 'undine':
+        if args.gate != HG1 or args.epoch != 1:
+            raise ValueError('Undine supports only Epoch 1 Phase 0; no Work release or tapeout')
+        from .undine_phase0 import review
+        report = review(args.root, args.ci_sha, args.engine_root, args.engine_sha, output=args.output,
+                        evidence=args.evidence, pin=args.sha256, submission=submission, dac_numerics=diagnostic)
+    else:
+        if args.command == 'review' and any((args.output, args.evidence, args.sha256, args.engine_root, args.engine_sha)):
+            raise ValueError('native options require explicit Undine mode')
+        report = review_project(args.root, args.gate, args.epoch, ci_sha=args.ci_sha, submission=submission)
+    if args.json:
+        print(canonical(report).decode('utf-8'))
+    else:
+        print(f'{args.mode.upper()} · {args.gate} · {report["status"]} · no checkpoint or transition')
+        if 'measurement' in report:
+            print('Phase 0 evidence:', report['measurement'])
+        for issue in report['facts']['blockers']:
+            print(issue)
+    return 1 if report['status'] in ('blocked', 'vetoed') else 0
+
+
+def _launch(args):
+    from .doctor import launch
+    rest = args.pi_args
+    return launch(Path.cwd(), args.engine_root, args.engine_sha, args.ci_sha,
+                  rest[1:] if rest[:1] == ['--'] else rest, mode=args.mode)
+
+
+def _setup(args):
+    if args.command == 'init':
+        models = MODELS.copy()
+        for key in models:
+            value = getattr(args, key.removeprefix('prism-'))
+            if value is not None:
+                models[key] = value
+        report = initialize(args.root, args.mode, args.ci_sha, models, spec=args.spec)
+    elif args.command == 'sync':
+        report = sync(args.root, check=args.check, expected_ci=args.ci_sha)
+    else:
+        from .doctor import doctor
+        report = doctor(args.root, mode=args.mode, strict=args.strict, expected_ci=args.ci_sha,
+                        engine=args.engine_root, engine_sha=args.engine_sha)
+    if args.json:
+        print(canonical(report).decode('utf-8'))
+    elif args.command == 'doctor':
+        for item in report['checks']:
+            print(f'{item["status"]:5} {item["name"]}: {item["detail"]}')
+    elif args.command == 'init':
+        print(f'{args.mode.upper()}: {report["files"]} files initialized; no commits or approvals. Run prism doctor --strict.')
+    else:
+        print(f'{report["operation"]}: {"OK" if report["ok"] else "FAIL"}')
+        for key in ('changed', 'unexpected'):
+            for path in report[key]:
+                print(f'{key}: {path}')
+    return 0 if report.get('ok', True) else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='prism', description='PRISM v0.3.1 development CLI')
+    commands = parser.add_subparsers(required=True, dest='command')
+    dashboard = commands.add_parser('dashboard', help='open a local development monitor without gate authority')
+    dashboard.set_defaults(handler=_dashboard, json=False)
+    dashboard.add_argument('--mode', required=True, choices=['mock', 'undine'])
+    sources = dashboard.add_mutually_exclusive_group()
+    sources.add_argument('--report', type=Path, help='watch one explicitly selected PRISM JSON report')
+    sources.add_argument('--pi', action='store_true', help=argparse.SUPPRESS)
+    init = commands.add_parser('init', help='initialize a local Mock or pinned Undine Phase 0 chip')
+    init.add_argument('--spec', type=Path, help='Undine only: absolute path to the pinned Stage 0 or Stage 1 specification')
+    sync = commands.add_parser('sync', help='regenerate managed files or compare their exact bytes')
+    doctor = commands.add_parser('doctor', help='inspect the project, Pi runtime and external release pins')
+    for command in (init, sync, doctor):
+        command.set_defaults(handler=_setup)
+        command.add_argument('--root', type=Path, default=Path.cwd())
+        command.add_argument('--ci-sha', required=command is init, help='trusted workflow commit, 40 lowercase hex digits')
+        command.add_argument('--json', action='store_true')
+    init.add_argument('--mode', required=True, choices=['mock', 'undine'])
+    for role in ('architect', 'builder', 'reviewer'):
+        init.add_argument('--' + role, help='provider/model:thinking')
+    sync.add_argument('--check', action='store_true', help='never write changes')
+    doctor.add_argument('--mode', choices=['mock', 'undine'])
+    doctor.add_argument('--strict', action='store_true')
+    doctor.add_argument('--engine-root', type=Path, help='trusted external PRISM Git checkout')
+    doctor.add_argument('--engine-sha', help='trusted CLI and Pi extension commit')
+    launch = commands.add_parser('launch', help='start Pi using the exact extensions tested by strict diagnosis')
+    launch.add_argument('--mode', choices=['mock', 'undine'], required=True)
+    launch.add_argument('--engine-root', type=Path, required=True)
+    launch.add_argument('--engine-sha', required=True)
+    launch.add_argument('--ci-sha', required=True)
+    launch.add_argument('pi_args', nargs=argparse.REMAINDER)
+    launch.set_defaults(handler=_launch, json=False)
+    status = commands.add_parser('dag-status', help='inspect mock Merkle validity; never an official gate')
+    status.set_defaults(handler=_status, mode='mock')
+    status.add_argument('--dag', type=Path, default=Path('governance/dag.yaml'))
+    status.add_argument('--snapshot', type=Path, required=True)
+    status.add_argument('--passes', type=Path, help='latest mock pass records; defaults to none')
+    status.add_argument('--json', action='store_true')
+    gate = commands.add_parser('gate-check', help='run a scoped local mock check; never an official gate')
+    gate.set_defaults(handler=_gate)
+    gate.add_argument('--mode', required=True, choices=['mock'])
+    gate.add_argument('--root', type=Path, default=Path.cwd())
+    gate.add_argument('--base', required=True, help='trusted base commit (40 lowercase hex digits)')
+    gate.add_argument('--node', required=True)
+    gate.add_argument('--fast', action='store_true', help='try unstaged DUT edits at tt; never create a receipt')
+    gate.add_argument('--output', type=Path, help='new evidence directory outside the worktree')
+    gate.add_argument('--json', action='store_true')
+    receipt = commands.add_parser('work-receipt', help='reverify unchanged Mock Work; dry-run or receipt-only ref')
+    receipt.set_defaults(handler=_json_command, operation=_receipt)
+    receipt.add_argument('--mode', required=True, choices=['mock'])
+    receipt.add_argument('--root', type=Path, required=True)
+    for arg in ('base', 'node', 'ci-sha'):
+        receipt.add_argument('--'+arg, required=True)
+    receipt.add_argument('--branch', action='store_true')
+    receipt.add_argument('--json', action='store_true', required=True)
+    ci = commands.add_parser('gate-ci', help='independently replay an Undine HG1, DAC Work or Mock PR gate')
+    ci.set_defaults(handler=_ci)
+    ci.add_argument('--mode', required=True, choices=['mock', 'undine'])
+    ci.add_argument('--engine-sha', help='Undine: trusted engine commit from the reusable workflow')
+    ci.add_argument('--output', type=Path, help='Undine: new external runner evidence directory')
+    ci.add_argument('--root', type=Path, required=True)
+    for ref in ('base', 'head', 'merge'):
+        ci.add_argument('--' + ref, required=True, help=f'pull_request {ref} SHA (40 lowercase hex digits)')
+    ci.add_argument('--json', action='store_true')
+    ci.add_argument('--actions-receipt', action='store_true', help='runner only: emit the passing subject digest')
+    hg1 = commands.add_parser('hg1-request', help='prepare a local Phase 0 verification request, never a Freeze')
+    hg1.add_argument('--epoch', type=int, required=True)
+    hg1.add_argument('--branch', action='store_true', help='create a local request ref only')
+    observe = commands.add_parser('ci-verify', help='read GitHub API and match the current test merge to pinned CI')
+    observe.add_argument('--repo', required=True)
+    observe.add_argument('--pr', type=int, required=True)
+    observe.add_argument('--head', required=True)
+    observe.add_argument('--merge', required=True)
+    observe.add_argument('--feedback', type=Path, help='optional subject-bound HG1 Reject draft, not a decision')
+    intake = commands.add_parser('hg1-intake', help='import a completed Personal Pi review on the original base')
+    intake.add_argument('--pi-run', type=Path, required=True)
+    intake.add_argument('--pi-manifest-sha256', required=True)
+    intake.add_argument('--evidence', type=Path, required=True)
+    intake.add_argument('--pr', type=int, required=True)
+    for ref in ('base', 'head', 'merge'):
+        intake.add_argument('--'+ref, required=True)
+    decision = commands.add_parser('hg1-decision', help='Personal HG1: checkpoint, signed ruling or manual merge')
+    action = decision.add_mutually_exclusive_group()
+    action.add_argument('--serve-card', action='store_true', help='serve a single verified foreground card to Pi')
+    action.add_argument('--request-card', type=int, metavar='UID', help='request a foreground card from the operator UID')
+    action.add_argument('--activate', action='store_true', help='create the external G1 binding after manual merge')
+    action.add_argument('--status', action='store_true', help='revalidate an existing G1 binding')
+    action.add_argument('--latest', action='store_true', help='verify history and show the last ruling without activating it')
+    action.add_argument('--export-response', type=Path, help='write latest verified response to a new external file')
+    trustful = commands.add_parser('hg1-trustful', allow_abbrev=False,
+                                   help='trustful mode: register or sign with a local key (interactive TTY or chat flags)')
+    signing = trustful.add_mutually_exclusive_group(required=True)
+    signing.add_argument('--register', action='store_true', help='new repository only, cannot replace Strict')
+    signing.add_argument('--checkpoint-run', type=Path, help='completed foreground Pi run to confirm')
+    signing.add_argument('--decision', choices=('Approve', 'Reject'),
+                         help='chat-delegated trustful decision (requires --confirm-subject)')
+    signing.add_argument('--revoke', action='store_true', help='confirm revocation of the latest approval')
+    for option in ('repo', 'approver'):
+        trustful.add_argument('--'+option, help='required only with --register')
+    trustful.add_argument('--confirm-register', action='store_true',
+                          help='non-interactive confirmation for --register in trustful mode')
+    trustful.add_argument('--confirm-subject',
+                          help='expected HG1 subject_sha256 for non-interactive Approve/Reject in trustful mode')
+    trustful.add_argument('--confirm-repo-id', type=int,
+                          help='expected repository ID for non-interactive --revoke in trustful mode')
+    trustful.add_argument('--reason', help='Reject理由 (required with non-interactive Reject)')
+    trustful.add_argument('--constraints', help='追加制約 (required with non-interactive Reject)')
+    trustful.add_argument('--hints', help='方針ヒント (required with non-interactive Reject)')
+    stage = commands.add_parser('tt-stage', allow_abbrev=False, help='prepare a reference custom_gds caller offline')
+    stage.set_defaults(handler=_json_command, operation=_tt_stage, mode='undine')
+    stage.add_argument('--license', type=Path)
+    stage.add_argument('--license-sha256')
+    origin = commands.add_parser('tt-origin', allow_abbrev=False, help='verify reference custom_gds origin via GitHub GET')
+    origin.set_defaults(handler=_json_command, operation=_tt_origin, mode='undine')
+    origin.add_argument('--submission', type=Path, required=True)
+    for option in ('repo', 'head', 'license-sha256'):
+        origin.add_argument('--'+option, required=True)
+    for option in ('repo-id', 'run'):
+        origin.add_argument('--'+option, type=int, required=True)
+    inspect = commands.add_parser('tt-inspect', help='recheck DAC reference streams without gate authority')
+    inspect.set_defaults(handler=_json_command, operation=_tt_inspect, mode='undine')
+    rebuild = commands.add_parser('tt-rebuild', help='regenerate and measure the DAC reference from frozen inputs')
+    rebuild.set_defaults(handler=_json_command, operation=_tt_rebuild, mode='undine')
+    rebuild.add_argument('--design', type=Path, required=True)
+    rebuild.add_argument('--design-sha256', required=True)
+    for command in (stage, origin, inspect, rebuild):
+        command.add_argument('--output', type=Path, required=True)
+        command.add_argument('--reference', type=Path, required=command is not rebuild)
+        command.add_argument('--reference-sha256', required=command is not rebuild)
+        command.add_argument('--json', action='store_true', required=True)
+    for command in (inspect, rebuild):
+        for option in ('tools', 'klayout-deb', 'python', 'magic', 'pdk-root'):
+            command.add_argument('--'+option, type=Path, required=True)
+        command.add_argument('--submission', type=Path, help='tt_submission ZIP from custom_gds')
+        command.add_argument('--pins', type=Path, help='independent expected artifact identity')
+    inspect.add_argument('--preview-27a', action='store_true', help='compare the 26e reference with pinned 27a checks only')
+    inspect.add_argument('--lvs-zip', type=Path, help='independent LVS diagnostic archive for the same GDS')
+    inspect.add_argument('--lvs-sha256', help='independently supplied SHA-256 of the LVS archive')
+    work = commands.add_parser('undine-work', help='Personal DAC Work status, measurement or independent receipt check')
+    operation = work.add_mutually_exclusive_group(required=True)
+    operation.add_argument('--status', action='store_true')
+    operation.add_argument('--output', type=Path)
+    operation.add_argument('--receipt', type=Path, help='original external measurement directory')
+    work.add_argument('--receipt-sha256')
+    work.add_argument('--previous', help='compare dependency keys to a previous design commit with --status')
+    work.add_argument('--pr', type=int)
+    for ref in ('base', 'head', 'merge'):
+        work.add_argument('--'+ref)
+    for command, handler in ((hg1, _hg1_request), (observe, _observe), (decision, _decision),
+                             (intake, _enroll), (trustful, _trustful), (work, _undine_work)):
+        command.set_defaults(handler=_json_command, operation=handler)
+        command.add_argument('--root', type=Path, required=True)
+        command.add_argument('--ci-sha', required=True)
+        command.add_argument('--mode', choices=['mock', 'undine'] if command in (hg1, observe) else ['undine'], required=True)
+        command.add_argument('--engine-root', type=Path, required=command is not hg1)
+        command.add_argument('--engine-sha', required=command is not hg1)
+        command.add_argument('--json', action='store_true', required=True)
+        if command is not hg1:
+            command.add_argument('--repo-id', type=int, required=True)
+        if command in (hg1, observe):
+            command.add_argument('--base', required=True)
+            command.add_argument('--submission', type=Path, required=command is hg1, help='external HG1Submission.json')
+            command.add_argument('--sha256', required=command is hg1, help='trusted HG1 submission archive SHA-256')
+            command.add_argument('--evidence', type=Path, help='Undine: original measurement directory')
+            command.add_argument('--manifest-sha256', help='Undine: trusted measurement manifest pin')
+    budget = commands.add_parser('budget-audit', help='inspect mock chip allocations, forecasts and ECO signals')
+    budget.set_defaults(handler=_budget, mode='mock')
+    budget.add_argument('--root', type=Path, default=Path.cwd())
+    budget.add_argument('--json', action='store_true')
+    budget.add_argument('--evidence-sha256', help='trusted gate-check evidence digest, required for saved bundles')
+    event = budget.add_mutually_exclusive_group()
+    event.add_argument('--gate', type=Path, help='replay a passing full Mock bundle at HEAD')
+    event.add_argument('--exhausted', type=Path, help='diagnose a full, budget-only failed attempt at HEAD')
+    eco = commands.add_parser('eco', help='replay an exhausted search and verify a Level 1 Mock budget transfer')
+    eco.set_defaults(handler=_json_command, operation=_eco)
+    eco.add_argument('--request', required=True, help='canonical external ECO archive or - for dry-run stdin')
+    eco.add_argument('--mode', required=True, choices=['mock'])
+    eco.add_argument('--base', required=True, help='unchanged launch HEAD, not the search comparison base')
+    eco.add_argument('--ci-sha', required=True)
+    eco.add_argument('--root', type=Path, default=Path.cwd())
+    eco.add_argument('--branch', action='store_true', help='create one local ECO proposal ref; no checkout or merge')
+    eco.add_argument('--sha256', help='external archive SHA-256, required for --branch')
+    eco.add_argument('--json', action='store_true', required=True)
+    prepare = commands.add_parser('prepare', help='read one Mock Work and its locked TB; optionally validate a charter')
+    prepare.add_argument('--charter', action='store_true', help='check a bound SearchCharter on stdin')
+    trial = commands.add_parser('try-design', help='test bounded proposals from stdin in a linked Mock Worktree')
+    trial.add_argument('--retry-sha256', help='prior retry digest from the host; required after turn one')
+    select = commands.add_parser('select-winner', help='replay all trial commits before Pareto ranking and audit')
+    select.add_argument('--candidates', required=True, help='JSON file or - for stdin')
+    work_pr = commands.add_parser('work-pr', help='replay external evidence; dry-run unless --branch or --publish')
+    work_pr.add_argument('--candidates', type=Path, required=True, help='external Pi candidates archive')
+    work_pr.add_argument('--sha256', required=True, help='trusted archive SHA-256 from the Pi run')
+    action = work_pr.add_mutually_exclusive_group()
+    action.add_argument('--branch', action='store_true', help='create a new local Work branch only')
+    action.add_argument('--publish', metavar='OWNER/REPO', help='create a private GitHub draft PR via gh api')
+    work_pr.add_argument('--head', help='verified local Work commit, required with --publish')
+    work_pr.add_argument('--engine-root', type=Path)
+    work_pr.add_argument('--engine-sha')
+    work_pr.set_defaults(handler=_json_command, operation=_work_pr)
+    for command in (prepare, trial, select):
+        command.set_defaults(handler=_search)
+    for command in (prepare, trial, select, work_pr):
+        command.add_argument('--mode', choices=['mock'], required=True)
+        command.add_argument('--ci-sha', required=True)
+        command.add_argument('--node', required=True)
+        command.add_argument('--base', required=True)
+        command.add_argument('--root', type=Path, default=Path.cwd())
+        command.add_argument('--json', action='store_true', required=True)
+    review = commands.add_parser('review', help='inspect HG1 or HG2 without authorizing a checkpoint')
+    review.add_argument('--gate', required=True, choices=(HG1, HG2))
+    review.add_argument('--engine-root', type=Path, help='Undine: trusted external engine checkout')
+    review.add_argument('--engine-sha', help='Undine: trusted engine revision')
+    review.add_argument('--output', type=Path, help='Undine: new external measurement directory')
+    review.add_argument('--dac-numerics', action='store_true', help='DAC solver controls only; no HG1 submission')
+    review.add_argument('--evidence', type=Path, help='Undine submission: original measurement directory')
+    review.add_argument('--sha256', help='Undine submission: trusted ReviewManifest digest')
+    distill = commands.add_parser('distill', help='extract measured Epoch knowledge; never advance the Epoch')
+    distill.add_argument('--extract', action='store_true', required=True)
+    distill.set_defaults(gate=DISTILL)
+    epoch_init = commands.add_parser('epoch-init', help='compile the previous packet into an HG1 preview, no transition')
+    epoch_init.add_argument('--from', dest='previous', type=Path, required=True, help='preceding committed packet path')
+    epoch_init.set_defaults(gate=HG1)
+    for command in (review, distill, epoch_init):
+        command.set_defaults(handler=_review)
+        command.add_argument('--epoch', required=True, type=int)
+        command.add_argument('--mode', choices=['mock', 'undine'] if command is review else ['mock'], required=True)
+        command.add_argument('--root', type=Path, default=Path.cwd())
+        command.add_argument('--ci-sha', help='externally trusted workflow revision')
+        command.add_argument('--submission', action='store_true', help='read bound AI output as JSON from stdin')
+        command.add_argument('--json', action='store_true')
+    o_l1 = commands.add_parser('oracle-l1', help='run chip verify/ L1 oracle in an isolated read-only sandbox')
+    o_l1.add_argument('--root', type=Path, default=Path.cwd())
+    o_l1.add_argument('--revision', help='Git commit SHA (default: HEAD)')
+    o_l1.add_argument('--oracle-cmd', default='verify/run_l1.py')
+    o_l1.add_argument('--timeout', type=int, default=120)
+    o_l1.add_argument('--json', action='store_true')
+    o_l1.set_defaults(handler=_oracle_l1)
+    o_work = commands.add_parser('oracle-work', help='run HG1-frozen verify/ Work oracle with write_scope guard')
+    o_work.add_argument('--root', type=Path, default=Path.cwd())
+    o_work.add_argument('--frozen', required=True, help='HG1-frozen Git commit SHA')
+    o_work.add_argument('--candidate', help='Work candidate Git commit SHA (default: HEAD)')
+    o_work.add_argument('--work', required=True, help='Work node ID (e.g. W_analog)')
+    o_work.add_argument('--oracle-sha256', help='expected HG1-frozen verify/ tree SHA-256')
+    o_work.add_argument('--timeout', type=int, default=120)
+    o_work.add_argument('--json', action='store_true')
+    o_work.set_defaults(handler=_oracle_work)
+    h2_doc = commands.add_parser('hg2-dossier', help='build 3-layer HG2 manifest, Reviewer Audit, and Dossier')
+    h2_doc.add_argument('--layer0', type=Path, required=True, help='Layer-0 CI signoff JSON')
+    h2_doc.add_argument('--audit', type=Path, required=True, help='Layer-1 Reviewer audit JSON')
+    h2_doc.add_argument('--models', type=Path, required=True, help='prism.json or models JSON')
+    h2_doc.add_argument('--output', type=Path, help='optional output directory for dossier files')
+    h2_doc.add_argument('--json', action='store_true')
+    h2_doc.set_defaults(handler=_hg2_dossier)
+    args = parser.parse_args(argv)
+    try:
+        return args.handler(args)
+    except (KeyError, TypeError, IndexError, AttributeError) as exc:
+        # A programming error and malformed evidence can look alike. Never echo keys or values.
+        error = f'command could not process data ({type(exc).__name__})'
+    except (OSError, ValueError, yaml.YAMLError, RecursionError, TimeoutExpired) as exc:
+        error = str(exc)
+    if args.json:
+        failure = {'command': args.command, 'result': 'Blocked', 'can_promote': False, 'error': error}
+        if args.handler != _setup and getattr(args, 'mode', None):
+            failure['domain'] = args.mode
+        print(canonical(failure).decode('utf-8'))
+    else:
+        print(f'prism: {error}', file=sys.stderr)
+    return 2

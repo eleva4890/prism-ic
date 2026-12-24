@@ -1,0 +1,13 @@
+schema: prism.sensor-budget/v1
+epoch: 1
+max_eco_per_pair: 2
+eco_history: []
+# L1 allocations, not measured consumption. 1x2 fallback tile envelope with routing/guard-ring reserve.
+total: {area_um2: 62620, idd_ua: 40, power_nw_at_1320mv: 52800}
+allocations:
+  W_analog: {area_um2: 18500, idd_ua: 25, power_nw_at_1320mv: 33000}
+  W_digital: {area_um2: 24000, idd_ua: 15, power_nw_at_1320mv: 19800}
+analog_um2: {bjt: 4400, bias_dem: 3800, sc: 4800, ota_comparator: 2900, decap: 2600}
+reserve_um2: 20120
+error_3sigma_mc: {bjt: 150, offset: 100, curvature: 250, coupling: 100}
+noise_rms_mc: 30

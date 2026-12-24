@@ -1,0 +1,8 @@
+node_modules/
+__pycache__/
+.ruff_cache/
+.mypy_cache/
+.artifacts/
+formal/hg1/.lake/
+packages/prism-cli/.venv/
+packages/prism-cli/dist/

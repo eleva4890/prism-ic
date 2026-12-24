@@ -1,0 +1,44 @@
+name: PRISM reference DAC remeasurement
+on:
+  workflow_call:
+    inputs:
+      request_sha256:
+        description: SHA-256 of the protected reference request
+        required: true
+        type: string
+permissions: {}
+jobs:
+  prism-hg2:
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.event.repository.private &&
+      github.repository == 'eleva4890/prism-dac4-hg2-rehearsal' && github.actor == 'eleva4890' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+    runs-on: [self-hosted, prism-undine-ephemeral-v1]
+    timeout-minutes: 20
+    outputs:
+      proof: ${{ steps.measure.outputs.proof }}
+    steps:
+      - name: Remeasure frozen DAC
+        id: measure
+        env:
+          PRISM_ENGINE_SHA: __ENGINE_SHA__
+          PRISM_REQUEST_SHA256: ${{ inputs.request_sha256 }}
+          PRISM_UNDINE_ROOT: /opt/prism/undine
+          PRISM_PDK_ROOT: /opt/prism/pdk
+          PRISM_OSDI_STORE: /opt/prism/store
+        run: |
+          set -euo pipefail
+          [[ "${{ runner.environment }}" = self-hosted ]]
+          [[ "$PRISM_REQUEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          /opt/prism/hg2/venv/bin/python -IB -m prism_runtime.hg2_rehearsal
+  receipt:
+    needs: prism-hg2
+    name: PRISM HG2 receipt ${{ needs.prism-hg2.outputs.proof }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Confirm HG2 receipt
+        env:
+          PROOF: ${{ needs.prism-hg2.outputs.proof }}
+        run: |
+          [[ "$PROOF" =~ ^[0-9a-f]{64}\.[0-9a-f]{64}$ ]]

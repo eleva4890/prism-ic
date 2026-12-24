@@ -1,0 +1,15 @@
+#!/bin/bash -p
+# Install both files in a protected directory after independently checking their digests.
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin
+[[ $# == 1 && ( $1 == --check || $1 == --activate || $1 == --status ) ]] || exit 2
+[[ $0 == /* && ! -L $0 ]] || exit 2
+cd -P -- "$(dirname -- "$0")"
+[[ -f verifier.pyz && ! -L verifier.pyz ]] || exit 2
+printf '%s  verifier.pyz\n' '@SHA256@' | /usr/bin/sha256sum --check --strict --status || exit 2
+exec /usr/bin/env -i HOME='@HOME@' PATH='@VENV@/bin:/usr/bin:/bin' LANG=C.UTF-8 \
+  GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 \
+  PRISM_ENGINE_ROOT='@ENGINE@' PRISM_CLI='@VENV@/bin/prism' \
+  PRISM_UNDINE_ROOT='@UNDINE@' PRISM_PDK_ROOT='@PDK@' \
+  '@VENV@/bin/python' -IB "$PWD/verifier.pyz" "$1"

@@ -1,0 +1,55 @@
+{
+  "abort_policy": {
+    "max_oracle_failures": 2,
+    "physical_impossibility_pct": 30,
+    "stagnation_limit": 3
+  },
+  "atomic_gates": {
+    "W_frontend": {
+      "budget_axes": ["area_um2", "i_tx_ua", "noise_uv", "power_uw"],
+      "corners": ["tt", "ss", "ff"],
+      "recipe": "mock-l3/v1",
+      "required_checks": ["view_agreement", "drc", "reached_mv", "pex_divergence", "budget"],
+      "testbench": "workspace/testbenches/step.json"
+    },
+    "W_qualifier": {
+      "budget_axes": ["area_um2", "i_tx_ua", "noise_uv", "power_uw"],
+      "corners": ["tt", "ss", "ff"],
+      "recipe": "mock-l3/v1",
+      "required_checks": ["view_agreement", "drc", "reached_mv", "pex_divergence", "budget"],
+      "testbench": "workspace/testbenches/step.json"
+    }
+  },
+  "compute_budget": {
+    "hard_cap_usd_cents": 500,
+    "max_cpu_minutes": 30,
+    "max_tokens": 1000000,
+    "reserve_pct": 15,
+    "stop_pct": 100,
+    "warn_pct": 80
+  },
+  "dag": {
+    "integration_nodes": [],
+    "work_nodes": ["W_frontend", "W_qualifier"]
+  },
+  "epoch": 1,
+  "schema": "prism.development-plan/v1",
+  "subagent_tasks": {
+    "W_frontend": {
+      "architect": "Propose 3 diverse search strategies for W_frontend within C_budget and C_if constraints",
+      "builder": "Generate W_frontend design candidates strictly within workspace/cells/W_frontend/design.json",
+      "escalation": "level1_eco_or_human_review",
+      "max_attempts": 3,
+      "reviewer": "Audit W_frontend across 5 axes with >=3 counterexamples and >=1 blind spot",
+      "write_scope": ["workspace/cells/W_frontend/design.json"]
+    },
+    "W_qualifier": {
+      "architect": "Propose 3 diverse search strategies for W_qualifier within C_budget and C_if constraints",
+      "builder": "Generate W_qualifier design candidates strictly within workspace/cells/W_qualifier/design.json",
+      "escalation": "level1_eco_or_human_review",
+      "max_attempts": 3,
+      "reviewer": "Audit W_qualifier across 5 axes with >=3 counterexamples and >=1 blind spot",
+      "write_scope": ["workspace/cells/W_qualifier/design.json"]
+    }
+  }
+}

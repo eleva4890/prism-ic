@@ -1,0 +1,12 @@
+packages/** text=auto eol=lf
+.github/workflows/*.yml text eol=lf
+ci/undine/** text eol=lf
+ci/uid_handoff.py text eol=lf
+ci/static-requirements.txt text eol=lf
+tools/*.sh text eol=lf
+tools/yubikey/*.py text eol=lf
+tools/hg1_postmerge/** text eol=lf
+tools/worker/** text eol=lf
+formal/** text eol=lf
+*.md text eol=lf
+docs/epoch-protocol.json text eol=lf

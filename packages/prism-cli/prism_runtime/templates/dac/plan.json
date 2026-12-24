@@ -1,0 +1,40 @@
+{
+  "abort_policy": {
+    "max_oracle_failures": 2,
+    "physical_impossibility_pct": 30,
+    "stagnation_limit": 3
+  },
+  "atomic_gates": {
+    "W_dac": {
+      "budget_axes": ["area_um2", "static_na", "static_nw"],
+      "corners": ["tt", "ss", "ff"],
+      "recipe": "dac4-tran/v1",
+      "required_checks": ["monotonicity", "transfer_error", "static_budget", "drc", "lvs", "antenna", "pex"],
+      "testbench": "workspace/testbenches/tb_dac4.sch"
+    }
+  },
+  "compute_budget": {
+    "hard_cap_usd_cents": 1500,
+    "max_cpu_minutes": 120,
+    "max_tokens": 3000000,
+    "reserve_pct": 15,
+    "stop_pct": 100,
+    "warn_pct": 80
+  },
+  "dag": {
+    "integration_nodes": ["I_dac"],
+    "work_nodes": ["W_dac"]
+  },
+  "epoch": 1,
+  "schema": "prism.development-plan/v1",
+  "subagent_tasks": {
+    "W_dac": {
+      "architect": "Define output driver sizing strategy and corner/PEX risk watchlist for SKY130A 4-bit DAC",
+      "builder": "Propose W_dac driver parameters strictly within workspace/cells/W_dac/design.json",
+      "escalation": "hg1_rebudget_or_human_review",
+      "max_attempts": 3,
+      "reviewer": "Independently audit W_dac electrical, PVT, physical DRC/LVS/PEX, and TB integrity",
+      "write_scope": ["workspace/cells/W_dac/design.json"]
+    }
+  }
+}

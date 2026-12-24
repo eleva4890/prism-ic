@@ -1,0 +1,144 @@
+"""Chip-agnostic Oracle measurement contracts and pure Atomic Gate evaluation."""
+import re
+
+from .analysis import text
+from .canonical import digest, fields, hex_digest
+
+L1_SCHEMA = 'prism.l1-measurement/v1'
+WORK_SCHEMA = 'prism.work-measurement/v1'
+
+_ORACLE_PATH = re.compile(r'^verify/[A-Za-z0-9][A-Za-z0-9_./-]*\.(py|sh)$')
+_WORK_ID = re.compile(r'^W_[A-Za-z0-9_]+$')
+
+
+def validate_oracle_path(path):
+    """Require a safe relative path under verify/ with no traversal or shell metacharacters."""
+    if not isinstance(path, str) or not _ORACLE_PATH.fullmatch(path) or '..' in path.split('/'):
+        raise ValueError(f'invalid oracle path under verify/: {path!r}')
+    return path
+
+
+def _unique_strings(value, label, *, allow_empty=False):
+    if not isinstance(value, list) or (not allow_empty and not value):
+        raise ValueError(f'expected non-empty string list: {label}')
+    seen = set()
+    for item in value:
+        cleaned = text(item, label)
+        if cleaned != item or cleaned in seen:
+            raise ValueError(f'invalid or duplicate entry in {label}')
+        seen.add(cleaned)
+    return seen
+
+
+def validate_l1_measurement(data):
+    """Validate chip-agnostic L1 Walking Skeleton output (prism.l1-measurement/v1)."""
+    fields(data, {'schema', 'recipe', 'corners', 'metrics', 'blockers', 'raw_sha256', 'visuals'}, 'l1 measurement')
+    if data['schema'] != L1_SCHEMA:
+        raise ValueError('unsupported l1 measurement schema')
+    text(data['recipe'], 'l1.recipe')
+    _unique_strings(data['corners'], 'l1.corners')
+    hex_digest(data['raw_sha256'], 'l1.raw_sha256')
+    _unique_strings(data['blockers'], 'l1.blockers', allow_empty=True)
+    _unique_strings(data['visuals'], 'l1.visuals', allow_empty=True)
+
+    metrics = data['metrics']
+    if not isinstance(metrics, dict) or not metrics:
+        raise ValueError('l1.metrics must be a non-empty int map')
+    for key, val in metrics.items():
+        text(key, 'l1.metric')
+        if type(val) is not int:
+            raise ValueError(f'l1.metrics.{key} must be an integer')
+    return digest(data)
+
+
+def validate_work_measurement(data):
+    """Validate chip-agnostic Work Atomic Gate output (prism.work-measurement/v1)."""
+    fields(
+        data,
+        {'schema', 'work', 'recipe', 'corners', 'checks', 'metrics', 'budget_usage', 'artifacts'},
+        'work measurement',
+    )
+    if data['schema'] != WORK_SCHEMA:
+        raise ValueError('unsupported work measurement schema')
+    if not isinstance(data['work'], str) or not _WORK_ID.fullmatch(data['work']):
+        raise ValueError('invalid work identifier in measurement')
+    text(data['recipe'], 'work.recipe')
+    _unique_strings(data['corners'], 'work.corners')
+
+    checks = data['checks']
+    if not isinstance(checks, dict) or not checks:
+        raise ValueError('work.checks must be a non-empty Pass/Fail map')
+    for key, val in checks.items():
+        text(key, 'work.check')
+        if val not in ('Pass', 'Fail'):
+            raise ValueError(f'invalid status for work.checks.{key}')
+
+    metrics = data['metrics']
+    if not isinstance(metrics, dict):
+        raise ValueError('work.metrics must be an int map')
+    for key, val in metrics.items():
+        text(key, 'work.metric')
+        if type(val) is not int:
+            raise ValueError(f'work.metrics.{key} must be an integer')
+
+    usage = data['budget_usage']
+    if not isinstance(usage, dict) or not usage:
+        raise ValueError('work.budget_usage must be a non-empty nonnegative int map')
+    for key, val in usage.items():
+        text(key, 'work.budget_axis')
+        if type(val) is not int or val < 0:
+            raise ValueError(f'work.budget_usage.{key} must be a nonnegative integer')
+
+    artifacts = data['artifacts']
+    if not isinstance(artifacts, dict):
+        raise ValueError('work.artifacts must be a sha256 map')
+    for key, val in artifacts.items():
+        text(key, 'work.artifact')
+        hex_digest(val, f'work.artifacts.{key}')
+
+    return digest(data)
+
+
+def evaluate_work_gate(plan, budget, measurement):
+    """Evaluate a generic Work Atomic Gate strictly from frozen plan + budget + validated measurement."""
+    meas_sha = validate_work_measurement(measurement)
+    work_id = measurement['work']
+    if work_id not in plan['atomic_gates']:
+        raise ValueError(f'undeclared work in plan: {work_id}')
+    if work_id not in budget['allocations']:
+        raise ValueError(f'undeclared work in budget: {work_id}')
+
+    gate = plan['atomic_gates'][work_id]
+    alloc = budget['allocations'][work_id]
+    reasons = []
+
+    if measurement['recipe'] != gate['recipe']:
+        reasons.append(f'recipe_mismatch:{measurement["recipe"]}')
+
+    missing_corners = sorted(set(gate['corners']) - set(measurement['corners']))
+    for corner in missing_corners:
+        reasons.append(f'missing_corner:{corner}')
+
+    for check in gate['required_checks']:
+        status = measurement['checks'].get(check)
+        if status != 'Pass':
+            reasons.append(f'check_failed:{check}')
+
+    margins = {}
+    for axis in gate['budget_axes']:
+        if axis not in measurement['budget_usage']:
+            reasons.append(f'missing_budget_axis:{axis}')
+            continue
+        limit = alloc[axis]
+        used = measurement['budget_usage'][axis]
+        margins[axis] = limit - used
+        if used > limit:
+            reasons.append(f'budget_exceeded:{axis}')
+
+    return {
+        'work': work_id,
+        'result': 'Pass' if not reasons else 'Fail',
+        'reasons': reasons,
+        'margins': margins,
+        'measurement_sha256': meas_sha,
+    }

@@ -1,0 +1,4 @@
+schema: prism.floorplan/v1
+die_um: [161, 225]
+regions_um:
+  W_dac: [20, 12, 120, 200]

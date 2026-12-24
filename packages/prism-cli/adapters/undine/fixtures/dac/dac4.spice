@@ -1,0 +1,109 @@
+Vrail vdd 0 1.8
+Vin0 d0 0 PWL(0 0 50u 0 50.01u 1.8 100u 1.8 100.01u 0 150u 0 150.01u 1.8 200u 1.8 200.01u 0 250u 0 250.01u 1.8 300u 1.8 300.01u 0 350u 0 350.01u 1.8 400u 1.8 400.01u 0 450u 0 450.01u 1.8 500u 1.8 500.01u 0 550u 0 550.01u 1.8 600u 1.8 600.01u 0 650u 0 650.01u 1.8 700u 1.8 700.01u 0 750u 0 750.01u 1.8 800u 1.8 800.01u 0 850u 0 850.01u 1.8)
+XMpa0 bar0 d0 vdd vdd sky130_fd_pr__pfet_01v8 L=0.15 W=2
++ nf=1 ad=0.58 as=0.58 pd=4.58 ps=4.58
++ nrd=0.145 nrs=0.145 sa=0 sb=0 sd=0
++ mult=1 m=1
+XMna0 bar0 d0 0 0 sky130_fd_pr__nfet_01v8 L=0.15 W=1
++ nf=1 ad=0.29 as=0.29 pd=2.58 ps=2.58
++ nrd=0.29 nrs=0.29 sa=0 sb=0 sd=0
++ mult=1 m=1
+XMpb0 drv0 bar0 vdd vdd sky130_fd_pr__pfet_01v8 L=0.15 W=8
++ nf=1 ad=2.32 as=2.32 pd=16.58 ps=16.58
++ nrd=0.03625 nrs=0.03625 sa=0 sb=0 sd=0
++ mult=1 m=1
+XMnb0 drv0 bar0 0 0 sky130_fd_pr__nfet_01v8 L=0.15 W=4
++ nf=1 ad=1.16 as=1.16 pd=8.58 ps=8.58
++ nrd=0.0725 nrs=0.0725 sa=0 sb=0 sd=0
++ mult=1 m=1
+XRa0 drv0 mid0 0 sky130_fd_pr__res_high_po_1p41 L=40 mult=1 m=1
+XRb0 mid0 tap0 0 sky130_fd_pr__res_high_po_1p41 L=40 mult=1 m=1
+Vin1 d1 0 PWL(0 0 100u 0 100.01u 1.8 200u 1.8 200.01u 0 300u 0 300.01u 1.8 400u 1.8 400.01u 0 500u 0 500.01u 1.8 600u 1.8 600.01u 0 700u 0 700.01u 1.8 800u 1.8 800.01u 0 850u 0 850.01u 1.8)
+XMpa1 bar1 d1 vdd vdd sky130_fd_pr__pfet_01v8 L=0.15 W=2
++ nf=1 ad=0.58 as=0.58 pd=4.58 ps=4.58
++ nrd=0.145 nrs=0.145 sa=0 sb=0 sd=0
++ mult=1 m=1
+XMna1 bar1 d1 0 0 sky130_fd_pr__nfet_01v8 L=0.15 W=1
++ nf=1 ad=0.29 as=0.29 pd=2.58 ps=2.58
++ nrd=0.29 nrs=0.29 sa=0 sb=0 sd=0
++ mult=1 m=1
+XMpb1 drv1 bar1 vdd vdd sky130_fd_pr__pfet_01v8 L=0.15 W=8
++ nf=1 ad=2.32 as=2.32 pd=16.58 ps=16.58
++ nrd=0.03625 nrs=0.03625 sa=0 sb=0 sd=0
++ mult=1 m=1
+XMnb1 drv1 bar1 0 0 sky130_fd_pr__nfet_01v8 L=0.15 W=4
++ nf=1 ad=1.16 as=1.16 pd=8.58 ps=8.58
++ nrd=0.0725 nrs=0.0725 sa=0 sb=0 sd=0
++ mult=1 m=1
+XRa1 drv1 mid1 0 sky130_fd_pr__res_high_po_1p41 L=40 mult=1 m=1
+XRb1 mid1 tap1 0 sky130_fd_pr__res_high_po_1p41 L=40 mult=1 m=1
+XRs1 tap1 tap0 0 sky130_fd_pr__res_high_po_1p41 L=40 mult=1 m=1
+Vin2 d2 0 PWL(0 0 200u 0 200.01u 1.8 400u 1.8 400.01u 0 600u 0 600.01u 1.8 800u 1.8 800.01u 0 850u 0 850.01u 1.8)
+XMpa2 bar2 d2 vdd vdd sky130_fd_pr__pfet_01v8 L=0.15 W=2
++ nf=1 ad=0.58 as=0.58 pd=4.58 ps=4.58
++ nrd=0.145 nrs=0.145 sa=0 sb=0 sd=0
++ mult=1 m=1
+XMna2 bar2 d2 0 0 sky130_fd_pr__nfet_01v8 L=0.15 W=1
++ nf=1 ad=0.29 as=0.29 pd=2.58 ps=2.58
++ nrd=0.29 nrs=0.29 sa=0 sb=0 sd=0
++ mult=1 m=1
+XMpb2 drv2 bar2 vdd vdd sky130_fd_pr__pfet_01v8 L=0.15 W=8
++ nf=1 ad=2.32 as=2.32 pd=16.58 ps=16.58
++ nrd=0.03625 nrs=0.03625 sa=0 sb=0 sd=0
++ mult=1 m=1
+XMnb2 drv2 bar2 0 0 sky130_fd_pr__nfet_01v8 L=0.15 W=4
++ nf=1 ad=1.16 as=1.16 pd=8.58 ps=8.58
++ nrd=0.0725 nrs=0.0725 sa=0 sb=0 sd=0
++ mult=1 m=1
+XRa2 drv2 mid2 0 sky130_fd_pr__res_high_po_1p41 L=40 mult=1 m=1
+XRb2 mid2 tap2 0 sky130_fd_pr__res_high_po_1p41 L=40 mult=1 m=1
+XRs2 tap2 tap1 0 sky130_fd_pr__res_high_po_1p41 L=40 mult=1 m=1
+Vin3 d3 0 PWL(0 0 400u 0 400.01u 1.8 800u 1.8 800.01u 0 850u 0 850.01u 1.8)
+XMpa3 bar3 d3 vdd vdd sky130_fd_pr__pfet_01v8 L=0.15 W=2
++ nf=1 ad=0.58 as=0.58 pd=4.58 ps=4.58
++ nrd=0.145 nrs=0.145 sa=0 sb=0 sd=0
++ mult=1 m=1
+XMna3 bar3 d3 0 0 sky130_fd_pr__nfet_01v8 L=0.15 W=1
++ nf=1 ad=0.29 as=0.29 pd=2.58 ps=2.58
++ nrd=0.29 nrs=0.29 sa=0 sb=0 sd=0
++ mult=1 m=1
+XMpb3 drv3 bar3 vdd vdd sky130_fd_pr__pfet_01v8 L=0.15 W=8
++ nf=1 ad=2.32 as=2.32 pd=16.58 ps=16.58
++ nrd=0.03625 nrs=0.03625 sa=0 sb=0 sd=0
++ mult=1 m=1
+XMnb3 drv3 bar3 0 0 sky130_fd_pr__nfet_01v8 L=0.15 W=4
++ nf=1 ad=1.16 as=1.16 pd=8.58 ps=8.58
++ nrd=0.0725 nrs=0.0725 sa=0 sb=0 sd=0
++ mult=1 m=1
+XRa3 drv3 mid3 0 sky130_fd_pr__res_high_po_1p41 L=40 mult=1 m=1
+XRb3 mid3 ua0 0 sky130_fd_pr__res_high_po_1p41 L=40 mult=1 m=1
+XRs3 ua0 tap2 0 sky130_fd_pr__res_high_po_1p41 L=40 mult=1 m=1
+XRt0 tap0 term 0 sky130_fd_pr__res_high_po_1p41 L=40 mult=1 m=1
+XRt1 term 0 0 sky130_fd_pr__res_high_po_1p41 L=40 mult=1 m=1
+Cpath ua0 0 5p m=1
+Rpath ua0 out 500 m=1
+Cload out 0 50p m=1
+Rload out 0 1meg m=1
+.lib @SKY@ tt
+.temp 27
+.tran 0.5u 900u 0 0.5u
+.save v(vdd) v(d0) v(d1) v(d2) v(d3) v(ua0) v(out) i(vrail)
+.meas tran pad0 find v(out) at=48u
+.meas tran pad1 find v(out) at=98u
+.meas tran pad2 find v(out) at=148u
+.meas tran pad3 find v(out) at=198u
+.meas tran pad4 find v(out) at=248u
+.meas tran pad5 find v(out) at=298u
+.meas tran pad6 find v(out) at=348u
+.meas tran pad7 find v(out) at=398u
+.meas tran pad8 find v(out) at=448u
+.meas tran pad9 find v(out) at=498u
+.meas tran pad10 find v(out) at=548u
+.meas tran pad11 find v(out) at=598u
+.meas tran pad12 find v(out) at=648u
+.meas tran pad13 find v(out) at=698u
+.meas tran pad14 find v(out) at=748u
+.meas tran pad15 find v(out) at=798u
+.meas tran pad16 find v(out) at=848u
+.meas tran pad17 find v(out) at=898u
+.end
