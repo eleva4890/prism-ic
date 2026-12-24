@@ -305,8 +305,8 @@ def main():
         window(opts.python, args, check=True)
         print(json.dumps(session(opts.python, ['--check'])))
     else:
-        if sum(args.count(flag) for flag in ('--register', '--checkpoint-run', '--revoke')) != 1:
-            parser.error('select --register, --checkpoint-run PATH or --revoke')
+        if sum(args.count(flag) for flag in ('--register', '--checkpoint-run', '--revoke', '--v1-hg1')) != 1:
+            parser.error('select --register, --checkpoint-run PATH, --v1-hg1 DECISION or --revoke')
         window(opts.python, args)
 
 

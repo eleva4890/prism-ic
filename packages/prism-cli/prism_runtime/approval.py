@@ -95,6 +95,30 @@ def verify_oracle_freeze(root, repo_id, merged, work_id):
         return anchor
 
 
+def activate_v1_freeze(root, repo_id, merged):
+    """Activate a v1 Personal HG1 Freeze after a verified Strict YubiKey Approve ballot."""
+    root = root.resolve(strict=True)
+    target = commit_sha(merged)
+    with personal.locked(root, repo_id) as (folder, owner):
+        _live(owner)
+        last, _, phase = personal.history(folder, owner)
+        if not last or not last['checkpoint'] or last['response']['signed']['decision'] != 'Approve':
+            raise ValueError('no active Personal HG1 approval')
+        vote = last['response']['signed']
+        if vote['subject']['ci']['merge_sha'] != target:
+            raise ValueError('signed HG1 commit differs from target commit')
+        anchor = _anchor(repo_id, last, target)
+        frozen = safe_path(folder, f"freeze-{vote['sequence']:08d}.json")
+        if frozen.exists():
+            raise ValueError('HG1 already activated')
+        hg1.authority(phase, owner, last, anchor, stored=None, merged=target, activate=True)
+        personal.store(frozen, anchor)
+        stored = read_file(frozen)
+        hg1.authority(phase, owner, last, anchor, stored=stored, merged=target, activate=False)
+        return {'status': 'frozen', 'approval_mode': hg1.MODES[owner['schema']], 'anchor': anchor,
+                'g1_frozen': True, 'work_released': True, 'can_tapeout': False}
+
+
 def decide(root, repo_id, engine, revision, ci, *, activate=False, status=False,
            export_response=None, latest=False):
     if (export_response is not None) + activate + status + latest > 1:
