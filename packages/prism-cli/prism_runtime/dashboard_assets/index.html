@@ -14,7 +14,7 @@
       <path d="M3 33 20 4l17 29H3Z M12 33l12-21 M21 33l8-14" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round"/>
     </svg>
     <strong>PRISM</strong><span class="divider"></span><span class="product">開発モニター</span>
-    <span id="mode">接続中</span><span id="clock" role="status">—</span>
+    <span id="mode">接続中</span><span class="live-badge"><i id="liveDot" class="live-dot"></i><span id="clock" role="status">—</span></span>
     <button id="refresh" title="今すぐ更新" aria-label="今すぐ更新">↻</button>
   </div>
 </header>
@@ -69,17 +69,34 @@
       <div class="title"><h2>追加指示</h2><span class="tag" id="chatState">Pi 未接続</span></div>
       <div id="messages" role="log" aria-label="送信状況"></div>
       <form>
-        <label for="text">宛先　Pi メインエージェント</label>
-        <textarea id="text" rows="3" maxlength="1000" placeholder="次のターンで確認してほしいことを入力…" disabled></textarea>
+        <div class="role-picker" role="radiogroup" aria-label="指示を送るエージェントのロール">
+          <button type="button" class="role-opt" data-role="main" aria-checked="true">Pi メイン</button>
+          <button type="button" class="role-opt" data-role="Architect" aria-checked="false">Architect</button>
+          <button type="button" class="role-opt" data-role="Builder (Analog)" aria-checked="false">Builder · Analog</button>
+          <button type="button" class="role-opt" data-role="Builder (Digital)" aria-checked="false">Builder · Digital</button>
+          <button type="button" class="role-opt" data-role="Reviewer" aria-checked="false">Reviewer</button>
+        </div>
+        <label id="targetLabel" for="text">宛先　Pi メインエージェント（全体）</label>
+        <textarea id="text" rows="3" maxlength="1000" placeholder="選択したロールのエージェントに確認・実行してほしい指示を入力…" disabled></textarea>
         <div class="controls"><small id="count">0 / 1000</small><button id="send" disabled>指示を送る　↑</button></div>
         <p id="feedback" role="status"></p>
       </form>
     </section>
-    <section>
-      <div class="title"><h2>テストベンチ</h2><span id="undineTag" class="tag">Undine</span></div>
+    <section class="bench-panel">
+      <div class="title">
+        <h2>テストベンチ / 回路図</h2>
+        <div class="bench-actions">
+          <button type="button" id="benchModeSvg" class="tab-btn" aria-selected="true">回路図プレビュー</button>
+          <button type="button" id="benchModeIframe" class="tab-btn" aria-selected="false" disabled>Undine ライブ画面</button>
+          <span id="undineTag" class="tag">Undine</span>
+        </div>
+      </div>
       <div id="bench"></div>
-      <a id="undineLink" class="undine-btn disabled" aria-disabled="true" target="_blank" rel="noopener noreferrer">読み取り専用 UI は未起動</a>
-      <p id="undineNote">Undine 読み取り専用サーバー（<code>--readonly</code>）が起動されると、ここから安全に開けます。</p>
+      <div id="schematicBox" class="schematic-box" aria-label="回路図・テストベンチ表示"></div>
+      <div class="bench-foot">
+        <a id="undineLink" class="undine-btn disabled" aria-disabled="true" target="_blank" rel="noopener noreferrer">読み取り専用 UI は未起動</a>
+        <p id="undineNote">Undine 読み取り専用サーバー（<code>--readonly</code>）が起動されると、ここから直接埋め込み／別タブ閲覧できます。</p>
+      </div>
     </section>
   </div>
 
@@ -93,7 +110,7 @@
       </div>
     </div>
     <div class="dossier-layout">
-      <pre id="dossierBody" class="dossier-body">Dossier データは未取得です。</pre>
+      <div id="dossierBody" class="dossier-md" aria-live="polite">Dossier データは未取得です。</div>
       <aside class="sign-box">
         <div class="title"><h3>外部台帳・YubiKey 署名</h3><span id="signMode" class="tag">—</span></div>
         <div id="signSummary" class="sign-summary"></div>

@@ -227,7 +227,40 @@ def _chip_progress(view, report):
             view['undine_ui'] = {
                 'url': url,
                 'readonly': True,
+                'embed': raw_undine.get('embed') is True,
                 'label': str(raw_undine.get('label') or 'Undine 読み取り専用 UI')[:80],
+            }
+    raw_sch = report.get('schematic')
+    if isinstance(raw_sch, dict) and isinstance(raw_sch.get('blocks'), list):
+        blocks = []
+        for b in raw_sch['blocks'][:20]:
+            if not isinstance(b, dict) or not isinstance(b.get('id'), str) or not isinstance(b.get('label'), str):
+                continue
+            blocks.append({
+                'id': b['id'][:32],
+                'label': b['label'][:48],
+                'sub': str(b.get('sub') or '')[:48],
+                'kind': str(b.get('kind') or 'analog')[:16],
+                'x': _float_num(b.get('x', 0)),
+                'y': _float_num(b.get('y', 0)),
+                'w': _float_num(b.get('w', 100)),
+                'h': _float_num(b.get('h', 46)),
+            })
+        wires = []
+        for w in (raw_sch.get('wires') or [])[:32]:
+            if not isinstance(w, dict) or not isinstance(w.get('from'), str) or not isinstance(w.get('to'), str):
+                continue
+            wires.append({
+                'from': w['from'][:32],
+                'to': w['to'][:32],
+                'label': str(w.get('label') or '')[:32],
+                'style': str(w.get('style') or 'signal')[:16],
+            })
+        if blocks:
+            view['schematic'] = {
+                'title': str(raw_sch.get('title') or '回路構成プレビュー')[:80],
+                'blocks': blocks,
+                'wires': wires,
             }
     raw_traj = report.get('trajectory')
     if isinstance(raw_traj, list):

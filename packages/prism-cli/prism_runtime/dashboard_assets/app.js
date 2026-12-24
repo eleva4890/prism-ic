@@ -92,7 +92,7 @@ const bases = {
   forecast: ['予測 / 全体上限', '未測定ブロックの見積もりを含みます。雑音は監査結果の RSS 値です。'],
   measured: ['全体実測 / 上限', '監査結果の集計値です。雑音は RSS で合成しています。'],
 };
-let view, selected, currentProfile, dagButtons = new Map(), currentDag = null, busy = false, sending = false, activeDossier = 'hg1', selectedTraj = -1;
+let view, selected, currentProfile, dagButtons = new Map(), currentDag = null, busy = false, sending = false, activeDossier = 'hg1', selectedTraj = -1, targetRole = 'main', benchMode = 'svg', mountedUndineUrl = '';
 const receipts = new Map();
 const statuses = { sending: '送信中', queued: '次のターン待ち', forwarded: 'Pi に引き渡し済み',
   expired: '期限切れ', rejected: '受信拒否' };
@@ -238,7 +238,7 @@ function stages() {
     else if (/Fail|blocked|rejected|vetoed|false/.test(state)) tone = 'bad';
     else if (['Valid', 'frozen', 'Pass', 'full · Pass'].includes(state)) tone = 'seen';
     else tone = 'pending';
-    button.className = 'dag-node' + (tone ? ' ' + tone : '');
+    button.className = 'dag-node' + (tone ? ' ' + tone : '') + (tone === 'pending' ? ' live' : '');
     button.setAttribute('aria-pressed', String(selected === node.id));
     button.children[2].textContent = labels[state] || state || '未観測';
     const nwBox = button.children[3];
@@ -369,25 +369,46 @@ async function refresh() {
   busy = true;
   try {
     paint(await request('state'));
-    $('clock').textContent = new Date().toLocaleTimeString('ja-JP') + ' 取得';
+    $('clock').textContent = new Date().toLocaleTimeString('ja-JP') + ' LIVE';
+    if ($('liveDot')) $('liveDot').className = 'live-dot';
   } catch {
     paint({mode: view?.mode, source: 'invalid', states: {}, charts: [], agents: [], receipts: {}, chat: false});
     $('mode').textContent = 'OFFLINE';
     $('clock').textContent = '切断';
+    if ($('liveDot')) $('liveDot').className = 'live-dot offline';
     $('alert').textContent = '接続できません。起動時に表示された URL を開き直してください。';
   } finally { busy = false; }
 }
 $('text').oninput = controls;
+const ROLE_LABELS = {
+  main: 'Pi メインエージェント（全体）',
+  Architect: 'Architect（仕様・DAG・方針設計）',
+  'Builder (Analog)': 'Builder · Analog（回路・サイジング）',
+  'Builder (Digital)': 'Builder · Digital（RTL・制御 FSM）',
+  Reviewer: 'Reviewer（クロスベンダー独立監査）',
+};
+for (const btn of document.querySelectorAll('.role-opt')) {
+  btn.onclick = () => {
+    targetRole = btn.dataset.role || 'main';
+    for (const b of document.querySelectorAll('.role-opt')) {
+      b.setAttribute('aria-checked', String(b === btn));
+    }
+    if ($('targetLabel')) $('targetLabel').textContent = '宛先　' + (ROLE_LABELS[targetRole] || targetRole);
+  };
+}
 document.querySelector('form').onsubmit = async event => {
   event.preventDefault();
   if ($('send').disabled) return;
   sending = true;
   controls();
   $('feedback').textContent = '';
-  const text = $('text').value.trim();
+  const rawText = $('text').value.trim();
+  const payloadText = targetRole === 'main' ? rawText : `[To: ${targetRole}] ${rawText}`;
   try {
-    const {id} = await request('instructions', { method: 'POST', body: JSON.stringify({text}) });
-    const item = make('div', text, 'message');
+    const {id} = await request('instructions', { method: 'POST', body: JSON.stringify({text: payloadText}) });
+    const item = make('div', null, 'message');
+    if (targetRole !== 'main') item.append(make('span', targetRole, 'msg-role'));
+    item.append(document.createTextNode(rawText));
     const status = make('small', '送信中');
     item.append(status);
     if (!receipts.size) $('messages').replaceChildren();
@@ -561,26 +582,118 @@ function renderPerf(data) {
     wBox.append(card);
   }
 }
+function renderSchematicSvg(sch) {
+  const box = $('schematicBox');
+  if (!box) return;
+  mountedUndineUrl = '';
+  box.replaceChildren();
+  if (!sch || !Array.isArray(sch.blocks) || !sch.blocks.length) {
+    box.append(make('div', '回路構成データは未取得です。Undine 読み取り専用サーバー起動時はライブ画面へ切替できます。', 'blank'));
+    return;
+  }
+  const bar = make('div', null, 'schematic-title');
+  bar.append(make('span', sch.title || '回路トポロジ'), make('span', sch.blocks.length + ' ブロック'));
+  box.append(bar);
+  const ns = 'http://www.w3.org/2000/svg';
+  const maxX = Math.max(...sch.blocks.map(b => b.x + b.w), 560) + 24;
+  const maxY = Math.max(...sch.blocks.map(b => b.y + b.h), 220) + 20;
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${maxX} ${maxY}`);
+  const mk = (tag, attrs, txt) => {
+    const el = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    if (txt != null) el.textContent = txt;
+    return el;
+  };
+  const defs = mk('defs', {});
+  const marker = mk('marker', {id: 'sch-arr', viewBox: '0 0 10 10', refX: '8.5', refY: '5', markerWidth: '5.5', markerHeight: '5.5', orient: 'auto-start-reverse'});
+  marker.append(mk('path', {d: 'M 0 1.5 L 9 5 L 0 8.5 z', fill: '#5eb9cc'}));
+  defs.append(marker);
+  svg.append(defs);
+  const byId = Object.fromEntries(sch.blocks.map(b => [b.id, b]));
+  for (const w of (sch.wires || [])) {
+    const a = byId[w.from], b = byId[w.to];
+    if (!a || !b) continue;
+    const ax = a.x + a.w, ay = a.y + a.h / 2;
+    const bx = b.x, by = b.y + b.h / 2;
+    const leftToRight = bx >= ax - 8;
+    const x1 = leftToRight ? ax : a.x + a.w / 2;
+    const y1 = leftToRight ? ay : (b.y > a.y ? a.y + a.h : a.y);
+    const x2 = leftToRight ? bx : b.x + b.w / 2;
+    const y2 = leftToRight ? by : (b.y > a.y ? b.y : b.y + b.h);
+    const mx = (x1 + x2) / 2;
+    const d = leftToRight ? `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}` : `M ${x1} ${y1} L ${x2} ${y2}`;
+    const col = w.style === 'power' ? '#f59e0b' : w.style === 'feedback' ? '#2dd4bf' : '#5eb9cc';
+    svg.append(mk('path', {d, fill: 'none', stroke: col, 'stroke-width': w.style === 'power' ? 2.2 : 1.5,
+      'stroke-dasharray': w.style === 'feedback' ? '4 3' : '', 'marker-end': 'url(#sch-arr)'}));
+    if (w.label) {
+      svg.append(mk('text', {x: (x1 + x2) / 2, y: (y1 + y2) / 2 - 4, 'text-anchor': 'middle',
+        fill: '#9cc0d0', 'font-size': 9.5, 'font-family': 'Consolas,monospace'}, w.label));
+    }
+  }
+  const palette = {
+    power: ['#f59e0b', 'rgba(245,158,11,0.14)'],
+    analog: ['#2dd4bf', 'rgba(45,212,191,0.13)'],
+    digital: ['#818cf8', 'rgba(129,140,248,0.15)'],
+    io: ['#38bdf8', 'rgba(56,189,248,0.14)'],
+  };
+  for (const b of sch.blocks) {
+    const [stroke, fill] = palette[b.kind] || palette.analog;
+    svg.append(mk('rect', {x: b.x, y: b.y, width: b.w, height: b.h, rx: 7, fill, stroke, 'stroke-width': 1.4}));
+    svg.append(mk('text', {x: b.x + b.w / 2, y: b.y + (b.sub ? b.h / 2 - 2 : b.h / 2 + 4),
+      'text-anchor': 'middle', fill: '#effaff', 'font-size': 11, 'font-weight': '600'}, b.label));
+    if (b.sub) {
+      svg.append(mk('text', {x: b.x + b.w / 2, y: b.y + b.h / 2 + 12,
+        'text-anchor': 'middle', fill: '#9cc0d0', 'font-size': 9.5, 'font-family': 'Consolas,monospace'}, b.sub));
+    }
+  }
+  box.append(svg);
+}
 function renderUndine(data) {
   const link = $('undineLink');
   if (!link) return;
   const undine = data.undine_ui && data.undine_ui.readonly === true && data.undine_ui.url ? data.undine_ui : null;
+  if ($('benchModeIframe')) $('benchModeIframe').disabled = !undine;
   if (undine) {
     link.href = undine.url;
     link.className = 'undine-btn';
     link.removeAttribute('aria-disabled');
-    link.textContent = (undine.label || 'Undine 読み取り専用 UI') + ' を開く ↗';
+    link.textContent = (undine.label || 'Undine 読み取り専用 UI') + ' を別タブで開く ↗';
     if ($('undineTag')) { $('undineTag').textContent = 'Read-Only 接続可'; $('undineTag').className = 'tag active'; }
-    if ($('undineNote')) $('undineNote').textContent = '編集禁止の読み取り専用モード（loopback）で接続されています。';
+    if ($('undineNote')) $('undineNote').textContent = '読み取り専用モード（loopback）で接続可能。上のタブで Undine ライブ画面の直接埋め込みへ切替できます。';
   } else {
+    if (benchMode === 'iframe') benchMode = 'svg';
     link.removeAttribute('href');
     link.className = 'undine-btn disabled';
     link.setAttribute('aria-disabled', 'true');
     link.textContent = '読み取り専用 UI は未起動';
     if ($('undineTag')) { $('undineTag').textContent = 'Undine'; $('undineTag').className = 'tag'; }
-    if ($('undineNote')) $('undineNote').textContent = 'Undine 読み取り専用サーバー（--readonly）が起動されると、ここから安全に開けます。';
+    if ($('undineNote')) $('undineNote').textContent = 'Undine 読み取り専用サーバー（--readonly）が起動されると、ここから直接埋め込み／別タブ閲覧できます。';
+  }
+  if ($('benchModeSvg')) $('benchModeSvg').setAttribute('aria-selected', String(benchMode === 'svg'));
+  if ($('benchModeIframe')) $('benchModeIframe').setAttribute('aria-selected', String(benchMode === 'iframe'));
+  const box = $('schematicBox');
+  if (!box) return;
+  if (benchMode === 'iframe' && undine) {
+    if (mountedUndineUrl !== undine.url) {
+      mountedUndineUrl = undine.url;
+      box.replaceChildren();
+      const bar = make('div', null, 'schematic-title');
+      bar.append(make('span', 'Undine 読み取り専用 UI（埋め込み）'), make('span', undine.url));
+      const frame = document.createElement('iframe');
+      frame.className = 'undine-frame';
+      frame.src = undine.url;
+      frame.title = 'Undine 読み取り専用回路図';
+      frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+      frame.setAttribute('referrerpolicy', 'no-referrer');
+      box.append(bar, frame);
+    }
+  } else {
+    renderSchematicSvg(data.schematic);
   }
 }
+if ($('benchModeSvg')) $('benchModeSvg').onclick = () => { benchMode = 'svg'; if (view) renderUndine(view); };
+if ($('benchModeIframe')) $('benchModeIframe').onclick = () => { benchMode = 'iframe'; if (view) renderUndine(view); };
 function renderGantt(data) {
   const box = $('gantt');
   const detail = $('ganttDetail');
@@ -648,15 +761,134 @@ function renderGantt(data) {
     make('span', cur.item.summary || '')
   );
 }
+function appendInlineMd(parent, text) {
+  const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    if (tok.startsWith('**')) parent.append(make('strong', tok.slice(2, -2)));
+    else parent.append(make('code', tok.slice(1, -1)));
+    last = re.lastIndex;
+  }
+  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+}
+function renderMarkdown(container, src) {
+  container.replaceChildren();
+  const lines = String(src || '').replace(/\r\n?/g, '\n').split('\n');
+  let i = 0;
+  const splitRow = l => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    if (line.trim().startsWith('```')) {
+      const buf = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) { buf.push(lines[i++]); }
+      i++;
+      const pre = make('pre');
+      pre.append(make('code', buf.join('\n')));
+      container.append(pre);
+      continue;
+    }
+    const h = /^(#{1,3})\s+(.*)$/.exec(line);
+    if (h) {
+      const el = make('h' + h[1].length);
+      appendInlineMd(el, h[2]);
+      container.append(el);
+      i++;
+      continue;
+    }
+    if (/^---+$/.test(line.trim())) {
+      container.append(make('hr'));
+      i++;
+      continue;
+    }
+    if (line.trim().startsWith('>')) {
+      const bq = make('blockquote');
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        const p = make('p');
+        appendInlineMd(p, lines[i].trim().replace(/^>\s?/, ''));
+        bq.append(p);
+        i++;
+      }
+      container.append(bq);
+      continue;
+    }
+    if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      const table = make('table');
+      const thead = make('thead'), trh = make('tr');
+      for (const cell of splitRow(line)) {
+        const th = make('th');
+        appendInlineMd(th, cell);
+        trh.append(th);
+      }
+      thead.append(trh);
+      table.append(thead);
+      i += 2;
+      const tbody = make('tbody');
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+        const tr = make('tr');
+        for (const cell of splitRow(lines[i])) {
+          const td = make('td');
+          appendInlineMd(td, cell);
+          tr.append(td);
+        }
+        tbody.append(tr);
+        i++;
+      }
+      table.append(tbody);
+      container.append(table);
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const ul = make('ul');
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const txt = lines[i].replace(/^\s*[-*]\s+/, '');
+        const task = /^\[(x|X| )\]\s+(.*)$/.exec(txt);
+        const li = make('li', null, task ? 'task' : '');
+        if (task) {
+          const done = task[1].toLowerCase() === 'x';
+          li.append(make('span', done ? '✓' : '☐', 'chk' + (done ? '' : ' off')));
+          appendInlineMd(li, task[2]);
+        } else {
+          appendInlineMd(li, txt);
+        }
+        ul.append(li);
+        i++;
+      }
+      container.append(ul);
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = make('ol');
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = make('li');
+        appendInlineMd(li, lines[i].replace(/^\s*\d+\.\s+/, ''));
+        ol.append(li);
+        i++;
+      }
+      container.append(ol);
+      continue;
+    }
+    const p = make('p');
+    appendInlineMd(p, line.trim());
+    container.append(p);
+    i++;
+  }
+}
 function renderDossier(data) {
   const dossiers = data.dossiers || {};
-  for (const btn of document.querySelectorAll('.tab-btn')) {
+  for (const btn of document.querySelectorAll('.tab-btn[data-dossier]')) {
     const key = btn.dataset.dossier;
     btn.setAttribute('aria-selected', String(key === activeDossier));
     btn.disabled = !(key in dossiers);
   }
   const body = $('dossierBody');
-  if (body) body.textContent = dossiers[activeDossier] || 'このゲートの Dossier は未生成です。';
+  if (body) {
+    if (dossiers[activeDossier]) renderMarkdown(body, dossiers[activeDossier]);
+    else body.textContent = 'このゲートの Dossier は未生成です。';
+  }
   const sign = data.signing || null;
   if ($('signMode')) {
     $('signMode').textContent = sign?.mode || (data.approval_mode === 'strict' ? 'Strict / YubiKey' : data.approval_mode || '—');
@@ -698,7 +930,7 @@ function renderDossier(data) {
     $('signNote').textContent = sign.note;
   }
 }
-for (const btn of document.querySelectorAll('.tab-btn')) {
+for (const btn of document.querySelectorAll('.tab-btn[data-dossier]')) {
   btn.onclick = () => { activeDossier = btn.dataset.dossier; if (view) renderDossier(view); };
 }
 function bindCopy(btnId, preId) {
@@ -719,5 +951,5 @@ bindCopy('copyApprove', 'approveCmd');
 bindCopy('copyReject', 'rejectCmd');
 $('refresh').onclick = refresh;
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
-setInterval(() => { if (!document.hidden) refresh(); }, 2500);
+setInterval(() => { if (!document.hidden) refresh(); }, 1000);
 refresh();

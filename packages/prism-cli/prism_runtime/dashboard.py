@@ -142,7 +142,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; "
-                         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+                         "connect-src 'self'; frame-src http://127.0.0.1:* http://localhost:*; "
+                         "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.end_headers()
         self.wfile.write(body)
 
@@ -201,9 +202,17 @@ def queue_sender(path: Path, monitor: Monitor):
 
     def _enqueue(message):
         queue_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_text = message['text']
+        role = 'main'
+        if raw_text.startswith('[To: ') and ']' in raw_text:
+            head, rest = raw_text[5:].split(']', 1)
+            if head.strip():
+                role = head.strip()[:40]
+                raw_text = rest.strip() or raw_text
         record = {
             'id': message['id'],
-            'text': message['text'],
+            'role': role,
+            'text': raw_text,
             'ts_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         }
         with queue_path.open('a', encoding='utf-8') as handle:

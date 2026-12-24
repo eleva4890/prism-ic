@@ -204,7 +204,7 @@ class DashboardTests(unittest.TestCase):
             queue = Path(directory) / 'instructions.jsonl'
             monitor = Monitor('undine')
             monitor.send = queue_sender(queue, monitor)
-            status, payload = monitor.instruction({'text': 'HG1 の面積マージンを確認'})
+            status, payload = monitor.instruction({'text': '[To: Reviewer] HG1 の面積マージンを確認'})
             self.assertEqual(status, 202)
             state = monitor.state()
             self.assertTrue(state['chat'])
@@ -212,6 +212,7 @@ class DashboardTests(unittest.TestCase):
             records = [json.loads(line) for line in queue.read_text(encoding='utf-8').splitlines()]
             self.assertEqual(len(records), 1)
             self.assertEqual(records[0]['id'], payload['id'])
+            self.assertEqual(records[0]['role'], 'Reviewer')
             self.assertEqual(records[0]['text'], 'HG1 の面積マージンを確認')
 
         base = dict(

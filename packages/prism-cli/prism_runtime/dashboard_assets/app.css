@@ -413,3 +413,78 @@ footer{text-align:center;padding:20px;color:#6f8897}
   .metrics-grid{grid-template-columns:1fr}
   .gantt-ruler,.gantt-row{grid-template-columns:145px 1fr;gap:8px}
 }
+/* Live indicator & active DAG pulse */
+.live-badge{display:inline-flex;align-items:center;gap:6px}
+.live-dot{
+  width:7px;height:7px;border-radius:50%;background:var(--teal);
+  box-shadow:0 0 8px var(--teal);animation:prism-pulse 1.8s ease-in-out infinite;
+}
+.live-dot.offline{background:var(--coral);box-shadow:none;animation:none}
+@keyframes prism-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.85)}}
+.dag-node.live{animation:dag-glow 2s ease-in-out infinite}
+@keyframes dag-glow{
+  0%,100%{box-shadow:inset 0 1px 0 rgba(253,230,138,.14), 0 0 14px rgba(245,158,11,.22), 0 6px 16px rgba(0,0,0,.4)}
+  50%{box-shadow:inset 0 1px 0 rgba(253,230,138,.28), 0 0 24px rgba(245,158,11,.48), 0 6px 16px rgba(0,0,0,.4)}
+}
+/* Role selector pills in Additional Instructions */
+.role-picker{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.role-opt{
+  padding:4px 10px;border-radius:999px;font:600 11.5px var(--mono);color:var(--muted);
+  background:rgba(8,16,24,.72);border:1px solid var(--line);transition:all .14s;
+}
+.role-opt:hover{border-color:rgba(45,212,191,.45);color:#dceef6}
+.role-opt[aria-checked="true"]{
+  color:#041218;background:var(--teal);border-color:var(--teal);
+  box-shadow:0 0 12px rgba(45,212,191,.28);
+}
+.msg-role{
+  display:inline-block;margin-right:6px;padding:1px 6px;border-radius:4px;
+  font:700 10.5px var(--mono);background:rgba(56,189,248,.16);color:#7dd3fc;
+  border:1px solid rgba(56,189,248,.35);vertical-align:baseline;
+}
+/* Embedded Undine Schematic & Native SVG Circuit View */
+.bench-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.schematic-box{
+  margin:10px 0 12px;border-radius:10px;overflow:hidden;
+  background:radial-gradient(rgba(125,211,252,.09) .85px, transparent 1px) 0 0/16px 16px, var(--glass-inset);
+  border:1px solid var(--line);min-height:220px;display:flex;flex-direction:column;
+}
+.schematic-title{
+  padding:7px 12px;border-bottom:1px solid var(--line);background:rgba(6,13,20,.65);
+  font:600 11.5px var(--mono);color:#9cc0d0;display:flex;justify-content:space-between;align-items:center;
+}
+.schematic-box svg{display:block;width:100%;height:210px}
+.undine-frame{width:100%;height:260px;border:0;background:#09121a}
+.bench-foot{display:flex;flex-direction:column;gap:6px}
+.bench-foot p{margin:0}
+/* Safe Markdown Dossier Renderer */
+.dossier-md{
+  padding:18px 20px;border-radius:10px;max-height:460px;overflow:auto;
+  background:var(--glass-inset);border:1px solid var(--line);
+  font-size:13.5px;line-height:1.65;color:#d8ecf4;
+}
+.dossier-md h1{font-size:18px;color:#f2fbff;margin:0 0 12px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+.dossier-md h2{font-size:15px;color:var(--teal);margin:16px 0 8px}
+.dossier-md h3{font-size:13.5px;color:#7dd3fc;margin:12px 0 6px;font-family:inherit}
+.dossier-md p{margin:6px 0;color:#cfe2ec;font-size:13.5px}
+.dossier-md ul,.dossier-md ol{margin:6px 0 10px;padding-left:20px}
+.dossier-md li{margin:3px 0;color:#d4e7f0}
+.dossier-md li.task{list-style:none;margin-left:-16px}
+.dossier-md .chk{display:inline-block;width:16px;font-family:var(--mono);font-weight:700;color:var(--teal)}
+.dossier-md .chk.off{color:var(--amber)}
+.dossier-md blockquote{
+  margin:8px 0;padding:8px 12px;border-left:3px solid var(--cyan);
+  background:rgba(56,189,248,.08);border-radius:0 7px 7px 0;color:#c3e4f4;
+}
+.dossier-md hr{border:0;border-top:1px solid var(--line);margin:14px 0}
+.dossier-md pre{
+  margin:8px 0;padding:10px 12px;border-radius:8px;background:#04090e;
+  border:1px solid var(--line);overflow:auto;font:12px/1.5 var(--mono);color:#9be7dc;
+}
+.dossier-md table{width:100%;border-collapse:collapse;margin:10px 0;font-size:12.5px}
+.dossier-md th,.dossier-md td{
+  padding:6px 9px;border:1px solid rgba(118,176,204,.22);text-align:left;vertical-align:top;
+}
+.dossier-md th{background:rgba(45,212,191,.10);color:#99f6e4;font-weight:600}
+.dossier-md tr:nth-child(even) td{background:rgba(255,255,255,.02)}
+.dossier-md strong{color:#f1fbff}
