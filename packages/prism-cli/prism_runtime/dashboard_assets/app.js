@@ -92,7 +92,7 @@ const bases = {
   forecast: ['予測 / 全体上限', '未測定ブロックの見積もりを含みます。雑音は監査結果の RSS 値です。'],
   measured: ['全体実測 / 上限', '監査結果の集計値です。雑音は RSS で合成しています。'],
 };
-let view, selected, currentProfile, dagButtons = new Map(), currentDag = null, busy = false, sending = false, activeDossier = 'hg1';
+let view, selected, currentProfile, dagButtons = new Map(), currentDag = null, busy = false, sending = false, activeDossier = 'hg1', selectedTraj = -1;
 const receipts = new Map();
 const statuses = { sending: '送信中', queued: '次のターン待ち', forwarded: 'Pi に引き渡し済み',
   expired: '期限切れ', rejected: '受信拒否' };
@@ -209,7 +209,7 @@ function stages() {
         const node = byId[id];
         const button = make('button', null, 'dag-node');
         button.dataset.node = id;
-        button.append(make('span', node.kind, 'kind'), make('strong', node.title), make('small'));
+        button.append(make('span', node.kind, 'kind'), make('strong', node.title), make('small'), make('div', null, 'node-workers'));
         button.onclick = () => { selected = id; stages(); };
         dagButtons.set(id, button);
         group.append(button);
@@ -222,6 +222,14 @@ function stages() {
     selected = currentDag.nodes[0].id;
   }
   const byId = Object.fromEntries(currentDag.nodes.map(n => [n.id, n]));
+  const nodeWorkers = new Map();
+  for (const w of (view.workers || [])) {
+    const target = w.node && byId[w.node] ? w.node : (w.role === 'architect' ? 'hg1' : w.role === 'reviewer' ? 'hg2' : null);
+    if (target) {
+      if (!nodeWorkers.has(target)) nodeWorkers.set(target, []);
+      nodeWorkers.get(target).push(w.role + ' · ' + w.id);
+    }
+  }
   for (const node of currentDag.nodes) {
     const button = dagButtons.get(node.id);
     const state = nodeState(node);
@@ -232,7 +240,14 @@ function stages() {
     else tone = 'pending';
     button.className = 'dag-node' + (tone ? ' ' + tone : '');
     button.setAttribute('aria-pressed', String(selected === node.id));
-    button.lastChild.textContent = labels[state] || state || '未観測';
+    button.children[2].textContent = labels[state] || state || '未観測';
+    const nwBox = button.children[3];
+    if (nwBox) {
+      nwBox.replaceChildren();
+      for (const tag of (nodeWorkers.get(node.id) || []).slice(0, 2)) {
+        nwBox.append(make('span', tag, 'nw-pill'));
+      }
+    }
     if (selected === node.id) {
       $('stage').textContent = node.title;
       const up = currentDag.edges.filter(e => e.to === node.id).map(e => `${byId[e.from].title}(${e.kind})`);
@@ -321,34 +336,21 @@ function paint(data) {
   const source = { waiting: 'レポート待ち', file: '指定ファイル', pi: 'Pi から受信', invalid: 'データ無効' };
   const method = data.approval_mode === 'strict' ? '　·　Strict / YubiKey' :
     data.approval_mode === 'trustful' ? '　·　trustful / 端末鍵' : '';
-  $('origin').textContent = source[data.source] + (data.commit ? '　·　' + data.commit.slice(0, 12) : '') + method + '　·　観測のみ';
+  const ownerBadge = data.signing?.owner_status ? '（' + data.signing.owner_status + '）' : '';
+  $('origin').textContent = source[data.source] + method + ownerBadge + (data.commit ? '　·　' + data.commit.slice(0, 7) : '') + '　·　観測のみ';
   $('origin').title = data.commit || '';
   $('bench').textContent = data.project ? data.project + '　·　' + data.profile :
     data.profile === 'dac4-tran/v1' ?
     (data.source === 'waiting' ? '参考　' : '') + 'DAC4　·　analog/tb_dac4' :
     data.profile === 'sensor-dc/v1' ? '温度センサー　·　DC sweep' : '対象ベンチ未接続';
   stages();
+  renderDagWorkers(data);
   charts();
-  const workers = data.workers || [];
-  const workerLabels = {blocked: '起動拒否', running: '実行中', failed: '中断', completed: '候補受領'};
-  const active = workers.filter(w => w.state === 'running').length;
-  $('workers').replaceChildren(make('strong', workers.length ? '隔離 Worker · 実行中 ' + active : 'Worker · 未観測'));
-  for (const w of workers.slice(-6).reverse()) {
-    const line = make('div', null, 'agent');
-    line.append(make('strong', w.role), make('span', w.id), make('b', workerLabels[w.state]));
-    $('workers').append(line);
-  }
-  $('agents').replaceChildren();
-  if (!data.agents.length) $('agents').append(make('div', data.chat ? '状態イベントを待っています' : 'Pi に接続すると監視を開始します', 'blank'));
-  for (const a of data.agents) {
-    const line = make('div', null, 'agent');
-    line.append(make('strong', 'Run ' + a.run + ' · ' + a.role + ' #' + a.number), make('span', '試行 ' + a.attempt), make('b', agentLabels[a.state]));
-    $('agents').append(line);
-  }
+  renderPerf(data);
   $('chatState').textContent = data.chat ? 'Pi 接続中' : 'Pi 未接続';
   $('chatState').className = data.chat ? 'tag active' : 'tag';
   renderUndine(data);
-  renderTrajectory(data);
+  renderGantt(data);
   renderDossier(data);
   if (!receipts.size) $('messages').textContent = data.chat ?
     '次の Pi ターンに渡します。有効期限は 5 分です。送信内容は Pi の会話に残ります。' :
@@ -402,6 +404,163 @@ document.querySelector('form').onsubmit = async event => {
     $('feedback').textContent = e.message === '429' ? '指示が 8 件待機中です。次のターンをお待ちください。' : '送信結果を確認できません。Pi の状態を確認してください。';
   } finally { sending = false; controls(); }
 };
+function renderDagWorkers(data) {
+  const bar = $('dagWorkers');
+  if (!bar) return;
+  bar.replaceChildren();
+  const workers = data.workers || [];
+  const agents = data.agents || [];
+  if (!workers.length && !agents.length) return;
+  const workerLabels = {blocked: '起動拒否', running: '実行中', failed: '中断', completed: '候補受領'};
+  const active = workers.filter(w => w.state === 'running').length + agents.filter(a => a.state === 'running').length;
+  bar.append(make('span', 'DAG 作業ユニット（稼働中 ' + active + '）:', 'dag-workers-label'));
+  for (const w of workers.slice(-6)) {
+    const chip = make('span', null, 'worker-chip ' + (w.state || ''));
+    chip.append(make('i', null, 'dot'), make('span', w.role), make('em', w.node ? '@' + w.node : w.id),
+      make('b', workerLabels[w.state] || w.state));
+    if (w.node && dagButtons.has(w.node)) {
+      chip.style.cursor = 'pointer';
+      chip.onclick = () => { selected = w.node; stages(); };
+    }
+    bar.append(chip);
+  }
+  for (const a of agents.slice(-6)) {
+    const chip = make('span', null, 'worker-chip ' + (a.state || ''));
+    chip.append(make('i', null, 'dot'), make('span', a.role + ' #' + a.number),
+      make('em', a.node ? '@' + a.node : 'Run ' + a.run), make('b', agentLabels[a.state] || a.state));
+    if (a.node && dagButtons.has(a.node)) {
+      chip.style.cursor = 'pointer';
+      chip.onclick = () => { selected = a.node; stages(); };
+    }
+    bar.append(chip);
+  }
+}
+function renderPerf(data) {
+  const mBox = $('specMargins');
+  const wBox = $('waveforms');
+  if (!mBox || !wBox) return;
+  mBox.replaceChildren();
+  wBox.replaceChildren();
+  const margins = Array.isArray(data.spec_margins) ? data.spec_margins : [];
+  const waves = Array.isArray(data.waveforms) ? data.waveforms : [];
+  if ($('perfTag')) {
+    $('perfTag').textContent = margins.length ? '仕様 ' + margins.length + ' 項目 · 実測' : '実測待ち';
+    $('perfTag').className = margins.length ? 'tag active' : 'tag';
+  }
+  if (!margins.length && !waves.length) {
+    mBox.append(make('div', '実測の性能グラフは L1 / Work シミュレーション完了後に表示されます。', 'blank'));
+    return;
+  }
+  const ns = 'http://www.w3.org/2000/svg';
+  for (const m of margins) {
+    const row = make('div', null, 'spec-row');
+    const head = make('div', null, 'spec-head');
+    head.append(make('strong', m.name));
+    if (m.corner) head.append(make('span', m.corner, 'spec-corner'));
+    const tone = /FAIL/i.test(m.status) ? 'bad' : /WARN/i.test(m.status) ? 'warn' : '';
+    const unit = m.unit ? ' ' + m.unit : '';
+    head.append(make('span', m.measured.toLocaleString('ja-JP') + unit, 'spec-val' + (tone ? ' ' + tone : '')));
+    let marginText = m.status || 'PASS';
+    if (m.limit > 0) {
+      const pct = m.direction === 'min'
+        ? ((m.measured - m.limit) / m.limit) * 100
+        : ((m.limit - m.measured) / m.limit) * 100;
+      marginText = (pct >= 0 ? '余裕 +' : '超過 ') + pct.toFixed(0) + '%';
+    } else if (m.limit === 0 && m.measured === 0) {
+      marginText = '0 件 PASS';
+    }
+    head.append(make('span', marginText, 'spec-margin-pill' + (tone ? ' ' + tone : '')));
+    row.append(head);
+    const maxScale = Math.max(m.limit, m.measured, m.target || 0, 1) * 1.25;
+    const xPos = v => Math.max(0, Math.min(500, (v / maxScale) * 500));
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 500 22');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    const mk = (tag, attrs) => {
+      const el = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+      return el;
+    };
+    svg.append(mk('rect', {x: 0, y: 6, width: 500, height: 10, rx: 4, fill: 'rgba(148,179,196,0.14)'}));
+    const fillCol = tone === 'bad' ? '#f87171' : tone === 'warn' ? '#f59e0b' : '#2dd4bf';
+    const barW = m.measured === 0 ? 8 : Math.max(8, xPos(m.measured));
+    svg.append(mk('rect', {x: 0, y: 6, width: barW, height: 10, rx: 4, fill: fillCol}));
+    if (m.target != null) {
+      const tx = xPos(m.target);
+      svg.append(mk('line', {x1: tx, y1: 2, x2: tx, y2: 20, stroke: '#38bdf8', 'stroke-width': 2}));
+    }
+    const lx = xPos(m.limit);
+    svg.append(mk('line', {x1: lx, y1: 1, x2: lx, y2: 21, stroke: '#f87171', 'stroke-width': 2, 'stroke-dasharray': '3 2'}));
+    row.append(svg);
+    const foot = make('div', null, 'spec-foot');
+    const dirLabel = m.direction === 'min' ? '下限 Must ≥ ' : '上限 Must ≤ ';
+    foot.append(make('span', dirLabel + m.limit.toLocaleString('ja-JP') + unit),
+      make('span', m.target != null ? '設計目標 Target: ' + m.target.toLocaleString('ja-JP') + unit : ''));
+    row.append(foot);
+    mBox.append(row);
+  }
+  for (const w of waves) {
+    const card = make('div', null, 'wave-card');
+    const head = make('div', null, 'wave-head');
+    head.append(make('strong', w.title), make('span', w.subtitle || (w.x_label + ' vs ' + w.y_label)));
+    card.append(head);
+    const W = 520, H = 152, padL = 48, padR = 14, padT = 14, padB = 26;
+    const xs = w.points.map(p => p[0]);
+    const ys = w.points.map(p => p[1]);
+    for (const opt of [w.limit_low, w.limit_high, w.nominal]) { if (opt != null) ys.push(opt); }
+    const xMin = Math.min(...xs), xMax = Math.max(...xs);
+    const yMinRaw = Math.min(...ys), yMaxRaw = Math.max(...ys);
+    const yPad = Math.max((yMaxRaw - yMinRaw) * 0.14, 1);
+    const yMin = yMinRaw - yPad, yMax = yMaxRaw + yPad;
+    const sx = x => padL + ((x - xMin) / Math.max(xMax - xMin, 1e-9)) * (W - padL - padR);
+    const sy = y => padT + (1 - (y - yMin) / Math.max(yMax - yMin, 1e-9)) * (H - padT - padB);
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    const mk = (tag, attrs, txt) => {
+      const el = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+      if (txt != null) el.textContent = txt;
+      return el;
+    };
+    // Subtle grid + Y axis ticks
+    for (let i = 0; i <= 3; i++) {
+      const yv = yMin + (i / 3) * (yMax - yMin);
+      const yy = sy(yv);
+      svg.append(mk('line', {x1: padL, y1: yy, x2: W - padR, y2: yy, stroke: 'rgba(118,176,204,0.12)', 'stroke-width': 1}));
+      svg.append(mk('text', {x: padL - 6, y: yy + 3.5, 'text-anchor': 'end', fill: '#8aa3b2', 'font-size': 9.5, 'font-family': 'Consolas,monospace'},
+        Math.round(yv).toLocaleString('ja-JP')));
+    }
+    // Must bounds & nominal line
+    if (w.limit_high != null) {
+      const yy = sy(w.limit_high);
+      svg.append(mk('line', {x1: padL, y1: yy, x2: W - padR, y2: yy, stroke: 'rgba(248,113,113,0.75)', 'stroke-width': 1.2, 'stroke-dasharray': '4 3'}));
+      svg.append(mk('text', {x: W - padR - 2, y: yy - 3, 'text-anchor': 'end', fill: '#fca5a5', 'font-size': 9, 'font-family': 'Consolas,monospace'},
+        'Must 上限 ' + w.limit_high));
+    }
+    if (w.limit_low != null) {
+      const yy = sy(w.limit_low);
+      svg.append(mk('line', {x1: padL, y1: yy, x2: W - padR, y2: yy, stroke: 'rgba(248,113,113,0.75)', 'stroke-width': 1.2, 'stroke-dasharray': '4 3'}));
+      svg.append(mk('text', {x: W - padR - 2, y: yy + 10, 'text-anchor': 'end', fill: '#fca5a5', 'font-size': 9, 'font-family': 'Consolas,monospace'},
+        'Must 下限 ' + w.limit_low));
+    }
+    if (w.nominal != null) {
+      const yy = sy(w.nominal);
+      svg.append(mk('line', {x1: padL, y1: yy, x2: W - padR, y2: yy, stroke: 'rgba(56,189,248,0.55)', 'stroke-width': 1, 'stroke-dasharray': '2 3'}));
+    }
+    const lineD = w.points.map((p, i) => (i ? 'L ' : 'M ') + sx(p[0]).toFixed(1) + ' ' + sy(p[1]).toFixed(1)).join(' ');
+    const areaD = lineD + ` L ${sx(xMax).toFixed(1)} ${(H - padB).toFixed(1)} L ${sx(xMin).toFixed(1)} ${(H - padB).toFixed(1)} Z`;
+    svg.append(mk('path', {d: areaD, fill: 'rgba(45,212,191,0.12)'}));
+    svg.append(mk('path', {d: lineD, fill: 'none', stroke: '#2dd4bf', 'stroke-width': 2.2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round'}));
+    for (const p of w.points) {
+      svg.append(mk('circle', {cx: sx(p[0]).toFixed(1), cy: sy(p[1]).toFixed(1), r: 2.3, fill: '#99f6e4'}));
+    }
+    svg.append(mk('text', {x: padL, y: H - 6, fill: '#8aa3b2', 'font-size': 9.5, 'font-family': 'Consolas,monospace'}, String(xMin)));
+    svg.append(mk('text', {x: (padL + W - padR) / 2, y: H - 6, 'text-anchor': 'middle', fill: '#9cc0d0', 'font-size': 9.5}, w.x_label));
+    svg.append(mk('text', {x: W - padR, y: H - 6, 'text-anchor': 'end', fill: '#8aa3b2', 'font-size': 9.5, 'font-family': 'Consolas,monospace'}, String(xMax)));
+    card.append(svg);
+    wBox.append(card);
+  }
+}
 function renderUndine(data) {
   const link = $('undineLink');
   if (!link) return;
@@ -422,29 +581,72 @@ function renderUndine(data) {
     if ($('undineNote')) $('undineNote').textContent = 'Undine 読み取り専用サーバー（--readonly）が起動されると、ここから安全に開けます。';
   }
 }
-function renderTrajectory(data) {
-  const box = $('trajectory');
-  if (!box) return;
+function renderGantt(data) {
+  const box = $('gantt');
+  const detail = $('ganttDetail');
+  if (!box || !detail) return;
   const items = Array.isArray(data.trajectory) ? data.trajectory : [];
   if ($('trajTag')) {
-    $('trajTag').textContent = items.length ? 'Trajectory · ' + items.length + ' 件' : 'Trajectory';
+    $('trajTag').textContent = items.length ? 'Trajectory · ' + items.length + ' ステップ' : 'Trajectory';
     $('trajTag').className = items.length ? 'tag active' : 'tag';
   }
   box.replaceChildren();
-  for (const item of items) {
+  if (!items.length) {
+    if ($('trajElapsed')) $('trajElapsed').textContent = '待機中';
+    box.append(make('div', 'Pi ワークフローの実行履歴（Trajectory）が届くとガントチャートが表示されます。', 'blank'));
+    detail.textContent = 'タイムラインのバーをクリックすると実行モデルと詳細が表示されます。';
+    return;
+  }
+  let cursor = 0;
+  const spans = items.map(item => {
+    const start = typeof item.start_s === 'number' ? item.start_s : cursor;
+    const dur = typeof item.duration_s === 'number' && item.duration_s > 0 ? item.duration_s : 12;
+    cursor = Math.max(cursor, start + dur);
+    return { item, start, dur, end: start + dur };
+  });
+  const total = Math.max(...spans.map(s => s.end), 1);
+  if ($('trajElapsed')) $('trajElapsed').textContent = '合計 ' + Math.round(total) + 's';
+  const ruler = make('div', null, 'gantt-ruler');
+  ruler.append(make('span', 'ステップ / ロール'));
+  const ticks = make('div', null, 'gantt-ticks');
+  for (let i = 0; i <= 4; i++) {
+    ticks.append(make('span', Math.round((total * i) / 4) + 's'));
+  }
+  ruler.append(ticks);
+  box.append(ruler);
+  if (selectedTraj < 0 || selectedTraj >= spans.length) selectedTraj = spans.length - 1;
+  spans.forEach((span, idx) => {
+    const { item, start, dur } = span;
     const out = item.outcome || '';
     const tone = /BLOCK|FAIL|REJECT/i.test(out) ? 'bad' : /ESCALATE|WARN|WAIT|PENDING/i.test(out) ? 'warn' : '';
-    const card = make('div', null, 'traj-item' + (tone ? ' ' + tone : ''));
-    const head = make('div', null, 'traj-head');
-    head.append(make('span', item.role || 'System', 'traj-role'));
-    if (item.model) head.append(make('span', item.model, 'traj-model'));
-    if (out) head.append(make('span', out, 'traj-outcome' + (tone ? ' ' + tone : '')));
-    if (item.ts) head.append(make('span', item.ts, 'traj-ts'));
-    card.append(head);
-    if (item.action) card.append(make('div', item.action, 'traj-action'));
-    if (item.summary) card.append(make('div', item.summary, 'traj-summary'));
-    box.append(card);
-  }
+    const roleCls = 'role-' + (item.role || 'system').toLowerCase().replace(/[^a-z]/g, '');
+    const row = make('div', null, 'gantt-row' + (idx === selectedTraj ? ' selected' : ''));
+    const label = make('div', null, 'gantt-label');
+    label.append(make('span', item.role || 'System', 'gantt-role ' + roleCls), make('span', item.action || item.summary, 'gantt-action'));
+    const track = make('div', null, 'gantt-track');
+    const bar = make('div', null, 'gantt-bar' + (tone ? ' ' + tone : ''));
+    const leftPct = (start / total) * 100;
+    const widthPct = Math.max((dur / total) * 100, 8);
+    bar.style.left = Math.min(leftPct, 92).toFixed(2) + '%';
+    bar.style.width = Math.min(widthPct, 100 - Math.min(leftPct, 92)).toFixed(2) + '%';
+    bar.append(make('span', out || 'DONE'), make('span', Math.round(dur) + 's'));
+    track.append(bar);
+    row.append(label, track);
+    row.onclick = () => {
+      selectedTraj = idx;
+      if (item.node && dagButtons.has(item.node)) { selected = item.node; stages(); }
+      renderGantt(view);
+    };
+    box.append(row);
+  });
+  const cur = spans[selectedTraj];
+  detail.replaceChildren();
+  detail.append(
+    make('strong', cur.item.role + ' · ' + cur.item.action),
+    make('code', cur.item.model || 'deterministic'),
+    make('span', (cur.item.ts ? cur.item.ts + ' · ' : '') + Math.round(cur.dur) + 's · ' + (cur.item.outcome || 'DONE')),
+    make('span', cur.item.summary || '')
+  );
 }
 function renderDossier(data) {
   const dossiers = data.dossiers || {};
@@ -458,17 +660,31 @@ function renderDossier(data) {
   const sign = data.signing || null;
   if ($('signMode')) {
     $('signMode').textContent = sign?.mode || (data.approval_mode === 'strict' ? 'Strict / YubiKey' : data.approval_mode || '—');
+    $('signMode').className = sign?.owner_status ? 'tag active' : 'tag';
   }
-  if ($('signMeta')) {
+  const summary = $('signSummary');
+  if (summary) {
+    summary.replaceChildren();
     if (sign) {
-      const rows = [];
-      if (sign.gate) rows.push('Gate: ' + sign.gate);
-      if (sign.repo) rows.push('Repo: ' + sign.repo + (sign.repo_id ? ' (ID ' + sign.repo_id + ')' : ''));
-      if (sign.subject_sha256) rows.push('Subject SHA-256: ' + sign.subject_sha256);
-      $('signMeta').textContent = rows.join('\n') || '署名情報を待機中';
+      const addKv = (k, v, ok) => {
+        const kv = make('div', null, 'sign-kv');
+        kv.append(make('span', k), make('b', v, ok ? 'ok' : ''));
+        summary.append(kv);
+      };
+      if (sign.gate) addKv('対象ゲート', sign.gate, false);
+      if (sign.repo) addKv('リポジトリ', sign.repo, false);
+      if (sign.owner_status) addKv('YubiKey 登録', sign.owner_status, /済|完了|OK/.test(sign.owner_status));
     } else {
-      $('signMeta').textContent = '署名対象のゲート情報が届くとここに表示されます。';
+      summary.append(make('div', '署名対象のゲート情報が届くとここに表示されます。', 'blank'));
     }
+  }
+  const hashes = [];
+  if (sign?.subject_sha256) hashes.push('Subject SHA-256: ' + sign.subject_sha256);
+  if (sign?.owner_fingerprint) hashes.push('YubiKey Owner Fingerprint: ' + sign.owner_fingerprint);
+  if (sign?.repo_id) hashes.push('GitHub Repo ID: ' + sign.repo_id);
+  if ($('auditHashes') && $('signHashDetail')) {
+    $('auditHashes').hidden = !hashes.length;
+    $('signHashDetail').textContent = hashes.join('\n');
   }
   if ($('approveCmd')) {
     $('approveCmd').textContent = sign?.approve_cmd || '—';

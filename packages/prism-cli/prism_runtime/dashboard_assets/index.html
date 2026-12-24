@@ -33,15 +33,38 @@
         <span><i class="lg branch"></i>世代分岐 (EDV)</span>
       </div>
     </div>
+    <div id="dagWorkers" class="dag-workers" aria-live="polite"></div>
     <nav id="route" class="dag" aria-label="DAG ノードごとの観測結果"></nav>
     <div class="focus" aria-live="polite"><b id="stage"></b><div id="explain"></div></div>
   </section>
-  <div class="grid">
+
+  <div class="grid metrics-grid">
+    <section class="perf-panel">
+      <div class="title"><h2>性能・仕様マージン</h2><span id="perfTag" class="tag">実測グラフ</span></div>
+      <div id="specMargins" class="spec-margins"></div>
+      <div id="waveforms" class="waveforms"></div>
+    </section>
     <section class="budget">
       <div class="title"><h2>設計バジェット</h2><span id="basis" class="tag"></span></div>
       <div id="charts"></div>
       <p id="legend"></p>
     </section>
+  </div>
+
+  <section class="gantt-panel" aria-label="エージェント Trajectory ガントチャート">
+    <div class="title">
+      <h2>エージェント Trajectory</h2>
+      <div class="gantt-meta">
+        <span id="trajElapsed" class="tag">—</span>
+        <span id="trajTag" class="tag">Trajectory</span>
+      </div>
+    </div>
+    <div id="usage" class="usage-strip"></div>
+    <div id="gantt" class="gantt" aria-live="polite"></div>
+    <div id="ganttDetail" class="gantt-detail" aria-live="polite">タイムラインのバーをクリックすると実行モデルと詳細が表示されます。</div>
+  </section>
+
+  <div class="grid">
     <section class="chat">
       <div class="title"><h2>追加指示</h2><span class="tag" id="chatState">Pi 未接続</span></div>
       <div id="messages" role="log" aria-label="送信状況"></div>
@@ -53,20 +76,13 @@
       </form>
     </section>
     <section>
-      <div class="title"><h2>エージェント</h2><span id="trajTag" class="tag">Trajectory</span></div>
-      <div id="workers" aria-live="polite"></div>
-      <div id="agents"></div>
-      <div id="usage"></div>
-      <div id="trajectory" class="trajectory" aria-live="polite"></div>
-      <p>同じ Pi セッションの状態イベントと実行履歴を表示。詳細は Pi で <code>/workflow trajectory</code></p>
-    </section>
-    <section>
       <div class="title"><h2>テストベンチ</h2><span id="undineTag" class="tag">Undine</span></div>
       <div id="bench"></div>
       <a id="undineLink" class="undine-btn disabled" aria-disabled="true" target="_blank" rel="noopener noreferrer">読み取り専用 UI は未起動</a>
       <p id="undineNote">Undine 読み取り専用サーバー（<code>--readonly</code>）が起動されると、ここから安全に開けます。</p>
     </section>
   </div>
+
   <section class="dossier-panel" aria-label="HG1 / HG2 Dossier 閲覧とゲート署名ガイド">
     <div class="title">
       <h2>Dossier 閲覧 &amp; ゲート署名</h2>
@@ -80,17 +96,21 @@
       <pre id="dossierBody" class="dossier-body">Dossier データは未取得です。</pre>
       <aside class="sign-box">
         <div class="title"><h3>外部台帳・YubiKey 署名</h3><span id="signMode" class="tag">—</span></div>
-        <div id="signMeta" class="sign-meta">署名対象のゲート情報が届くとここに表示されます。</div>
+        <div id="signSummary" class="sign-summary"></div>
         <div class="sign-cmd-wrap">
-          <label for="approveCmd">承認 / 署名コマンド（チップ外台帳）</label>
+          <label for="approveCmd">承認 / 登録コマンド（Windows 側で実行）</label>
           <pre id="approveCmd" class="sign-cmd">—</pre>
           <button type="button" id="copyApprove" class="copy-btn" disabled>コマンドをコピー</button>
         </div>
         <div class="sign-cmd-wrap">
-          <label for="rejectCmd">差し戻し（Reject）コマンド</label>
+          <label for="rejectCmd">差し戻し / 取消コマンド</label>
           <pre id="rejectCmd" class="sign-cmd">—</pre>
           <button type="button" id="copyReject" class="copy-btn" disabled>コマンドをコピー</button>
         </div>
+        <details id="auditHashes" class="audit-details" hidden>
+          <summary>監査用ダイジェスト（SHA-256 詳細）</summary>
+          <pre id="signHashDetail" class="sign-hash"></pre>
+        </details>
         <p id="signNote">ブラウザ単体では承認権限を持ちません。YubiKey または端末鍵で署名すると、この画面の DAG が自動で更新されます。</p>
       </aside>
     </div>

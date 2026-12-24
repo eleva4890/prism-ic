@@ -222,17 +222,34 @@ class DashboardTests(unittest.TestCase):
             undine_ui={'url': 'http://127.0.0.1:8788/?readonly=1', 'readonly': True, 'label': 'Undine Read-Only'},
             trajectory=[
                 {'ts': '21:10', 'role': 'Architect', 'model': 'google-ai-ultra/gemini-4-carbon',
-                 'action': 'HG1 Dossier 生成', 'outcome': 'DONE', 'summary': 'DAG と契約バジェットを確定'},
+                 'action': 'HG1 Dossier 生成', 'outcome': 'DONE', 'summary': 'DAG と契約バジェットを確定',
+                 'start_s': 0, 'duration_s': 24, 'node': 'hg1'},
                 {'ts': '21:14', 'role': 'Oracle', 'model': 'ngspice + Yosys',
-                 'action': 'L1 Walking Skeleton', 'outcome': 'PASS', 'summary': 'blockers: 0'},
+                 'action': 'L1 Walking Skeleton', 'outcome': 'PASS', 'summary': 'blockers: 0',
+                 'start_s': 24, 'duration_s': 18, 'node': 'skeleton'},
             ],
+            workers=[{'id': 'gemini-4', 'role': 'architect', 'state': 'completed', 'node': 'hg1'}],
+            spec_margins=[
+                {'name': '過渡アンダーシュート', 'unit': 'mV', 'measured': 45, 'target': 80, 'limit': 120,
+                 'direction': 'max', 'corner': 'tt/ss/ff', 'status': 'PASS'},
+            ],
+            waveforms=[
+                {'title': '負荷ステップ応答', 'x_label': 'ns', 'y_label': 'mV', 'nominal': 1200,
+                 'limit_low': 1080, 'limit_high': 1320, 'points': [[0, 1200], [100, 1155], [400, 1200]]},
+            ],
+            signing={'gate': 'HG1', 'owner_status': '登録完了 (eleva4890)', 'owner_fingerprint': '4a72281c'},
         )
         view = project('undine', base)
         self.assertEqual(view['project'], 'GF180MCU Hybrid LDO')
         self.assertEqual(view['undine_ui']['url'], 'http://127.0.0.1:8788/?readonly=1')
         self.assertTrue(view['undine_ui']['readonly'])
         self.assertEqual(len(view['trajectory']), 2)
-        self.assertEqual(view['trajectory'][0]['role'], 'Architect')
+        self.assertEqual(view['trajectory'][0]['duration_s'], 24.0)
+        self.assertEqual(view['trajectory'][0]['node'], 'hg1')
+        self.assertEqual(view['workers'][0]['node'], 'hg1')
+        self.assertEqual(len(view['spec_margins']), 1)
+        self.assertEqual(len(view['waveforms']), 1)
+        self.assertEqual(view['signing']['owner_status'], '登録完了 (eleva4890)')
 
         for bad_ui in (
             {'url': 'https://evil.example/', 'readonly': True},

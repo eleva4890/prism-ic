@@ -29,6 +29,11 @@ def _number(value):
     return value
 
 
+def _float_num(value):
+    _require(type(value) in (int, float) and -1e12 <= value <= 1e12)
+    return float(value)
+
+
 def _rows(profile, values, limits):
     return [{'metric': k, 'value': None if values.get(k) is None else _number(values[k]),
              'limit': None if limits.get(k) is None else _number(limits[k])} for k in AXES[profile]]
@@ -173,16 +178,26 @@ def _chip_progress(view, report):
         charts.append({'label': item['label'][:60], 'rows': rows})
     view['charts'] = charts
     if isinstance(report.get('agents'), list):
-        view['agents'] = [
-            {'number': _number(a['number']), 'run': _number(a['run']), 'role': str(a['role'])[:24],
-             'state': str(a['state'])[:24], 'attempt': _number(a['attempt'])}
-            for a in report['agents'][:16] if isinstance(a, dict)
-        ]
+        agents = []
+        for a in report['agents'][:16]:
+            if not isinstance(a, dict):
+                continue
+            row = {'number': _number(a['number']), 'run': _number(a['run']), 'role': str(a['role'])[:24],
+                   'state': str(a['state'])[:24], 'attempt': _number(a['attempt'])}
+            if isinstance(a.get('node'), str) and a['node']:
+                row['node'] = a['node'][:40]
+            agents.append(row)
+        view['agents'] = agents
     if isinstance(report.get('workers'), list):
-        view['workers'] = [
-            {'id': str(w['id'])[:16], 'role': str(w['role'])[:24], 'state': str(w['state'])[:24]}
-            for w in report['workers'][:16] if isinstance(w, dict)
-        ]
+        workers = []
+        for w in report['workers'][:16]:
+            if not isinstance(w, dict):
+                continue
+            row = {'id': str(w['id'])[:16], 'role': str(w['role'])[:24], 'state': str(w['state'])[:24]}
+            if isinstance(w.get('node'), str) and w['node']:
+                row['node'] = w['node'][:40]
+            workers.append(row)
+        view['workers'] = workers
     raw_dossiers = report.get('dossiers')
     if isinstance(raw_dossiers, dict):
         dossiers = {}
@@ -195,7 +210,8 @@ def _chip_progress(view, report):
     raw_sign = report.get('signing')
     if isinstance(raw_sign, dict):
         sign = {}
-        for key in ('gate', 'mode', 'repo', 'subject_sha256', 'approve_cmd', 'reject_cmd', 'note'):
+        for key in ('gate', 'mode', 'repo', 'subject_sha256', 'approve_cmd', 'reject_cmd', 'note',
+                    'owner_status', 'owner_fingerprint'):
             val = raw_sign.get(key)
             if isinstance(val, str) and val:
                 sign[key] = val[:400]
@@ -219,7 +235,7 @@ def _chip_progress(view, report):
         for item in raw_traj[:24]:
             if not isinstance(item, dict):
                 continue
-            entry = {
+            entry: dict[str, object] = {
                 'ts': str(item.get('ts') or '')[:32],
                 'role': str(item.get('role') or 'System')[:24],
                 'model': str(item.get('model') or '')[:64],
@@ -227,10 +243,64 @@ def _chip_progress(view, report):
                 'outcome': str(item.get('outcome') or '')[:24],
                 'summary': str(item.get('summary') or '')[:240],
             }
+            if type(item.get('start_s')) in (int, float) and 0 <= item['start_s'] < 1e7:
+                entry['start_s'] = round(float(item['start_s']), 2)
+            if type(item.get('duration_s')) in (int, float) and 0 < item['duration_s'] < 1e7:
+                entry['duration_s'] = round(float(item['duration_s']), 2)
+            if isinstance(item.get('node'), str) and item['node']:
+                entry['node'] = item['node'][:40]
             if entry['action'] or entry['summary']:
                 traj.append(entry)
         if traj:
             view['trajectory'] = traj
+    raw_margins = report.get('spec_margins')
+    if isinstance(raw_margins, list):
+        margins = []
+        for m in raw_margins[:16]:
+            if not isinstance(m, dict) or not isinstance(m.get('name'), str):
+                continue
+            direction = m.get('direction', 'max')
+            if direction not in ('max', 'min'):
+                continue
+            margin: dict[str, object] = {
+                'name': m['name'][:60],
+                'unit': str(m.get('unit') or '')[:20],
+                'measured': _float_num(m['measured']),
+                'limit': _float_num(m['limit']),
+                'direction': direction,
+                'corner': str(m.get('corner') or '')[:32],
+                'status': str(m.get('status') or 'PASS')[:16],
+            }
+            if m.get('target') is not None:
+                margin['target'] = _float_num(m['target'])
+            margins.append(margin)
+        if margins:
+            view['spec_margins'] = margins
+    raw_waves = report.get('waveforms')
+    if isinstance(raw_waves, list):
+        waves = []
+        for w in raw_waves[:4]:
+            if not isinstance(w, dict) or not isinstance(w.get('title'), str) or not isinstance(w.get('points'), list):
+                continue
+            pts = []
+            for pt in w['points'][:64]:
+                if isinstance(pt, list) and len(pt) == 2:
+                    pts.append([_float_num(pt[0]), _float_num(pt[1])])
+            if len(pts) < 2:
+                continue
+            wave = {
+                'title': w['title'][:80],
+                'subtitle': str(w.get('subtitle') or '')[:120],
+                'x_label': str(w.get('x_label') or '')[:32],
+                'y_label': str(w.get('y_label') or '')[:32],
+                'points': pts,
+            }
+            for opt in ('limit_low', 'limit_high', 'nominal'):
+                if w.get(opt) is not None:
+                    wave[opt] = _float_num(w[opt])
+            waves.append(wave)
+        if waves:
+            view['waveforms'] = waves
 
 
 def project(mode, report, *, build=None, live=False):
