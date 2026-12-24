@@ -235,3 +235,50 @@ class HG2DossierTests(unittest.TestCase):
             self.assertTrue((out_dir / 'hg2_manifest.json').is_file())
             self.assertTrue((out_dir / 'REVIEWER_AUDIT.md').is_file())
             self.assertTrue((out_dir / 'HG2_DOSSIER.md').is_file())
+            self.assertTrue((out_dir / 'HG2_REVIEW.md').is_file())
+            self.assertTrue((out_dir / 'hg2_review.html').is_file())
+
+    def test_human_first_review_sheets_exclude_hashes_and_compile_html_with_svgs(self):
+        import re
+        from prism_runtime.review_sheet import (
+            compile_review_html,
+            hg1_review_md,
+            hg2_review_md,
+            render_budget_breakdown_svg,
+            render_dag_topology_svg,
+            render_margin_heatmap_svg,
+            render_schematic_svg,
+            render_waveform_svg,
+        )
+        manifest = build_manifest(_layer0(), _audit(), MODELS)
+        hg1_md = hg1_review_md(
+            project='GF180MCU Hybrid LDO',
+            target_pdk='wafer.space Run 3 / gf180mcuD',
+            goal='1.2V OCL 並列ハイブリッド LDO',
+            prioritize='過渡応答・PSRR・LCO ゼロ',
+            accept_tradeoff='デジタル面積は 55,000 um2 まで許容',
+            delegate_scope='回路トポロジ選定・サイジング',
+            locked_scope='外部パッド・契約 Must・総予算',
+            feasibility_summary='9-PVT 最悪コーナーで 14 mA 供給を確認済み',
+            contracts=[{'target': 'W_analog', 'must': 'PM >= 50 deg', 'objective': 'PSRR 最小化', 'test_method': 'ngspice AC'}],
+            limitations=['ボンドワイヤ 2 nH は Gate-3 PEX で検証'],
+            compute_budget={'hard_cap_usd_cents': 5000, 'max_cpu_minutes': 360, 'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100},
+            abort_policy={'stagnation_limit': 3, 'physical_impossibility_pct': 30},
+        )
+        hg2_md = hg2_review_md(manifest, _audit())
+        for doc in (hg1_md, hg2_md):
+            self.assertIsNone(re.search(r'[0-9a-f]{64}', doc), 'Human review sheet must not expose raw SHA-256 hex')
+        visuals = {
+            'hg1_block_diagram.svg': render_schematic_svg({'title': 'Top', 'blocks': [{'id': 'a', 'label': 'A', 'x': 10, 'y': 10, 'w': 80, 'h': 40}], 'wires': []}),
+            'hg1_budget_breakdown.svg': render_budget_breakdown_svg([{'label': 'Area', 'value': 269620, 'limit': 640000, 'unit': 'um2'}]),
+            'hg1_dag_topology.svg': render_dag_topology_svg(['W_analog', 'W_digital'], 'I_top'),
+            'hg2_margin_dashboard.svg': render_margin_heatmap_svg([{'name': 'PM', 'measured': 100, 'limit': 50, 'direction': 'min', 'unit': 'deg', 'status': 'PASS'}]),
+            'hg2_worst_waveforms.svg': render_waveform_svg({'title': 'Step', 'points': [[0, 1200], [100, 1135], [500, 1200]], 'nominal': 1200, 'limit_low': 1080, 'limit_high': 1320}),
+        }
+        for svg in visuals.values():
+            self.assertTrue(svg.startswith('<svg '))
+            self.assertTrue(svg.endswith('</svg>'))
+        html_doc = compile_review_html('【HG2】<script>alert(1)</script>', hg2_md, visuals, manifest)
+        self.assertNotIn('<script>alert(1)</script>', html_doc)
+        self.assertIn('<figure class="visual"><svg ', html_doc)
+        self.assertIn('<details class="manifest-drawer">', html_doc)

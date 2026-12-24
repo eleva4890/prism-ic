@@ -61,6 +61,7 @@ def _hg2_dossier(args):
     from prism_core.hg2_dossier import build_manifest
     from .brief import hg2_dossier, hg2_reviewer_audit
     from .documents import publish
+    from .review_sheet import compile_review_html, hg2_review_md
     layer0 = load_json(args.layer0)
     audit = load_json(args.audit)
     models_doc = load_json(args.models)
@@ -68,11 +69,15 @@ def _hg2_dossier(args):
     manifest = build_manifest(layer0, audit, models)
     audit_md = hg2_reviewer_audit(manifest, audit)
     dossier_md = hg2_dossier(manifest, audit)
+    review_md = hg2_review_md(manifest, audit)
+    review_html = compile_review_html(f'【HG2 決裁】 {manifest["project"]}', review_md, {}, manifest)
     if args.output is not None:
         publish(args.output, {
             'hg2_manifest.json': canonical(manifest),
             'REVIEWER_AUDIT.md': audit_md.encode('utf-8'),
             'HG2_DOSSIER.md': dossier_md.encode('utf-8'),
+            'HG2_REVIEW.md': review_md.encode('utf-8'),
+            'hg2_review.html': review_html.encode('utf-8'),
         })
     payload = {
         'manifest': manifest,
