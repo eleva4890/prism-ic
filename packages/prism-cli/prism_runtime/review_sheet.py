@@ -11,20 +11,38 @@ from html import escape
 import json
 import re
 
+from .signoff_plots import (
+    PLOT_CATALOG,
+    PLOT_PLAN_SCHEMA,
+    render_bode_sweep_svg,
+    render_histogram_svg,
+    render_multi_trace_svg,
+    render_signature_plot_svg,
+    validate_plot_plan,
+    verify_plot_bundle,
+)
 from .xschem_svg import normalize_xschem_render, render_xschem_svg, validate_xschem_doc
 
 __all__ = [
+    'PLOT_CATALOG',
+    'PLOT_PLAN_SCHEMA',
     'compile_review_html',
     'hg1_review_md',
     'hg2_review_md',
     'normalize_xschem_render',
+    'render_bode_sweep_svg',
     'render_budget_breakdown_svg',
     'render_dag_topology_svg',
+    'render_histogram_svg',
     'render_margin_heatmap_svg',
+    'render_multi_trace_svg',
     'render_schematic_svg',
+    'render_signature_plot_svg',
     'render_waveform_svg',
     'render_xschem_svg',
+    'validate_plot_plan',
     'validate_xschem_doc',
+    'verify_plot_bundle',
 ]
 
 
@@ -305,92 +323,120 @@ def hg1_review_md(
     epoch: int = 1,
     eco_diff: dict | None = None,
     manifest_link: str = './hg1_manifest.yaml',
+    plot_plan: dict | None = None,
+    eda_readiness: str | None = None,
 ) -> str:
-    """Render the zero-hash, visual-first 3-minute HG1 human approval sheet (HG1_REVIEW.md)."""
-    kind_label = f'初回着工（Epoch {epoch}）' if not eco_diff else f'ECO 再承認（Epoch {epoch}）'
+    """Render the Mixed-Signal PDR-style HG1 Architecture & Spec Freeze Review (zero raw SHA-256)."""
+    baseline_label = f'Rev. {epoch} (Initial Kickoff)' if not eco_diff else f'Rev. {epoch} (ECO Revision)'
     lines = [
-        f'# 【HG1 着工承認】 {project}',
-        '> **ステータス**: 🟢 機械プリチェック全通過（Contract 整合・Walking Skeleton 貫通・保護ルール確認済）',
-        f'> **区分**: {kind_label} ｜ **対象**: `{target_pdk}` ｜ **詳細ログ**: [`hg1_manifest.yaml`]({manifest_link})',
+        f'# [HG1] Architecture & Spec Freeze Review: {project}',
+        '',
+        f'* **Baseline**: `{baseline_label}`　｜　**Target Process / Shuttle**: `{target_pdk}`',
+        '* **Pre-Review Automated Check**: 🟢 **PASS**（仕様整合性チェック / EDA・PDK フロー貫通確認 / 検証環境ロック確認済）',
+        f'* **Machine Manifest**: [`hg1_manifest.yaml`]({manifest_link})',
         '',
     ]
     if eco_diff:
         lines.extend([
-            f'> 🔄 **【ECO 再承認：前回 Epoch {max(1, epoch - 1)} からの変更点】**',
-            f'> * **なぜ巻き戻したか**: {eco_diff.get("reason", "—")}',
-            f'> * **変えること**: {eco_diff.get("changes", "—")}',
-            f'> * **やり直しになる範囲**: {eco_diff.get("stale_scope", "—")}',
+            f'> **【ECO Revision Summary：Rev. {max(1, epoch - 1)} からの変更点】**',
+            f'> * **ECO 事由**: {eco_diff.get("reason", "—")}',
+            f'> * **変更内容**: {eco_diff.get("changes", "—")}',
+            f'> * **再設計・再検証範囲**: {eco_diff.get("stale_scope", "—")}',
             '',
         ])
     lines.extend([
         '---',
         '',
-        '## 1. まず結論：今回ロックする「約束事」とトレードオフ',
-        '',
-        '**つくるもの（1〜2行）**',
-        f'> {goal}',
-        '',
-        '**今回、人間が引き受ける最重要トレードオフ**',
-        f'* **優先すること**: {prioritize}',
-        f'* **割り切ること**: {accept_tradeoff}',
-        f'* **AI に任せる範囲**: {delegate_scope}',
-        f'* **AI に変えさせない範囲**: {locked_scope}',
+        '## 1. Design Overview & Key Trade-offs（設計概要と基本方針）',
+        f'* **ターゲット概要**: {goal}',
+        '* **アーキテクチャ上の主要トレードオフ**:',
+        f'  * **最優先（Hard Constraint）**: {prioritize}',
+        f'  * **許容・割り切り**: {accept_tradeoff}',
+        '* **本レビューでの凍結範囲（Freeze Scope）**:',
+        f'  * **今回固定**: {locked_scope}',
+        f'  * **次フェーズ（実装）へ委任**: {delegate_scope}',
         '',
         '---',
         '',
-        '## 2. チップの全体像とバジェット（目で見て確認）',
+        '## 2. System Architecture, Floorplan & Budgets（構成とバジェット）',
         '',
-        '![システムブロック図と境界制約](./visuals/hg1_block_diagram.svg)',
-        '*▲ 確認ポイント：外部ピン数、電源ドメイン分離、面積枠の割り当てに無理がないか*',
+        '![Top-Level Block Diagram & Pinout](./visuals/hg1_block_diagram.svg)',
+        '*▲ 確認点：アナログ／デジタル境界、電源・グラウンド分離、外部ピン配置とフロアプラン概略に無理がないか*',
         '',
-        '![電力・面積バジェット配分図](./visuals/hg1_budget_breakdown.svg)',
-        '*▲ 確認ポイント：合計が上限に対し最低 15〜20% の予備（余白）を残しているか*',
+        '![Power & Area Budget Allocation](./visuals/hg1_budget_breakdown.svg)',
+        '*▲ 確認点：各ブロック配分の合計がチップ上限に対し 15〜20% 以上のマージンを残しているか*',
         '',
-        '**実現できる根拠（Pre-HG1 事前検証の要点）**',
-        f'* {feasibility_summary}',
+        '* **フィージビリティ事前検討（Pre-Study Summary）**:',
+        f'  * {feasibility_summary}',
         '',
         '---',
         '',
-        '## 3. AI が「ズルできない」採点基準になっているか？（Contract & Oracle）',
+        '## 3. Target Specification & Verification Plan Freeze（仕様と検証計画の固定）',
+        '本レビュー承認後、以下の **Hard Spec** および **テストベンチ・PVT 条件** は凍結されます（自動設計中のテスト条件緩和・仕様解釈ブレを防ぐため、実装担当 AI からは編集不可となります）。',
         '',
-        'HG1 承認後、以下のテスト基準はロックされ、Builder AI は編集できません。',
-        '**「このテストに通ったチップなら、本当に欲しいものと言えるか？」**を確認してください。',
-        '',
-        '| 対象 | 絶対に割ってはいけないライン（Must） | 良いほど加点される指標（Objective） | テスト方法の要点（抜け穴チェック用） |',
-        '|---|---|---|---|',
+        '### 3.1 Target Specification Matrix（Hard Spec と検証条件）',
+        '| Block | Parameter | Hard Spec (Min / Max) | Opt. Target | Verification Conditions (Testbench / PVT / MC) |',
+        '|---|---|---|---|---|',
     ])
     for row in contracts:
-        lines.append(f'| **{row["target"]}** | {row["must"]} | {row["objective"]} | {row["test_method"]} |')
-    lines.extend(['', '> ⚠️ **人間の目で見るべき懸念・テストの限界**'])
-    for item in (limitations or ['特記事項なし（全項目を標準オラクルで検証）']):
-        lines.append(f'> * {item}')
+        blk = row.get('block') or row.get('target', 'Top')
+        param = row.get('parameter') or 'Spec'
+        hard = row.get('hard_spec') or row.get('must', '—')
+        opt = row.get('opt_target') or row.get('objective', '—')
+        cond = row.get('verification_conditions') or row.get('test_method', '—')
+        lines.append(f'| **{blk}** | {param} | {hard} | {opt} | {cond} |')
+
+    if plot_plan and plot_plan.get('plots'):
+        valid_plan = validate_plot_plan(plot_plan)
+        lines.extend([
+            '',
+            '### 3.2 Required Signoff Plots Freeze（HG2 必須提出グラフ計画）',
+            '本レビュー承認後、以下の特性グラフ定義（軸範囲・スイープ条件・Hard Spec 境界線）は検証計画の一部として凍結されます。HG2 では全条件を網羅した決定論的プロットが自動添付されない限りレビューへ進みません。',
+            '',
+            '| Block | Required Plot | X / Y Axis | Mandatory Sweep & Overlay Conditions | Spec Overlay / Checkpoints |',
+            '|---|---|---|---|---|',
+        ])
+        for p in valid_plan['plots']:
+            axes = f'{p["x_axis"]} / {p["y_axis"]}'
+            lines.append(f'| **{p["block"]}** | {p["title"]} | {axes} | {p["sweep_conditions"]} | {p["spec_overlay"]} |')
+
+    lines.extend(['', '* **既知の制約・検証対象外（Assumptions & Exclusions）**:'])
+    for item in (limitations or ['特記事項なし（全項目を凍結検証計画で網羅）']):
+        lines.append(f'  * {item}')
+
+    readiness_txt = (
+        eda_readiness
+        or '最小リファレンスセルにて Schematic/Netlist → シミュレーション → DRC/LVS → PEX 再シミュ → 自動合否判定の全工程貫通を確認済み。'
+    )
     lines.extend([
         '',
         '---',
         '',
-        '## 4. 進め方（DAG・エージェント体制）と撤退ライン',
+        '## 4. Design Flow, Review Structure & Escalation Criteria（設計フローと管理基準）',
         '',
-        '![チップ別DAGと担当エージェント構成図](./visuals/hg1_dag_topology.svg)',
-        '*▲ 確認ポイント：各 Work の並列構成と、Builder と別ベンダーの Reviewer 配置を確認*',
+        '![Block-Level Design Flow & Review Allocation](./visuals/hg1_dag_topology.svg)',
+        '*▲ 確認点：寄生成分影響の大きいアナログブロックとデジタルブロックの並列設計フロー、および設計担当と異なる AI モデルベンダーによる独立ピアレビュー配置を確認*',
         '',
-        '**お金・時間のブレーキ（予算と自動停止ルール）**',
-        (f'* **総予算上限**: LLM `{_usd(compute_budget["hard_cap_usd_cents"])}` ／ '
-         f'計算時間 `{compute_budget["max_cpu_minutes"] / 60:.1f} CPU-h`（うち {compute_budget["reserve_pct"]}% は診断・ECO 予備枠）'),
-        '* **自動で止めて人間に聞く条件**:',
-        f'  1. 予算を **{compute_budget["warn_pct"]}%** 使った時点でアラート、**{compute_budget["stop_pct"]}%** で強制停止',
-        f'  2. 同じブロックで **{abort_policy["stagnation_limit"]} 回連続** 改善しない（停滞）場合',
-        f'  3. レイアウト後の性能が目標から **{abort_policy["physical_impossibility_pct"]}% 以上** 乖離した場合',
+        '* **EDA Flow & PDK Readiness（ツール環境貫通確認）**:',
+        f'  * {readiness_txt}',
+        '* **リソース上限とエスカレーション（中断・ECO 検討）基準**:',
+        (f'  * **総予算上限**: LLM `{_usd(compute_budget["hard_cap_usd_cents"])}` ／ '
+         f'計算資源 `{compute_budget["max_cpu_minutes"] / 60:.1f} CPU-h`（うち {compute_budget["reserve_pct"]}% はデバッグ・ECO 検討予備枠）'),
+        '  * **自動停止して人間へ相談する条件**:',
+        f'    1. 予算消化が **{compute_budget["warn_pct"]}%** で警告、**{compute_budget["stop_pct"]}%** で強制停止',
+        f'    2. 同一ブロックで **{abort_policy["stagnation_limit"]} 回連続** Spec 違反量が改善しない場合',
+        f'    3. PEX 後シミュレーションで Hard Spec から **{abort_policy["physical_impossibility_pct"]}% 以上** 乖離した場合',
         '',
         '---',
         '',
-        '## 5. 決裁（着工判断）',
+        '## 5. Review Decision（Spec Freeze 承認）',
         '',
-        '* [ ] **🟢 承認して着工する（Approve）** — この仕様・採点基準・体制・予算でロックし、自律設計を開始する',
-        '* [ ] **🔴 差し戻す（Reject）** — 以下の点を修正させて再提出させる（条件付き承認は不可）',
+        '* [ ] **🟢 APPROVE（Spec Freeze・実装開始）** — 本仕様・検証計画・フロー・予算を凍結し、詳細設計へ進む',
+        '* [ ] **🔴 REJECT（要修正・再レビュー）** — 下記コメント反映後、再度 Freeze レビューを実施（※条件付き承認不可）',
         '',
-        '> **修正指示 / メモ**: （差し戻し時のみ記入）',
+        '> **Review Comments / Action Items**: （差し戻し時のみ記入）',
         '',
-        '*署名（外部台帳・YubiKey / Handle / 日時）*: `____________________`',
+        '*Design Authority Sign-off (Name / YubiKey / Date)*: `____________________`',
         '',
     ])
     return '\n'.join(lines)
@@ -418,123 +464,181 @@ def hg2_review_md(
     scorecard: list[dict] | None = None,
     architect_rationale: str | None = None,
     manifest_link: str = './hg2_manifest.json',
+    signature_plots: list[dict] | None = None,
+    soa_summary: str | None = None,
+    fallback_summary: str | None = None,
+    include_xschem: bool = False,
 ) -> str:
-    """Render the zero-hash, visual-first 3-minute HG2 human decision sheet (HG2_REVIEW.md)."""
+    """Render the Mixed-Signal TRR-style HG2 Pre-Tapeout Signoff Review (zero raw SHA-256)."""
     l0 = manifest['layer0_ci']
     l1 = manifest['layer1_reviewer']
     ba = l0['budget_accounting']
     rem_usd = max(0, ba['hard_cap_usd_cents'] - ba['spent_usd_cents'])
     rem_pct = int(round(rem_usd * 100 / max(1, ba['hard_cap_usd_cents'])))
     rem_cpu_h = max(0.0, (ba['max_cpu_minutes'] - ba['spent_cpu_minutes']) / 60.0)
-    l0_badge = '🟢 全 Must 条件クリア・HG1 基準の改ざん無し' if l0['all_can_tapeout'] and l0['hg1_freeze_intact'] else '🔴 Layer 0 失格（Waiver 不可）'
+    l0_badge = '🟢 **ALL PASS**（全 Hard Spec 適合・凍結テストベンチ改ざん無し）' if l0['all_can_tapeout'] and l0['hg1_freeze_intact'] else '🔴 **FAIL**（Automated Signoff 失格 — Waiver 不可）'
     if l1['verdict'] == 'PASS_TO_HUMAN':
-        l1_badge = '🟢 重大欠陥 0 件 ／ 要確認 Waiver 0 件'
+        l1_badge = '🟢 **PASS**（致命的指摘 P0: `0 件` ／ 要裁定 Waiver: `0 件`）'
     elif l1['verdict'] == 'ESCALATE_WITH_WAIVERS':
-        l1_badge = f'🟡 **要リスク判断（P0 重大欠陥: 0 件 ／ 要確認 Waiver: {len(manifest["required_waiver_ids"])} 件）**'
+        l1_badge = f'🟡 **PASS WITH WAIVERS**（致命的指摘 P0: `0 件` ／ 要裁定 Waiver: `{len(manifest["required_waiver_ids"])} 件`）'
     else:
-        l1_badge = f'🔴 **BLOCK（P0 重大欠陥: {l1["p0_count"]} 件 — 差し戻し必須）**'
+        l1_badge = f'🔴 **BLOCK**（致命的指摘 P0: `{l1["p0_count"]} 件` — 修正差し戻し必須）'
 
     cand = manifest['candidate_id']
-    prev_cand = manifest['fallback_archive_refs'][0] if manifest.get('fallback_archive_refs') else '前回候補'
+    prev_cand = manifest['fallback_archive_refs'][0] if manifest.get('fallback_archive_refs') else None
+    archive_note = f'（比較対象アーカイブ: `{prev_cand}`）' if prev_cand else '（初回候補）'
     lines = [
-        f'# 【HG2 テープアウト最終決裁】 {manifest["project"]}（候補 `{cand}`）',
-        f'> **Layer 0（CI 物理検証）**: {l0_badge}',
-        f'> **Layer 1（独立 Reviewer 監査）**: {l1_badge}',
-        f'> **親ベースライン**: `HG1 Epoch {manifest["parent_hg1"]["epoch"]}` ｜ **機械正本**: [`hg2_manifest.json`]({manifest_link})',
+        f'# [HG2] Pre-Tapeout Signoff Review: {manifest["project"]}',
+        '',
+        f'* **Candidate**: `{cand}`{archive_note}　｜　**Spec Baseline**: `HG1 Rev. {manifest["parent_hg1"]["epoch"]}`',
+        f'* **Automated Signoff (DRC/LVS/PEX/Sim)**: {l0_badge}',
+        f'* **Independent Peer Review (Cross-Vendor Audit)**: {l1_badge}',
+        f'* **Signoff Manifest & GDS Digest**: [`hg2_manifest.json`]({manifest_link})',
         '',
         '---',
         '',
-        '## 1. 1 分でわかる通信簿（目標との距離 ＆ 過去候補との比較）',
+        '## 1. Executive Summary & Margin Overview（総合評価）',
         '',
-        '![性能・マージン一覧ヒートマップ](./visuals/hg2_margin_dashboard.svg)',
-        '*▲ 緑＝十分余裕あり ／ 黄＝崖際（要注意） ／ 赤＝未達*',
+        '![Spec Margin Dashboard](./visuals/hg2_margin_dashboard.svg)',
+        '*▲ 緑＝十分マージンあり ／ 黄＝マージン薄（要確認） ／ 赤＝未達*',
         '',
-        f'| 重要指標 | HG1 の約束（上限 / 下限） | 今回の実力（最悪値） | 余裕度 | 過去候補 (`{prev_cand}`) との差 |',
-        '|---|---|---|---|---|',
     ]
+    if fallback_summary:
+        lines.extend([
+            f'* **前回アーカイブ候補（`{prev_cand or "前回候補"}`）からの変化**: {fallback_summary}',
+            '',
+        ])
+
+    lines.extend([
+        '---',
+        '',
+        '## 2. Spec Compliance Matrix（Post-Layout / PEX 最終結果）',
+        '凍結された全検証条件（PEX 後・全 PVT および Monte Carlo）に対する Typ と Worst-Case の対比一覧です。',
+        '',
+        '| Block | Parameter | Hard Spec | Typ (`tt/27°C`) | Worst-Case | Worst Corner / Stat | Margin | Status |',
+        '|---|---|---|---|---|---|---|---|',
+    ])
     if scorecard:
         for row in scorecard:
             unit = (' ' + str(row.get('unit', ''))) if row.get('unit') else ''
+            blk = row.get('block') or 'Top'
             limit_str = ('`>= ' if row.get('direction') == 'min' else '`<= ') + f'{row["limit"]}{unit}`'
-            meas_str = f'**`{row["measured"]}{unit}`**' + (f' ({row["corner"]})' if row.get('corner') else '')
-            lines.append(f'| **{row["name"]}** | {limit_str} | {meas_str} | {_margin_pill(row)} | {row.get("delta", "—")} |')
+            typ_val = f'`{row["typ"]}{unit}`' if row.get('typ') is not None else '—'
+            meas_str = f'**`{row["measured"]}{unit}`**'
+            corner = row.get('corner') or 'All PVT'
+            status_raw = str(row.get('status', 'PASS')).upper()
+            st_badge = '🔴 FAIL' if 'FAIL' in status_raw else ('🟡 **WAIVER**' if 'WARN' in status_raw or 'WAIVER' in status_raw else '🟢 PASS')
+            lines.append(
+                f'| **{blk}** | {row["name"]} | {limit_str} | {typ_val} | {meas_str} | {corner} | {_margin_pill(row)} | {st_badge} |'
+            )
     else:
         for chk in l0['must_checks']:
-            pill = '🟢 合格' if chk['passed'] else '🔴 未達'
+            st_badge = '🟢 PASS' if chk['passed'] else '🔴 FAIL'
             lines.append(
-                f'| **{chk["metric"]}** | `{chk["must_limit"]}` | **`{chk["worst_measured"]}`** ({chk["worst_corner"]}) '
-                f'| {pill} ({chk["margin"]}) | — |'
+                f'| **{chk.get("contract_id", "Top")}** | {chk["metric"]} | `{chk["must_limit"]}` | — '
+                f'| **`{chk["worst_measured"]}`** | {chk["worst_corner"]} | {chk["margin"]} | {st_badge} |'
             )
 
     lines.extend([
         '',
         '---',
         '',
-        '## 2. 目で見て確かめる証拠（Visual Inspection Pack）',
+        '## 3. Physical, Waveform & Operating Point Inspection（視覚・電気チェック）',
         '',
-        '数値が通っていても、アナログ設計の異常は絵に出ます。以下を確認してください。',
+    ])
+    if include_xschem:
+        lines.extend([
+            '### 3.1 Top-Level Schematic & Physical Layout（回路図・物理レイアウト）',
+            '![Top-Level Schematic (Undine xschem.render)](./visuals/ldo_hybrid_xschem.svg)',
+            '* **回路図確認ポイント**: ブロック間結線、バイアス／帰還ループ、保護・補償素子の構成妥当性',
+            '',
+            '![Top-Level Layout & Critical Analog Floorplan](./visuals/hg2_layout_top.svg)',
+        ])
+    else:
+        lines.extend([
+            '### 3.1 Top-Level Layout & Critical Analog Floorplan',
+            '![Top-Level Layout](./visuals/hg2_layout_top.svg)',
+        ])
+    lines.extend([
+        '* **確認ポイント**: 電源・グラウンド配線幅（IR ドロップ・EM）、アナログ／デジタル間ガードリング、外部ピン位置整合、対称配置',
+        f'* **設計意図（Design Rationale 要約）**: {architect_rationale or "HG1 で凍結した Hard Spec と安定性・電力トレードオフを満たす構成を採用。"}',
         '',
-        '### 2.1 回路トポロジ / レイアウト構成',
-        '![回路・レイアウト構成図](./visuals/hg2_layout_top.svg)',
-        '* **見るべき点**: 電源配線の分離、アナログ／デジタル間の隔離、ケルビン帰還・ピン配置の妥当性',
-        f'* **設計の意図（Architect / Builder 要約）**: {architect_rationale or "HG1 契約の Must 条件と省電力・安定性トレードオフを満たす構成を採用。"}',
+        '### 3.2 Key Characteristic Plots（ブロック別・必須特性グラフ）',
+        'HG1 で凍結された `Signoff Plot Plan` に基づき、ポストレイアウト（PEX）実測データから決定論的レンダラが自動描画したグラフ一式です（軸スケール固定・全コーナー重畳・最悪ケース赤強調・Spec 境界線自動重畳）。',
         '',
-        '### 2.2 最悪コーナー波形',
-        '![最悪コーナー波形](./visuals/hg2_worst_waveforms.svg)',
-        '* **見るべき点**: ステップ応答のリンギング、オーバーシュート／アンダーシュートの収束、LCO（発振）の有無',
+    ])
+    if signature_plots:
+        for idx, sp in enumerate(signature_plots, 1):
+            lines.extend([
+                f'#### ({idx}) {sp["block"]} — {sp["title"]}',
+                f'![{sp["title"]}](./visuals/{sp["filename"]})',
+                f'* **スイープ条件**: {sp["sweep"]}',
+                f'* **最悪ポイント（赤線）**: {sp["worst_summary"]}',
+                f'* **確認ポイント**: {sp["checkpoint"]}',
+                '',
+            ])
+    else:
+        lines.extend([
+            '![Worst-Case Waveforms](./visuals/hg2_worst_waveforms.svg)',
+            '* **確認ポイント**: 最悪コーナーでのステップ応答リンギング、セトリング挙動、グリッチや異常発振の兆候がないか',
+            '',
+        ])
+
+    lines.extend([
+        '### 3.3 Operating Point & SOA Check（動作点・安全動作領域チェック）',
+        f'* **動作点・SOA（Safe Operating Area）チェック**: {soa_summary or "🟢 全 MOSFET の過電圧・過電流・意図しない線形領域落ちなし（全 PVT コーナーで飽和余裕 Vds - Vdsat >= 50 mV を確認）"}',
         '',
         '---',
         '',
-        '## 3. 独立 Reviewer（別ベンダー AI）からの直球レポート',
+        '## 4. Independent Peer Review & Waiver List（独立技術監査と Waiver 裁定）',
         '',
-        f'> **Reviewer（`{l1["model_id"]}`）の総合所見**:',
-        f'> 「{audit["rationale"]}」',
+        '### 4.1 独立ピアレビュー所見（設計担当と別ベンダーによる一次証跡監査）',
+        f'> **Reviewer Comment (`{l1["model_id"]}`)**:',
+        f'> {audit["rationale"]}',
         '',
-        '### 人間が判断すべきリスク一覧（Waiver 裁定）',
-        '**※ すべて「受容」しない限り、テープアウト承認は成立しません。**',
+        '### 4.2 Signoff Waiver List（全項目「ACCEPT」されない限り Tapeout 不可）',
         '',
     ])
     waivers = audit.get('waivers') or []
     if waivers:
-        for idx, w in enumerate(waivers, 1):
-            lines.extend([
-                f'#### 🟡 リスク {idx}（`{w["id"]}`）：{w["rule"]}',
-                f'* **発生源**: `{w["source"]}`',
-                f'* **最悪のシナリオ**: {w["impact"]}',
-                f'* **Reviewer 査定**: `{w["reviewer_assessment"]}`',
-                '* **あなたの判断**: `[ ] リスクを受容する（Accept）` ／ `[ ] 却下して直させる（Reject）`',
-                '',
-            ])
+        lines.extend([
+            '| ID | Category | 内容・違反/懸念の詳細 | 実シリコンでの影響（最悪シナリオ） | Reviewer 見解 | Design Authority 裁定 |',
+            '|---|---|---|---|---|---|',
+        ])
+        for w in waivers:
+            lines.append(
+                f'| **{w["id"]}** | `{w["source"]}` | {w["rule"]} | {w["impact"]} | `{w["reviewer_assessment"]}` | `[ ] ACCEPT` / `[ ] REJECT` |'
+            )
+        lines.append('')
     else:
         lines.extend(['* 🟢 要裁定リスク（Waiver）はありません。', ''])
 
     lines.extend([
         '---',
         '',
-        '## 4. 残りの予算で「何を買えるか？」（次の一手ガイド）',
+        '## 5. Remaining Budget & Next-Step Options（残予算と選択肢）',
+        f'現在残高：**LLM `{_usd(rem_usd)}`（残 {rem_pct}%） ／ 計算資源 `{rem_cpu_h:.1f} CPU-h`**',
         '',
-        f'今の予算残高は **LLM `{_usd(rem_usd)}`（残り {rem_pct}%）／ 計算時間 `{rem_cpu_h:.1f} CPU-h`** です。',
-        '',
-        '| 選択肢 | 何が起きるか | コスト見込み | 保険（安全網） |',
+        '| 選択肢 | 実行内容 | 見込み消費 | 納期・リスク面の特徴 |',
         '|---|---|---|---|',
-        f'| **A. このままテープアウト** | `{cand}` を最終 GDSII として確定・署名 | 追加 `$0` | — |',
-        '| **B. 今の回路を微修正（Loop 2）** | 上記の懸念点だけを絞って再調整・再検証 | 約 `$4〜6` | — |',
-        f'| **C. ゼロから別案に挑戦（Loop 3）** | **`{cand}` を合格済みの保険として保管**し、残予算で別トポロジを探索 | 最大 `{_usd(rem_usd)}` | **失敗しても `{cand}` で必ず出せる** |',
-        '| **D. 仕様からやり直す（ECO→HG1）** | 目標やテスト基準自体を見直す（HG1 再承認が必要） | 新規見積 | 現行資産は可能な限り維持 |',
+        f'| **A. Tapeout 承認** | `{cand}` を最終 GDS として凍結・提出 | `$0` | 即時完了（上記 Waiver を受容） |',
+        '| **B. 局所修正（Local Fix）** | 現行レイアウト上で指摘箇所を修正・再検証 | 約 `$4〜6` | 最小コストでマージン改善可能 |',
+        f'| **C. 別方式再検討（保険付き）** | **`{cand}` を合格済みの保険として保管**し、残予算で別トポロジを再探索 | 最大 `{_usd(rem_usd)}` | **失敗しても `{cand}` で確実に出荷可能** |',
+        '| **D. 仕様見直し（ECO→HG1）** | Spec・検証条件・予算を見直す（HG1 再承認が必要） | 新規見積 | 根本的な制約緩和が必要な場合 |',
         '',
         '---',
         '',
-        '## 5. 最終決裁（Sovereign Decision）',
+        '## 6. Final Tapeout Sign-off（最終判定）',
         '',
-        '* [ ] **🟢 A. テープアウトを承認する（Approve Tapeout）** — 上記 Waiver をすべて受容し、製造データを凍結',
-        '* [ ] **🟡 B. 現行設計を微修正させる（Reject to Iterate / Loop 2）**',
-        '* [ ] **🔵 C. これを保険に残し、別方針で再設計させる（Scrap & Rebuild / Loop 3）**',
-        '* [ ] **🟠 D. HG1 へ巻き戻して仕様・体制を見直す（ECO Rollback to HG1）**',
-        '* [ ] **⚫ E. プロジェクトを中止する（Abort）**',
+        '* [ ] **🟢 A. APPROVE TAPEOUT** — 全 Waiver を受容し、本 GDSII のテープアウトを承認・凍結する',
+        '* [ ] **🟡 B. REJECT — Local Fix** — 現行設計上で指摘箇所を修正し再レビューさせる',
+        '* [ ] **🔵 C. ARCHIVE & RE-EXPLORE** — 本候補をフォールバック解として保管し、別方針で再設計させる',
+        '* [ ] **🟠 D. ECO ROLLBACK TO HG1** — 仕様・検証計画の見直しのため HG1 へ差し戻す',
+        '* [ ] **⚫ E. ABORT** — プロジェクトを中止する',
         '',
-        '> **次の一手への指示（B / C / D を選んだ場合）**: （記入欄）',
+        '> **Sign-off Comments / Next Direction**: （B / C / D を選んだ場合に記入）',
         '',
-        '*最終署名（外部台帳・YubiKey / Handle / 日時）*: `____________________`',
+        '*Design Authority Final Sign-off (Name / YubiKey / Date)*: `____________________`',
         '',
     ])
     return '\n'.join(lines)

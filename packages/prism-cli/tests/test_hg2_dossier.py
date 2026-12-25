@@ -308,3 +308,126 @@ class HG2DossierTests(unittest.TestCase):
         self.assertIn('A 12.0 12.0 0 0 0', svg)
         # T-junction at (50.0, 0.0) should produce a junction dot.
         self.assertIn('cx="50.0" cy="0.0"', svg)
+
+    def test_pdr_trr_plot_plan_and_signature_plots_enforce_anti_hacking_invariants(self):
+        from prism_runtime.review_sheet import (
+            PLOT_CATALOG,
+            PLOT_PLAN_SCHEMA,
+            hg1_review_md,
+            hg2_review_md,
+            render_signature_plot_svg,
+            validate_plot_plan,
+            verify_plot_bundle,
+        )
+
+        self.assertIn('capless_ldo', PLOT_CATALOG)
+        self.assertIn('bgr', PLOT_CATALOG)
+        self.assertIn('dsm_adc', PLOT_CATALOG)
+
+        plan = validate_plot_plan({
+            'schema': PLOT_PLAN_SCHEMA,
+            'plots': [
+                {
+                    'id': 'ldo_bode',
+                    'block': 'Capless LDO',
+                    'title': 'Open-Loop Bode Plot',
+                    'plot_type': 'open_loop_bode',
+                    'x_axis': 'Freq (Hz, log)',
+                    'y_axis': 'Gain (dB), Phase (deg)',
+                    'sweep_conditions': 'I_load=0.1..50mA x C_L=0..100pF, all PVT',
+                    'spec_overlay': 'PM >= 50 deg forbidden zone',
+                    'x_range': [10.0, 1e8],
+                    'y_range': [-40.0, 100.0],
+                    'y2_range': [0.0, 180.0],
+                },
+                {
+                    'id': 'mc_hist',
+                    'block': 'BGR',
+                    'title': 'Vref MC Histogram',
+                    'plot_type': 'mc_histogram',
+                    'x_axis': 'Vref (mV)',
+                    'y_axis': 'Count',
+                    'sweep_conditions': 'MC N=200',
+                    'spec_overlay': '+-1.5% limits',
+                },
+            ],
+        })
+
+        # Missing required plots or missing worst-case trace fails closed.
+        missing_issues = verify_plot_bundle(plan, {})
+        self.assertEqual(len(missing_issues), 2)
+        no_worst = verify_plot_bundle(plan, {
+            'ldo_bode': {'kind': 'bode', 'traces': [{'points': [[10, 60, 90], [1e6, 0, 62]], 'typ': True}]},
+            'mc_hist': {'kind': 'histogram', 'bins': [[1195, 5], [1200, 40], [1205, 6]]},
+        })
+        self.assertEqual(len(no_worst), 1)
+        self.assertIn('worst-case', no_worst[0])
+
+        bode_data = {
+            'kind': 'bode',
+            'title': 'Capless LDO Bode <test>',
+            'x_range': [10.0, 1e8],
+            'y_range': [-40.0, 100.0],
+            'y2_range': [0.0, 180.0],
+            'pm_limit_deg': 50.0,
+            'traces': [
+                {'label': 'tt/27C', 'typ': True, 'points': [[10, 75, 175], [1e6, 0, 98], [1e8, -30, 45]]},
+                {'label': 'ss/125C 0.1mA 100pF', 'worst': True, 'points': [[10, 82, 170], [8e5, 0, 38.5], [1e8, -35, 12]]},
+            ],
+            'annotations': ['WORST PM = 38.5 deg', 'Corner: ss/125C 0.1mA 100pF'],
+        }
+        hist_data = {
+            'kind': 'histogram',
+            'title': 'BGR Vref MC N=200',
+            'x_label': 'Vref (mV)',
+            'bins': [[1190, 4], [1200, 50], [1210, 5]],
+            'spec_x_lines': [{'x': 1185, 'label': '-1.5%'}, {'x': 1215, 'label': '+1.5%'}],
+            'annotations': ['3sigma = +-1.1%'],
+        }
+        xy_data = {
+            'kind': 'xy',
+            'log_x': True,
+            'title': 'DSM FFT Spectrum',
+            'x_range': [100.0, 1e6],
+            'y_range': [-140.0, 0.0],
+            'shaded_x_band': [100.0, 20000.0],
+            'spec_lines': [{'y': -80.0, 'forbid': 'above', 'label': 'Noise Floor'}],
+            'traces': [
+                {'label': 'ss/125C', 'worst': True, 'points': [[100, -110], [1000, -1], [20000, -105], [1e6, -45]]},
+                {'label': 'cand_001', 'archive': True, 'points': [[100, -102], [1000, -1], [20000, -98], [1e6, -40]]},
+            ],
+            'annotations': ['SNDR = 78.4 dB'],
+        }
+        self.assertEqual(verify_plot_bundle(plan, {'ldo_bode': bode_data, 'mc_hist': hist_data}), [])
+        for data in (bode_data, hist_data, xy_data):
+            svg = render_signature_plot_svg(data)
+            self.assertTrue(svg.startswith('<svg '))
+            self.assertTrue(svg.endswith('</svg>'))
+            self.assertNotIn('<test>', svg)
+
+        # PDR (HG1) & TRR (HG2) use industry terminology with Typ vs Worst-Case and Plot Plan.
+        pdr = hg1_review_md(
+            project='GF180 LDO', target_pdk='gf180mcuD', goal='Capless LDO',
+            prioritize='Stability', accept_tradeoff='Area', delegate_scope='Sizing', locked_scope='Spec',
+            feasibility_summary='Verified',
+            contracts=[{'block': 'LDO', 'parameter': 'PM', 'hard_spec': '>= 50 deg', 'opt_target': '>= 60 deg', 'verification_conditions': 'All PVT'}],
+            limitations=[],
+            compute_budget={'hard_cap_usd_cents': 5000, 'max_cpu_minutes': 360, 'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100},
+            abort_policy={'stagnation_limit': 3, 'physical_impossibility_pct': 30},
+            plot_plan=plan,
+        )
+        self.assertIn('[HG1] Architecture & Spec Freeze Review', pdr)
+        self.assertIn('3.2 Required Signoff Plots Freeze', pdr)
+        self.assertIn('Open-Loop Bode Plot', pdr)
+
+        manifest = build_manifest(_layer0(), _audit(), MODELS)
+        trr = hg2_review_md(
+            manifest, _audit(),
+            scorecard=[{'block': 'LDO', 'name': 'PM', 'unit': 'deg', 'direction': 'min', 'limit': 50, 'typ': 99.6, 'measured': 38.5, 'corner': 'ss/125C', 'status': 'FAIL'}],
+            signature_plots=[{'block': 'LDO', 'title': 'Bode', 'filename': 'ldo_bode.svg', 'sweep': 'All PVT', 'worst_summary': '38.5 deg', 'checkpoint': 'Check RHPZ'}],
+            soa_summary='All FETs in saturation',
+        )
+        self.assertIn('[HG2] Pre-Tapeout Signoff Review', trr)
+        self.assertIn('Typ (`tt/27°C`)', trr)
+        self.assertIn('3.3 Operating Point & SOA Check', trr)
+        self.assertIn('🔴 FAIL', trr)
