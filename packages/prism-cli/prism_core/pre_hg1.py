@@ -46,6 +46,7 @@ DIMENSION_LABELS: dict[str, str] = {
 FEASIBILITY_VERDICTS = ('FEASIBLE', 'FEASIBLE_WITH_CONSTRAINTS', 'INFEASIBLE')
 RALPLAN_STATUSES = ('CONSENSUS_APPROVED', 'ITERATING', 'ESCALATED_INFEASIBLE', 'BLOCKED')
 PRE_MORTEM_CATEGORIES = ('physics_cliff', 'reward_hacking', 'integration_drift')
+DEFAULT_MIN_RESERVE_PERMILLE = 150
 MITIGATION_REF_KINDS = (
     'work_check',
     'work_corner',
@@ -55,11 +56,110 @@ MITIGATION_REF_KINDS = (
 )
 
 
+def resolve_reserve_policy(
+    budget: dict[str, Any] | None = None,
+    cli_min_reserve_permille: int | None = None,
+) -> dict[str, Any]:
+    """Resolve effective physical reserve thresholds.
+
+    Invocation arguments (`cli_min_reserve_permille`) may only tighten (>= 150 permille);
+    any relaxation below 15% or fixed-tile committed-area accounting MUST be declared and
+    frozen inside `governance/budget.yaml` (`reserve_policy`) with a human-reviewable rationale.
+    """
+    if cli_min_reserve_permille is not None:
+        if type(cli_min_reserve_permille) is not int or not (0 <= cli_min_reserve_permille <= 500):
+            raise ValueError('min_reserve_permille must be an integer in [150, 500]')
+        if cli_min_reserve_permille < DEFAULT_MIN_RESERVE_PERMILLE:
+            raise ValueError(
+                'min_reserve_permille cannot be lowered below 150 via CLI/workflow arguments; '
+                'declare a frozen reserve_policy with rationale in governance/budget.yaml'
+            )
+
+    base_min = DEFAULT_MIN_RESERVE_PERMILLE
+    per_axis: dict[str, int] = {}
+    fixed_committed: dict[str, int] = {}
+    rationale = ''
+
+    raw_rp = budget.get('reserve_policy') if isinstance(budget, dict) else None
+    if raw_rp is not None:
+        if not isinstance(raw_rp, dict):
+            raise ValueError('budget.reserve_policy must be a mapping')
+        allowed_rp = {'min_reserve_permille', 'per_axis_min_reserve_permille', 'fixed_committed', 'rationale'}
+        unknown_rp = sorted(set(raw_rp) - allowed_rp)
+        if unknown_rp:
+            raise ValueError('unexpected keys in budget.reserve_policy: ' + ', '.join(unknown_rp))
+        if 'min_reserve_permille' in raw_rp:
+            base_min = _safe_int(
+                raw_rp['min_reserve_permille'],
+                'budget.reserve_policy.min_reserve_permille',
+                0,
+                500,
+            )
+        if 'per_axis_min_reserve_permille' in raw_rp:
+            raw_pa = raw_rp['per_axis_min_reserve_permille']
+            if not isinstance(raw_pa, dict):
+                raise ValueError('budget.reserve_policy.per_axis_min_reserve_permille must be a mapping')
+            for ax, val in sorted(raw_pa.items()):
+                ax_key = _clean_line(ax, 'budget.reserve_policy.per_axis_min_reserve_permille.axis', 64)
+                per_axis[ax_key] = _safe_int(
+                    val,
+                    f'budget.reserve_policy.per_axis_min_reserve_permille.{ax_key}',
+                    0,
+                    500,
+                )
+        if 'fixed_committed' in raw_rp:
+            raw_fc = raw_rp['fixed_committed']
+            if not isinstance(raw_fc, dict):
+                raise ValueError('budget.reserve_policy.fixed_committed must be a mapping')
+            for ax, val in sorted(raw_fc.items()):
+                ax_key = _clean_line(ax, 'budget.reserve_policy.fixed_committed.axis', 64)
+                fixed_committed[ax_key] = _safe_int(
+                    val,
+                    f'budget.reserve_policy.fixed_committed.{ax_key}',
+                    0,
+                    2**52,
+                )
+        if 'rationale' in raw_rp and raw_rp['rationale'] is not None:
+            rationale = _clean_line(raw_rp['rationale'], 'budget.reserve_policy.rationale', 300)
+
+    customized = (
+        base_min < DEFAULT_MIN_RESERVE_PERMILLE
+        or any(v < DEFAULT_MIN_RESERVE_PERMILLE for v in per_axis.values())
+        or any(v > 0 for v in fixed_committed.values())
+    )
+    if customized and not rationale:
+        raise ValueError(
+            'budget.reserve_policy requires a non-empty rationale whenever lowering reserve below 150 '
+            'or declaring fixed_committed capacity'
+        )
+
+    eff_global = max(base_min, cli_min_reserve_permille) if cli_min_reserve_permille is not None else base_min
+    eff_per_axis = {
+        ax: (max(v, cli_min_reserve_permille) if cli_min_reserve_permille is not None else v)
+        for ax, v in per_axis.items()
+    }
+    policy = {
+        'min_reserve_permille': eff_global,
+        'per_axis_min_reserve_permille': eff_per_axis,
+        'fixed_committed': fixed_committed,
+        'customized': customized,
+        'rationale': rationale,
+    }
+    canonical(policy)
+    return policy
+
+
 def _clean_line(val: object, label: str, max_len: int = 240) -> str:
     s = ' '.join(str(val or '').split())
     if not s:
         raise ValueError(f'expected non-empty string for {label}')
     return text(s[:max_len], label)
+
+
+def _fmt_permille_pct(permille: int) -> str:
+    sign = '-' if permille < 0 else ''
+    av = abs(permille)
+    return f'{sign}{av // 10}.{av % 10}%'
 
 
 def _opt_line(val: object, max_len: int = 240) -> str:
@@ -340,7 +440,8 @@ def evaluate_interview_ambiguity(
 def validate_feasibility_study(
     report: dict[str, Any],
     *,
-    min_reserve_permille: int = 150,
+    min_reserve_permille: int = DEFAULT_MIN_RESERVE_PERMILLE,
+    reserve_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate deterministic Feasibility Study output (`prism.feasibility-study/v1`)."""
     if not isinstance(report, dict) or report.get('schema') != FEASIBILITY_SCHEMA:
@@ -363,7 +464,21 @@ def validate_feasibility_study(
     fields(report, allowed, 'feasibility_study')
     canonical(report)
 
-    min_res = _safe_int(min_reserve_permille, 'min_reserve_permille', 0, 900)
+    eff_global = (
+        _safe_int(reserve_policy['min_reserve_permille'], 'reserve_policy.min_reserve_permille', 0, 500)
+        if isinstance(reserve_policy, dict)
+        else _safe_int(min_reserve_permille, 'min_reserve_permille', 0, 900)
+    )
+    per_axis_req = (
+        dict(reserve_policy.get('per_axis_min_reserve_permille') or {})
+        if isinstance(reserve_policy, dict)
+        else {}
+    )
+    fixed_map = (
+        dict(reserve_policy.get('fixed_committed') or {})
+        if isinstance(reserve_policy, dict)
+        else {}
+    )
     _clean_line(report['recipe'], 'feasibility.recipe', 120)
     verdict = report['verdict']
     if verdict not in FEASIBILITY_VERDICTS:
@@ -505,15 +620,24 @@ def validate_feasibility_study(
         actual_rem = cap - used
         if res_amt > actual_rem:
             raise ValueError(f'budget_envelope.{axis}.reserve_amount exceeds unallocated headroom')
-        eff_permille = (actual_rem * 1000) // cap
+        fixed_amt = int(fixed_map.get(axis, 0))
+        if fixed_amt > 0:
+            if fixed_amt >= cap:
+                raise ValueError(f'budget.reserve_policy.fixed_committed.{axis} must be less than total_cap')
+            if used < fixed_amt:
+                raise ValueError(f'budget_envelope.{axis}.estimated_used cannot be less than fixed_committed')
+            eff_permille = (actual_rem * 1000) // (cap - fixed_amt)
+        else:
+            eff_permille = (actual_rem * 1000) // cap
+        axis_req = int(per_axis_req.get(axis, eff_global))
         min_axis_permille = min(min_axis_permille, eff_permille)
-        if eff_permille < min_res:
+        if eff_permille < axis_req:
             reserve_violations.append({
                 'axis': axis,
                 'total_cap': cap,
                 'estimated_used': used,
                 'reserve_permille': eff_permille,
-                'required_permille': min_res,
+                'required_permille': axis_req,
             })
 
     if verdict != 'INFEASIBLE' and (failed_bounds or failed_probes or over_cap):
@@ -527,6 +651,7 @@ def validate_feasibility_study(
         'feasible': verdict != 'INFEASIBLE',
         'reserve_ok': len(reserve_violations) == 0,
         'min_axis_reserve_permille': min_axis_permille,
+        'required_min_reserve_permille': eff_global,
         'reserve_violations': reserve_violations,
         'failed_bounds': failed_bounds,
         'failed_probes': failed_probes,
@@ -738,17 +863,25 @@ def validate_ralplan_record(
     expected_intent_sha256: str | None = None,
     expected_snapshot_sha256: str | None = None,
     prior_guards: dict[str, Any] | None = None,
-    min_reserve_permille: int = 150,
+    min_reserve_permille: int | None = None,
 ) -> dict[str, Any]:
     """Validate Stage-2 Ralplan consensus record (`prism.ralplan/v1`) and classify 4-tier risks."""
     if not isinstance(ralplan, dict) or ralplan.get('schema') != RALPLAN_SCHEMA:
         raise ValueError('unsupported ralplan schema')
-    fields(
-        ralplan,
-        {'schema', 'project', 'epoch', 'intent_sha256', 'max_iterations', 'status', 'iterations'},
-        'ralplan',
-    )
+    allowed_rp_keys = {'schema', 'project', 'epoch', 'intent_sha256', 'max_iterations', 'status', 'iterations'}
+    if 'min_reserve_permille' in ralplan:
+        allowed_rp_keys.add('min_reserve_permille')
+    fields(ralplan, allowed_rp_keys, 'ralplan')
     canonical(ralplan)
+
+    policy = resolve_reserve_policy(budget, min_reserve_permille)
+    if 'min_reserve_permille' in ralplan:
+        rec_res = _safe_int(ralplan['min_reserve_permille'], 'ralplan.min_reserve_permille', 0, 500)
+        if rec_res < policy['min_reserve_permille']:
+            raise ValueError(
+                f'ralplan.min_reserve_permille ({rec_res}) is lower than enforced reserve policy '
+                f'({policy["min_reserve_permille"]})'
+            )
 
     _clean_line(ralplan['project'], 'ralplan.project', 120)
     ep = _safe_int(ralplan['epoch'], 'ralplan.epoch', 1, 10_000)
@@ -785,33 +918,41 @@ def validate_ralplan_record(
         fields(fe, {'snapshot_sha256', 'report_sha256', 'report'}, f'iterations[{idx}].feasibility_evidence')
         if hex_digest(fe['snapshot_sha256'], 'feasibility.snapshot_sha256') != snap:
             raise ValueError(f'iterations[{idx}].feasibility_evidence snapshot_sha256 mismatch')
-        fe_eval = validate_feasibility_study(fe['report'], min_reserve_permille=min_reserve_permille)
+        fe_eval = validate_feasibility_study(
+            fe['report'],
+            min_reserve_permille=policy['min_reserve_permille'],
+            reserve_policy=policy,
+        )
         if hex_digest(fe['report_sha256'], 'feasibility.report_sha256') != fe_eval['report_sha256']:
             raise ValueError(f'iterations[{idx}].feasibility_evidence report_sha256 mismatch')
 
         ws = it['walking_skeleton_evidence']
-        fields(
-            ws,
-            {
-                'snapshot_sha256',
-                'l1_passed',
-                'l1_measurement_sha256',
-                'l1_blockers',
-                'dag_dry_run_passed',
-                'executed_works',
-                'failed_works',
-                'write_scope_tamper_rejected',
-                'tamper_probe_detail',
-                'oracle_tree_sha256',
-                'plan_sha256',
-            },
-            f'iterations[{idx}].walking_skeleton_evidence',
-        )
+        ws_allowed = {
+            'snapshot_sha256',
+            'l1_passed',
+            'l1_measurement_sha256',
+            'l1_blockers',
+            'dag_dry_run_passed',
+            'executed_works',
+            'failed_works',
+            'write_scope_tamper_rejected',
+            'tamper_probe_detail',
+            'oracle_tree_sha256',
+            'plan_sha256',
+        }
+        for opt_ws in ('oracle_controls_passed', 'unimplemented_works'):
+            if isinstance(ws, dict) and opt_ws in ws:
+                ws_allowed.add(opt_ws)
+        fields(ws, ws_allowed, f'iterations[{idx}].walking_skeleton_evidence')
         if hex_digest(ws['snapshot_sha256'], 'skeleton.snapshot_sha256') != snap:
             raise ValueError(f'iterations[{idx}].walking_skeleton_evidence snapshot_sha256 mismatch')
         for bkey in ('l1_passed', 'dag_dry_run_passed', 'write_scope_tamper_rejected'):
             if type(ws[bkey]) is not bool:
                 raise ValueError(f'walking_skeleton_evidence.{bkey} must be bool')
+        if 'oracle_controls_passed' in ws and type(ws['oracle_controls_passed']) is not bool:
+            raise ValueError('walking_skeleton_evidence.oracle_controls_passed must be bool')
+        if 'unimplemented_works' in ws:
+            _string_list(ws['unimplemented_works'], 'skeleton.unimplemented_works', allow_empty=True)
         for hkey in ('l1_measurement_sha256', 'oracle_tree_sha256', 'plan_sha256'):
             if ws[hkey]:
                 hex_digest(ws[hkey], f'walking_skeleton_evidence.{hkey}')
@@ -853,8 +994,13 @@ def validate_ralplan_record(
         _clean_line(cr['model'], 'critic.model', 120)
         if hex_digest(cr['snapshot_sha256'], 'critic.snapshot_sha256') != snap:
             raise ValueError(f'iterations[{idx}].critic_review snapshot_sha256 mismatch')
-        if cr['verdict'] not in ('APPROVE', 'REJECT', 'SKIPPED_INFEASIBLE'):
+        if cr['verdict'] not in ('APPROVE', 'REJECT', 'SKIPPED_INFEASIBLE', 'SKIPPED_CHALLENGER_REVISE'):
             raise ValueError(f'invalid critic verdict: {cr["verdict"]!r}')
+        if cr['verdict'] == 'SKIPPED_CHALLENGER_REVISE':
+            if ch['verdict'] != 'REVISE':
+                raise ValueError('critic SKIPPED_CHALLENGER_REVISE requires challenger verdict REVISE')
+            if cr['p0_loopholes']:
+                raise ValueError('critic SKIPPED_CHALLENGER_REVISE cannot carry p0_loopholes')
         if not isinstance(cr['p0_loopholes'], list) or not isinstance(cr['p1_findings'], list):
             raise ValueError('critic p0_loopholes and p1_findings must be lists')
         for f_list, f_lbl in ((cr['p0_loopholes'], 'p0_loophole'), (cr['p1_findings'], 'p1_finding')):
@@ -874,7 +1020,11 @@ def validate_ralplan_record(
     last_snap = last['snapshot_sha256']
     bp = last['planner_blueprint']
     fe_report = last['feasibility_evidence']['report']
-    fe_eval = validate_feasibility_study(fe_report, min_reserve_permille=min_reserve_permille)
+    fe_eval = validate_feasibility_study(
+        fe_report,
+        min_reserve_permille=policy['min_reserve_permille'],
+        reserve_policy=policy,
+    )
     ws = last['walking_skeleton_evidence']
     ch = last['challenger_review']
     cr = last['critic_review']
@@ -915,14 +1065,25 @@ def validate_ralplan_record(
             'resolution': f'要求仕様・面積枠・電力枠を再交渉してください（{_opt_line(cx.get("measured_vs_limit"), 120)}）。',
         })
     for rv in fe_eval['reserve_violations']:
-        pct_actual = rv['reserve_permille'] // 10
-        pct_req = rv['required_permille'] // 10
+        pct_actual = _fmt_permille_pct(rv['reserve_permille'])
+        pct_req = _fmt_permille_pct(rv['required_permille'])
         hard_blockers.append({
             'code': f'BLK-RES-{rv["axis"][:16].upper()}',
             'scope': 'Budget',
             'category': 'Insufficient Budget Reserve',
-            'summary': f'物理バジェット軸 {rv["axis"]} の予備余白が {pct_actual}%（基準 {pct_req}% 未満）です。',
-            'resolution': 'ブロック配分の見直しまたは上位面積・電力上限の緩和により 15% 以上の余白を確保してください。',
+            'summary': f'物理バジェット軸 {rv["axis"]} の予備余白が {pct_actual}（基準 {pct_req} 未満）です。',
+            'resolution': f'ブロック配分の見直しまたは上位面積・電力上限の緩和により {pct_req} 以上の余白を確保してください。',
+        })
+    if policy['customized']:
+        waivable_risks.append({
+            'code': 'RSV-POLICY-CUSTOM',
+            'scope': 'Budget',
+            'category': 'Frozen Custom Reserve Policy',
+            'summary': (
+                f'governance/budget.yaml の凍結 reserve_policy を適用'
+                f'（基準 {_fmt_permille_pct(policy["min_reserve_permille"])}）: {policy["rationale"]}'
+            ),
+            'impact': '標準 15% 基準からの差分（固定シャトル枠・固定構造物等）を HG1 承認者が明示確認・受容する必要があります。',
         })
 
     # Cross-check governance/budget.yaml allocations vs total if provided
@@ -1154,6 +1315,8 @@ def validate_ralplan_record(
         'iterations_run': len(iters),
         'max_iterations': max_iters,
         'snapshot_sha256': last_snap,
+        'min_reserve_permille': policy['min_reserve_permille'],
+        'reserve_policy': policy,
         'feasibility': fe_eval,
         'pre_mortem_bindings': pre_mortem_bindings,
         'hard_blockers': hard_blockers,
@@ -1176,7 +1339,7 @@ def evaluate_pre_hg1_gate(
     expected_snapshot_sha256: str | None = None,
     prior_guards: dict[str, Any] | None = None,
     max_ambiguity_permille: int = 150,
-    min_reserve_permille: int = 150,
+    min_reserve_permille: int | None = None,
 ) -> dict[str, Any]:
     """Authoritative Pre-HG1 readiness gate combining Stage-1 Interview and Stage-2 Ralplan."""
     iv = evaluate_interview_ambiguity(intent_spec, max_ambiguity_permille=max_ambiguity_permille)

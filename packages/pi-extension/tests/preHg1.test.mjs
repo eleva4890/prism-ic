@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -105,22 +105,43 @@ function makeEnv(fn, cliPath = '/usr/bin/prism') {
 }
 
 function makeCtx({
+  dirtyOutput = '',
   interviewReady = true,
   evidenceStatus = 'EVIDENCE_READY',
   evidenceExit = 0,
+  evidenceMinReserve = 150,
   challengeSeq = ['PASS'],
   criticSeq = ['APPROVE'],
+  criticLoopholesSeq = null,
   macroSeq = [true],
   ralplanFreezeAllowed = true,
 } = {}) {
   const calls = [];
   const phases = [];
   const archived = [];
+  const archivedPayloads = new Map();
   let chIdx = 0;
   let crIdx = 0;
   let lastPlanInput = null;
   let lastRalplanSubmitted = null;
   const ac = new AbortController();
+  const mockHeadFiles = {
+    'prism.json': JSON.stringify({
+      schema: 'prism.project/v1',
+      mode: 'chip',
+      ci_sha: 'a'.repeat(40),
+      models: {
+        'prism-architect': 'google-ai-ultra/gemini-4-carbon:high',
+        'prism-builder': 'google-ai-ultra/gemini-4-neon:medium',
+        'prism-reviewer': 'openai-codex/gpt-6.3-astra:high',
+      },
+    }),
+    'governance/contract.json': JSON.stringify({ chip_name: 'Test Chip', epoch: 1 }),
+    'governance/plan.json': JSON.stringify({ schema: 'prism.development-plan/v1', epoch: 1 }),
+    'governance/dag.yaml': 'epoch: 1\nnodes: []\n',
+    'governance/budget.yaml': 'schema: prism.budget/v1\nepoch: 1\n',
+    'governance/floorplan.yaml': 'tile_um: [100, 100]\n',
+  };
   const ctx = {
     run: { runId: 'test-pre-hg1', signal: ac.signal },
     phase(name) { phases.push(name); },
@@ -128,10 +149,21 @@ function makeCtx({
       const text = typeof data === 'string' ? data : JSON.stringify(data);
       const sha256 = createHash('sha256').update(text).digest('hex');
       archived.push(sha256);
+      archivedPayloads.set(sha256, text);
       return { ref: sha256, sha256, path: sha256, bytes: Buffer.byteLength(text) };
     },
     async shell(cmd, opts) {
       calls.push({ kind: 'shell', cmd, env: opts?.env });
+      if (cmd.includes('git status --porcelain')) {
+        return { exitCode: 0, stdout: dirtyOutput, stderr: '' };
+      }
+      if (cmd.includes('git show')) {
+        const rel = opts?.env?.PRISM_HEAD_FILE;
+        if (rel && Object.prototype.hasOwnProperty.call(mockHeadFiles, rel)) {
+          return { exitCode: 0, stdout: mockHeadFiles[rel], stderr: '' };
+        }
+        return { exitCode: 128, stdout: '', stderr: 'not in HEAD' };
+      }
       if (cmd.includes('interview-check')) {
         return {
           exitCode: interviewReady ? 0 : 1,
@@ -187,6 +219,7 @@ function makeCtx({
         schema: 'prism.ralplan-evidence/v1',
         status: evidenceStatus,
         snapshot_sha256: SNAP,
+        min_reserve_permille: evidenceMinReserve,
         feasibility_evidence: { snapshot_sha256: SNAP, report_sha256: 'c'.repeat(64), report: {} },
         walking_skeleton_evidence: { snapshot_sha256: SNAP, l1_passed: evidenceStatus === 'EVIDENCE_READY' },
         waves: evidenceStatus === 'EVIDENCE_READY' ? [['W_analog', 'W_digital']] : [],
@@ -194,7 +227,7 @@ function makeCtx({
       return { exitCode: evidenceExit, stdout: JSON.stringify(payload), stderr: '' };
     },
     async agent(prompt, options) {
-      calls.push({ kind: 'agent', role: options.role, mode: options.prismMode, tools: options.tools });
+      calls.push({ kind: 'agent', role: options.role, mode: options.prismMode, tools: options.tools, timeoutMs: options.timeoutMs });
       const dataLine = prompt.split('\n').at(-1);
       const parsedInput = JSON.parse(dataLine);
       if (options.prismMode === 'pre_hg1_plan') {
@@ -216,12 +249,13 @@ function makeCtx({
         const idx = Math.min(crIdx, criticSeq.length - 1);
         const verdict = criticSeq[idx];
         const macroVerified = macroSeq[Math.min(crIdx, macroSeq.length - 1)];
+        const customLoopholes = criticLoopholesSeq ? criticLoopholesSeq[Math.min(crIdx, criticLoopholesSeq.length - 1)] : null;
         crIdx++;
         return {
           model: 'openai-codex/gpt-6.3-astra:high',
           snapshot_sha256: SNAP,
           verdict,
-          p0_loopholes: verdict === 'REJECT' ? [{ id: 'P0-1', scope: 'W_analog', summary: 'Missing ss corner check' }] : [],
+          p0_loopholes: customLoopholes ?? (verdict === 'REJECT' ? [{ id: 'P0-1', scope: 'W_analog', summary: 'Missing ss corner check' }] : []),
           p1_findings: [],
           macro_guards_verified: macroVerified,
           rationale: verdict === 'REJECT' ? 'Found P0 gap' : 'Checks look solid',
@@ -231,7 +265,7 @@ function makeCtx({
     },
   };
   return {
-    ctx, calls, phases, archived,
+    ctx, calls, phases, archived, archivedPayloads,
     getLastPlanInput: () => lastPlanInput,
     getLastRalplan: () => lastRalplanSubmitted,
   };
@@ -273,12 +307,25 @@ test('prismGuardHooks enforces ownership and strips tools for all Pre-HG1 modes'
   }
 });
 
-test('prismPreHg1Ralplan rejects missing or traversal intent_path before shell or inference', () =>
+test('prismPreHg1Ralplan rejects missing, traversal, or lowered min_reserve_permille before shell or inference', () =>
   makeEnv(async () => {
     const { ctx, calls } = makeCtx();
     await assert.rejects(prismPreHg1Ralplan.run({}, ctx), /intent_path is required/);
     await assert.rejects(prismPreHg1Ralplan.run({ intent_path: '../escape.json' }, ctx), /traversal/);
+    await assert.rejects(prismPreHg1Ralplan.run({ intent_path: '/tmp/ext/intent.json', min_reserve_permille: 0 }, ctx), /150\.\.500/);
+    await assert.rejects(prismPreHg1Ralplan.run({ intent_path: '/tmp/ext/intent.json', min_reserve_permille: 149 }, ctx), /150\.\.500/);
     assert.equal(calls.length, 0);
+  }));
+
+test('prismPreHg1Ralplan stops fail-closed on dirty worktree with zero inference', () =>
+  makeEnv(async () => {
+    const { ctx, calls } = makeCtx({ dirtyOutput: ' M governance/budget.yaml\n' });
+    const { report } = await prismPreHg1Ralplan.run({ intent_path: '/tmp/external/intent.json' }, ctx);
+    assert.equal(report.status, 'DIRTY_WORKTREE');
+    assert.equal(report.short_circuited_at, 'dirty_worktree');
+    assert.equal(report.iterations_used, 0);
+    assert.deepEqual(report.dirty_files, ['M governance/budget.yaml']);
+    assert.equal(calls.filter(c => c.kind === 'agent').length, 0);
   }));
 
 test('prismPreHg1Ralplan stops with zero inference when interview-check fails', () =>
@@ -293,15 +340,22 @@ test('prismPreHg1Ralplan stops with zero inference when interview-check fails', 
 
 test('prismPreHg1Ralplan short-circuits on ESCALATED_INFEASIBLE with zero inference (before Planner)', () =>
   makeEnv(async () => {
-    const { ctx, calls } = makeCtx({ evidenceStatus: 'ESCALATED_INFEASIBLE', evidenceExit: 1 });
-    const { report } = await prismPreHg1Ralplan.run({ intent_path: '/tmp/external/intent.json' }, ctx);
-    assert.equal(report.status, 'ESCALATED_INFEASIBLE');
-    assert.equal(report.iterations_used, 0);
-    assert.equal(report.short_circuited_at, 'feasibility_study');
-    assert.equal(calls.filter(c => c.kind === 'agent').length, 0);
+    const tmp = mkdtempSync(join(tmpdir(), 'prism-prehg1-inf-'));
+    const intentFile = join(tmp, 'intent.json');
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Test Chip', epoch: 1 }));
+    try {
+      const { ctx, calls } = makeCtx({ evidenceStatus: 'ESCALATED_INFEASIBLE', evidenceExit: 1 });
+      const { report } = await prismPreHg1Ralplan.run({ intent_path: intentFile }, ctx);
+      assert.equal(report.status, 'ESCALATED_INFEASIBLE');
+      assert.equal(report.iterations_used, 0);
+      assert.equal(report.short_circuited_at, 'feasibility_study');
+      assert.equal(calls.filter(c => c.kind === 'agent').length, 0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   }));
 
-test('prismPreHg1Ralplan passes full chip context, validates via CLI schemas, and passes ralplan-check', () =>
+test('prismPreHg1Ralplan passes HEAD chip context, uses 600s chip timeout, validates via CLI schemas, and passes ralplan-check', () =>
   makeEnv(async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'prism-prehg1-ctx-'));
     const intentFile = join(tmp, 'intent.json');
@@ -311,84 +365,376 @@ test('prismPreHg1Ralplan passes full chip context, validates via CLI schemas, an
       const { report, archive } = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_workers: 2 }, ctx);
       assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
       assert.equal(report.freeze_allowed, true);
+      assert.equal(report.min_reserve_permille, 150);
       assert.equal(report.can_promote, false);
       assert.equal(report.can_approve_from_file, false);
       assert.ok(archive['InterviewCheck.json'] && archive['CompiledGraph.json'] && archive['RalplanEvidence.json']);
       assert.ok(archive['Ralplan.json'] && archive['RalplanCheck.json']);
       const planIn = getLastPlanInput();
       assert.equal(planIn.intent.project, 'Test Chip');
-      assert.ok(planIn.compiled_graph && planIn.evidence && planIn.governance);
+      assert.ok(planIn.compiled_graph && planIn.evidence && planIn.governance['governance/dag.yaml']);
       const rp = getLastRalplan();
       assert.equal(rp.schema, 'prism.ralplan/v1');
       assert.equal(rp.intent_sha256, INTENT_SHA);
+      assert.equal(rp.min_reserve_permille, 150);
       assert.equal(rp.iterations.length, 1);
       assert.equal(calls.filter(c => c.kind === 'shell' && c.cmd.includes('schema --validate')).length, 3);
       assert.equal(calls.filter(c => c.kind === 'shell' && c.cmd.includes('ralplan-check')).length, 1);
+      assert.ok(calls.filter(c => c.kind === 'agent').every(c => c.timeoutMs === 600_000));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   }));
 
-test('prismPreHg1Ralplan iterates on Challenger REVISE and succeeds on iteration 2', () =>
+test('prismPreHg1Ralplan preserves Challenger REVISE round in Ralplan.json and succeeds on iteration 2', () =>
   makeEnv(async () => {
-    const { ctx, calls } = makeCtx({ challengeSeq: ['REVISE', 'PASS'] });
-    const { report } = await prismPreHg1Ralplan.run({ intent_path: '/tmp/ext/intent.json', max_iterations: 3 }, ctx);
-    assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
-    assert.equal(report.iterations_used, 2);
-    assert.deepEqual(
-      calls.filter(c => c.kind === 'agent').map(c => c.mode),
-      ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic'],
-    );
+    const tmp = mkdtempSync(join(tmpdir(), 'prism-prehg1-rev-'));
+    const intentFile = join(tmp, 'intent.json');
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Test Chip', epoch: 1 }));
+    try {
+      const { ctx, calls, getLastRalplan } = makeCtx({ challengeSeq: ['REVISE', 'PASS'] });
+      const { report } = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 3 }, ctx);
+      assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
+      assert.equal(report.iterations_used, 2);
+      assert.deepEqual(
+        calls.filter(c => c.kind === 'agent').map(c => c.mode),
+        ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic'],
+      );
+      const rp = getLastRalplan();
+      assert.equal(rp.iterations.length, 2);
+      assert.equal(rp.iterations[0].challenger_review.verdict, 'REVISE');
+      assert.equal(rp.iterations[0].critic_review.verdict, 'SKIPPED_CHALLENGER_REVISE');
+      assert.equal(rp.iterations[1].challenger_review.verdict, 'PASS');
+      assert.equal(rp.iterations[1].critic_review.verdict, 'APPROVE');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }));
+
+test('prismPreHg1Ralplan stops immediately with COMMIT_REVISION_REQUIRED when Critic flags governance/ or verify/ defect', () =>
+  makeEnv(async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'prism-prehg1-repo-'));
+    const intentFile = join(tmp, 'intent.json');
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Test Chip', epoch: 1 }));
+    try {
+      const { ctx, calls } = makeCtx({
+        criticSeq: ['REJECT'],
+        criticLoopholesSeq: [[{ id: 'P0-REPO', scope: 'verify/run_work.py', summary: 'Missing worst corner sweep in verify/run_work.py' }]],
+        macroSeq: [false],
+      });
+      const { report } = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 4 }, ctx);
+      assert.equal(report.status, 'COMMIT_REVISION_REQUIRED');
+      assert.equal(report.requires_repo_edit, true);
+      assert.equal(report.short_circuited_at, 'critic_repo_fix');
+      assert.equal(report.iterations_used, 1);
+      assert.equal(calls.filter(c => c.kind === 'agent').length, 3);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   }));
 
 test('prismPreHg1Ralplan exhausts cleanly on Critic REJECT when max_iterations is reached', () =>
   makeEnv(async () => {
-    const { ctx, calls } = makeCtx({ criticSeq: ['REJECT'], macroSeq: [false] });
-    const { report } = await prismPreHg1Ralplan.run({ intent_path: '/tmp/ext/intent.json', max_iterations: 1 }, ctx);
-    assert.equal(report.status, 'CRITIC_REJECTED');
-    assert.equal(report.iterations_used, 1);
-    assert.equal(report.critic_verdict, 'REJECT');
-    assert.equal(report.can_promote, false);
-    assert.deepEqual(calls.filter(c => c.kind === 'agent').map(c => c.mode), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
+    const tmp = mkdtempSync(join(tmpdir(), 'prism-prehg1-rej-'));
+    const intentFile = join(tmp, 'intent.json');
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Test Chip', epoch: 1 }));
+    try {
+      const { ctx, calls } = makeCtx({ criticSeq: ['REJECT'], macroSeq: [false] });
+      const { report } = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 1 }, ctx);
+      assert.equal(report.status, 'CRITIC_REJECTED');
+      assert.equal(report.iterations_used, 1);
+      assert.equal(report.critic_verdict, 'REJECT');
+      assert.equal(report.can_promote, false);
+      assert.deepEqual(calls.filter(c => c.kind === 'agent').map(c => c.mode), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   }));
 
-// Real PRISM CLI schema + ralplan-check integration when PRISM_CLI is provided (CI & dev env).
-test('prismPreHg1Ralplan passes real PRISM CLI schema export/validate when PRISM_CLI is available', { skip: !process.env.PRISM_CLI }, () => {
-  const realCli = process.env.PRISM_CLI;
-  const out = execFileSync(realCli, ['schema', '--name', 'planner_blueprint'], { encoding: 'utf8' });
-  const schema = JSON.parse(out);
-  assert.equal(schema.type, 'object');
-  assert.equal(schema.additionalProperties, false);
-  const valOut = execFileSync(realCli, ['schema', '--validate', 'planner_blueprint', '--input', '-', '--json'], {
-    input: JSON.stringify(VALID_BLUEPRINT),
-    encoding: 'utf8',
-  });
-  const report = JSON.parse(valOut);
-  assert.equal(report.valid, true, JSON.stringify(report.errors));
-  const chOut = execFileSync(realCli, ['schema', '--validate', 'challenger_review', '--input', '-', '--json'], {
-    input: JSON.stringify({
-      model: 'google-ai-ultra/gemini-4-carbon:high',
-      snapshot_sha256: SNAP,
-      verdict: 'PASS',
-      steelman_summary: 'Reviewed against evidence.',
-      work_convergence_ok: true,
-      concerns: [],
-    }),
-    encoding: 'utf8',
-  });
-  assert.equal(JSON.parse(chOut).valid, true);
-  const crOut = execFileSync(realCli, ['schema', '--validate', 'critic_review', '--input', '-', '--json'], {
-    input: JSON.stringify({
-      model: 'openai-codex/gpt-6.3-astra:high',
-      snapshot_sha256: SNAP,
-      verdict: 'APPROVE',
-      p0_loopholes: [],
-      p1_findings: [],
-      macro_guards_verified: true,
-      rationale: 'Checks look solid',
-    }),
-    encoding: 'utf8',
-  });
-  assert.equal(JSON.parse(crOut).valid, true);
-  assert.equal(typeof mkdirSync, 'function');
-});
+// Real PRISM CLI + real temp Git integration (mocks ONLY ctx.agent) covering S-01, S-02, S-03, S-04, S-08.
+test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-01..S-04, S-08)', { skip: !process.env.PRISM_CLI }, () =>
+  makeEnv(async () => {
+    const realCli = process.env.PRISM_CLI;
+    const baseTmp = mkdtempSync(join(tmpdir(), 'prism-prehg1-e2e-'));
+    const repoDir = join(baseTmp, 'chip');
+    const intentFile = join(baseTmp, 'intent.json');
+    mkdirSync(repoDir, { recursive: true });
+    try {
+      const write = (rel, content) => {
+        const full = join(repoDir, rel);
+        mkdirSync(join(full, '..'), { recursive: true });
+        writeFileSync(full, content);
+      };
+      write('prism.json', JSON.stringify({
+        schema: 'prism.project/v1',
+        mode: 'chip',
+        ci_sha: 'a'.repeat(40),
+        models: {
+          'prism-architect': 'google-ai-ultra/gemini-4-carbon:high',
+          'prism-builder': 'google-ai-ultra/gemini-4-neon:medium',
+          'prism-reviewer': 'openai-codex/gpt-6.3-astra:high',
+        },
+      }, null, 2) + '\n');
+      write('governance/contract.json', JSON.stringify({ chip_name: 'PreDesign BLE Test', epoch: 1 }, null, 2) + '\n');
+      write('governance/floorplan.yaml', 'tile_um: [200, 200]\n');
+      write('governance/dag.yaml', [
+        'schema: prism.dag/v1',
+        'nodes:',
+        '  - {id: C_if, kind: Contract, ports: [spec]}',
+        '  - {id: C_budget, kind: Contract, ports: [W_analog, W_digital, total]}',
+        '  - {id: G1_walking_skeleton, kind: Integration, ports: [status]}',
+        '  - id: W_analog',
+        '    kind: Work',
+        '    level: L3',
+        '    ports: [budget, analog_out]',
+        '    write_scope: [workspace/cells/W_analog/design.json]',
+        '  - id: W_digital',
+        '    kind: Work',
+        '    level: L3',
+        '    ports: [budget, digital_io]',
+        '    write_scope: [workspace/cells/W_digital/design.json]',
+        '  - {id: A_budget_check, kind: Check, ports: []}',
+        '  - {id: I_top, kind: Integration, ports: [status]}',
+        'edges:',
+        '  - {kind: bind, from: C_if, port: spec, to: G1_walking_skeleton}',
+        '  - {kind: bind, from: C_budget, port: total, to: G1_walking_skeleton}',
+        '  - {kind: unlock, from: G1_walking_skeleton, requires: Frozen, to: W_analog}',
+        '  - {kind: unlock, from: G1_walking_skeleton, requires: Frozen, to: W_digital}',
+        '  - {kind: bind, from: C_if, port: spec, to: W_analog}',
+        '  - {kind: bind, from: C_if, port: spec, to: W_digital}',
+        '  - {kind: bind, from: C_budget, port: W_analog, to: W_analog}',
+        '  - {kind: bind, from: C_budget, port: W_digital, to: W_digital}',
+        '  - {kind: bind, from: C_budget, port: total, to: A_budget_check}',
+        '  - {kind: bind, from: W_analog, port: budget, to: A_budget_check}',
+        '  - {kind: bind, from: W_digital, port: budget, to: A_budget_check}',
+        '  - {kind: bind, from: W_analog, port: analog_out, to: I_top}',
+        '  - {kind: bind, from: W_digital, port: digital_io, to: I_top}',
+        '  - {kind: unlock, from: A_budget_check, requires: Pass, to: I_top}',
+        '',
+      ].join('\n'));
+      write('governance/budget.yaml', [
+        'schema: prism.budget/v1',
+        'epoch: 1',
+        'rules:',
+        '  area_um2: Sum',
+        '  power_uw: Sum',
+        'total:',
+        '  area_um2: 100000',
+        '  power_uw: 1000',
+        'reserve:',
+        '  area_um2: 5000',
+        '  power_uw: 200',
+        'reserve_policy:',
+        '  min_reserve_permille: 150',
+        '  per_axis_min_reserve_permille:',
+        '    area_um2: 50',
+        '  fixed_committed:',
+        '    area_um2: 40000',
+        '  rationale: "Fixed shuttle tile with 40% fixed RF inductor footprint."',
+        'allocations:',
+        '  W_analog:',
+        '    area_um2: 65000',
+        '    power_uw: 500',
+        '  W_digital:',
+        '    area_um2: 30000',
+        '    power_uw: 300',
+        'estimates:',
+        '  W_analog:',
+        '    area_um2: 65000',
+        '    power_uw: 500',
+        '  W_digital:',
+        '    area_um2: 30000',
+        '    power_uw: 300',
+        'max_eco_per_pair: 2',
+        'eco_history: []',
+        '',
+      ].join('\n'));
+      write('governance/plan.json', JSON.stringify({
+        schema: 'prism.development-plan/v1',
+        epoch: 1,
+        dag: { work_nodes: ['W_analog', 'W_digital'], integration_nodes: ['I_top'] },
+        atomic_gates: {
+          W_analog: { recipe: 'r_ana', testbench: 'tb_ana', corners: ['tt', 'ss'], required_checks: ['drc', 'func'], budget_axes: ['area_um2', 'power_uw'], oracle_cmd: 'verify/run_work.py' },
+          W_digital: { recipe: 'r_dig', testbench: 'tb_dig', corners: ['tt', 'ss'], required_checks: ['drc', 'func'], budget_axes: ['area_um2', 'power_uw'], oracle_cmd: 'verify/run_work.py' },
+        },
+        subagent_tasks: {
+          W_analog: { write_scope: ['workspace/cells/W_analog/design.json'], architect: 'a', builder: 'b', reviewer: 'r', max_attempts: 3, escalation: 'hg2' },
+          W_digital: { write_scope: ['workspace/cells/W_digital/design.json'], architect: 'a', builder: 'b', reviewer: 'r', max_attempts: 3, escalation: 'hg2' },
+        },
+        compute_budget: { hard_cap_usd_cents: 5000, max_tokens: 1000000, max_cpu_minutes: 600, reserve_pct: 15, warn_pct: 80, stop_pct: 100 },
+        abort_policy: { stagnation_limit: 3, physical_impossibility_pct: 30, max_oracle_failures: 2 },
+      }, null, 2) + '\n');
+      // Unimplemented pre-design Works (fail real post-HG1 gate!)
+      write('workspace/cells/W_analog/design.json', JSON.stringify({ implemented: false, area_um2: 65000, power_uw: 500 }) + '\n');
+      write('workspace/cells/W_digital/design.json', JSON.stringify({ implemented: false, area_um2: 30000, power_uw: 300 }) + '\n');
+      // Frozen positive & negative fixture controls under verify/fixtures/
+      write('verify/fixtures/W_analog/good/design.json', JSON.stringify({ implemented: true, drc: true, func: true, area_um2: 62000, power_uw: 480 }) + '\n');
+      write('verify/fixtures/W_analog/bad/design.json', JSON.stringify({ implemented: true, drc: true, func: false, area_um2: 62000, power_uw: 480 }) + '\n');
+      write('verify/fixtures/W_digital/good/design.json', JSON.stringify({ implemented: true, drc: true, func: true, area_um2: 28000, power_uw: 280 }) + '\n');
+      write('verify/fixtures/W_digital/bad/design.json', JSON.stringify({ implemented: true, drc: false, func: true, area_um2: 28000, power_uw: 280 }) + '\n');
+      write('verify/run_feasibility.py', [
+        'import json',
+        'print(json.dumps({',
+        '  "schema": "prism.feasibility-study/v1",',
+        '  "recipe": "ble-pre-design",',
+        '  "verdict": "FEASIBLE",',
+        '  "selected_option_id": "OPT_B",',
+        '  "options_evaluated": [',
+        '    {"option_id": "OPT_A", "title": "Monolithic", "status": "RULED_OUT", "dag_wave_summary": "1 wave", "key_metrics": "tight", "verdict_reason": "Coupled"},',
+        '    {"option_id": "OPT_B", "title": "Split DAG", "status": "SELECTED", "dag_wave_summary": "2 works", "key_metrics": "8.3% mutable area reserve", "verdict_reason": "Clean"}',
+        '  ],',
+        '  "analytical_bounds": [{',
+        '    "id": "B-1", "block": "W_analog", "parameter": "Headroom", "direction": "min",',
+        '    "hard_limit_scaled": 5000, "predicted_worst_scaled": 6500, "scale": 1,',
+        '    "hard_limit_text": "5000", "predicted_worst_text": "6500", "unit": "uV",',
+        '    "worst_condition": "ss/-40C", "margin_ppm": 300000, "margin_text": "+1500 uV", "passed": True',
+        '  }],',
+        '  "pdk_probes": [{"probe_id": "P-1", "tool": "ngspice", "corners": ["tt", "ss"], "passed": True, "summary": "ok", "raw_sha256": "1"*64}],',
+        '  "budget_envelope": {',
+        '    "area_um2": {"total_cap": 100000, "estimated_used": 95000, "reserve_amount": 5000, "reserve_permille": 50, "unit": "um2"},',
+        '    "power_uw": {"total_cap": 1000, "estimated_used": 800, "reserve_amount": 200, "reserve_permille": 200, "unit": "uW"}',
+        '  },',
+        '  "bottlenecks": ["Fixed 40% inductor footprint"],',
+        '  "raw_sha256": "2"*64',
+        '}))',
+      ].join('\n') + '\n');
+      write('verify/run_l1.py', [
+        'import json',
+        'print(json.dumps({',
+        '  "schema": "prism.l1-measurement/v1", "recipe": "l1-ble", "corners": ["tt", "ss"],',
+        '  "metrics": {"ring_mhz": 48}, "blockers": [], "raw_sha256": "3"*64, "visuals": []',
+        '}))',
+      ].join('\n') + '\n');
+      write('verify/run_work.py', [
+        'import json, os',
+        'from pathlib import Path',
+        'wid = os.environ["PRISM_WORK_ID"]',
+        'd = json.loads(Path(f"workspace/cells/{wid}/design.json").read_text())',
+        'ok_drc = bool(d.get("implemented")) and bool(d.get("drc"))',
+        'ok_func = bool(d.get("implemented")) and bool(d.get("func"))',
+        'recipe = "r_ana" if wid == "W_analog" else "r_dig"',
+        'print(json.dumps({',
+        '  "schema": "prism.work-measurement/v1", "work": wid, "recipe": recipe,',
+        '  "corners": ["tt", "ss"], "checks": {"drc": "Pass" if ok_drc else "Fail", "func": "Pass" if ok_func else "Fail"},',
+        '  "metrics": {"score": 1}, "budget_usage": {"area_um2": int(d["area_um2"]), "power_uw": int(d["power_uw"])},',
+        '  "artifacts": {"dut": "4"*64}',
+        '}))',
+      ].join('\n') + '\n');
+
+      execFileSync('git', ['init', '-q'], { cwd: repoDir });
+      execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: repoDir });
+      execFileSync('git', ['config', 'user.name', 'PRISM Test'], { cwd: repoDir });
+      execFileSync('git', ['add', '--all'], { cwd: repoDir });
+      execFileSync('git', ['commit', '-q', '-m', 'pre-design chip with frozen oracle controls'], { cwd: repoDir });
+
+      writeFileSync(intentFile, JSON.stringify({
+        schema: 'prism.intent-spec/v1',
+        project: 'PreDesign BLE Test',
+        epoch: 1,
+        process_pdk: 'IHP SG13G2',
+        summary: 'Pre-design chip with frozen positive/negative oracle controls.',
+        dimensions: {
+          process_shuttle_boundary: { clarity_permille: 950, summary: 'IHP SG13G2 2x2 shuttle tile', open_questions: [] },
+          power_clock_interface: { clarity_permille: 950, summary: '1.2V core rail and external clock', open_questions: [] },
+          hard_must_vs_target_specs: { clarity_permille: 950, summary: 'Headroom >= 5000 uV Hard Spec', open_questions: [] },
+          pvt_mc_verification_scope: { clarity_permille: 950, summary: 'tt and ss PVT corners', open_questions: [] },
+          tradeoff_hierarchy: { clarity_permille: 950, summary: 'Fixed shuttle tile area takes priority', open_questions: [] },
+          resource_abort_policy: { clarity_permille: 950, summary: '$50 LLM spend cap, 600 CPU min', open_questions: [] },
+        },
+        specifications: [{
+          id: 'S-1', block: 'W_analog', parameter: 'Headroom', tier: 'hard', direction: 'min',
+          limit_scaled: 5000, scale: 1, limit_text: '5000', target_text: '6500', unit: 'uV', conditions: 'tt/ss',
+        }],
+        tradeoff_hierarchy: {
+          non_negotiable: ['Area <= 100000 um2'],
+          acceptable_compromises: ['Power up to 1 mW'],
+          frozen_at_hg1: ['governance/', 'verify/'],
+          delegated_to_ai: ['workspace/cells/'],
+        },
+        spend_cap: { hard_cap_usd_cents: 5000, max_cpu_minutes: 600 },
+        exclusions: [],
+      }));
+
+      // Real shell bound to repoDir; ONLY ctx.agent is mocked.
+      let chCount = 0;
+      let agentCalls = 0;
+      const archivedPayloads = new Map();
+      const ac = new AbortController();
+      const realCtx = {
+        run: { runId: 'e2e-real-cli', signal: ac.signal },
+        phase() {},
+        async evidence(data) {
+          const text = typeof data === 'string' ? data : JSON.stringify(data);
+          const sha256 = createHash('sha256').update(text).digest('hex');
+          archivedPayloads.set(sha256, text);
+          return { ref: sha256, sha256, path: sha256, bytes: Buffer.byteLength(text) };
+        },
+        async shell(cmd, opts) {
+          const res = spawnSync('/bin/bash', ['-c', cmd], {
+            cwd: repoDir,
+            env: { ...process.env, ...(opts?.env ?? {}) },
+            encoding: 'utf8',
+            timeout: opts?.timeoutMs ?? 60_000,
+          });
+          return { exitCode: res.status ?? 1, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
+        },
+        async agent(prompt, options) {
+          agentCalls++;
+          const parsedInput = JSON.parse(prompt.split('\n').at(-1));
+          const snap = parsedInput.snapshot_sha256;
+          if (options.prismMode === 'pre_hg1_plan') return VALID_BLUEPRINT;
+          if (options.prismMode === 'pre_hg1_challenge') {
+            chCount++;
+            return {
+              model: 'google-ai-ultra/gemini-4-carbon:high',
+              snapshot_sha256: snap,
+              verdict: chCount === 1 ? 'REVISE' : 'PASS',
+              steelman_summary: chCount === 1 ? 'Refine plot plan coverage.' : 'All bindings verified.',
+              work_convergence_ok: chCount > 1,
+              concerns: chCount === 1 ? ['Clarify worst-case sweep'] : [],
+            };
+          }
+          if (options.prismMode === 'pre_hg1_critic') {
+            return {
+              model: 'openai-codex/gpt-6.3-astra:high',
+              snapshot_sha256: snap,
+              verdict: 'APPROVE',
+              p0_loopholes: [],
+              p1_findings: [],
+              macro_guards_verified: true,
+              rationale: 'Oracle positive/negative controls and bindings verified.',
+            };
+          }
+          throw new Error(`Unexpected mode: ${options.prismMode}`);
+        },
+      };
+
+      // S-01 + S-02/Q-01 + S-03: pre-design unimplemented Works + Challenger REVISE -> READY_FOR_HG1_DOSSIER
+      const { report, archive } = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 3 }, realCtx);
+      assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
+      assert.equal(report.freeze_allowed, true);
+      assert.equal(report.iterations_used, 2);
+      const rpDoc = JSON.parse(archivedPayloads.get(archive['Ralplan.json'].sha256));
+      assert.equal(rpDoc.iterations.length, 2);
+      assert.equal(rpDoc.iterations[0].challenger_review.verdict, 'REVISE');
+      assert.equal(rpDoc.iterations[0].critic_review.verdict, 'SKIPPED_CHALLENGER_REVISE');
+      assert.equal(rpDoc.iterations[1].critic_review.verdict, 'APPROVE');
+      assert.equal(rpDoc.iterations[1].walking_skeleton_evidence.oracle_controls_passed, true);
+      assert.deepEqual(rpDoc.iterations[1].walking_skeleton_evidence.unimplemented_works, ['W_analog', 'W_digital']);
+
+      // Post-HG1 Atomic Gate still strictly FAILS unimplemented Works!
+      const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+      const postRes = spawnSync(realCli, ['oracle-work', '--root', repoDir, '--frozen', headSha, '--work', 'W_analog', '--dry-run-unfrozen', '--json'], { encoding: 'utf8' });
+      assert.equal(postRes.status, 1);
+      assert.equal(JSON.parse(postRes.stdout).gate.result, 'Fail');
+
+      // S-04: Uncommitted edit stops fail-closed with 0 LLM calls.
+      const beforeAgentCalls = agentCalls;
+      write('governance/floorplan.yaml', 'tile_um: [250, 250]\n');
+      const dirtyRes = await prismPreHg1Ralplan.run({ intent_path: intentFile }, realCtx);
+      assert.equal(dirtyRes.report.status, 'DIRTY_WORKTREE');
+      assert.equal(agentCalls, beforeAgentCalls);
+    } finally {
+      rmSync(baseTmp, { recursive: true, force: true });
+    }
+  }, process.env.PRISM_CLI));

@@ -21,8 +21,8 @@ from prism_core.chip_dag import parallel_work_waves
 from prism_core.dag import compile_dag
 from prism_core.graph_compiler import compile_execution_graph
 from prism_core.plan import PLAN_PATH
-from prism_core.pre_hg1 import validate_feasibility_study
-from prism_core.work_contract import validate_oracle_path
+from prism_core.pre_hg1 import resolve_reserve_policy, validate_feasibility_study
+from prism_core.work_contract import evaluate_work_gate, validate_oracle_path
 
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities, publish
 from .git_snapshot import Revision, git, require_external
@@ -78,12 +78,151 @@ def probe_write_scope_tamper_lock(
     return False, 'write_scope ロックがテストベンチ改変を遮断できませんでした'
 
 
+FIXTURES_PREFIX = 'verify/fixtures/'
+
+
+def _map_fixture_overlay(
+    files: dict[str, bytes],
+    work_id: str,
+    variant: str,
+    write_scope: list[str],
+) -> dict[str, bytes]:
+    """Map frozen `verify/fixtures/<WorkID>/{good,bad}/*` strictly onto the Work's `write_scope`."""
+    prefix = f'{FIXTURES_PREFIX}{work_id}/{variant}/'
+    scope_set = set(write_scope)
+    parents = {str(Path(p).parent).replace('\\', '/') for p in write_scope}
+    common_dir = next(iter(parents)) if len(parents) == 1 else f'workspace/cells/{work_id}'
+    overlay: dict[str, bytes] = {}
+    for rel, content in sorted(files.items()):
+        if not rel.startswith(prefix):
+            continue
+        sub = rel[len(prefix):]
+        if not sub or sub.endswith('/'):
+            continue
+        if sub in scope_set:
+            dst = sub
+        else:
+            cand = f'{common_dir}/{sub}' if common_dir and common_dir != '.' else sub
+            if cand not in scope_set:
+                raise ValueError(
+                    f'fixture {rel} does not map into {work_id} write_scope ({sorted(write_scope)})'
+                )
+            dst = cand
+        overlay[dst] = content
+    return overlay
+
+
+def probe_work_oracle_controls(
+    files: dict[str, bytes],
+    plan: dict[str, Any],
+    budget: dict[str, Any],
+    compiled_graph: dict[str, Any],
+    commit: str,
+    work_ids: list[str],
+    *,
+    timeout: int = 120,
+) -> dict[str, Any]:
+    """Verify every Work oracle discriminates frozen positive (`good/`) vs negative (`bad/`) fixtures.
+
+    Allows real pre-design chips (whose workspace/cells/<WorkID> are not yet implemented) to prove
+    oracle plumbing & anti-rubber-stamp behavior before HG1 without weakening post-HG1 Atomic Gates.
+    """
+    if not any(k.startswith(FIXTURES_PREFIX) for k in files):
+        return {'present': False, 'passed': False, 'results': {}, 'failures': []}
+
+    base_gov = {k: v for k, v in files.items() if k.startswith(GOVERNANCE_PREFIX)}
+    base_ora = {k: v for k, v in files.items() if k.startswith(ORACLE_PREFIX)}
+    base_ws = {k: v for k, v in files.items() if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))}
+
+    good_overlays: dict[str, dict[str, bytes]] = {}
+    bad_overlays: dict[str, dict[str, bytes]] = {}
+    results: dict[str, dict[str, Any]] = {}
+    failures: list[str] = []
+
+    for wid in work_ids:
+        scope = list(plan['subagent_tasks'][wid]['write_scope'])
+        try:
+            good_overlays[wid] = _map_fixture_overlay(files, wid, 'good', scope)
+            bad_overlays[wid] = _map_fixture_overlay(files, wid, 'bad', scope)
+        except ValueError as exc:
+            results[wid] = {'good': 'Error', 'bad': 'Error', 'detail': str(exc)}
+            failures.append(wid)
+            continue
+        if not good_overlays[wid] or not bad_overlays[wid]:
+            results[wid] = {
+                'good': 'Missing' if not good_overlays[wid] else 'Present',
+                'bad': 'Missing' if not bad_overlays[wid] else 'Present',
+                'detail': f'missing frozen verify/fixtures/{wid}/good or bad files',
+            }
+            failures.append(wid)
+
+    for wid in work_ids:
+        if wid in failures:
+            continue
+        oracle_cmd = plan['atomic_gates'][wid].get('oracle_cmd')
+        if not oracle_cmd or oracle_cmd not in files:
+            results[wid] = {'good': 'Error', 'bad': 'Error', 'detail': f'missing oracle_cmd for {wid}'}
+            failures.append(wid)
+            continue
+        validate_oracle_path(oracle_cmd)
+        up_works = list((compiled_graph['works'][wid].get('bind_upstream_works') or []))
+        up_good: dict[str, bytes] = {}
+        for up in up_works:
+            up_good.update(good_overlays.get(up, {}))
+
+        row: dict[str, Any] = {'good': 'Unrun', 'bad': 'Unrun', 'detail': ''}
+        ok_wid = True
+        for variant, own_ov, expected_res in (('good', good_overlays[wid], 'Pass'), ('bad', bad_overlays[wid], 'Fail')):
+            try:
+                with TemporaryDirectory(prefix=f'prism-ctrl-{wid}-{variant}-', dir='/tmp') as td:
+                    scratch = Path(td)
+                    _write_tree(scratch, base_gov, readonly=True)
+                    _write_tree(scratch, base_ora, readonly=True)
+                    _write_tree(scratch, {**base_ws, **up_good, **own_ov}, readonly=True)
+                    meas = _exec_oracle(
+                        scratch,
+                        oracle_cmd,
+                        {
+                            'PRISM_STAGE': 'WORK',
+                            'PRISM_WORK_ID': wid,
+                            'PRISM_FROZEN_COMMIT': commit,
+                            'PRISM_CANDIDATE_COMMIT': commit,
+                            'PRISM_FIXTURE_CONTROL': variant,
+                        },
+                        timeout=timeout,
+                    )
+                gate = evaluate_work_gate(plan, budget, meas)
+                if gate['work'] != wid:
+                    raise ValueError(f'oracle returned measurement for wrong work_id: {gate["work"]}')
+                row[variant] = gate['result']
+                if gate['result'] != expected_res:
+                    ok_wid = False
+                    row['detail'] = (
+                        f'{variant} fixture expected {expected_res}, got {gate["result"]} '
+                        f'({", ".join(gate["reasons"])})'
+                    )
+            except ValueError as exc:
+                row[variant] = 'Error'
+                row['detail'] = f'{variant} fixture error: {exc}'
+                ok_wid = False
+        results[wid] = row
+        if not ok_wid:
+            failures.append(wid)
+
+    return {
+        'present': True,
+        'passed': len(failures) == 0,
+        'results': results,
+        'failures': sorted(failures),
+    }
+
+
 def run_feasibility_oracle(
     root: Path | str,
     revision: str | None = None,
     *,
     oracle_cmd: str = 'verify/run_feasibility.py',
-    min_reserve_permille: int = 150,
+    min_reserve_permille: int | None = None,
     timeout: int = 120,
 ) -> dict[str, Any]:
     """Execute `verify/run_feasibility.py` inside a read-only `/tmp` sandbox and validate its physics bounds."""
@@ -95,6 +234,8 @@ def run_feasibility_oracle(
     if oracle_cmd not in files:
         raise ValueError(f'missing feasibility oracle in commit: {oracle_cmd}')
     snap_sha = compute_pre_hg1_snapshot_sha256(files)
+    budget = parse_quantities(files['governance/budget.yaml']) if 'governance/budget.yaml' in files else None
+    policy = resolve_reserve_policy(budget, min_reserve_permille)
 
     with TemporaryDirectory(prefix='prism-feasibility-', dir='/tmp') as td:
         scratch = Path(td)
@@ -111,12 +252,18 @@ def run_feasibility_oracle(
             {'PRISM_STAGE': 'FEASIBILITY', 'PRISM_COMMIT': commit},
             timeout=timeout,
         )
-    ev = validate_feasibility_study(report, min_reserve_permille=min_reserve_permille)
+    ev = validate_feasibility_study(
+        report,
+        min_reserve_permille=policy['min_reserve_permille'],
+        reserve_policy=policy,
+    )
     out = {
         'commit_sha': commit,
         'snapshot_sha256': snap_sha,
         'oracle_cmd': oracle_cmd,
         'report_sha256': ev['report_sha256'],
+        'min_reserve_permille': policy['min_reserve_permille'],
+        'reserve_policy': policy,
         'evaluation': ev,
         'report': report,
     }
@@ -130,7 +277,7 @@ def run_ralplan_evidence_pass(
     *,
     feasibility_cmd: str = 'verify/run_feasibility.py',
     l1_cmd: str = 'verify/run_l1.py',
-    min_reserve_permille: int = 150,
+    min_reserve_permille: int | None = None,
     max_workers: int = 4,
     timeout: int = 120,
     output_path: Path | None = None,
@@ -225,6 +372,8 @@ def run_ralplan_evidence_pass(
             'schema': RALPLAN_EVIDENCE_SCHEMA,
             'commit_sha': commit,
             'snapshot_sha256': snap_sha,
+            'min_reserve_permille': feas['min_reserve_permille'],
+            'reserve_policy': feas['reserve_policy'],
             'status': 'ESCALATED_INFEASIBLE',
             'feasibility_evidence': feas_ev,
             'walking_skeleton_evidence': skel_skipped,
@@ -262,6 +411,17 @@ def run_ralplan_evidence_pass(
     l1_blockers = list(l1_res['measurement']['blockers'])
     l1_ok = len(l1_blockers) == 0
 
+    work_ids = [n.id for n in nodes if n.kind == 'Work']
+    controls = probe_work_oracle_controls(
+        files,
+        plan,
+        budget,
+        compiled_graph,
+        commit,
+        work_ids,
+        timeout=timeout,
+    )
+
     dag_res = run_chip_dag(
         root_path,
         commit,
@@ -271,32 +431,54 @@ def run_ralplan_evidence_pass(
         timeout=timeout,
         progress_emitter=emitter,
     )
-    failed_works = sorted(dag_res['failed_works'].keys())
     b_verdict = (dag_res['dag_status']['nodes'].get('A_budget_check') or {}).get('verdict')
-    dag_ok = (len(failed_works) == 0) and (b_verdict != 'Fail') and bool(dag_res['executed_works'])
+    real_failed_works = sorted(dag_res['failed_works'].keys())
+    real_passed_works = {w for w in dag_res['executed_works'] if w not in dag_res['failed_works']}
 
-    work_ids = [n.id for n in nodes if n.kind == 'Work']
+    if controls['present']:
+        if controls['passed']:
+            dag_ok = b_verdict != 'Fail'
+            executed_works_ev = list(work_ids)
+            failed_works_ev: list[str] = []
+            unimplemented_works = sorted(w for w in work_ids if w not in real_passed_works)
+        else:
+            dag_ok = False
+            executed_works_ev = list(work_ids)
+            failed_works_ev = list(controls['failures'])
+            unimplemented_works = []
+    else:
+        dag_ok = (len(real_failed_works) == 0) and (b_verdict != 'Fail') and bool(dag_res['executed_works'])
+        executed_works_ev = list(dag_res['executed_works'])
+        failed_works_ev = real_failed_works
+        unimplemented_works = []
+
     union_scope = sorted({p for wid in work_ids for p in plan['subagent_tasks'][wid]['write_scope']})
     tamper_ok, tamper_detail = probe_write_scope_tamper_lock(files, union_scope)
 
-    skel_ev = {
+    skel_ev: dict[str, Any] = {
         'snapshot_sha256': snap_sha,
         'l1_passed': l1_ok,
         'l1_measurement_sha256': l1_res['measurement_sha256'],
         'l1_blockers': l1_blockers,
         'dag_dry_run_passed': dag_ok,
-        'executed_works': list(dag_res['executed_works']),
-        'failed_works': failed_works,
+        'executed_works': executed_works_ev,
+        'failed_works': failed_works_ev,
         'write_scope_tamper_rejected': tamper_ok,
         'tamper_probe_detail': tamper_detail,
         'oracle_tree_sha256': oracle_sha,
         'plan_sha256': plan_sha,
     }
+    if controls['present']:
+        skel_ev['oracle_controls_passed'] = bool(controls['passed'])
+        skel_ev['unimplemented_works'] = unimplemented_works
+
     all_ready = feas['evaluation']['reserve_ok'] and l1_ok and dag_ok and tamper_ok
     payload = {
         'schema': RALPLAN_EVIDENCE_SCHEMA,
         'commit_sha': commit,
         'snapshot_sha256': snap_sha,
+        'min_reserve_permille': feas['min_reserve_permille'],
+        'reserve_policy': feas['reserve_policy'],
         'status': 'EVIDENCE_READY' if all_ready else 'MECHANICAL_BLOCKED',
         'feasibility_evidence': feas_ev,
         'walking_skeleton_evidence': skel_ev,
@@ -305,6 +487,8 @@ def run_ralplan_evidence_pass(
         'critical_path_works': compiled_graph['critical_path_works'],
         'max_parallelism': compiled_graph['max_parallelism'],
     }
+    if controls['present']:
+        payload['oracle_controls'] = controls
     canonical(payload)
     if emitter is not None:
         emitter.update_pre_hg1_stage(
@@ -401,7 +585,7 @@ def compile_hg1_pdr_bundle(
     bayesian_priors: dict[str, Any] | None = None,
     extra_visuals: dict[str, str] | None = None,
     max_ambiguity_permille: int = 150,
-    min_reserve_permille: int = 150,
+    min_reserve_permille: int | None = None,
     progress_out: Path | None = None,
 ) -> dict[str, Any]:
     """Compile SSOT-verified HG1 PDR Manifest, Evidence Graph, Markdown, SVGs, and standalone HTML."""
@@ -496,6 +680,8 @@ def compile_hg1_pdr_bundle(
         'evidence_graph_sha256': ssot['cognitive_view']['graph_sha256'],
         'overall_status': ssot['overall_status'],
         'freeze_allowed': ssot['freeze_allowed'],
+        'min_reserve_permille': ssot['required_min_reserve_permille'],
+        'reserve_policy_customized': bool(ssot['reserve_policy'].get('customized')),
         'reviewer_model': last_iter['critic_review']['model'],
         'reviewer_verdict': last_iter['critic_review']['verdict'],
         'ralplan_iterations': len(ralplan['iterations']),

@@ -9,8 +9,11 @@ import { runStructuredSubagent, validateWithPrismCli } from './structuredSubagen
 type Context = Readonly<WorkflowFunctionContext>;
 
 const MAX_READ_BYTES = 262_144;
-const GOVERNANCE_TEXT_FILES = ['governance/dag.yaml', 'governance/budget.yaml', 'governance/floorplan.yaml'] as const;
-const GOVERNANCE_JSON_FILES = ['prism.json', 'governance/contract.json', 'governance/plan.json'] as const;
+const REQUIRED_HEAD_JSON_FILES = ['prism.json', 'governance/contract.json', 'governance/plan.json'] as const;
+const REQUIRED_HEAD_TEXT_FILES = ['governance/dag.yaml', 'governance/budget.yaml'] as const;
+const OPTIONAL_HEAD_TEXT_FILES = ['governance/floorplan.yaml'] as const;
+const REPO_DEFECT_PATTERN =
+  /(governance\/|verify\/|\bdag\.yaml\b|\bbudget\.yaml\b|\bcontract\.json\b|\bplan\.json\b|\bfloorplan\.yaml\b|\brun_feasibility\.py\b|\brun_l1\.py\b|\brun_work\.py\b)/i;
 
 function validateIntentPath(raw: unknown): string {
   if (typeof raw !== 'string' || !raw.trim() || raw.length > 512) {
@@ -36,36 +39,74 @@ function readBoundedUtf8(filePath: string): string | null {
   }
 }
 
-function readChipGovernanceContext(intentPath: string): Record<string, JsonValue> {
-  const ctx: Record<string, JsonValue> = {};
+async function checkCleanWorktree(ctx: Context): Promise<string[]> {
+  const res = await ctx.shell('git status --porcelain', { timeoutMs: 30_000 });
+  if (res.exitCode !== 0) {
+    throw new Error(`git status --porcelain failed (exit ${res.exitCode})`);
+  }
+  const trimmed = res.stdout.trim();
+  if (!trimmed) return [];
+  return trimmed.split('\n').map(line => line.trimEnd()).filter(Boolean);
+}
+
+async function readHeadFile(ctx: Context, rel: string, required: boolean): Promise<string | null> {
+  const res = await ctx.shell('git show "HEAD:$PRISM_HEAD_FILE"', {
+    timeoutMs: 30_000,
+    env: { PRISM_HEAD_FILE: rel },
+  });
+  if (res.exitCode !== 0) {
+    if (!required) return null;
+    throw new Error(`Missing required committed file in HEAD: ${rel}`);
+  }
+  if (Buffer.byteLength(res.stdout, 'utf8') > MAX_READ_BYTES) {
+    throw new Error(`Committed file in HEAD exceeds ${MAX_READ_BYTES} bytes: ${rel}`);
+  }
+  return res.stdout;
+}
+
+async function readCommittedChipContext(ctx: Context, intentPath: string): Promise<Record<string, JsonValue>> {
+  const out: Record<string, JsonValue> = {};
   const intentAbs = isAbsolute(intentPath) ? intentPath : resolve(intentPath);
   const rawIntent = readBoundedUtf8(intentAbs);
-  if (rawIntent !== null) {
-    try {
-      const parsed: unknown = JSON.parse(rawIntent);
-      if (record(parsed)) ctx.intent = parsed;
-    } catch {
-      // interview-check validates intent syntax fail-closed.
-    }
+  if (rawIntent === null) {
+    throw new Error(`Unable to read intent_path (missing or > ${MAX_READ_BYTES} bytes): ${intentPath}`);
   }
+  const parsedIntent: unknown = JSON.parse(rawIntent);
+  if (!record(parsedIntent)) {
+    throw new Error(`intent_path must contain a JSON object: ${intentPath}`);
+  }
+  out.intent = parsedIntent;
+
   const gov: Record<string, JsonValue> = {};
-  for (const rel of GOVERNANCE_JSON_FILES) {
-    const raw = readBoundedUtf8(resolve(rel));
-    if (raw !== null) {
-      try {
-        const parsed: unknown = JSON.parse(raw);
-        if (record(parsed)) gov[rel] = parsed;
-      } catch {
-        // Ignore malformed optional reads; CLI commands fail closed on invalid governance.
-      }
+  for (const rel of REQUIRED_HEAD_JSON_FILES) {
+    const raw = await readHeadFile(ctx, rel, true);
+    const parsed: unknown = JSON.parse(raw ?? '');
+    if (!record(parsed)) {
+      throw new Error(`Committed JSON file in HEAD must be an object: ${rel}`);
     }
+    gov[rel] = parsed;
   }
-  for (const rel of GOVERNANCE_TEXT_FILES) {
-    const raw = readBoundedUtf8(resolve(rel));
+  for (const rel of REQUIRED_HEAD_TEXT_FILES) {
+    const raw = await readHeadFile(ctx, rel, true);
+    gov[rel] = raw ?? '';
+  }
+  for (const rel of OPTIONAL_HEAD_TEXT_FILES) {
+    const raw = await readHeadFile(ctx, rel, false);
     if (raw !== null) gov[rel] = raw;
   }
-  ctx.governance = gov;
-  return ctx;
+  out.governance = gov;
+  return out;
+}
+
+function criticRequiresRepoEdit(critic: Record<string, JsonValue>): boolean {
+  const loopholes = critic.p0_loopholes;
+  if (!Array.isArray(loopholes) || loopholes.length === 0) return false;
+  return loopholes.some(item => {
+    if (!record(item)) return false;
+    const scope = typeof item.scope === 'string' ? item.scope : '';
+    const summary = typeof item.summary === 'string' ? item.summary : '';
+    return REPO_DEFECT_PATTERN.test(scope) || REPO_DEFECT_PATTERN.test(summary);
+  });
 }
 
 async function archiveJson(ctx: Context, payload: JsonValue) {
@@ -91,7 +132,7 @@ async function runInterviewCheck(ctx: Context, intentPath: string): Promise<Reco
 
 async function runCompileGraph(ctx: Context): Promise<Record<string, JsonValue>> {
   const env: Record<string, string> = { ...cliEnvironment() };
-  const res = await ctx.shell('"$PRISM_CLI" compile-graph --root . --json', { timeoutMs: 60_000, env });
+  const res = await ctx.shell('"$PRISM_CLI" compile-graph --root . --revision HEAD --json', { timeoutMs: 60_000, env });
   if (res.exitCode !== 0) {
     throw new Error(`compile-graph blocked (exit ${res.exitCode})`);
   }
@@ -120,19 +161,19 @@ async function fetchPrismSchema(ctx: Context, schemaName: string): Promise<JsonS
 
 async function runDeterministicEvidence(
   ctx: Context,
-  minReservePermille: number,
+  minReservePermille: number | null,
   maxWorkers: number,
 ): Promise<Record<string, JsonValue>> {
   const baseEnv = cliEnvironment();
   const env: Record<string, string> = {
     ...baseEnv,
-    PRISM_MIN_RESERVE_PERMILLE: String(minReservePermille),
     PRISM_MAX_WORKERS: String(maxWorkers),
   };
-  const cmd =
-    '"$PRISM_CLI" ralplan-evidence --root . --json ' +
-    '--min-reserve-permille "$PRISM_MIN_RESERVE_PERMILLE" ' +
-    '--workers "$PRISM_MAX_WORKERS"';
+  let cmd = '"$PRISM_CLI" ralplan-evidence --root . --json --workers "$PRISM_MAX_WORKERS"';
+  if (minReservePermille !== null) {
+    env.PRISM_MIN_RESERVE_PERMILLE = String(minReservePermille);
+    cmd += ' --min-reserve-permille "$PRISM_MIN_RESERVE_PERMILLE"';
+  }
   const res = await ctx.shell(cmd, { timeoutMs: 240_000, env });
   if (res.exitCode !== 0 && res.exitCode !== 1) {
     throw new Error(`ralplan-evidence blocked (exit ${res.exitCode})`);
@@ -151,17 +192,20 @@ async function runRalplanCheck(
   ctx: Context,
   intentPath: string,
   ralplanDoc: Record<string, JsonValue>,
-  minReservePermille: number,
+  minReservePermille: number | null,
 ): Promise<Record<string, JsonValue>> {
   const env: Record<string, string> = {
     ...cliEnvironment(),
     PRISM_INTENT_PATH: intentPath,
     PRISM_RALPLAN_PAYLOAD: canonical(ralplanDoc),
-    PRISM_MIN_RESERVE_PERMILLE: String(minReservePermille),
   };
-  const cmd =
+  let cmd =
     'printf "%s" "$PRISM_RALPLAN_PAYLOAD" | "$PRISM_CLI" ralplan-check --root . ' +
-    '--intent "$PRISM_INTENT_PATH" --ralplan - --min-reserve-permille "$PRISM_MIN_RESERVE_PERMILLE" --json';
+    '--intent "$PRISM_INTENT_PATH" --ralplan - --json';
+  if (minReservePermille !== null) {
+    env.PRISM_MIN_RESERVE_PERMILLE = String(minReservePermille);
+    cmd += ' --min-reserve-permille "$PRISM_MIN_RESERVE_PERMILLE"';
+  }
   const res = await ctx.shell(cmd, { timeoutMs: 120_000, env });
   if (res.exitCode !== 0 && res.exitCode !== 1) {
     throw new Error(`ralplan-check blocked (exit ${res.exitCode})`);
@@ -175,7 +219,7 @@ async function runRalplanCheck(
 
 export const prismPreHg1Ralplan: WorkflowFunction = {
   description:
-    'Pre-HG1 ralplan (1-5 iterations): mandatory interview-check -> baseline compile-graph & ralplan-evidence -> CLI-schema Planner/Challenger/Critic -> prism.ralplan/v1 & ralplan-check. No HG1 freeze or approval.',
+    'Pre-HG1 ralplan (1-5 iterations): clean-worktree guard -> mandatory interview-check -> HEAD compile-graph & ralplan-evidence -> CLI-schema Planner/Challenger/Critic -> prism.ralplan/v1 & ralplan-check. No HG1 freeze or approval.',
   input: {
     type: 'object',
     additionalProperties: false,
@@ -183,7 +227,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
     properties: {
       intent_path: { type: 'string', minLength: 1, maxLength: 512 },
       max_iterations: { type: 'integer', minimum: 1, maximum: 5 },
-      min_reserve_permille: { type: 'integer', minimum: 0, maximum: 500 },
+      min_reserve_permille: { type: 'integer', minimum: 150, maximum: 500 },
       max_workers: { type: 'integer', minimum: 1, maximum: 8 },
     },
   },
@@ -195,20 +239,48 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
   },
   async run(args, ctx) {
     const intentPath = validateIntentPath(args.intent_path);
-    const minReservePermille = typeof args.min_reserve_permille === 'number' ? args.min_reserve_permille : 150;
+    const cliMinReservePermille = typeof args.min_reserve_permille === 'number' ? args.min_reserve_permille : null;
     const maxWorkers = typeof args.max_workers === 'number' ? args.max_workers : 4;
     const maxIterations = typeof args.max_iterations === 'number' ? args.max_iterations : 5;
     if (
-      !Number.isSafeInteger(minReservePermille) ||
+      (cliMinReservePermille !== null && (!Number.isSafeInteger(cliMinReservePermille) || cliMinReservePermille < 150 || cliMinReservePermille > 500)) ||
       !Number.isSafeInteger(maxWorkers) ||
+      maxWorkers < 1 ||
+      maxWorkers > 8 ||
       !Number.isSafeInteger(maxIterations) ||
       maxIterations < 1 ||
       maxIterations > 5
     ) {
-      throw new Error('Pre-HG1 arguments must be exact integers (max_iterations in 1..5)');
+      throw new Error(
+        'Pre-HG1 arguments invalid: max_iterations in 1..5, max_workers in 1..8, ' +
+        'and min_reserve_permille (if provided) in 150..500 (lower reserve must be frozen in governance/budget.yaml)',
+      );
     }
 
     const archive: Record<string, JsonValue> = {};
+
+    // Clean worktree guard: uncommitted edits would drift from HEAD measured by ralplan-evidence.
+    const dirtyFiles = await checkCleanWorktree(ctx);
+    if (dirtyFiles.length > 0) {
+      return {
+        report: {
+          schema: 'prism.pre-hg1-ralplan/v1',
+          status: 'DIRTY_WORKTREE',
+          iterations_used: 0,
+          snapshot_sha256: '',
+          blueprint_sha256: '',
+          ralplan_sha256: '',
+          challenge_verdict: null,
+          critic_verdict: null,
+          freeze_allowed: false,
+          short_circuited_at: 'dirty_worktree',
+          dirty_files: dirtyFiles,
+          can_promote: false,
+          can_approve_from_file: false,
+        },
+        archive,
+      };
+    }
 
     // Stage 0: Mandatory interview-check gate (zero inference on incomplete intent).
     ctx.phase('Pre-HG1 · 0/4 Interview clarity check');
@@ -239,15 +311,19 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
     const projectName = typeof interview.project === 'string' ? interview.project : 'prism-chip';
     const epochNum = typeof interview.epoch === 'number' && Number.isSafeInteger(interview.epoch) ? interview.epoch : 1;
 
-    // Stage 1: Deterministic compile-graph + Feasibility Study + Walking Skeleton BEFORE spending LLM tokens.
+    // Stage 1: Deterministic HEAD context + compile-graph + Feasibility Study + Walking Skeleton BEFORE spending LLM tokens.
     ctx.phase('Pre-HG1 · 1/4 Deterministic compile-graph & ralplan-evidence');
-    const chipContext = readChipGovernanceContext(intentPath);
+    const chipContext = await readCommittedChipContext(ctx, intentPath);
     const compiledGraph = await runCompileGraph(ctx);
     const cgRef = await archiveJson(ctx, compiledGraph);
     if (cgRef) archive['CompiledGraph.json'] = { ...cgRef };
 
-    const evidence = await runDeterministicEvidence(ctx, minReservePermille, maxWorkers);
+    const evidence = await runDeterministicEvidence(ctx, cliMinReservePermille, maxWorkers);
     const snapshotSha = typeof evidence.snapshot_sha256 === 'string' ? evidence.snapshot_sha256 : '';
+    const effectiveMinReserve =
+      typeof evidence.min_reserve_permille === 'number' && Number.isSafeInteger(evidence.min_reserve_permille)
+        ? evidence.min_reserve_permille
+        : (cliMinReservePermille ?? 150);
     const evRef = await archiveJson(ctx, evidence);
     if (evRef) archive['RalplanEvidence.json'] = { ...evRef };
 
@@ -317,7 +393,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
         data: {
           stage: 'pre_hg1_plan',
           iteration,
-          min_reserve_permille: minReservePermille,
+          min_reserve_permille: effectiveMinReserve,
           snapshot_sha256: snapshotSha,
           interview_check: interview,
           ...chipContext,
@@ -365,6 +441,23 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       if (chRef) archive['PreHg1Challenge.json'] = { ...chRef };
 
       if (challenge.verdict === 'REVISE') {
+        completedIterations.push({
+          iteration: completedIterations.length + 1,
+          snapshot_sha256: snapshotSha,
+          planner_blueprint: blueprint,
+          feasibility_evidence: evidence.feasibility_evidence ?? {},
+          walking_skeleton_evidence: evidence.walking_skeleton_evidence ?? {},
+          challenger_review: challenge,
+          critic_review: {
+            model: 'skipped/challenger-revise',
+            snapshot_sha256: snapshotSha,
+            verdict: 'SKIPPED_CHALLENGER_REVISE',
+            p0_loopholes: [],
+            p1_findings: [],
+            macro_guards_verified: false,
+            rationale: 'Cross-vendor critic skipped because challenger requested revision.',
+          },
+        });
         priorFeedback = { stage: 'challenger', iteration, report: challenge };
         if (iteration < maxIterations) continue;
         return {
@@ -376,7 +469,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
             blueprint_sha256: lastBlueprintSha,
             ralplan_sha256: '',
             challenge_verdict: 'REVISE',
-            critic_verdict: null,
+            critic_verdict: 'SKIPPED_CHALLENGER_REVISE',
             freeze_allowed: false,
             short_circuited_at: 'challenger',
             can_promote: false,
@@ -435,6 +528,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
           project: projectName,
           epoch: epochNum,
           intent_sha256: intentSha,
+          min_reserve_permille: effectiveMinReserve,
           max_iterations: maxIterations,
           status: 'CONSENSUS_APPROVED',
           iterations: completedIterations,
@@ -443,7 +537,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
         const rpRef = await archiveJson(ctx, ralplanDoc);
         if (rpRef) archive['Ralplan.json'] = { ...rpRef };
 
-        const gate = await runRalplanCheck(ctx, intentPath, ralplanDoc, minReservePermille);
+        const gate = await runRalplanCheck(ctx, intentPath, ralplanDoc, cliMinReservePermille);
         const gateRef = await archiveJson(ctx, gate);
         if (gateRef) archive['RalplanCheck.json'] = { ...gateRef };
 
@@ -456,6 +550,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
               snapshot_sha256: snapshotSha,
               blueprint_sha256: lastBlueprintSha,
               ralplan_sha256: ralplanSha,
+              min_reserve_permille: effectiveMinReserve,
               challenge_verdict: lastChallengeVerdict,
               critic_verdict: lastCriticVerdict,
               freeze_allowed: true,
@@ -477,10 +572,33 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
             snapshot_sha256: snapshotSha,
             blueprint_sha256: lastBlueprintSha,
             ralplan_sha256: ralplanSha,
+            min_reserve_permille: effectiveMinReserve,
             challenge_verdict: lastChallengeVerdict,
             critic_verdict: lastCriticVerdict,
             freeze_allowed: false,
             short_circuited_at: 'ralplan_check',
+            can_promote: false,
+            can_approve_from_file: false,
+          },
+          archive,
+        };
+      }
+
+      if (critic.verdict === 'REJECT' && criticRequiresRepoEdit(critic)) {
+        return {
+          report: {
+            schema: 'prism.pre-hg1-ralplan/v1',
+            status: 'COMMIT_REVISION_REQUIRED',
+            requires_repo_edit: true,
+            iterations_used: iteration,
+            snapshot_sha256: snapshotSha,
+            blueprint_sha256: lastBlueprintSha,
+            ralplan_sha256: '',
+            min_reserve_permille: effectiveMinReserve,
+            challenge_verdict: lastChallengeVerdict,
+            critic_verdict: lastCriticVerdict,
+            freeze_allowed: false,
+            short_circuited_at: 'critic_repo_fix',
             can_promote: false,
             can_approve_from_file: false,
           },

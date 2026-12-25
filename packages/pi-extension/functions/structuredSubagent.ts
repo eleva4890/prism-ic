@@ -240,8 +240,8 @@ export async function runStructuredSubagent(
 
   const canonicalFacts = canonical(spec.data);
   const factsSha256 = sha256Hex(canonicalFacts);
-  const undine = process.env.PRISM_MODE === 'undine';
-  const timeoutMs = spec.timeoutMs ?? (undine ? 600_000 : 120_000);
+  const longReasoningMode = process.env.PRISM_MODE === 'undine' || process.env.PRISM_MODE === 'chip';
+  const timeoutMs = spec.timeoutMs ?? (longReasoningMode ? 600_000 : 120_000);
   const history: StructuredAttemptRecord[] = [];
   let repairBanner = '';
 

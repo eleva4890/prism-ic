@@ -19,7 +19,7 @@ This guide is for users opening PRISM through a **host coding agent** (such as *
 
 PRISM Core is **chip- and PDK-agnostic**. Never add chip-specific PDKs or testbenches to the `prism` engine repository:
 
-1. **Derive a chip repository** from `prism-chip-template` (`feat/v1-generic-template`) on a native Linux filesystem.
+1. **Derive a chip repository** from `prism-chip-template-public` on a native Linux filesystem.
 2. **Pre-HG1 Setup**: Define `governance/{dag.yaml, contract.json, budget.yaml, floorplan.yaml, plan.json}` (including `compute_budget`, `abort_policy`, and per-Work `oracle_cmd`), connect your PDK/EDA toolchain in `verify/run_l1.py` and `verify/run_work.py`, and configure cross-vendor models in `prism.json`.
 3. **HG1 Review & Freeze**: Generate the deterministic `HG1_DOSSIER.md` and Canonical JSON `hg1_manifest.json`. Approve via chat-delegated `trustful` (`prism hg1-trustful --decision Approve --confirm-subject <subject_sha256>`) or hardware `Strict` (`prism hg1-yubikey`), then merge to freeze `governance/` and `verify/`.
 4. **Micro & Meso Loops**: Builders edit **only** `workspace/cells/<WorkID>/`. PRISM extracts `verify/` read-only from the HG1-frozen commit to evaluate Atomic Gates and Level 1 physical budget ECOs (any edit to `verify/` or `governance/` is rejected fail-closed).
@@ -91,7 +91,7 @@ Floating router aliases (`openrouter/auto`, `-latest`, etc.) and unrecognized br
 ## Step 3: Sync, Verify, and Open the Dashboard
 
 For the **recommended generic `prism-chip-template` path** (`mode: "chip"`):
-1. Clone `https://github.com/eleva4890/prism-chip-template.git` into `$CHIP`.
+1. Clone `https://github.com/eleva4890/prism-chip-template-public.git` into `$CHIP`.
 2. Edit `prism.json` with your authenticated cross-vendor `models` (from `pi --offline --list-models`) and your pinned 40-char `PRISM_CI_SHA`.
 3. Run `"$PRISM_CLI" sync --root "$CHIP"` to generate `.pi/pi-extensible-workflows/settings.json` (`modelAliases`), 5 `workflows/*.js`, and pinned `.github/workflows/prism-ci.yml`.
 4. Verify with `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode chip --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json`, then commit the baseline.

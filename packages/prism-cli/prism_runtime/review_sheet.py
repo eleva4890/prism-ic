@@ -539,7 +539,7 @@ def evaluate_hg1_ssot(
     compiled_graph: dict | None = None,
     collapse_ai_first: bool = True,
     max_ambiguity_permille: int = 150,
-    min_reserve_permille: int = 150,
+    min_reserve_permille: int | None = None,
 ) -> dict:
     """Deterministic Single Source of Truth (SSOT) Evaluator for HG1 PDR Freeze & Exploration Authorization.
 
@@ -585,6 +585,8 @@ def evaluate_hg1_ssot(
         'bottlenecks': view['boundary_cliffs']['bottlenecks'],
         'budget_envelope': view['boundary_cliffs']['budget_envelope'],
         'min_axis_reserve_permille': meta['min_axis_reserve_permille'],
+        'required_min_reserve_permille': meta.get('required_min_reserve_permille', 150),
+        'reserve_policy': meta.get('reserve_policy') or {'min_reserve_permille': 150, 'customized': False, 'rationale': ''},
         'interview_clarity_permille': meta['interview_clarity_permille'],
         'ralplan_iterations': meta['ralplan_iterations'],
         'alternatives': view['compare']['alternatives'],
@@ -633,6 +635,13 @@ def hg1_pdr_review_md(
     baseline_lbl = f'Rev. {ep} (Initial Kickoff)' if not eco else f'Rev. {ep} (ECO Re-Freeze)'
     bud = ssot['budget']
     min_res_pct = ssot['min_axis_reserve_permille'] / 10.0
+    req_res_pct = ssot.get('required_min_reserve_permille', 150) / 10.0
+    rp_pol = ssot.get('reserve_policy') or {}
+    res_policy_note = (
+        f'基準 `>= {req_res_pct:.1f}%`（凍結 `budget.yaml` policy: {_cell_safe(rp_pol.get("rationale", ""))}）'
+        if rp_pol.get('customized')
+        else f'基準 `>= {req_res_pct:.1f}%`（配線寄生・レイアウト膨張に対する安全余白）'
+    )
 
     status_banner = {
         'EXPLORATION_BLOCKED': f'🔴 **EXPLORATION BLOCKED**（{ssot["headline_reason"]}）',
@@ -688,7 +697,7 @@ def hg1_pdr_review_md(
         f'| **Hard Blocker（免除不可）** | **`{len(ssot["hard_blockers"])} 件`** | 物理不成立・予備枠不足・テスト保護失敗・独立監査差し戻し |',
         f'| **Pending Readiness Check（免除不可）** | **`{len(ssot["pending_checks"])} 件`** | ツール未貫通・抜け穴対策未バインド・仕様曖昧度残存 |',
         f'| **Accepted Boundary / Exclusion** | **`{len(ssot["waivable_risks"])} 件`** | 着工時に人間が明示受容するモデル化境界・対象外条件 |',
-        f'| **物理バジェット最小予備余白** | **`{min_res_pct:.1f}%`** | 基準 `>= 15.0%`（配線寄生・レイアウト膨張に対する安全余白） |',
+        f'| **物理バジェット最小予備余白** | **`{min_res_pct:.1f}%`** | {res_policy_note} |',
         f'| **投入許可する最大探索予算** | LLM **`{_usd(bud["hard_cap_usd_cents"])}`** · **`{bud["remaining_cpu_h"]:.1f} CPU-h`** | 消化 `{bud["warn_pct"]}%` 警告 ／ `{bud["stop_pct"]}%` 自動強制停止 |',
         f'| **Approve Spec Freeze 可否** | **{"🟢 選択可能" if ssot["freeze_allowed"] else "🔴 選択不可（Unavailable）"}** | {_cell_safe(ssot["allowed_actions"]["APPROVE_SPEC_FREEZE"]["reason"])} |',
         '',
@@ -1660,7 +1669,13 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
         scope_val = 'Ready & Locked' if (blk_cnt == 0 and pnd_cnt == 0) else f'Blocked ({blk_cnt + pnd_cnt})'
         scope_tone = 'ok' if (blk_cnt == 0 and pnd_cnt == 0) else ('bad' if blk_cnt > 0 else 'warn')
         res_pct = ssot.get('min_axis_reserve_permille', 0) / 10.0
-        res_tone = 'ok' if res_pct >= 15.0 else 'bad'
+        req_res_pct = ssot.get('required_min_reserve_permille', 150) / 10.0
+        res_tone = 'ok' if res_pct >= req_res_pct else 'bad'
+        res_sub = (
+            f'Frozen policy >= {req_res_pct:.1f}% (budget.yaml)'
+            if (ssot.get('reserve_policy') or {}).get('customized')
+            else f'Minimum {req_res_pct:.1f}% headroom rule'
+        )
         cap_cents = bud.get('hard_cap_usd_cents', bud['remaining_usd_cents'])
 
         chips = []
@@ -1683,7 +1698,7 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
             '<div class="kpi-grid">'
             f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
             f'<div class="kpi {scope_tone}"><small>Flow &amp; Testbench Locks</small><b>{_esc(scope_val)}</b><span>Hard Blocker: {blk_cnt} / Pending: {pnd_cnt}</span></div>'
-            f'<div class="kpi {res_tone}"><small>Physical Budget Reserve</small><b>{res_pct:.1f}%</b><span>Minimum 15.0% headroom rule</span></div>'
+            f'<div class="kpi {res_tone}"><small>Physical Budget Reserve</small><b>{res_pct:.1f}%</b><span>{_esc(res_sub)}</span></div>'
             f'<div class="kpi ok"><small>Max Exploration Spend Cap</small><b>{_usd(cap_cents)}</b><span>{bud["remaining_cpu_h"]:.1f} CPU-h · Auto-stop @ {bud.get("stop_pct", 100)}%</span></div>'
             '</div>'
             f'<div class="hero-actions"><span class="act-lbl">Available Decisions:</span>{"".join(chips)}</div>'

@@ -22,6 +22,16 @@ from prism_runtime.dashboard_view import project as project_dashboard
 from prism_runtime.pre_hg1_runner import compile_hg1_pdr_bundle, run_ralplan_evidence_pass
 
 
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ['git', '-c', 'user.name=PRISM Test', '-c', 'user.email=test@example.invalid', *args],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
 def _sample_intent(epoch: int = 1) -> dict:
     doc = {
         'schema': 'prism.intent-spec/v1',
@@ -860,6 +870,184 @@ class PreHg1Tests(unittest.TestCase):
         bad['states'] = {'skeleton': 'Valid', 'hg1': 'EXPLORATION_BLOCKED', 'freeze': 'frozen'}
         with self.assertRaises(ValueError):
             project_dashboard('undine', bad)
+
+    def test_s01_pre_design_unimplemented_works_verified_by_frozen_controls(self):
+        with TemporaryDirectory(prefix='prism-s01-ctrl-', dir='/tmp') as td:
+            root = Path(td)
+            chip = root / 'chip'
+            _init_chip_repo(chip)
+            # Replace stub run_work.py with realistic oracle that fails unimplemented Works
+            (chip / 'verify/run_work.py').write_text(
+                '\n'.join([
+                    'from hashlib import sha256',
+                    'import json, os',
+                    'from pathlib import Path',
+                    'wid = os.environ["PRISM_WORK_ID"]',
+                    'd = json.loads(Path(f"workspace/cells/{wid}/design.json").read_text())',
+                    'dut_sha = sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()',
+                    'ok = bool(d.get("implemented")) and bool(d.get("functional_pass")) and bool(d.get("drc_clean"))',
+                    'st = "Pass" if ok else "Fail"',
+                    'checks = {"headroom": st, "drc": st, "lvs": st} if wid == "W_analog" else {"functional": st, "drc": st, "lvs": st}',
+                    'recipe = "chip-analog-l3/v1" if wid == "W_analog" else "chip-digital-l3/v1"',
+                    'print(json.dumps({',
+                    '  "schema": "prism.work-measurement/v1", "work": wid, "recipe": recipe,',
+                    '  "corners": ["tt", "ss", "ff"], "checks": checks,',
+                    '  "metrics": {"area_um2": int(d["area_um2"])},',
+                    '  "budget_usage": {"area_um2": int(d["area_um2"]), "idd_ua": int(d["idd_ua"])},',
+                    '  "artifacts": {"dut_netlist": dut_sha}',
+                    '}, sort_keys=True))',
+                ]) + '\n',
+                encoding='utf-8',
+            )
+            # Make both real Works unimplemented -> fails real post-HG1 gate!
+            for wid in ('W_analog', 'W_digital'):
+                p = chip / f'workspace/cells/{wid}/design.json'
+                d = json.loads(p.read_text(encoding='utf-8'))
+                d['implemented'] = False
+                d['drc_clean'] = False
+                d['functional_pass'] = False
+                p.write_text(json.dumps(d, indent=2) + '\n', encoding='utf-8')
+            _git(chip, 'add', '--all')
+            _git(chip, 'commit', '-q', '-m', 'unimplemented pre-design works without controls')
+
+            # Without verify/fixtures/, unimplemented Works stay MECHANICAL_BLOCKED (R-06 intact)
+            ev_no_ctrl = run_ralplan_evidence_pass(chip)
+            self.assertEqual(ev_no_ctrl['status'], 'MECHANICAL_BLOCKED')
+
+            # Add frozen positive (good) and negative (bad) fixture controls under verify/fixtures/
+            for wid, area, idd in (('W_analog', 18000, 20), ('W_digital', 16000, 12)):
+                good_dir = chip / f'verify/fixtures/{wid}/good'
+                bad_dir = chip / f'verify/fixtures/{wid}/bad'
+                good_dir.mkdir(parents=True, exist_ok=True)
+                bad_dir.mkdir(parents=True, exist_ok=True)
+                (good_dir / 'design.json').write_text(
+                    json.dumps({'implemented': True, 'area_um2': area, 'idd_ua': idd, 'drc_clean': True, 'functional_pass': True}),
+                    encoding='utf-8',
+                )
+                (bad_dir / 'design.json').write_text(
+                    json.dumps({'implemented': True, 'area_um2': area, 'idd_ua': idd, 'drc_clean': True, 'functional_pass': False}),
+                    encoding='utf-8',
+                )
+            _git(chip, 'add', '--all')
+            _git(chip, 'commit', '-q', '-m', 'add frozen positive and negative oracle controls')
+
+            ev_ctrl = run_ralplan_evidence_pass(chip)
+            self.assertEqual(ev_ctrl['status'], 'EVIDENCE_READY')
+            ws = ev_ctrl['walking_skeleton_evidence']
+            self.assertTrue(ws['dag_dry_run_passed'])
+            self.assertTrue(ws['oracle_controls_passed'])
+            self.assertEqual(ws['unimplemented_works'], ['W_analog', 'W_digital'])
+
+            # Real post-HG1 Atomic Gate still strictly FAILS unimplemented Work!
+            head_sha = _git(chip, 'rev-parse', 'HEAD')
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc_post = main(['oracle-work', '--root', str(chip), '--frozen', head_sha, '--work', 'W_analog', '--dry-run-unfrozen', '--json'])
+            self.assertEqual(rc_post, 1)
+            self.assertEqual(json.loads(buf.getvalue())['gate']['result'], 'Fail')
+
+            # If a bad fixture passes (rubber-stamp oracle), Pre-HG1 fails closed!
+            bad_p = chip / 'verify/fixtures/W_digital/bad/design.json'
+            bad_d = json.loads(bad_p.read_text(encoding='utf-8'))
+            bad_d['functional_pass'] = True
+            bad_p.write_text(json.dumps(bad_d), encoding='utf-8')
+            _git(chip, 'add', '--all')
+            _git(chip, 'commit', '-q', '-m', 'rubber stamp bad fixture')
+            ev_bad_ctrl = run_ralplan_evidence_pass(chip)
+            self.assertEqual(ev_bad_ctrl['status'], 'MECHANICAL_BLOCKED')
+            self.assertFalse(ev_bad_ctrl['walking_skeleton_evidence']['oracle_controls_passed'])
+
+    def test_s02_q01_reserve_policy_cannot_lower_via_cli_but_honors_frozen_budget_policy(self):
+        with TemporaryDirectory(prefix='prism-s02-res-', dir='/tmp') as td:
+            root = Path(td)
+            chip = root / 'chip'
+            _init_chip_repo(chip)
+            # CLI attempt to lower below 150 must fail closed (exit 2)
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc_low = main(['ralplan-evidence', '--root', str(chip), '--min-reserve-permille', '0', '--json'])
+            self.assertEqual(rc_low, 2)
+            self.assertIn('cannot be lowered below 150', json.loads(buf.getvalue())['error'])
+
+            # Frozen reserve_policy in budget.yaml with fixed_committed + per_axis_min + rationale
+            bud_p = chip / 'governance/budget.yaml'
+            bud_text = bud_p.read_text(encoding='utf-8')
+            bud_text += (
+                '\nreserve_policy:\n'
+                '  min_reserve_permille: 150\n'
+                '  per_axis_min_reserve_permille:\n'
+                '    area_um2: 50\n'
+                '  fixed_committed:\n'
+                '    area_um2: 10000\n'
+                '  rationale: "Fixed shuttle tile with non-mutable RF inductor footprint."\n'
+            )
+            bud_p.write_text(bud_text, encoding='utf-8')
+            _git(chip, 'add', '--all')
+            _git(chip, 'commit', '-q', '-m', 'add frozen reserve_policy')
+
+            ev = run_ralplan_evidence_pass(chip)
+            self.assertEqual(ev['status'], 'EVIDENCE_READY')
+            self.assertEqual(ev['min_reserve_permille'], 150)
+            self.assertTrue(ev['reserve_policy']['customized'])
+
+            intent = _sample_intent()
+            rp = _build_ralplan_from_evidence(intent, ev)
+            rp['min_reserve_permille'] = ev['min_reserve_permille']
+            dossier = compile_hg1_pdr_bundle(
+                root=chip,
+                intent_spec=intent,
+                ralplan=rp,
+                output_dir=root / 'dossier_s02',
+            )
+            self.assertTrue(dossier['ssot']['freeze_allowed'])
+            self.assertTrue(dossier['manifest']['reserve_policy_customized'])
+            self.assertIn('Fixed shuttle tile', dossier['review_md'])
+
+            # Tampered ralplan.min_reserve_permille below enforced policy fails closed
+            rp_tampered = copy.deepcopy(rp)
+            rp_tampered['min_reserve_permille'] = 0
+            with self.assertRaises(ValueError):
+                evaluate_pre_hg1_gate(
+                    intent_spec=intent,
+                    ralplan=rp_tampered,
+                    expected_snapshot_sha256=ev['snapshot_sha256'],
+                )
+
+    def test_s03_challenger_revise_iteration_preserved_and_validated(self):
+        with TemporaryDirectory(prefix='prism-s03-rev-', dir='/tmp') as td:
+            root = Path(td)
+            chip = root / 'chip'
+            _init_chip_repo(chip)
+            ev = run_ralplan_evidence_pass(chip)
+            intent = _sample_intent()
+            rp = _build_ralplan_from_evidence(intent, ev)
+            iter1 = copy.deepcopy(rp['iterations'][0])
+            iter1['challenger_review']['verdict'] = 'REVISE'
+            iter1['challenger_review']['work_convergence_ok'] = False
+            iter1['challenger_review']['concerns'] = ['Tighten ss corner check']
+            iter1['critic_review'] = {
+                'model': 'skipped/challenger-revise',
+                'snapshot_sha256': ev['snapshot_sha256'],
+                'verdict': 'SKIPPED_CHALLENGER_REVISE',
+                'p0_loopholes': [],
+                'p1_findings': [],
+                'macro_guards_verified': False,
+                'rationale': 'Skipped cross-vendor critic because challenger requested revision.',
+            }
+            iter2 = copy.deepcopy(rp['iterations'][0])
+            iter2['iteration'] = 2
+            rp['iterations'] = [iter1, iter2]
+            rp['min_reserve_permille'] = ev['min_reserve_permille']
+
+            gate = evaluate_pre_hg1_gate(
+                intent_spec=intent,
+                ralplan=rp,
+                plan=json.loads((chip / 'governance/plan.json').read_text(encoding='utf-8')),
+                models=json.loads((chip / 'prism.json').read_text(encoding='utf-8'))['models'],
+                expected_snapshot_sha256=ev['snapshot_sha256'],
+            )
+            self.assertTrue(gate['freeze_allowed'])
+            self.assertEqual(gate['ralplan']['iterations_run'], 2)
 
 
 if __name__ == '__main__':

@@ -91,7 +91,7 @@ pi --offline --list-models
 ## Step 3: 同期・厳格診断・ダッシュボード起動
 
 **推奨の汎用テンプレート経路（`prism-chip-template`、`mode: "chip"`）**：
-1. `https://github.com/eleva4890/prism-chip-template.git` を `$CHIP` に clone する。
+1. `https://github.com/eleva4890/prism-chip-template-public.git` を `$CHIP` に clone する。
 2. `prism.json` に `pi --offline --list-models` から選んだ異ベンダー `models` と、40 桁固定の `PRISM_CI_SHA` を記入する。
 3. `"$PRISM_CLI" sync --root "$CHIP"` を実行し、`.pi/pi-extensible-workflows/settings.json`（`modelAliases`）・5 本の `workflows/*.js`・SHA 固定版 `.github/workflows/prism-ci.yml` を生成する。
 4. `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode chip --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` を確認して初回コミットする。

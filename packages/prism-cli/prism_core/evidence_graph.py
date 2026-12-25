@@ -699,7 +699,7 @@ def compile_hg1_evidence_graph(
     prior_guards: dict[str, Any] | None = None,
     bayesian_priors: dict[str, Any] | None = None,
     max_ambiguity_permille: int = 150,
-    min_reserve_permille: int = 150,
+    min_reserve_permille: int | None = None,
 ) -> dict[str, Any]:
     """Compile Pre-HG1 Evidence Graph G_HG1 from Stage-1 IntentSpec + Stage-2 Ralplan consensus."""
     gate = evaluate_pre_hg1_gate(
@@ -910,6 +910,23 @@ def compile_hg1_evidence_graph(
         })
 
     # 3. Walking Skeleton & Integrity Lock Bindings
+    rp_policy = gate['ralplan']['reserve_policy']
+    req_res_permille = int(rp_policy['min_reserve_permille'])
+    unimpl_works = list(ws_ev.get('unimplemented_works') or [])
+    if ws_ev.get('oracle_controls_passed') is True:
+        plumbing_detail = (
+            f'正負フィクスチャ検証 PASS（{len(ws_ev["executed_works"])} Work）'
+            + (f' ／ 未実装 Work: {", ".join(unimpl_works)}' if unimpl_works else '')
+        )
+    else:
+        plumbing_detail = f'疎通確認済 Work: {", ".join(ws_ev["executed_works"]) or "未実行"}'
+    min_ax_pm = int(gate['ralplan']['feasibility']['min_axis_reserve_permille'])
+    min_ax_sign = '-' if min_ax_pm < 0 else ''
+    min_ax_abs = abs(min_ax_pm)
+    res_detail = f'最小軸予備枠: {min_ax_sign}{min_ax_abs // 10}.{min_ax_abs % 10}%'
+    if rp_policy.get('customized'):
+        res_detail += f'（凍結 budget.yaml policy: {rp_policy["rationale"]}）'
+    req_res_txt = f'{req_res_permille // 10}.{req_res_permille % 10}%'
     skeleton_rows = [
         {
             'check': 'EDA Flow & Minimal Cell (L1)',
@@ -919,7 +936,7 @@ def compile_hg1_evidence_graph(
         {
             'check': 'Multi-Wave Work Verification Plumbing',
             'status': 'PASS' if (ws_ev['dag_dry_run_passed'] and ws_ev['executed_works'] and not ws_ev['failed_works']) else 'FAIL',
-            'detail': f'疎通確認済 Work: {", ".join(ws_ev["executed_works"]) or "未実行"}',
+            'detail': plumbing_detail,
         },
         {
             'check': 'Testbench Write-Scope Tamper Lock',
@@ -927,9 +944,9 @@ def compile_hg1_evidence_graph(
             'detail': ws_ev['tamper_probe_detail'],
         },
         {
-            'check': 'Physical Budget Reserve (>= 15%)',
+            'check': f'Physical Budget Reserve (>= {req_res_txt})',
             'status': 'PASS' if gate['ralplan']['feasibility']['reserve_ok'] else 'FAIL',
-            'detail': f'最小軸予備枠: {gate["ralplan"]["feasibility"]["min_axis_reserve_permille"] // 10}%',
+            'detail': res_detail,
         },
     ]
     binding_rows: list[dict[str, Any]] = []
@@ -1132,6 +1149,8 @@ def compile_hg1_evidence_graph(
             'pre_hg1_clear': gate['freeze_allowed'],
             'infeasible': not gate['ralplan']['feasibility']['feasible'],
             'min_axis_reserve_permille': gate['ralplan']['feasibility']['min_axis_reserve_permille'],
+            'required_min_reserve_permille': req_res_permille,
+            'reserve_policy': rp_policy,
             'interview_clarity_permille': gate['interview']['weighted_clarity_permille'],
             'ralplan_iterations': gate['ralplan']['iterations_run'],
             'snapshot_sha256': snap_sha,

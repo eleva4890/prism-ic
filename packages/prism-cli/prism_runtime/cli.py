@@ -261,9 +261,10 @@ def _compile_graph(args):
     from prism_core.graph_compiler import compile_execution_graph
     from prism_core.plan import PLAN_PATH
     from .documents import parse_dag, parse_quantities
-    from .git_snapshot import Revision
+    from .git_snapshot import Revision, git
     if args.revision:
-        files = Revision.at(args.root, args.revision).read_head()
+        rev = git(args.root, 'rev-parse', 'HEAD').decode().strip() if args.revision == 'HEAD' else args.revision
+        files = Revision.at(args.root, rev).read_head()
         dag_raw = files['governance/dag.yaml']
         plan = parse_json(files[PLAN_PATH])
         budget = parse_quantities(files['governance/budget.yaml']) if 'governance/budget.yaml' in files else None
@@ -998,7 +999,12 @@ def main(argv=None):
     rp_ev.add_argument('--revision', help='Git commit SHA (default: HEAD)')
     rp_ev.add_argument('--feasibility-cmd', default='verify/run_feasibility.py')
     rp_ev.add_argument('--l1-cmd', default='verify/run_l1.py')
-    rp_ev.add_argument('--min-reserve-permille', type=int, default=150)
+    rp_ev.add_argument(
+        '--min-reserve-permille',
+        type=int,
+        default=None,
+        help='tighten minimum physical reserve in permille (>= 150; lower values must be frozen in governance/budget.yaml)',
+    )
     rp_ev.add_argument('--workers', type=int, default=4)
     rp_ev.add_argument('--timeout', type=int, default=120)
     rp_ev.add_argument('--output', type=Path, help='external output path for ralplan_evidence.json')
@@ -1017,7 +1023,12 @@ def main(argv=None):
     rp_chk.add_argument('--prior-guards', type=Path, help='optional prior Epoch macro_compiled_guards.json')
     rp_chk.add_argument('--revision', help='Git commit SHA (default: HEAD)')
     rp_chk.add_argument('--max-ambiguity-permille', type=int, default=150)
-    rp_chk.add_argument('--min-reserve-permille', type=int, default=150)
+    rp_chk.add_argument(
+        '--min-reserve-permille',
+        type=int,
+        default=None,
+        help='tighten minimum physical reserve in permille (>= 150; lower values must be frozen in governance/budget.yaml)',
+    )
     rp_chk.add_argument('--json', action='store_true')
     rp_chk.set_defaults(handler=_ralplan_check)
     h1_doc = commands.add_parser(
@@ -1033,7 +1044,12 @@ def main(argv=None):
     h1_doc.add_argument('--visuals-dir', type=Path, help='optional directory of custom SVG diagrams')
     h1_doc.add_argument('--revision', help='Git commit SHA (default: HEAD)')
     h1_doc.add_argument('--max-ambiguity-permille', type=int, default=150)
-    h1_doc.add_argument('--min-reserve-permille', type=int, default=150)
+    h1_doc.add_argument(
+        '--min-reserve-permille',
+        type=int,
+        default=None,
+        help='tighten minimum physical reserve in permille (>= 150; lower values must be frozen in governance/budget.yaml)',
+    )
     h1_doc.add_argument('--output', type=Path, help='external output directory for HG1 PDR dossier bundle')
     h1_doc.add_argument('--progress-out', type=Path,
                         help='external JSON path updated atomically with HG1 PDR review state')
