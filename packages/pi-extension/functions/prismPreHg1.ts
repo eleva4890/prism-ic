@@ -153,6 +153,12 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       max_workers: { type: 'integer', minimum: 1, maximum: 8 },
     },
   },
+  output: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['report', 'archive'],
+    properties: { report: { type: 'object' }, archive: { type: 'object' } },
+  },
   async run(args, ctx) {
     const minReservePermille = typeof args.min_reserve_permille === 'number' ? args.min_reserve_permille : 150;
     const maxWorkers = typeof args.max_workers === 'number' ? args.max_workers : 4;
@@ -178,7 +184,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       ctx.phase('Pre-HG1 · 0/4 Interview clarity check');
       const interview = await runInterviewCheck(ctx, intentPath);
       const intRef = await archiveJson(ctx, interview);
-      if (intRef) archive['InterviewCheck.json'] = intRef;
+      if (intRef) archive['InterviewCheck.json'] = { ...intRef };
       if (interview.ready_for_ralplan !== true) {
         return {
           report: {
@@ -236,14 +242,14 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       const blueprint = planRes.payload;
       lastBlueprintSha = planRes.payloadSha256;
       const bpRef = await archiveJson(ctx, blueprint);
-      if (bpRef) archive['PreHg1Blueprint.json'] = bpRef;
+      if (bpRef) archive['PreHg1Blueprint.json'] = { ...bpRef };
 
       // Stage 2: Deterministic Feasibility Study + Walking Skeleton + Write-Scope Tamper Probe.
       ctx.phase(`Pre-HG1 · iter ${iteration}/${maxIterations} · 2/4 Deterministic feasibility & walking skeleton`);
       const evidence = await runDeterministicEvidence(ctx, minReservePermille, maxWorkers);
       lastSnapshotSha = typeof evidence.snapshot_sha256 === 'string' ? evidence.snapshot_sha256 : '';
       const evRef = await archiveJson(ctx, evidence);
-      if (evRef) archive['RalplanEvidence.json'] = evRef;
+      if (evRef) archive['RalplanEvidence.json'] = { ...evRef };
 
       if (evidence.status === 'ESCALATED_INFEASIBLE') {
         return {
@@ -308,7 +314,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       const challenge = challengeRes.payload;
       lastChallengeVerdict = String(challenge.verdict);
       const chRef = await archiveJson(ctx, challenge);
-      if (chRef) archive['PreHg1Challenge.json'] = chRef;
+      if (chRef) archive['PreHg1Challenge.json'] = { ...chRef };
 
       if (challenge.verdict === 'REVISE') {
         priorFeedback = { stage: 'challenger', iteration, report: challenge };
@@ -361,7 +367,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       const critic = criticRes.payload;
       lastCriticVerdict = String(critic.verdict);
       const crRef = await archiveJson(ctx, critic);
-      if (crRef) archive['PreHg1Critic.json'] = crRef;
+      if (crRef) archive['PreHg1Critic.json'] = { ...crRef };
 
       if (critic.verdict === 'APPROVE' && critic.macro_guards_verified === true) {
         return {
