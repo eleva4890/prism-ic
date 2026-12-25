@@ -214,7 +214,7 @@ class MergeTests(unittest.TestCase):
     def test_locked_ci_inputs_and_read_only_permissions(self):
         initialize(self.root, 'mock', PIN, MODELS)
         caller = parse_dag((self.root / CALLER).read_bytes())
-        self.assertEqual(caller['jobs']['governance']['uses'], f'eleva4890/prism/{WORKFLOW}@{PIN}')
+        self.assertEqual(caller['jobs']['governance']['uses'], f'eleva4890/prism-ic/{WORKFLOW}@{PIN}')
         workflow = parse_dag(render_workflow(PIN))
         for doc in (caller, workflow):
             self.assertEqual(doc['permissions'], {'contents': 'read'})

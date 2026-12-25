@@ -1,94 +1,72 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
 import type { JsonSchema, JsonValue, WorkflowFunction, WorkflowFunctionContext } from 'pi-extensible-workflows/types';
 import { canonical, record } from './analysis.ts';
 import { cliEnvironment } from './cli.ts';
-import { runStructuredSubagent } from './structuredSubagent.ts';
+import { runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
 
 type Context = Readonly<WorkflowFunctionContext>;
 
-const HASH_PATTERN = '^[a-f0-9]{64}$';
-const INTENT_PATH_PATTERN = '^[A-Za-z0-9_./-]{1,180}\\.json$';
+const MAX_READ_BYTES = 262_144;
+const GOVERNANCE_TEXT_FILES = ['governance/dag.yaml', 'governance/budget.yaml', 'governance/floorplan.yaml'] as const;
+const GOVERNANCE_JSON_FILES = ['prism.json', 'governance/contract.json', 'governance/plan.json'] as const;
 
-// Matches prism_core/schemas.py `planner_blueprint`, `challenger_review`, `critic_review`
-// (compact canonical strict subset; zero floats, additionalProperties: false).
-const PLANNER_BLUEPRINT_SCHEMA: JsonSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['summary', 'principles', 'options', 'pre_mortem'],
-  properties: {
-    summary: { type: 'string', minLength: 1, maxLength: 1000 },
-    principles: {
-      type: 'array',
-      minItems: 1,
-      maxItems: 12,
-      items: { type: 'string', minLength: 1, maxLength: 300 },
-    },
-    options: {
-      type: 'array',
-      minItems: 2,
-      maxItems: 8,
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['id', 'label', 'trade_off', 'selected'],
-        properties: {
-          id: { type: 'string', minLength: 1, maxLength: 64 },
-          label: { type: 'string', minLength: 1, maxLength: 200 },
-          trade_off: { type: 'string', minLength: 1, maxLength: 500 },
-          selected: { type: 'boolean' },
-        },
-      },
-    },
-    pre_mortem: {
-      type: 'array',
-      minItems: 1,
-      maxItems: 16,
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['id', 'risk', 'binding_target', 'mitigation'],
-        properties: {
-          id: { type: 'string', minLength: 1, maxLength: 64 },
-          risk: { type: 'string', minLength: 1, maxLength: 400 },
-          binding_target: { type: 'string', minLength: 1, maxLength: 120 },
-          mitigation: { type: 'string', minLength: 1, maxLength: 400 },
-        },
-      },
-    },
-  },
-};
+function validateIntentPath(raw: unknown): string {
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > 512) {
+    throw new Error('intent_path is required (path to prism.intent-spec/v1 JSON)');
+  }
+  if (/[\x00-\x1f\x7f]/.test(raw) || !raw.endsWith('.json')) {
+    throw new Error('intent_path must be a clean .json path without control characters');
+  }
+  const parts = raw.split(/[\\/]+/);
+  if (parts.includes('..')) {
+    throw new Error('intent_path must not contain parent-directory traversal (..)');
+  }
+  return raw;
+}
 
-const CHALLENGER_REVIEW_SCHEMA: JsonSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['snapshot_sha256', 'verdict', 'steelman_summary', 'concerns'],
-  properties: {
-    snapshot_sha256: { type: 'string', pattern: HASH_PATTERN },
-    verdict: { type: 'string', enum: ['PASS', 'REVISE'] },
-    steelman_summary: { type: 'string', minLength: 1, maxLength: 1000 },
-    concerns: {
-      type: 'array',
-      maxItems: 16,
-      items: { type: 'string', minLength: 1, maxLength: 400 },
-    },
-  },
-};
+function readBoundedUtf8(filePath: string): string | null {
+  try {
+    const buf = readFileSync(filePath);
+    if (buf.byteLength > MAX_READ_BYTES) return null;
+    return buf.toString('utf8');
+  } catch {
+    return null;
+  }
+}
 
-const CRITIC_REVIEW_SCHEMA: JsonSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['snapshot_sha256', 'verdict', 'p0_loopholes', 'macro_guards_verified', 'rationale'],
-  properties: {
-    snapshot_sha256: { type: 'string', pattern: HASH_PATTERN },
-    verdict: { type: 'string', enum: ['APPROVE', 'REJECT'] },
-    p0_loopholes: {
-      type: 'array',
-      maxItems: 16,
-      items: { type: 'string', minLength: 1, maxLength: 400 },
-    },
-    macro_guards_verified: { type: 'boolean' },
-    rationale: { type: 'string', minLength: 1, maxLength: 1000 },
-  },
-};
+function readChipGovernanceContext(intentPath: string): Record<string, JsonValue> {
+  const ctx: Record<string, JsonValue> = {};
+  const intentAbs = isAbsolute(intentPath) ? intentPath : resolve(intentPath);
+  const rawIntent = readBoundedUtf8(intentAbs);
+  if (rawIntent !== null) {
+    try {
+      const parsed: unknown = JSON.parse(rawIntent);
+      if (record(parsed)) ctx.intent = parsed;
+    } catch {
+      // interview-check validates intent syntax fail-closed.
+    }
+  }
+  const gov: Record<string, JsonValue> = {};
+  for (const rel of GOVERNANCE_JSON_FILES) {
+    const raw = readBoundedUtf8(resolve(rel));
+    if (raw !== null) {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (record(parsed)) gov[rel] = parsed;
+      } catch {
+        // Ignore malformed optional reads; CLI commands fail closed on invalid governance.
+      }
+    }
+  }
+  for (const rel of GOVERNANCE_TEXT_FILES) {
+    const raw = readBoundedUtf8(resolve(rel));
+    if (raw !== null) gov[rel] = raw;
+  }
+  ctx.governance = gov;
+  return ctx;
+}
 
 async function archiveJson(ctx: Context, payload: JsonValue) {
   return typeof ctx.evidence === 'function' ? ctx.evidence(canonical(payload)) : undefined;
@@ -109,6 +87,35 @@ async function runInterviewCheck(ctx: Context, intentPath: string): Promise<Reco
     throw new Error('Malformed interview-check report');
   }
   return parsed;
+}
+
+async function runCompileGraph(ctx: Context): Promise<Record<string, JsonValue>> {
+  const env: Record<string, string> = { ...cliEnvironment() };
+  const res = await ctx.shell('"$PRISM_CLI" compile-graph --root . --json', { timeoutMs: 60_000, env });
+  if (res.exitCode !== 0) {
+    throw new Error(`compile-graph blocked (exit ${res.exitCode})`);
+  }
+  const parsed: unknown = JSON.parse(res.stdout);
+  if (!record(parsed) || parsed.schema !== 'prism.compiled-graph/v1') {
+    throw new Error('Malformed prism.compiled-graph/v1 report');
+  }
+  return parsed;
+}
+
+async function fetchPrismSchema(ctx: Context, schemaName: string): Promise<JsonSchema> {
+  const env: Record<string, string> = { ...cliEnvironment(), PRISM_SCHEMA_NAME: schemaName };
+  const res = await ctx.shell('"$PRISM_CLI" schema --name "$PRISM_SCHEMA_NAME" --root . --json', {
+    timeoutMs: 60_000,
+    env,
+  });
+  if (res.exitCode !== 0) {
+    throw new Error(`schema export failed for ${schemaName} (exit ${res.exitCode})`);
+  }
+  const parsed: unknown = JSON.parse(res.stdout);
+  if (!record(parsed) || parsed.type !== 'object' || parsed.additionalProperties !== false) {
+    throw new Error(`Malformed strict schema exported for ${schemaName}`);
+  }
+  return parsed as JsonSchema;
 }
 
 async function runDeterministicEvidence(
@@ -140,14 +147,41 @@ async function runDeterministicEvidence(
   return parsed;
 }
 
+async function runRalplanCheck(
+  ctx: Context,
+  intentPath: string,
+  ralplanDoc: Record<string, JsonValue>,
+  minReservePermille: number,
+): Promise<Record<string, JsonValue>> {
+  const env: Record<string, string> = {
+    ...cliEnvironment(),
+    PRISM_INTENT_PATH: intentPath,
+    PRISM_RALPLAN_PAYLOAD: canonical(ralplanDoc),
+    PRISM_MIN_RESERVE_PERMILLE: String(minReservePermille),
+  };
+  const cmd =
+    'printf "%s" "$PRISM_RALPLAN_PAYLOAD" | "$PRISM_CLI" ralplan-check --root . ' +
+    '--intent "$PRISM_INTENT_PATH" --ralplan - --min-reserve-permille "$PRISM_MIN_RESERVE_PERMILLE" --json';
+  const res = await ctx.shell(cmd, { timeoutMs: 120_000, env });
+  if (res.exitCode !== 0 && res.exitCode !== 1) {
+    throw new Error(`ralplan-check blocked (exit ${res.exitCode})`);
+  }
+  const parsed: unknown = JSON.parse(res.stdout);
+  if (!record(parsed) || typeof parsed.freeze_allowed !== 'boolean') {
+    throw new Error('Malformed ralplan-check report');
+  }
+  return parsed;
+}
+
 export const prismPreHg1Ralplan: WorkflowFunction = {
   description:
-    'Pre-HG1 ralplan (1-5 iterations): interview-check -> Planner -> Feasibility & Walking Skeleton -> Challenger -> cross-vendor Critic. No HG1 freeze or approval.',
+    'Pre-HG1 ralplan (1-5 iterations): mandatory interview-check -> baseline compile-graph & ralplan-evidence -> CLI-schema Planner/Challenger/Critic -> prism.ralplan/v1 & ralplan-check. No HG1 freeze or approval.',
   input: {
     type: 'object',
     additionalProperties: false,
+    required: ['intent_path'],
     properties: {
-      intent_path: { type: 'string', pattern: INTENT_PATH_PATTERN },
+      intent_path: { type: 'string', minLength: 1, maxLength: 512 },
       max_iterations: { type: 'integer', minimum: 1, maximum: 5 },
       min_reserve_permille: { type: 'integer', minimum: 0, maximum: 500 },
       max_workers: { type: 'integer', minimum: 1, maximum: 8 },
@@ -160,10 +194,10 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
     properties: { report: { type: 'object' }, archive: { type: 'object' } },
   },
   async run(args, ctx) {
+    const intentPath = validateIntentPath(args.intent_path);
     const minReservePermille = typeof args.min_reserve_permille === 'number' ? args.min_reserve_permille : 150;
     const maxWorkers = typeof args.max_workers === 'number' ? args.max_workers : 4;
     const maxIterations = typeof args.max_iterations === 'number' ? args.max_iterations : 5;
-    const intentPath = typeof args.intent_path === 'string' ? args.intent_path : undefined;
     if (
       !Number.isSafeInteger(minReservePermille) ||
       !Number.isSafeInteger(maxWorkers) ||
@@ -173,119 +207,130 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
     ) {
       throw new Error('Pre-HG1 arguments must be exact integers (max_iterations in 1..5)');
     }
-    if (intentPath && intentPath.includes('..')) {
-      throw new Error('intent_path must stay within the chip repository');
-    }
 
     const archive: Record<string, JsonValue> = {};
 
-    // Stage 0: Optional interview-check gate (zero inference if incomplete).
-    if (intentPath) {
-      ctx.phase('Pre-HG1 · 0/4 Interview clarity check');
-      const interview = await runInterviewCheck(ctx, intentPath);
-      const intRef = await archiveJson(ctx, interview);
-      if (intRef) archive['InterviewCheck.json'] = { ...intRef };
-      if (interview.ready_for_ralplan !== true) {
-        return {
-          report: {
-            schema: 'prism.pre-hg1-ralplan/v1',
-            status: 'INTERVIEW_INCOMPLETE',
-            iterations_used: 0,
-            snapshot_sha256: '',
-            blueprint_sha256: '',
-            challenge_verdict: null,
-            critic_verdict: null,
-            short_circuited_at: 'interview_check',
-            can_promote: false,
-            can_approve_from_file: false,
-          },
-          archive,
-        };
-      }
+    // Stage 0: Mandatory interview-check gate (zero inference on incomplete intent).
+    ctx.phase('Pre-HG1 · 0/4 Interview clarity check');
+    const interview = await runInterviewCheck(ctx, intentPath);
+    const intRef = await archiveJson(ctx, interview);
+    if (intRef) archive['InterviewCheck.json'] = { ...intRef };
+    if (interview.ready_for_ralplan !== true) {
+      return {
+        report: {
+          schema: 'prism.pre-hg1-ralplan/v1',
+          status: 'INTERVIEW_INCOMPLETE',
+          iterations_used: 0,
+          snapshot_sha256: '',
+          blueprint_sha256: '',
+          ralplan_sha256: '',
+          challenge_verdict: null,
+          critic_verdict: null,
+          freeze_allowed: false,
+          short_circuited_at: 'interview_check',
+          can_promote: false,
+          can_approve_from_file: false,
+        },
+        archive,
+      };
     }
 
+    const intentSha = typeof interview.intent_sha256 === 'string' ? interview.intent_sha256 : '';
+    const projectName = typeof interview.project === 'string' ? interview.project : 'prism-chip';
+    const epochNum = typeof interview.epoch === 'number' && Number.isSafeInteger(interview.epoch) ? interview.epoch : 1;
+
+    // Stage 1: Deterministic compile-graph + Feasibility Study + Walking Skeleton BEFORE spending LLM tokens.
+    ctx.phase('Pre-HG1 · 1/4 Deterministic compile-graph & ralplan-evidence');
+    const chipContext = readChipGovernanceContext(intentPath);
+    const compiledGraph = await runCompileGraph(ctx);
+    const cgRef = await archiveJson(ctx, compiledGraph);
+    if (cgRef) archive['CompiledGraph.json'] = { ...cgRef };
+
+    const evidence = await runDeterministicEvidence(ctx, minReservePermille, maxWorkers);
+    const snapshotSha = typeof evidence.snapshot_sha256 === 'string' ? evidence.snapshot_sha256 : '';
+    const evRef = await archiveJson(ctx, evidence);
+    if (evRef) archive['RalplanEvidence.json'] = { ...evRef };
+
+    if (evidence.status === 'ESCALATED_INFEASIBLE') {
+      return {
+        report: {
+          schema: 'prism.pre-hg1-ralplan/v1',
+          status: 'ESCALATED_INFEASIBLE',
+          iterations_used: 0,
+          snapshot_sha256: snapshotSha,
+          blueprint_sha256: '',
+          ralplan_sha256: '',
+          challenge_verdict: null,
+          critic_verdict: null,
+          freeze_allowed: false,
+          short_circuited_at: 'feasibility_study',
+          can_promote: false,
+          can_approve_from_file: false,
+        },
+        archive,
+      };
+    }
+
+    if (evidence.status === 'MECHANICAL_BLOCKED') {
+      return {
+        report: {
+          schema: 'prism.pre-hg1-ralplan/v1',
+          status: 'MECHANICAL_BLOCKED',
+          iterations_used: 0,
+          snapshot_sha256: snapshotSha,
+          blueprint_sha256: '',
+          ralplan_sha256: '',
+          challenge_verdict: null,
+          critic_verdict: null,
+          freeze_allowed: false,
+          short_circuited_at: 'walking_skeleton',
+          can_promote: false,
+          can_approve_from_file: false,
+        },
+        archive,
+      };
+    }
+
+    // Export canonical chip-bound JSON Schemas directly from `prism schema --name ... --root .`.
+    const plannerSchema = await fetchPrismSchema(ctx, 'planner_blueprint');
+    const challengerSchema = await fetchPrismSchema(ctx, 'challenger_review');
+    const criticSchema = await fetchPrismSchema(ctx, 'critic_review');
+
+    const completedIterations: JsonValue[] = [];
     let priorFeedback: JsonValue | null = null;
-    let lastSnapshotSha = '';
     let lastBlueprintSha = '';
     let lastChallengeVerdict: string | null = null;
     let lastCriticVerdict: string | null = null;
 
     for (let iteration = 1; iteration <= maxIterations; iteration++) {
-      ctx.phase(`Pre-HG1 · iter ${iteration}/${maxIterations} · 1/4 Planner blueprint`);
+      ctx.phase(`Pre-HG1 · iter ${iteration}/${maxIterations} · 2/4 Planner blueprint`);
       const planRes = await runStructuredSubagent(ctx, {
         role: 'prism-architect',
         mode: 'pre_hg1_plan',
         label: `Pre-HG1 Planner · iter-${iteration}`,
         schemaName: 'planner_blueprint',
-        outputSchema: PLANNER_BLUEPRINT_SCHEMA,
+        outputSchema: plannerSchema,
         task:
-          'Produce a Pre-HG1 mixed-signal blueprint summarizing principles, at least 2 compared architectural options ' +
-          '(exactly one selected), and executable pre-mortem failure bindings.',
+          'Produce a canonical PRISM planner_blueprint JSON grounded in the provided intent, governance files, ' +
+          'compiled_graph, and deterministic feasibility/walking-skeleton evidence. Every pre_mortem mitigation_ref ' +
+          'must target an existing check/corner/plot_plan/dut_equivalence/write_scope_lock.',
         data: {
           stage: 'pre_hg1_plan',
           iteration,
           min_reserve_permille: minReservePermille,
+          snapshot_sha256: snapshotSha,
+          interview_check: interview,
+          ...chipContext,
+          compiled_graph: compiledGraph,
+          evidence,
           prior_feedback: priorFeedback,
         },
-        validateSemantic(payload) {
-          const opts = Array.isArray(payload.options) ? payload.options : [];
-          const selectedCount = opts.filter(o => record(o) && o.selected === true).length;
-          if (selectedCount !== 1) {
-            return {
-              valid: false,
-              errors: ['$.options [selection_cardinality]: exactly one option must have selected=true'],
-            };
-          }
-          return { valid: true };
-        },
+        validateSemantic: payload => validateWithPrismCli(ctx, 'planner_blueprint', payload, { root: '.' }),
       });
       const blueprint = planRes.payload;
       lastBlueprintSha = planRes.payloadSha256;
       const bpRef = await archiveJson(ctx, blueprint);
       if (bpRef) archive['PreHg1Blueprint.json'] = { ...bpRef };
-
-      // Stage 2: Deterministic Feasibility Study + Walking Skeleton + Write-Scope Tamper Probe.
-      ctx.phase(`Pre-HG1 · iter ${iteration}/${maxIterations} · 2/4 Deterministic feasibility & walking skeleton`);
-      const evidence = await runDeterministicEvidence(ctx, minReservePermille, maxWorkers);
-      lastSnapshotSha = typeof evidence.snapshot_sha256 === 'string' ? evidence.snapshot_sha256 : '';
-      const evRef = await archiveJson(ctx, evidence);
-      if (evRef) archive['RalplanEvidence.json'] = { ...evRef };
-
-      if (evidence.status === 'ESCALATED_INFEASIBLE') {
-        return {
-          report: {
-            schema: 'prism.pre-hg1-ralplan/v1',
-            status: 'ESCALATED_INFEASIBLE',
-            iterations_used: iteration,
-            snapshot_sha256: lastSnapshotSha,
-            blueprint_sha256: lastBlueprintSha,
-            challenge_verdict: null,
-            critic_verdict: null,
-            short_circuited_at: 'feasibility_study',
-            can_promote: false,
-            can_approve_from_file: false,
-          },
-          archive,
-        };
-      }
-
-      if (evidence.status === 'MECHANICAL_BLOCKED') {
-        return {
-          report: {
-            schema: 'prism.pre-hg1-ralplan/v1',
-            status: 'MECHANICAL_BLOCKED',
-            iterations_used: iteration,
-            snapshot_sha256: lastSnapshotSha,
-            blueprint_sha256: lastBlueprintSha,
-            challenge_verdict: null,
-            critic_verdict: null,
-            short_circuited_at: 'walking_skeleton',
-            can_promote: false,
-            can_approve_from_file: false,
-          },
-          archive,
-        };
-      }
 
       // Stage 3: Challenger stress-tests blueprint against deterministic evidence.
       ctx.phase(`Pre-HG1 · iter ${iteration}/${maxIterations} · 3/4 Challenger review`);
@@ -294,21 +339,24 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
         mode: 'pre_hg1_challenge',
         label: `Pre-HG1 Challenger · iter-${iteration}`,
         schemaName: 'challenger_review',
-        outputSchema: CHALLENGER_REVIEW_SCHEMA,
+        outputSchema: challengerSchema,
         task:
-          'Challenge the blueprint against the deterministic Feasibility Study and Walking Skeleton evidence. ' +
-          'Echo the exact snapshot_sha256. Return REVISE if any assumption, reserve margin, or pre-mortem binding is unsupported.',
+          'Challenge the planner_blueprint against the deterministic Feasibility Study, Walking Skeleton evidence, ' +
+          'and governance files. Echo the exact snapshot_sha256. Return REVISE if any assumption or binding is unsupported.',
         data: {
           iteration,
-          snapshot_sha256: lastSnapshotSha,
+          snapshot_sha256: snapshotSha,
+          interview_check: interview,
+          ...chipContext,
+          compiled_graph: compiledGraph,
           blueprint,
           evidence,
         },
-        validateSemantic(payload) {
-          if (lastSnapshotSha && payload.snapshot_sha256 !== lastSnapshotSha) {
+        async validateSemantic(payload) {
+          if (snapshotSha && payload.snapshot_sha256 !== snapshotSha) {
             return { valid: false, errors: ['$.snapshot_sha256 [snapshot_mismatch]: must match evidence snapshot_sha256'] };
           }
-          return { valid: true };
+          return validateWithPrismCli(ctx, 'challenger_review', payload, { root: '.' });
         },
       });
       const challenge = challengeRes.payload;
@@ -324,10 +372,12 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
             schema: 'prism.pre-hg1-ralplan/v1',
             status: 'REVISE_REQUIRED',
             iterations_used: iteration,
-            snapshot_sha256: lastSnapshotSha,
+            snapshot_sha256: snapshotSha,
             blueprint_sha256: lastBlueprintSha,
+            ralplan_sha256: '',
             challenge_verdict: 'REVISE',
             critic_verdict: null,
+            freeze_allowed: false,
             short_circuited_at: 'challenger',
             can_promote: false,
             can_approve_from_file: false,
@@ -343,25 +393,25 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
         mode: 'pre_hg1_critic',
         label: `Pre-HG1 Critic · iter-${iteration}`,
         schemaName: 'critic_review',
-        outputSchema: CRITIC_REVIEW_SCHEMA,
+        outputSchema: criticSchema,
         task:
-          'Independently audit the Pre-HG1 blueprint, deterministic evidence, and challenger report. ' +
+          'Independently audit the planner_blueprint, deterministic evidence, governance files, and challenger_review. ' +
           'Echo the exact snapshot_sha256. Return REJECT if any P0 loophole, reward-hacking gap, or missing macro guard exists.',
         data: {
           iteration,
-          snapshot_sha256: lastSnapshotSha,
+          snapshot_sha256: snapshotSha,
+          interview_check: interview,
+          ...chipContext,
+          compiled_graph: compiledGraph,
           blueprint,
           evidence,
           challenge,
         },
-        validateSemantic(payload) {
-          if (lastSnapshotSha && payload.snapshot_sha256 !== lastSnapshotSha) {
+        async validateSemantic(payload) {
+          if (snapshotSha && payload.snapshot_sha256 !== snapshotSha) {
             return { valid: false, errors: ['$.snapshot_sha256 [snapshot_mismatch]: must match evidence snapshot_sha256'] };
           }
-          if (Array.isArray(payload.p0_loopholes) && payload.p0_loopholes.length > 0 && payload.verdict !== 'REJECT') {
-            return { valid: false, errors: ['$.verdict [p0_requires_reject]: non-empty p0_loopholes requires REJECT'] };
-          }
-          return { valid: true };
+          return validateWithPrismCli(ctx, 'critic_review', payload, { root: '.' });
         },
       });
       const critic = criticRes.payload;
@@ -369,17 +419,68 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       const crRef = await archiveJson(ctx, critic);
       if (crRef) archive['PreHg1Critic.json'] = { ...crRef };
 
+      completedIterations.push({
+        iteration: completedIterations.length + 1,
+        snapshot_sha256: snapshotSha,
+        planner_blueprint: blueprint,
+        feasibility_evidence: evidence.feasibility_evidence ?? {},
+        walking_skeleton_evidence: evidence.walking_skeleton_evidence ?? {},
+        challenger_review: challenge,
+        critic_review: critic,
+      });
+
       if (critic.verdict === 'APPROVE' && critic.macro_guards_verified === true) {
+        const ralplanDoc: Record<string, JsonValue> = {
+          schema: 'prism.ralplan/v1',
+          project: projectName,
+          epoch: epochNum,
+          intent_sha256: intentSha,
+          max_iterations: maxIterations,
+          status: 'CONSENSUS_APPROVED',
+          iterations: completedIterations,
+        };
+        const ralplanSha = createHash('sha256').update(canonical(ralplanDoc)).digest('hex');
+        const rpRef = await archiveJson(ctx, ralplanDoc);
+        if (rpRef) archive['Ralplan.json'] = { ...rpRef };
+
+        const gate = await runRalplanCheck(ctx, intentPath, ralplanDoc, minReservePermille);
+        const gateRef = await archiveJson(ctx, gate);
+        if (gateRef) archive['RalplanCheck.json'] = { ...gateRef };
+
+        if (gate.freeze_allowed === true) {
+          return {
+            report: {
+              schema: 'prism.pre-hg1-ralplan/v1',
+              status: 'READY_FOR_HG1_DOSSIER',
+              iterations_used: iteration,
+              snapshot_sha256: snapshotSha,
+              blueprint_sha256: lastBlueprintSha,
+              ralplan_sha256: ralplanSha,
+              challenge_verdict: lastChallengeVerdict,
+              critic_verdict: lastCriticVerdict,
+              freeze_allowed: true,
+              short_circuited_at: null,
+              can_promote: false,
+              can_approve_from_file: false,
+            },
+            archive,
+          };
+        }
+
+        priorFeedback = { stage: 'ralplan_check', iteration, gate };
+        if (iteration < maxIterations) continue;
         return {
           report: {
             schema: 'prism.pre-hg1-ralplan/v1',
-            status: 'READY_FOR_HG1_DOSSIER',
+            status: 'RALPLAN_CHECK_BLOCKED',
             iterations_used: iteration,
-            snapshot_sha256: lastSnapshotSha,
+            snapshot_sha256: snapshotSha,
             blueprint_sha256: lastBlueprintSha,
+            ralplan_sha256: ralplanSha,
             challenge_verdict: lastChallengeVerdict,
             critic_verdict: lastCriticVerdict,
-            short_circuited_at: null,
+            freeze_allowed: false,
+            short_circuited_at: 'ralplan_check',
             can_promote: false,
             can_approve_from_file: false,
           },
@@ -394,10 +495,12 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
             schema: 'prism.pre-hg1-ralplan/v1',
             status: 'CRITIC_REJECTED',
             iterations_used: iteration,
-            snapshot_sha256: lastSnapshotSha,
+            snapshot_sha256: snapshotSha,
             blueprint_sha256: lastBlueprintSha,
+            ralplan_sha256: '',
             challenge_verdict: lastChallengeVerdict,
             critic_verdict: lastCriticVerdict,
+            freeze_allowed: false,
             short_circuited_at: null,
             can_promote: false,
             can_approve_from_file: false,
@@ -412,10 +515,12 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
         schema: 'prism.pre-hg1-ralplan/v1',
         status: 'CRITIC_REJECTED',
         iterations_used: maxIterations,
-        snapshot_sha256: lastSnapshotSha,
+        snapshot_sha256: snapshotSha,
         blueprint_sha256: lastBlueprintSha,
+        ralplan_sha256: '',
         challenge_verdict: lastChallengeVerdict,
         critic_verdict: lastCriticVerdict,
+        freeze_allowed: false,
         short_circuited_at: null,
         can_promote: false,
         can_approve_from_file: false,

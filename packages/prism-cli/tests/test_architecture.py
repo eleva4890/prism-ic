@@ -54,6 +54,19 @@ class ArchitectureTests(unittest.TestCase):
             self.assertFalse((ENGINE / key).exists(), key)
         self.assertFalse((PACKAGE / 'prism_core/cli.py').exists())
         extension = ENGINE / 'packages/pi-extension'
+        start_sh = extension / 'start.sh'
+        self.assertTrue(start_sh.is_file())
+        if (ENGINE / '.git').exists():
+            import subprocess
+            proc = subprocess.run(
+                ['git', '-C', str(ENGINE), 'ls-files', '-s', '--', 'packages/pi-extension/start.sh'],
+                capture_output=True, text=True,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                self.assertTrue(
+                    proc.stdout.startswith('100755 '),
+                    f'packages/pi-extension/start.sh must keep executable git mode 100755, got: {proc.stdout.strip()}',
+                )
         for folder in ('functions', 'hooks', 'actions'):
             for source in (extension / folder).rglob('*.ts'):
                 code = source.read_text()

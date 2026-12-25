@@ -37,7 +37,7 @@ Pass `scriptPath` (chip-root relative) and `args` to the `workflow` tool. Wrappe
 
 | scriptPath | Registered Function | Example args | Start Conditions & Purpose |
 |---|---|---|---|
-| `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{}` | Pre-HG1 ralplan: Architect blueprint → deterministic `ralplan-evidence` → Challenger → cross-vendor Critic |
+| `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{"intent_path":"/tmp/pre-hg1/intent.json"}` | Mandatory `interview-check` → baseline `compile-graph` & `ralplan-evidence` → CLI-schema Planner/Challenger/Critic (1–5 iter) → `prism.ralplan/v1` & `ralplan-check` |
 | `workflows/phase0-skeleton.js` | `prismSkeletonGate` | `{"epoch":1}` | Post-init entry. Reviews L1 connectivity, floorplan, budget estimates, and Watchlist before G1 Freeze |
 | `workflows/refine-block.js` | `prismRefineBlock` | `{"node":"W_frontend","base":"<pre-change SHA>"}` | Re-verifies an unlocked Work; runs parallel search only on measurement Fail |
 | `workflows/distill-epoch.js` | `prismDistillEpoch` | `{"epoch":1}` | Drafts knowledge deltas when at least one Work has valid full-corner measurements |

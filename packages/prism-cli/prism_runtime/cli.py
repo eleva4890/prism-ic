@@ -176,7 +176,13 @@ def _ralplan_check(args):
 
     prior_guards = load_json(args.prior_guards) if args.prior_guards is not None else None
     intent = load_json(args.intent)
-    ralplan = load_json(args.ralplan)
+    if str(args.ralplan) == '-':
+        raw_ralplan = sys.stdin.buffer.read(4 * 1024 * 1024 + 1)
+        if len(raw_ralplan) > 4 * 1024 * 1024:
+            raise ValueError('ralplan stdin payload exceeds 4 MiB')
+        ralplan = parse_json(raw_ralplan)
+    else:
+        ralplan = load_json(args.ralplan)
     gate = evaluate_pre_hg1_gate(
         intent_spec=intent,
         ralplan=ralplan,

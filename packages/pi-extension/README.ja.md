@@ -37,7 +37,7 @@ Undine HG1 の Architect と Reviewer は各 600 秒、測定と回答照合の 
 
 | scriptPath | 登録関数 | args 例 | 開始条件と目的 |
 |---|---|---|---|
-| `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{}` | Pre-HG1 ralplan：Architect 設計案 → 決定論的 `ralplan-evidence` → Challenger → 異ベンダー Critic |
+| `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{"intent_path":"/tmp/pre-hg1/intent.json"}` | 必須 `interview-check` → 決定論的 `compile-graph`・`ralplan-evidence` → 本体スキーマ検証付き Planner/Challenger/Critic（1〜5 反復）→ `prism.ralplan/v1` と `ralplan-check` |
 | `workflows/phase0-skeleton.js` | `prismSkeletonGate` | `{"epoch":1}` | 初回コミット後の入口。G1 凍結前に L1 疎通・配置・見積収支・Watchlist を審査 |
 | `workflows/refine-block.js` | `prismRefineBlock` | `{"node":"W_frontend","base":"<変更前SHA>"}` | 解放済み Work の再検証。測定 Fail のときだけ並列探索 |
 | `workflows/distill-epoch.js` | `prismDistillEpoch` | `{"epoch":1}` | 有効な全条件測定が 1 Work 以上あれば知見の草案を作成 |

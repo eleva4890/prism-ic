@@ -64,7 +64,7 @@ class ScaffoldTests(unittest.TestCase):
         self.assertEqual(git(self.root, 'branch', '--show-current'), 'bootstrap/prism-v031')
         self.assertEqual(git(self.root, 'remote'), '')
         self.assertEqual(load_json(self.root / HISTORY)['records'], {})
-        self.assertIn(f'eleva4890/prism/{WORKFLOW}@{PIN}', (self.root / CALLER).read_text())
+        self.assertIn(f'eleva4890/prism-ic/{WORKFLOW}@{PIN}', (self.root / CALLER).read_text())
         self.assertEqual(load_json(self.root / SETTINGS), {'modelAliases': MODELS, 'concurrency': 2, 'worktreeSetup': []})
         for key, fn in WRAPPERS.items():
             self.assertEqual((self.root / f'workflows/{key}.js').read_text(), f'return await {fn}(args);\n')
@@ -230,7 +230,7 @@ class ScaffoldTests(unittest.TestCase):
         engine = self.folder / 'trusted'
         engine.mkdir()
         git(engine, 'init', '-q')
-        git(engine, 'remote', 'add', 'origin', 'https://github.com/eleva4890/prism.git')
+        git(engine, 'remote', 'add', 'origin', 'https://github.com/eleva4890/prism-ic.git')
         for package in ('prism_core', 'prism_runtime', 'adapters'):
             shutil.copytree(Path(__file__).parents[1] / package, engine / 'packages/prism-cli' / package,
                             ignore=shutil.ignore_patterns('__pycache__'))
@@ -251,7 +251,7 @@ class ScaffoldTests(unittest.TestCase):
         workflow = engine / WORKFLOW
         workflow.parent.mkdir(parents=True)
         workflow.write_text('on: {workflow_call: {}}\njobs:\n  prism-gate:\n    steps:\n'
-                            f'      - with: {{repository: eleva4890/prism, ref: {revision}}}\n'
+                            f'      - with: {{repository: eleva4890/prism-ic, ref: {revision}}}\n'
                             '      - run: node engine/prism_core/cli.js gate-ci\n')
         old = commit(engine, 'legacy CI')
         with self.assertRaises(ValueError):

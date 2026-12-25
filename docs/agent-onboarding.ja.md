@@ -109,10 +109,15 @@ pi --offline --list-models
 初回コミットが `doctor --strict` を通ったら、ホストエージェントはチップリポジトリの操作を終え、[Pi 拡張](../packages/pi-extension/README.ja.md) の起動手順を利用者に渡す：
 
 - [Worker 隔離](worker-isolation.ja.md) に沿って環境変数（`PRISM_ENGINE_SHA`、`PRISM_CI_SHA`、`PRISM_MODE`、`PRISM_CLI`、`PRISM_WORKER_IMAGE`）を設定し、`bash "$ENGINE/packages/pi-extension/start.sh"` で Pi を起動。
-- Pi 内で `/prism-status`（5 ワークフロー登録確認）と `/prism-dashboard` を確認し、汎用 Pre-HG1 は `workflows/pre-hg1.js`（`{}`）、または `workflows/phase0-skeleton.js`（`{"epoch":1}`）から開始する。
+- Pi 内で `/prism-status`（5 ワークフロー登録確認）と `/prism-dashboard` を確認し、汎用 Pre-HG1 は `workflows/pre-hg1.js`（`{"intent_path":"/abs/path/outside-chip/intent.json"}`、中間ファイルはチップ外に置く）、または `workflows/phase0-skeleton.js`（`{"epoch":1}`）から開始する。
 - **承認モードの選び方**：YubiKey なしでローカル HG1 を進める場合は [trustful モード](trustful-hg1.ja.md)（Gatekeeper の専用ソフトウェア鍵）が手軽。高保証な HG1 および HG2 には [Strict（YubiKey）](yubikey-hg1.ja.md) を使う。
 
-## あとからモデルを変更する場合
+## モデル変更・旧テンプレートからの移行
+
+- **Engine / CI の SHA ペア**：`PRISM_CI_SHA` は `eleva4890/prism-ic` 上で `PRISM_ENGINE_SHA` の**異なる子孫コミット**である必要があります（最新ペアは [BOOTSTRAP.ja.md](../BOOTSTRAP.ja.md#0-信頼元を固定する) に集約）。
+- **旧テンプレートからの移行**（`prism.json` が `"mode": "undine"` または仮文字列 `ci_sha` の場合）：
+  1. `prism.json` の `mode` を `"chip"`、`ci_sha` を 40 桁の固定 `PRISM_CI_SHA` に更新する。
+  2. `"$PRISM_CLI" sync --root "$CHIP"` を実行して `.pi/pi-extensible-workflows/settings.json`・5 ワークフロー・`.github/workflows/prism-ci.yml` を再生成する。
 
 審査・凍結の途中でない既存チップでモデルを切り替える場合：
 1. `pi --offline --list-models` で認証済みモデル一覧を確認する（テンプレート既定の `gemini-3.1-pro` 等が手元環境にあるとは限らない）。

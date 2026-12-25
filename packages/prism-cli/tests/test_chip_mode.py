@@ -1,24 +1,28 @@
-"""End-to-end tests for `prism.json` SSOT, generic `chip` mode, and Pre-HG1 fail-closed checks."""
+"""End-to-end tests for `prism.json` SSOT, generic `chip` mode, strict prism-ic origin, and fail-closed checks."""
 import json
-import os
 from pathlib import Path
-import subprocess
-import sys
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from prism_core.canonical import canonical
+from prism_core.dag import compile_dag
+from prism_core.graph_compiler import compile_execution_graph
 from prism_fixtures import commit, git
 from prism_runtime.doctor import doctor
+from prism_runtime.documents import parse_dag, parse_json, parse_quantities
 from prism_runtime.pre_hg1_runner import run_ralplan_evidence_pass
+from prism_runtime.release import EXT, identity, render_workflow, workflow as verify_workflow
 from prism_runtime.scaffold import (
     CALLER,
     CHIP_REPOSITORY,
     CHIP_WORKFLOW,
     PRISM_CONFIG,
     PROJECT,
+    REPOSITORY,
     SETTINGS,
+    WORKFLOW,
     WRAPPERS,
     initialize,
     project_config,
@@ -31,7 +35,33 @@ CROSS_MODELS = {
     'prism-builder': 'google-ai-ultra/gemini-4-neon:medium',
     'prism-reviewer': 'openai-codex/gpt-6.3-astra:high',
 }
-AVAILABLE = ({v.rsplit(':', 1)[0] for v in CROSS_MODELS.values()}, {'prismPreHg1Ralplan', 'prismRefineBlock'})
+AVAILABLE = ({v.rsplit(':', 1)[0] for v in CROSS_MODELS.values()}, set(WRAPPERS.values()))
+
+CONNECTED_L1_PY = (
+    'from hashlib import sha256\nimport json\nfrom pathlib import Path\n'
+    'def main():\n'
+    '    a = json.loads(Path("workspace/cells/W_analog/design.json").read_text())\n'
+    '    d = json.loads(Path("workspace/cells/W_digital/design.json").read_text())\n'
+    '    raw = sha256(json.dumps({"a": a, "d": d}, sort_keys=True).encode()).hexdigest()\n'
+    '    print(json.dumps({"schema": "prism.l1-measurement/v1", "recipe": "test-l1/v1", "corners": ["tt"], '
+    '"metrics": {"margin_uv": int(a["headroom_uv"]) - 5000}, "blockers": [], "raw_sha256": raw, "visuals": []}, sort_keys=True))\n'
+    'if __name__ == "__main__": main()\n'
+)
+
+CONNECTED_WORK_PY = (
+    'from hashlib import sha256\nimport json, os\nfrom pathlib import Path\n'
+    'def main():\n'
+    '    wid = os.environ["PRISM_WORK_ID"]\n'
+    '    raw = Path(f"workspace/cells/{wid}/design.json").read_bytes()\n'
+    '    d = json.loads(raw.decode())\n'
+    '    checks = {"headroom": "Pass", "drc": "Pass", "lvs": "Pass"} if wid == "W_analog" else {"functional": "Pass", "drc": "Pass", "lvs": "Pass"}\n'
+    '    metrics = {"headroom_uv": int(d["headroom_uv"])} if wid == "W_analog" else {"cell_count": int(d["cell_count"])}\n'
+    '    recipe = "chip-analog-l3/v1" if wid == "W_analog" else "chip-digital-l3/v1"\n'
+    '    print(json.dumps({"schema": "prism.work-measurement/v1", "work": wid, "recipe": recipe, "corners": ["tt", "ss", "ff"], '
+    '"checks": checks, "metrics": metrics, "budget_usage": {"area_um2": int(d["area_um2"]), "idd_ua": int(d["idd_ua"])}, '
+    '"artifacts": {"design_sha256": sha256(raw).hexdigest()}}, sort_keys=True))\n'
+    'if __name__ == "__main__": main()\n'
+)
 
 
 class ChipModeTests(unittest.TestCase):
@@ -41,9 +71,10 @@ class ChipModeTests(unittest.TestCase):
         self.folder = Path(tmp.name)
         self.root = self.folder / 'chip'
 
-    def test_chip_init_sync_doctor_and_ralplan_evidence(self):
+    def test_chip_init_sync_and_fail_closed_starter_even_with_self_reported_true(self):
         res = initialize(self.root, 'chip', PIN, CROSS_MODELS)
         self.assertEqual(res['mode'], 'chip')
+        self.assertEqual(REPOSITORY, 'eleva4890/prism-ic')
         self.assertTrue((self.root / PRISM_CONFIG).is_file())
         self.assertFalse((self.root / PROJECT).exists())
 
@@ -64,29 +95,89 @@ class ChipModeTests(unittest.TestCase):
         self.assertIn(f'{CHIP_REPOSITORY}/{CHIP_WORKFLOW}@{PIN}', caller)
         self.assertTrue(sync(self.root, check=True)['ok'])
 
-        # Commit and run doctor + ralplan-evidence E2E
-        base = commit(self.root, 'chore: bootstrap generic chip')
-        with patch('prism_runtime.doctor._pi_rpc', return_value=AVAILABLE):
-            diag = doctor(self.root, expected_ci=PIN, mode='chip')
-        by_name = {c['name']: c['status'] for c in diag['checks']}
-        self.assertEqual(by_name['chip'], 'PASS')
-        self.assertEqual(by_name['vendors'], 'PASS')
-
+        # R-06: Even if Builder self-reports drc_clean/lvs_clean/functional_pass=true with area=1/cells=0,
+        # the unconnected generic starter MUST NOT return EVIDENCE_READY.
+        dig_path = self.root / 'workspace/cells/W_digital/design.json'
+        dig_path.write_text(
+            json.dumps({'area_um2': 1, 'cell_count': 0, 'idd_ua': 1, 'drc_clean': True, 'lvs_clean': True, 'functional_pass': True}),
+            encoding='utf-8',
+        )
+        base = commit(self.root, 'chore: bootstrap generic chip with self-reported true')
         ev = run_ralplan_evidence_pass(self.root, base)
-        self.assertEqual(ev['status'], 'EVIDENCE_READY')
-        self.assertTrue(ev['walking_skeleton_evidence']['l1_passed'])
-        self.assertTrue(ev['walking_skeleton_evidence']['dag_dry_run_passed'])
-        self.assertTrue(ev['walking_skeleton_evidence']['write_scope_tamper_rejected'])
+        self.assertEqual(ev['status'], 'MECHANICAL_BLOCKED')
+        self.assertFalse(ev['walking_skeleton_evidence']['l1_passed'])
+        self.assertFalse(ev['walking_skeleton_evidence']['dag_dry_run_passed'])
+
+    def test_connected_oracles_reach_evidence_ready_and_snapshot_tracks_all_inputs(self):
+        initialize(self.root, 'chip', PIN, CROSS_MODELS)
+        (self.root / 'verify/run_l1.py').write_text(CONNECTED_L1_PY, encoding='utf-8')
+        (self.root / 'verify/run_work.py').write_text(CONNECTED_WORK_PY, encoding='utf-8')
+        base1 = commit(self.root, 'connect test oracles')
+        ev1 = run_ralplan_evidence_pass(self.root, base1)
+        self.assertEqual(ev1['status'], 'EVIDENCE_READY')
+        self.assertTrue(ev1['walking_skeleton_evidence']['l1_passed'])
+        self.assertTrue(ev1['walking_skeleton_evidence']['dag_dry_run_passed'])
+        self.assertTrue(ev1['walking_skeleton_evidence']['write_scope_tamper_rejected'])
+
+        # F-07: Changing workspace design.json MUST change snapshot_sha256 so stale evidence is rejected.
+        analog_path = self.root / 'workspace/cells/W_analog/design.json'
+        analog = json.loads(analog_path.read_text(encoding='utf-8'))
+        analog['area_um2'] = int(analog['area_um2']) + 1900
+        analog_path.write_text(json.dumps(analog), encoding='utf-8')
+        base2 = commit(self.root, 'update analog area estimate')
+        ev2 = run_ralplan_evidence_pass(self.root, base2)
+        self.assertNotEqual(ev1['snapshot_sha256'], ev2['snapshot_sha256'])
+        self.assertNotEqual(
+            ev1['feasibility_evidence']['report_sha256'],
+            ev2['feasibility_evidence']['report_sha256'],
+        )
+
+    def test_strict_doctor_accepts_public_prism_ic_origin_and_executable_start_sh(self):
+        engine = self.folder / 'prism-ic'
+        engine.mkdir()
+        git(engine, 'init', '-q')
+        git(engine, 'remote', 'add', 'origin', 'https://github.com/eleva4890/prism-ic.git')
+        pkg_root = Path(__file__).parents[1]
+        for package in ('prism_core', 'prism_runtime', 'adapters'):
+            shutil.copytree(pkg_root / package, engine / 'packages/prism-cli' / package,
+                            ignore=shutil.ignore_patterns('__pycache__'))
+        for key in ('pyproject.toml', 'uv.lock'):
+            shutil.copy(pkg_root / key, engine / 'packages/prism-cli' / key)
+        shutil.copytree(pkg_root.parent / 'pi-extension', engine / EXT, ignore=shutil.ignore_patterns('node_modules'))
+        for file in engine.joinpath('packages').rglob('*'):
+            if file.is_file():
+                file.chmod(0o755 if file.name == 'start.sh' else 0o644)
+        engine_sha = commit(engine, 'engine commit')
+
+        wf_gate = engine / WORKFLOW
+        wf_gate.parent.mkdir(parents=True, exist_ok=True)
+        wf_gate.write_bytes(render_workflow(engine_sha))
+        wf_chip = engine / CHIP_WORKFLOW
+        wf_chip.write_text('name: PRISM chip gate\non: {workflow_call: {}}\n', encoding='utf-8')
+        ci_sha = commit(engine, 'ci commit')
+
+        initialize(self.root, 'chip', ci_sha, CROSS_MODELS)
+        commit(self.root, 'chip baseline')
+        identity(self.root, engine, engine_sha)
+        verify_workflow(engine, engine_sha, ci_sha)
+        with patch('prism_runtime.doctor._toolchain'), \
+             patch('prism_runtime.release.extensions', return_value=[engine / EXT]), \
+             patch('prism_runtime.doctor._pi_rpc', return_value=AVAILABLE):
+            diag = doctor(self.root, mode='chip', strict=True, expected_ci=ci_sha, engine=engine, engine_sha=engine_sha)
+        by_name = {c['name']: c['status'] for c in diag['checks']}
+        self.assertTrue(diag['ok'], diag['checks'])
+        self.assertEqual(by_name['engine'], 'PASS')
+        self.assertEqual(by_name['workflow'], 'PASS')
+        self.assertEqual(by_name['chip'], 'PASS')
+        self.assertEqual(by_name['entrypoints'], 'PASS')
 
     def test_prism_json_ssot_and_legacy_conflict_fails_closed(self):
         initialize(self.root, 'chip', PIN, CROSS_MODELS)
-        # Identical duplicate is accepted (transitional safety)
         legacy = self.root / PROJECT
         legacy.parent.mkdir(parents=True, exist_ok=True)
         legacy.write_bytes((self.root / PRISM_CONFIG).read_bytes())
         self.assertEqual(project_config(self.root)['models'], CROSS_MODELS)
 
-        # Differing duplicate MUST fail closed
         diverged = dict(json.loads(legacy.read_text(encoding='utf-8')))
         diverged['ci_sha'] = 'c5' * 20
         legacy.write_bytes(canonical(diverged) + b'\n')
@@ -101,50 +192,11 @@ class ChipModeTests(unittest.TestCase):
         (self.root / PRISM_CONFIG).unlink()
         self.assertEqual(project_config(self.root)['mode'], 'chip')
 
-    def test_generated_work_oracle_fails_closed_when_checks_missing(self):
-        initialize(self.root, 'chip', PIN, CROSS_MODELS)
-        analog_path = self.root / 'workspace/cells/W_analog/design.json'
-        analog = json.loads(analog_path.read_text(encoding='utf-8'))
-        del analog['drc_clean']
-        analog_path.write_text(json.dumps(analog), encoding='utf-8')
-        env = dict(os.environ, PRISM_WORK_ID='W_analog')
-        proc = subprocess.run(
-            [sys.executable, 'verify/run_work.py'],
-            cwd=self.root,
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn('drc_clean', proc.stderr)
-        self.assertEqual(git(self.root, 'rev-list', '--all'), '')
-
-    def test_snapshot_hash_changes_when_feasibility_input_changes(self):
-        initialize(self.root, 'chip', PIN, CROSS_MODELS)
-        base1 = commit(self.root, 'baseline')
-        ev1 = run_ralplan_evidence_pass(self.root, base1)
-
-        analog_path = self.root / 'workspace/cells/W_analog/design.json'
-        analog = json.loads(analog_path.read_text(encoding='utf-8'))
-        analog['area_um2'] = int(analog['area_um2']) + 1900
-        analog_path.write_text(json.dumps(analog), encoding='utf-8')
-        base2 = commit(self.root, 'update analog area estimate')
-        ev2 = run_ralplan_evidence_pass(self.root, base2)
-
-        self.assertNotEqual(ev1['snapshot_sha256'], ev2['snapshot_sha256'])
-        self.assertNotEqual(
-            ev1['feasibility_evidence']['report_sha256'],
-            ev2['feasibility_evidence']['report_sha256'],
-        )
-
     def test_compile_graph_reports_budget_overcommit_warning(self):
         initialize(self.root, 'chip', PIN, CROSS_MODELS)
         budget_path = self.root / 'governance/budget.yaml'
         text = budget_path.read_text(encoding='utf-8').replace('area_um2: 60000', 'area_um2: 30000')
         budget_path.write_text(text, encoding='utf-8')
-        from prism_core.dag import compile_dag
-        from prism_core.graph_compiler import compile_execution_graph
-        from prism_runtime.documents import parse_dag, parse_json, parse_quantities
         nodes = compile_dag(parse_dag((self.root / 'governance/dag.yaml').read_bytes()))
         plan = parse_json((self.root / 'governance/plan.json').read_bytes())
         budget = parse_quantities(budget_path.read_bytes())

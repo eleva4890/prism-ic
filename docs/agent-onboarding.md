@@ -109,10 +109,15 @@ Once initialized, optionally start the read-only local dashboard so the user can
 After the initial commit passes `doctor --strict`, the host agent stops editing the chip repository and hands the user the launch command for [Pi Extension](../packages/pi-extension/README.md):
 
 - Launch Pi via `bash "$ENGINE/packages/pi-extension/start.sh"` (with `PRISM_ENGINE_SHA`, `PRISM_CI_SHA`, `PRISM_MODE`, `PRISM_CLI`, `PRISM_WORKER_IMAGE` set per [Worker Isolation](worker-isolation.md)).
-- Inside Pi, verify `/prism-status` shows all 5 registered workflows, run `/prism-dashboard` to connect the live monitor, and start `workflows/pre-hg1.js` (`{}`) for generic Pre-HG1 or `workflows/phase0-skeleton.js` (`{"epoch":1}`).
+- Inside Pi, verify `/prism-status` shows all 5 registered workflows, run `/prism-dashboard` to connect the live monitor, and start `workflows/pre-hg1.js` (`{"intent_path":"/abs/path/outside-chip/intent.json"}` — keep intermediate Pre-HG1 files outside the chip repo) or `workflows/phase0-skeleton.js` (`{"epoch":1}`).
 - **Approval mode tip**: For local personal HG1 without a hardware key, use [trustful mode](trustful-hg1.md) (dedicated software key on Gatekeeper). Reserve [Strict YubiKey mode](yubikey-hg1.md) for high-assurance HG1 and HG2.
 
-## Changing Your Models Later
+## Changing Your Models Later & Migrating Legacy Templates
+
+- **Engine / CI SHA pair**: `PRISM_CI_SHA` must be a **distinct descendant commit** of `PRISM_ENGINE_SHA` in `eleva4890/prism-ic` (see the pinned pair in [Bootstrap](../BOOTSTRAP.md#0-pin-trust-roots)).
+- **Migrating an older template chip** (where `prism.json` has `"mode": "undine"` or placeholder `ci_sha`):
+  1. Set `"mode": "chip"` and replace `"ci_sha"` with the pinned 40-char `PRISM_CI_SHA` in `prism.json`.
+  2. Run `"$PRISM_CLI" sync --root "$CHIP"` to regenerate `.pi/pi-extensible-workflows/settings.json`, all 5 workflows, and `.github/workflows/prism-ci.yml`.
 
 To switch models on an existing chip repository (outside an active review/freeze):
 1. Check your authenticated models with `pi --offline --list-models` (do not assume default placeholders like `gemini-3.1-pro` exist in your account).
