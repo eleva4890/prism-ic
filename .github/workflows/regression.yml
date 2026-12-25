@@ -151,6 +151,33 @@ jobs:
             "$py" -I -B "tools/yubikey/$suite.py" -v
           done
 
+  e2e-a:
+    needs: hg1-proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: M9 A with disposable credentials and offline service fixtures
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-cryptography
+          /usr/bin/python3.12 -I -B tools/yubikey/prepare.py --hg1
+          /usr/bin/python3.12 -I -m venv --system-site-packages "$RUNNER_TEMP/verifier"
+          py="$RUNNER_TEMP/verifier/bin/python"
+          "$py" -I -m pip --isolated install --no-index --no-deps .artifacts/yubikey/wheels/*.whl
+          "$py" -IB tools/yubikey/e2e.py "$RUNNER_TEMP/m9"
+      - name: Retain only the test journal
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m9-a-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/m9/run.json
+          if-no-files-found: error
+          retention-days: 14
+
   legacy-reference:
     needs: [detect-legacy, hg1-proof]
     if: needs.detect-legacy.outputs.run_legacy == 'true'
@@ -160,7 +187,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - name: Legacy reference-chip Python tests, ci/undine, HG2 ceremony and M9 A
+      - name: Legacy reference-chip Python tests, ci/undine and HG2 ceremony
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -176,12 +203,3 @@ jobs:
           py="$RUNNER_TEMP/verifier/bin/python"
           "$py" -I -m pip --isolated install --no-index --no-deps .artifacts/yubikey/wheels/*.whl
           "$py" -I -B tools/yubikey/test_hg2_ceremony.py -v
-          "$py" -IB tools/yubikey/e2e.py "$RUNNER_TEMP/m9"
-      - name: Retain only the M9 A test journal
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: m9-a-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/m9/run.json
-          if-no-files-found: ignore
-          retention-days: 14
