@@ -389,3 +389,100 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(dag_view['states']['work'], '3 / 4 Valid')
         self.assertEqual(dag_view['states']['freeze'], 'frozen')
         self.assertEqual(dag_view['integration_label'], 'I_top · 統合')
+
+    def test_progress_emitter_atomic_unfrozen_guard_and_epoch_rollover(self):
+        import subprocess
+        from prism_runtime.progress import ProgressEmitter, emit_hg2_dossier_progress, write_progress_atomic
+        with TemporaryDirectory() as td:
+            root = Path(td) / 'chip'
+            root.mkdir()
+            subprocess.run(['git', '-C', str(root), 'init', '-q', '-b', 'main'], check=True)
+            out = Path(td) / 'live' / 'dashboard_progress.json'
+            # Unfrozen emitter must NEVER emit Valid/Pass in work or budget states.
+            em = ProgressEmitter(
+                out,
+                chip_root=root,
+                project_name='demo-ldo',
+                profile='prism.chip-dag-status/v1',
+                commit_sha='a' * 40,
+                work_nodes=['W_a', 'W_b'],
+                work_waves=[['W_a'], ['W_b']],
+                critical_path_works=['W_a', 'W_b'],
+                epoch=2,
+                freeze_verified=False,
+            )
+            em.start_dag(label_suffix='A_budget_check / I_top → HG2')
+            em.mark_work_running('W_a', elapsed_ms=10)
+            mid = json.loads(out.read_text(encoding='utf-8'))
+            self.assertEqual(mid['work']['W_a'], 'Running')
+            self.assertEqual(mid['states']['freeze'], 'unfrozen')
+            self.assertEqual(snapshot('undine', out)['work']['W_a'], 'Running')
+            em.mark_work_resolution('W_a', resolution='executed_pass', admitted_ms=10, completed_ms=50, on_critical_path=True)
+            em.mark_work_resolution('W_b', resolution='quarantined', admitted_ms=50, completed_ms=50, quarantined_by=['W_a'])
+            after_w = json.loads(out.read_text(encoding='utf-8'))
+            self.assertEqual(after_w['work']['W_a'], 'DryRunPass')
+            self.assertEqual(after_w['work']['W_b'], 'Quarantined')
+            self.assertEqual(after_w['states']['work'], '1 / 2 DryRun')
+            # Rejects progress path inside chip repo.
+            with self.assertRaises(ValueError):
+                write_progress_atomic(root / 'inside.json', after_w, chip_root=root)
+            # Epoch 3 rollover clears stale Epoch 2 signing/dossiers while preserving xschem UI context.
+            stale = {
+                **after_w,
+                'signing': {'gate': 'old-ep2-gate'},
+                'dossiers': {'hg1': 'old-ep2-hg1'},
+            }
+            write_progress_atomic(out, stale, chip_root=root)
+            em_ep3 = ProgressEmitter(
+                out,
+                chip_root=root,
+                project_name='demo-ldo',
+                profile='prism.chip-dag-status/v1',
+                commit_sha='b' * 40,
+                work_nodes=['W_a', 'W_b'],
+                epoch=3,
+                freeze_verified=True,
+            )
+            em_ep3.start_dag()
+            ep3_doc = json.loads(out.read_text(encoding='utf-8'))
+            self.assertNotIn('signing', ep3_doc)
+            self.assertNotIn('dossiers', ep3_doc)
+            self.assertEqual(ep3_doc['epoch'], 3)
+            # emit_hg2_dossier_progress replaces stale spec_margins and matches dashboard_view schema.
+            manifest = {
+                'project': 'demo-ldo',
+                'candidate_id': 'cand_ep3',
+                'parent_hg1': {'epoch': 3},
+                'worktree_ref': 'main@' + 'c' * 40,
+                'escalation_state': 'READY_WITH_WAIVERS',
+                'layer0_ci': {
+                    'hg1_freeze_intact': True,
+                    'nodes': [{'id': 'W_a', 'can_tapeout': True}, {'id': 'W_b', 'can_tapeout': True}],
+                },
+                'layer1_reviewer': {'model_id': 'openai-codex/gpt-6.3-astra:high'},
+            }
+            ssot = {
+                'tapeout_allowed': True,
+                'hard_blockers': [],
+                'pending_checks': [],
+                'dut_equivalence_ok': True,
+                'derived_scorecard': [
+                    {
+                        'contract_id': 'C-01', 'metric': 'Phase Margin', 'must_limit': '>= 50.0 deg',
+                        'worst_measured': '53.27 deg', 'worst_corner': 'MC N=200', 'margin_text': '+3.3 deg',
+                        'passed': True,
+                    },
+                ],
+                'evidence_graph': {'nodes': [{'kind': 'Claim', 'status': 'Verified'}]},
+                'loop_posterior': {
+                    'decision': {'recommended_transition': 'HOLD_FOR_HUMAN_HG2', 'rationale': 'ok'},
+                    'uncertainty': {'dominant_source': 'none', 'joint_defect_risk_ppm': 0},
+                    'regret': {'stop_loss_cents': 0, 'actions': {}},
+                },
+            }
+            emit_hg2_dossier_progress(out, manifest=manifest, ssot=ssot, audit_md='# audit', review_md='# review')
+            hg2_doc = json.loads(out.read_text(encoding='utf-8'))
+            self.assertEqual(hg2_doc['states']['hg2'], 'READY_WITH_WAIVERS')
+            self.assertEqual(hg2_doc['spec_margins'][0]['measured'], 53)
+            self.assertEqual(snapshot('undine', out)['states']['hg2'], 'READY_WITH_WAIVERS')
+            self.assertEqual(list((Path(td) / 'live').glob('.prism-progress-*.tmp')), [])

@@ -35,6 +35,7 @@ from prism_core.work_contract import (
 from . import approval
 from .documents import file_hashes, load_json, parse_dag, parse_json, parse_quantities
 from .git_snapshot import Revision, commit_parents, require_external
+from .progress import ProgressEmitter
 from .trial_ledger import append_trial_record, load_trial_ledger
 
 ORACLE_PREFIX = 'verify/'
@@ -420,6 +421,8 @@ def run_chip_dag(
     timeout=120,
     scheduler='frontier',
     duration_hints_ms=None,
+    progress_out=None,
+    progress_emitter=None,
 ):
     """Evaluate generic chip Merkle DAG, dispatch Works via Dependency-Frontier or Wave scheduler, and propose Meso Level-1 transfers."""
     root_path = Path(root)
@@ -504,6 +507,32 @@ def run_chip_dag(
     def _elapsed_ms() -> int:
         return max(0, (time.monotonic_ns() - t0_ns) // 1_000_000)
 
+    emitter: ProgressEmitter | None = progress_emitter
+    if emitter is None and progress_out is not None:
+        contract_doc = parse_json(frozen_files['governance/contract.json']) if 'governance/contract.json' in frozen_files else None
+        p_name = (
+            str(contract_doc.get('chip_name') or contract_doc.get('project') or '')[:120]
+            if isinstance(contract_doc, dict) else ''
+        ) or root_path.name or 'prism-chip'
+        integ_nodes = [n.id for n in nodes if n.kind == 'Integration' and n.id != 'G1_walking_skeleton']
+        emitter = ProgressEmitter(
+            progress_out,
+            chip_root=root_path,
+            project_name=p_name,
+            profile='prism.chip-dag-status/v1',
+            commit_sha=candidate_commit,
+            work_nodes=work_ids,
+            work_waves=compiled_graph['parallel_waves'],
+            critical_path_works=compiled_graph['critical_path_works'],
+            epoch=plan['epoch'],
+            integration_label=f'{integ_nodes[0]} · 統合' if integ_nodes else 'I_top · 統合',
+            freeze_verified=freeze_verified,
+            budget_doc=budget,
+        )
+    if emitter is not None:
+        integ_nodes = [n.id for n in nodes if n.kind == 'Integration' and n.id != 'G1_walking_skeleton']
+        emitter.start_dag(initial_dag=initial_dag, label_suffix=f'A_budget_check / {integ_nodes[0] if integ_nodes else "I_top"} → HG2')
+
     def _worker(wid: str) -> dict:
         overlay = list(compiled_graph['works'][wid]['overlay_write_scope'])
         res = _execute_work_in_isolated_scratch(
@@ -577,31 +606,45 @@ def run_chip_dag(
                 now_ms = _elapsed_ms()
                 for ec_wid in step['early_cutoff']:
                     reused_set.add(ec_wid)
+                    crit = bool(compiled_graph['works'][ec_wid]['on_critical_path'])
                     frontier_trace.append({
                         'work': ec_wid,
                         'resolution': 'early_cutoff',
                         'admitted_ms': now_ms,
                         'completed_ms': now_ms,
                         'duration_ms': 0,
-                        'on_critical_path': bool(compiled_graph['works'][ec_wid]['on_critical_path']),
+                        'on_critical_path': crit,
                         'quarantined_by': [],
                     })
+                    if emitter is not None:
+                        emitter.mark_work_resolution(
+                            ec_wid, resolution='early_cutoff', admitted_ms=now_ms,
+                            completed_ms=now_ms, on_critical_path=crit,
+                        )
                 for q_wid in step['quarantined']:
                     q_roots = list(f_state['quarantined'].get(q_wid, []))
                     quarantined_works[q_wid] = q_roots
+                    crit = bool(compiled_graph['works'][q_wid]['on_critical_path'])
                     frontier_trace.append({
                         'work': q_wid,
                         'resolution': 'quarantined',
                         'admitted_ms': now_ms,
                         'completed_ms': now_ms,
                         'duration_ms': 0,
-                        'on_critical_path': bool(compiled_graph['works'][q_wid]['on_critical_path']),
+                        'on_critical_path': crit,
                         'quarantined_by': q_roots,
                     })
+                    if emitter is not None:
+                        emitter.mark_work_resolution(
+                            q_wid, resolution='quarantined', admitted_ms=now_ms,
+                            completed_ms=now_ms, on_critical_path=crit, quarantined_by=q_roots,
+                        )
                 for disp_wid in step['dispatch']:
                     disp_ms = _elapsed_ms()
                     admitted_at[disp_wid] = disp_ms
                     recorded_inputs_at_dispatch[disp_wid] = dict(cur_dag['nodes'][disp_wid]['inputs'])
+                    if emitter is not None:
+                        emitter.mark_work_running(disp_wid, elapsed_ms=disp_ms)
                     in_flight[pool.submit(_worker, disp_wid)] = disp_wid
 
                 if not in_flight:
@@ -640,27 +683,41 @@ def run_chip_dag(
                         done_wid,
                         passed=passed,
                     )
+                    crit_done = bool(compiled_graph['works'][done_wid]['on_critical_path'])
+                    res_kind = 'executed_pass' if passed else 'executed_fail'
                     frontier_trace.append({
                         'work': done_wid,
-                        'resolution': 'executed_pass' if passed else 'executed_fail',
+                        'resolution': res_kind,
                         'admitted_ms': start_ms,
                         'completed_ms': done_ms,
                         'duration_ms': max(0, done_ms - start_ms),
-                        'on_critical_path': bool(compiled_graph['works'][done_wid]['on_critical_path']),
+                        'on_critical_path': crit_done,
                         'quarantined_by': [],
                     })
+                    if emitter is not None:
+                        emitter.mark_work_resolution(
+                            done_wid, resolution=res_kind, admitted_ms=start_ms,
+                            completed_ms=done_ms, on_critical_path=crit_done,
+                            reasons=None if passed else list(res['gate']['reasons']),
+                        )
                     for q_wid in q_now:
                         q_roots = list(f_state['quarantined'].get(q_wid, [done_wid]))
                         quarantined_works[q_wid] = q_roots
+                        crit_q = bool(compiled_graph['works'][q_wid]['on_critical_path'])
                         frontier_trace.append({
                             'work': q_wid,
                             'resolution': 'quarantined',
                             'admitted_ms': done_ms,
                             'completed_ms': done_ms,
                             'duration_ms': 0,
-                            'on_critical_path': bool(compiled_graph['works'][q_wid]['on_critical_path']),
+                            'on_critical_path': crit_q,
                             'quarantined_by': q_roots,
                         })
+                        if emitter is not None:
+                            emitter.mark_work_resolution(
+                                q_wid, resolution='quarantined', admitted_ms=done_ms,
+                                completed_ms=done_ms, on_critical_path=crit_q, quarantined_by=q_roots,
+                            )
 
     elif not status_only:
         for wave in parallel_work_waves(nodes):
@@ -681,21 +738,30 @@ def run_chip_dag(
                 nxt = cur_dag['nodes'][wid]['next']
                 if nxt == 'keep':
                     reused_set.add(wid)
+                    crit = bool(compiled_graph['works'][wid]['on_critical_path'])
                     frontier_trace.append({
                         'work': wid,
                         'resolution': 'early_cutoff',
                         'admitted_ms': now_ms,
                         'completed_ms': now_ms,
                         'duration_ms': 0,
-                        'on_critical_path': bool(compiled_graph['works'][wid]['on_critical_path']),
+                        'on_critical_path': crit,
                         'quarantined_by': [],
                     })
+                    if emitter is not None:
+                        emitter.mark_work_resolution(
+                            wid, resolution='early_cutoff', admitted_ms=now_ms,
+                            completed_ms=now_ms, on_critical_path=crit,
+                        )
                 elif nxt in ('verify', 'reverify'):
                     to_run.append(wid)
             if not to_run:
                 continue
 
             wave_start_ms = _elapsed_ms()
+            if emitter is not None:
+                for wid in to_run:
+                    emitter.mark_work_running(wid, elapsed_ms=wave_start_ms)
             with ThreadPoolExecutor(max_workers=min(int(max_workers), len(to_run))) as pool:
                 futures = [(wid, pool.submit(_worker, wid)) for wid in to_run]
                 wave_outputs = [(wid, fut.result(), _elapsed_ms()) for wid, fut in futures]
@@ -717,15 +783,23 @@ def run_chip_dag(
                 else:
                     active_receipts.pop(wid, None)
                     failed_works[wid] = res
+                crit_w = bool(compiled_graph['works'][wid]['on_critical_path'])
+                res_kind = 'executed_pass' if passed else 'executed_fail'
                 frontier_trace.append({
                     'work': wid,
-                    'resolution': 'executed_pass' if passed else 'executed_fail',
+                    'resolution': res_kind,
                     'admitted_ms': wave_start_ms,
                     'completed_ms': done_ms,
                     'duration_ms': max(0, done_ms - wave_start_ms),
-                    'on_critical_path': bool(compiled_graph['works'][wid]['on_critical_path']),
+                    'on_critical_path': crit_w,
                     'quarantined_by': [],
                 })
+                if emitter is not None:
+                    emitter.mark_work_resolution(
+                        wid, resolution=res_kind, admitted_ms=wave_start_ms,
+                        completed_ms=done_ms, on_critical_path=crit_w,
+                        reasons=None if passed else list(res['gate']['reasons']),
+                    )
 
     executed_works: list[str] = [w for w in work_ids if w in work_results]
     reused_works: list[str] = [w for w in work_ids if w in reused_set]
@@ -789,6 +863,9 @@ def run_chip_dag(
             'receipts': active_receipts,
         }
         out_path.write_bytes(canonical(bundle_out) + b'\n')
+
+    if emitter is not None:
+        emitter.finish_dag(final_dag=final_dag, meso_count=len(meso_proposals))
 
     return {
         'frozen_commit': frozen_commit,

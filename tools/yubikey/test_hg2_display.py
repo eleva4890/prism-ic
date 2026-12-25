@@ -22,8 +22,13 @@ from prism_core.hg1 import RP
 
 def trial_pin():
     # Independent test-only pin for the 99z fixture. Never take it from the peer.
-    return dict(repo='eleva4890/prism-stage0-dac4', repo_id=123, engine_sha='6'*40, ci_sha='7'*40,
-                subject_sha256='293525c9836e5927daa5b5f11fd539c1333d0c69b1cc514dfd9e556ab99f9c0b',
+    import test_hg2 as cases
+    from prism_core.hg1 import YUBIKEY
+    owner = {'schema': YUBIKEY, 'repo': 'eleva4890/prism-stage0-dac4', 'repo_id': 123,
+             'approver': 'tester', 'fingerprint': digest('pin')}
+    case = cases.fixture(owner)
+    return dict(repo=owner['repo'], repo_id=owner['repo_id'], engine_sha='6'*40, ci_sha='7'*40,
+                subject_sha256=hg2.subject(case['candidate'], case['build']),
                 software_sha256=hg2_session.software())
 
 

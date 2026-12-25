@@ -26,6 +26,7 @@ from prism_core.work_contract import validate_oracle_path
 
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities, publish
 from .git_snapshot import Revision, git, require_external
+from .progress import ProgressEmitter, emit_hg1_dossier_progress
 from .oracle_runner import (
     GOVERNANCE_PREFIX,
     ORACLE_PREFIX,
@@ -136,6 +137,7 @@ def run_ralplan_evidence_pass(
     max_workers: int = 4,
     timeout: int = 120,
     output_path: Path | None = None,
+    progress_out: Path | None = None,
 ) -> dict[str, Any]:
     """Run deterministic Feasibility Study + Walking Skeleton + Write-Scope Tamper Probe for one ralplan iteration."""
     root_path = Path(root)
@@ -144,6 +146,35 @@ def run_ralplan_evidence_pass(
     files = Revision.at(root_path, commit).read_head()
     snap_sha = compute_pre_hg1_snapshot_sha256(files)
     oracle_sha = oracle_tree_digest(files)
+
+    emitter: ProgressEmitter | None = None
+    if progress_out is not None:
+        contract_doc = parse_json(files['governance/contract.json']) if 'governance/contract.json' in files else None
+        p_name = (
+            str(contract_doc.get('chip_name') or contract_doc.get('project') or '')[:120]
+            if isinstance(contract_doc, dict) else ''
+        ) or root_path.name or 'prism-chip'
+        plan_tmp = parse_json(files[PLAN_PATH]) if PLAN_PATH in files else {}
+        bud_tmp = parse_quantities(files['governance/budget.yaml']) if 'governance/budget.yaml' in files else None
+        w_tmp = list(((plan_tmp.get('dag') or {}).get('work_nodes') or ['W_core']))
+        emitter = ProgressEmitter(
+            progress_out,
+            chip_root=root_path,
+            project_name=p_name,
+            profile='prism.chip-dag-status/v1',
+            commit_sha=commit,
+            work_nodes=w_tmp,
+            epoch=plan_tmp.get('epoch') if isinstance(plan_tmp.get('epoch'), int) else None,
+            freeze_verified=False,
+            budget_doc=bud_tmp,
+        )
+        emitter.update_pre_hg1_stage(
+            stage_action='Feasibility Study',
+            outcome='RUNNING',
+            summary=f'Running {feasibility_cmd} in read-only /tmp sandbox',
+            skeleton_status='Pending',
+            hg1_state='observed',
+        )
 
     feas = run_feasibility_oracle(
         root_path,
@@ -159,6 +190,27 @@ def run_ralplan_evidence_pass(
     }
 
     if not feas['evaluation']['feasible']:
+        if emitter is not None:
+            emitter.update_pre_hg1_stage(
+                stage_action='Feasibility Study',
+                outcome='INFEASIBLE',
+                summary='Physical feasibility failed; halted before Walking Skeleton',
+                skeleton_status='Unverified',
+                hg1_state='EXPLORATION_BLOCKED',
+                pre_hg1_summary={
+                    'interview_clarity_pct': 0,
+                    'feasibility_verdict': 'INFEASIBLE',
+                    'ralplan_status': 'ESCALATED_INFEASIBLE',
+                    'ralplan_iteration': 1,
+                    'ralplan_max_iterations': 5,
+                    'skeleton_status': 'SKIPPED',
+                    'options_compared': len(feas['report'].get('options_evaluated') or []),
+                    'pre_mortem_bound': 0,
+                    'pre_mortem_total': 0,
+                    'min_reserve_pct': 0,
+                    'freeze_allowed': False,
+                },
+            )
         skel_skipped = {
             'snapshot_sha256': snap_sha,
             'l1_passed': False,
@@ -201,6 +253,14 @@ def run_ralplan_evidence_pass(
     plan_sha = compiled_graph['plan_sha256']
     waves = compiled_graph['parallel_waves']
 
+    if emitter is not None:
+        emitter.update_pre_hg1_stage(
+            stage_action='L1 Walking Skeleton',
+            outcome='RUNNING',
+            summary=f'Feasibility PASS; running {l1_cmd}',
+            skeleton_status='Running',
+        )
+
     l1_res = run_l1_oracle(root_path, commit, oracle_cmd=l1_cmd, timeout=timeout)
     l1_blockers = list(l1_res['measurement']['blockers'])
     l1_ok = len(l1_blockers) == 0
@@ -212,6 +272,7 @@ def run_ralplan_evidence_pass(
         allow_unfrozen_dry_run=True,
         max_workers=max_workers,
         timeout=timeout,
+        progress_emitter=emitter,
     )
     failed_works = sorted(dag_res['failed_works'].keys())
     b_verdict = (dag_res['dag_status']['nodes'].get('A_budget_check') or {}).get('verdict')
@@ -248,6 +309,26 @@ def run_ralplan_evidence_pass(
         'max_parallelism': compiled_graph['max_parallelism'],
     }
     canonical(payload)
+    if emitter is not None:
+        emitter.update_pre_hg1_stage(
+            stage_action='Ralplan Evidence Complete',
+            outcome='PASS' if all_ready else 'BLOCKED',
+            summary=f'status={payload["status"]}, l1_ok={l1_ok}, dag_ok={dag_ok}, tamper_rejected={tamper_ok}',
+            skeleton_status='DryRunPass' if (l1_ok and dag_ok and tamper_ok) else 'Fail',
+            pre_hg1_summary={
+                'interview_clarity_pct': 0,
+                'feasibility_verdict': str(feas['report'].get('verdict') or 'FEASIBLE'),
+                'ralplan_status': payload['status'],
+                'ralplan_iteration': 1,
+                'ralplan_max_iterations': 5,
+                'skeleton_status': 'PASS' if (l1_ok and dag_ok and tamper_ok) else 'FAIL',
+                'options_compared': len(feas['report'].get('options_evaluated') or []),
+                'pre_mortem_bound': 0,
+                'pre_mortem_total': 0,
+                'min_reserve_pct': max(0, int(feas['evaluation'].get('min_reserve_permille', 0)) // 10),
+                'freeze_allowed': False,
+            },
+        )
     if output_path is not None:
         require_external(root_path, output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -324,6 +405,7 @@ def compile_hg1_pdr_bundle(
     extra_visuals: dict[str, str] | None = None,
     max_ambiguity_permille: int = 150,
     min_reserve_permille: int = 150,
+    progress_out: Path | None = None,
 ) -> dict[str, Any]:
     """Compile SSOT-verified HG1 PDR Manifest, Evidence Graph, Markdown, SVGs, and standalone HTML."""
     root_path = Path(root)
@@ -450,6 +532,20 @@ def compile_hg1_pdr_bundle(
         vis_files = {k: v.encode('utf-8') for k, v in sorted(svg_map.items()) if v}
         if vis_files:
             publish(out_path / 'visuals', vis_files)
+
+    if progress_out is not None:
+        emit_hg1_dossier_progress(
+            progress_out,
+            chip_root=root_path,
+            manifest=manifest,
+            ssot=ssot,
+            review_md=review_md,
+            work_nodes=work_nodes,
+            work_waves=waves,
+            critical_path_works=compiled_graph['critical_path_works'] if compiled_graph else [],
+            budget_doc=budget,
+            integration_label=f'{integ_nodes[0]} · 統合' if integ_nodes else 'I_top · 統合',
+        )
 
     return {
         'manifest': manifest,

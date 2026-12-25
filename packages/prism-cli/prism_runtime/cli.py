@@ -88,6 +88,7 @@ def _oracle_dag(args):
         max_workers=args.workers,
         timeout=args.timeout,
         scheduler=args.scheduler,
+        progress_out=args.progress_out,
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
@@ -135,6 +136,7 @@ def _ralplan_evidence(args):
         max_workers=args.workers,
         timeout=args.timeout,
         output_path=args.output,
+        progress_out=args.progress_out,
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
@@ -224,6 +226,7 @@ def _hg1_dossier(args):
         extra_visuals=extra_vis,
         max_ambiguity_permille=args.max_ambiguity_permille,
         min_reserve_permille=args.min_reserve_permille,
+        progress_out=args.progress_out,
     )
     ssot = bundle['ssot']
     payload = {
@@ -402,6 +405,16 @@ def _hg2_dossier(args):
         vis_files = {svg_name: svg_body.encode('utf-8') for svg_name, svg_body in sorted(svg_map.items()) if svg_body}
         if vis_files:
             publish(args.output / 'visuals', vis_files)
+    if args.progress_out is not None:
+        from .progress import emit_hg2_dossier_progress
+        emit_hg2_dossier_progress(
+            args.progress_out,
+            manifest=manifest,
+            ssot=ssot,
+            audit_md=audit_md,
+            review_md=review_md,
+            trials=trials,
+        )
     payload = {
         'manifest': manifest,
         'manifest_sha256': digest(manifest),
@@ -945,6 +958,8 @@ def main(argv=None):
                        help='Work scheduling engine: dynamic dependency-frontier (default) or synchronous wave')
     o_dag.add_argument('--workers', type=int, default=4, help='parallel Work execution width (1-8)')
     o_dag.add_argument('--timeout', type=int, default=120)
+    o_dag.add_argument('--progress-out', type=Path,
+                       help='external JSON path updated atomically on each DAG/Work transition for live dashboard')
     o_dag.add_argument('--json', action='store_true')
     o_dag.set_defaults(handler=_oracle_dag)
     h2_doc = commands.add_parser('hg2-dossier', help='build 3-layer HG2 manifest, Reviewer Audit, and Dossier')
@@ -954,6 +969,8 @@ def main(argv=None):
     h2_doc.add_argument('--trial-ledger', type=Path, help='optional external JSONL Trial Ledger for lineage')
     h2_doc.add_argument('--bayesian-priors', type=Path, help='optional prior Epoch bayesian_priors.json')
     h2_doc.add_argument('--output', type=Path, help='optional output directory for dossier files')
+    h2_doc.add_argument('--progress-out', type=Path,
+                        help='external JSON path updated atomically with HG2 dossier and Evidence Graph metrics')
     h2_doc.add_argument('--json', action='store_true')
     h2_doc.set_defaults(handler=_hg2_dossier)
     iv_chk = commands.add_parser(
@@ -977,6 +994,8 @@ def main(argv=None):
     rp_ev.add_argument('--workers', type=int, default=4)
     rp_ev.add_argument('--timeout', type=int, default=120)
     rp_ev.add_argument('--output', type=Path, help='external output path for ralplan_evidence.json')
+    rp_ev.add_argument('--progress-out', type=Path,
+                       help='external JSON path updated atomically during Feasibility, L1, and DAG dry-run stages')
     rp_ev.add_argument('--json', action='store_true')
     rp_ev.set_defaults(handler=_ralplan_evidence)
     rp_chk = commands.add_parser(
@@ -1008,6 +1027,8 @@ def main(argv=None):
     h1_doc.add_argument('--max-ambiguity-permille', type=int, default=150)
     h1_doc.add_argument('--min-reserve-permille', type=int, default=150)
     h1_doc.add_argument('--output', type=Path, help='external output directory for HG1 PDR dossier bundle')
+    h1_doc.add_argument('--progress-out', type=Path,
+                        help='external JSON path updated atomically with HG1 PDR review state')
     h1_doc.add_argument('--json', action='store_true')
     h1_doc.set_defaults(handler=_hg1_dossier)
     cg_cmd = commands.add_parser(
