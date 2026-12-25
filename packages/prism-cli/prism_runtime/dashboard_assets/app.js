@@ -656,11 +656,11 @@ function renderXschemSvg(xsch) {
   const pad = Math.max(bw, bh) * 0.055 + 10;
   const baseVb = { x: bx0 - pad, y: by0 - pad, w: bw + 2 * pad, h: bh + 2 * pad };
   let curVb = { ...baseVb };
-  const strokeUnit = Math.max(baseVb.w, baseVb.h) / 540;
-  const swSym = Math.max(1.1, strokeUnit * 1.15);
-  const swWire = Math.max(1.4, strokeUnit * 1.55);
-  const swBus = Math.max(3.0, strokeUnit * 3.4);
-  const jRad = Math.max(2.4, strokeUnit * 2.5);
+  const strokeUnit = Math.max(baseVb.w, baseVb.h) / 860;
+  const swSym = Math.max(1.0, strokeUnit * 1.15);
+  const swWire = Math.max(1.3, strokeUnit * 1.55);
+  const swBus = Math.max(2.8, strokeUnit * 3.2);
+  const jRad = Math.max(2.2, strokeUnit * 2.4);
 
   const bar = make('div', null, 'schematic-title');
   const metaTxt = `${xsch.title || 'Undine Schematic'}  (${xsch.inst_count || 0} 素子 · ${(xsch.wires || []).length} 配線)`;
@@ -731,13 +731,16 @@ function renderXschemSvg(xsch) {
     }
   }
   const wireCol = col(1);
+  const labeledNets = new Set();
   for (const [x1, y1, x2, y2, bus, lab] of (xsch.wires || [])) {
-    g.append(mk('line', {x1: (x1 / scale).toFixed(1), y1: (y1 / scale).toFixed(1),
-      x2: (x2 / scale).toFixed(1), y2: (y2 / scale).toFixed(1), stroke: wireCol,
+    const x1f = x1 / scale, y1f = y1 / scale, x2f = x2 / scale, y2f = y2 / scale;
+    g.append(mk('line', {x1: x1f.toFixed(1), y1: y1f.toFixed(1),
+      x2: x2f.toFixed(1), y2: y2f.toFixed(1), stroke: wireCol,
       'stroke-width': (bus ? swBus : swWire).toFixed(2)}));
-    if (lab) {
-      g.append(mk('text', {x: ((x1 + x2) / (2 * scale)).toFixed(1), y: ((y1 + y2) / (2 * scale) - Math.max(2, strokeUnit * 2.2)).toFixed(1),
-        'text-anchor': 'middle', fill: '#9cc0d0', 'font-size': Math.max(8.5, strokeUnit * 9).toFixed(1),
+    if (lab && !labeledNets.has(lab) && Math.hypot(x2f - x1f, y2f - y1f) >= 40) {
+      labeledNets.add(lab);
+      g.append(mk('text', {x: ((x1f + x2f) / 2).toFixed(1), y: ((y1f + y2f) / 2 - Math.max(2.5, strokeUnit * 2.5)).toFixed(1),
+        'text-anchor': 'middle', fill: '#8bb7c9', 'font-size': Math.max(7.5, Math.min(11, strokeUnit * 8)).toFixed(1),
         'font-family': 'Consolas,monospace'}, lab));
     }
   }

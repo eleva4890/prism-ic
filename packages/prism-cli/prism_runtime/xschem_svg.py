@@ -366,11 +366,11 @@ def render_xschem_svg(doc: dict, *, title: str = '') -> str:
     bh = max(y1 - y0, 40.0)
     pad = max(bw, bh) * 0.055 + 10.0
     vx, vy, vw, vh = x0 - pad, y0 - pad, bw + 2.0 * pad, bh + 2.0 * pad
-    stroke_unit = max(vw, vh) / 540.0
-    sw_sym = max(1.1, stroke_unit * 1.15)
-    sw_wire = max(1.4, stroke_unit * 1.55)
-    sw_bus = max(3.0, stroke_unit * 3.4)
-    j_rad = max(2.4, stroke_unit * 2.5)
+    stroke_unit = max(vw, vh) / 860.0
+    sw_sym = max(1.0, stroke_unit * 1.15)
+    sw_wire = max(1.3, stroke_unit * 1.55)
+    sw_bus = max(2.8, stroke_unit * 3.2)
+    j_rad = max(2.2, stroke_unit * 2.4)
     label = title or norm['title']
 
     parts = [
@@ -434,19 +434,22 @@ def render_xschem_svg(doc: dict, *, title: str = '') -> str:
             )
 
     wire_color = col(1)
+    labeled_nets: set[str] = set()
     for wx1, wy1, wx2, wy2, bus, lab in norm['wires']:
         sw = sw_bus if bus else sw_wire
+        x1_f, y1_f, x2_f, y2_f = wx1 / scale, wy1 / scale, wx2 / scale, wy2 / scale
         parts.append(
-            f'<line x1="{wx1 / scale:.1f}" y1="{wy1 / scale:.1f}" '
-            f'x2="{wx2 / scale:.1f}" y2="{wy2 / scale:.1f}" '
+            f'<line x1="{x1_f:.1f}" y1="{y1_f:.1f}" '
+            f'x2="{x2_f:.1f}" y2="{y2_f:.1f}" '
             f'stroke="{wire_color}" stroke-width="{sw:.2f}"/>'
         )
-        if lab:
-            mx = (wx1 + wx2) / (2.0 * scale)
-            my = (wy1 + wy2) / (2.0 * scale) - max(2.0, stroke_unit * 2.2)
+        if lab and lab not in labeled_nets and math.hypot(x2_f - x1_f, y2_f - y1_f) >= 40.0:
+            labeled_nets.add(str(lab))
+            mx = (x1_f + x2_f) / 2.0
+            my = (y1_f + y2_f) / 2.0 - max(2.5, stroke_unit * 2.5)
             parts.append(
-                f'<text x="{mx:.1f}" y="{my:.1f}" text-anchor="middle" fill="#9cc0d0" '
-                f'font-size="{max(8.5, stroke_unit * 9.0):.1f}" font-family="Consolas,monospace">{_esc(lab)}</text>'
+                f'<text x="{mx:.1f}" y="{my:.1f}" text-anchor="middle" fill="#8bb7c9" '
+                f'font-size="{max(7.5, min(11.0, stroke_unit * 8.0)):.1f}" font-family="Consolas,monospace">{_esc(lab)}</text>'
             )
 
     for jx, jy in _wire_junctions(norm['wires']):
