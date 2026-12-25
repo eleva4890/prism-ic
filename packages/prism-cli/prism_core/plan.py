@@ -1,5 +1,6 @@
 """Development Plan contract (DAG, Atomic Gates, and Subagent Tasks) required for HG1."""
 from .analysis import text
+from .bayesian_loop import normalize_regret_policy
 from .canonical import digest, fields
 from .dag import G1
 from .work_contract import validate_oracle_path
@@ -48,8 +49,11 @@ def _validate_compute_and_abort(plan):
 
 def validate_plan(plan, nodes, budget=None, *, epoch=1):
     """Verify DevelopmentPlan matches the compiled DAG, write_scope, budget axes, and compute/abort policy."""
-    fields(plan, {'schema', 'epoch', 'dag', 'atomic_gates', 'subagent_tasks', 'compute_budget', 'abort_policy'},
-           'development plan')
+    allowed_top = {'schema', 'epoch', 'dag', 'atomic_gates', 'subagent_tasks', 'compute_budget', 'abort_policy'}
+    if isinstance(plan, dict) and 'regret_policy' in plan:
+        allowed_top.add('regret_policy')
+        normalize_regret_policy(plan['regret_policy'])
+    fields(plan, allowed_top, 'development plan')
     if plan['schema'] != SCHEMA or type(plan['epoch']) is not int or plan['epoch'] != epoch:
         raise ValueError('unsupported development plan schema or epoch')
     _validate_compute_and_abort(plan)

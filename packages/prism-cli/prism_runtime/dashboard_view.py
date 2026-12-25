@@ -30,6 +30,11 @@ def _number(value):
     return value
 
 
+def _signed_int(value):
+    _require(type(value) is int and abs(value) < 2**53)
+    return value
+
+
 def _float_num(value):
     _require(type(value) in (int, float) and -1e12 <= value <= 1e12)
     return float(value)
@@ -374,7 +379,7 @@ def _chip_progress(view, report):
                 'resolution': str(tr.get('resolution') or '')[:140],
                 'is_current': tr.get('is_current') is True,
             })
-        view['evidence_summary'] = {
+        ev_out: dict[str, object] = {
             'claims_verified': _number(raw_ev.get('claims_verified', 0)),
             'claims_total': _number(raw_ev.get('claims_total', 0)),
             'unverified_assumptions': _number(raw_ev.get('unverified_assumptions', 0)),
@@ -384,6 +389,20 @@ def _chip_progress(view, report):
             'near_cliffs': cliffs,
             'trials': trials,
         }
+        raw_reg = raw_ev.get('regret_summary')
+        if isinstance(raw_reg, dict):
+            ev_out['regret_summary'] = {
+                'recommended_transition': str(raw_reg.get('recommended_transition') or '')[:48],
+                'dominant_uncertainty': str(raw_reg.get('dominant_uncertainty') or '')[:40],
+                'joint_defect_risk_ppm': _number(raw_reg.get('joint_defect_risk_ppm', 0)),
+                'stop_loss_cents': _number(raw_reg.get('stop_loss_cents', 0)),
+                'verify_net_cents': _signed_int(raw_reg.get('verify_net_cents', 0)),
+                'micro_net_cents': _signed_int(raw_reg.get('micro_net_cents', 0)),
+                'meso_net_cents': _signed_int(raw_reg.get('meso_net_cents', 0)),
+                'macro_net_cents': _signed_int(raw_reg.get('macro_net_cents', 0)),
+                'rationale': str(raw_reg.get('rationale') or '')[:200],
+            }
+        view['evidence_summary'] = ev_out
 
 
 def project(mode, report, *, build=None, live=False):

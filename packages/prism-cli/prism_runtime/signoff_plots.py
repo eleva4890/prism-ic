@@ -526,3 +526,107 @@ def render_signature_plot_svg(plot: dict) -> str:
     if kind == 'histogram':
         return render_histogram_svg(plot)
     return render_multi_trace_svg(plot)
+
+
+def render_uncertainty_regret_svg(
+    loop_posterior: dict[str, Any],
+    *,
+    title: str = 'Bayesian Uncertainty Contraction (μ ± 1.64σ) & Expected Regret Trajectory',
+) -> str:
+    """Render deterministic two-panel SVG showing Bayesian uncertainty band contraction and regret reduction."""
+    traj = list((loop_posterior or {}).get('uncertainty_trajectory') or [])
+    if not traj:
+        return ''
+    w, h = 720, 232
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" role="img" aria-label="{_esc(title)}">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" rx="10" fill="#071019" stroke="rgba(118,176,204,0.24)"/>',
+        f'<text x="16" y="22" fill="#effaff" font-size="12" font-family="Segoe UI,sans-serif" font-weight="600">{_esc(title)}</text>',
+    ]
+    dec = (loop_posterior.get('decision') or {}).get('recommended_transition') or 'EVALUATED'
+    parts.append(
+        f'<text x="{w - 16}" y="22" text-anchor="end" fill="#5eead4" font-size="10.5" '
+        f'font-family="Consolas,monospace" font-weight="700">Optimal Policy: {_esc(dec)}</text>'
+    )
+
+    # Panel 1 (Left): Posterior Margin Mean & 95% Uncertainty Band (% of Hard Spec)
+    l_x0, l_x1, p_top, p_bot = 52.0, 346.0, 44.0, 194.0
+    means_pct = [float(t['posterior_mean_ppm']) / 10_000.0 for t in traj]
+    stds_pct = [float(t['uncertainty_std_ppm']) / 10_000.0 for t in traj]
+    lows_pct = [m - 1.645 * s for m, s in zip(means_pct, stds_pct, strict=False)]
+    highs_pct = [m + 1.645 * s for m, s in zip(means_pct, stds_pct, strict=False)]
+    y1_min = min(-25.0, min(lows_pct) - 8.0)
+    y1_max = max(40.0, max(highs_pct) + 8.0)
+    n_pts = len(traj)
+
+    def lx(idx: int) -> float:
+        if n_pts <= 1:
+            return (l_x0 + l_x1) / 2.0
+        return l_x0 + 18.0 + (idx / float(n_pts - 1)) * (l_x1 - l_x0 - 36.0)
+
+    def ly(v: float) -> float:
+        clamped = max(y1_min, min(y1_max, v))
+        return p_top + (1.0 - (clamped - y1_min) / max(y1_max - y1_min, 1e-6)) * (p_bot - p_top)
+
+    parts.append(f'<rect x="{l_x0:.1f}" y="{p_top:.1f}" width="{l_x1 - l_x0:.1f}" height="{p_bot - p_top:.1f}" rx="4" fill="rgba(12,24,36,0.65)" stroke="rgba(118,176,204,0.16)"/>')
+    parts.append(f'<text x="{l_x0 + 6:.1f}" y="{p_top - 6:.1f}" fill="#9cc0d0" font-size="10" font-family="Segoe UI,sans-serif" font-weight="600">① 事後マージン μ と 95% 不確実性幅 (±1.64σ)</text>')
+    zero_y = ly(0.0)
+    if zero_y < p_bot:
+        parts.append(f'<rect x="{l_x0:.1f}" y="{zero_y:.1f}" width="{l_x1 - l_x0:.1f}" height="{p_bot - zero_y:.1f}" fill="rgba(248,113,113,0.10)"/>')
+    parts.append(f'<line x1="{l_x0:.1f}" y1="{zero_y:.1f}" x2="{l_x1:.1f}" y2="{zero_y:.1f}" stroke="#f87171" stroke-width="1.3" stroke-dasharray="4 3"/>')
+    parts.append(f'<text x="{l_x0 - 5:.1f}" y="{zero_y + 3:.1f}" text-anchor="end" fill="#fca5a5" font-size="9" font-family="Consolas,monospace">0%</text>')
+
+    if n_pts >= 2:
+        upper_pts = [f'{lx(i):.1f},{ly(highs_pct[i]):.1f}' for i in range(n_pts)]
+        lower_pts = [f'{lx(i):.1f},{ly(lows_pct[i]):.1f}' for i in reversed(range(n_pts))]
+        parts.append(f'<polygon points="{" ".join(upper_pts + lower_pts)}" fill="rgba(56,189,248,0.16)" stroke="rgba(56,189,248,0.38)" stroke-width="1"/>')
+        lcb_d = ' '.join(('L' if i else 'M') + f' {lx(i):.1f} {ly(lows_pct[i]):.1f}' for i in range(n_pts))
+        mean_d = ' '.join(('L' if i else 'M') + f' {lx(i):.1f} {ly(means_pct[i]):.1f}' for i in range(n_pts))
+        parts.append(f'<path d="{lcb_d}" fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="3 3"/>')
+        parts.append(f'<path d="{mean_d}" fill="none" stroke="#2dd4bf" stroke-width="2.2"/>')
+
+    for i, t in enumerate(traj):
+        cx, cy = lx(i), ly(means_pct[i])
+        col = '#2dd4bf' if t['result'] == 'Pass' else '#f87171'
+        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="3.8" fill="{col}" stroke="#071019" stroke-width="1.2"/>')
+        lbl = str(t['trial_id'])[:14]
+        parts.append(f'<text x="{cx:.1f}" y="{p_bot + 14:.1f}" text-anchor="middle" fill="#9cc0d0" font-size="8.8" font-family="Consolas,monospace">{_esc(lbl)}</text>')
+        parts.append(f'<text x="{cx:.1f}" y="{p_bot + 25:.1f}" text-anchor="middle" fill="#6f8897" font-size="8.2" font-family="Consolas,monospace">σ={stds_pct[i]:.0f}%</text>')
+
+    # Panel 2 (Right): Expected Regret Trajectory ($ USD)
+    r_x0, r_x1 = 406.0, 700.0
+    regrets_usd = [float(t['expected_regret_cents']) / 100.0 for t in traj]
+    y2_max = max(max(regrets_usd) * 1.18, 10.0)
+
+    def rx_pos(idx: int) -> float:
+        if n_pts <= 1:
+            return (r_x0 + r_x1) / 2.0
+        return r_x0 + 18.0 + (idx / float(n_pts - 1)) * (r_x1 - r_x0 - 36.0)
+
+    def ry_pos(v: float) -> float:
+        clamped = max(0.0, min(y2_max, v))
+        return p_top + (1.0 - clamped / y2_max) * (p_bot - p_top)
+
+    parts.append(f'<rect x="{r_x0:.1f}" y="{p_top:.1f}" width="{r_x1 - r_x0:.1f}" height="{p_bot - p_top:.1f}" rx="4" fill="rgba(12,24,36,0.65)" stroke="rgba(118,176,204,0.16)"/>')
+    parts.append(f'<text x="{r_x0 + 6:.1f}" y="{p_top - 6:.1f}" fill="#9cc0d0" font-size="10" font-family="Segoe UI,sans-serif" font-weight="600">② 期待後悔 E[Regret] の推移 (USD 換算)</text>')
+    for frac in (0.0, 0.5, 1.0):
+        yv = y2_max * frac
+        yy = ry_pos(yv)
+        parts.append(f'<line x1="{r_x0:.1f}" y1="{yy:.1f}" x2="{r_x1:.1f}" y2="{yy:.1f}" stroke="rgba(118,176,204,0.12)" stroke-width="1"/>')
+        parts.append(f'<text x="{r_x0 - 5:.1f}" y="{yy + 3:.1f}" text-anchor="end" fill="#8aa3b2" font-size="8.8" font-family="Consolas,monospace">${yv:,.0f}</text>')
+
+    if n_pts >= 2:
+        reg_d = ' '.join(('L' if i else 'M') + f' {rx_pos(i):.1f} {ry_pos(regrets_usd[i]):.1f}' for i in range(n_pts))
+        parts.append(f'<path d="{reg_d}" fill="none" stroke="#38bdf8" stroke-width="2.2"/>')
+
+    for i, t in enumerate(traj):
+        cx, cy = rx_pos(i), ry_pos(regrets_usd[i])
+        col = '#38bdf8' if t['result'] == 'Pass' else '#f87171'
+        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="3.8" fill="{col}" stroke="#071019" stroke-width="1.2"/>')
+        ty = max(p_top + 12.0, cy - 7.0)
+        parts.append(f'<text x="{cx:.1f}" y="{ty:.1f}" text-anchor="middle" fill="#effaff" font-size="8.8" font-family="Consolas,monospace" font-weight="600">${regrets_usd[i]:,.0f}</text>')
+        lbl = str(t['trial_id'])[:14]
+        parts.append(f'<text x="{cx:.1f}" y="{p_bot + 14:.1f}" text-anchor="middle" fill="#9cc0d0" font-size="8.8" font-family="Consolas,monospace">{_esc(lbl)}</text>')
+
+    parts.append('</svg>')
+    return ''.join(parts)

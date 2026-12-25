@@ -83,6 +83,7 @@ def _hg2_dossier(args):
         publish(args.output, {
             'hg2_manifest.json': canonical(manifest),
             'evidence_graph.json': canonical(ssot['evidence_graph']),
+            'loop_posterior.json': canonical(ssot['loop_posterior']),
             'REVIEWER_AUDIT.md': audit_md.encode('utf-8'),
             'HG2_DOSSIER.md': dossier_md.encode('utf-8'),
             'HG2_REVIEW.md': review_md.encode('utf-8'),
@@ -92,6 +93,7 @@ def _hg2_dossier(args):
         'manifest': manifest,
         'manifest_sha256': digest(manifest),
         'escalation_state': manifest['escalation_state'],
+        'recommended_loop_transition': ssot['loop_posterior']['decision']['recommended_transition'],
         'required_waiver_ids': manifest['required_waiver_ids'],
         'can_promote': False,
         'can_approve_from_file': False,

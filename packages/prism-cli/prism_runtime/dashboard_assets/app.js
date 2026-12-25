@@ -615,6 +615,40 @@ function renderEvidence(data) {
     addKpi('未検証 Assumption', ev.unverified_assumptions + ' 件', ev.unverified_assumptions > 0 ? 'warn' : '');
     addKpi('機械記録 Trial 数', (ev.trials || []).length + ' 試行', '');
   }
+  let regBox = $('evRegretBox');
+  if (!regBox) {
+    regBox = make('div', null, 'ev-regret');
+    regBox.id = 'evRegretBox';
+    const cols = panel.querySelector('.ev-cols');
+    if (cols) panel.insertBefore(regBox, cols);
+  }
+  if (ev.regret_summary && ev.regret_summary.recommended_transition) {
+    const rs = ev.regret_summary;
+    regBox.hidden = false;
+    regBox.replaceChildren();
+    const fmtUsd = c => (c >= 0 ? '+$' : '-$') + (Math.abs(c) / 100).toFixed(2);
+    const head = make('div', null, 'ev-regret-head');
+    head.append(
+      make('strong', 'Bayesian Regret 判定: ' + rs.recommended_transition),
+      make('code', '残余リスク ' + (rs.joint_defect_risk_ppm / 10000).toFixed(1) + '%'),
+      make('code', '現在停止損失 $' + (rs.stop_loss_cents / 100).toFixed(0)),
+      make('code', '主因: ' + (rs.dominant_uncertainty || '—'))
+    );
+    regBox.append(head);
+    const bars = make('div', null, 'ev-regret-bars');
+    for (const [lbl, val] of [
+      ['Pending 検証 ΔR', rs.verify_net_cents],
+      ['Micro ΔR', rs.micro_net_cents],
+      ['Meso ΔR', rs.meso_net_cents],
+      ['Macro/ECO ΔR', rs.macro_net_cents],
+    ]) {
+      bars.append(make('span', lbl + ' ' + fmtUsd(val), 'ev-loop-chip' + (val > 0 ? ' pos' : '')));
+    }
+    regBox.append(bars);
+    if (rs.rationale) regBox.append(make('div', rs.rationale, 'ev-sub'));
+  } else {
+    regBox.hidden = true;
+  }
   const cliffBox = $('evCliffs');
   if (cliffBox) {
     cliffBox.replaceChildren();

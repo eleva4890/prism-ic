@@ -325,10 +325,26 @@ class DashboardTests(unittest.TestCase):
                  'dut_short': '4f91e073c8a2', 'summary': '45/45 AC PASS',
                  'resolution': '現行候補', 'is_current': True},
             ],
+            'regret_summary': {
+                'recommended_transition': 'VERIFY_PENDING_CHECKS',
+                'dominant_uncertainty': 'coverage_mc',
+                'joint_defect_risk_ppm': 130000,
+                'stop_loss_cents': 131540,
+                'verify_net_cents': 125000,
+                'micro_net_cents': -42,
+                'meso_net_cents': -102,
+                'macro_net_cents': 62000,
+                'rationale': 'Pending Check 完了の情報価値が最大',
+            },
         }))
         self.assertFalse(with_ev['can_tapeout'])
         self.assertEqual(with_ev['evidence_summary']['claims_verified'], 7)
         self.assertEqual(with_ev['evidence_summary']['pending_checks'], 2)
+        self.assertEqual(
+            with_ev['evidence_summary']['regret_summary']['recommended_transition'],
+            'VERIFY_PENDING_CHECKS',
+        )
+        self.assertEqual(with_ev['evidence_summary']['regret_summary']['micro_net_cents'], -42)
         self.assertTrue(with_ev['evidence_summary']['dut_equivalence_ok'])
         self.assertEqual(len(with_ev['evidence_summary']['near_cliffs']), 1)
         self.assertEqual(len(with_ev['evidence_summary']['trials']), 2)

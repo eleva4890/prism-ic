@@ -24,6 +24,7 @@ from .signoff_plots import (
     render_histogram_svg,
     render_multi_trace_svg,
     render_signature_plot_svg,
+    render_uncertainty_regret_svg,
     validate_plot_plan,
     verify_plot_bundle,
 )
@@ -48,6 +49,7 @@ __all__ = [
     'render_multi_trace_svg',
     'render_schematic_svg',
     'render_signature_plot_svg',
+    'render_uncertainty_regret_svg',
     'render_waveform_svg',
     'render_xschem_svg',
     'validate_plot_plan',
@@ -519,6 +521,8 @@ def evaluate_signoff_ssot(
     dag_states: dict[str, dict] | None = None,
     require_dut_sha256: bool = False,
     collapse_ai_first: bool = True,
+    regret_policy: dict | None = None,
+    bayesian_priors: dict | None = None,
 ) -> dict:
     """Deterministic Single Source of Truth (SSOT) Signoff Evaluator backed by Evidence Graph G.
 
@@ -549,6 +553,8 @@ def evaluate_signoff_ssot(
         audit=audit,
         attempt_budget=attempt_budget,
         require_dut_sha256=require_dut_sha256,
+        regret_policy=regret_policy,
+        bayesian_priors=bayesian_priors,
     )
     view = project_view(graph, 'hg2_trr', collapse_ai_first=collapse_ai_first)
     bud = view['budget']
@@ -569,6 +575,7 @@ def evaluate_signoff_ssot(
         'bindings': view['trace']['bindings'],
         'dut_equivalence_ok': view['trace']['dut_equivalence_ok'],
         'ai_commentary': view['ai_commentary'],
+        'loop_posterior': view['loop_posterior'],
         'budget': {
             'remaining_usd_cents': bud['remaining_usd_cents'],
             'remaining_pct': bud['remaining_pct'],
@@ -836,6 +843,13 @@ def hg2_review_md(
                 f'| **`{_cell_safe(tr["trial_id"])}`** | {_cell_safe(tr["work"])} | `{_short_sha(tr["dut_sha256"])}` '
                 f'| {tr_icon} | {_cell_safe(tr["summary"])} | {_cell_safe(tr["resolution"])} |'
             )
+        lp_traj = ((ev.get('loop_posterior') or {}).get('uncertainty_trajectory')) or []
+        if len(lp_traj) >= 2:
+            lines.extend([
+                '',
+                '![Bayesian Uncertainty Contraction & Expected Regret Trajectory](./visuals/hg2_uncertainty_regret.svg)',
+                '*▲ ベイズ学習による 95% 不確実性バンド（`μ ± 1.64σ`）の収縮と、試行ごとの期待後悔 `E[Regret]` の減少推移*',
+            ])
 
     lines.extend([
         '',
@@ -925,12 +939,45 @@ def hg2_review_md(
     )
     local_fix_badge = '🟢 **推奨**' + ('（要・追加試行承認）' if bud['attempts_exhausted'] else '') if not ev['tapeout_allowed'] else '選択可能'
 
+    lp = ev.get('loop_posterior') or {}
+    lp_unc = lp.get('uncertainty') or {}
+    lp_reg = lp.get('regret') or {}
+    lp_act = lp_reg.get('actions') or {}
+    lp_dec = lp.get('decision') or {}
+
     lines.extend([
         '---',
         '',
-        '## 5. Decision Options & Feasibility（残予算・実行可能性と選択肢）',
+        '## 5. Bayesian Regret Stopping & Decision Options（不確実性・期待後悔と選択肢）',
         f'現在残高：**LLM `{_usd(bud["remaining_usd_cents"])}`（残 {bud["remaining_pct"]}%） ／ 計算資源 `{bud["remaining_cpu_h"]:.1f} CPU-h`**{att_note}{deadline_note}',
         '',
+    ])
+    if lp_unc and lp_reg:
+        def_pct = lp_unc.get('joint_defect_risk_ppm', 0) / 10_000.0
+        std_pct = lp_unc.get('max_total_std_ppm', 0) / 10_000.0
+        lcb_pct = lp_unc.get('worst_lcb95_margin_ppm', 0) / 10_000.0
+        v_act = lp_act.get('verify_pending') or {}
+        mi_act = lp_act.get('micro_continue') or {}
+        me_act = lp_act.get('meso_transfer') or {}
+        ma_act = lp_act.get('macro_explore_or_eco') or {}
+        rec_tr = lp_dec.get('recommended_transition') or '—'
+        lines.extend([
+            '### 5.1 3-Loop Bayesian Uncertainty & Expected Regret Analysis（後悔最小化によるループ終了・遷移判定）',
+            f'* **残余不確実性（Uncertainty）**: 忠実度 `{lp_unc.get("fidelity_stage", "—")}` ／ 最大標準偏差 `σ = {std_pct:.1f}%` ／ 95% 下側信頼マージン `LCB95 = {lcb_pct:+.1f}%` ／ 支配要因 `{lp_unc.get("dominant_source", "—")}`',
+            f'* **現在停止時の期待損失 `L*(D_t)`**: **`{_usd(lp_reg.get("stop_loss_cents", 0))}`**（欠陥リスク後悔 `{_usd(lp_reg.get("defect_regret_cents", 0))}` [`P(defect) = {def_pct:.2f}%`] ＋ Target 機会損失 `{_usd(lp_reg.get("opportunity_regret_cents", 0))}`）',
+            f'* **後悔最小化コントローラ推奨遷移**: **`{rec_tr}`** — {_cell_safe(lp_dec.get("rationale", ""))}',
+            '',
+            '| Loop / Action | 低減する不確実性・対象 | 期待情報価値 `EVI` | ステップ/Stale 費用 `c` | 純後悔削減 `ΔR = EVI - c` | 判定 |',
+            '|---|---|---|---|---|---|',
+            f'| **Verify Pending Checks** | 未完了必須検証・MC 網羅性 (`σ_coverage`) | `{_usd(v_act.get("evi_cents", 0))}` | `{_usd(v_act.get("cost_cents", 0))}` | **`{_usd(v_act.get("net_regret_reduction_cents", 0))}`** | {"🟢 **最優先 (Max ΔR)**" if rec_tr == "VERIFY_PENDING_CHECKS" else "選択可"} |',
+            f'| **Loop 1 · Micro Continue** | 同一 Work 内の素子サイジング (`σ_search`) | `{_usd(mi_act.get("evi_cents", 0))}` | `{_usd(mi_act.get("cost_cents", 0))}` | **`{_usd(mi_act.get("net_regret_reduction_cents", 0))}`** | {"🟢 **継続推奨**" if rec_tr == "CONTINUE_MICRO" else "情報価値低下"} |',
+            f'| **Loop 2 · Meso Transfer** | 隣接 Work 余剰移譲 ＋ Stale 再検証 (`σ_coupling`) | `{_usd(me_act.get("evi_cents", 0))}` | `{_usd(me_act.get("cost_cents", 0))}` | **`{_usd(me_act.get("net_regret_reduction_cents", 0))}`** | {"🟢 **早期昇格推奨**" if rec_tr == "ESCALATE_MESO_TRANSFER" else "移譲不要"} |',
+            f'| **Loop 3 · Macro / ECO** | 別トポロジ探索または HG1 仕様再設定 | `{_usd(ma_act.get("evi_cents", 0))}` | `{_usd(ma_act.get("cost_cents", 0))}` | **`{_usd(ma_act.get("net_regret_reduction_cents", 0))}`** | {"🟢 **推奨**" if rec_tr in ("PROPOSE_SCRAP_AND_REBUILD", "ESCALATE_MACRO_ECO") else ("Fallback 保護可" if ma_act.get("fallback_protected") else "予備選択肢")} |',
+            '',
+            '### 5.2 Sovereign Decision Feasibility（人間の最終決裁オプション）',
+        ])
+
+    lines.extend([
         '| 選択肢 | 実行内容 | 見込み消費 | 実行可否・ステータス |',
         '|---|---|---|---|',
         approve_opt,
@@ -1138,7 +1185,12 @@ def compile_review_html(
     ssot: dict | None = None,
 ) -> str:
     """Compile a 1360px read-only executive Human Decision Interface HTML with sticky TOC & SSOT-synced manifest."""
-    body_html, toc = _md_to_html(review_md, visuals)
+    merged_visuals = dict(visuals or {})
+    if ssot is not None and 'hg2_uncertainty_regret.svg' not in merged_visuals:
+        lp = ssot.get('loop_posterior')
+        if isinstance(lp, dict) and len(lp.get('uncertainty_trajectory') or []) >= 2:
+            merged_visuals['hg2_uncertainty_regret.svg'] = render_uncertainty_regret_svg(lp)
+    body_html, toc = _md_to_html(review_md, merged_visuals)
     hero_html = _render_decision_hero(ssot, manifest) if ssot is not None else ''
 
     toc_links = ''.join(f'<a href="#{sid}">{_esc(lbl)}</a>' for sid, lbl in toc)

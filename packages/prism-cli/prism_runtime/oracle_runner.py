@@ -5,6 +5,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from prism_core.bayesian_loop import evaluate_loop_regret
 from prism_core.canonical import commit_sha, digest, hex_digest
 from prism_core.dag import compile_dag
 from prism_core.plan import PLAN_PATH, validate_plan
@@ -16,7 +17,7 @@ from prism_core.work_contract import (
 from . import approval
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities
 from .git_snapshot import Revision
-from .trial_ledger import append_trial_record
+from .trial_ledger import append_trial_record, load_trial_ledger
 
 ORACLE_PREFIX = 'verify/'
 GOVERNANCE_PREFIX = 'governance/'
@@ -227,4 +228,60 @@ def run_work_oracle(
         )
         out['trial_record_sha256'] = rec['record_sha256']
         out['trial_index'] = rec['trial_index']
+        history = [
+            r for r in load_trial_ledger(Path(trial_ledger), chip_root=Path(root))
+            if r['work'] == work_id and r['epoch'] == plan['epoch']
+        ]
+        alloc = budget['allocations'][work_id]
+        est_map = budget.get('estimates') or {}
+        trial_series = []
+        for idx_h, h_rec in enumerate(history):
+            non_budget_fail = any(not r.startswith('budget_exceeded:') for r in h_rec['reasons'])
+            ppms = [
+                int(round((int(rem) * 1_000_000) / max(1, int(alloc.get(ax, 1)))))
+                for ax, rem in h_rec['margins'].items()
+            ]
+            w_ppm = -200_000 if non_budget_fail else (min(ppms) if ppms else (150_000 if h_rec['result'] == 'Pass' else -150_000))
+            trial_series.append({
+                'trial_id': h_rec['trial_id'],
+                'result': h_rec['result'],
+                'worst_margin_ppm': w_ppm,
+                'is_current': idx_h == len(history) - 1,
+            })
+        cur_w_ppm = trial_series[-1]['worst_margin_ppm']
+        deficit_amt = max(0, max((-int(v) for v in gate['margins'].values()), default=0))
+        siblings = []
+        if deficit_amt > 0:
+            worst_ax = min(gate['margins'], key=lambda k: gate['margins'][k])
+            for sib_id, sib_alloc in sorted(budget['allocations'].items()):
+                if sib_id == work_id or worst_ax not in sib_alloc:
+                    continue
+                sib_est = int((est_map.get(sib_id) or {}).get(worst_ax, sib_alloc[worst_ax] // 2))
+                siblings.append({
+                    'work': sib_id,
+                    'allocation': int(sib_alloc[worst_ax]),
+                    'estimate': sib_est,
+                    'measured_complete': False,
+                    'pair_allowed': True,
+                    'stale_nodes': 1,
+                })
+        cb = plan['compute_budget']
+        max_att = int(plan['subagent_tasks'][work_id]['max_attempts'])
+        out['loop_advice'] = evaluate_loop_regret(
+            specs=[{'id': work_id, 'name': f'{work_id} worst constraint', 'block': work_id,
+                    'tier': 'hard', 'margin_ppm': cur_w_ppm}],
+            trials=trial_series,
+            hard_blocker_count=0 if gate['result'] == 'Pass' else 1,
+            pending_check_count=0,
+            budget_state={
+                'remaining_usd_cents': max(0, int(cb['hard_cap_usd_cents']) - len(history) * 80),
+                'spent_usd_cents': len(history) * 80,
+                'attempts_used': len(history),
+                'attempts_max': max_att,
+            },
+            meso_siblings=siblings,
+            deficit_amount=deficit_amt,
+            fidelity_override='full_pex',
+            regret_policy=plan.get('regret_policy'),
+        )
     return out

@@ -213,3 +213,16 @@ def extract_compiled_guards(graph, *, scope_digests=None):
         'proven_infeasibilities': infeasibilities,
         'promoted_assertions': assertions,
     }
+
+
+def extract_bayesian_priors(graph, *, corner_observations=None, scope_digests=None):
+    """Extract conjugate Bayesian priors and killer-corner schedules for Macro Loop Epoch N -> N+1."""
+    from .bayesian_loop import distill_bayesian_priors
+    from .evidence_graph import verify_graph
+    graph_sha = verify_graph(graph)
+    priors = distill_bayesian_priors(
+        graph,
+        corner_observations=corner_observations,
+        scope_digests=scope_digests,
+    )
+    return {**priors, 'source_graph_sha256': graph_sha}

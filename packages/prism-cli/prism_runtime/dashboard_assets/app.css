@@ -530,6 +530,19 @@ footer{text-align:center;padding:20px;color:#6f8897}
 .ev-pill.bad{background:rgba(248,113,113,.15);color:#fca5a5;border-color:rgba(248,113,113,.38)}
 .ev-sub{color:var(--muted);font-size:12px;line-height:1.45}
 .ev-res{color:#9cc0d0;font:11.5px var(--mono)}
+.ev-regret{
+  margin:8px 0 6px;padding:10px 12px;border-radius:9px;
+  background:rgba(12,26,38,.72);border:1px solid rgba(56,189,248,.28);
+  display:flex;flex-direction:column;gap:6px;font-size:12px;
+}
+.ev-regret-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ev-regret-head strong{color:#7dd3fc;font-family:var(--mono);font-size:12px}
+.ev-regret-bars{display:flex;flex-wrap:wrap;gap:6px}
+.ev-loop-chip{
+  font:600 11px var(--mono);padding:2px 8px;border-radius:5px;
+  background:rgba(15,30,42,.9);border:1px solid var(--line);color:#bcd4e0;
+}
+.ev-loop-chip.pos{border-color:rgba(45,212,191,.45);color:#5eead4;background:rgba(45,212,191,.10)}
 @media(max-width:860px){
   .ev-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
   .ev-cols{grid-template-columns:1fr}

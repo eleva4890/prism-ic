@@ -15,6 +15,7 @@ from collections import defaultdict
 from typing import Any
 
 from .analysis import text
+from .bayesian_loop import evaluate_loop_regret
 from .canonical import canonical, digest, fields, hex_digest
 
 GRAPH_SCHEMA = 'prism.evidence-graph/v1'
@@ -96,6 +97,8 @@ def compile_evidence_graph(
     audit: dict[str, Any] | None = None,
     attempt_budget: dict[str, Any] | None = None,
     require_dut_sha256: bool = False,
+    regret_policy: dict[str, Any] | None = None,
+    bayesian_priors: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compile a canonical, two-tier Merkle Evidence Graph G from PRISM lifecycle facts."""
     proj = _clean_str(project, 'project', 120)
@@ -614,6 +617,41 @@ def compile_evidence_graph(
     att_max = int((attempt_budget or {}).get('max', ba.get('max_attempts', 0)))
     deadline = _opt_str((attempt_budget or {}).get('deadline'), 64)
 
+    bud_dict = {
+        'hard_cap_usd_cents': hard_cap_cents,
+        'spent_usd_cents': spent_cents,
+        'remaining_usd_cents': max(0, hard_cap_cents - spent_cents),
+        'remaining_pct': int(round(max(0, hard_cap_cents - spent_cents) * 100 / max(1, hard_cap_cents))) if hard_cap_cents else 0,
+        'remaining_cpu_minutes': max(0, max_cpu_min - spent_cpu_min),
+        'attempts_used': att_used,
+        'attempts_max': att_max,
+        'attempts_exhausted': att_max > 0 and att_used >= att_max,
+        'deadline': deadline,
+    }
+    hard_blk_cnt = sum(1 for n in nodes if n['kind'] == 'Risk' and n['attrs'].get('risk_class') == 'HARD_BLOCKER')
+    pnd_chk_cnt = sum(1 for n in nodes if n['kind'] == 'Risk' and n['attrs'].get('risk_class') == 'PENDING_CHECK')
+    rev_verdict = _opt_str(l1.get('verdict') or aud.get('verdict') or 'PASS_TO_HUMAN', 32)
+    all_can_tp = bool(l0.get('all_can_tapeout', True)) if l0 else True
+    frz_intact = bool(l0.get('hg1_freeze_intact', True)) if l0 else True
+    tapeout_clear = (
+        hard_blk_cnt == 0
+        and pnd_chk_cnt == 0
+        and all_can_tp
+        and frz_intact
+        and rev_verdict != 'BLOCK'
+    )
+    loop_posterior = evaluate_loop_regret(
+        specs=spec_rows,
+        coverage=cov_rows,
+        trials=trial_rows,
+        hard_blocker_count=hard_blk_cnt,
+        pending_check_count=pnd_chk_cnt,
+        budget_state=bud_dict,
+        fallback_shippable=tapeout_clear,
+        regret_policy=regret_policy,
+        priors=bayesian_priors,
+    )
+
     graph = {
         'schema': GRAPH_SCHEMA,
         'project': proj,
@@ -628,22 +666,13 @@ def compile_evidence_graph(
             'bindings': binding_rows,
         },
         'meta': {
-            'all_can_tapeout': bool(l0.get('all_can_tapeout', True)) if l0 else True,
-            'hg1_freeze_intact': bool(l0.get('hg1_freeze_intact', True)) if l0 else True,
-            'reviewer_verdict': _opt_str(l1.get('verdict') or aud.get('verdict') or 'PASS_TO_HUMAN', 32),
+            'all_can_tapeout': all_can_tp,
+            'hg1_freeze_intact': frz_intact,
+            'reviewer_verdict': rev_verdict,
             'reviewer_p0_count': int(l1.get('p0_count', 0)),
             'stale_scopes': sorted(stale_scopes),
-            'budget': {
-                'hard_cap_usd_cents': hard_cap_cents,
-                'spent_usd_cents': spent_cents,
-                'remaining_usd_cents': max(0, hard_cap_cents - spent_cents),
-                'remaining_pct': int(round(max(0, hard_cap_cents - spent_cents) * 100 / max(1, hard_cap_cents))) if hard_cap_cents else 0,
-                'remaining_cpu_minutes': max(0, max_cpu_min - spent_cpu_min),
-                'attempts_used': att_used,
-                'attempts_max': att_max,
-                'attempts_exhausted': att_max > 0 and att_used >= att_max,
-                'deadline': deadline,
-            },
+            'budget': bud_dict,
+            'loop_posterior': loop_posterior,
         },
     }
     verify_graph(graph)
@@ -894,6 +923,7 @@ def project_view(
             'items': ai_items,
         },
         'budget': bud,
+        'loop_posterior': meta.get('loop_posterior'),
         'allowed_actions': allowed_actions,
     }
     verify_lossless_risk(graph, view)
