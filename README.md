@@ -14,6 +14,7 @@
 <p align="center">
   <strong>English</strong> ·
   <a href="README.ja.md">日本語</a> ·
+  <a href="#seven-pillars-and-foundations">7 Pillars</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#documentation">Documentation</a> ·
   <a href="#current-scope">Current Scope</a> ·
@@ -31,18 +32,50 @@
 
 ## Overview
 
-**PRISM** separates AI-driven circuit exploration from deterministic verification, independent CI re-measurement, and human sign-off for mixed-signal integrated circuits.
+**PRISM** solves the fundamental bottleneck of traditional semiconductor Stage-Gate methodologies in the era of AI-driven design: it enables **high-speed autonomous AI circuit exploration** while guaranteeing **human-reviewable, auditable mixed-signal IC quality**.
 
-- **Separation of exploration and authority**: Agents on Pi (`Architect`, `Builder`, `Reviewer`) propose designs and counterexamples; an external CLI (`prism`) deterministically reproduces pass/fail, budget, and DAG state strictly from Git-pinned inputs.
-- **Four strict responsibility boundaries**:
-  - `prism_core`: Pure policy, DAG, budget, and gate decision rules (backed by 4 Lean 4 proof packages: `hg1`, `hg2`, `budget`, `dag`).
-  - `prism_runtime`: Git snapshots, file integrity, CLI, dashboard, and release SHA pinning.
-  - `adapters`: Real EDA / PDK measurements (`Undine` + SKY130A / IHP SG13G2) and deterministic mock fixtures.
-  - `packages/pi-extension`: Rootless container isolation, parallel trial scheduling, and cross-vendor review orchestration.
-- **Fail-Closed & Human Gates (`HG1` / `HG2`)**: **Measurement Pass, independent CI agreement, human approval (`Strict` YubiKey or `trustful` device key), and Work release are separate facts.** PRISM never auto-merges, never falls back to Mock on failure, and never fabricates receipts or approvals.
+Conventional Stage-Gate flows place human sign-off gates after every sub-phase, creating human-wait stagnation that throttles AI iteration speed. Simply removing gates, however, exposes tapeouts to subjective AI self-grading, reward hacking, silent coupling regressions, and late-stage physical/budget overruns. PRISM resolves both problems through **seven architectural pillars** anchored by **hardware cryptographic signing (YubiKey WebAuthn)** and **machine-checked formal proofs (Lean 4)**.
+
+- **Four strict package boundaries**:
+  - `prism_core`: Pure policy, Merkle DAG, budget conservation, Evidence Graph, Bayesian regret stopping, and gate decision kernels (zero I/O, zero floats, formally cross-checked against Lean 4).
+  - `prism_runtime`: Isolated oracle execution, Git snapshots, external hash-chained Trial Ledger, CLI, cognitive PDR/TRR review sheets, and read-only loopback dashboard.
+  - `adapters`: Real EDA / PDK measurements (`Undine` + SKY130A / IHP SG13G2 / GF180MCU) and deterministic mock fixtures.
+  - `packages/pi-extension`: Guard hooks, disposable worker isolation, parallel worktree scheduling, and cross-vendor review orchestration.
 
 > [!IMPORTANT]
 > PRISM is research-stage alpha software and **does not authorize tapeout or manufacturing submission** (`can_tapeout` is always `false` in the current release). Local personal ledgers cannot detect full-disk rollback.
+
+## Seven Pillars and Foundations
+
+### The 7 Architectural Pillars
+
+1. **Two Hard Gates Only (`HG1` & `HG2`) — Eliminating Stage-Gate Stagnation**:
+   Human wait states are reduced to exactly two sovereign checkpoints: **HG1** (freezing specifications, interfaces, verification testbenches, DAG plan, and budgets *before* committing heavy compute/EDA resources) and **HG2** (the final pre-tapeout sign-off decision). Intermediate phases never stall waiting for human meetings.
+2. **Parallel Execution via Acyclic Merkle DAG**:
+   Chip development is structured as a declarative DAG separating execution prerequisites (`unlock`) from data-validity dependencies (`bind`). Independent `Work` blocks run concurrently in isolated Git worktrees, while Merkle port digests enforce **early cutoff** and selective `Stale` propagation — re-verifying only downstream nodes whose bound upstream port values actually changed.
+3. **Self-Contained Atomic Gates**:
+   To preserve quality without intermediate human stage-gates, each `Work` node is governed by a self-contained **Atomic Gate**. Promotion requires passing all frozen contracts, full PVT corners, physical checks (DRC/LVS/PEX), `write_scope` boundaries, budget caps, and mechanical DUT hash equivalence (`dut_sha256`) as a single indivisible unit.
+4. **Deterministic CI/CD, Guard Hooks & Evidence Graph**:
+   Subjective AI judgment is excluded from pass/fail decisions. Runtime Pi Guard Hooks strip arbitrary shell and filesystem tools from subagents; frozen `verify/` testbenches execute read-only (`0o400`/`0o500`) in isolated sandboxes and CI; and the 2-tier **Evidence Graph $G$** (`P = T(G, Q, H)`) structurally forbids `origin: ai_unverified` prose from emitting `verifies` edges or hiding risks.
+5. **Walking Skeleton (`G1`) & Dual-Layer Budget Governance**:
+   Early-to-late rework risk is mitigated before exploration begins. Every `Work` unlock path is dominated by `G1_walking_skeleton` (end-to-end PDK/EDA flow readiness check), while exact integer **Physical Budgets** (`Sum` / `RSS` conservation with protected reserves) and **Compute Budgets** (token / CPU / USD caps and abort thresholds) prevent late-stage area, power, or cost blowups.
+6. **Explicit 3-Tier Loops on the DAG (Bayesian Uncertainty Reduction & Regret Minimization)**:
+   Three nested loops improve quality iteratively without introducing cycles into the outer DAG: **Micro Loop** (intra-Work sizing & layout↔PEX convergence recorded in an external hash-chained Trial Ledger), **Meso Loop** (bounded Level-1 inter-Work budget slack transfer accounting for downstream `Stale` rework cost), and **Macro Loop** (cross-Epoch architecture pivot, EDV guard distillation, and killer-corner prior calibration). Loop termination and escalation are governed by conjugate Bayesian uncertainty reduction and **Expected Regret Minimization** ($\Delta \mathfrak{R} = \text{EVI} - c$).
+7. **Strict Subagent Privilege Separation**:
+   Zero-trust boundaries separate every role: **Architect** (read-only strategy, `SearchCharter`, and donor proposals — no code edits or self-approval), **Builder** (unprivileged disposable worker strictly confined to its assigned `workspace/cells/<WorkID>/` `write_scope`), **Reviewer** (read-only **cross-vendor** auditor with `BLOCK` / `ESCALATE` authority only — never Approve authority), and **Verifier / CI** (deterministic non-LLM execution).
+
+### Supporting Cryptographic & Formal Foundations
+
+The seven pillars are reinforced by two tamper-resistant foundations so neither an AI agent nor a policy bug can silently subvert governance:
+
+- **Hardware Cryptographic Signing ([YubiKey WebAuthn](docs/yubikey-hg1.md) & Out-of-Repo Ledger)**:
+  Sovereign human rulings at `HG1` and `HG2` are bound to exact canonical manifest SHA-256 digests and signed in an external ledger — using FIDO2/WebAuthn ES256 physical touch on a **YubiKey** in `Strict` mode (or an out-of-repo Gatekeeper device key in [`trustful`](docs/trustful-hg1.md) mode). Approval state never lives in repository files or chat transcripts where an agent could edit or spoof it.
+- **Machine-Checked Formal Proofs ([Lean 4](docs/hg1-proof.md))**:
+  Four core governance kernels are formally proved in Lean 4 and cross-checked against `prism_core` on every CI run:
+  - **[HG1 Proof](docs/hg1-proof.md)** (`formal/hg1`): Enrollment, mode immutability, revocation, and work-release authority.
+  - **[HG2 Proof](docs/hg2.md)** (`formal/hg2`): 3-layer release gating, non-waivable Layer-0 blockers, and zero authority inheritance across `NextEpoch` / `EarlyPivot`.
+  - **[DAG Proof](docs/dag-proof.md)** (`formal/dag`): `G1` Walking Skeleton dominance, `unlock` vs `bind` safety, and Merkle `Stale` invalidation / early cutoff.
+  - **[Budget Proof](docs/budget-proof.md)** (`formal/budget`): Exact integer `Sum` / `RSS` conservation, block-to-chip composition, and bounded Level-1 slack transfers.
 
 ## Basic Workflow
 

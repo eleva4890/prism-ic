@@ -1,0 +1,66 @@
+name: PRISM generic chip gate
+on:
+  workflow_call:
+    inputs:
+      engine_repository:
+        required: false
+        type: string
+        default: eleva4890/prism-ic
+      engine_ref:
+        required: false
+        type: string
+        default: main
+    secrets:
+      PRISM_ENGINE_TOKEN:
+        required: false
+permissions:
+  contents: read
+jobs:
+  chip-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      phase: ${{ steps.verify.outputs.phase }}
+      result: ${{ steps.verify.outputs.result }}
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      MERGE_SHA: ${{ github.sha }}
+    steps:
+      - name: Require a same-repository pull request
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          test "$GITHUB_EVENT_NAME" = pull_request
+          test "$HEAD_REPO" = "$GITHUB_REPOSITORY"
+          [[ "$GITHUB_REF" =~ ^refs/pull/[0-9]+/merge$ ]]
+      - name: Check out trusted PRISM engine
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: ${{ inputs.engine_repository }}
+          ref: ${{ inputs.engine_ref }}
+          token: ${{ secrets.PRISM_ENGINE_TOKEN || github.token }}
+          path: engine
+          persist-credentials: false
+      - name: Install locked Python 3.12 dependency wheel
+        working-directory: engine/packages/prism-cli
+        run: |
+          /usr/bin/python3.12 -I -m venv "$RUNNER_TEMP/prism-env"
+          printf '%s\n' 'PyYAML==6.0.5 --hash=sha256:16aa9de7f6e3f71936a4bd131b00fe968a35c5964ae7a2af6395c69686860426' > "$RUNNER_TEMP/prism-wheel.txt"
+          "$RUNNER_TEMP/prism-env/bin/python" -I -m pip --isolated install --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/prism-wheel.txt"
+      - name: Check out chip test merge as untrusted data only
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          path: chip
+          persist-credentials: false
+      - name: Run deterministic PRISM chip gate (Pre-HG1 L1 or Parallel Work DAG)
+        id: verify
+        working-directory: engine/packages/prism-cli
+        run: |
+          unset PYTHONPATH PYTHONHOME
+          py="$RUNNER_TEMP/prism-env/bin/python"
+          out=$("$py" -m prism_runtime oracle-dag --root "$GITHUB_WORKSPACE/chip" --frozen "$BASE_SHA" --candidate "$HEAD_SHA" --pr-merge "$MERGE_SHA" --json)
+          printf '%s\n' "$out"
+          "$py" -I -c 'import json, os, sys; d = json.loads(sys.argv[1]); open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8").write(f"phase={d[\"phase\"]}\nresult={d[\"result\"]}\n")' "$out"

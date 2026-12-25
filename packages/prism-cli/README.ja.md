@@ -42,6 +42,7 @@
 | `epoch-init` | mock | 任意 | 既に宣言された次世代の HG1 をプレビュー | 読み取りのみ。状態や履歴を書き換えない。終了値は `review` と同じ |
 | `oracle-l1` | — | 任意 | チップ側 `verify/` の L1 オラクル（`prism.l1-measurement/v1`）を隔離実行 | チップは読取のみ。`blockers: []` は 0、阻害ありは 1、異常は 2。承認権限なし |
 | `oracle-work` | — | 任意 | HG1 凍結済みの `verify/` Work オラクル（`prism.work-measurement/v1`）を実行 | `write_scope` と凍結 `verify/` ハッシュを強制。Pass は 0、Fail は 1、違反・異常は 2 |
+| `oracle-dag` | — | 任意 | 汎用チップ Merkle DAG 評価・並列 Work ウェーブ実行（Early Cutoff）・Meso Level-1 移譲提案 | 外部 `--receipts-in`/`--receipts-out` および `--pr-merge` CI 検証対応。全通過は 0、Fail は 1、違反は 2 |
 | `hg2-dossier` | — | 任意 | 3 層 HG2 マニフェスト・`REVIEWER_AUDIT.md`・`HG2_DOSSIER.md` を生成 | 承認状態を持たない純粋投影。上程可能は 0、BLOCK は 1 |
 
 Undine の `review` は Epoch 1 の `hg1_skeleton` のみ。`--dac-numerics` は DAC 限定で `--json` が必要。`hg1-request` と `ci-verify` の追加引数は各モードの手順に従う。DAC Work の外部照合は `undine-work --receipt` を使う。

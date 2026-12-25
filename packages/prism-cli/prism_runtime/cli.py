@@ -57,6 +57,51 @@ def _oracle_work(args):
     return 0 if report['gate']['result'] == 'Pass' else 1
 
 
+def _oracle_dag(args):
+    from .git_snapshot import git
+    from .oracle_runner import run_chip_dag, run_chip_pr_ci
+    if args.pr_merge:
+        if not args.candidate:
+            raise ValueError('--pr-merge requires explicit --candidate <HEAD_SHA>')
+        ci_rep = run_chip_pr_ci(
+            args.root, args.frozen, args.candidate, args.pr_merge,
+            max_workers=args.workers, timeout=args.timeout,
+        )
+        if args.json:
+            print(canonical(ci_rep).decode('utf-8'))
+        else:
+            print(f'ORACLE PR CI · {ci_rep["phase"]} · {ci_rep["result"]}')
+        return 0 if ci_rep['result'] == 'Pass' else 1
+
+    cand = args.candidate or git(args.root, 'rev-parse', 'HEAD').decode().strip()
+    report = run_chip_dag(
+        args.root,
+        args.frozen,
+        cand,
+        repo_id=args.repo_id,
+        allow_unfrozen_dry_run=args.dry_run_unfrozen,
+        status_only=args.status_only,
+        receipts_in=args.receipts_in,
+        receipts_out=args.receipts_out,
+        trial_ledger=args.trial_ledger,
+        meso_propose=not args.no_meso,
+        max_workers=args.workers,
+        timeout=args.timeout,
+    )
+    payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    else:
+        print(
+            f'ORACLE DAG · executed={report["executed_works"]} · reused={report["reused_works"]} '
+            f'· failed={list(report["failed_works"])}'
+        )
+    if args.status_only:
+        return 0
+    b_verdict = (report['dag_status']['nodes'].get('A_budget_check') or {}).get('verdict')
+    return 0 if (not report['failed_works'] and b_verdict != 'Fail') else 1
+
+
 def _hg2_dossier(args):
     from prism_core.canonical import digest
     from prism_core.hg2_dossier import build_manifest
@@ -611,6 +656,26 @@ def main(argv=None):
     o_work.add_argument('--timeout', type=int, default=120)
     o_work.add_argument('--json', action='store_true')
     o_work.set_defaults(handler=_oracle_work)
+    o_dag = commands.add_parser(
+        'oracle-dag',
+        help='evaluate generic chip Merkle DAG, run parallel Work waves with Early Cutoff, and propose Meso transfers',
+    )
+    o_dag.add_argument('--root', type=Path, default=Path.cwd())
+    o_dag.add_argument('--frozen', required=True, help='HG1-frozen Git commit SHA (or PR base SHA)')
+    o_dag.add_argument('--candidate', help='Work candidate Git commit SHA (default: HEAD)')
+    o_dag.add_argument('--pr-merge', help='PR test-merge commit SHA for Reusable CI verification')
+    o_dag.add_argument('--repo-id', type=int, help='Personal ledger repository ID for verified HG1 Freeze')
+    o_dag.add_argument('--dry-run-unfrozen', action='store_true',
+                       help='diagnostic-only local run without HG1 Freeze (sets work_released=false)')
+    o_dag.add_argument('--status-only', action='store_true', help='inspect Merkle DAG validity without running oracles')
+    o_dag.add_argument('--receipts-in', type=Path, help='external Work receipts JSON for Merkle Early Cutoff')
+    o_dag.add_argument('--receipts-out', type=Path, help='external output path for updated Work receipts JSON')
+    o_dag.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path outside chip repo')
+    o_dag.add_argument('--no-meso', action='store_true', help='disable automatic Meso Level-1 transfer proposals')
+    o_dag.add_argument('--workers', type=int, default=4, help='parallel Work execution width (1-8)')
+    o_dag.add_argument('--timeout', type=int, default=120)
+    o_dag.add_argument('--json', action='store_true')
+    o_dag.set_defaults(handler=_oracle_dag)
     h2_doc = commands.add_parser('hg2-dossier', help='build 3-layer HG2 manifest, Reviewer Audit, and Dossier')
     h2_doc.add_argument('--layer0', type=Path, required=True, help='Layer-0 CI signoff JSON')
     h2_doc.add_argument('--audit', type=Path, required=True, help='Layer-1 Reviewer audit JSON')

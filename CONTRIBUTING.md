@@ -22,7 +22,7 @@ When specification and behavior diverge, record the target SHA, reproduction inp
 
 | Area | Implementation & Config | Primary Tests | User Guide |
 |---|---|---|---|
-| DAG, invalidation, floorplan | `prism_core/{dag,merkle,floorplan,plan,work_contract,canonical}.py`, `prism_runtime/oracle_runner.py`, [templates](packages/prism-cli/prism_runtime/templates) | `test_dag.py`, `test_merkle.py`, `test_plan.py`, `test_work_contract.py`, `test_oracle_runner.py`, `test_atomic.py` | [CLI](packages/prism-cli/README.md) |
+| DAG, invalidation, floorplan | `prism_core/{dag,merkle,chip_dag,floorplan,plan,work_contract,canonical}.py`, `prism_runtime/oracle_runner.py`, [templates](packages/prism-cli/prism_runtime/templates) | `test_dag.py`, `test_merkle.py`, `test_chip_dag.py`, `test_plan.py`, `test_work_contract.py`, `test_oracle_runner.py`, `test_atomic.py` | [CLI](packages/prism-cli/README.md) |
 | Measurement and single-Work gate | [Mock](packages/prism-cli/adapters/mock), `prism_core/atomic.py`, `prism_runtime/{gate,git_snapshot}.py` | `test_atomic.py`, `test_architecture.py` | [Atomic Gate](packages/prism-cli/examples/atomic/README.md) |
 | M9 end-to-end acceptance | [Layer A runner](tools/yubikey/e2e.py), [recorder](packages/prism-cli/tests/e2e_record.py), [Layer B measurements](packages/prism-cli/tests/e2e_measured.py) | `test_e2e_minimal.py`, [regression CI](.github/workflows/regression.yml) | [M9 Acceptance](docs/e2e.md) |
 | M8 epoch isolation & comparison | `prism_core/{epoch,knowledge}.py`, `prism_runtime/{epoch,hg2_review}.py` | `test_epoch.py`, [test-key ceremony](tools/yubikey/test_hg2_ceremony.py) | [Macro Loop](docs/epoch.md) |

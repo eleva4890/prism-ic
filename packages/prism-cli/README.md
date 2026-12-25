@@ -42,6 +42,7 @@ The [CLI entry point](prism_runtime/cli.py) is `prism_runtime.cli:main`. Run `--
 | `epoch-init` | mock | optional | Preview an already-declared next-epoch HG1 | Read-only; does not mutate state or history. Same exit codes as `review` |
 | `oracle-l1` | — | optional | Run chip `verify/` L1 oracle (`prism.l1-measurement/v1`) in read-only sandbox | Read-only on chip. Exit 0 when `blockers: []`, 1 on blockers, 2 on error. No approval authority |
 | `oracle-work` | — | optional | Run HG1-frozen `verify/` Work oracle (`prism.work-measurement/v1`) | Enforces `write_scope` and frozen `verify/` hash. Exit 0 on `Pass`, 1 on `Fail`, 2 on violation/error |
+| `oracle-dag` | — | optional | Evaluate generic chip Merkle DAG, run parallel Work waves with Early Cutoff, and propose Meso Level-1 transfers | External `--receipts-in`/`--receipts-out` and `--pr-merge` CI mode. Exit 0 on clean pass, 1 on fail, 2 on violation |
 | `hg2-dossier` | — | optional | Build Canonical JSON `hg2_manifest.json`, `REVIEWER_AUDIT.md`, and `HG2_DOSSIER.md` | Pure 3-layer projection; never stores approval state. Exit 0 when ready/waivers, 1 when blocked |
 
 Undine `review` supports Epoch 1 `hg1_skeleton` only. `--dac-numerics` is DAC-only and requires `--json`. Follow mode-specific guides for extra flags on `hg1-request` and `ci-verify`. Use `undine-work --receipt` for external DAC Work verification.

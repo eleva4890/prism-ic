@@ -1,12 +1,22 @@
 """Isolated chip-agnostic Oracle executor bound strictly to HG1-frozen verify/ trees."""
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Lock
 
+from prism_core.assurance import independent_reviewer
 from prism_core.bayesian_loop import evaluate_loop_regret
-from prism_core.canonical import commit_sha, digest, hex_digest
+from prism_core.canonical import canonical, commit_sha, digest, hex_digest
+from prism_core.chip_dag import (
+    RECEIPT_BUNDLE_SCHEMA,
+    build_work_receipt,
+    evaluate_chip_dag,
+    parallel_work_waves,
+    propose_chip_meso_transfer,
+)
 from prism_core.dag import compile_dag
 from prism_core.plan import PLAN_PATH, validate_plan
 from prism_core.work_contract import (
@@ -15,8 +25,8 @@ from prism_core.work_contract import (
     validate_oracle_path,
 )
 from . import approval
-from .documents import file_hashes, parse_dag, parse_json, parse_quantities
-from .git_snapshot import Revision
+from .documents import file_hashes, load_json, parse_dag, parse_json, parse_quantities
+from .git_snapshot import Revision, commit_parents, require_external
 from .trial_ledger import append_trial_record, load_trial_ledger
 
 ORACLE_PREFIX = 'verify/'
@@ -285,3 +295,396 @@ def run_work_oracle(
             regret_policy=plan.get('regret_policy'),
         )
     return out
+
+
+def _contract_and_design_digests(nodes, frozen_files, candidate_files, plan):
+    contract_digests = {}
+    if 'governance/contract.json' in frozen_files:
+        contract_digests['C_if'] = digest(file_hashes({'governance/contract.json': frozen_files['governance/contract.json']}))
+    if 'governance/floorplan.yaml' in frozen_files:
+        contract_digests['C_floorplan'] = digest(
+            file_hashes({'governance/floorplan.yaml': frozen_files['governance/floorplan.yaml']})
+        )
+    design_digests = {}
+    for node in nodes:
+        if node.kind == 'Work':
+            scope = plan['subagent_tasks'][node.id]['write_scope']
+            blobs = {k: candidate_files[k] for k in scope if k in candidate_files}
+            design_digests[node.id] = digest(file_hashes(blobs))
+    return contract_digests, design_digests
+
+
+def _execute_work_in_isolated_scratch(
+    *,
+    work_id,
+    plan,
+    budget,
+    frozen_commit,
+    candidate_commit,
+    frozen_files,
+    candidate_files,
+    overlay_scopes,
+    timeout,
+):
+    oracle_cmd = plan['atomic_gates'][work_id].get('oracle_cmd')
+    if not oracle_cmd:
+        raise ValueError(f'frozen plan missing atomic_gates.{work_id}.oracle_cmd')
+    validate_oracle_path(oracle_cmd)
+    if oracle_cmd not in frozen_files:
+        raise ValueError(f'frozen commit missing oracle: {oracle_cmd}')
+
+    with TemporaryDirectory(prefix=f'prism-dag-{work_id}-', dir='/tmp') as td:
+        scratch = Path(td)
+        _write_tree(scratch, {k: v for k, v in frozen_files.items() if k.startswith(GOVERNANCE_PREFIX)}, readonly=True)
+        _write_tree(scratch, {k: v for k, v in frozen_files.items() if k.startswith(ORACLE_PREFIX)}, readonly=True)
+        base_ws = {k: v for k, v in frozen_files.items() if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))}
+        cand_overlay = {k: candidate_files[k] for k in overlay_scopes if k in candidate_files}
+        _write_tree(scratch, {**base_ws, **cand_overlay}, readonly=True)
+        measurement = _exec_oracle(
+            scratch,
+            oracle_cmd,
+            {
+                'PRISM_STAGE': 'WORK',
+                'PRISM_WORK_ID': work_id,
+                'PRISM_FROZEN_COMMIT': frozen_commit,
+                'PRISM_CANDIDATE_COMMIT': candidate_commit,
+            },
+            timeout=timeout,
+        )
+    gate = evaluate_work_gate(plan, budget, measurement)
+    if gate['work'] != work_id:
+        raise ValueError('oracle returned measurement for a different work_id')
+    own_scope = plan['subagent_tasks'][work_id]['write_scope']
+    own_blobs = {k: candidate_files[k] for k in own_scope if k in candidate_files}
+    dut_sha = (
+        measurement['artifacts'].get('dut_netlist')
+        or measurement['artifacts'].get('dut')
+        or digest(file_hashes(own_blobs))
+    )
+    return {'work': work_id, 'dut_sha256': dut_sha, 'gate': gate, 'measurement': measurement}
+
+
+def run_chip_dag(
+    root,
+    frozen_revision,
+    candidate_revision=None,
+    *,
+    repo_id=None,
+    allow_unfrozen_dry_run=False,
+    status_only=False,
+    receipts_in=None,
+    receipts_out=None,
+    trial_ledger=None,
+    meso_propose=True,
+    max_workers=4,
+    timeout=120,
+):
+    """Evaluate generic chip Merkle DAG, dispatch parallel Work waves with Early Cutoff, and propose Meso Level-1 transfers."""
+    root_path = Path(root)
+    frozen_commit = commit_sha(frozen_revision)
+    candidate_commit = commit_sha(candidate_revision or frozen_revision)
+    if not 1 <= int(max_workers) <= 8:
+        raise ValueError('max_workers must be in [1, 8]')
+
+    frozen_files = Revision.at(root_path, frozen_commit).read_head()
+    candidate_files = Revision.at(root_path, candidate_commit).read_head()
+
+    nodes = compile_dag(parse_dag(frozen_files['governance/dag.yaml']))
+    budget = parse_quantities(frozen_files['governance/budget.yaml'])
+    plan = parse_json(frozen_files[PLAN_PATH])
+    plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
+    oracle_sha = oracle_tree_digest(frozen_files)
+
+    work_ids = [n.id for n in nodes if n.kind == 'Work']
+    freeze_verified = False
+    if repo_id is not None:
+        if allow_unfrozen_dry_run:
+            raise ValueError('cannot combine --repo-id with --dry-run-unfrozen')
+        for wid in work_ids:
+            approval.verify_oracle_freeze(root_path, repo_id, frozen_commit, wid)
+        freeze_verified = True
+    elif not allow_unfrozen_dry_run and not status_only:
+        raise ValueError(
+            'HG1 Freeze required before DAG Work execution: pass --repo-id for verified Personal HG1 Freeze '
+            '(or --dry-run-unfrozen for non-authoritative local diagnostics)'
+        )
+
+    union_scope = sorted({p for wid in work_ids for p in plan['subagent_tasks'][wid]['write_scope']})
+    changed_files = verify_write_scope(frozen_files, candidate_files, union_scope)
+    contract_digests, design_digests = _contract_and_design_digests(nodes, frozen_files, candidate_files, plan)
+
+    active_receipts: dict[str, dict] = {}
+    if receipts_in is not None:
+        in_path = Path(receipts_in)
+        require_external(root_path, in_path)
+        if in_path.exists():
+            bundle = load_json(in_path)
+            if not isinstance(bundle, dict) or bundle.get('schema') != RECEIPT_BUNDLE_SCHEMA:
+                raise ValueError('unsupported Work receipts bundle schema')
+            active_receipts = dict(bundle.get('receipts') or {})
+
+    g1_effective = freeze_verified or allow_unfrozen_dry_run
+    initial_dag = evaluate_chip_dag(
+        nodes=nodes,
+        plan=plan,
+        budget_doc=budget,
+        contract_digests=contract_digests,
+        design_digests=design_digests,
+        oracle_tree_sha256=oracle_sha,
+        skeleton_frozen=g1_effective,
+        l1_passed=g1_effective,
+        work_receipts=active_receipts,
+    )
+    by_id = {n.id: n for n in nodes}
+    executed_works: list[str] = []
+    reused_works: list[str] = (
+        sorted(w for w in work_ids if initial_dag['nodes'][w]['status'] == 'Valid') if status_only else []
+    )
+    work_results: dict[str, dict] = {}
+    failed_works: dict[str, dict] = {}
+    ledger_lock = Lock()
+
+    for wave in ([] if status_only else parallel_work_waves(nodes)):
+        cur_dag = evaluate_chip_dag(
+            nodes=nodes,
+            plan=plan,
+            budget_doc=budget,
+            contract_digests=contract_digests,
+            design_digests=design_digests,
+            oracle_tree_sha256=oracle_sha,
+            skeleton_frozen=g1_effective,
+            l1_passed=g1_effective,
+            work_receipts=active_receipts,
+        )
+        to_run: list[str] = []
+        for wid in wave:
+            nxt = cur_dag['nodes'][wid]['next']
+            if nxt == 'keep':
+                reused_works.append(wid)
+            elif nxt in ('verify', 'reverify'):
+                to_run.append(wid)
+        if not to_run:
+            continue
+
+        def _worker(wid: str) -> dict:
+            upstream_works = [src for src, _ in by_id[wid].binds if by_id[src].kind == 'Work']
+            overlay = list(plan['subagent_tasks'][wid]['write_scope'])
+            for up_w in upstream_works:
+                overlay.extend(plan['subagent_tasks'][up_w]['write_scope'])
+            res = _execute_work_in_isolated_scratch(
+                work_id=wid,
+                plan=plan,
+                budget=budget,
+                frozen_commit=frozen_commit,
+                candidate_commit=candidate_commit,
+                frozen_files=frozen_files,
+                candidate_files=candidate_files,
+                overlay_scopes=overlay,
+                timeout=timeout,
+            )
+            if trial_ledger is not None:
+                own_changed = [f for f in changed_files if f in set(plan['subagent_tasks'][wid]['write_scope'])]
+                with ledger_lock:
+                    append_trial_record(
+                        Path(trial_ledger),
+                        epoch=plan['epoch'],
+                        work=wid,
+                        frozen_commit=frozen_commit,
+                        candidate_commit=candidate_commit,
+                        dut_sha256=res['dut_sha256'],
+                        oracle_tree_sha256=oracle_sha,
+                        changed_files=own_changed,
+                        result=res['gate']['result'],
+                        reasons=res['gate']['reasons'],
+                        margins=res['gate']['margins'],
+                        metrics=res['measurement']['metrics'],
+                        chip_root=root_path,
+                    )
+            return res
+
+        with ThreadPoolExecutor(max_workers=min(int(max_workers), len(to_run))) as pool:
+            futures = [(wid, pool.submit(_worker, wid)) for wid in to_run]
+            wave_outputs = [(wid, fut.result()) for wid, fut in futures]
+
+        for wid, res in wave_outputs:
+            executed_works.append(wid)
+            work_results[wid] = res
+            if res['gate']['result'] == 'Pass':
+                active_receipts[wid] = build_work_receipt(
+                    epoch=plan['epoch'],
+                    work_id=wid,
+                    oracle_tree_sha256=oracle_sha,
+                    design_sha256=design_digests[wid],
+                    recorded_inputs=cur_dag['nodes'][wid]['inputs'],
+                    measurement=res['measurement'],
+                    plan=plan,
+                    budget_doc=budget,
+                )
+            else:
+                active_receipts.pop(wid, None)
+                failed_works[wid] = res
+
+    final_dag = initial_dag if status_only else evaluate_chip_dag(
+        nodes=nodes,
+        plan=plan,
+        budget_doc=budget,
+        contract_digests=contract_digests,
+        design_digests=design_digests,
+        oracle_tree_sha256=oracle_sha,
+        skeleton_frozen=g1_effective,
+        l1_passed=g1_effective,
+        work_receipts=active_receipts,
+    )
+
+    meso_proposals: list[dict] = []
+    if meso_propose and failed_works:
+        for wid, f_res in sorted(failed_works.items()):
+            f_reasons = f_res['gate']['reasons']
+            if not f_reasons or not all(r.startswith('budget_exceeded:') for r in f_reasons):
+                continue
+            usage = dict(f_res['measurement']['budget_usage'])
+            candidates_for_w = []
+            for donor_id in work_ids:
+                if donor_id == wid or donor_id not in active_receipts:
+                    continue
+                donor_usage = active_receipts[donor_id]['receipt']['budget_usage']
+                demand_payload = {
+                    **usage,
+                    **{f'__donor_measured_{ax}__': int(val) for ax, val in donor_usage.items()},
+                }
+                prop = propose_chip_meso_transfer(
+                    nodes=nodes,
+                    plan=plan,
+                    budget_doc=budget,
+                    dag_status=final_dag,
+                    receiver=wid,
+                    donor=donor_id,
+                    demand_usage=demand_payload,
+                )
+                candidates_for_w.append(prop)
+            if candidates_for_w:
+                candidates_for_w.sort(
+                    key=lambda p: (
+                        0 if p['level'] == 1 else p['level'],
+                        -int(p.get('net_regret_reduction_cents', -10**9)),
+                        p['pair'][0],
+                    )
+                )
+                meso_proposals.append(candidates_for_w[0])
+
+    if receipts_out is not None:
+        out_path = Path(receipts_out)
+        require_external(root_path, out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        bundle_out = {
+            'schema': RECEIPT_BUNDLE_SCHEMA,
+            'epoch': int(plan['epoch']),
+            'oracle_tree_sha256': oracle_sha,
+            'receipts': active_receipts,
+        }
+        out_path.write_bytes(canonical(bundle_out) + b'\n')
+
+    return {
+        'frozen_commit': frozen_commit,
+        'candidate_commit': candidate_commit,
+        'freeze_verified': freeze_verified,
+        'work_released': freeze_verified,
+        'plan_sha256': plan_sha,
+        'oracle_tree_sha256': oracle_sha,
+        'changed_files': changed_files,
+        'executed_works': executed_works,
+        'reused_works': reused_works,
+        'work_results': work_results,
+        'failed_works': {k: v['gate'] for k, v in failed_works.items()},
+        'meso_proposals': meso_proposals,
+        'dag_status': final_dag,
+    }
+
+
+def run_chip_pr_ci(root, base_revision, head_revision, merge_revision, *, max_workers=4, timeout=120):
+    """Chip-agnostic PR test-merge verifier for Reusable GitHub Actions CI (`prism-chip-gate.yml`)."""
+    root_path = Path(root)
+    base_sha = commit_sha(base_revision)
+    head_sha = commit_sha(head_revision)
+    merge_sha = commit_sha(merge_revision)
+    if len({base_sha, head_sha, merge_sha}) != 3:
+        raise ValueError('expected distinct base, head, and merge commit SHAs')
+    if commit_parents(root_path, merge_sha) != [base_sha, head_sha]:
+        raise ValueError('merge commit parents do not match [base, head]')
+
+    base_files = Revision.at(root_path, base_sha).read_head()
+    merge_files = Revision.at(root_path, merge_sha).read_head()
+
+    if 'prism.json' in merge_files:
+        prism_cfg = parse_json(merge_files['prism.json'])
+        if isinstance(prism_cfg, dict) and isinstance(prism_cfg.get('models'), dict):
+            independent_reviewer(prism_cfg['models'])
+
+    all_keys = set(base_files) | set(merge_files)
+    changed = sorted(k for k in all_keys if base_files.get(k) != merge_files.get(k))
+    if not changed:
+        raise ValueError('empty PR diff')
+
+    touches_workspace = any(p.startswith('workspace/cells/') for p in changed)
+    touches_protected = any(not p.startswith('workspace/cells/') for p in changed)
+
+    if touches_protected and touches_workspace:
+        raise ValueError('PR cannot mix governance/verify edits with post-HG1 workspace/cells edits')
+
+    if touches_protected:
+        # Pre-HG1 / ECO Governance & Verification Freeze PR: validate DAG/Plan/Budget and run L1 Walking Skeleton!
+        nodes = compile_dag(parse_dag(merge_files['governance/dag.yaml']))
+        budget = parse_quantities(merge_files['governance/budget.yaml'])
+        plan = parse_json(merge_files[PLAN_PATH])
+        plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
+        l1 = run_l1_oracle(root_path, merge_sha, timeout=timeout)
+        passed = len(l1['measurement']['blockers']) == 0
+        out_l1 = {
+            'schema': 'prism.chip-ci/v1',
+            'phase': 'pre_hg1_l1',
+            'base_sha': base_sha,
+            'head_sha': head_sha,
+            'merge_sha': merge_sha,
+            'changed_files': changed,
+            'plan_sha256': plan_sha,
+            'oracle_tree_sha256': l1['oracle_tree_sha256'],
+            'result': 'Pass' if passed else 'Fail',
+            'l1': l1,
+            'can_promote': False,
+            'can_tapeout': False,
+        }
+        canonical(out_l1)
+        return out_l1
+
+    # Post-HG1 Work / Multi-Work PR: enforce base_sha frozen verify/ & governance/ and run parallel Work DAG!
+    dag_run = run_chip_dag(
+        root_path,
+        base_sha,
+        merge_sha,
+        allow_unfrozen_dry_run=True,
+        max_workers=max_workers,
+        timeout=timeout,
+    )
+    b_node = (dag_run['dag_status']['nodes'].get('A_budget_check') or {})
+    budget_ok = b_node.get('verdict') in (None, 'Pass', 'Pending') and not any(
+        str(r).endswith('_over') or '_over:' in str(r) for r in (b_node.get('reasons') or [])
+    )
+    passed = (len(dag_run['failed_works']) == 0) and budget_ok
+    out_work = {
+        'schema': 'prism.chip-ci/v1',
+        'phase': 'post_hg1_work_dag',
+        'base_sha': base_sha,
+        'head_sha': head_sha,
+        'merge_sha': merge_sha,
+        'changed_files': changed,
+        'plan_sha256': dag_run['plan_sha256'],
+        'oracle_tree_sha256': dag_run['oracle_tree_sha256'],
+        'executed_works': dag_run['executed_works'],
+        'failed_works': dag_run['failed_works'],
+        'meso_proposals': dag_run['meso_proposals'],
+        'result': 'Pass' if passed else 'Fail',
+        'can_promote': False,
+        'can_tapeout': False,
+    }
+    canonical(out_work)
+    return out_work

@@ -72,7 +72,7 @@ class HG1PolicyTests(unittest.TestCase):
         self.assertCountEqual(commands, """
             dashboard init sync doctor launch dag-status gate-check work-receipt gate-ci hg1-request
             ci-verify hg1-intake hg1-decision hg1-trustful undine-work tt-stage tt-origin tt-inspect tt-rebuild budget-audit eco prepare try-design select-winner
-            work-pr review distill epoch-init oracle-l1 oracle-work hg2-dossier""".split())
+            work-pr review distill epoch-init oracle-l1 oracle-work oracle-dag hg2-dossier""".split())
 
     def test_aliases_and_dynamic_outputs_are_counted(self):
         for line in ('from .personal import append as save; save()', 'from .personal import append; append()',
@@ -119,7 +119,7 @@ class HG1PolicyTests(unittest.TestCase):
             'approval.decide_locked': ['confirmation._snapshot', 'confirmation.confirm_direct',
                                        'confirmation.confirm_direct', 'entry.run'],
             'work_released': ['approval.decide_locked', 'approval.activate_v1_freeze',
-                              'undine_work.run', 'oracle_runner.run_work_oracle'],
+                              'undine_work.run', 'oracle_runner.run_work_oracle', 'oracle_runner.run_chip_dag'],
             'g1_frozen': ['approval.decide_locked', 'approval.activate_v1_freeze'],
             'can_tapeout': ['hg2.assess'],
             'hg2.assess': ['hg2_review._review'],

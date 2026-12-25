@@ -22,7 +22,7 @@
 
 | 変更 | 実装・設定の参照元 | 主なテスト | 利用者向け文書 |
 |---|---|---|---|
-| DAG・失効・配置・開発計画 | `prism_core/{dag,merkle,floorplan,plan,work_contract,canonical}.py`、`prism_runtime/oracle_runner.py`、[宣言テンプレート](packages/prism-cli/prism_runtime/templates) | `test_dag.py`、`test_merkle.py`、`test_plan.py`、`test_work_contract.py`、`test_oracle_runner.py`、`test_atomic.py` | [CLI](packages/prism-cli/README.ja.md) |
+| DAG・失効・配置・開発計画 | `prism_core/{dag,merkle,chip_dag,floorplan,plan,work_contract,canonical}.py`、`prism_runtime/oracle_runner.py`、[宣言テンプレート](packages/prism-cli/prism_runtime/templates) | `test_dag.py`、`test_merkle.py`、`test_chip_dag.py`、`test_plan.py`、`test_work_contract.py`、`test_oracle_runner.py`、`test_atomic.py` | [CLI](packages/prism-cli/README.ja.md) |
 | 測定・単体判定 | [Mock](packages/prism-cli/adapters/mock)、`prism_core/atomic.py`、`prism_runtime/{gate,git_snapshot}.py` | `test_atomic.py`、`test_architecture.py` | [Atomic Gate](packages/prism-cli/examples/atomic/README.ja.md) |
 | M9 統合受入 | [A 層の実行](tools/yubikey/e2e.py)・[実行記録](packages/prism-cli/tests/e2e_record.py)・[B 層の実測](packages/prism-cli/tests/e2e_measured.py) | `test_e2e_minimal.py`、[本体回帰](.github/workflows/regression.yml) | [M9 手順](docs/e2e.ja.md) |
 | M8 世代分離・比較 | `prism_core/{epoch,knowledge}.py`、`prism_runtime/{epoch,hg2_review}.py` | `test_epoch.py`、[試験鍵](tools/yubikey/test_hg2_ceremony.py) | [Macro Loop](docs/epoch.ja.md) |

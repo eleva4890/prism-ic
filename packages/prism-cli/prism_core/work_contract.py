@@ -2,7 +2,7 @@
 import re
 
 from .analysis import text
-from .canonical import digest, fields, hex_digest
+from .canonical import canonical, digest, fields, hex_digest
 
 L1_SCHEMA = 'prism.l1-measurement/v1'
 WORK_SCHEMA = 'prism.work-measurement/v1'
@@ -54,7 +54,7 @@ def validate_l1_measurement(data):
 def validate_work_measurement(data):
     """Validate chip-agnostic Work Atomic Gate output (prism.work-measurement/v1)."""
     allowed = {'schema', 'work', 'recipe', 'corners', 'checks', 'metrics', 'budget_usage', 'artifacts'}
-    for opt in ('check_bindings', 'assumptions'):
+    for opt in ('check_bindings', 'assumptions', 'published_ports'):
         if isinstance(data, dict) and opt in data:
             allowed.add(opt)
     fields(data, allowed, 'work measurement')
@@ -124,6 +124,12 @@ def validate_work_measurement(data):
             text(item['summary'], 'work.assumption.summary')
             if type(item['verified']) is not bool:
                 raise ValueError('work.assumption.verified must be bool')
+
+    if 'published_ports' in data:
+        pub = data['published_ports']
+        if not isinstance(pub, dict) or not all(isinstance(k, str) for k in pub):
+            raise ValueError('work.published_ports must be a string-keyed map')
+        canonical(pub)
 
     return digest(data)
 
