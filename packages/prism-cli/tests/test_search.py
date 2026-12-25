@@ -1,13 +1,14 @@
 """Type A search uses real linked worktrees and Git objects, never simulated candidate passes."""
 from copy import deepcopy
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from adapters import mock
 from adapters.mock import design
-from prism_fixtures import FRONT, OTHER, commit, create_chip, git
+from prism_fixtures import FRONT, OTHER, bind_fixture, commit, create_chip, git
 from prism_core.canonical import canonical, digest
 from prism_core.analysis import AXES
 from prism_core.search import ANCHORS, validate_charter, validate_proposal
@@ -38,16 +39,30 @@ def audit(sha, verdict='WARN'):
 
 
 class SearchFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._class_tmp = tempfile.TemporaryDirectory(prefix='prism-search-class-')
+        cls._template = Path(cls._class_tmp.name) / 'chip'
+        cls._base_base = create_chip(cls._template)
+        (cls._template / FRONT).write_bytes(canonical(design(26)))
+        cls._base_head = commit(cls._template, '26 fingers exceed current and power')
+        cls._base_ready = search(cls._template, NODE, cls._base_base, PIN, 'prepare')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._class_tmp.cleanup()
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix='prism-search-')
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name) / 'chip'
-        self.base = create_chip(self.root)
-        (self.root / FRONT).write_bytes(canonical(design(26)))
-        self.head = commit(self.root, '26 fingers exceed current and power')
+        shutil.copytree(self._template, self.root)
+        self.base = self._base_base
+        self.head = self._base_head
+        bind_fixture(self.root, self.base)
         self.work = Path(folder.name) / 'trial'
         git(self.root, 'worktree', 'add', '--detach', '-q', str(self.work), self.head)
-        self.ready = self.run_cli('prepare')
+        self.ready = deepcopy(self._base_ready)
         self.request = {'context_sha256': self.ready['context_sha256'], 'charter': charter()}
 
     def run_cli(self, operation, request=None, root=None):

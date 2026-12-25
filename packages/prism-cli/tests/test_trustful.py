@@ -3,16 +3,22 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
+from pathlib import Path
+import sys
 from unittest import TestCase
 from unittest.mock import patch
 
-from prism_core import hg1
-from prism_core.canonical import canonical, digest
-from prism_runtime import confirmation, personal, trustful
-from prism_runtime.cli import main
-from prism_runtime.documents import load_json
-from test_binding import ENGINE, PIN, fake_api
-import test_undine_ci as fixtures
+_LEGACY = str(Path(__file__).resolve().parents[1] / 'tests_legacy')
+if _LEGACY not in sys.path:
+    sys.path.append(_LEGACY)
+
+from prism_core import hg1  # noqa: E402
+from prism_core.canonical import canonical, digest  # noqa: E402
+from prism_runtime import confirmation, personal, trustful  # noqa: E402
+from prism_runtime.cli import main  # noqa: E402
+from prism_runtime.documents import load_json  # noqa: E402
+from test_binding import ENGINE, PIN, fake_api  # noqa: E402
+import test_undine_ci as fixtures  # noqa: E402
 
 
 class Terminal(StringIO):

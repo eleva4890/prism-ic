@@ -38,7 +38,7 @@ printf '%s\n' "$tmp/m9/run.json"
 | M9-11 | Generates Epoch 2 contract/estimates/constraints back to Walking Skeleton & HG1 (`pending`); rejects old Freeze/approvals/receipts |
 | M9-12 | Compares knowledge-off vs knowledge-on (2 candidates each) per [epoch-protocol.json](epoch-protocol.json); improvement is not a pass gate |
 
-[e2e_record.py](../packages/prism-cli/tests/e2e_record.py) re-reads `run.json` before and after every stage; any failure or skip exits non-zero.
+[e2e_record.py](../packages/prism-cli/tests_legacy/e2e_record.py) re-reads `run.json` before and after every stage; any failure or skip exits non-zero.
 
 ## Running Layer B
 
@@ -55,7 +55,7 @@ PYTHONPATH=tests python -B -m e2e_measured "${PRISM_TEST_DEF:?}" "$out/local"
 printf '%s\n' "$out/local/measurements.json"
 ```
 
-[e2e_measured.py](../packages/prism-cli/tests/e2e_measured.py) verifies M9-03 (2/4 µm 27-corner serial vs Pi 4-parallel parity), M9-05 negative controls (mutated GDS, open via/extra wire, device property edits) plus 4 µm full-tile DRC/antenna/independent LVS/LEF, and 2-point full-tile RC transient while confirming 2-point integration is still rejected (`Unverified`, `density=Incomplete`).
+[e2e_measured.py](../packages/prism-cli/tests_legacy/e2e_measured.py) verifies M9-03 (2/4 µm 27-corner serial vs Pi 4-parallel parity), M9-05 negative controls (mutated GDS, open via/extra wire, device property edits) plus 4 µm full-tile DRC/antenna/independent LVS/LEF, and 2-point full-tile RC transient while confirming 2-point integration is still rejected (`Unverified`, `density=Incomplete`).
 
 ### External Re-measurement Cross-Check
 

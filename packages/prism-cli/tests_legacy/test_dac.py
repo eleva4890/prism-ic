@@ -5,22 +5,27 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import re
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from adapters.undine import dac, sensor
-from examples.dac_pvt import characterize
-from adapters.undine.sky130 import check_lvs
-from prism_core.canonical import canonical, digest
-from prism_core.dac import build_spec, dac_facts, transfer_metrics
-from prism_core.dac_work import pvt_cases, readiness
-from prism_core.review import review_result
-from prism_fixtures import commit, git
-from prism_runtime import undine_phase0 as phase
-from prism_runtime.documents import file_hashes, load_json, parse_dag, parse_json, parse_quantities
-from prism_runtime.scaffold import PROJECT, generated, initialize, sync
-from test_reviews import analysis
+_CORE_TESTS = str(Path(__file__).resolve().parents[1] / 'tests')
+if _CORE_TESTS not in sys.path:
+    sys.path.append(_CORE_TESTS)
+
+from adapters.undine import dac, sensor  # noqa: E402
+from examples.dac_pvt import characterize  # noqa: E402
+from adapters.undine.sky130 import check_lvs  # noqa: E402
+from prism_core.canonical import canonical, digest  # noqa: E402
+from prism_core.dac import build_spec, dac_facts, transfer_metrics  # noqa: E402
+from prism_core.dac_work import pvt_cases, readiness  # noqa: E402
+from prism_core.review import review_result  # noqa: E402
+from prism_fixtures import commit, git  # noqa: E402
+from prism_runtime import undine_phase0 as phase  # noqa: E402
+from prism_runtime.documents import file_hashes, load_json, parse_dag, parse_json, parse_quantities  # noqa: E402
+from prism_runtime.scaffold import PROJECT, generated, initialize, sync  # noqa: E402
+from test_reviews import analysis  # noqa: E402
 
 SPEC = Path(__file__).resolve().parents[3] / 'docs/Stage0.md'
 CI, ENGINE = 'c'*40, 'e'*40

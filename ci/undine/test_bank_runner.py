@@ -15,7 +15,7 @@ from unittest.mock import patch
 from assemble import REPO
 from offline import BANK_FILES, command, media
 
-sys.path[:0] = [str(REPO/'packages/prism-cli'), str(REPO/'packages/prism-cli/tests')]
+sys.path[:0] = [str(REPO/'packages/prism-cli'), str(REPO/'packages/prism-cli/tests'), str(REPO/'packages/prism-cli/tests_legacy')]
 import bank_guest as guest  # noqa: E402
 import bank_runner as op  # noqa: E402
 from prism_core.canonical import canonical, digest  # noqa: E402

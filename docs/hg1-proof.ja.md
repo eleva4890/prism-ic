@@ -34,13 +34,13 @@
 | 入口 | 実装・証拠と遷移 | 検査 |
 |---|---|---|
 | Strict の登録、既存鍵の再登録要求 | [bridge.enroll](../tools/yubikey/bridge.py) と [personal.register_owner](../packages/prism-cli/prism_runtime/personal.py) が発行元と所持を確認して排他登録。新規履歴は `clear`。上書きは停止。モデルの `reset` は将来の鍵変更を保守的に表す。自動再登録機能なし | [実 SDK の登録・取消試験](../tools/yubikey/test_hg1.py)、[実機用の隔離試験](../tools/yubikey/test_acceptance.py) |
-| `hg1-request`、`gate-ci`、`ci-verify`、`hg1-intake`、Pi 前景回答 | [観測](../packages/prism-cli/prism_runtime/observe.py)・[原本照合](../packages/prism-cli/prism_runtime/intake.py)・[Pi](../packages/pi-extension/functions/prismSkeletonGate.ts) は資料と草案を作成。`observe` は権限不変 | [入口制約](../packages/prism-cli/tests/test_architecture.py)、[前景照合](../packages/prism-cli/tests/test_hg1_intake.py)、[Pi](../packages/pi-extension/tests/workflows.test.mjs) |
+| `hg1-request`、`gate-ci`、`ci-verify`、`hg1-intake`、Pi 前景回答 | [観測](../packages/prism-cli/prism_runtime/observe.py)・[原本照合](../packages/prism-cli/prism_runtime/intake.py)・[Pi](../packages/pi-extension/functions/prismSkeletonGate.ts) は資料と草案を作成。`observe` は権限不変 | [入口制約](../packages/prism-cli/tests/test_architecture.py)、[前景照合](../packages/prism-cli/tests_legacy/test_hg1_intake.py)、[Pi](../packages/pi-extension/tests/workflows.test.mjs) |
 | trustful の初回登録 | [hg1-trustful](../packages/prism-cli/prism_runtime/trustful.py) と `personal.register_owner` が Gatekeeper に専用鍵を生成し、同じ排他登録を使用 | [モード分離・端末試験](../packages/prism-cli/tests/test_trustful.py) |
-| 両モードの確認と取消 | [confirmation.confirm / revoke](../packages/prism-cli/prism_runtime/confirmation.py) が表示前と署名後に照合。署名検証後に `personal.append → personal.history → hg1.replay → ruling` で `approve / reject / revoke`。排他ロック中に検証し、新規ファイルだけに記録 | [SDK 結合試験](../tools/yubikey/test_hg1.py)、[CLI 結合試験](../packages/prism-cli/tests/test_undine_ci.py) |
-| `hg1-decision` のカード、履歴、書出し | [approval](../packages/prism-cli/prism_runtime/approval.py) と [personal.history](../packages/prism-cli/prism_runtime/personal.py) がローカルの署名連鎖を照合。読取りは `observe` | [履歴と旧署名の制限](../packages/prism-cli/tests/test_undine_ci.py) |
+| 両モードの確認と取消 | [confirmation.confirm / revoke](../packages/prism-cli/prism_runtime/confirmation.py) が表示前と署名後に照合。署名検証後に `personal.append → personal.history → hg1.replay → ruling` で `approve / reject / revoke`。排他ロック中に検証し、新規ファイルだけに記録 | [SDK 結合試験](../tools/yubikey/test_hg1.py)、[CLI 結合試験](../packages/prism-cli/tests_legacy/test_undine_ci.py) |
+| `hg1-decision` のカード、履歴、書出し | [approval](../packages/prism-cli/prism_runtime/approval.py) と [personal.history](../packages/prism-cli/prism_runtime/personal.py) がローカルの署名連鎖を照合。読取りは `observe` | [履歴と旧署名の制限](../packages/prism-cli/tests_legacy/test_undine_ci.py) |
 | `--activate`、`--status` | `approval.decide_locked → hg1.authority`。手動取込と再測定後に `freeze`、署名済みの裁定とローカルの Freezeを照合して `work`。状態確認は既存 Freeze のみ | [手動取込・競合・記録破損](../tools/yubikey/test_hg1.py) |
 | [別 SHA の照合器](undine-hg1.ja.md#署名済みの固定版と別に照合器を配備する場合) | Strict の固定対象に限定し `entry.run → approval.decide_locked → hg1.authority`。事前確認は状態を保存しない。書込みには既存の Freeze 遷移が必要 | [別プロセスでの照合・取消](../tools/hg1_postmerge/integration.py) |
-| `undine-work` の状態、測定、再生、外部比較 | [undine_work.run](../packages/prism-cli/prism_runtime/undine_work.py) が全中間コミットと変更範囲を確認。開始時と結果返却前に `active_freeze → hg1.authority` で `freeze / work` を再構成 | [Work 試験](../packages/prism-cli/tests/test_undine_work.py) |
+| `undine-work` の状態、測定、再生、外部比較 | [undine_work.run](../packages/prism-cli/prism_runtime/undine_work.py) が全中間コミットと変更範囲を確認。開始時と結果返却前に `active_freeze → hg1.authority` で `freeze / work` を再構成 | [Work 試験](../packages/prism-cli/tests_legacy/test_undine_work.py) |
 | その他の CLI、ダッシュボード、Mock、探索、並列・投機、通信断と中断 | 直接の許可なし。結果だけでは `observe` または拒否。部分書込みや不正な記録は再検証で拒否 | [CLI と発行箇所の一覧検査](../packages/prism-cli/tests/test_hg1_policy.py)、[ダッシュボード](../packages/prism-cli/tests/test_dashboard.py)、[SDK 結合試験](../tools/yubikey/test_hg1.py) |
 
 ### 信頼する前提と限界
@@ -51,7 +51,7 @@ Lean の自然数は、登録情報、裁定・署名対象全体の指紋、bas
 
 本人の初回登録、画面、OS と時計、OpenSSH の Ed25519 検証、[WebAuthn 検証器](../packages/prism-cli/prism_runtime/webauthn.py)、Git・Pi 原本・CI の照合、ローカル台帳の保持、排他処理と新規作成、Python での事実の組立て、Lean のコンパイラ・出力処理と Python の表読取りを信頼する。別 SHA の照合器を使う場合は、管理者が固定する対象と Git コミット、配布ビルド、起動ファイル、アーカイブの完全性、GitHub の関連 PR 照合も前提に加わる。これらの実装は結合試験や差分検査の対象。Lean の証明範囲は抽象化した証拠からの権限判定と履歴遷移までである。
 
-同じ台帳への操作をロックで直列化した履歴を扱う。**証明の前提は、記録済みの履歴を保持し、末尾に追記すること。** 古い状態への復元や末尾の削除は遷移に含まれない。取消が失われると以前の承認が再び有効になり得ることを[一時 Git で確認する](../packages/prism-cli/tests/test_undine_ci.py)。既に開始した外部ジョブの強制終了、管理者侵害、HG2、製造・提出は範囲外。旧版の実機記録を変更後の版に流用しない。
+同じ台帳への操作をロックで直列化した履歴を扱う。**証明の前提は、記録済みの履歴を保持し、末尾に追記すること。** 古い状態への復元や末尾の削除は遷移に含まれない。取消が失われると以前の承認が再び有効になり得ることを[一時 Git で確認する](../packages/prism-cli/tests_legacy/test_undine_ci.py)。既に開始した外部ジョブの強制終了、管理者侵害、HG2、製造・提出は範囲外。旧版の実機記録を変更後の版に流用しない。
 
 ## 再現方法
 

@@ -4,21 +4,27 @@ from copy import deepcopy
 from io import StringIO
 import os
 import fcntl
+from pathlib import Path
+import sys
 from threading import Timer
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
-from adapters.undine import dac
-from prism_core import dac_source, dac_work as work, hg2
-from prism_core.canonical import canonical, digest
-from prism_fixtures import commit, git
-from prism_runtime.ci import gate_ci, write_runner_digest
-from prism_runtime.cli import main
-from prism_runtime import hg2_review, personal, undine_work
-from prism_runtime.dac_tile import benches
-from prism_runtime.documents import load_json, parse_dag, parse_quantities
-from test_binding import ENGINE, PIN, fake_api, merge, responses
-import test_undine_ci as hg1
+_CORE_TESTS = str(Path(__file__).resolve().parents[1] / 'tests')
+if _CORE_TESTS not in sys.path:
+    sys.path.append(_CORE_TESTS)
+
+from adapters.undine import dac  # noqa: E402
+from prism_core import dac_source, dac_work as work, hg2  # noqa: E402
+from prism_core.canonical import canonical, digest  # noqa: E402
+from prism_fixtures import commit, git  # noqa: E402
+from prism_runtime.ci import gate_ci, write_runner_digest  # noqa: E402
+from prism_runtime.cli import main  # noqa: E402
+from prism_runtime import hg2_review, personal, undine_work  # noqa: E402
+from prism_runtime.dac_tile import benches  # noqa: E402
+from prism_runtime.documents import load_json, parse_dag, parse_quantities  # noqa: E402
+from test_binding import ENGINE, PIN, fake_api, merge, responses  # noqa: E402
+import test_undine_ci as hg1  # noqa: E402
 
 
 def fixture(folder, chip, build):

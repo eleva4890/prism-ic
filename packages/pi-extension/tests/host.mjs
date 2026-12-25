@@ -60,7 +60,7 @@ from prism_core.canonical import canonical
 from adapters.mock import design
 folder = Path(argv[1])
 import sys
-sys.path.insert(0, 'tests')
+sys.path[:0] = ['tests', 'tests_legacy']
 from test_hg2 import fixture
 case = fixture()
 data = request(**{k: v for k, v in case.items() if k != 'live'})

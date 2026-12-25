@@ -22,7 +22,7 @@ USER = 'prism-hg1-test'
 
 def source_digest():
     files = [CLI/'uv.lock', CLI/'pyproject.toml', CLI/'prism_fixtures.py', prepare.ROOT/'docs/Stage0.md']
-    for folder in (CLI/'prism_core', CLI/'prism_runtime', CLI/'adapters', CLI/'tests', prepare.ROOT/'tools/yubikey'):
+    for folder in (CLI/'prism_core', CLI/'prism_runtime', CLI/'adapters', CLI/'tests', CLI/'tests_legacy', prepare.ROOT/'tools/yubikey'):
         files.extend(folder.rglob('*.py'))
     files.extend(f for f in (CLI/'prism_runtime/templates').rglob('*') if f.is_file())
     pins = {f.relative_to(prepare.ROOT).as_posix(): sha256(f.read_bytes()).hexdigest() for f in files}
@@ -40,7 +40,7 @@ class DeviceCancelled(Exception):
 
 def dependencies():
     wheel, expected, _ = prepare.yaml_wheel()
-    sys.path[:0] = [prepare.unpack(wheel, expected), str(CLI), str(CLI/'tests')]
+    sys.path[:0] = [prepare.unpack(wheel, expected), str(CLI), str(CLI/'tests'), str(CLI/'tests_legacy')]
     import probe
     import bridge
     import test_undine_ci as ci

@@ -4,6 +4,7 @@ from copy import deepcopy
 from io import StringIO
 import json
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -37,15 +38,31 @@ def accept(root, key, folder):
 
 
 class EcoTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._class_tmp = TemporaryDirectory(prefix='prism-eco-class-')
+        cls._template = Path(cls._class_tmp.name) / 'chip'
+        cls._base_base, cls._base_launch = setup(cls._template)
+        cls._base_event = exhaust(cls._template, cls._base_base)['eco_event']
+        cls._base_plan = parse_quantities((cls._template / PLAN).read_bytes())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._class_tmp.cleanup()
+
     def setUp(self):
         tmp = TemporaryDirectory(prefix='prism-eco-test-')
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name)
         self.root = self.folder / 'chip'
-        self.base, self.launch = setup(self.root)
-        self.plan = parse_quantities((self.root / PLAN).read_bytes())
+        shutil.copytree(self._template, self.root)
+        self.base, self.launch = self._base_base, self._base_launch
+        bind_fixture(self.root, self.base)
+        self.plan = deepcopy(self._base_plan)
 
     def event(self):
+        if self.base == self._base_base and git(self.root, 'rev-parse', 'HEAD') == self._base_launch:
+            return deepcopy(self._base_event)
         return exhaust(self.root, self.base)['eco_event']
 
     def branch(self, request):

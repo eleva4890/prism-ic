@@ -90,7 +90,7 @@ class WindowsTests(unittest.TestCase):
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         package = Path(__file__).resolve().parents[2]/'packages/prism-cli'
-        sys.path.extend([str(package/'tests'), str(package)])
+        sys.path.extend([str(package/'tests'), str(package/'tests_legacy'), str(package)])
         import bridge
         import test_undine_ci as ci
         self.bridge, self.ci = bridge, ci

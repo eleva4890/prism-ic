@@ -22,7 +22,7 @@ def exercise():
     from prism_core.canonical import digest
     assert Path(release.__file__).resolve().is_relative_to(Path(sys.prefix))
     sys.path.extend([str(HERE), str(ROOT/'tools/yubikey'), str(ROOT/'packages/prism-cli/tests'),
-                     str(ROOT/'packages/prism-cli')])
+                     str(ROOT/'packages/prism-cli/tests_legacy'), str(ROOT/'packages/prism-cli')])
     import build
     import test_binding
     import test_hg1

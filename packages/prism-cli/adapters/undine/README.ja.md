@@ -414,7 +414,7 @@ uv run --locked python -m examples.sky130_probe
 
 `packages/prism-cli` から実行する。通常の CLI 依存には Undine は含まれない。実測には `undine` を import でき、生成されるロックが [参照用ロック](../../examples/reference/fixtures/undine.lock) と一致する隔離環境を使う。ロックを手元の環境に合わせて書き換えない。出力先はリポジトリ外にする。
 
-[テスト](../../tests/test_undine.py) は次の 2 系統を個別に有効化できる。片方しか用意できない場合は該当する変数だけを設定する。未実行の項目は成功ではなく skip として扱う。
+[テスト](../../tests_legacy/test_undine.py) は次の 2 系統を個別に有効化できる。片方しか用意できない場合は該当する変数だけを設定する。未実行の項目は成功ではなく skip として扱う。
 
 - `PRISM_TEST_REPLAY=1`：固定デッキの独立再生。PATH 上の `ngspice`、`iverilog`、`vvp` を使う。ngspice 42 と 47 では行数・表示桁が変わり得る。参照テストは整数 µV で比較し、他版の raw や測定来歴を同一とみなさない。
 - `PRISM_TEST_UNDINE=1`：実 Undine ジョブ、UI 再実行の独立性、RTL との照合、候補改変の拒否。上記ツールも必要。

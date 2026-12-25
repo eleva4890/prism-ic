@@ -105,7 +105,7 @@ async function exercise(home, cwd, pin) {
       execFileSync('python3', ['-c', `
 from pathlib import Path
 import sys
-sys.path.insert(0, 'tests')
+sys.path[:0] = ['tests', 'tests_legacy']
 from test_hg2_audit import check_persisted
 check_persisted(*map(Path, sys.argv[1:4]), sys.argv[4])
 `, cwd, home, run, verdict], {stdio: 'inherit', cwd: fileURLToPath(new URL('../../prism-cli/', import.meta.url))});

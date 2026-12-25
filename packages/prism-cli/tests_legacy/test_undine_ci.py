@@ -1,6 +1,7 @@
 """Real Git, disposable Ed25519 keys and simulated GitHub GETs. Real SKY130A is separately opt-in."""
 import os
 import subprocess
+import sys
 import unittest
 from contextlib import ExitStack, redirect_stdout, redirect_stderr
 from copy import deepcopy
@@ -11,11 +12,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
-
-import test_hg1_intake
-from test_binding import ENGINE, PIN, fake_api, merge, responses
-from test_dac import SPEC
-from test_reviews import analysis
 
 from adapters.undine import dac
 from prism_core.attestation import REJECT_TAGS, validate_decision, webauthn_challenge
@@ -29,6 +25,15 @@ from prism_runtime.cli import main
 from prism_runtime.documents import load_json
 from prism_runtime.observe import observe
 from prism_runtime.scaffold import OWNER, initialize
+
+_CORE_TESTS = str(Path(__file__).resolve().parents[1] / 'tests')
+if _CORE_TESTS not in sys.path:
+    sys.path.append(_CORE_TESTS)
+
+import test_hg1_intake  # noqa: E402
+from test_binding import ENGINE, PIN, fake_api, merge, responses  # noqa: E402
+from test_dac import SPEC  # noqa: E402
+from test_reviews import analysis  # noqa: E402
 
 REPO = OWNER+'/prism-stage0-dac4'
 JOBS = 'actions/runs/42/attempts/2/jobs?per_page=100'

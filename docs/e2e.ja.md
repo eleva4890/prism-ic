@@ -42,7 +42,7 @@ printf '%s\n' "$tmp/m9/run.json"
 
 ## 記録と判定範囲
 
-[実行記録](../packages/prism-cli/tests/e2e_record.py)は各段の前後で `run.json` を再読し、実行中の差替えを検出する。入力 SHA-256 は版情報と全先行出力、出力 SHA-256 は各段の公開用要約に対する値。実行版 SHA と Bootstrap の参照先、ワークフローと手順書の内容ハッシュを区別する。Git、測定、署名済み台帳の原本は一時環境に保持し、次段で再照合する。記録から判断を復元する機能はない。
+[実行記録](../packages/prism-cli/tests_legacy/e2e_record.py)は各段の前後で `run.json` を再読し、実行中の差替えを検出する。入力 SHA-256 は版情報と全先行出力、出力 SHA-256 は各段の公開用要約に対する値。実行版 SHA と Bootstrap の参照先、ワークフローと手順書の内容ハッシュを区別する。Git、測定、署名済み台帳の原本は一時環境に保持し、次段で再照合する。記録から判断を復元する機能はない。
 
 補助試験は各段の別プロセスで実行する。必須項目がすべて `pass` のときだけ A 合格。失敗・スキップで非ゼロ終了、後続は `not_run`。強制終了等で記録がない場合も未合格。Actions は `run.json` のみを 14 日保持する。署名、秘密鍵、対話、raw、実行履歴の原本は保存対象外。ローカル台帳を過去の完全な状態に戻す操作の検知は保証しない。
 
@@ -63,7 +63,7 @@ PYTHONPATH=tests python -B -m e2e_measured "${PRISM_TEST_DEF:?}" "$out/local"
 printf '%s\n' "$out/local/measurements.json"
 ```
 
-[実測器](../packages/prism-cli/tests/e2e_measured.py)は以下のどれかが欠けたら非ゼロ終了する。異常系試験のスキップも未合格。過去の測定結果の読込や Mock への切替は行わない。タイル検査で制限時間に達した場合は完了済みの要約だけを `incomplete.json` に残し、`measurements.json` を発行しない。
+[実測器](../packages/prism-cli/tests_legacy/e2e_measured.py)は以下のどれかが欠けたら非ゼロ終了する。異常系試験のスキップも未合格。過去の測定結果の読込や Mock への切替は行わない。タイル検査で制限時間に達した場合は完了済みの要約だけを `incomplete.json` に残し、`measurements.json` を発行しない。
 
 - M9-03 では 2／4 µm の各 27 条件を直列と Pi 4 並列で実測する。比較用ハッシュ、最悪条件、電気特性の判定が一致し、同じ契約と Undine lock を使うこと。測定の一致と回路の合否は別に記録する。
 - M9-05 では GDS の変異、ビアの断線・余分な配線、素子属性の変更に対する拒否を実環境で確認する。4 µm のタイルを再生成し、DRC、アンテナ、独立 LVS、LEF を検査する。

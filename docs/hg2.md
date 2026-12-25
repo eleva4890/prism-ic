@@ -80,4 +80,4 @@ Verified in [test_hg2_ceremony.py](../tools/yubikey/test_hg2_ceremony.py): `cere
 
 ## Production Prerequisites and Formal Proof Scope
 
-Production requires a live `refresh` fetcher verifying independent CI and real shuttle status. [HG2.lean](../formal/hg2/HG2.lean) and [check.py](../formal/hg2/check.py) prove upstream validity, artifact role/hash agreement, 5-point target identity (32,768 combinations), EarlyPivot counterexample soundness, audit freshness, distinct generation/CI runs, and exclusion of reference/26e/27a shuttles; [test_hg2.py](../packages/prism-cli/tests/test_hg2.py) covers Python regression cases.
+Production requires a live `refresh` fetcher verifying independent CI and real shuttle status. [HG2.lean](../formal/hg2/HG2.lean) and [check.py](../formal/hg2/check.py) prove upstream validity, artifact role/hash agreement, 5-point target identity (32,768 combinations), EarlyPivot counterexample soundness, audit freshness, distinct generation/CI runs, and exclusion of reference/26e/27a shuttles; [test_hg2.py](../packages/prism-cli/tests_legacy/test_hg2.py) covers Python regression cases.

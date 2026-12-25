@@ -60,6 +60,8 @@ class DocumentationTests(unittest.TestCase):
         table = '\n'.join(line for line in guide.splitlines() if line.startswith('| '))
         listed = set(re.findall(r'`(test_\w+\.py|[\w.-]+\.mjs)`', table))
         tests = {p.name for p in (CLI / 'tests').glob('test_*.py')}
+        if (CLI / 'tests_legacy').is_dir():
+            tests.update(p.name for p in (CLI / 'tests_legacy').glob('test_*.py'))
         tests.update(p.name for p in (PI / 'tests').glob('*.mjs'))
         self.assertEqual(listed, tests)
 

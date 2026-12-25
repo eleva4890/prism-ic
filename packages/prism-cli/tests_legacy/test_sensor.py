@@ -3,21 +3,26 @@ import copy
 from hashlib import sha256
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from adapters.undine import converter, sensor
-from prism_core.canonical import canonical, digest
-from prism_core.review import HG1
-from prism_core.sensor import build_spec, sensor_facts
-from prism_fixtures import commit, git
-from prism_runtime import undine_phase0 as t
-from prism_runtime.documents import file_hashes, load_json, parse_dag, parse_json, parse_quantities
-from prism_runtime.release import render_workflow
-from prism_runtime.reviews import review_project
-from prism_runtime.scaffold import CALLER, MODELS, PROJECT, generated, initialize, sync, validate_project
-from test_reviews import analysis
+_CORE_TESTS = str(Path(__file__).resolve().parents[1] / 'tests')
+if _CORE_TESTS not in sys.path:
+    sys.path.append(_CORE_TESTS)
+
+from adapters.undine import converter, sensor  # noqa: E402
+from prism_core.canonical import canonical, digest  # noqa: E402
+from prism_core.review import HG1  # noqa: E402
+from prism_core.sensor import build_spec, sensor_facts  # noqa: E402
+from prism_fixtures import commit, git  # noqa: E402
+from prism_runtime import undine_phase0 as t  # noqa: E402
+from prism_runtime.documents import file_hashes, load_json, parse_dag, parse_json, parse_quantities  # noqa: E402
+from prism_runtime.release import render_workflow  # noqa: E402
+from prism_runtime.reviews import review_project  # noqa: E402
+from prism_runtime.scaffold import CALLER, MODELS, PROJECT, generated, initialize, sync, validate_project  # noqa: E402
+from test_reviews import analysis  # noqa: E402
 
 CI, ENGINE = 'c'*40, 'e'*40
 CONFIG = {'schema': 'prism.project/v1', 'mode': 'undine', 'models': t.MODELS, 'ci_sha': CI}

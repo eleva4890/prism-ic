@@ -24,7 +24,7 @@
 |---|---|---|---|
 | DAG・失効・配置・開発計画 | `prism_core/{dag,merkle,chip_dag,graph_compiler,floorplan,plan,work_contract,canonical}.py`、`prism_runtime/oracle_runner.py`、[宣言テンプレート](packages/prism-cli/prism_runtime/templates) | `test_dag.py`、`test_merkle.py`、`test_chip_dag.py`、`test_graph_compiler.py`、`test_plan.py`、`test_work_contract.py`、`test_oracle_runner.py`、`test_atomic.py` | [CLI](packages/prism-cli/README.ja.md) |
 | 測定・単体判定 | [Mock](packages/prism-cli/adapters/mock)、`prism_core/atomic.py`、`prism_runtime/{gate,git_snapshot}.py` | `test_atomic.py`、`test_architecture.py` | [Atomic Gate](packages/prism-cli/examples/atomic/README.ja.md) |
-| M9 統合受入 | [A 層の実行](tools/yubikey/e2e.py)・[実行記録](packages/prism-cli/tests/e2e_record.py)・[B 層の実測](packages/prism-cli/tests/e2e_measured.py) | `test_e2e_minimal.py`、[本体回帰](.github/workflows/regression.yml) | [M9 手順](docs/e2e.ja.md) |
+| M9 統合受入 | [A 層の実行](tools/yubikey/e2e.py)・[実行記録](packages/prism-cli/tests_legacy/e2e_record.py)・[B 層の実測](packages/prism-cli/tests_legacy/e2e_measured.py) | `test_e2e_minimal.py`、[本体回帰](.github/workflows/regression.yml) | [M9 手順](docs/e2e.ja.md) |
 | M8 世代分離・比較 | `prism_core/{epoch,knowledge}.py`、`prism_runtime/{epoch,hg2_review}.py` | `test_epoch.py`、[試験鍵](tools/yubikey/test_hg2_ceremony.py) | [Macro Loop](docs/epoch.ja.md) |
 | M4〜M6 参照回路 | `prism_core/{buffer_bank,bank_gates,bank_ci,meso}.py`、`prism_runtime/{buffer_bank,bank_trial,bank_acceptance,bank_ci}.py`、`adapters/undine/buffer.py`、`functions/{bank,buffer-batch,batch-host}.mjs` | `test_bank.py`、`bank-live.mjs` | [参照回路](docs/buffer-bank.ja.md) |
 | 収支・Level 1 ECO | `prism_core/{budget,merkle}.py`、`prism_runtime/{audit,eco,search,ci}.py`、[budget.yaml](packages/prism-cli/prism_runtime/templates/budget.yaml) | `test_budget.py`、`test_eco.py`、`host.mjs` | [Budget Audit](packages/prism-cli/examples/atomic/BUDGET.ja.md) |
@@ -43,7 +43,7 @@
 | HG1 の Windows 確認、裁定、失効 | `tools/yubikey/{confirm,bridge}.py`、`prism_runtime/{confirmation,webauthn,intake,personal,approval,cli}.py`、`prism_core/attestation.py` | `tools/yubikey/test_hg1.py`、`tools/yubikey/test_interop.py`、`test_undine_ci.py`、`test_undine_work.py` | [YubiKey 連携](docs/yubikey-hg1.ja.md) |
 | trustful の登録・端末署名・取消 | `prism_runtime/{trustful,confirmation,personal,cli}.py`、`prism_core/{hg1,attestation}.py` | `test_trustful.py`、`test_hg1_policy.py` | [trustful の端末操作](docs/trustful-hg1.ja.md) |
 | Worker 隔離と Gatekeeper | [Worker](packages/pi-extension/worker.mjs)、[隔離検査](packages/pi-extension/isolation.mjs)、[起動診断](packages/pi-extension/worker-check.mjs)、`functions/{worker,docker}.ts`、`tools/worker`、`prism_runtime/gate_card.py` | `worker.test.mjs`、`worker-fixture.mjs`、`test_gate_card.py`、`test_undine_work.py`、`test_dashboard.py`、`host.mjs`、`live.mjs`（実推論は明示依頼時のみ） | [Worker 導入・試験](docs/worker-isolation.ja.md) |
-| HG1 の隔離 Git での実機受入 | `tools/yubikey/{prepare,acceptance,acceptance_windows,confirm}.py`、`tests/test_undine_ci.py` | `tools/yubikey/test_acceptance.py`、受入ランチャーの `--check` | [実機受入手順](docs/yubikey-acceptance.ja.md) |
+| HG1 の隔離 Git での実機受入 | `tools/yubikey/{prepare,acceptance,acceptance_windows,confirm}.py`、`tests_legacy/test_undine_ci.py` | `tools/yubikey/test_acceptance.py`、受入ランチャーの `--check` | [実機受入手順](docs/yubikey-acceptance.ja.md) |
 | HG1 権限の証明と実装照合 | [Lean](formal/hg1/HG1.lean)、`prism_core/{hg1,_hg1_table}.py`、`prism_runtime/{personal,approval,confirmation,trustful,undine_work}.py` | [証明検査](formal/hg1/check.py)、`test_hg1_policy.py`、`test_undine_ci.py`、`test_undine_work.py` | [証明範囲と入口](docs/hg1-proof.ja.md) |
 | 予算の証明と実装照合 | [Lean](formal/budget/Budget.lean)、`prism_core/{budget,dac_work,atomic}.py` | [証明検査](formal/budget/check.py)、`test_budget.py`、`test_eco.py` | [証明範囲](docs/budget-proof.ja.md) |
 | DAG の証明と実装照合 | [Lean](formal/dag/Dag.lean)、`prism_core/{dag,merkle}.py` | [証明検査](formal/dag/check.py)、`test_dag.py`、`test_merkle.py` | [証明範囲](docs/dag-proof.ja.md) |
@@ -78,7 +78,7 @@
 
 以下は Linux / WSL2 の **本体ルート** から Bash で実行する。Git と通常の POSIX モードが使える一時領域が必要。チップ内では依存をインストールしない。Python の条件と依存は [pyproject.toml](packages/prism-cli/pyproject.toml) と [uv.lock](packages/prism-cli/uv.lock)、Node と Pi の条件は [package.json](packages/pi-extension/package.json) と [package-lock.json](packages/pi-extension/package-lock.json) を参照。
 
-[本体回帰 CI](.github/workflows/regression.yml) は本体の push / PR で Python（文書・否定試験を含む）、Pi、型、模擬応答のホストを検査する。チップ用 Reusable とは別。認証情報・実推論・PDK は使わない。CI と同じテスト専用の Pi peer は `npm ci --prefix ci/pi --ignore-scripts --no-audit --no-fund` で [専用 lock](ci/pi/package-lock.json) から導入し、`PI_NODE_MODULES` にその `node_modules` の絶対パスを指定できる。配布版の依存には加えない。
+[本体回帰 CI](.github/workflows/regression.yml) は push / PR ごとに 4 つの高速ジョブを並列実行する（`hg1-proof`・`core-and-static`（`packages/prism-cli/tests/`・静的解析・`uid_handoff`）・`pi-extension`・`yubikey-core`）。凍結済みのレガシー参照チップ試験（`packages/prism-cli/tests_legacy/`・`ci/undine/`・`test_hg2_ceremony.py`・M9 A `e2e.py`）は `legacy-reference` に分離され、レガシー領域の変更時・週次定期実行・手動 `workflow_dispatch` で実行される。チップ用 Reusable とは別。認証情報・実推論・PDK は使わない。CI と同じテスト専用の Pi peer は `npm ci --prefix ci/pi --ignore-scripts --no-audit --no-fund` で [専用 lock](ci/pi/package-lock.json) から導入し、`PI_NODE_MODULES` にその `node_modules` の絶対パスを指定できる。配布版の依存には加えない。
 
 ### Python
 
@@ -92,7 +92,7 @@
 )
 ```
 
-絞り込みは `discover -s tests` に `-p test_search.py` などを追加。既定では実 Undine と独立 replay がスキップされる。必要なら [専用環境での手順](packages/prism-cli/adapters/undine/README.ja.md) を追加する。`test_undine_ci.py` は隔離した HOME と使い捨ての鍵で審査取込・裁定・取消と旧履歴の読取制限を検証する。`PRISM_TEST_DAC=1` / `PRISM_TEST_SENSOR=1` では専用環境で独立再測定も行う。`test_undine_ci.py`、`test_work_pr.py` と `test_binding.py` は実 Git と模擬 GitHub API を使い、外部 PR を作らない。通常の試験では `ci-verify` も実 GitHub に接続しない。
+レガシー参照チップ領域（`adapters/undine/`・`dac*`・`buffer_bank`・`sensor`）を変更したときは `uv run --locked python -m unittest discover -s tests_legacy` も実行する。絞り込みは `discover -s tests` に `-p test_search.py` などを追加。既定では実 Undine と独立 replay がスキップされる。必要なら [専用環境での手順](packages/prism-cli/adapters/undine/README.ja.md) を追加する。`test_undine_ci.py` は隔離した HOME と使い捨ての鍵で審査取込・裁定・取消と旧履歴の読取制限を検証する。`PRISM_TEST_DAC=1` / `PRISM_TEST_SENSOR=1` では専用環境で独立再測定も行う。`test_undine_ci.py`、`test_work_pr.py` と `test_binding.py` は実 Git と模擬 GitHub API を使い、外部 PR を作らない。通常の試験では `ci-verify` も実 GitHub に接続しない。
 
 ### Pi
 

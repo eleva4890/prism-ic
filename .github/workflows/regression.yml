@@ -1,8 +1,43 @@
 name: PRISM engine regression
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 0'
 permissions:
   contents: read
 jobs:
+  detect-legacy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_legacy: ${{ steps.diff.outputs.run_legacy }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Decide whether legacy reference-chip suites must run
+        id: diff
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" || "${GITHUB_EVENT_NAME}" == "schedule" ]]; then
+            echo "run_legacy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="HEAD~1"
+          if ! git rev-parse --verify "$base" >/dev/null 2>&1; then
+            echo "run_legacy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "$base" HEAD || true)
+          if printf '%s\n' "$changed" | grep -Eq '^(packages/prism-cli/tests_legacy/|packages/prism-cli/adapters/undine/|packages/prism-cli/prism_core/(dac|bank_|buffer_bank|sensor|tt_origin|hg2|hg2_ci|l1)|packages/prism-cli/prism_runtime/(dac_|bank_|tt_|undine_|hg2_ci|hg2_rehearsal|hg2_review|hg2_measure|hg2_originals)|ci/undine/|tools/yubikey/(test_hg2_ceremony|e2e)\.py)'; then
+            echo "run_legacy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_legacy=false" >> "$GITHUB_OUTPUT"
+          fi
+
   hg1-proof:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -22,35 +57,10 @@ jobs:
           for package in hg1 hg2 budget dag; do
             /usr/bin/python3.12 -I -B "formal/$package/check.py" | tee -a "$GITHUB_STEP_SUMMARY"
           done
-  e2e-a:
-    needs: hg1-proof
+
+  core-and-static:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          persist-credentials: false
-      - name: M9 A with disposable credentials and offline service fixtures
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends python3-cryptography
-          /usr/bin/python3.12 -I -B tools/yubikey/prepare.py --hg1
-          /usr/bin/python3.12 -I -m venv --system-site-packages "$RUNNER_TEMP/verifier"
-          py="$RUNNER_TEMP/verifier/bin/python"
-          "$py" -I -m pip --isolated install --no-index --no-deps .artifacts/yubikey/wheels/*.whl
-          "$py" -IB tools/yubikey/e2e.py "$RUNNER_TEMP/m9"
-      - name: Retain only the test journal
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: m9-a-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/m9/run.json
-          if-no-files-found: error
-          retention-days: 14
-  regression:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -58,14 +68,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22.23.3'
-      - name: Install locked development dependencies
+      - name: Install locked Python toolchain
         run: |
           /usr/bin/python3.12 -I -m venv "$RUNNER_TEMP/toolchain"
           printf '%s\n' 'uv==0.10.12 --hash=sha256:101481a1f48db6becf219914a591a588c0b3bfd05bef90768a5d04972bd6455e' > "$RUNNER_TEMP/uv.txt"
           "$RUNNER_TEMP/toolchain/bin/python" -I -m pip --isolated install --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/uv.txt"
           echo "$RUNNER_TEMP/toolchain/bin" >> "$GITHUB_PATH"
-          npm ci --prefix ci/pi --ignore-scripts --no-audit --no-fund
-          npm ci --prefix packages/pi-extension --legacy-peer-deps --ignore-scripts --no-audit --no-fund
       - name: Static analysis with verified development tools
         run: |
           set -euo pipefail
@@ -81,26 +89,35 @@ jobs:
           dpkg-deb -x shellcheck_0.9.0-1_amd64.deb check
           cd "$GITHUB_WORKSPACE"
           PATH="$RUNNER_TEMP/check/usr/bin:$PATH" bash tools/check-static.sh
-      - name: Python including contracts, PR replay and documentation
+      - name: Core Python tests including contracts, chip mode, Pre-HG1 and docs
         working-directory: packages/prism-cli
         run: |
           uv sync --locked --python /usr/bin/python3.12
           .venv/bin/python -m unittest discover -s tests -v
-          .venv/bin/python -m unittest discover -s ../../ci/undine -v
       - name: Separate Linux identities and real kernel peer credentials
         run: |
           sudo useradd --system --no-create-home prism-worker
           sudo useradd --system --no-create-home prism-gate
           sudo packages/prism-cli/.venv/bin/python -I -B ci/uid_handoff.py
-      - name: YubiKey verifier with disposable test credentials
+
+  pi-extension:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.3'
+      - name: Install locked CLI and Pi dependencies
         run: |
-          /usr/bin/python3.12 -I -B tools/yubikey/prepare.py --hg1
-          /usr/bin/python3.12 -I -m venv --system-site-packages "$RUNNER_TEMP/verifier"
-          py="$RUNNER_TEMP/verifier/bin/python"
-          "$py" -I -m pip --isolated install --no-index --no-deps .artifacts/yubikey/wheels/*.whl
-          for suite in test_probe test_hg1 test_hg2_ceremony test_hg2_display test_acceptance; do
-            "$py" -I -B "tools/yubikey/$suite.py" -v
-          done
+          /usr/bin/python3.12 -I -m venv "$RUNNER_TEMP/toolchain"
+          printf '%s\n' 'uv==0.10.12 --hash=sha256:101481a1f48db6becf219914a591a588c0b3bfd05bef90768a5d04972bd6455e' > "$RUNNER_TEMP/uv.txt"
+          "$RUNNER_TEMP/toolchain/bin/python" -I -m pip --isolated install --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/uv.txt"
+          (cd packages/prism-cli && "$RUNNER_TEMP/toolchain/bin/uv" sync --locked --python /usr/bin/python3.12)
+          npm ci --prefix ci/pi --ignore-scripts --no-audit --no-fund
+          npm ci --prefix packages/pi-extension --legacy-peer-deps --ignore-scripts --no-audit --no-fund
       - name: Pi unit, type and real host tests with simulated agents
         working-directory: packages/pi-extension
         env:
@@ -114,3 +131,57 @@ jobs:
           npm test
           npm run typecheck -- --baseUrl "$PI_NODE_MODULES"
           node tests/host.mjs
+
+  yubikey-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: YubiKey core verifier suites with disposable test credentials
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-cryptography
+          /usr/bin/python3.12 -I -B tools/yubikey/prepare.py --hg1
+          /usr/bin/python3.12 -I -m venv --system-site-packages "$RUNNER_TEMP/verifier"
+          py="$RUNNER_TEMP/verifier/bin/python"
+          "$py" -I -m pip --isolated install --no-index --no-deps .artifacts/yubikey/wheels/*.whl
+          for suite in test_probe test_hg1 test_hg2_display test_acceptance; do
+            "$py" -I -B "tools/yubikey/$suite.py" -v
+          done
+
+  legacy-reference:
+    needs: [detect-legacy, hg1-proof]
+    if: needs.detect-legacy.outputs.run_legacy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Legacy reference-chip Python tests, ci/undine, HG2 ceremony and M9 A
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-cryptography
+          /usr/bin/python3.12 -I -m venv "$RUNNER_TEMP/toolchain"
+          printf '%s\n' 'uv==0.10.12 --hash=sha256:101481a1f48db6becf219914a591a588c0b3bfd05bef90768a5d04972bd6455e' > "$RUNNER_TEMP/uv.txt"
+          "$RUNNER_TEMP/toolchain/bin/python" -I -m pip --isolated install --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/uv.txt"
+          (cd packages/prism-cli && "$RUNNER_TEMP/toolchain/bin/uv" sync --locked --python /usr/bin/python3.12)
+          (cd packages/prism-cli && .venv/bin/python -m unittest discover -s tests_legacy -v)
+          (cd packages/prism-cli && .venv/bin/python -m unittest discover -s ../../ci/undine -v)
+          /usr/bin/python3.12 -I -B tools/yubikey/prepare.py --hg1
+          /usr/bin/python3.12 -I -m venv --system-site-packages "$RUNNER_TEMP/verifier"
+          py="$RUNNER_TEMP/verifier/bin/python"
+          "$py" -I -m pip --isolated install --no-index --no-deps .artifacts/yubikey/wheels/*.whl
+          "$py" -I -B tools/yubikey/test_hg2_ceremony.py -v
+          "$py" -IB tools/yubikey/e2e.py "$RUNNER_TEMP/m9"
+      - name: Retain only the M9 A test journal
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m9-a-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/m9/run.json
+          if-no-files-found: ignore
+          retention-days: 14
