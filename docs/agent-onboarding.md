@@ -28,14 +28,14 @@ PRISM Core is **chip- and PDK-agnostic**. Never add chip-specific PDKs or testbe
 ## Two Paths to Start
 
 1. **Try Locally First (No Pi, PDK, or Model Auth Needed)**
-   - Run the zero-dependency Atomic Gate demo and inspect the live DAG dashboard:
+   - Run the zero-dependency Atomic Gate demo and inspect the live DAG dashboard (`--demo`):
 
 ```bash
 (cd packages/prism-cli && uv run --locked python -m examples.atomic.demo)
 ```
 
 ```bash
-(cd packages/prism-cli && uv run --locked prism dashboard --mode undine)
+(cd packages/prism-cli && uv run --locked prism dashboard --mode undine --demo)
 ```
 
 2. **Initialize a New Chip Project (Guided by Your Coding Agent)**
@@ -43,7 +43,7 @@ PRISM Core is **chip- and PDK-agnostic**. Never add chip-specific PDKs or testbe
 
 ## Step 1: Check Environment and Available Models
 
-The host agent checks tools and lists the user's already-authenticated Pi models (zero inference, read-only):
+The host agent checks tools and lists authenticated Pi models (zero inference, read-only). **Important**: when Pi runs in a dedicated environment (such as `prism-worker` in the `PRISM` WSL distro), run `pi --offline --list-models` and `doctor --strict` **as the actual Pi launch user**, because credentials are per-user:
 
 ```bash
 uname -s
@@ -92,25 +92,29 @@ Floating router aliases (`openrouter/auto`, `-latest`, etc.) and unrecognized br
 
 For the **recommended generic `prism-chip-template` path** (`mode: "chip"`):
 1. Clone `https://github.com/eleva4890/prism-chip-template-public.git` into `$CHIP`.
-2. Edit `prism.json` with your authenticated cross-vendor `models` (from `pi --offline --list-models`) and your pinned 40-char `PRISM_CI_SHA`.
+2. Edit `prism.json` with your authenticated cross-vendor `models` (verified as the actual Pi launch user via `pi --offline --list-models`) and your pinned 40-char `PRISM_CI_SHA`.
 3. Run `"$PRISM_CLI" sync --root "$CHIP"` to generate `.pi/pi-extensible-workflows/settings.json` (`modelAliases`), 5 `workflows/*.js`, and pinned `.github/workflows/prism-ci.yml`.
-4. Verify with `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode chip --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json`, then commit the baseline.
+4. Verify with `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode chip --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` as the launch user (use `tools/worker/provision-release.sh` to deploy pinned read-only releases on dedicated hosts), then commit the baseline.
 
 For **built-in `mock` / `undine` scaffolding** only, follow [Bootstrap](../BOOTSTRAP.md) sections 2–6 to run `prism init`, `prism sync --check`, `prism doctor --strict`, and create the initial bootstrap commit (`bootstrap/prism-v031`).
 
-Once initialized, optionally start the read-only local dashboard so the user can watch the Atomic Gate DAG live:
+Once initialized, open the read-only local dashboard in one command (`--mode` auto-detects from `prism.json`):
 
 ```bash
-"$PRISM_CLI" dashboard --mode "$PRISM_MODE"
+"$PRISM_CLI" dashboard --root "$CHIP"
 ```
 
-## Step 4: Hand Off to Pi
+## Step 4: Hand Off to Pi & Unified Pre-HG1 Flow
 
 After the initial commit passes `doctor --strict`, the host agent stops editing the chip repository and hands the user the launch command for [Pi Extension](../packages/pi-extension/README.md):
 
-- Launch Pi via `bash "$ENGINE/packages/pi-extension/start.sh"` (with `PRISM_ENGINE_SHA`, `PRISM_CI_SHA`, `PRISM_MODE`, `PRISM_CLI`, `PRISM_WORKER_IMAGE` set per [Worker Isolation](worker-isolation.md)).
-- Inside Pi, verify `/prism-status` shows all 5 registered workflows, run `/prism-dashboard` to connect the live monitor, and start `workflows/pre-hg1.js` (`{"intent_path":"/abs/path/outside-chip/intent.json"}` — keep intermediate Pre-HG1 files outside the chip repo) or `workflows/phase0-skeleton.js` (`{"epoch":1}`).
-- **Approval mode tip**: For local personal HG1 without a hardware key, use [trustful mode](trustful-hg1.md) (dedicated software key on Gatekeeper). Reserve [Strict YubiKey mode](yubikey-hg1.md) for high-assurance HG1 and HG2.
+- Launch Pi via `bash "$ENGINE/packages/pi-extension/start.sh"` (with `PRISM_ENGINE_SHA`, `PRISM_CI_SHA`, `PRISM_MODE`, `PRISM_CLI`, `PRISM_WORKER_IMAGE`, and `PRISM_STATE_DIR` set per [Worker Isolation](worker-isolation.md)).
+- Pi immediately displays your chip name and one-step commands (`/prism-dashboard` and `workflows/pre-hg1.js`). Run `/prism-dashboard` to connect the live monitor and `/prism-status` to verify all 5 workflows.
+- **Unified Pre-HG1 flow (`prism-interview` optional, `prism-ralplan` mandatory for HG1)**:
+  1. *(Optional)* Run `prism-interview` (`prism interview-check --intent <outside-chip/intent.json> --root . --json`) to disambiguate specs. If skipping the interview, ensure `governance/` defines the 4 mandatory planning essentials (PDK, tile/area boundary, `must` specs, and compute `spend_cap`).
+  2. Commit initial `governance/*` and `verify/*` (including whole-Work `verify/fixtures/<Work>/{good,bad}/` or per-check `verify/fixtures/<Work>/checks/<check>/{good,bad}/` controls for unimplemented Works).
+  3. Run `workflows/pre-hg1.js` (`{"intent_path":"/abs/path/outside-chip/intent.json"}` or `{"skip_interview":true}`). If stopped at `MECHANICAL_BLOCKED`, follow the structured `blocked_reasons` shown in Pi and at the top of `/prism-dashboard`, commit fixes, and re-run.
+  4. After `READY_FOR_HG1_DOSSIER`, run `prism hg1-dossier` to produce `hg1_manifest.json` and review sheets, then approve HG1 via [trustful mode](trustful-hg1.md) or [Strict YubiKey mode](yubikey-hg1.md) bound to both `ralplan.json` and `hg1_manifest.json`.
 
 ## Changing Your Models Later & Migrating Legacy Templates
 

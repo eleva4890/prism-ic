@@ -143,6 +143,12 @@ def export_json_schema(
                     'hard_cap_usd_cents': _int(1, 100_000_000),
                     'max_cpu_minutes': _int(1, 1_000_000),
                 }),
+                'interview_skipped': {'type': 'boolean'},
+                'scored_by': _obj({
+                    'role': _str(1, 48),
+                    'agent': _str(1, 120),
+                    'independent': {'type': 'boolean'},
+                }),
                 'eco_context': _obj({
                     'previous_epoch': _int(1, 10_000),
                     'trigger_reason': _str(1, 240),

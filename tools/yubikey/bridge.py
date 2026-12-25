@@ -98,10 +98,12 @@ def run(args):
     if args.revoke:
         return confirmation.revoke(root, args.repo_id, prompt=prompt, authenticate=sign)
     if args.v1_hg1:
-        if args.l1_report is None:
-            raise ValueError('missing --l1-report for --v1-hg1')
+        if args.l1_report is None or args.ralplan is None or args.hg1_manifest is None:
+            raise ValueError('missing --l1-report, --ralplan, or --hg1-manifest for --v1-hg1')
         return confirmation.confirm_v1_strict(
             root, args.repo_id, engine, args.engine_sha, args.ci_sha, args.l1_report, args.v1_hg1,
+            ralplan_path=args.ralplan, hg1_manifest_path=args.hg1_manifest,
+            intent_path=args.intent, skip_interview=bool(args.skip_interview),
             prompt=prompt, authenticate=sign)
     # A WSL process started by Windows does not inherit an interactive Linux shell.
     for name, path in (('PRISM_UNDINE_ROOT', args.undine_root), ('PRISM_PDK_ROOT', args.pdk_root),
@@ -134,6 +136,10 @@ def main(argv):
     action.add_argument('--checkpoint-run', type=Path)
     action.add_argument('--v1-hg1', choices=('Approve', 'Reject'))
     parser.add_argument('--l1-report', type=Path)
+    parser.add_argument('--ralplan', type=Path)
+    parser.add_argument('--hg1-manifest', type=Path)
+    parser.add_argument('--intent', type=Path)
+    parser.add_argument('--skip-interview', action='store_true')
     parser.add_argument('--root', required=True, type=Path)
     parser.add_argument('--repo-id', required=True, type=int)
     parser.add_argument('--engine-root', required=True, type=Path)

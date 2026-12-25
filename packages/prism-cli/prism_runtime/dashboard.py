@@ -7,12 +7,15 @@ from secrets import compare_digest, token_urlsafe
 import sys
 from threading import Lock, Thread
 from uuid import UUID
+import webbrowser
 
 from prism_core.canonical import commit_sha
 from prism_core.hg1 import MODES
 
 from .dashboard_view import INVALID, empty, project, snapshot
-from .documents import parse_json, parse_metadata
+from .documents import load_json, parse_json, parse_metadata
+from .progress import resolve_default_progress_path
+from .scaffold import read_declaration
 
 STATIC = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
           '/app.css': ('app.css', 'text/css')}
@@ -23,12 +26,55 @@ def _send(message):
     print(json.dumps(message, ensure_ascii=True), flush=True)
 
 
+def _read_chip_meta(root: Path | None) -> dict:
+    """Read chip display name and declared Work list read-only (never executes chip code)."""
+    if root is None or not root.is_dir():
+        return {}
+    meta: dict = {}
+    contract = root / 'governance' / 'contract.json'
+    if contract.is_file():
+        try:
+            doc = load_json(contract)
+            if isinstance(doc, dict):
+                name = doc.get('chip_name') or doc.get('project')
+                if isinstance(name, str) and name.strip():
+                    meta['project'] = name.strip()[:120]
+        except INVALID:
+            pass
+    if 'project' not in meta and root.name:
+        meta['project'] = root.name[:120]
+    plan = root / 'governance' / 'plan.json'
+    if plan.is_file():
+        try:
+            p_doc = load_json(plan)
+            if isinstance(p_doc, dict):
+                dag = p_doc.get('dag')
+                if isinstance(dag, dict) and isinstance(dag.get('work_nodes'), list) and dag['work_nodes']:
+                    meta['work_nodes'] = [str(w)[:40] for w in dag['work_nodes'][:12]]
+        except INVALID:
+            pass
+    return meta
+
+
 class Monitor:
-    def __init__(self, mode, report=None, send=None):
+    def __init__(self, mode, report=None, send=None, *, demo=False, project_meta=None):
         self.mode = mode
         self.report = report
         self.send = send
-        self.view = empty(mode)
+        self.demo = bool(demo)
+        self.project_meta = dict(project_meta or {})
+        self.has_live_view = False
+        self.view = (
+            empty(mode, 'waiting')
+            if self.demo
+            else empty(
+                mode,
+                'empty',
+                project=self.project_meta.get('project'),
+                work_nodes=self.project_meta.get('work_nodes'),
+                work_waves=self.project_meta.get('work_waves'),
+            )
+        )
         self.lock = Lock()
         self.agents: dict[int, dict] = {}
         self.workers: dict[str, dict] = {}
@@ -69,20 +115,25 @@ class Monitor:
                         and row['kind'] in ('soft', 'hard')
                         and all(type(row[k]) in (int, float) and 0 <= row[k] < 2**53 for k in ('value', 'limit'))]
                 self.usage = dict(run=event['run'], rows=rows[:8]) if rows else None
-            elif kind == 'checkpoint_status' and self.mode == 'undine':
+            elif kind == 'checkpoint_status' and self.mode in ('undine', 'chip'):
                 if (event['status'] in ('ready_for_checkpoint', 'awaiting_human_signature')
                         and event.get('approval_mode') in MODES.values()):
-                    self.view = {**empty(self.mode, 'pi'), 'profile': 'undine', 'commit': commit_sha(event['commit']),
+                    self.has_live_view = True
+                    self.view = {**empty(self.mode, 'pi'), 'profile': self.mode, 'commit': commit_sha(event['commit']),
                                  'approval_mode': event['approval_mode'],
                                  'states': {'hg1': event['status']}}
             elif kind == 'report':
+                self.has_live_view = True
                 try:
                     self.view = project(self.mode, event['report'], live=True)
                 except INVALID:
                     self.view = empty(self.mode, 'invalid')
 
     def state(self):
-        view = snapshot(self.mode, self.report) if self.report else self.view
+        if self.report is not None and not self.has_live_view:
+            view = snapshot(self.mode, self.report, project_meta=self.project_meta)
+        else:
+            view = self.view
         with self.lock:
             return {**view,
                     'agents': list(self.agents.values()) or view.get('agents', []),
@@ -222,8 +273,58 @@ def queue_sender(path: Path, monitor: Monitor):
     return _enqueue
 
 
+def _resolve_mode_and_report(args):
+    root = getattr(args, 'root', None)
+    demo = bool(getattr(args, 'demo', False))
+    mode = getattr(args, 'mode', None)
+    report = getattr(args, 'report', None)
+
+    probe_root = root
+    if probe_root is None and not demo:
+        cwd = Path.cwd()
+        if (cwd / 'prism.json').is_file() or (cwd / 'governance' / 'project.json').is_file():
+            probe_root = cwd
+
+    if mode is None:
+        if demo:
+            mode = 'undine'
+        elif probe_root is not None:
+            try:
+                cfg = read_declaration(probe_root)
+                mode = cfg['mode']
+            except INVALID as exc:
+                raise ValueError('could not detect mode from prism.json; pass --mode mock|undine|chip') from exc
+        else:
+            raise ValueError('pass --mode mock|undine|chip, --root <chip>, or --demo')
+
+    project_meta = _read_chip_meta(probe_root) if (probe_root is not None and not demo) else {}
+    if report is None and not demo and probe_root is not None:
+        auto_path = resolve_default_progress_path(probe_root)
+        if auto_path is not None:
+            report = auto_path
+    return mode, report, demo, project_meta
+
+
+def _format_banner(url: str, view: dict, *, demo: bool) -> str:
+    title = view.get('project') or ('デモ表示' if demo else view.get('mode', 'chip'))
+    commit = (view.get('commit') or '')[:7]
+    ts = view.get('updated_utc') or ''
+    if ts and 'T' in ts:
+        ts = ts.split('T', 1)[1].rstrip('Z')[:5] + ' UTC'
+    meta_parts = [p for p in (commit, f'{ts} の記録' if ts else '') if p]
+    meta_suffix = f'（{"、".join(meta_parts)}）' if meta_parts else '（記録待ち）'
+    return '\n'.join([
+        f'PRISM ダッシュボード  {title}{meta_suffix}',
+        f'  ブラウザで開く： {url}',
+        '  URL には閲覧の権限が含まれます。共有しないでください。',
+        '  WSL の場合も、Windows のブラウザでそのまま開けます（ネットワーク設定によっては開けない場合があります）。',
+        '  終了： Ctrl+C',
+    ])
+
+
 def serve(args):
-    monitor = Monitor(args.mode, args.report, _send if args.pi else None)
+    mode, report, demo, project_meta = _resolve_mode_and_report(args)
+    monitor = Monitor(mode, report, _send if args.pi else None, demo=demo, project_meta=project_meta)
     queue_path = getattr(args, 'instruction_queue', None)
     if not args.pi and queue_path is not None:
         monitor.send = queue_sender(queue_path, monitor)
@@ -233,7 +334,15 @@ def serve(args):
             _send({'type': 'ready', 'url': url})
             Thread(target=_receive, args=(server,), daemon=True).start()
         else:
-            print(url, flush=True)
+            print(_format_banner(url, monitor.state(), demo=demo), flush=True)
+            if getattr(args, 'open', False):
+                opened = False
+                try:
+                    opened = bool(webbrowser.open(url))
+                except Exception:
+                    opened = False
+                if not opened:
+                    print('  既定のブラウザを自動で開けませんでした。上の URL を手動で開いてください。', flush=True)
         try:
             server.serve_forever(poll_interval=0.2)
         except KeyboardInterrupt:

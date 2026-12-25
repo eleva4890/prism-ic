@@ -41,8 +41,28 @@ async function main(mode) {
     .trim().split('\n').filter(Boolean);
   assert.equal(containers(true).length, 0);
   stage = 'Pi configuration';
-  for (const path of ['models.json','settings.json','SYSTEM.md','APPEND_SYSTEM.md','pi-extensible-workflows/SYSTEM.md']) {
-    assert.ok(!existsSync(join(agentDir, path)));
+  const allowedSettingsKeys = new Set(['lastChangelogVersion']);
+  for (const rel of ['models.json','settings.json','SYSTEM.md','APPEND_SYSTEM.md','pi-extensible-workflows/SYSTEM.md']) {
+    const target = join(agentDir, rel);
+    if (!existsSync(target)) continue;
+    if (rel === 'settings.json') {
+      let parsed;
+      try { parsed = JSON.parse(readFileSync(target, 'utf8')); } catch {
+        throw Object.assign(new Error('invalid settings.json'), { code: 'SETTINGS_INVALID' });
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw Object.assign(new Error('settings.json must be a JSON object'), { code: 'SETTINGS_INVALID' });
+      }
+      const forbiddenKeys = Object.keys(parsed).filter(k => !allowedSettingsKeys.has(k));
+      if (forbiddenKeys.length > 0) {
+        throw Object.assign(
+          new Error(`disallowed keys in ${rel}: ${forbiddenKeys.join(',')}`),
+          { code: `SETTINGS_KEY_${forbiddenKeys[0]}` },
+        );
+      }
+      continue;
+    }
+    throw Object.assign(new Error(`unexpected Pi config file: ${rel}`), { code: `UNEXPECTED_${rel}` });
   }
   const auth = spawnSync(root + '/ci/pi/node_modules/.bin/pi',
     ['auth','check','--provider',model.provider,'--no-refresh'], {stdio:'ignore',timeout:20000});

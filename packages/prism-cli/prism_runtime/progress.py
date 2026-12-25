@@ -7,9 +7,11 @@ via same-directory temp file + `os.replace` so 1 s polling never sees torn JSON.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Any
@@ -23,7 +25,49 @@ _UNAPPROVED_HG1 = frozenset({
     'ready_for_review', 'ready_for_checkpoint', 'awaiting_human_signature',
     'approved_pending_merge', 'rejected', 'blocked', 'vetoed', 'EXPLORATION_BLOCKED',
 })
-_CONTEXT_KEYS = ('undine_ui', 'xschem', 'schematic', 'signing', 'dossiers')
+_CONTEXT_KEYS = ('undine_ui', 'xschem', 'schematic', 'signing', 'dossiers', 'interview_meta')
+
+
+def default_progress_path(chip_root: Path | str) -> Path:
+    """Deterministic out-of-chip progress path shared between CLI runs and Pi sessions."""
+    root = Path(chip_root).resolve()
+    env_state = os.environ.get('PRISM_STATE_DIR', '').strip()
+    if env_state and Path(env_state).is_absolute():
+        base = Path(env_state)
+    else:
+        xdg = os.environ.get('XDG_STATE_HOME', '').strip()
+        base = (Path(xdg) if xdg and Path(xdg).is_absolute() else (Path.home() / '.local' / 'state')) / 'prism'
+    safe_name = re.sub(r'[^a-zA-Z0-9._-]+', '-', root.name or 'chip').strip('-')[:48] or 'chip'
+    slug = f'{safe_name}-{sha256(str(root).encode("utf-8")).hexdigest()[:8]}'
+    return base / 'chips' / slug / 'progress.json'
+
+
+def resolve_default_progress_path(chip_root: Path | str) -> Path | None:
+    """Return `default_progress_path(chip_root)` only when it is safely external to the chip Git tree."""
+    try:
+        root = Path(chip_root).resolve(strict=True)
+        cand = default_progress_path(root)
+        require_external(root, cand)
+        return cand
+    except (OSError, ValueError):
+        return None
+
+
+def _detect_domain(chip_root: Path | str | None, payload: dict[str, Any], explicit: str | None) -> str:
+    if explicit in ('chip', 'undine', 'mock'):
+        return explicit
+    if payload.get('domain') in ('chip', 'undine', 'mock'):
+        return str(payload['domain'])
+    if chip_root is not None:
+        cfg = Path(chip_root) / 'prism.json'
+        if cfg.is_file():
+            try:
+                doc = load_json(cfg)
+                if isinstance(doc, dict) and doc.get('mode') in ('chip', 'undine', 'mock'):
+                    return str(doc['mode'])
+            except INVALID:
+                pass
+    return 'chip'
 
 
 def _now_label() -> str:
@@ -62,20 +106,23 @@ def write_progress_atomic(
     payload: dict[str, Any],
     *,
     chip_root: Path | str | None = None,
+    domain: str | None = None,
 ) -> dict[str, Any]:
     """Validate against `dashboard_view.project` and atomically persist a progress snapshot."""
     target = Path(out_path)
     if chip_root is not None:
         require_external(Path(chip_root), target)
+    eff_domain = _detect_domain(chip_root, payload, domain)
     safe_doc = {
         **payload,
         'schema': PROGRESS_SCHEMA,
-        'domain': 'undine',
+        'domain': eff_domain,
+        'updated_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'can_promote': False,
         'can_tapeout': False,
     }
     # Fail closed if any caller attempts an invalid phase combination or malformed metric.
-    project('undine', safe_doc)
+    project(eff_domain, safe_doc)
     _atomic_write_json(target, safe_doc)
     return safe_doc
 
@@ -98,6 +145,7 @@ def _load_same_epoch_context(target: Path, project_name: str, epoch: int | None)
 
 
 def _safe_budget_charts(budget_doc: dict[str, Any] | None, b_node: dict[str, Any] | None) -> tuple[str, list[dict[str, Any]]]:
+    totals = (budget_doc.get('total') if isinstance(budget_doc, dict) and isinstance(budget_doc.get('total'), dict) else {}) or {}
     if isinstance(b_node, dict) and isinstance(b_node.get('forecast'), dict):
         rows: list[dict[str, Any]] = []
         raw_alloc = b_node.get('allocated')
@@ -105,35 +153,137 @@ def _safe_budget_charts(budget_doc: dict[str, Any] | None, b_node: dict[str, Any
         for metric, f_row in sorted(b_node['forecast'].items()):
             if not (isinstance(f_row, dict) and type(f_row.get('used_ceil')) is int and f_row['used_ceil'] >= 0):
                 continue
-            rem = f_row.get('remaining_floor', 0)
+            rem = f_row.get('remaining_floor')
             cap_val: int | None = None
-            if type(rem) is int and rem >= 0:
+            if type(rem) is int and (f_row['used_ceil'] + rem) > 0:
                 cap_val = f_row['used_ceil'] + rem
             else:
                 a_row = allocated.get(metric)
-                if (isinstance(a_row, dict) and type(a_row.get('used_ceil')) is int
-                        and type(a_row.get('remaining_floor')) is int and a_row['remaining_floor'] >= 0):
-                    cap_val = a_row['used_ceil'] + a_row['remaining_floor']
+                if isinstance(a_row, dict) and type(a_row.get('used_ceil')) is int and type(a_row.get('remaining_floor')) is int:
+                    cand = a_row['used_ceil'] + a_row['remaining_floor']
+                    if cand > 0:
+                        cap_val = cand
+            if cap_val is None and type(totals.get(metric)) is int and totals[metric] > 0:
+                cap_val = totals[metric]
             rows.append({'metric': str(metric)[:40], 'value': f_row['used_ceil'], 'limit': cap_val})
         if rows:
             return 'forecast', [{'label': 'Chip Budget', 'rows': rows}]
     if isinstance(budget_doc, dict) and isinstance(budget_doc.get('total'), dict):
         raw_est = budget_doc.get('estimates')
         est = raw_est if isinstance(raw_est, dict) else {}
+        raw_allocs = budget_doc.get('allocations')
+        allocs = raw_allocs if isinstance(raw_allocs, dict) else {}
         rows = []
         for metric, total_val in sorted(budget_doc['total'].items()):
             if type(total_val) is not int or total_val < 0:
                 continue
             used = 0
-            has_est = False
-            for w_est in est.values():
-                if isinstance(w_est, dict) and type(w_est.get(metric)) is int and w_est[metric] >= 0:
-                    used += w_est[metric]
-                    has_est = True
-            rows.append({'metric': str(metric)[:40], 'value': used if has_est else None, 'limit': total_val})
+            has_val = False
+            src_map = allocs if allocs else est
+            for w_map in src_map.values():
+                if isinstance(w_map, dict) and type(w_map.get(metric)) is int and w_map[metric] >= 0:
+                    used += w_map[metric]
+                    has_val = True
+            rows.append({'metric': str(metric)[:40], 'value': used if has_val else None, 'limit': total_val})
         if rows:
             return 'allocation', [{'label': 'Budget Envelope', 'rows': rows}]
     return 'reference', []
+
+
+def emit_interview_progress(
+    out_path: Path | str,
+    *,
+    chip_root: Path | str,
+    report: dict[str, Any],
+    commit_sha: str,
+    work_nodes: list[str],
+    work_waves: list[list[str]] | None = None,
+    budget_doc: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Persist `interview-check` results into the chip progress file so clarity % is never lost."""
+    target = Path(out_path)
+    root = Path(chip_root)
+    proj = str(report.get('project') or root.name or 'prism-chip')[:120]
+    ep = report.get('epoch') if isinstance(report.get('epoch'), int) else 1
+    ctx = _load_same_epoch_context(target, proj, ep)
+    clarity_pm = int(report.get('weighted_clarity_permille') or 0)
+    raw_sb = report.get('scored_by')
+    sb: dict[str, Any] = raw_sb if isinstance(raw_sb, dict) else {}
+    sb_str = f'{sb.get("role", "unspecified")}/{sb.get("agent", "unspecified")}'
+    interview_meta = {
+        'clarity_permille': clarity_pm,
+        'interview_skipped': bool(report.get('interview_skipped')),
+        'scored_by': sb_str[:80],
+        'independent': bool(sb.get('independent')),
+        'ready_for_ralplan': bool(report.get('ready_for_ralplan')),
+    }
+    ctx['interview_meta'] = interview_meta
+    basis, charts = _safe_budget_charts(budget_doc, None)
+    blocked: list[dict[str, Any]] = []
+    if not report.get('ready_for_ralplan'):
+        raw_nq = report.get('next_question')
+        nq = raw_nq if isinstance(raw_nq, dict) else {}
+        blocked.append({
+            'code': 'INTERVIEW_INCOMPLETE',
+            'target': str(nq.get('dimension') or 'Specification')[:48],
+            'node': 'skeleton',
+            'actual': f'明確度 {clarity_pm // 10}.{clarity_pm % 10}%',
+            'threshold': f'>= {(1000 - int(report.get("max_ambiguity_permille", 150))) // 10}%',
+            'next_action': str(nq.get('question') or '未確定の要求仕様を明確化してください')[:200],
+            'owner': 'human',
+        })
+    eff_works = work_nodes or ['W_core']
+    doc: dict[str, Any] = {
+        **ctx,
+        'project': proj,
+        'epoch': ep,
+        'profile': 'prism.chip-dag-status/v1',
+        'commit_sha': commit_sha,
+        'work_nodes': eff_works,
+        'work_waves': work_waves or [eff_works],
+        'states': {
+            'skeleton': 'Pending',
+            'hg1': 'pre_hg1',
+            'freeze': 'unfrozen',
+            'work': f'0 / {len(eff_works)} Pending',
+            'budget': 'Pending',
+            'physical': 'Unverified',
+        },
+        'work': {w: 'Unverified' for w in eff_works},
+        'basis': basis,
+        'charts': charts,
+        'blocked_reasons': blocked,
+        'pre_hg1_summary': {
+            'interview_clarity_pct': clarity_pm // 10,
+            'interview_clarity_permille': clarity_pm,
+            'interview_skipped': bool(report.get('interview_skipped')),
+            'interview_scored_by': sb_str[:80],
+            'feasibility_verdict': 'PENDING',
+            'ralplan_status': 'READY_FOR_RALPLAN' if report.get('ready_for_ralplan') else 'INTERVIEW_INCOMPLETE',
+            'ralplan_iteration': 0,
+            'ralplan_max_iterations': 5,
+            'skeleton_status': 'PENDING',
+            'options_compared': 0,
+            'pre_mortem_bound': 0,
+            'pre_mortem_total': 0,
+            'min_reserve_pct': None,
+            'min_reserve_permille': None,
+            'required_reserve_permille': 150,
+            'freeze_allowed': False,
+        },
+        'trajectory': [{
+            'ts': _now_label(),
+            'role': 'Pre-HG1',
+            'model': 'prism.interview-check/v1',
+            'action': 'Interview Clarity Check',
+            'outcome': 'PASS' if report.get('ready_for_ralplan') else 'BLOCKED',
+            'summary': f'clarity={clarity_pm // 10}.{clarity_pm % 10}% (ready={bool(report.get("ready_for_ralplan"))})',
+            'start_s': 0,
+            'duration_s': 1,
+            'node': 'skeleton',
+        }],
+    }
+    return write_progress_atomic(target, doc, chip_root=root)
 
 
 def _extract_project_name(root_path: Path, contract_doc: dict[str, Any] | None = None) -> str:
@@ -186,15 +336,20 @@ class ProgressEmitter:
         self._work_state: dict[str, str] = {w: 'Unverified' for w in self.work_nodes}
         self._states: dict[str, str] = {
             'skeleton': 'Pending',
-            'hg1': 'frozen' if self.freeze_verified else 'observed',
+            'hg1': 'frozen' if self.freeze_verified else 'pre_hg1',
             'freeze': 'frozen' if self.freeze_verified else 'unfrozen',
             'work': f'0 / {len(self.work_nodes)} ' + ('Valid' if self.freeze_verified else 'DryRun'),
             'budget': 'Pending',
             'physical': 'Unverified',
         }
         self._pre_hg1: dict[str, Any] | None = None
+        self._blocked_reasons: list[dict[str, Any]] = []
         self._frontier_trace: list[dict[str, Any]] = []
         self._basis, self._charts = _safe_budget_charts(budget_doc, None)
+
+    def interview_context(self) -> dict[str, Any]:
+        meta = self._context.get('interview_meta')
+        return dict(meta) if isinstance(meta, dict) else {}
 
     def _safe_work_status(self, raw_status: str) -> str:
         if self.freeze_verified:
@@ -264,6 +419,8 @@ class ProgressEmitter:
             doc['frontier_trace'] = list(self._frontier_trace[-24:])
         if self._pre_hg1 is not None:
             doc['pre_hg1_summary'] = dict(self._pre_hg1)
+        if self._blocked_reasons:
+            doc['blocked_reasons'] = list(self._blocked_reasons[:16])
         write_progress_atomic(self.out_path, doc, chip_root=self.chip_root)
 
     def start_dag(self, *, initial_dag: dict[str, Any] | None = None, label_suffix: str = '') -> None:
@@ -385,11 +542,12 @@ class ProgressEmitter:
             self._states['work'] = f'{done_ok} / {len(self.work_nodes)} ' + ('Valid' if self.freeze_verified else 'DryRun')
             self._basis, self._charts = _safe_budget_charts(self.budget_doc, b_node)
             failed_cnt = sum(1 for v in self._work_state.values() if v == 'Fail')
+            budget_failed = b_raw == 'Fail'
             self._record_step(
                 role='Budget',
                 action='A_budget_check & DAG settled',
-                outcome='FAIL' if failed_cnt else ('PASS' if self.freeze_verified else 'DRYRUN OK'),
-                summary=f'{done_ok}/{len(self.work_nodes)} passed, failed={failed_cnt}, meso_proposals={meso_count}',
+                outcome='FAIL' if (failed_cnt or budget_failed) else ('PASS' if self.freeze_verified else 'DRYRUN OK'),
+                summary=f'{done_ok}/{len(self.work_nodes)} passed, failed={failed_cnt}, budget={b_raw}, meso_proposals={meso_count}',
                 duration_s=1,
                 node='budget',
                 model='prism.chip-dag/v1',
@@ -404,7 +562,11 @@ class ProgressEmitter:
         summary: str,
         skeleton_status: str | None = None,
         hg1_state: str | None = None,
+        budget_status: str | None = None,
+        budget_node: dict[str, Any] | None = None,
+        work_states: dict[str, str] | None = None,
         pre_hg1_summary: dict[str, Any] | None = None,
+        blocked_reasons: list[dict[str, Any]] | None = None,
         elapsed_s: int = 0,
     ) -> None:
         with self._lock:
@@ -414,8 +576,24 @@ class ProgressEmitter:
                 if self._states.get('freeze') == 'frozen' and hg1_state in _UNAPPROVED_HG1:
                     self._states['freeze'] = 'unfrozen'
                 self._states['hg1'] = hg1_state[:40]
+            if budget_status is not None:
+                self._states['budget'] = self._safe_budget_status(budget_status)
+            if budget_node is not None:
+                self._basis, self._charts = _safe_budget_charts(self.budget_doc, budget_node)
+            if isinstance(work_states, dict):
+                for wid, w_st in work_states.items():
+                    if wid in self._work_state:
+                        self._work_state[wid] = self._safe_work_status(str(w_st))
+                ok_cnt = sum(1 for v in self._work_state.values() if v in ('Valid', 'DryRunPass', 'ControlsPass'))
+                fail_cnt = sum(1 for v in self._work_state.values() if v in ('Fail', 'ControlsFail'))
+                if fail_cnt:
+                    self._states['work'] = f'{fail_cnt} / {len(self.work_nodes)} Fail'
+                else:
+                    self._states['work'] = f'{ok_cnt} / {len(self.work_nodes)} DryRun'
             if pre_hg1_summary is not None:
                 self._pre_hg1 = dict(pre_hg1_summary)
+            if blocked_reasons is not None:
+                self._blocked_reasons = list(blocked_reasons[:16])
             self._record_step(
                 role='Pre-HG1',
                 action=stage_action,
@@ -452,11 +630,16 @@ def emit_hg1_dossier_progress(
     basis, charts = _safe_budget_charts(budget_doc, None)
     pms = ssot.get('pre_mortem') or []
     pm_bound = sum(1 for p in pms if isinstance(p, dict) and p.get('mitigation_ref'))
-    res_pct = max(0, int(ssot.get('min_axis_reserve_permille', 0)) // 10)
     eff_works = work_nodes or ['W_core']
     waves_txt = ' → '.join('[' + ', '.join(wv) + ']' for wv in (work_waves or [eff_works]))
     feas_ev = ((ssot.get('evidence_graph') or {}).get('nodes') or [])
     feas_ok = any(n.get('kind') == 'Verification' and n.get('status') == 'Verified' for n in feas_ev) or bool(ssot.get('freeze_allowed'))
+    min_raw_pm = int(ssot.get('min_raw_reserve_permille', ssot.get('min_axis_reserve_permille', 0)))
+    req_pm = int(ssot.get('required_min_reserve_permille', 150))
+    iv_skipped = bool(ssot.get('interview_skipped'))
+    iv_pm = None if iv_skipped else int(ssot.get('interview_clarity_permille', 0))
+    iv_sb = ssot.get('interview_scored_by') or {}
+    iv_sb_txt = f'{iv_sb.get("role", "unspecified")}/{iv_sb.get("agent", "unspecified")}'
     doc: dict[str, Any] = {
         **ctx,
         'project': manifest['project'],
@@ -480,7 +663,10 @@ def emit_hg1_dossier_progress(
         'basis': basis,
         'charts': charts,
         'pre_hg1_summary': {
-            'interview_clarity_pct': int(ssot.get('interview_clarity_permille', 0)) // 10,
+            'interview_clarity_pct': (iv_pm // 10) if iv_pm is not None else None,
+            'interview_clarity_permille': iv_pm,
+            'interview_skipped': iv_skipped,
+            'interview_scored_by': iv_sb_txt[:80],
             'feasibility_verdict': 'FEASIBLE' if feas_ok else 'INFEASIBLE',
             'ralplan_status': 'CONSENSUS_APPROVED' if ssot.get('freeze_allowed') else 'NEEDS_WORK',
             'ralplan_iteration': int(ssot.get('ralplan_iterations', manifest.get('ralplan_iterations', 0))),
@@ -489,7 +675,9 @@ def emit_hg1_dossier_progress(
             'options_compared': len(ssot.get('alternatives') or []),
             'pre_mortem_bound': pm_bound,
             'pre_mortem_total': len(pms),
-            'min_reserve_pct': res_pct,
+            'min_reserve_pct': max(0, min_raw_pm // 10),
+            'min_reserve_permille': min_raw_pm,
+            'required_reserve_permille': req_pm,
             'freeze_allowed': bool(ssot.get('freeze_allowed')),
         },
         'trajectory': [{

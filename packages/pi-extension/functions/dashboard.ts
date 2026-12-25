@@ -1,6 +1,8 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { JsonValue, WorkflowFunctionContext } from 'pi-extensible-workflows/types';
 import { spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { record } from './analysis.ts';
 import { cliEnvironment } from './cli.ts';
@@ -8,6 +10,29 @@ import { cliEnvironment } from './cli.ts';
 type Send = (event: object) => void;
 type Instruction = { id: string; text: string; expires: number };
 const observers = new Map<string, Send>();
+const lastSessionEvents = new Map<string, object>();
+
+function rememberAndSend(sessionId: string | undefined, event: object) {
+  if (!sessionId) return;
+  lastSessionEvents.set(sessionId, event);
+  if (lastSessionEvents.size > 32) {
+    const oldest = lastSessionEvents.keys().next().value;
+    if (oldest) lastSessionEvents.delete(oldest);
+  }
+  observers.get(sessionId)?.(event);
+}
+
+function planWorkNodes(cwd: string): string[] {
+  try {
+    const raw = readFileSync(join(cwd, 'governance', 'plan.json'), 'utf8');
+    if (Buffer.byteLength(raw, 'utf8') > 262144) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!record(parsed) || !record(parsed.dag) || !Array.isArray(parsed.dag.work_nodes)) return [];
+    return parsed.dag.work_nodes.filter((w): w is string => typeof w === 'string' && w.startsWith('W_')).slice(0, 12);
+  } catch {
+    return [];
+  }
+}
 
 export function observeWorker(ctx: Readonly<WorkflowFunctionContext>, id: string, role: string, state: string) {
   if (ctx.run) observers.get(ctx.run.sessionId)?.({ type: 'worker', id, role, state });
@@ -15,43 +40,111 @@ export function observeWorker(ctx: Readonly<WorkflowFunctionContext>, id: string
 
 // Only the session which opened the monitor may publish to it. No prompts, paths or evidence.
 export function observeReport(ctx: Readonly<WorkflowFunctionContext>, report: Record<string, JsonValue>) {
-  const send = ctx.run && observers.get(ctx.run.sessionId);
-  if (!send) return;
+  const sessionId = ctx.run?.sessionId;
+  if (!sessionId) return;
   const { schema, domain, can_promote, can_tapeout, gate_type, status, facts, node, run,
     commit_sha, result, budget, budget_audit } = report;
+  if (schema === 'prism.chip-progress/v1') {
+    rememberAndSend(sessionId, { type: 'report', report });
+    return;
+  }
   if (schema === 'prism.workflow/v1' && record(facts)) {
     const plan = record(facts.budget) ? (domain === 'undine' ?
       { total: facts.budget.total, allocations: facts.budget.allocations } :
       { forecast: facts.budget.forecast, all_measured: facts.budget.all_measured }) : undefined;
     const states: Record<string, object> = {};
-    for (const key of ['G1_walking_skeleton', 'W_frontend', 'W_qualifier', 'A_budget_check']) {
-      const state = record(facts.states) && facts.states[key];
-      if (record(state)) states[key] = { status: state.status, frozen: state.frozen };
+    const stateKeys = new Set<string>(['G1_walking_skeleton', 'A_budget_check', ...planWorkNodes(process.cwd())]);
+    if (record(facts.states)) {
+      for (const k of Object.keys(facts.states)) {
+        if (k.startsWith('W_')) stateKeys.add(k);
+      }
+      for (const key of stateKeys) {
+        const state = facts.states[key];
+        if (record(state)) states[key] = { status: state.status, frozen: state.frozen };
+      }
     }
-    send({ type: 'report', report: { schema, domain, can_promote, can_tapeout, gate_type, status,
-      facts: { gate_type, domain, commit_sha: facts.commit_sha, recipe: facts.recipe, budget: plan,
-        limits: facts.limits, states } } });
+    rememberAndSend(sessionId, {
+      type: 'report',
+      report: {
+        schema, domain, can_promote, can_tapeout, gate_type, status,
+        facts: {
+          gate_type, domain, commit_sha: facts.commit_sha, recipe: facts.recipe, budget: plan,
+          limits: facts.limits, states,
+        },
+      },
+    });
   } else if (schema === 'prism.gate-result/v1') {
-    send({ type: 'report', report: { schema, domain, can_promote, commit_sha, result, node, run, budget,
-      budget_audit: record(budget_audit) ? { check: budget_audit.check } : undefined } });
+    rememberAndSend(sessionId, {
+      type: 'report',
+      report: {
+        schema, domain, can_promote, commit_sha, result, node, run, budget,
+        budget_audit: record(budget_audit) ? { check: budget_audit.check } : undefined,
+      },
+    });
   }
+}
+
+export function observePreHg1Progress(ctx: Readonly<WorkflowFunctionContext>, progressReport: Record<string, JsonValue>) {
+  const sessionId = ctx.run?.sessionId;
+  if (!sessionId) return;
+  rememberAndSend(sessionId, {
+    type: 'report',
+    report: {
+      ...progressReport,
+      schema: 'prism.chip-progress/v1',
+      can_promote: false,
+      can_tapeout: false,
+    },
+  });
 }
 
 export function observeCheckpoint(ctx: Readonly<WorkflowFunctionContext>, commit: string,
                                   status: 'ready_for_checkpoint' | 'awaiting_human_signature',
                                   approval_mode: 'strict' | 'trustful') {
-  observers.get(ctx.run.sessionId)?.({ type: 'checkpoint_status', commit, status, approval_mode });
+  rememberAndSend(ctx.run?.sessionId, { type: 'checkpoint_status', commit, status, approval_mode });
+}
+
+function classifyDisconnect(mode: string, hadUrl: boolean, stderrTail: string): string {
+  const low = stderrTail.toLowerCase();
+  if (/invalid choice|unsupported.*mode|unknown.*mode/.test(low)) {
+    return `この版のダッシュボードは ${mode} モードに対応していません。CLI を更新してください。`;
+  }
+  if (/unrecognized arguments|usage: prism dashboard|version|mismatch|module|importerror/.test(low)) {
+    return 'CLI と Pi 拡張の版または引数が一致していません。doctor --strict を実行してください。';
+  }
+  if (hadUrl) {
+    return 'PRISM dashboard が起動後に停止しました。もう一度 /prism-dashboard を実行してください。';
+  }
+  return 'PRISM dashboard を起動できませんでした。doctor --strict で CLI と拡張を確認してください。';
 }
 
 function start(session: string, notify: (message: string) => void) {
   const env = cliEnvironment();
-  const child = spawn(env.PRISM_CLI, ['dashboard', '--mode', env.PRISM_MODE, '--pi'], {
-    env: { PATH: process.env.PATH, PYTHONSAFEPATH: '1', PYTHONUTF8: '1' },
-    stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+  const cwd = process.cwd();
+  const hasChipCfg = existsSync(join(cwd, 'prism.json')) || existsSync(join(cwd, 'governance', 'project.json'));
+  const cliArgs = ['dashboard', '--mode', env.PRISM_MODE, ...(hasChipCfg ? ['--root', cwd] : []), '--pi'];
+  const childEnv: Record<string, string | undefined> = {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+    PRISM_STATE_DIR: process.env.PRISM_STATE_DIR,
+    PYTHONSAFEPATH: '1',
+    PYTHONUTF8: '1',
+  };
+  const child = spawn(env.PRISM_CLI, cliArgs, {
+    env: childEnv,
+    stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
   });
   let url = '';
   let closed = false;
+  let stderrTail = '';
   const queue: Instruction[] = [];
+  if (child.stderr) {
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      stderrTail = (stderrTail + chunk).slice(-1024);
+    });
+  }
   const send: Send = event => {
     if (closed || !child.stdin.writable) return;
     const line = JSON.stringify(event) + '\n';
@@ -74,7 +167,9 @@ function start(session: string, notify: (message: string) => void) {
   const expiry = setInterval(expire, 1000);
   expiry.unref();
   function disconnected() {
-    if (!closed) notify('PRISM dashboard が停止しました。CLI と拡張の版を確認してください。');
+    if (!closed) {
+      notify(classifyDisconnect(env.PRISM_MODE, Boolean(url), stderrTail));
+    }
     stop();
   }
   child.once('error', disconnected);
@@ -90,6 +185,8 @@ function start(session: string, notify: (message: string) => void) {
           /^http:\/\/127\.0\.0\.1:\d{1,5}\/#[\w-]{43}$/.test(value.url)) {
         url = value.url;
         observers.set(session, send);
+        const prior = lastSessionEvents.get(session);
+        if (prior) send(prior);
         notify(url);
       } else if (url && value.type === 'instruction' && typeof value.id === 'string' &&
                  typeof value.text === 'string' && [...value.text].length <= 1000) {

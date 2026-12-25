@@ -1,4 +1,6 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { readFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { collectRoleContributions, discoverRoles, extensionIdentity, registerRoleContribution } from '@piewf/pi-ext-roles';
 import { loadingRegistry, registerWorkflowExtension } from 'pi-extensible-workflows/registry';
 import { prismGuardHooks, roles } from './hooks/prismGuardHooks.ts';
@@ -12,6 +14,28 @@ export { runFrontier } from './functions/parallel.ts';
 export { runStructuredSubagent, validateJsonSchemaSubset, validateWithPrismCli } from './functions/structuredSubagent.ts';
 
 const metadata = { headline: 'PRISM mixed-signal verification', version: '0.3.1-dev.22' };
+
+function readWelcomeMeta(): { name: string; mode: string } | null {
+  try {
+    const cwd = process.cwd();
+    const rawCfg = readFileSync(join(cwd, 'prism.json'), 'utf8');
+    if (Buffer.byteLength(rawCfg, 'utf8') > 65536) return null;
+    const cfg = JSON.parse(rawCfg) as Record<string, unknown>;
+    const mode = typeof cfg.mode === 'string' ? cfg.mode : (process.env.PRISM_MODE || 'chip');
+    let name = basename(cwd) || 'prism-chip';
+    try {
+      const rawContract = readFileSync(join(cwd, 'governance', 'contract.json'), 'utf8');
+      if (Buffer.byteLength(rawContract, 'utf8') <= 131072) {
+        const contract = JSON.parse(rawContract) as Record<string, unknown>;
+        const cand = contract.chip_name ?? contract.project;
+        if (typeof cand === 'string' && cand.trim()) name = cand.trim().slice(0, 80);
+      }
+    } catch { /* optional contract */ }
+    return { name, mode };
+  } catch {
+    return null;
+  }
+}
 
 export default function extension(pi: ExtensionAPI) {
   const registry = loadingRegistry();
@@ -33,6 +57,19 @@ export default function extension(pi: ExtensionAPI) {
   const functions = { prismPreHg1Ralplan, prismSkeletonGate, prismRefineBlock, prismDistillEpoch, prismTapeoutGate };
   registerWorkflowExtension({ ...metadata, source: import.meta.url, functions, ...prismGuardHooks });
   registerDashboard(pi);
+  let welcomed = false;
+  pi.on('session_start', (_event, ctx) => {
+    if (welcomed || !ctx?.ui?.notify) return;
+    const meta = readWelcomeMeta();
+    if (!meta) return;
+    welcomed = true;
+    ctx.ui.notify(
+      `PRISM  ${meta.name}（${meta.mode}）\n` +
+      'ダッシュボードを開く： /prism-dashboard\n' +
+      'Pre-HG1 を始める：     workflows/pre-hg1.js',
+      'info',
+    );
+  });
   // The doctor reads the actual registration via offline get_commands, not a chip-side list.
   const active = Object.keys(functions).filter(key => Object.hasOwn(registry.functions(), key));
   const description = `PRISM workflows: ${active.join(', ')}`;

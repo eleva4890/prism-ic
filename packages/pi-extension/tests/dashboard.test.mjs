@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as pause } from 'node:timers/promises';
-import { observeWorker, observeReport, registerDashboard } from '../functions/dashboard.ts';
+import { observeWorker, observeReport, observePreHg1Progress, registerDashboard } from '../functions/dashboard.ts';
 
 test('Pi session, HTTP chat, event redaction and shutdown', { skip: !process.env.PRISM_CLI, timeout: 15000 }, async t => {
   process.env.PRISM_CI_SHA = 'a'.repeat(40);
@@ -85,4 +85,93 @@ test('Pi session, HTTP chat, event redaction and shutdown', { skip: !process.env
   await command('stop', ctx);
   assert.equal(hooks.before_agent_start({}, ctx), undefined);
   await wait(async () => { try { await state(); return false; } catch { return true; } });
+});
+
+test('D-01/D-02/D-06/D-10: real CLI dashboard supports mock, undine, chip + post-run replay + real error reason', { skip: !process.env.PRISM_CLI, timeout: 25000 }, async t => {
+  const savedMode = process.env.PRISM_MODE;
+  const savedCli = process.env.PRISM_CLI;
+  process.env.PRISM_CI_SHA = 'a'.repeat(40);
+  t.after(() => {
+    process.env.PRISM_MODE = savedMode;
+    process.env.PRISM_CLI = savedCli;
+  });
+
+  // 1. Verify all 3 modes (mock, undine, chip) launch real CLI and return a loopback URL.
+  for (const mode of ['mock', 'undine', 'chip']) {
+    process.env.PRISM_MODE = mode;
+    if (mode === 'undine') {
+      process.env.PRISM_ENGINE_ROOT = '/tmp';
+      process.env.PRISM_ENGINE_SHA = 'b'.repeat(40);
+    }
+    const hooks = {};
+    const events = {};
+    let command;
+    registerDashboard({
+      on(type, fn) { hooks[type] = fn; },
+      events: { on(type, fn) { events[type] = fn; } },
+      registerCommand(_name, spec) { command = spec.handler; },
+    });
+    const sessionId = `session-${mode}`;
+    // Publish a Pre-HG1 progress event BEFORE opening /prism-dashboard in chip mode (D-02 post-run replay!).
+    if (mode === 'chip') {
+      observePreHg1Progress({ run: { sessionId } }, {
+        domain: 'chip',
+        project: 'ttihp27a-ble-beacon',
+        profile: 'prism.chip-dag-status/v1',
+        commit_sha: 'c'.repeat(40),
+        work_nodes: ['W_rf_core', 'W_pll', 'W_pa', 'W_dig', 'W_pmu'],
+        states: { skeleton: 'Fail', hg1: 'pre_hg1', freeze: 'unfrozen', budget: 'Fail' },
+        basis: 'allocation',
+        charts: [],
+        blocked_reasons: [{
+          code: 'WORK_UNIMPLEMENTED_OR_FAILED',
+          target: 'W_rf_core ほか 4 件',
+          node: 'work:W_rf_core',
+          actual: '不合格 5 件',
+          threshold: '対照見本合格',
+          next_action: 'verify/fixtures/<Work>/{good,bad} に見本を置く',
+          owner: 'ai',
+        }],
+      });
+    }
+    let url = '';
+    const ctx = { sessionManager: { getSessionId: () => sessionId }, ui: { notify(v) { url = v; } } };
+    await command('', ctx);
+    for (let i = 0; i < 100 && !url; i++) await pause(30);
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/#/, `expected loopback URL for mode=${mode}, got: ${url}`);
+    if (mode === 'chip') {
+      const { origin, hash } = new URL(url);
+      const headers = { 'X-Prism-Session': hash.slice(1) };
+      let snap = null;
+      for (let i = 0; i < 60; i++) {
+        snap = await (await fetch(origin + '/api/state', { headers })).json();
+        if (snap.project === 'ttihp27a-ble-beacon') break;
+        await pause(30);
+      }
+      assert.equal(snap.mode, 'chip');
+      assert.equal(snap.project, 'ttihp27a-ble-beacon');
+      assert.deepEqual(snap.work_nodes, ['W_rf_core', 'W_pll', 'W_pa', 'W_dig', 'W_pmu']);
+      assert.equal(snap.blocked_reasons[0].code, 'WORK_UNIMPLEMENTED_OR_FAILED');
+    }
+    await command('stop', ctx);
+    hooks.session_shutdown?.();
+  }
+
+  // 2. D-06: Failing CLI surfaces real cause from stderr without leaking paths or tokens.
+  process.env.PRISM_MODE = 'chip';
+  process.env.PRISM_CLI = '/bin/sh';
+  const hooksErr = {};
+  let cmdErr;
+  registerDashboard({
+    on(type, fn) { hooksErr[type] = fn; },
+    events: { on() {} },
+    registerCommand(_name, spec) { cmdErr = spec.handler; },
+  });
+  let errMsg = '';
+  const ctxErr = { sessionManager: { getSessionId: () => 'session-err' }, ui: { notify(v) { errMsg = v; } } };
+  await cmdErr('', ctxErr);
+  for (let i = 0; i < 100 && !errMsg; i++) await pause(30);
+  assert.ok(errMsg.includes('PRISM dashboard') || errMsg.includes('CLI'), `unexpected error notice: ${errMsg}`);
+  assert.ok(!errMsg.includes('/bin/sh'));
+  hooksErr.session_shutdown?.();
 });

@@ -94,10 +94,11 @@ function dagSpec(profile) {
   return {nodes, edges, works, waves};
 }
 const labels = {
-  observed: '資料あり', ready_for_review: '審査準備済', blocked: '停止', pending_external_ci: 'CI 待ち',
+  pre_hg1: '着工準備中', observed: '観測済', ready_for_review: '審査準備済', blocked: '停止', pending_external_ci: 'CI 待ち',
   vetoed: '差し戻し', ready_for_checkpoint: '本人確認待ち', awaiting_human_signature: '署名待ち',
   approved_pending_merge: 'マージ待ち', rejected: '却下', frozen: '凍結済', work_released: '着手可',
   measured: '公称測定', receipt_matched: '記録照合', external_matched: '外部照合', Unverified: '未検証',
+  Unimplemented: '未実装（対照済）', ControlsPass: '対照合格', ControlsFail: '対照失敗',
   Incomplete: '未完了', Pending: '保留', mock_draft: '草案', false: '提出不可',
   unfrozen: '未凍結', Stale: '要再検証', Valid: '有効', Running: '実行中',
   DryRunPass: '試走合格', DryRunFail: '試走失敗', Quarantined: '隔離待機',
@@ -113,7 +114,8 @@ const metrics = {
   tokens: ['トークン', 'tokens'], costUsd: ['費用', 'USD'], durationMs: ['経過時間', 'ms'], agentLaunches: ['起動数', '回'],
 };
 const bases = {
-  reference: ['参考配分 / 全体上限', '同梱テンプレートの配分です。実プロジェクトの消費量は未取得です。'],
+  empty: ['記録待ち', 'まだ記録がありません。Pi で Pre-HG1 を実行すると、ここにバジェットが表示されます。'],
+  reference: ['参考配分 / 全体上限', 'デモ用の参考配分（--demo）です。実プロジェクトの消費量ではありません。'],
   allocation: ['配分 / 全体上限', '各ブロックに割り当てた値です。実測の消費率は未確定です。'],
   nominal: ['公称測定 / 配分', '静的な公称値のみ。未測定の面積やピーク電力は含みません。'],
   trial: ['単体測定 / 配分', '単一 Work の測定です。配分は同じ測定の BuildSpec がある場合のみ表示します。'],
@@ -358,19 +360,23 @@ function paint(data) {
   const chipTitle = data.project || 'Atomic Gate';
   if ($('chipTitle')) $('chipTitle').textContent = chipTitle;
   document.title = data.project ? data.project + ' · PRISM' : 'PRISM · 開発モニター';
-  $('mode').textContent = data.mode === 'mock' ? 'MOCK' : 'UNDINE';
+  $('mode').textContent = data.mode === 'mock' ? 'MOCK' : (data.mode === 'chip' ? 'CHIP' : 'UNDINE');
   $('alert').hidden = data.source !== 'invalid';
   $('alert').textContent = 'レポートを読めません。形式、モード、対応する測定ファイルを確認してください。';
-  const source = { waiting: 'レポート待ち', file: '指定ファイル', pi: 'Pi から受信', invalid: 'データ無効' };
+  if ($('emptyNotice')) {
+    $('emptyNotice').hidden = data.source !== 'empty';
+  }
+  const source = { empty: '記録待ち', waiting: '参考デモ', file: '最新記録', pi: 'Pi から受信', invalid: 'データ無効' };
   const method = data.approval_mode === 'strict' ? '　·　Strict / YubiKey' :
     data.approval_mode === 'trustful' ? '　·　trustful / 端末鍵' : '';
   const ownerBadge = data.signing?.owner_status ? '（' + data.signing.owner_status + '）' : '';
-  $('origin').textContent = source[data.source] + method + ownerBadge + (data.commit ? '　·　' + data.commit.slice(0, 7) : '') + '　·　観測のみ';
+  $('origin').textContent = (source[data.source] || '観測中') + method + ownerBadge + (data.commit ? '　·　' + data.commit.slice(0, 7) : '') + '　·　観測のみ';
   $('origin').title = data.commit || '';
-  $('bench').textContent = data.project ? data.project + '　·　' + data.profile :
+  $('bench').textContent = data.project ? data.project + '　·　' + (data.mode === 'chip' ? 'chip' : data.profile) :
     data.profile === 'dac4-tran/v1' ?
     (data.source === 'waiting' ? '参考　' : '') + 'DAC4　·　analog/tb_dac4' :
     data.profile === 'sensor-dc/v1' ? '温度センサー　·　DC sweep' : '対象ベンチ未接続';
+  renderBlocked(data);
   stages();
   renderDagWorkers(data);
   charts();
@@ -612,6 +618,48 @@ function renderPerf(data) {
     wBox.append(card);
   }
 }
+function renderBlocked(data) {
+  const panel = $('blockedPanel');
+  const list = $('blockedList');
+  if (!panel || !list) return;
+  const reasons = Array.isArray(data && data.blocked_reasons) ? data.blocked_reasons : [];
+  if (!reasons.length) {
+    panel.hidden = true;
+    list.replaceChildren();
+    return;
+  }
+  panel.hidden = false;
+  if ($('blockedCount')) $('blockedCount').textContent = reasons.length + ' 件';
+  list.replaceChildren();
+  reasons.forEach((r, idx) => {
+    const card = make('button', null, 'blocked-item ' + (r.owner === 'human' ? 'owner-human' : 'owner-ai'));
+    card.type = 'button';
+    const top = make('div', null, 'blocked-head');
+    top.append(
+      make('span', (idx + 1) + '.', 'blocked-idx'),
+      make('strong', r.target || r.code),
+      make('span', r.owner === 'human' ? '人間判断' : 'AI 対応', 'owner-pill ' + (r.owner === 'human' ? 'human' : 'ai'))
+    );
+    card.append(top);
+    if (r.actual || r.threshold) {
+      const vals = (r.actual || '—') + (r.threshold ? '（' + r.threshold + '）' : '');
+      card.append(make('div', vals, 'blocked-vals'));
+    }
+    if (r.next_action) {
+      card.append(make('div', '→ ' + r.next_action, 'blocked-next'));
+    }
+    card.onclick = () => {
+      const targetNode = r.node && dagButtons.has(r.node) ? r.node : null;
+      if (targetNode) {
+        selected = targetNode;
+        stages();
+        const btn = dagButtons.get(targetNode);
+        if (btn && btn.scrollIntoView) btn.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+      }
+    };
+    list.append(card);
+  });
+}
 function renderPreHg1(data) {
   const panel = $('preHg1Panel');
   if (!panel) return;
@@ -640,11 +688,33 @@ function renderPreHg1(data) {
       box.append(make('span', label), make('b', String(val), tone || ''));
       kpis.append(box);
     };
-    addKpi('仕様明確度 (Interview)', pre.interview_clarity_pct + '%', pre.interview_clarity_pct < 85 ? 'warn' : '');
+    let clarLabel = '未取得';
+    let clarTone = 'warn';
+    if (pre.interview_skipped) {
+      clarLabel = 'スキップ（任意省略）';
+      clarTone = 'warn';
+    } else if (typeof pre.interview_clarity_permille === 'number') {
+      clarLabel = (pre.interview_clarity_permille / 10).toFixed(1) + '%';
+      clarTone = pre.interview_clarity_permille < 850 ? 'warn' : '';
+    } else if (typeof pre.interview_clarity_pct === 'number') {
+      clarLabel = pre.interview_clarity_pct + '%';
+      clarTone = pre.interview_clarity_pct < 85 ? 'warn' : '';
+    }
+    addKpi('仕様明確度 (Interview)', clarLabel, clarTone);
     addKpi('合意反復 / 方式比較', `Iter ${pre.ralplan_iteration}/${pre.ralplan_max_iterations} (${pre.options_compared} 案)`, '');
     addKpi('EDA 貫通 & 改ざん保護', pre.skeleton_status, pre.skeleton_status === 'PASS' ? '' : 'bad');
-    addKpi('抜け穴ロック / 予備余白', `${pre.pre_mortem_bound}/${pre.pre_mortem_total} 件 · 余白 ${pre.min_reserve_pct}%`,
-      (pre.pre_mortem_bound < pre.pre_mortem_total || pre.min_reserve_pct < 15) ? 'bad' : '');
+    const reqPm = typeof pre.required_reserve_permille === 'number' ? pre.required_reserve_permille : 150;
+    let resLabel = '未取得';
+    let resBad = false;
+    if (typeof pre.min_reserve_permille === 'number') {
+      resLabel = (pre.min_reserve_permille / 10).toFixed(1) + '%';
+      resBad = pre.min_reserve_permille < reqPm;
+    } else if (typeof pre.min_reserve_pct === 'number') {
+      resLabel = pre.min_reserve_pct + '%';
+      resBad = pre.min_reserve_pct * 10 < reqPm;
+    }
+    addKpi('抜け穴ロック / 最小実余白', `${pre.pre_mortem_bound}/${pre.pre_mortem_total} 件 · 余白 ${resLabel}`,
+      (pre.pre_mortem_bound < pre.pre_mortem_total || resBad) ? 'bad' : '');
   }
 }
 function renderEvidence(data) {

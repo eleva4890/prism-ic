@@ -67,12 +67,12 @@ def _require_ref(repo, name, revision, response=None):
 
 
 def require_origin(root, repo, *, mode):
-    # Publication is Mock-only. Native observation is read-only.
-    if mode == 'undine':
+    # Publication is Mock-only. Native and generic chip observation is read-only.
+    if mode in ('undine', 'chip'):
         _require(bool(re.fullmatch(re.escape(OWNER) + r'/prism-(?!mock-)[a-z0-9][a-z0-9-]{0,63}', repo))
                  and repo not in (f'{OWNER}/prism', f'{OWNER}/prism-ic',
                                   f'{OWNER}/prism-chip-template', f'{OWNER}/prism-chip-template-public'),
-                 'dedicated Undine repository')
+                 'dedicated chip repository')
     else:
         _require(mode == 'mock' and re.fullmatch(re.escape(OWNER) + r'/prism-mock-[a-z0-9][a-z0-9-]{0,63}', repo),
                  'dedicated Mock repository')

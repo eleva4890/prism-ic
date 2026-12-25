@@ -231,11 +231,20 @@ def validate_intent_spec(intent_spec: dict[str, Any]) -> str:
         'tradeoff_hierarchy',
         'spend_cap',
     }
-    for opt in ('exclusions', 'eco_context'):
+    for opt in ('exclusions', 'eco_context', 'scored_by', 'interview_skipped'):
         if opt in intent_spec:
             allowed.add(opt)
     fields(intent_spec, allowed, 'intent_spec')
     canonical(intent_spec)
+    if 'interview_skipped' in intent_spec and type(intent_spec['interview_skipped']) is not bool:
+        raise ValueError('intent_spec.interview_skipped must be bool')
+    if 'scored_by' in intent_spec:
+        sb = intent_spec['scored_by']
+        fields(sb, {'role', 'agent', 'independent'}, 'intent_spec.scored_by')
+        _clean_line(sb['role'], 'intent_spec.scored_by.role', 48)
+        _clean_line(sb['agent'], 'intent_spec.scored_by.agent', 120)
+        if type(sb['independent']) is not bool:
+            raise ValueError('intent_spec.scored_by.independent must be bool')
 
     _clean_line(intent_spec['project'], 'intent_spec.project', 120)
     _safe_int(intent_spec['epoch'], 'intent_spec.epoch', 1, 10_000)
@@ -430,6 +439,17 @@ def evaluate_interview_ambiguity(
                 'question': q_txt,
             }
 
+    sb_raw = intent_spec.get('scored_by')
+    if isinstance(sb_raw, dict):
+        scored_by = {
+            'role': _clean_line(sb_raw['role'], 'scored_by.role', 48),
+            'agent': _clean_line(sb_raw['agent'], 'scored_by.agent', 120),
+            'independent': bool(sb_raw['independent']),
+        }
+    else:
+        scored_by = {'role': 'unspecified', 'agent': 'unspecified', 'independent': False}
+    interview_skipped = bool(intent_spec.get('interview_skipped'))
+
     out = {
         'schema': INTERVIEW_GATE_SCHEMA,
         'intent_sha256': intent_sha,
@@ -444,9 +464,187 @@ def evaluate_interview_ambiguity(
         'missing_requirements': missing_requirements,
         'next_question': next_question,
         'ready_for_ralplan': ready,
+        'interview_skipped': interview_skipped,
+        'scored_by': scored_by,
+        'self_scored_warning': (not interview_skipped) and (not scored_by['independent']),
     }
     canonical(out)
     return out
+
+
+def check_planning_essentials(
+    *,
+    contract: dict[str, Any] | None,
+    budget: dict[str, Any] | None,
+    floorplan_text: str | None,
+    plan: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Check the 4 mandatory planning fields required even when `prism-interview` is skipped."""
+    missing: list[dict[str, str]] = []
+
+    pdk = ''
+    if isinstance(contract, dict):
+        for k in ('process_pdk', 'pdk', 'process', 'technology'):
+            v = contract.get(k)
+            if isinstance(v, str) and v.strip():
+                pdk = v.strip()[:160]
+                break
+    if not pdk and isinstance(floorplan_text, str):
+        for line in floorplan_text.splitlines():
+            low = line.strip().lower()
+            if low.startswith(('pdk:', 'process:', 'process_pdk:', 'technology:', 'shuttle:')):
+                val = line.split(':', 1)[1].strip().strip('"\'')
+                if val:
+                    pdk = val[:160]
+                    break
+    if not pdk:
+        missing.append({
+            'field': 'pdk',
+            'label': '対象 PDK / プロセス',
+            'next_action': 'governance/contract.json に "process_pdk"（または governance/floorplan.yaml に pdk:）を記入してください',
+        })
+
+    has_tile = False
+    if isinstance(floorplan_text, str) and floorplan_text.strip():
+        low_fp = floorplan_text.lower()
+        if any(tok in low_fp for tok in ('width', 'height', 'die', 'tile', 'regions', 'area', 'um')):
+            has_tile = True
+    if not has_tile and isinstance(budget, dict) and isinstance(budget.get('total'), dict):
+        area_val = budget['total'].get('area_um2')
+        if type(area_val) is int and area_val > 0:
+            has_tile = True
+    if not has_tile:
+        missing.append({
+            'field': 'tile_boundary',
+            'label': 'タイル・面積境界',
+            'next_action': 'governance/floorplan.yaml のダイ／タイル寸法、または governance/budget.yaml の total.area_um2 を記入してください',
+        })
+
+    must_map = contract.get('must') if isinstance(contract, dict) else None
+    has_must = isinstance(must_map, dict) and any(
+        (isinstance(v, dict) and bool(v)) or (type(v) is int) for v in must_map.values()
+    )
+    if not has_must:
+        missing.append({
+            'field': 'must_specs',
+            'label': '必須仕様（Hard Spec / must）',
+            'next_action': 'governance/contract.json に最低 1 件の "must" 制約を記入してください',
+        })
+
+    cb = plan.get('compute_budget') if isinstance(plan, dict) else None
+    usd = cb.get('hard_cap_usd_cents') if isinstance(cb, dict) else None
+    cpu = cb.get('max_cpu_minutes') if isinstance(cb, dict) else None
+    if not (type(usd) is int and usd > 0 and type(cpu) is int and cpu > 0):
+        missing.append({
+            'field': 'spend_cap',
+            'label': '支出・計算資源の上限',
+            'next_action': 'governance/plan.json の compute_budget に正の hard_cap_usd_cents と max_cpu_minutes を記入してください',
+        })
+
+    out = {'ok': len(missing) == 0, 'pdk': pdk, 'missing': missing}
+    canonical(out)
+    return out
+
+
+def synthesize_skipped_intent(
+    *,
+    project_name: str,
+    contract: dict[str, Any] | None,
+    budget: dict[str, Any] | None,
+    floorplan_text: str | None,
+    plan: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Build a canonical `prism.intent-spec/v1` from committed governance/ when interview is skipped."""
+    ess = check_planning_essentials(contract=contract, budget=budget, floorplan_text=floorplan_text, plan=plan)
+    if not ess['ok']:
+        labels = ', '.join(f'{m["field"]} ({m["label"]})' for m in ess['missing'])
+        raise ValueError(f'interview skipped but missing required planning fields: {labels}')
+
+    assert isinstance(contract, dict) and isinstance(plan, dict)
+    proj = _clean_line(contract.get('chip_name') or contract.get('project') or project_name, 'project', 120)
+    ep = _safe_int(plan.get('epoch', contract.get('epoch', 1)), 'epoch', 1, 10_000)
+    pdk = _clean_line(ess['pdk'], 'process_pdk', 160)
+    cb = plan['compute_budget']
+    specs: list[dict[str, Any]] = []
+    idx = 0
+    for block, rules in sorted((contract.get('must') or {}).items()):
+        if isinstance(rules, dict):
+            for param, val in sorted(rules.items()):
+                if type(val) is not int:
+                    continue
+                idx += 1
+                direction = 'min' if param.startswith('min_') or param.endswith('_min') else 'max'
+                specs.append({
+                    'id': f'MUST-{idx:02d}',
+                    'block': _clean_line(block, 'block', 64),
+                    'parameter': _clean_line(param, 'parameter', 96),
+                    'tier': 'hard',
+                    'direction': direction,
+                    'limit_scaled': val,
+                    'scale': 1,
+                    'limit_text': str(val),
+                    'unit': '',
+                    'conditions': 'Derived from committed governance/contract.json (interview skipped)',
+                })
+        elif type(rules) is int:
+            idx += 1
+            direction = 'min' if str(block).startswith('min_') or str(block).endswith('_min') else 'max'
+            specs.append({
+                'id': f'MUST-{idx:02d}',
+                'block': 'Top',
+                'parameter': _clean_line(block, 'parameter', 96),
+                'tier': 'hard',
+                'direction': direction,
+                'limit_scaled': rules,
+                'scale': 1,
+                'limit_text': str(rules),
+                'unit': '',
+                'conditions': 'Derived from committed governance/contract.json (interview skipped)',
+            })
+    if not specs:
+        specs.append({
+            'id': 'MUST-01',
+            'block': 'Top',
+            'parameter': 'contract_must_spec',
+            'tier': 'hard',
+            'direction': 'max',
+            'limit_scaled': 0,
+            'scale': 1,
+            'limit_text': '0',
+            'unit': 'violations',
+            'conditions': 'Derived from committed governance/contract.json (interview skipped)',
+        })
+
+    doc: dict[str, Any] = {
+        'schema': INTENT_SCHEMA,
+        'project': proj,
+        'epoch': ep,
+        'process_pdk': pdk,
+        'summary': f'Pre-HG1 specification derived directly from governance/ (prism-interview skipped for {proj}).',
+        'interview_skipped': True,
+        'scored_by': {'role': 'skipped', 'agent': 'interview_skipped', 'independent': False},
+        'dimensions': {
+            k: {
+                'clarity_permille': 0,
+                'summary': 'Interview skipped; verified via committed governance essentials.',
+                'open_questions': [],
+            }
+            for k in DIMENSION_WEIGHTS
+        },
+        'specifications': specs,
+        'tradeoff_hierarchy': {
+            'non_negotiable': ['Committed governance/contract.json Hard Specs & physical budget limits'],
+            'acceptable_compromises': ['Interview skipped; explicit trade-off ranking not collected'],
+            'delegated_to_ai': ['Block circuit topology, transistor sizing, and cell layout within write_scope'],
+            'frozen_at_hg1': ['governance/* contracts, budgets, plan.json, and verify/* testbenches'],
+        },
+        'spend_cap': {
+            'hard_cap_usd_cents': int(cb['hard_cap_usd_cents']),
+            'max_cpu_minutes': int(cb['max_cpu_minutes']),
+        },
+    }
+    validate_intent_spec(doc)
+    return doc
 
 
 def validate_feasibility_study(
@@ -904,11 +1102,20 @@ def validate_ralplan_record(
     if not isinstance(ralplan, dict) or ralplan.get('schema') != RALPLAN_SCHEMA:
         raise ValueError('unsupported ralplan schema')
     allowed_rp_keys = {'schema', 'project', 'epoch', 'intent_sha256', 'max_iterations', 'status', 'iterations'}
-    for opt_rp in ('min_reserve_permille', 'reserve_policy'):
+    for opt_rp in ('min_reserve_permille', 'reserve_policy', 'interview_skipped', 'interview_scored_by'):
         if opt_rp in ralplan:
             allowed_rp_keys.add(opt_rp)
     fields(ralplan, allowed_rp_keys, 'ralplan')
     canonical(ralplan)
+    if 'interview_skipped' in ralplan and type(ralplan['interview_skipped']) is not bool:
+        raise ValueError('ralplan.interview_skipped must be bool')
+    if 'interview_scored_by' in ralplan:
+        sb = ralplan['interview_scored_by']
+        fields(sb, {'role', 'agent', 'independent'}, 'ralplan.interview_scored_by')
+        _clean_line(sb['role'], 'ralplan.interview_scored_by.role', 48)
+        _clean_line(sb['agent'], 'ralplan.interview_scored_by.agent', 120)
+        if type(sb['independent']) is not bool:
+            raise ValueError('ralplan.interview_scored_by.independent must be bool')
 
     policy = resolve_reserve_policy(budget, min_reserve_permille)
     if 'min_reserve_permille' in ralplan:
@@ -1376,6 +1583,7 @@ def validate_ralplan_record(
         'snapshot_sha256': last_snap,
         'min_reserve_permille': policy['min_reserve_permille'],
         'reserve_policy': policy,
+        'interview_skipped': bool(ralplan.get('interview_skipped')),
         'feasibility': fe_eval,
         'pre_mortem_bindings': pre_mortem_bindings,
         'hard_blockers': hard_blockers,
@@ -1399,9 +1607,11 @@ def evaluate_pre_hg1_gate(
     prior_guards: dict[str, Any] | None = None,
     max_ambiguity_permille: int = 150,
     min_reserve_permille: int | None = None,
+    interview_skipped: bool = False,
 ) -> dict[str, Any]:
-    """Authoritative Pre-HG1 readiness gate combining Stage-1 Interview and Stage-2 Ralplan."""
+    """Authoritative Pre-HG1 readiness gate combining optional Stage-1 Interview and mandatory Stage-2 Ralplan."""
     iv = evaluate_interview_ambiguity(intent_spec, max_ambiguity_permille=max_ambiguity_permille)
+    skipped = bool(interview_skipped or iv.get('interview_skipped') or ralplan.get('interview_skipped'))
     rp = validate_ralplan_record(
         ralplan,
         plan=plan,
@@ -1415,26 +1625,48 @@ def evaluate_pre_hg1_gate(
 
     hard_blockers = list(rp['hard_blockers'])
     pending_checks = list(rp['pending_checks'])
-    if not iv['ready_for_ralplan']:
-        nq = iv['next_question']['question'] if iv['next_question'] else '曖昧度閾値超過'
-        pending_checks.insert(
-            0,
-            {
-                'code': 'PND-INTERVIEW',
+    waivable_risks = list(rp['waivable_risks'])
+    advisories = list(rp['advisories'])
+    if skipped:
+        waivable_risks.append({
+            'code': 'INT-SKIPPED',
+            'scope': 'Specification',
+            'category': 'Interview Skipped',
+            'summary': 'Pre-HG1 インタビュー（prism-interview）を省略し、governance/ の必須計画項目のみで着工計画を策定しました。',
+            'impact': '6 次元の曖昧度評価は未実施です。HG1 承認時に仕様の抜け漏れがないか人間が直接確認する必要があります。',
+        })
+    else:
+        if not iv['ready_for_ralplan']:
+            nq = iv['next_question']['question'] if iv['next_question'] else '曖昧度閾値超過'
+            pending_checks.insert(
+                0,
+                {
+                    'code': 'PND-INTERVIEW',
+                    'scope': 'Specification',
+                    'category': 'Specification Ambiguity',
+                    'summary': (
+                        f'要求仕様の曖昧度が {iv["ambiguity_permille"] // 10}% '
+                        f'（許容上限 {iv["max_ambiguity_permille"] // 10}%）または必須項目未確定です。'
+                    ),
+                    'resolution': f'着工前に未確定仕様を明確化してください: {nq}',
+                },
+            )
+        if iv.get('self_scored_warning'):
+            sb = iv.get('scored_by') or {}
+            advisories.append({
+                'code': 'ADV-INTERVIEW-SCORER',
                 'scope': 'Specification',
-                'category': 'Specification Ambiguity',
+                'category': 'Interview Clarity Scorer Provenance',
                 'summary': (
-                    f'要求仕様の曖昧度が {iv["ambiguity_permille"] // 10}% '
-                    f'（許容上限 {iv["max_ambiguity_permille"] // 10}%）または必須項目未確定です。'
+                    f'仕様明確度の採点者が独立確認済みではありません '
+                    f'(role={sb.get("role", "unspecified")}, agent={sb.get("agent", "unspecified")})。'
                 ),
-                'resolution': f'着工前に未確定仕様を明確化してください: {nq}',
-            },
-        )
+            })
 
     freeze_allowed = (len(hard_blockers) == 0) and (len(pending_checks) == 0)
     if not freeze_allowed:
         overall_status = 'EXPLORATION_BLOCKED'
-    elif rp['waivable_risks']:
+    elif waivable_risks:
         overall_status = 'READY_WITH_ASSUMPTIONS'
     else:
         overall_status = 'READY_TO_FREEZE'
@@ -1445,12 +1677,14 @@ def evaluate_pre_hg1_gate(
         'epoch': intent_spec['epoch'],
         'overall_status': overall_status,
         'freeze_allowed': freeze_allowed,
+        'interview_skipped': skipped,
+        'interview_scored_by': iv['scored_by'],
         'interview': iv,
         'ralplan': rp,
         'hard_blockers': hard_blockers,
         'pending_checks': pending_checks,
-        'waivable_risks': rp['waivable_risks'],
-        'advisories': rp['advisories'],
+        'waivable_risks': waivable_risks,
+        'advisories': advisories,
     }
     canonical(out)
     return out

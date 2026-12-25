@@ -103,7 +103,8 @@ def _exec_oracle(scratch, oracle_rel, extra_env, *, timeout):
         timeout=timeout,
     )
     if proc.returncode != 0:
-        detail = proc.stderr.decode('utf-8', errors='replace').strip()[:200]
+        raw_err = proc.stderr.decode('utf-8', errors='replace').strip()
+        detail = ('...' + raw_err[-300:]) if len(raw_err) > 300 else raw_err
         raise ValueError(f'oracle exited non-zero ({proc.returncode}): {detail}')
     if not proc.stdout:
         raise ValueError('oracle produced empty output')

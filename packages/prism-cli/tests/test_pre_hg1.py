@@ -1219,6 +1219,211 @@ class PreHg1Tests(unittest.TestCase):
             self.assertTrue(gate['freeze_allowed'])
             self.assertEqual(gate['ralplan']['iterations_run'], 2)
 
+    def test_ux1_oracle_stderr_preserves_traceback_tail(self):
+        from prism_runtime.oracle_runner import _exec_oracle
+        with TemporaryDirectory(prefix='prism-ux1-', dir='/tmp') as td:
+            scratch = Path(td)
+            (scratch / 'verify').mkdir()
+            (scratch / 'verify/fail_tb.py').write_text(
+                'import sys\n'
+                'sys.stderr.write("Traceback (most recent call last):\\n" + "  frame\\n" * 60 + "KeyError: EXPECTED_TAIL_TOKEN\\n")\n'
+                'sys.exit(1)\n',
+                encoding='utf-8',
+            )
+            with self.assertRaises(ValueError) as ctx:
+                _exec_oracle(scratch, 'verify/fail_tb.py', {}, timeout=10)
+            self.assertIn('KeyError: EXPECTED_TAIL_TOKEN', str(ctx.exception))
+
+    def test_v04_per_check_fixture_controls_pass_without_layout(self):
+        with TemporaryDirectory(prefix='prism-v04-', dir='/tmp') as td:
+            chip = Path(td) / 'chip'
+            _init_chip_repo(chip)
+            # Replace run_work.py so headroom and drc are independent checks (never both pass on a minimal fixture).
+            (chip / 'verify/run_work.py').write_text(
+                'import json, os\nfrom hashlib import sha256\nfrom pathlib import Path\n'
+                'wid = os.environ["PRISM_WORK_ID"]\n'
+                'raw = Path(f"workspace/cells/{wid}/design.json").read_bytes()\n'
+                'd = json.loads(raw.decode("utf-8"))\n'
+                'if wid == "W_analog":\n'
+                '    checks = {"headroom": "Pass" if d.get("headroom_uv", 0) >= 50000 else "Fail", "drc": "Pass" if d.get("drc_ok") is True else "Fail"}\n'
+                '    metrics = {"headroom_uv": int(d.get("headroom_uv", 0))}\n'
+                'else:\n'
+                '    checks = {"functional": "Pass" if d.get("func_ok") is True else "Fail"}\n'
+                '    metrics = {"cell_count": int(d.get("cell_count", 0))}\n'
+                'print(json.dumps({"schema": "prism.work-measurement/v1", "work": wid, "recipe": f"{wid}/v1", "corners": ["tt", "ss", "ff"], '
+                '"checks": checks, "metrics": metrics, "budget_usage": {"area_um2": int(d.get("area_um2", 1000)), "idd_ua": int(d.get("idd_ua", 5))}, '
+                '"artifacts": {"design_sha256": sha256(raw).hexdigest()}}, sort_keys=True))\n',
+                encoding='utf-8',
+            )
+            plan_p = chip / 'governance/plan.json'
+            plan_doc = json.loads(plan_p.read_text(encoding='utf-8'))
+            plan_doc['atomic_gates']['W_analog']['required_checks'] = ['headroom', 'drc']
+            plan_doc['atomic_gates']['W_digital']['required_checks'] = ['functional']
+            plan_p.write_text(json.dumps(plan_doc, indent=2), encoding='utf-8')
+            # Real workspace is unimplemented for layout (drc_ok=False) while schematic estimate satisfies feasibility.
+            (chip / 'workspace/cells/W_analog/design.json').write_text(
+                json.dumps({'headroom_uv': 65000, 'drc_ok': False, 'area_um2': 18000, 'idd_ua': 20}), encoding='utf-8',
+            )
+            (chip / 'workspace/cells/W_digital/design.json').write_text(
+                json.dumps({'func_ok': False, 'cell_count': 0, 'area_um2': 14000, 'idd_ua': 12}), encoding='utf-8',
+            )
+            # Per-check fixtures for W_analog: headroom fixture has drc_ok=False, drc fixture has headroom_uv=0!
+            for rel, payload in (
+                ('verify/fixtures/W_analog/checks/headroom/good/design.json', {'headroom_uv': 65000, 'drc_ok': False, 'area_um2': 15000, 'idd_ua': 15}),
+                ('verify/fixtures/W_analog/checks/headroom/bad/design.json', {'headroom_uv': 1000, 'drc_ok': False, 'area_um2': 15000, 'idd_ua': 15}),
+                ('verify/fixtures/W_analog/checks/drc/good/design.json', {'headroom_uv': 0, 'drc_ok': True, 'area_um2': 500, 'idd_ua': 1}),
+                ('verify/fixtures/W_analog/checks/drc/bad/design.json', {'headroom_uv': 0, 'drc_ok': False, 'area_um2': 500, 'idd_ua': 1}),
+                ('verify/fixtures/W_digital/checks/functional/good/design.json', {'func_ok': True, 'cell_count': 50, 'area_um2': 10000, 'idd_ua': 10}),
+                ('verify/fixtures/W_digital/checks/functional/bad/design.json', {'func_ok': False, 'cell_count': 50, 'area_um2': 10000, 'idd_ua': 10}),
+            ):
+                p = chip / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps(payload), encoding='utf-8')
+            _git(chip, 'add', '--all')
+            _git(chip, 'commit', '-q', '-m', 'v04 per-check controls')
+            ev = run_ralplan_evidence_pass(chip)
+            self.assertEqual(ev['status'], 'EVIDENCE_READY')
+            self.assertTrue(ev['oracle_controls']['passed'])
+            self.assertEqual(ev['oracle_controls']['results']['W_analog']['mode'], 'per_check')
+            self.assertEqual(ev['walking_skeleton_evidence']['unimplemented_works'], ['W_analog', 'W_digital'])
+
+    def test_v09_and_v11_optional_interview_scorer_and_blocked_progress(self):
+        with TemporaryDirectory(prefix='prism-v09-v11-', dir='/tmp') as td:
+            root = Path(td)
+            chip = root / 'chip'
+            _init_chip_repo(chip)
+            # 1. Missing essential (process_pdk) blocks --skip-interview with exact missing field.
+            out_buf = StringIO()
+            with redirect_stdout(out_buf):
+                rc_miss = main(['interview-check', '--skip-interview', '--root', str(chip), '--json'])
+            self.assertEqual(rc_miss, 1)
+            miss_doc = json.loads(out_buf.getvalue())
+            self.assertTrue(any(m['field'] == 'pdk' for m in miss_doc['missing_essentials']))
+
+            # 2. Add process_pdk to governance/contract.json -> --skip-interview succeeds!
+            c_path = chip / 'governance/contract.json'
+            c_doc = json.loads(c_path.read_text(encoding='utf-8'))
+            c_doc['process_pdk'] = 'GF180MCU gf180mcuD'
+            c_path.write_text(json.dumps(c_doc, indent=2), encoding='utf-8')
+            _git(chip, 'add', '--all')
+            _git(chip, 'commit', '-q', '-m', 'add process_pdk')
+
+            prog = root / 'progress.json'
+            out_ok = StringIO()
+            with redirect_stdout(out_ok):
+                rc_ok = main(['interview-check', '--skip-interview', '--root', str(chip), '--progress-out', str(prog), '--json'])
+            self.assertEqual(rc_ok, 0)
+            ok_doc = json.loads(out_ok.getvalue())
+            self.assertTrue(ok_doc['interview_skipped'])
+            self.assertTrue(ok_doc['ready_for_ralplan'])
+
+            # 3. Compile HG1 dossier with skip_interview=True -> transparently recorded in manifest & MD.
+            ev = run_ralplan_evidence_pass(chip, progress_out=prog)
+            self.assertEqual(ev['status'], 'EVIDENCE_READY')
+            prog_doc = json.loads(prog.read_text(encoding='utf-8'))
+            self.assertEqual(prog_doc['domain'], 'chip')
+            self.assertEqual(prog_doc['states']['hg1'], 'pre_hg1')
+            self.assertTrue(prog_doc['pre_hg1_summary']['interview_skipped'])
+            self.assertIsNotNone(prog_doc['pre_hg1_summary']['min_reserve_permille'])
+
+            from prism_core.pre_hg1 import synthesize_skipped_intent
+            synth = synthesize_skipped_intent(
+                project_name='chip',
+                contract=c_doc,
+                budget={'total': {'area_um2': 60000}},
+                floorplan_text='die: 300x200 um',
+                plan=json.loads((chip / 'governance/plan.json').read_text(encoding='utf-8')),
+            )
+            rp = _build_ralplan_from_evidence(synth, ev)
+            rp['interview_skipped'] = True
+            bundle = compile_hg1_pdr_bundle(
+                root=chip,
+                intent_spec=None,
+                ralplan=rp,
+                skip_interview=True,
+                output_dir=root / 'hg1_out',
+            )
+            self.assertTrue(bundle['manifest']['interview_skipped'])
+            self.assertTrue(bundle['ssot']['freeze_allowed'])
+            self.assertIn('スキップ', bundle['review_md'])
+
+            # 4. Scored-by provenance warning on self-scored intent
+            iv_self = _sample_intent()
+            iv_self['scored_by'] = {'role': 'author', 'agent': 'claude-code', 'independent': False}
+            ev_self = evaluate_interview_ambiguity(iv_self)
+            self.assertTrue(ev_self['self_scored_warning'])
+            self.assertEqual(ev_self['scored_by']['agent'], 'claude-code')
+
+            # 5. V-09: Budget overflow preserves cap and emits blocked_reasons + FAIL A_budget_check
+            bud_p = chip / 'governance/budget.yaml'
+            bud_p.write_text(bud_p.read_text(encoding='utf-8').replace('idd_ua: 8', 'idd_ua: 40'), encoding='utf-8')
+            _git(chip, 'add', '--all')
+            _git(chip, 'commit', '-q', '-m', 'overcommit budget for v09')
+            ev_over = run_ralplan_evidence_pass(chip, progress_out=prog)
+            self.assertEqual(ev_over['status'], 'MECHANICAL_BLOCKED')
+            self.assertTrue(any(r['code'] == 'BUDGET_ALLOCATION_OVER' for r in ev_over['blocked_reasons']))
+            over_prog = json.loads(prog.read_text(encoding='utf-8'))
+            self.assertEqual(over_prog['states']['budget'], 'Fail')
+            idd_rows = [r for ch in over_prog['charts'] for r in ch['rows'] if r['metric'] == 'idd_ua']
+            self.assertTrue(idd_rows and idd_rows[0]['limit'] is not None)
+
+    def test_v11_hg1_v1_subject_requires_ralplan_and_binds_hg1_manifest_sha256(self):
+        from unittest.mock import patch
+        from prism_runtime import confirmation, oracle_runner
+        with TemporaryDirectory(prefix='prism-v11-bind-', dir='/tmp') as td:
+            root = Path(td)
+            chip = root / 'chip'
+            _init_chip_repo(chip)
+            ev = run_ralplan_evidence_pass(chip)
+            intent = _sample_intent()
+            rp = _build_ralplan_from_evidence(intent, ev)
+            out_dir = root / 'hg1_dossier'
+            bundle = compile_hg1_pdr_bundle(root=chip, intent_spec=intent, ralplan=rp, output_dir=out_dir)
+
+            head = _git(chip, 'rev-parse', 'HEAD')
+            l1 = oracle_runner.run_l1_oracle(chip, head)
+            l1_path = root / 'l1.json'
+            l1_path.write_text(json.dumps(l1), encoding='utf-8')
+            rp_path = root / 'ralplan.json'
+            rp_path.write_text(json.dumps(rp), encoding='utf-8')
+            iv_path = root / 'intent.json'
+            iv_path.write_text(json.dumps(intent), encoding='utf-8')
+            hm_path = out_dir / 'hg1_manifest.json'
+
+            owner = {
+                'repo': 'eleva4890/prism-test-v11',
+                'repo_id': 99911,
+                'approver': 'tester',
+                'fingerprint': 'SHA256:test',
+            }
+            with patch('prism_runtime.release.verify_local', return_value=None):
+                subject, _, manifest_sha, ctx_txt = confirmation._v1_subject(
+                    owner, chip, root / 'eng', 'a' * 40, 'b' * 40, l1_path,
+                    ralplan_path=rp_path, hg1_manifest_path=hm_path, intent_path=iv_path,
+                )
+                self.assertEqual(subject['hg1']['ralplan_sha256'], digest(rp))
+                self.assertEqual(subject['hg1']['hg1_manifest_sha256'], bundle['manifest_sha256'])
+                self.assertEqual(manifest_sha, bundle['manifest_sha256'])
+                self.assertIn(bundle['manifest_sha256'][:12], ctx_txt)
+
+                # Tampering with ralplan status -> rejected fail-closed!
+                bad_rp = root / 'bad_ralplan.json'
+                bad_rp.write_text(json.dumps({**rp, 'status': 'ITERATING'}), encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, 'CONSENSUS_APPROVED'):
+                    confirmation._v1_subject(
+                        owner, chip, root / 'eng', 'a' * 40, 'b' * 40, l1_path,
+                        ralplan_path=bad_rp, hg1_manifest_path=hm_path, intent_path=iv_path,
+                    )
+
+                # Tampering with hg1_manifest commit_sha -> rejected fail-closed!
+                bad_hm = root / 'bad_manifest.json'
+                bad_hm.write_text(json.dumps({**bundle['manifest'], 'commit_sha': '0' * 40}), encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, 'hg1_manifest'):
+                    confirmation._v1_subject(
+                        owner, chip, root / 'eng', 'a' * 40, 'b' * 40, l1_path,
+                        ralplan_path=rp_path, hg1_manifest_path=bad_hm, intent_path=iv_path,
+                    )
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -486,3 +486,113 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(hg2_doc['spec_margins'][0]['measured'], 53)
             self.assertEqual(snapshot('undine', out)['states']['hg2'], 'READY_WITH_WAIVERS')
             self.assertEqual(list((Path(td) / 'live').glob('.prism-progress-*.tmp')), [])
+
+    def test_chip_mode_empty_state_demo_blocked_reasons_and_banner(self):
+        import os
+        import subprocess
+        from types import SimpleNamespace
+        from prism_runtime.dashboard import _format_banner, _resolve_mode_and_report
+        from prism_runtime.progress import default_progress_path
+        with TemporaryDirectory() as td:
+            root = Path(td) / 'ble-chip'
+            root.mkdir()
+            subprocess.run(['git', '-C', str(root), 'init', '-q', '-b', 'main'], check=True)
+            (root / 'prism.json').write_text(json.dumps({
+                'schema': 'prism.project/v1',
+                'mode': 'chip',
+                'ci_sha': 'a' * 40,
+                'models': {
+                    'prism-architect': 'google-ai-ultra/gemini-4-carbon:high',
+                    'prism-builder': 'google-ai-ultra/gemini-4-neon:medium',
+                    'prism-reviewer': 'openai-codex/gpt-6.3-astra:high',
+                },
+            }), encoding='utf-8')
+            (root / 'governance').mkdir()
+            (root / 'governance/contract.json').write_text(json.dumps({'chip_name': 'ttihp27a-ble-beacon'}), encoding='utf-8')
+            (root / 'governance/plan.json').write_text(json.dumps({
+                'dag': {'work_nodes': ['W_rf_core', 'W_pll', 'W_pa', 'W_dig', 'W_pmu']},
+            }), encoding='utf-8')
+            old_state = os.environ.get('PRISM_STATE_DIR')
+            os.environ['PRISM_STATE_DIR'] = str(Path(td) / 'state')
+            try:
+                mode, report, demo, meta = _resolve_mode_and_report(
+                    SimpleNamespace(mode=None, root=root, report=None, demo=False)
+                )
+                self.assertEqual(mode, 'chip')
+                self.assertFalse(demo)
+                self.assertEqual(report, default_progress_path(root))
+                self.assertEqual(meta['project'], 'ttihp27a-ble-beacon')
+                self.assertEqual(len(meta['work_nodes']), 5)
+
+                # Empty state never shows DAC fallback allocations!
+                mon = Monitor(mode, report, demo=False, project_meta=meta)
+                st = mon.state()
+                self.assertEqual(st['mode'], 'chip')
+                self.assertEqual(st['source'], 'empty')
+                self.assertEqual(st['charts'], [])
+                self.assertEqual(st['project'], 'ttihp27a-ble-beacon')
+                self.assertEqual(st['work_nodes'], ['W_rf_core', 'W_pll', 'W_pa', 'W_dig', 'W_pmu'])
+
+                # Explicit --demo shows reference allocations
+                demo_mon = Monitor('undine', demo=True)
+                self.assertEqual(demo_mon.state()['basis'], 'reference')
+                self.assertTrue(len(demo_mon.state()['charts']) > 0)
+
+                # Friendly banner includes chip name, URL, warning, WSL note, and Ctrl+C
+                banner = _format_banner('http://127.0.0.1:44245/#token', st, demo=False)
+                self.assertIn('ttihp27a-ble-beacon', banner)
+                self.assertIn('http://127.0.0.1:44245/#token', banner)
+                self.assertIn('共有しないでください', banner)
+                self.assertIn('WSL', banner)
+                self.assertIn('Ctrl+C', banner)
+
+                # Blocked reasons project cleanly with AI/Human owner and DAG node jump target
+                prog = {
+                    'schema': 'prism.chip-progress/v1',
+                    'domain': 'chip',
+                    'can_promote': False,
+                    'can_tapeout': False,
+                    'project': 'ttihp27a-ble-beacon',
+                    'profile': 'prism.chip-dag-status/v1',
+                    'commit_sha': 'a' * 40,
+                    'work_nodes': ['W_rf_core', 'W_dig'],
+                    'states': {'skeleton': 'Fail', 'hg1': 'pre_hg1', 'freeze': 'unfrozen', 'budget': 'Fail'},
+                    'basis': 'allocation',
+                    'charts': [],
+                    'blocked_reasons': [{
+                        'code': 'RESERVE_BELOW_THRESHOLD',
+                        'target': 'area_um2',
+                        'node': 'budget',
+                        'actual': '面積 1.5%',
+                        'threshold': '基準 15.0%',
+                        'next_action': 'reserve_policy に理由を書く',
+                        'owner': 'human',
+                    }],
+                    'pre_hg1_summary': {
+                        'interview_clarity_pct': None,
+                        'interview_clarity_permille': None,
+                        'interview_skipped': False,
+                        'feasibility_verdict': 'FEASIBLE',
+                        'ralplan_status': 'MECHANICAL_BLOCKED',
+                        'ralplan_iteration': 0,
+                        'ralplan_max_iterations': 5,
+                        'skeleton_status': 'FAIL',
+                        'options_compared': 2,
+                        'pre_mortem_bound': 0,
+                        'pre_mortem_total': 0,
+                        'min_reserve_pct': 1,
+                        'min_reserve_permille': 15,
+                        'required_reserve_permille': 150,
+                        'freeze_allowed': False,
+                    },
+                }
+                view = project('chip', prog)
+                self.assertEqual(view['mode'], 'chip')
+                self.assertEqual(view['blocked_reasons'][0]['owner'], 'human')
+                self.assertIsNone(view['pre_hg1_summary']['interview_clarity_permille'])
+                self.assertEqual(view['pre_hg1_summary']['min_reserve_permille'], 15)
+            finally:
+                if old_state is None:
+                    os.environ.pop('PRISM_STATE_DIR', None)
+                else:
+                    os.environ['PRISM_STATE_DIR'] = old_state

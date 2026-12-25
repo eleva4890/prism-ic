@@ -21,6 +21,11 @@ def git(root, *args, data=None, utc=False):
                           stdin=subprocess.DEVNULL if data is None else None)
     if proc.returncode:
         action = args[0] if args[0] != '-c' else args[2]
+        if b'dubious ownership' in proc.stderr:
+            raise ValueError(
+                'Git snapshot check failed: dubious ownership '
+                '(checkout is owned by another UID; mount a worker-owned checkout read-only)'
+            )
         raise ValueError(f'Git snapshot check failed: {action} (exit {proc.returncode})')
     return proc.stdout
 

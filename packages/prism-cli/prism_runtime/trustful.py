@@ -114,6 +114,32 @@ def run(args):
             prompt_fn = _prompt
         return confirmation.revoke(root, args.repo_id, method=personal.TRUSTFUL, prompt=prompt_fn, authenticate=sign)
 
+    if getattr(args, 'mode', 'undine') == 'chip' and getattr(args, 'decision', None) is not None:
+        l1_rep = getattr(args, 'l1_report', None)
+        rp_path = getattr(args, 'ralplan', None)
+        hm_path = getattr(args, 'hg1_manifest', None)
+        if l1_rep is None or rp_path is None or hm_path is None:
+            raise ValueError('chip HG1 approval requires --l1-report, --ralplan, and --hg1-manifest')
+        confirm_subject = getattr(args, 'confirm_subject', None)
+        if confirm_subject is not None:
+            expected_sha = hex_digest(confirm_subject, 'confirm subject')
+
+            def chip_prompt(card):
+                if card['subject_sha256'] != expected_sha:
+                    raise ValueError('HG1 subject_sha256 mismatch')
+                return {'confirm': True, 'feedback': _feedback_args(args, required=args.decision == 'Reject')}
+
+            v1_prompt = chip_prompt
+        else:
+            v1_prompt = _prompt
+        return confirmation.confirm_v1_trustful(
+            root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha, l1_rep, args.decision,
+            ralplan_path=rp_path, hg1_manifest_path=hm_path,
+            intent_path=getattr(args, 'intent', None),
+            skip_interview=bool(getattr(args, 'skip_interview', False)),
+            prompt=v1_prompt, authenticate=sign,
+        )
+
     if getattr(args, 'decision', None) is not None:
         if not getattr(args, 'confirm_subject', None):
             raise ValueError('--decision requires --confirm-subject <subject_sha256>')

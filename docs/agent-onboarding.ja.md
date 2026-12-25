@@ -28,14 +28,14 @@ PRISM 本体は **チップ・PDK 非依存** のガバナンスエンジンで�
 ## 2 つの始め方
 
 1. **まずはローカル体験（Pi・PDK・モデル認証すべて不要）**
-   - 最小デモと DAG ダッシュボードで PRISM の判定フローを確認する：
+   - 最小デモと DAG ダッシュボード（`--demo` 明示）で PRISM の判定フローを確認する：
 
 ```bash
 (cd packages/prism-cli && uv run --locked python -m examples.atomic.demo)
 ```
 
 ```bash
-(cd packages/prism-cli && uv run --locked prism dashboard --mode undine)
+(cd packages/prism-cli && uv run --locked prism dashboard --mode undine --demo)
 ```
 
 2. **新規チッププロジェクトの立ち上げ（ホストエージェントと対話しながら）**
@@ -43,7 +43,7 @@ PRISM 本体は **チップ・PDK 非依存** のガバナンスエンジンで�
 
 ## Step 1: 環境と認証済みモデルの確認（推論ゼロ・読取専用）
 
-ホストエージェントはまずツールと Pi の認証済みモデル一覧を確認する：
+ホストエージェントはまずツールと Pi の認証済みモデル一覧を確認する。**重要（V-02）**: 専用環境（`PRISM` WSL の `prism-worker` など）で Pi を起動する場合は、手元ユーザーではなく **実際に Pi を起動するユーザー・環境** で `pi --offline --list-models` と `doctor --strict` を実行する（認証はユーザーごとに別）：
 
 ```bash
 uname -s
@@ -92,25 +92,29 @@ pi --offline --list-models
 
 **推奨の汎用テンプレート経路（`prism-chip-template`、`mode: "chip"`）**：
 1. `https://github.com/eleva4890/prism-chip-template-public.git` を `$CHIP` に clone する。
-2. `prism.json` に `pi --offline --list-models` から選んだ異ベンダー `models` と、40 桁固定の `PRISM_CI_SHA` を記入する。
+2. `prism.json` に起動ユーザー環境の `pi --offline --list-models` から選んだ異ベンダー `models` と、40 桁固定の `PRISM_CI_SHA` を記入する。
 3. `"$PRISM_CLI" sync --root "$CHIP"` を実行し、`.pi/pi-extensible-workflows/settings.json`（`modelAliases`）・5 本の `workflows/*.js`・SHA 固定版 `.github/workflows/prism-ci.yml` を生成する。
-4. `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode chip --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` を確認して初回コミットする。
+4. `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode chip --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` を **実際に Pi を起動するユーザー** で確認して初回コミットする（専用環境への固定版配置には管理者スクリプト `tools/worker/provision-release.sh` を使用）。
 
 **同梱 `mock` / `undine` を新規初期化する場合**のみ、[Bootstrap](../BOOTSTRAP.ja.md) の §2〜6 に従って `prism init` → `prism sync --check` → `prism doctor --strict` → 初回コミット（`bootstrap/prism-v031`）を実行する。
 
-初期化後、進捗を視覚的に追うにはローカル専用のダッシュボードを起動する：
+初期化後、進捗を視覚的に追うにはローカル専用のダッシュボードを 1 コマンドで起動する（`--mode` は `prism.json` から自動判別）：
 
 ```bash
-"$PRISM_CLI" dashboard --mode "$PRISM_MODE"
+"$PRISM_CLI" dashboard --root "$CHIP"
 ```
 
-## Step 4: Pi へのハンドオフ
+## Step 4: Pi へのハンドオフと統一 Pre-HG1 フロー
 
 初回コミットが `doctor --strict` を通ったら、ホストエージェントはチップリポジトリの操作を終え、[Pi 拡張](../packages/pi-extension/README.ja.md) の起動手順を利用者に渡す：
 
-- [Worker 隔離](worker-isolation.ja.md) に沿って環境変数（`PRISM_ENGINE_SHA`、`PRISM_CI_SHA`、`PRISM_MODE`、`PRISM_CLI`、`PRISM_WORKER_IMAGE`）を設定し、`bash "$ENGINE/packages/pi-extension/start.sh"` で Pi を起動。
-- Pi 内で `/prism-status`（5 ワークフロー登録確認）と `/prism-dashboard` を確認し、汎用 Pre-HG1 は `workflows/pre-hg1.js`（`{"intent_path":"/abs/path/outside-chip/intent.json"}`、中間ファイルはチップ外に置く）、または `workflows/phase0-skeleton.js`（`{"epoch":1}`）から開始する。
-- **承認モードの選び方**：YubiKey なしでローカル HG1 を進める場合は [trustful モード](trustful-hg1.ja.md)（Gatekeeper の専用ソフトウェア鍵）が手軽。高保証な HG1 および HG2 には [Strict（YubiKey）](yubikey-hg1.ja.md) を使う。
+- [Worker 隔離](worker-isolation.ja.md) に沿って環境変数（`PRISM_ENGINE_SHA`、`PRISM_CI_SHA`、`PRISM_MODE`、`PRISM_CLI`、`PRISM_WORKER_IMAGE`、`PRISM_STATE_DIR`）を設定し、`bash "$ENGINE/packages/pi-extension/start.sh"` で Pi を起動。
+- Pi 起動直後にチップ名と `/prism-dashboard`・`workflows/pre-hg1.js` の案内が表示される。`/prism-dashboard` でライブ画面を開き、`/prism-status` で 5 ワークフロー登録を確認する。
+- **統一 Pre-HG1 入口（`prism-interview` は任意、`prism-ralplan` は HG1 必須）**：
+  1. （任意）曖昧な要求を整理したい場合は `prism-interview` でチップ外の `intent.json` を作成し、`prism interview-check --intent <path> --root . --json` で確認する。省略する場合は `governance/` に必須 4 項目（PDK・タイル／面積境界・`must` 仕様・計算予算上限）を記入してコミットする。
+  2. 初期の `governance/*` と `verify/*`（未実装 Work 用の対照フィクスチャ `verify/fixtures/<Work>/{good,bad}/` またはチェック別 `verify/fixtures/<Work>/checks/<check>/{good,bad}/` を含む）をコミットする。
+  3. Pi で `workflows/pre-hg1.js` を実行する（`intent.json` あり: `{"intent_path":"/abs/path/outside-chip/intent.json"}`、インタビュー省略: `{"skip_interview":true}`）。`MECHANICAL_BLOCKED` で止まった場合は表示される `blocked_reasons`（および `/prism-dashboard` 最上部パネル）の指示どおりに `governance/` や `verify/` を修正・コミットして再実行する。
+  4. 合意完了（`READY_FOR_HG1_DOSSIER`）後、`prism hg1-dossier` で `hg1_manifest.json` とレビュー資料を生成し、**承認モード**（ローカル端末鍵 [trustful モード](trustful-hg1.ja.md) またはハードウェア [Strict（YubiKey）](yubikey-hg1.ja.md)）で **`ralplan.json` と `hg1_manifest.json` を束縛して** HG1 を署名・凍結する。
 
 ## モデル変更・旧テンプレートからの移行
 

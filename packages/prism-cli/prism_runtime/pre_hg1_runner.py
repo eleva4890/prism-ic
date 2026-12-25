@@ -23,12 +23,16 @@ from prism_core.chip_dag import parallel_work_waves
 from prism_core.dag import compile_dag
 from prism_core.graph_compiler import compile_execution_graph
 from prism_core.plan import PLAN_PATH
-from prism_core.pre_hg1 import resolve_reserve_policy, validate_feasibility_study
+from prism_core.pre_hg1 import (
+    resolve_reserve_policy,
+    synthesize_skipped_intent,
+    validate_feasibility_study,
+)
 from prism_core.work_contract import evaluate_work_gate, validate_l1_measurement, validate_oracle_path
 
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities, publish
 from .git_snapshot import Revision, git, require_external
-from .progress import ProgressEmitter, emit_hg1_dossier_progress
+from .progress import ProgressEmitter, emit_hg1_dossier_progress, resolve_default_progress_path
 from .oracle_runner import (
     FIXTURES_PREFIX,
     GOVERNANCE_PREFIX,
@@ -161,17 +165,19 @@ def _map_fixture_overlay(
     work_id: str,
     variant: str,
     write_scope: list[str],
+    *,
+    prefix: str | None = None,
 ) -> dict[str, bytes]:
-    """Map frozen `verify/fixtures/<WorkID>/{good,bad}/*` strictly onto the Work's `write_scope`."""
-    prefix = f'{FIXTURES_PREFIX}{work_id}/{variant}/'
+    """Map frozen `verify/fixtures/<WorkID>/{good,bad}/*` (or per-check) strictly onto `write_scope`."""
+    eff_prefix = prefix if prefix is not None else f'{FIXTURES_PREFIX}{work_id}/{variant}/'
     scope_set = set(write_scope)
     parents = {str(Path(p).parent).replace('\\', '/') for p in write_scope}
     common_dir = next(iter(parents)) if len(parents) == 1 else f'workspace/cells/{work_id}'
     overlay: dict[str, bytes] = {}
     for rel, content in sorted(files.items()):
-        if not rel.startswith(prefix):
+        if not rel.startswith(eff_prefix):
             continue
-        sub = rel[len(prefix):]
+        sub = rel[len(eff_prefix):]
         if not sub or sub.endswith('/'):
             continue
         if sub in scope_set:
@@ -200,6 +206,11 @@ def probe_work_oracle_controls(
 ) -> dict[str, Any]:
     """Verify every Work oracle discriminates frozen positive (`good/`) vs negative (`bad/`) fixtures.
 
+    Supports both whole-Work controls (`verify/fixtures/<WorkID>/{good,bad}/`) and per-check
+    controls (`verify/fixtures/<WorkID>/checks/<check_id>/{good,bad}/`) so analog/mixed-signal
+    Works can verify schematic and layout checks independently before HG1 without needing a
+    completed layout up front.
+
     Uses the exact same environment, temp-dir prefix, and fixture-excluded scratch tree as
     production `run_work_oracle` so no oracle can detect whether it is running a control fixture.
     Executes controls in parallel up to `max_workers`.
@@ -217,27 +228,92 @@ def probe_work_oracle_controls(
 
     good_overlays: dict[str, dict[str, bytes]] = {}
     bad_overlays: dict[str, dict[str, bytes]] = {}
+    check_overlays: dict[str, dict[str, tuple[dict[str, bytes], dict[str, bytes]]]] = {}
     results: dict[str, dict[str, Any]] = {}
     failures: set[str] = set()
 
     for wid in work_ids:
         scope = list(plan['subagent_tasks'][wid]['write_scope'])
-        try:
-            good_overlays[wid] = _map_fixture_overlay(files, wid, 'good', scope)
-            bad_overlays[wid] = _map_fixture_overlay(files, wid, 'bad', scope)
-        except ValueError as exc:
-            results[wid] = {'good': 'Error', 'bad': 'Error', 'detail': str(exc)}
-            failures.add(wid)
-            continue
-        if not good_overlays[wid] or not bad_overlays[wid]:
+        whole_prefix_g = f'{FIXTURES_PREFIX}{wid}/good/'
+        whole_prefix_b = f'{FIXTURES_PREFIX}{wid}/bad/'
+        checks_prefix = f'{FIXTURES_PREFIX}{wid}/checks/'
+        has_whole = any(k.startswith((whole_prefix_g, whole_prefix_b)) for k in files)
+        has_checks = any(k.startswith(checks_prefix) for k in files)
+
+        if has_whole:
+            try:
+                good_overlays[wid] = _map_fixture_overlay(files, wid, 'good', scope)
+                bad_overlays[wid] = _map_fixture_overlay(files, wid, 'bad', scope)
+            except ValueError as exc:
+                results[wid] = {'mode': 'whole_work', 'good': 'Error', 'bad': 'Error', 'detail': str(exc)}
+                failures.add(wid)
+                continue
+            if not good_overlays[wid] or not bad_overlays[wid]:
+                results[wid] = {
+                    'mode': 'whole_work',
+                    'good': 'Missing' if not good_overlays[wid] else 'Present',
+                    'bad': 'Missing' if not bad_overlays[wid] else 'Present',
+                    'detail': f'missing frozen verify/fixtures/{wid}/good or bad files',
+                }
+                failures.add(wid)
+        elif has_checks:
+            req_checks = list(plan['atomic_gates'][wid].get('required_checks') or [])
+            if not req_checks:
+                results[wid] = {
+                    'mode': 'per_check',
+                    'good': 'Error',
+                    'bad': 'Error',
+                    'detail': f'{wid} has no required_checks declared for per-check fixtures',
+                }
+                failures.add(wid)
+                continue
+            per_chk: dict[str, tuple[dict[str, bytes], dict[str, bytes]]] = {}
+            missing_chks: list[str] = []
+            merged_good: dict[str, bytes] = {}
+            err_detail = ''
+            for chk in req_checks:
+                try:
+                    g_ov = _map_fixture_overlay(
+                        files, wid, 'good', scope, prefix=f'{checks_prefix}{chk}/good/',
+                    )
+                    b_ov = _map_fixture_overlay(
+                        files, wid, 'bad', scope, prefix=f'{checks_prefix}{chk}/bad/',
+                    )
+                except ValueError as exc:
+                    err_detail = str(exc)
+                    break
+                if not g_ov or not b_ov:
+                    missing_chks.append(chk)
+                else:
+                    per_chk[chk] = (g_ov, b_ov)
+                    merged_good.update(g_ov)
+            if err_detail:
+                results[wid] = {'mode': 'per_check', 'good': 'Error', 'bad': 'Error', 'detail': err_detail}
+                failures.add(wid)
+                continue
+            if missing_chks:
+                results[wid] = {
+                    'mode': 'per_check',
+                    'good': 'Missing',
+                    'bad': 'Missing',
+                    'checks': {c: {'good': 'Missing', 'bad': 'Missing'} for c in missing_chks},
+                    'detail': f'missing frozen verify/fixtures/{wid}/checks/<check>/{{good,bad}} for: {", ".join(missing_chks)}',
+                }
+                failures.add(wid)
+                continue
+            check_overlays[wid] = per_chk
+            good_overlays[wid] = merged_good
+        else:
             results[wid] = {
-                'good': 'Missing' if not good_overlays[wid] else 'Present',
-                'bad': 'Missing' if not bad_overlays[wid] else 'Present',
-                'detail': f'missing frozen verify/fixtures/{wid}/good or bad files',
+                'mode': 'whole_work',
+                'good': 'Missing',
+                'bad': 'Missing',
+                'detail': f'missing frozen verify/fixtures/{wid}/{{good,bad}} or checks/<check>/{{good,bad}} files',
             }
             failures.add(wid)
 
-    jobs: list[tuple[str, str, str, dict[str, bytes], dict[str, bytes], str]] = []
+    # Job tuple: (wid, check_id_or_None, variant, oracle_cmd, up_good, own_ov, expected_res)
+    jobs: list[tuple[str, str | None, str, str, dict[str, bytes], dict[str, bytes], str]] = []
     for wid in work_ids:
         if wid in failures:
             continue
@@ -251,12 +327,26 @@ def probe_work_oracle_controls(
         up_good: dict[str, bytes] = {}
         for up in up_works:
             up_good.update(good_overlays.get(up, {}))
-        results[wid] = {'good': 'Unrun', 'bad': 'Unrun', 'detail': ''}
-        jobs.append((wid, 'good', oracle_cmd, up_good, good_overlays[wid], 'Pass'))
-        jobs.append((wid, 'bad', oracle_cmd, up_good, bad_overlays[wid], 'Fail'))
+        if wid in check_overlays:
+            results[wid] = {
+                'mode': 'per_check',
+                'good': 'Pass',
+                'bad': 'Fail',
+                'checks': {chk: {'good': 'Unrun', 'bad': 'Unrun'} for chk in check_overlays[wid]},
+                'detail': '',
+            }
+            for chk, (g_ov, b_ov) in check_overlays[wid].items():
+                jobs.append((wid, chk, 'good', oracle_cmd, up_good, g_ov, 'Pass'))
+                jobs.append((wid, chk, 'bad', oracle_cmd, up_good, b_ov, 'Fail'))
+        else:
+            results[wid] = {'mode': 'whole_work', 'good': 'Unrun', 'bad': 'Unrun', 'detail': ''}
+            jobs.append((wid, None, 'good', oracle_cmd, up_good, good_overlays[wid], 'Pass'))
+            jobs.append((wid, None, 'bad', oracle_cmd, up_good, bad_overlays[wid], 'Fail'))
 
-    def _run_one(job: tuple[str, str, str, dict[str, bytes], dict[str, bytes], str]) -> tuple[str, str, str, bool, str]:
-        wid, variant, oracle_cmd, up_good, own_ov, expected_res = job
+    def _run_one(
+        job: tuple[str, str | None, str, str, dict[str, bytes], dict[str, bytes], str],
+    ) -> tuple[str, str | None, str, str, bool, str]:
+        wid, check_id, variant, oracle_cmd, up_good, own_ov, expected_res = job
         try:
             # Identical directory prefix, env vars, and fixture-free scratch tree as production!
             with TemporaryDirectory(prefix=f'prism-work-{wid}-', dir='/tmp') as td:
@@ -278,26 +368,49 @@ def probe_work_oracle_controls(
             gate = evaluate_work_gate(plan, budget, meas)
             if gate['work'] != wid:
                 raise ValueError(f'oracle returned measurement for wrong work_id: {gate["work"]}')
+            if check_id is not None:
+                chk_val = str((meas.get('checks') or {}).get(check_id, 'Missing'))
+                ok_chk = (chk_val == 'Pass') if expected_res == 'Pass' else (chk_val != 'Pass')
+                if not ok_chk:
+                    return (
+                        wid,
+                        check_id,
+                        variant,
+                        chk_val,
+                        False,
+                        f'check {check_id} {variant} fixture expected {expected_res}, got {chk_val}',
+                    )
+                return wid, check_id, variant, chk_val, True, ''
             if gate['result'] != expected_res:
                 return (
                     wid,
+                    None,
                     variant,
                     gate['result'],
                     False,
                     f'{variant} fixture expected {expected_res}, got {gate["result"]} ({", ".join(gate["reasons"])})',
                 )
-            return wid, variant, gate['result'], True, ''
+            return wid, None, variant, gate['result'], True, ''
         except (ValueError, TimeoutExpired) as exc:
-            return wid, variant, 'Error', False, f'{variant} fixture error: {exc}'
+            lbl = f'check {check_id} {variant}' if check_id else variant
+            return wid, check_id, variant, 'Error', False, f'{lbl} fixture error: {exc}'
 
     if jobs:
         with ThreadPoolExecutor(max_workers=max(1, min(8, int(max_workers)))) as pool:
-            for wid, variant, outcome, ok_var, detail in pool.map(_run_one, jobs):
-                results[wid][variant] = outcome
-                if not ok_var:
-                    failures.add(wid)
-                    prev = results[wid]['detail']
-                    results[wid]['detail'] = f'{prev}; {detail}'.lstrip('; ')
+            for wid, check_id, variant, outcome, ok_var, detail in pool.map(_run_one, jobs):
+                if check_id is not None:
+                    results[wid]['checks'][check_id][variant] = outcome
+                    if not ok_var:
+                        results[wid][variant] = 'Error' if outcome == 'Error' else ('Fail' if variant == 'good' else 'Pass')
+                        failures.add(wid)
+                        prev = results[wid]['detail']
+                        results[wid]['detail'] = f'{prev}; {detail}'.lstrip('; ')
+                else:
+                    results[wid][variant] = outcome
+                    if not ok_var:
+                        failures.add(wid)
+                        prev = results[wid]['detail']
+                        results[wid]['detail'] = f'{prev}; {detail}'.lstrip('; ')
 
     return {
         'present': True,
@@ -362,6 +475,122 @@ def run_feasibility_oracle(
     return out
 
 
+def _fmt_pm(permille: int) -> str:
+    sign = '-' if permille < 0 else ''
+    av = abs(permille)
+    return f'{sign}{av // 10}.{av % 10}%'
+
+
+def build_pre_hg1_blocked_reasons(
+    *,
+    feas_eval: dict[str, Any],
+    feas_report: dict[str, Any],
+    l1_blockers: list[str] | None = None,
+    controls: dict[str, Any] | None = None,
+    failed_works: list[str] | None = None,
+    budget_verdict: str = 'Pending',
+    budget_reasons: list[str] | None = None,
+    budget_node: dict[str, Any] | None = None,
+    budget_doc: dict[str, Any] | None = None,
+    tamper_ok: bool = True,
+) -> list[dict[str, str]]:
+    """Build canonical structured `blocked_reasons` shared identically by Pi CLI and Dashboard."""
+    reasons: list[dict[str, str]] = []
+    if not feas_eval.get('feasible'):
+        cx = feas_report.get('counterexample') or {}
+        reasons.append({
+            'code': 'FEASIBILITY_INFEASIBLE',
+            'target': 'Feasibility',
+            'node': 'skeleton',
+            'actual': str(cx.get('measured_vs_limit') or cx.get('summary') or 'INFEASIBLE')[:120],
+            'threshold': '物理成立（FEASIBLE）',
+            'next_action': '要求仕様・面積枠・電力枠を再交渉してください',
+            'owner': 'human',
+        })
+    res_viol = list(feas_eval.get('reserve_violations') or [])
+    if res_viol:
+        parts = [f'{rv["axis"]} {_fmt_pm(int(rv["reserve_permille"]))}' for rv in res_viol]
+        req_txt = ', '.join(sorted({_fmt_pm(int(rv['required_permille'])) for rv in res_viol}))
+        reasons.append({
+            'code': 'RESERVE_BELOW_THRESHOLD',
+            'target': ', '.join(rv['axis'] for rv in res_viol)[:64],
+            'node': 'budget',
+            'actual': '、'.join(parts)[:120],
+            'threshold': f'基準 {req_txt}',
+            'next_action': '配分を直すか、governance/budget.yaml の reserve_policy に理由と固定構造物を書く',
+            'owner': 'human',
+        })
+    if budget_verdict == 'Fail':
+        totals = (budget_doc.get('total') if isinstance(budget_doc, dict) else {}) or {}
+        allocs = ((budget_node or {}).get('allocated') if isinstance(budget_node, dict) else {}) or {}
+        over_parts: list[str] = []
+        for br in (budget_reasons or []):
+            if br.startswith('allocation_over:'):
+                ax = br.split(':', 1)[1]
+                used = (allocs.get(ax) or {}).get('used_ceil')
+                cap = totals.get(ax)
+                if used is not None and cap is not None:
+                    over_parts.append(f'{ax}: {used:,} / {cap:,}')
+                else:
+                    over_parts.append(ax)
+        reasons.append({
+            'code': 'BUDGET_ALLOCATION_OVER',
+            'target': 'A_budget_check',
+            'node': 'budget',
+            'actual': (', '.join(over_parts) or ', '.join(budget_reasons or ['Fail']))[:120],
+            'threshold': '配分合計 <= 全体上限',
+            'next_action': 'governance/budget.yaml の allocations 合計と reserve を上限以内に収める',
+            'owner': 'human',
+        })
+    if l1_blockers:
+        reasons.append({
+            'code': 'L1_SKELETON_FAILED',
+            'target': 'G1_walking_skeleton',
+            'node': 'skeleton',
+            'actual': ', '.join(l1_blockers[:3])[:120],
+            'threshold': 'blockers = 0',
+            'next_action': 'verify/run_l1.py（および任意の verify/fixtures/L1/{good,bad}）を修正して L1 を通過させる',
+            'owner': 'ai',
+        })
+    fw = list(failed_works or [])
+    if fw:
+        ctrl_present = bool(controls and controls.get('present'))
+        head_w = fw[0]
+        extra_cnt = len(fw) - 1
+        target_lbl = f'{head_w} ほか {extra_cnt} 件' if extra_cnt > 0 else head_w
+        if not ctrl_present:
+            reasons.append({
+                'code': 'WORK_UNIMPLEMENTED_OR_FAILED',
+                'target': target_lbl[:64],
+                'node': f'work:{head_w}',
+                'actual': f'不合格 Work {len(fw)} 件（対照見本なし）',
+                'threshold': '全 Work 合格、または good/bad 見本合格',
+                'next_action': 'verify/fixtures/<Work>/{good,bad}（または checks/<check>/{good,bad}）に見本を置く',
+                'owner': 'ai',
+            })
+        else:
+            reasons.append({
+                'code': 'WORK_CONTROLS_FAILED',
+                'target': target_lbl[:64],
+                'node': f'work:{head_w}',
+                'actual': f'対照見本失敗 {len(fw)} 件',
+                'threshold': '全 Work の good=Pass / bad=Fail',
+                'next_action': 'verify/fixtures/<Work>/{good,bad}（または checks/<check>/{good,bad}）と verify/run_work.py を修正する',
+                'owner': 'ai',
+            })
+    if not tamper_ok:
+        reasons.append({
+            'code': 'WRITE_SCOPE_LOCK_FAILED',
+            'target': 'verify/',
+            'node': 'freeze',
+            'actual': '改ざん検知失敗',
+            'threshold': '1 バイト改変を拒否',
+            'next_action': 'governance/plan.json の write_scope が verify/ を含まないことを確認する',
+            'owner': 'ai',
+        })
+    return reasons
+
+
 def run_ralplan_evidence_pass(
     root: Path | str,
     revision: str | None = None,
@@ -382,8 +611,9 @@ def run_ralplan_evidence_pass(
     snap_sha = compute_pre_hg1_snapshot_sha256(files)
     oracle_sha = oracle_tree_digest(files)
 
+    eff_progress = progress_out if progress_out is not None else resolve_default_progress_path(root_path)
     emitter: ProgressEmitter | None = None
-    if progress_out is not None:
+    if eff_progress is not None:
         contract_doc = parse_json(files['governance/contract.json']) if 'governance/contract.json' in files else None
         p_name = (
             str(contract_doc.get('chip_name') or contract_doc.get('project') or '')[:120]
@@ -393,7 +623,7 @@ def run_ralplan_evidence_pass(
         bud_tmp = parse_quantities(files['governance/budget.yaml']) if 'governance/budget.yaml' in files else None
         w_tmp = list(((plan_tmp.get('dag') or {}).get('work_nodes') or ['W_core']))
         emitter = ProgressEmitter(
-            progress_out,
+            eff_progress,
             chip_root=root_path,
             project_name=p_name,
             profile='prism.chip-dag-status/v1',
@@ -408,7 +638,7 @@ def run_ralplan_evidence_pass(
             outcome='RUNNING',
             summary=f'Running {feasibility_cmd} in read-only /tmp sandbox',
             skeleton_status='Pending',
-            hg1_state='observed',
+            hg1_state='pre_hg1',
         )
 
     feas = run_feasibility_oracle(
@@ -423,26 +653,42 @@ def run_ralplan_evidence_pass(
         'report_sha256': feas['report_sha256'],
         'report': feas['report'],
     }
+    iv_ctx = emitter.interview_context() if emitter is not None else {}
+    iv_pm = iv_ctx.get('clarity_permille') if isinstance(iv_ctx.get('clarity_permille'), int) else None
+    iv_skip = bool(iv_ctx.get('interview_skipped'))
+    iv_sb = str(iv_ctx.get('scored_by') or '')
+    min_raw_pm = feas['evaluation'].get('min_raw_reserve_permille', feas['evaluation'].get('min_axis_reserve_permille'))
+    req_pm = int(feas.get('min_reserve_permille', 150))
 
     if not feas['evaluation']['feasible']:
+        infeas_reasons = build_pre_hg1_blocked_reasons(
+            feas_eval=feas['evaluation'],
+            feas_report=feas['report'],
+        )
         if emitter is not None:
             emitter.update_pre_hg1_stage(
                 stage_action='Feasibility Study',
                 outcome='INFEASIBLE',
                 summary='Physical feasibility failed; halted before Walking Skeleton',
-                skeleton_status='Unverified',
+                skeleton_status='Fail',
                 hg1_state='EXPLORATION_BLOCKED',
+                blocked_reasons=infeas_reasons,
                 pre_hg1_summary={
-                    'interview_clarity_pct': 0,
+                    'interview_clarity_pct': (iv_pm // 10) if iv_pm is not None else None,
+                    'interview_clarity_permille': iv_pm,
+                    'interview_skipped': iv_skip,
+                    'interview_scored_by': iv_sb,
                     'feasibility_verdict': 'INFEASIBLE',
                     'ralplan_status': 'ESCALATED_INFEASIBLE',
-                    'ralplan_iteration': 1,
+                    'ralplan_iteration': 0,
                     'ralplan_max_iterations': 5,
                     'skeleton_status': 'SKIPPED',
                     'options_compared': len(feas['report'].get('options_evaluated') or []),
                     'pre_mortem_bound': 0,
                     'pre_mortem_total': 0,
-                    'min_reserve_pct': 0,
+                    'min_reserve_pct': (int(min_raw_pm) // 10) if type(min_raw_pm) is int else None,
+                    'min_reserve_permille': int(min_raw_pm) if type(min_raw_pm) is int else None,
+                    'required_reserve_permille': req_pm,
                     'freeze_allowed': False,
                 },
             )
@@ -465,7 +711,9 @@ def run_ralplan_evidence_pass(
             'snapshot_sha256': snap_sha,
             'min_reserve_permille': feas['min_reserve_permille'],
             'reserve_policy': feas['reserve_policy'],
+            'axis_reserves': feas['evaluation']['axis_reserves'],
             'status': 'ESCALATED_INFEASIBLE',
+            'blocked_reasons': infeas_reasons,
             'feasibility_evidence': feas_ev,
             'walking_skeleton_evidence': skel_skipped,
             'waves': [],
@@ -624,6 +872,18 @@ def run_ralplan_evidence_pass(
             skel_ev['unimplemented_work_details'] = unimplemented_work_details
 
     all_ready = feas['evaluation']['reserve_ok'] and l1_ok and dag_ok and tamper_ok
+    blocked_reasons = build_pre_hg1_blocked_reasons(
+        feas_eval=feas['evaluation'],
+        feas_report=feas['report'],
+        l1_blockers=l1_blockers,
+        controls=controls,
+        failed_works=failed_works_ev,
+        budget_verdict=b_verdict,
+        budget_reasons=b_reasons,
+        budget_node=b_node,
+        budget_doc=budget,
+        tamper_ok=tamper_ok,
+    )
     payload = {
         'schema': RALPLAN_EVIDENCE_SCHEMA,
         'commit_sha': commit,
@@ -634,6 +894,7 @@ def run_ralplan_evidence_pass(
         'budget_check_verdict': b_verdict,
         'budget_check_reasons': b_reasons,
         'status': 'EVIDENCE_READY' if all_ready else 'MECHANICAL_BLOCKED',
+        'blocked_reasons': blocked_reasons,
         'feasibility_evidence': feas_ev,
         'walking_skeleton_evidence': skel_ev,
         'waves': waves,
@@ -647,22 +908,42 @@ def run_ralplan_evidence_pass(
         payload['l1_controls'] = l1_ctrl
     canonical(payload)
     if emitter is not None:
+        work_states_map: dict[str, str] = {}
+        for wid in work_ids:
+            if wid in failed_works_ev:
+                work_states_map[wid] = 'ControlsFail' if controls['present'] else 'Fail'
+            elif controls['present'] and controls['passed']:
+                work_states_map[wid] = 'Unimplemented' if wid in unimplemented_works else 'ControlsPass'
+            elif wid in executed_works_ev:
+                work_states_map[wid] = 'DryRunPass'
+            else:
+                work_states_map[wid] = 'Unverified'
         emitter.update_pre_hg1_stage(
             stage_action='Ralplan Evidence Complete',
             outcome='PASS' if all_ready else 'BLOCKED',
-            summary=f'status={payload["status"]}, l1_ok={l1_ok}, dag_ok={dag_ok}, tamper_rejected={tamper_ok}',
+            summary=f'status={payload["status"]}, l1_ok={l1_ok}, dag_ok={dag_ok}, budget={b_verdict}, tamper_rejected={tamper_ok}',
             skeleton_status='DryRunPass' if (l1_ok and dag_ok and tamper_ok) else 'Fail',
+            hg1_state='pre_hg1',
+            budget_status=b_verdict,
+            budget_node=b_node,
+            work_states=work_states_map,
+            blocked_reasons=blocked_reasons,
             pre_hg1_summary={
-                'interview_clarity_pct': 0,
+                'interview_clarity_pct': (iv_pm // 10) if iv_pm is not None else None,
+                'interview_clarity_permille': iv_pm,
+                'interview_skipped': iv_skip,
+                'interview_scored_by': iv_sb,
                 'feasibility_verdict': str(feas['report'].get('verdict') or 'FEASIBLE'),
                 'ralplan_status': payload['status'],
-                'ralplan_iteration': 1,
+                'ralplan_iteration': 0,
                 'ralplan_max_iterations': 5,
                 'skeleton_status': 'PASS' if (l1_ok and dag_ok and tamper_ok) else 'FAIL',
                 'options_compared': len(feas['report'].get('options_evaluated') or []),
                 'pre_mortem_bound': 0,
                 'pre_mortem_total': 0,
-                'min_reserve_pct': max(0, int(feas['evaluation'].get('min_reserve_permille', 0)) // 10),
+                'min_reserve_pct': (int(min_raw_pm) // 10) if type(min_raw_pm) is int else None,
+                'min_reserve_permille': int(min_raw_pm) if type(min_raw_pm) is int else None,
+                'required_reserve_permille': req_pm,
                 'freeze_allowed': False,
             },
         )
@@ -732,7 +1013,7 @@ def _auto_block_diagram_spec(
 def compile_hg1_pdr_bundle(
     *,
     root: Path | str,
-    intent_spec: dict[str, Any],
+    intent_spec: dict[str, Any] | None = None,
     ralplan: dict[str, Any],
     output_dir: Path | None = None,
     revision: str | None = None,
@@ -742,6 +1023,7 @@ def compile_hg1_pdr_bundle(
     extra_visuals: dict[str, str] | None = None,
     max_ambiguity_permille: int = 150,
     min_reserve_permille: int | None = None,
+    skip_interview: bool = False,
     progress_out: Path | None = None,
 ) -> dict[str, Any]:
     """Compile SSOT-verified HG1 PDR Manifest, Evidence Graph, Markdown, SVGs, and standalone HTML."""
@@ -753,6 +1035,18 @@ def compile_hg1_pdr_bundle(
 
     plan = parse_json(files[PLAN_PATH]) if PLAN_PATH in files else None
     budget = parse_quantities(files['governance/budget.yaml']) if 'governance/budget.yaml' in files else None
+    contract = parse_json(files['governance/contract.json']) if 'governance/contract.json' in files else None
+    fp_text = files['governance/floorplan.yaml'].decode('utf-8', errors='replace') if 'governance/floorplan.yaml' in files else ''
+    if intent_spec is None:
+        if not (skip_interview or ralplan.get('interview_skipped') is True):
+            raise ValueError('intent_spec is required unless skip_interview=True')
+        intent_spec = synthesize_skipped_intent(
+            project_name=root_path.name or 'prism-chip',
+            contract=contract,
+            budget=budget,
+            floorplan_text=fp_text,
+            plan=plan,
+        )
     waves: list[list[str]] = []
     nodes_compiled = None
     if 'governance/dag.yaml' in files:
@@ -845,6 +1139,8 @@ def compile_hg1_pdr_bundle(
         'reviewer_model': last_iter['critic_review']['model'],
         'reviewer_verdict': last_iter['critic_review']['verdict'],
         'ralplan_iterations': len(ralplan['iterations']),
+        'interview_skipped': bool(ssot.get('interview_skipped')),
+        'interview_scored_by': ssot.get('interview_scored_by') or {'role': 'unspecified', 'agent': 'unspecified', 'independent': False},
         'approval_authority': 'external_hg1_hardware_or_trustful_ledger',
         'can_promote': False,
         'can_approve_from_file': False,
@@ -876,9 +1172,10 @@ def compile_hg1_pdr_bundle(
         if vis_files:
             publish(out_path / 'visuals', vis_files)
 
-    if progress_out is not None:
+    eff_progress = progress_out if progress_out is not None else resolve_default_progress_path(root_path)
+    if eff_progress is not None:
         emit_hg1_dossier_progress(
-            progress_out,
+            eff_progress,
             chip_root=root_path,
             manifest=manifest,
             ssot=ssot,

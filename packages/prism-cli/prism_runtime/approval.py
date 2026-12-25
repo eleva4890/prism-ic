@@ -49,10 +49,15 @@ def _profile(folder, owner, merge, revision, ci):
 
 def _anchor(repo_id, last, merged):
     subject = last['response']['signed']['subject']
-    return {'schema': 'prism.personal-freeze/v1', 'epoch': 1, 'repository_id': repo_id,
+    hg1_part = subject['hg1']
+    extra = {}
+    for key in ('ralplan_sha256', 'hg1_manifest_sha256'):
+        if key in hg1_part:
+            extra[key] = hex_digest(hg1_part[key], key)
+    return {'schema': 'prism.personal-freeze/v1', 'epoch': int(hg1_part.get('epoch', 1)), 'repository_id': repo_id,
             'subject_sha256': digest(subject), 'decision_sha256': digest(last), 'merged_sha': commit_sha(merged),
-            'contract_sha256': subject['hg1']['contract_sha256'], 'work': subject['work'],
-            'watchlist': subject['watchlist']}
+            'contract_sha256': hg1_part['contract_sha256'], 'work': subject['work'],
+            'watchlist': subject['watchlist'], **extra}
 
 
 def active_freeze(folder, owner, revision, ci, merged, request, head):
@@ -87,6 +92,10 @@ def verify_oracle_freeze(root, repo_id, merged, work_id):
         if not last or not last['checkpoint'] or last['response']['signed']['decision'] != 'Approve':
             raise ValueError('no active Personal HG1 approval')
         vote = last['response']['signed']
+        if vote['subject']['ci'].get('gate') == 'prism.v1-hg1/v1':
+            hg1_part = vote['subject'].get('hg1') or {}
+            hex_digest(hg1_part.get('ralplan_sha256'), 'v1 HG1 ralplan_sha256')
+            hex_digest(hg1_part.get('hg1_manifest_sha256'), 'v1 HG1 hg1_manifest_sha256')
         anchor = _anchor(owner['repo_id'], last, merged)
         stored = read_file(safe_path(folder, f"freeze-{vote['sequence']:08d}.json"))
         hg1.authority(phase, owner, last, anchor, stored=stored, merged=merged, activate=False)
@@ -96,7 +105,7 @@ def verify_oracle_freeze(root, repo_id, merged, work_id):
 
 
 def activate_v1_freeze(root, repo_id, merged):
-    """Activate a v1 Personal HG1 Freeze after a verified Strict YubiKey Approve ballot."""
+    """Activate a v1 Personal HG1 Freeze after a verified Approve ballot bound to ralplan + hg1_manifest."""
     root = root.resolve(strict=True)
     target = commit_sha(merged)
     with personal.locked(root, repo_id) as (folder, owner):
@@ -107,6 +116,9 @@ def activate_v1_freeze(root, repo_id, merged):
         vote = last['response']['signed']
         if vote['subject']['ci']['merge_sha'] != target:
             raise ValueError('signed HG1 commit differs from target commit')
+        hg1_part = vote['subject'].get('hg1') or {}
+        hex_digest(hg1_part.get('ralplan_sha256'), 'v1 HG1 ralplan_sha256')
+        hex_digest(hg1_part.get('hg1_manifest_sha256'), 'v1 HG1 hg1_manifest_sha256')
         anchor = _anchor(repo_id, last, target)
         frozen = safe_path(folder, f"freeze-{vote['sequence']:08d}.json")
         if frozen.exists():

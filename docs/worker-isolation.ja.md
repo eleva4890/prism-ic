@@ -32,7 +32,23 @@ export PRISM_WORKER_IMAGE
 /usr/bin/node packages/pi-extension/worker-check.mjs
 ```
 
-`doctor --strict` はモデル・拡張を診断する。`prism launch` は Mock と Undine の両方でコンテナも実検査する。通常の Docker、未登録ユーザー、未設定のイメージ、危険な権限、異なる Worker、資源制限の不足は起動を拒否する。モデルやホスト実行への代替経路はない。ダッシュボードは同じセッションで観測した状態だけを表示し、候補受領は承認を意味しない。
+`doctor --strict` はモデル・拡張を診断する。`prism launch` は Mock・Undine・Chip のすべてでコンテナも実検査する。通常の Docker、未登録ユーザー、未設定のイメージ、危険な権限、異なる Worker、資源制限の不足は起動を拒否する。モデルやホスト実行への代替経路はない。ダッシュボードは同じセッションで観測した状態だけを表示し、候補受領は承認を意味しない。
+
+### 固定リリースの自動配置・自動再マウント・実 EDA 配置
+
+専用 WSL (`PRISM`) は操作端末が閉じられると数分で自動停止し、手動の `mount --bind` は解除されます。また本体を単純に `root` 所有で置くと `prism-worker` の Git が `dubious ownership` で停止します。管理者は [provision-release.sh](../tools/worker/provision-release.sh) を 1 回実行し、`prism-worker` 所有の `/opt/prism-<tag>/src` を `/opt/prism-<tag>/release` へ読み取り専用 bind mount し、起動時自動再マウント（`--install-boot-mount`）を有効にしてください：
+
+```bash
+sudo bash tools/worker/provision-release.sh \
+  --tag r6 \
+  --engine-sha "$PRISM_ENGINE_SHA" \
+  --ci-sha "$PRISM_CI_SHA" \
+  --worker-image "$PRISM_WORKER_IMAGE" \
+  --install-boot-mount
+```
+
+- **`chip` モードの実 EDA / PDK 配置**: `ralplan-evidence` や `oracle-dag` は Pi と同じ環境で `verify/` を実行するため、ngspice・Magic・KLayout・Yosys・対象 PDK は管理者が固定版を `/opt/eda`・`/opt/pdk` 等へ配置し、`--eda-ro /opt/eda-src:/opt/eda` / `--pdk-ro /opt/pdk-src:/opt/pdk` で読み取り専用マウントして `prism-worker` へ提供します（Controller からの改変を禁止）。
+- **モデル確認の原則**: 認証は `prism-worker` ユーザーごとに独立しているため、`pi --offline --list-models` と `doctor --strict` は必ず専用環境の `prism-worker` で実行してください。
 
 ## 専用 WSL での再検査
 
@@ -86,6 +102,7 @@ Controller は毎回新しい Bash で、`CHIP`、`ENGINE`、`PRISM_CLI` の絶�
 set -eu
 umask 077
 export PI_CODING_AGENT_DIR="$HOME/.pi/agent" npm_config_cache="$HOME/.npm"
+export PRISM_STATE_DIR="${PRISM_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/prism}"
 HOME=$(mktemp -d /var/tmp/prism-pi.XXXXXXXX)
 export HOME
 export PRISM_WORKER_IMAGE="${PRISM_WORKER_IMAGE:?}"

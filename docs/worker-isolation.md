@@ -28,7 +28,23 @@ export PRISM_WORKER_IMAGE
 /usr/bin/node packages/pi-extension/worker-check.mjs
 ```
 
-`prism launch` verifies Rootless Docker and the exact Worker image on both Mock and Undine with no fallback to host execution.
+`prism launch` verifies Rootless Docker and the exact Worker image on Mock, Undine, and Chip modes with no fallback to host execution.
+
+### Automated Release Provisioning, Boot Remount & Read-Only EDA/PDK
+
+Dedicated WSL distros (`PRISM`) automatically stop shortly after all terminals close, which drops manual bind mounts. Placing the engine as plain `root`-owned Git files also triggers Git `dubious ownership` under `prism-worker`. Run [provision-release.sh](../tools/worker/provision-release.sh) as root to place a `prism-worker`-owned checkout at `/opt/prism-<tag>/src`, bind-mount it read-only at `/opt/prism-<tag>/release`, populate pinned Python/npm caches, and install boot-time remounting (`--install-boot-mount`):
+
+```bash
+sudo bash tools/worker/provision-release.sh \
+  --tag r6 \
+  --engine-sha "$PRISM_ENGINE_SHA" \
+  --ci-sha "$PRISM_CI_SHA" \
+  --worker-image "$PRISM_WORKER_IMAGE" \
+  --install-boot-mount
+```
+
+- **Real EDA / PDK for `mode: chip`**: Place pinned ngspice/Magic/KLayout/Yosys/PDK trees under administrator control and expose them read-only via `--eda-ro /opt/eda-src:/opt/eda` and `--pdk-ro /opt/pdk-src:/opt/pdk`.
+- **Model check user**: Always run `pi --offline --list-models` and `doctor --strict` as `prism-worker` in the dedicated environment, since Pi credentials are per-user.
 
 ## Re-verification in Dedicated WSL
 
@@ -64,6 +80,7 @@ With Linux `acl`, `/var/lib/prism-hg1` (`root` 0755), and `cards` (`prism-gate` 
 set -eu
 umask 077
 export PI_CODING_AGENT_DIR="$HOME/.pi/agent" npm_config_cache="$HOME/.npm"
+export PRISM_STATE_DIR="${PRISM_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/prism}"
 HOME=$(mktemp -d /var/tmp/prism-pi.XXXXXXXX)
 export HOME
 export PRISM_WORKER_IMAGE="${PRISM_WORKER_IMAGE:?}"

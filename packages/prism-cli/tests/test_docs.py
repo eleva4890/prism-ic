@@ -115,3 +115,58 @@ class DocumentationTests(unittest.TestCase):
         self.assertIn('--spec', book)
         for model in native_models.values():
             self.assertIn(f'`{model}`', book)
+
+    def test_onboarding_and_dashboard_cli_commands_parse_and_provision_script_valid(self):
+        import shlex
+        # Verify admin provisioning script passes bash syntax check.
+        prov = ROOT / 'tools/worker/provision-release.sh'
+        self.assertTrue(prov.is_file())
+        proc = subprocess.run(['bash', '--noprofile', '--norc', '-n', str(prov)],
+                              capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # D-10: Extract documented `prism <subcommand> ...` examples from onboarding & dashboard docs
+        # and verify `prism` CLI argument parsing accepts their flags (without executing side effects).
+        doc_paths = [
+            ROOT / 'docs/dashboard.md',
+            ROOT / 'docs/dashboard.ja.md',
+            ROOT / 'docs/agent-onboarding.md',
+            ROOT / 'docs/agent-onboarding.ja.md',
+        ]
+        substitutions = {
+            '$CHIP': '/tmp/doc-chip',
+            '$PRISM_MODE': 'chip',
+            '$ENGINE': '/tmp/doc-engine',
+            '$PRISM_ENGINE_SHA': 'a' * 40,
+            '$PRISM_CI_SHA': 'b' * 40,
+            '$demo_dir/demo/over/GateResult.json': '/tmp/doc-demo/GateResult.json',
+        }
+        checked_cmds = 0
+        for doc_path in doc_paths:
+            text = doc_path.read_text(encoding='utf-8')
+            for script in re.findall(r'^```bash\n(.*?)^```$', text, re.M | re.S):
+                for line in script.splitlines():
+                    line = line.strip()
+                    m = re.search(r'(?:"\$PRISM_CLI"|\bprism)\s+([a-z0-9-]+(?:\s+[^|&;)]+)?)', line)
+                    if not m:
+                        continue
+                    raw_args = m.group(1).strip()
+                    for k, v in substitutions.items():
+                        raw_args = raw_args.replace(k, v)
+                    tokens = shlex.split(raw_args)
+                    # Pass --help after subcommand, and verify every flag token is accepted by parser.
+                    sub = tokens[0]
+                    help_out = StringIO()
+                    with redirect_stdout(help_out), self.assertRaises(SystemExit) as stop:
+                        main([sub, '--help'])
+                    self.assertEqual(stop.exception.code, 0, f'{doc_path.name}: {line}')
+                    help_txt = help_out.getvalue()
+                    for tok in tokens[1:]:
+                        if tok.startswith('--'):
+                            self.assertIn(tok, help_txt, f'{doc_path.name}: undocumented/invalid flag {tok} in `{line}`')
+                    # For dashboard specifically, validate `--mode` choice values as well.
+                    if sub == 'dashboard' and '--mode' in tokens:
+                        idx = tokens.index('--mode')
+                        self.assertIn(tokens[idx + 1], ('mock', 'undine', 'chip'), line)
+                    checked_cmds += 1
+        self.assertGreaterEqual(checked_cmds, 4)

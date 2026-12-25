@@ -590,6 +590,8 @@ def evaluate_hg1_ssot(
         'reserve_policy': meta.get('reserve_policy') or {'min_reserve_permille': 150, 'customized': False, 'rationale': ''},
         'axis_reserves': list(meta.get('axis_reserves') or []),
         'interview_clarity_permille': meta['interview_clarity_permille'],
+        'interview_skipped': bool(meta.get('interview_skipped')),
+        'interview_scored_by': meta.get('interview_scored_by') or {'role': 'unspecified', 'agent': 'unspecified', 'independent': False},
         'ralplan_iterations': meta['ralplan_iterations'],
         'alternatives': view['compare']['alternatives'],
         'target_specs': view['match']['target_specs'],
@@ -696,6 +698,19 @@ def hg1_pdr_review_md(
             '',
         ])
 
+    iv_skipped = bool(ssot.get('interview_skipped'))
+    iv_sb = ssot.get('interview_scored_by') or {}
+    if iv_skipped:
+        iv_status_cell = '🟡 **スキップ（任意省略）**'
+        iv_meaning_cell = '対話インタビューは未実施（`governance/` 必須 4 項目のみで計画策定 — HG1 承認時に仕様抜け漏れを直接確認）'
+    else:
+        iv_pct = ssot['interview_clarity_permille'] / 10.0
+        sb_role = _cell_safe(iv_sb.get('role') or 'unspecified')
+        sb_agent = _cell_safe(iv_sb.get('agent') or 'unspecified')
+        sb_tag = '独立採点' if iv_sb.get('independent') else '⚠️ 自己採点/採点者未明記'
+        iv_status_cell = f'🟢 **実施済（明確度 `{iv_pct:.1f}%`）**'
+        iv_meaning_cell = f'採点者: `{sb_role}` / `{sb_agent}`（{sb_tag}）'
+
     lines.extend([
         '---',
         '',
@@ -704,6 +719,7 @@ def hg1_pdr_review_md(
         '| 項目 | 判定 / 設定値 | 判断上の意味 |',
         '|---|---|---|',
         f'| **着工・凍結ステータス** | `{ssot["overall_status"]}` | {_cell_safe(ssot["headline_reason"])} |',
+        f'| **事前聞き取り（prism-interview）** | {iv_status_cell} | {iv_meaning_cell} |',
         f'| **Hard Blocker（免除不可）** | **`{len(ssot["hard_blockers"])} 件`** | 物理不成立・予備枠不足・テスト保護失敗・独立監査差し戻し |',
         f'| **Pending Readiness Check（免除不可）** | **`{len(ssot["pending_checks"])} 件`** | ツール未貫通・抜け穴対策未バインド・仕様曖昧度残存 |',
         f'| **Accepted Boundary / Exclusion** | **`{len(ssot["waivable_risks"])} 件`** | 着工時に人間が明示受容するモデル化境界・対象外条件 |',

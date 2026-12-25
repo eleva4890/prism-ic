@@ -115,10 +115,33 @@ def confirm(root: Path, repo_id, engine, revision, ci, run, *, prompt, authentic
     return _result('approved_pending_merge' if phase == 'pending' else 'rejected', vote['subject'], vote['sequence'], method)
 
 
-def _v1_subject(owner, root, engine, revision, ci, l1_report_path):
+def _v1_subject(
+    owner,
+    root,
+    engine,
+    revision,
+    ci,
+    l1_report_path,
+    *,
+    ralplan_path: Path,
+    hg1_manifest_path: Path,
+    intent_path: Path | None = None,
+    skip_interview: bool = False,
+):
+    from prism_core.pre_hg1 import evaluate_pre_hg1_gate, synthesize_skipped_intent
+    from .pre_hg1_runner import compute_pre_hg1_snapshot_sha256
+
     release.verify_local(root, engine, revision, ci)
     require_external(root, l1_report_path)
+    require_external(root, ralplan_path)
+    require_external(root, hg1_manifest_path)
+    if intent_path is not None:
+        require_external(root, intent_path)
+
     l1 = load_json(l1_report_path)
+    ralplan = load_json(ralplan_path)
+    hg1_manifest = load_json(hg1_manifest_path)
+
     source = Source.current(root)
     head = source.head
     files = source.read_head()
@@ -129,12 +152,64 @@ def _v1_subject(owner, root, engine, revision, ci, l1_report_path):
         raise ValueError('unbound or blocked v1 L1 measurement')
     nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
     budget = parse_quantities(files['governance/budget.yaml'])
-    plan_doc = validate_plan(parse_json(files['governance/plan.json']), nodes, budget)
+    raw_plan = parse_json(files['governance/plan.json'])
+    plan_sha = validate_plan(raw_plan, nodes, budget)
     contract = parse_json(files['governance/contract.json'])
+    models = None
+    if 'prism.json' in files:
+        p_doc = parse_json(files['prism.json'])
+        if isinstance(p_doc, dict) and isinstance(p_doc.get('models'), dict):
+            models = p_doc['models']
+
+    # Mandatory prism-ralplan consensus & hg1_manifest cryptographic binding for HG1 approval/freeze.
+    snap_sha = compute_pre_hg1_snapshot_sha256(files)
+    if not isinstance(ralplan, dict) or ralplan.get('status') != 'CONSENSUS_APPROVED':
+        raise ValueError('HG1 approval requires a CONSENSUS_APPROVED prism.ralplan/v1 record')
+    if intent_path is not None:
+        intent_spec = load_json(intent_path)
+        eff_skip = bool(skip_interview or intent_spec.get('interview_skipped') or ralplan.get('interview_skipped'))
+    elif skip_interview or ralplan.get('interview_skipped') is True:
+        fp_text = files['governance/floorplan.yaml'].decode('utf-8', errors='replace') if 'governance/floorplan.yaml' in files else ''
+        intent_spec = synthesize_skipped_intent(
+            project_name=root.name or 'prism-chip',
+            contract=contract,
+            budget=budget,
+            floorplan_text=fp_text,
+            plan=raw_plan,
+        )
+        eff_skip = True
+    else:
+        raise ValueError('HG1 approval requires --intent <intent.json> or explicit --skip-interview')
+
+    gate = evaluate_pre_hg1_gate(
+        intent_spec=intent_spec,
+        ralplan=ralplan,
+        plan=raw_plan,
+        budget=budget,
+        models=models,
+        expected_snapshot_sha256=snap_sha,
+        interview_skipped=eff_skip,
+    )
+    if gate['freeze_allowed'] is not True:
+        raise ValueError(
+            f'ralplan-check rejected HG1 freeze ({gate["overall_status"]}; '
+            f'blockers={len(gate["hard_blockers"])}, pending={len(gate["pending_checks"])})'
+        )
+
+    ralplan_sha = digest(ralplan)
+    if (not isinstance(hg1_manifest, dict)
+            or hg1_manifest.get('schema') != 'prism.hg1-manifest/v1'
+            or hg1_manifest.get('commit_sha') != head
+            or hg1_manifest.get('snapshot_sha256') != snap_sha
+            or hg1_manifest.get('ralplan_sha256') != ralplan_sha
+            or hg1_manifest.get('freeze_allowed') is not True):
+        raise ValueError('unbound, stale, or blocked hg1_manifest.json for target commit')
+    hg1_manifest_sha = digest(hg1_manifest)
+
     work = sorted(n.id for n in nodes if n.kind == 'Work')
     if not hg1.valid_work_scope(work):
         raise ValueError('invalid v1 HG1 work scope')
-    raw_hex = digest(plan_doc)[:32]
+    raw_hex = plan_sha[:32]
     pi_run_id = f'{raw_hex[:8]}-{raw_hex[8:12]}-{raw_hex[12:16]}-{raw_hex[16:20]}-{raw_hex[20:32]}'
     ci_ref = {
         'schema': 'prism.ci-subject/v1', 'domain': 'undine',
@@ -147,10 +222,14 @@ def _v1_subject(owner, root, engine, revision, ci, l1_report_path):
     subject = {
         'schema': 'prism.personal-hg1-subject/v1', 'domain': 'undine', 'ci': ci_ref,
         'hg1': {
-            'gate_type': 'hg1_skeleton', 'epoch': 1,
-            'contract_sha256': digest(contract), 'plan_sha256': digest(plan_doc),
+            'gate_type': 'hg1_skeleton', 'epoch': int(raw_plan.get('epoch', 1)),
+            'contract_sha256': digest(contract), 'plan_sha256': plan_sha,
             'oracle_tree_sha256': l1['oracle_tree_sha256'],
             'l1_measurement_sha256': l1['measurement_sha256'],
+            'snapshot_sha256': snap_sha,
+            'ralplan_sha256': ralplan_sha,
+            'hg1_manifest_sha256': hg1_manifest_sha,
+            'interview_skipped': eff_skip,
             'recipe': meas['recipe'],
         },
         'fingerprint': owner['fingerprint'], 'pi_run_id': pi_run_id,
@@ -158,24 +237,46 @@ def _v1_subject(owner, root, engine, revision, ci, l1_report_path):
     }
     metrics = meas.get('metrics', {})
     summary = ', '.join(f'{k}={v}' for k, v in list(metrics.items())[:6])
-    context = f"v1 Generic L1 ({meas['recipe']}) blockers=0 · {summary}"
-    return subject, l1, context
+    iv_tag = 'interview=skipped' if eff_skip else 'interview=checked'
+    context = f"v1 Generic L1 ({meas['recipe']}) blockers=0 · {iv_tag} · manifest={hg1_manifest_sha[:12]} · {summary}"
+    return subject, l1, hg1_manifest_sha, context
 
 
-def confirm_v1_strict(root: Path, repo_id, engine, revision, ci, l1_report_path: Path, decision, *,
-                      prompt, authenticate):
-    """Strict YubiKey-only HG1 confirmation for v1 chip-agnostic Oracle repositories."""
+def _confirm_v1_impl(
+    root: Path,
+    repo_id,
+    engine,
+    revision,
+    ci,
+    l1_report_path: Path,
+    decision,
+    *,
+    ralplan_path: Path,
+    hg1_manifest_path: Path,
+    intent_path: Path | None = None,
+    skip_interview: bool = False,
+    prompt,
+    authenticate,
+    method: str,
+):
     if decision not in ('Approve', 'Reject'):
         raise ValueError('expected Approve or Reject')
     root = root.resolve(strict=True)
     l1_report_path = l1_report_path.resolve(strict=True)
+    ralplan_path = ralplan_path.resolve(strict=True)
+    hg1_manifest_path = hg1_manifest_path.resolve(strict=True)
+    eff_intent = intent_path.resolve(strict=True) if intent_path is not None else None
     with personal.locked(root, repo_id) as (folder, owner):
-        _require_method(owner, hg1.YUBIKEY)
+        _require_method(owner, method)
         last, seen, _ = personal.history(folder, owner)
         prior = last['response']['signed'] if last else None
         if prior and prior['decision'] == 'Approve':
             raise ValueError('HG1 already approved')
-        subject, l1, context = _v1_subject(owner, root, engine, revision, ci, l1_report_path)
+        subject, l1, manifest_sha, context = _v1_subject(
+            owner, root, engine, revision, ci, l1_report_path,
+            ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
+            intent_path=eff_intent, skip_interview=skip_interview,
+        )
         if subject['ci']['base_sha'] in seen:
             raise ValueError('HG1 already decided on this base')
         seq = prior['sequence'] + 1 if prior else 1
@@ -184,7 +285,7 @@ def confirm_v1_strict(root: Path, repo_id, engine, revision, ci, l1_report_path:
         intent = challenge(subject, now, seq, previous)
         vote = {**intent, 'decision': decision, 'checkpoint_run_id': str(uuid4()),
                 **(dict.fromkeys(REJECT_TAGS, '') if decision == 'Reject' else {})}
-        proof = {'journal_sha256': digest(l1), 'vote': vote}
+        proof = {'journal_sha256': manifest_sha, 'vote': vote}
     card = _card(vote, context)
     answer = prompt(card)
     fields(answer, {'confirm', 'feedback'}, 'confirmation')
@@ -195,15 +296,69 @@ def confirm_v1_strict(root: Path, repo_id, engine, revision, ci, l1_report_path:
     ballot = {**vote, **feedback}
     validate_decision(subject, ballot, personal.receipt_time(ballot['issued_at'], time),
                       sequence=seq, previous=previous)
-    bundle = _authenticate(owner, ballot, card, proof, digest(l1), authenticate)
+    bundle = _authenticate(owner, ballot, card, proof, manifest_sha, authenticate)
     with personal.locked(root, repo_id) as (folder, current):
-        _require_method(current, hg1.YUBIKEY)
-        cur_subject, _, _ = _v1_subject(current, root, engine, revision, ci, l1_report_path)
+        _require_method(current, method)
+        cur_subject, _, _, _ = _v1_subject(
+            current, root, engine, revision, ci, l1_report_path,
+            ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
+            intent_path=eff_intent, skip_interview=skip_interview,
+        )
         if canonical(cur_subject) != canonical(subject):
             raise ValueError('HG1 changed during confirmation')
         now = personal.receipt_time(ballot['issued_at'], time)
         phase = personal.append(folder, current, bundle, now, proof)
-    return _result('approved_pending_merge' if phase == 'pending' else 'rejected', subject, seq, hg1.YUBIKEY)
+    return _result('approved_pending_merge' if phase == 'pending' else 'rejected', subject, seq, method)
+
+
+def confirm_v1_strict(
+    root: Path,
+    repo_id,
+    engine,
+    revision,
+    ci,
+    l1_report_path: Path,
+    decision,
+    *,
+    ralplan_path: Path,
+    hg1_manifest_path: Path,
+    intent_path: Path | None = None,
+    skip_interview: bool = False,
+    prompt,
+    authenticate,
+):
+    """Strict YubiKey-only HG1 confirmation for v1 chip-agnostic Oracle repositories (ralplan mandatory)."""
+    return _confirm_v1_impl(
+        root, repo_id, engine, revision, ci, l1_report_path, decision,
+        ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
+        intent_path=intent_path, skip_interview=skip_interview,
+        prompt=prompt, authenticate=authenticate, method=hg1.YUBIKEY,
+    )
+
+
+def confirm_v1_trustful(
+    root: Path,
+    repo_id,
+    engine,
+    revision,
+    ci,
+    l1_report_path: Path,
+    decision,
+    *,
+    ralplan_path: Path,
+    hg1_manifest_path: Path,
+    intent_path: Path | None = None,
+    skip_interview: bool = False,
+    prompt,
+    authenticate,
+):
+    """Trustful local-key HG1 confirmation for v1 chip-agnostic repositories (ralplan mandatory)."""
+    return _confirm_v1_impl(
+        root, repo_id, engine, revision, ci, l1_report_path, decision,
+        ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
+        intent_path=intent_path, skip_interview=skip_interview,
+        prompt=prompt, authenticate=authenticate, method=hg1.TRUSTFUL,
+    )
 
 
 def confirm_direct(root: Path, repo_id, engine, revision, ci, decision, confirm_subject, *,

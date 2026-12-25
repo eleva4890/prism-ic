@@ -316,10 +316,10 @@ test('prismGuardHooks enforces ownership and strips tools for all Pre-HG1 modes'
   }
 });
 
-test('prismPreHg1Ralplan rejects missing, traversal, or lowered min_reserve_permille before shell or inference', () =>
+test('prismPreHg1Ralplan rejects malformed intent_path, traversal, or lowered min_reserve_permille before shell or inference', () =>
   makeEnv(async () => {
     const { ctx, calls } = makeCtx();
-    await assert.rejects(prismPreHg1Ralplan.run({}, ctx), /intent_path is required/);
+    await assert.rejects(prismPreHg1Ralplan.run({ intent_path: '/tmp/not-json.txt' }, ctx), /\.json/);
     await assert.rejects(prismPreHg1Ralplan.run({ intent_path: '../escape.json' }, ctx), /traversal/);
     await assert.rejects(prismPreHg1Ralplan.run({ intent_path: '/tmp/ext/intent.json', min_reserve_permille: 0 }, ctx), /150\.\.500/);
     await assert.rejects(prismPreHg1Ralplan.run({ intent_path: '/tmp/ext/intent.json', min_reserve_permille: 149 }, ctx), /150\.\.500/);
@@ -771,7 +771,23 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
       const dirtyRes = await prismPreHg1Ralplan.run({ intent_path: intentFile }, realCtx);
       assert.equal(dirtyRes.report.status, 'DIRTY_WORKTREE');
       assert.equal(agentCalls, beforeAgentCalls);
+      assert.ok(Array.isArray(dirtyRes.report.blocked_reasons) && dirtyRes.report.blocked_reasons.length > 0);
+      assert.match(String(dirtyRes.report.summary_text), /\/prism-dashboard/);
     } finally {
       rmSync(baseTmp, { recursive: true, force: true });
     }
   }, process.env.PRISM_CLI));
+
+test('V-11 & D-03: prismPreHg1Ralplan supports optional interview (skip_interview) and surfaces structured blocked_reasons', () =>
+  makeEnv(async () => {
+    const { ctx, calls } = makeCtx({ evidenceStatus: 'MECHANICAL_BLOCKED', evidenceExit: 1 });
+    // Omit intent_path -> interview_skipped=true, runs --skip-interview, returns blocked_reasons + summary_text.
+    const { report } = await prismPreHg1Ralplan.run({}, ctx);
+    assert.equal(report.status, 'MECHANICAL_BLOCKED');
+    assert.equal(report.interview_skipped, true);
+    assert.equal(report.iterations_used, 0);
+    assert.ok(Array.isArray(report.blocked_reasons) && report.blocked_reasons.length > 0);
+    assert.match(String(report.summary_text), /詳しく見る： \/prism-dashboard/);
+    const ivCall = calls.find(c => c.kind === 'shell' && c.cmd.includes('interview-check'));
+    assert.ok(ivCall && ivCall.cmd.includes('--skip-interview'));
+  }));

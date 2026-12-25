@@ -205,7 +205,14 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
             fn()
         except ERRORS as exc:
             # Avoid printing file contents, arbitrary document keys, environment values or child stderr.
-            return check(key, False, ok, f'{failure} ({type(exc).__name__})', prerequisite=prerequisite)
+            if 'dubious ownership' in str(exc):
+                detail = (
+                    f'{failure}: Git dubious ownership (checkout owned by another UID; '
+                    'provision with tools/worker/provision-release.sh read-only bind-mount)'
+                )
+            else:
+                detail = f'{failure} ({type(exc).__name__})'
+            return check(key, False, ok, detail, prerequisite=prerequisite)
         return check(key, True, ok, failure)
 
     config = read_declaration(root)

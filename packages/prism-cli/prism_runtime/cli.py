@@ -73,7 +73,9 @@ def _oracle_dag(args):
             print(f'ORACLE PR CI · {ci_rep["phase"]} · {ci_rep["result"]}')
         return 0 if ci_rep['result'] == 'Pass' else 1
 
+    from .progress import resolve_default_progress_path
     cand = args.candidate or git(args.root, 'rev-parse', 'HEAD').decode().strip()
+    eff_progress = args.progress_out if args.progress_out is not None else resolve_default_progress_path(args.root)
     report = run_chip_dag(
         args.root,
         args.frozen,
@@ -88,7 +90,7 @@ def _oracle_dag(args):
         max_workers=args.workers,
         timeout=args.timeout,
         scheduler=args.scheduler,
-        progress_out=args.progress_out,
+        progress_out=eff_progress,
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
@@ -105,23 +107,90 @@ def _oracle_dag(args):
 
 
 def _interview_check(args):
-    from prism_core.pre_hg1 import evaluate_interview_ambiguity
-    intent = load_json(args.intent)
-    report = evaluate_interview_ambiguity(
-        intent,
-        max_ambiguity_permille=args.max_ambiguity_permille,
-        min_dimension_clarity_permille=args.min_dimension_clarity_permille,
+    from prism_core.pre_hg1 import check_planning_essentials, evaluate_interview_ambiguity, synthesize_skipped_intent
+    from prism_core.plan import PLAN_PATH
+    from .documents import parse_quantities
+    from .git_snapshot import git
+    from .progress import emit_interview_progress, resolve_default_progress_path
+
+    if getattr(args, 'skip_interview', False):
+        root_path = args.root
+        contract = load_json(root_path / 'governance/contract.json') if (root_path / 'governance/contract.json').is_file() else None
+        budget = parse_quantities(read_file(root_path / 'governance/budget.yaml')) if (root_path / 'governance/budget.yaml').is_file() else None
+        fp_path = root_path / 'governance/floorplan.yaml'
+        fp_text = fp_path.read_text(encoding='utf-8') if fp_path.is_file() else ''
+        plan = load_json(root_path / PLAN_PATH) if (root_path / PLAN_PATH).is_file() else None
+        ess = check_planning_essentials(contract=contract, budget=budget, floorplan_text=fp_text, plan=plan)
+        if not ess['ok']:
+            payload = {
+                'schema': 'prism.interview-gate/v1',
+                'interview_skipped': True,
+                'ready_for_ralplan': False,
+                'missing_essentials': ess['missing'],
+                'can_promote': False,
+                'can_approve_from_file': False,
+            }
+            if args.json:
+                print(canonical(payload).decode('utf-8'))
+            else:
+                print('INTERVIEW SKIPPED · MISSING ESSENTIALS:')
+                for m in ess['missing']:
+                    print(f'  - {m["field"]} ({m["label"]}): {m["next_action"]}')
+            return 1
+        synth = synthesize_skipped_intent(
+            project_name=root_path.name or 'prism-chip',
+            contract=contract,
+            budget=budget,
+            floorplan_text=fp_text,
+            plan=plan,
+        )
+        report = evaluate_interview_ambiguity(synth)
+        report = {**report, 'ready_for_ralplan': True, 'interview_skipped': True}
+    else:
+        if args.intent is None:
+            raise ValueError('pass --intent <intent.json> or --skip-interview')
+        intent = load_json(args.intent)
+        report = evaluate_interview_ambiguity(
+            intent,
+            max_ambiguity_permille=args.max_ambiguity_permille,
+            min_dimension_clarity_permille=args.min_dimension_clarity_permille,
+        )
+
+    eff_progress = args.progress_out if getattr(args, 'progress_out', None) is not None else (
+        resolve_default_progress_path(args.root) if getattr(args, 'root', None) is not None else None
     )
+    if eff_progress is not None and getattr(args, 'root', None) is not None:
+        try:
+            rev = git(args.root, 'rev-parse', 'HEAD').decode().strip()
+            p_file = args.root / PLAN_PATH
+            plan_doc = load_json(p_file) if p_file.is_file() else {}
+            w_nodes = list(((plan_doc.get('dag') or {}).get('work_nodes') or ['W_core']))
+            b_file = args.root / 'governance/budget.yaml'
+            bud_doc = parse_quantities(read_file(b_file)) if b_file.is_file() else None
+            emit_interview_progress(
+                eff_progress,
+                chip_root=args.root,
+                report=report,
+                commit_sha=rev,
+                work_nodes=w_nodes,
+                budget_doc=bud_doc,
+            )
+        except (OSError, ValueError):
+            pass
+
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
         print(canonical(payload).decode('utf-8'))
     else:
-        clar_pct = report['weighted_clarity_permille'] / 10.0
-        amb_pct = report['ambiguity_permille'] / 10.0
-        st = 'READY_FOR_RALPLAN' if report['ready_for_ralplan'] else 'NEEDS_CLARIFICATION'
-        print(f'INTERVIEW CHECK · {report["project"]} · {st} · clarity={clar_pct:.1f}% (ambiguity={amb_pct:.1f}%)')
-        if report['next_question']:
-            print(f'NEXT QUESTION [{report["next_question"]["dimension"]}]: {report["next_question"]["question"]}')
+        if report.get('interview_skipped'):
+            print(f'INTERVIEW SKIPPED · {report["project"]} · READY_FOR_RALPLAN (essentials verified)')
+        else:
+            clar_pct = report['weighted_clarity_permille'] / 10.0
+            amb_pct = report['ambiguity_permille'] / 10.0
+            st = 'READY_FOR_RALPLAN' if report['ready_for_ralplan'] else 'NEEDS_CLARIFICATION'
+            print(f'INTERVIEW CHECK · {report["project"]} · {st} · clarity={clar_pct:.1f}% (ambiguity={amb_pct:.1f}%)')
+            if report['next_question']:
+                print(f'NEXT QUESTION [{report["next_question"]["dimension"]}]: {report["next_question"]["question"]}')
     return 0 if report['ready_for_ralplan'] else 1
 
 
@@ -152,7 +221,7 @@ def _ralplan_evidence(args):
 def _ralplan_check(args):
     from prism_core.dag import compile_dag
     from prism_core.plan import PLAN_PATH, validate_plan
-    from prism_core.pre_hg1 import evaluate_pre_hg1_gate
+    from prism_core.pre_hg1 import evaluate_pre_hg1_gate, synthesize_skipped_intent
     from .documents import parse_dag, parse_quantities
     from .git_snapshot import Revision, git
     from .pre_hg1_runner import compute_pre_hg1_snapshot_sha256
@@ -161,6 +230,8 @@ def _ralplan_check(args):
     snap_sha = compute_pre_hg1_snapshot_sha256(files)
     plan = parse_json(files[PLAN_PATH]) if PLAN_PATH in files else None
     budget = parse_quantities(files['governance/budget.yaml']) if 'governance/budget.yaml' in files else None
+    contract = parse_json(files['governance/contract.json']) if 'governance/contract.json' in files else None
+    fp_text = files['governance/floorplan.yaml'].decode('utf-8', errors='replace') if 'governance/floorplan.yaml' in files else ''
     if plan is not None and 'governance/dag.yaml' in files:
         nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
         validate_plan(plan, nodes, budget, epoch=plan['epoch'])
@@ -175,7 +246,6 @@ def _ralplan_check(args):
             models = prism_cfg['models']
 
     prior_guards = load_json(args.prior_guards) if args.prior_guards is not None else None
-    intent = load_json(args.intent)
     if str(args.ralplan) == '-':
         raw_ralplan = sys.stdin.buffer.read(4 * 1024 * 1024 + 1)
         if len(raw_ralplan) > 4 * 1024 * 1024:
@@ -183,6 +253,22 @@ def _ralplan_check(args):
         ralplan = parse_json(raw_ralplan)
     else:
         ralplan = load_json(args.ralplan)
+
+    if args.intent is not None:
+        intent = load_json(args.intent)
+        eff_skip = bool(args.skip_interview or intent.get('interview_skipped') or ralplan.get('interview_skipped'))
+    elif args.skip_interview or ralplan.get('interview_skipped') is True:
+        intent = synthesize_skipped_intent(
+            project_name=args.root.name or 'prism-chip',
+            contract=contract,
+            budget=budget,
+            floorplan_text=fp_text,
+            plan=plan,
+        )
+        eff_skip = True
+    else:
+        raise ValueError('ralplan-check requires --intent <intent.json> or --skip-interview')
+
     gate = evaluate_pre_hg1_gate(
         intent_spec=intent,
         ralplan=ralplan,
@@ -193,6 +279,7 @@ def _ralplan_check(args):
         prior_guards=prior_guards,
         max_ambiguity_permille=args.max_ambiguity_permille,
         min_reserve_permille=args.min_reserve_permille,
+        interview_skipped=eff_skip,
     )
     payload = {**gate, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
@@ -208,8 +295,10 @@ def _ralplan_check(args):
 
 def _hg1_dossier(args):
     from .pre_hg1_runner import compile_hg1_pdr_bundle
-    intent = load_json(args.intent)
+    intent = load_json(args.intent) if args.intent is not None else None
     ralplan = load_json(args.ralplan)
+    if intent is None and not (args.skip_interview or ralplan.get('interview_skipped') is True):
+        raise ValueError('hg1-dossier requires --intent <intent.json> or --skip-interview')
     models = None
     if args.models is not None:
         m_doc = load_json(args.models)
@@ -232,6 +321,7 @@ def _hg1_dossier(args):
         extra_visuals=extra_vis,
         max_ambiguity_permille=args.max_ambiguity_permille,
         min_reserve_permille=args.min_reserve_permille,
+        skip_interview=bool(args.skip_interview),
         progress_out=args.progress_out,
     )
     ssot = bundle['ssot']
@@ -699,7 +789,11 @@ def main(argv=None):
     commands = parser.add_subparsers(required=True, dest='command')
     dashboard = commands.add_parser('dashboard', help='open a local development monitor without gate authority')
     dashboard.set_defaults(handler=_dashboard, json=False)
-    dashboard.add_argument('--mode', required=True, choices=['mock', 'undine'])
+    dashboard.add_argument('--mode', choices=['mock', 'undine', 'chip'],
+                           help='display mode (auto-detected from prism.json when --root or cwd is a chip repo)')
+    dashboard.add_argument('--root', type=Path, help='chip repository root to auto-detect mode and latest progress state')
+    dashboard.add_argument('--demo', action='store_true', help='show bundled reference allocations instead of empty state')
+    dashboard.add_argument('--open', action='store_true', help='attempt to open the local dashboard URL in the default browser')
     sources = dashboard.add_mutually_exclusive_group()
     sources.add_argument('--report', type=Path, help='watch one explicitly selected PRISM JSON report')
     sources.add_argument('--pi', action='store_true', help=argparse.SUPPRESS)
@@ -805,6 +899,11 @@ def main(argv=None):
     trustful.add_argument('--reason', help='Reject理由 (required with non-interactive Reject)')
     trustful.add_argument('--constraints', help='追加制約 (required with non-interactive Reject)')
     trustful.add_argument('--hints', help='方針ヒント (required with non-interactive Reject)')
+    trustful.add_argument('--l1-report', type=Path, help='chip mode: external oracle-l1 JSON report')
+    trustful.add_argument('--ralplan', type=Path, help='chip mode: external CONSENSUS_APPROVED ralplan.json')
+    trustful.add_argument('--hg1-manifest', type=Path, help='chip mode: external hg1_manifest.json')
+    trustful.add_argument('--intent', type=Path, help='chip mode: optional external IntentSpec JSON')
+    trustful.add_argument('--skip-interview', action='store_true', help='chip mode: verify without prism-interview')
     stage = commands.add_parser('tt-stage', allow_abbrev=False, help='prepare a reference custom_gds caller offline')
     stage.set_defaults(handler=_json_command, operation=_tt_stage, mode='undine')
     stage.add_argument('--license', type=Path)
@@ -850,7 +949,8 @@ def main(argv=None):
         command.set_defaults(handler=_json_command, operation=handler)
         command.add_argument('--root', type=Path, required=True)
         command.add_argument('--ci-sha', required=True)
-        command.add_argument('--mode', choices=['mock', 'undine'] if command in (hg1, observe) else ['undine'], required=True)
+        command.add_argument('--mode', choices=['mock', 'undine'] if command in (hg1, observe)
+                             else (['undine', 'chip'] if command is trustful else ['undine']), required=True)
         command.add_argument('--engine-root', type=Path, required=command is not hg1)
         command.add_argument('--engine-sha', required=command is not hg1)
         command.add_argument('--json', action='store_true', required=True)
@@ -984,9 +1084,13 @@ def main(argv=None):
     h2_doc.set_defaults(handler=_hg2_dossier)
     iv_chk = commands.add_parser(
         'interview-check',
-        help='score Stage-1 Mixed-Signal IC specification ambiguity before entering ralplan',
+        help='score Stage-1 Mixed-Signal IC specification ambiguity (optional before ralplan)',
     )
-    iv_chk.add_argument('--intent', type=Path, required=True, help='IntentSpec JSON (prism.intent-spec/v1)')
+    iv_chk.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v1)')
+    iv_chk.add_argument('--skip-interview', action='store_true',
+                        help='skip interactive interview and verify only mandatory governance planning fields')
+    iv_chk.add_argument('--root', type=Path, default=Path.cwd(), help='chip repository root')
+    iv_chk.add_argument('--progress-out', type=Path, help='optional external progress JSON path')
     iv_chk.add_argument('--max-ambiguity-permille', type=int, default=150)
     iv_chk.add_argument('--min-dimension-clarity-permille', type=int, default=700)
     iv_chk.add_argument('--json', action='store_true')
@@ -1017,7 +1121,9 @@ def main(argv=None):
         help='verify Stage-2 ralplan consensus, Pre-Mortem bindings, cross-vendor Critic, and Macro guards',
     )
     rp_chk.add_argument('--root', type=Path, default=Path.cwd())
-    rp_chk.add_argument('--intent', type=Path, required=True, help='IntentSpec JSON (prism.intent-spec/v1)')
+    rp_chk.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v1); omit with --skip-interview')
+    rp_chk.add_argument('--skip-interview', action='store_true',
+                        help='allow skipped prism-interview when mandatory governance fields are present')
     rp_chk.add_argument('--ralplan', type=Path, required=True, help='Ralplan record JSON (prism.ralplan/v1)')
     rp_chk.add_argument('--models', type=Path, help='optional prism.json or models JSON')
     rp_chk.add_argument('--prior-guards', type=Path, help='optional prior Epoch macro_compiled_guards.json')
@@ -1036,7 +1142,9 @@ def main(argv=None):
         help='compile SSOT-verified HG1 PDR Review HTML, Evidence Graph, and Manifest for freeze sign-off',
     )
     h1_doc.add_argument('--root', type=Path, default=Path.cwd())
-    h1_doc.add_argument('--intent', type=Path, required=True, help='IntentSpec JSON (prism.intent-spec/v1)')
+    h1_doc.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v1); omit with --skip-interview')
+    h1_doc.add_argument('--skip-interview', action='store_true',
+                        help='compile HG1 PDR dossier without prism-interview (recorded transparently)')
     h1_doc.add_argument('--ralplan', type=Path, required=True, help='Ralplan record JSON (prism.ralplan/v1)')
     h1_doc.add_argument('--models', type=Path, help='optional prism.json or models JSON')
     h1_doc.add_argument('--prior-guards', type=Path, help='optional prior Epoch macro_compiled_guards.json')

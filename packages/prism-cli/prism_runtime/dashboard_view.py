@@ -54,8 +54,26 @@ def _allocations(profile, plan):
             for node in NODES[profile]]
 
 
-def empty(mode, source='waiting'):
-    """An explicit reference plan, never the alleged state of an existing chip."""
+def empty(mode, source='waiting', *, project=None, work_nodes=None, work_waves=None):
+    """An explicit empty or reference state, never the alleged state of another chip."""
+    if mode == 'chip' or source == 'empty':
+        out = {
+            'mode': mode,
+            'source': 'empty' if source in ('waiting', 'empty') else source,
+            'states': {},
+            'commit': None,
+            'profile': 'prism.chip-dag-status/v1' if mode == 'chip' else ('mock' if mode == 'mock' else DAC),
+            'basis': 'empty',
+            'charts': [],
+            'can_tapeout': False,
+        }
+        if isinstance(project, str) and project:
+            out['project'] = project[:120]
+        if isinstance(work_nodes, list) and work_nodes:
+            out['work_nodes'] = [str(w)[:40] for w in work_nodes[:12]]
+        if isinstance(work_waves, list) and work_waves:
+            out['work_waves'] = [[str(w)[:40] for w in wv[:12]] for wv in work_waves[:8]]
+        return out
     profile = 'mock' if mode == 'mock' else DAC
     folder = Path(__file__).with_name('templates')
     path = (folder if mode == 'mock' else folder / 'dac') / 'budget.yaml'
@@ -242,8 +260,10 @@ def _chip_progress(view, report):
         _require(view['states'].get('budget') not in ('Pass', 'Valid'))
         _require(view['states'].get('hg2') not in ('READY_FOR_HUMAN', 'READY_WITH_WAIVERS'))
     basis = report.get('basis', 'measured')
-    _require(basis in ('reference', 'allocation', 'nominal', 'trial', 'forecast', 'measured'))
+    _require(basis in ('empty', 'reference', 'allocation', 'nominal', 'trial', 'forecast', 'measured'))
     view['basis'] = basis
+    if isinstance(report.get('updated_utc'), str) and report['updated_utc']:
+        view['updated_utc'] = report['updated_utc'][:32]
     charts = []
     for item in report.get('charts', []):
         _require(isinstance(item, dict) and isinstance(item.get('label'), str) and isinstance(item.get('rows'), list))
@@ -482,10 +502,38 @@ def _chip_progress(view, report):
                 'rationale': str(raw_reg.get('rationale') or '')[:200],
             }
         view['evidence_summary'] = ev_out
+    raw_blocked = report.get('blocked_reasons')
+    if isinstance(raw_blocked, list):
+        blocked_out = []
+        for item in raw_blocked[:16]:
+            if not isinstance(item, dict) or not isinstance(item.get('code'), str):
+                continue
+            owner = str(item.get('owner') or 'ai')
+            if owner not in ('ai', 'human'):
+                owner = 'ai'
+            blocked_out.append({
+                'code': item['code'][:48],
+                'target': str(item.get('target') or 'Top')[:64],
+                'node': str(item.get('node') or '')[:48],
+                'actual': str(item.get('actual') or '')[:120],
+                'threshold': str(item.get('threshold') or '')[:120],
+                'next_action': str(item.get('next_action') or '')[:220],
+                'owner': owner,
+            })
+        if blocked_out:
+            view['blocked_reasons'] = blocked_out
     raw_pre = report.get('pre_hg1_summary')
     if isinstance(raw_pre, dict):
+        iv_pct_raw = raw_pre.get('interview_clarity_pct')
+        iv_pm_raw = raw_pre.get('interview_clarity_permille')
+        res_pct_raw = raw_pre.get('min_reserve_pct')
+        res_pm_raw = raw_pre.get('min_reserve_permille')
+        req_pm_raw = raw_pre.get('required_reserve_permille')
         view['pre_hg1_summary'] = {
-            'interview_clarity_pct': _number(raw_pre.get('interview_clarity_pct', 0)),
+            'interview_clarity_pct': None if iv_pct_raw is None else _number(iv_pct_raw),
+            'interview_clarity_permille': None if iv_pm_raw is None else _number(iv_pm_raw),
+            'interview_skipped': raw_pre.get('interview_skipped') is True,
+            'interview_scored_by': str(raw_pre.get('interview_scored_by') or '')[:80],
             'feasibility_verdict': str(raw_pre.get('feasibility_verdict') or 'PENDING')[:32],
             'ralplan_status': str(raw_pre.get('ralplan_status') or 'PENDING')[:32],
             'ralplan_iteration': _number(raw_pre.get('ralplan_iteration', 0)),
@@ -494,7 +542,9 @@ def _chip_progress(view, report):
             'options_compared': _number(raw_pre.get('options_compared', 0)),
             'pre_mortem_bound': _number(raw_pre.get('pre_mortem_bound', 0)),
             'pre_mortem_total': _number(raw_pre.get('pre_mortem_total', 0)),
-            'min_reserve_pct': _number(raw_pre.get('min_reserve_pct', 0)),
+            'min_reserve_pct': None if res_pct_raw is None else _signed_int(res_pct_raw),
+            'min_reserve_permille': None if res_pm_raw is None else _signed_int(res_pm_raw),
+            'required_reserve_permille': 150 if req_pm_raw is None else _number(req_pm_raw),
             'freeze_allowed': raw_pre.get('freeze_allowed') is True,
         }
 
@@ -549,9 +599,12 @@ def _chip_dag_report(view, report):
     for metric, f_row in sorted(forecast.items()):
         if isinstance(f_row, dict) and type(f_row.get('used_ceil')) is int:
             a_row = allocated.get(metric) if isinstance(allocated.get(metric), dict) else {}
-            cap_val = _number(f_row['used_ceil'] + max(0, f_row.get('remaining_floor', 0))) if f_row.get('remaining_floor', 0) >= 0 else None
-            if cap_val is None and isinstance(a_row, dict) and type(a_row.get('used_ceil')) is int and a_row.get('remaining_floor', 0) >= 0:
-                cap_val = _number(a_row['used_ceil'] + a_row['remaining_floor'])
+            rem = f_row.get('remaining_floor')
+            cap_val = _number(f_row['used_ceil'] + rem) if (type(rem) is int and (f_row['used_ceil'] + rem) > 0) else None
+            if cap_val is None and isinstance(a_row, dict) and type(a_row.get('used_ceil')) is int and type(a_row.get('remaining_floor')) is int:
+                cand_cap = a_row['used_ceil'] + a_row['remaining_floor']
+                if cand_cap > 0:
+                    cap_val = _number(cand_cap)
             rows.append({'metric': str(metric)[:40], 'value': _number(f_row['used_ceil']), 'limit': cap_val})
     if rows:
         view['basis'] = 'measured' if valid_cnt == len(work_nodes) else 'forecast'
@@ -564,8 +617,13 @@ def project(mode, report, *, build=None, live=False):
         report.get('schema') == 'prism.chip-dag-status/v1'
         or (isinstance(report.get('dag_status'), dict) and report['dag_status'].get('schema') == 'prism.chip-dag-status/v1')
     )
-    _require((is_chip_dag or report.get('domain') == mode) and report.get('can_promote') is False
-             and report.get('can_tapeout', False) is False)
+    is_chip_prog = report.get('schema') == 'prism.chip-progress/v1'
+    domain_ok = (
+        is_chip_dag
+        or report.get('domain') == mode
+        or (is_chip_prog and mode in ('chip', 'undine') and report.get('domain') in ('chip', 'undine'))
+    )
+    _require(domain_ok and report.get('can_promote') is False and report.get('can_tapeout', False) is False)
     view = empty(mode, 'pi' if live else 'file')
     if is_chip_dag:
         _chip_dag_report(view, report)
@@ -619,12 +677,22 @@ def project(mode, report, *, build=None, live=False):
     return view
 
 
-def snapshot(mode, path):
+def snapshot(mode, path, *, project_meta=None):
+    target = Path(path)
+    if not target.exists():
+        meta = project_meta or {}
+        return empty(
+            mode,
+            'empty',
+            project=meta.get('project'),
+            work_nodes=meta.get('work_nodes'),
+            work_waves=meta.get('work_waves'),
+        )
     try:
-        report = load_json(path)
+        report = load_json(target)
         build = None
-        if report.get('schema') == 'prism.gate-result/v1' and path.name == 'GateResult.json':
-            sidecar = path.with_name('BuildSpec.json')
+        if report.get('schema') == 'prism.gate-result/v1' and target.name == 'GateResult.json':
+            sidecar = target.with_name('BuildSpec.json')
             if sidecar.exists():
                 build = load_json(sidecar)
         return project(mode, report, build=build)
