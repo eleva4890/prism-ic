@@ -77,7 +77,7 @@ def resolve_reserve_policy(
 
     base_min = DEFAULT_MIN_RESERVE_PERMILLE
     per_axis: dict[str, int] = {}
-    fixed_committed: dict[str, int] = {}
+    fixed_committed: dict[str, dict[str, Any]] = {}
     rationale = ''
 
     raw_rp = budget.get('reserve_policy') if isinstance(budget, dict) else None
@@ -111,21 +111,33 @@ def resolve_reserve_policy(
             raw_fc = raw_rp['fixed_committed']
             if not isinstance(raw_fc, dict):
                 raise ValueError('budget.reserve_policy.fixed_committed must be a mapping')
-            for ax, val in sorted(raw_fc.items()):
+            for ax, entry in sorted(raw_fc.items()):
                 ax_key = _clean_line(ax, 'budget.reserve_policy.fixed_committed.axis', 64)
-                fixed_committed[ax_key] = _safe_int(
-                    val,
-                    f'budget.reserve_policy.fixed_committed.{ax_key}',
-                    0,
+                if not isinstance(entry, dict):
+                    raise ValueError(
+                        f'budget.reserve_policy.fixed_committed.{ax_key} must be a mapping '
+                        'with {amount, target} naming the fixed Work or physical structure'
+                    )
+                fields(entry, {'amount', 'target'}, f'budget.reserve_policy.fixed_committed.{ax_key}')
+                amt = _safe_int(
+                    entry['amount'],
+                    f'budget.reserve_policy.fixed_committed.{ax_key}.amount',
+                    1,
                     2**52,
                 )
+                tgt = _clean_line(
+                    entry['target'],
+                    f'budget.reserve_policy.fixed_committed.{ax_key}.target',
+                    120,
+                )
+                fixed_committed[ax_key] = {'amount': amt, 'target': tgt}
         if 'rationale' in raw_rp and raw_rp['rationale'] is not None:
             rationale = _clean_line(raw_rp['rationale'], 'budget.reserve_policy.rationale', 300)
 
     customized = (
         base_min < DEFAULT_MIN_RESERVE_PERMILLE
         or any(v < DEFAULT_MIN_RESERVE_PERMILLE for v in per_axis.values())
-        or any(v > 0 for v in fixed_committed.values())
+        or bool(fixed_committed)
     )
     if customized and not rationale:
         raise ValueError(
@@ -600,7 +612,9 @@ def validate_feasibility_study(
     if not isinstance(env, dict) or not env:
         raise ValueError('feasibility.budget_envelope must be a non-empty map')
     reserve_violations: list[dict[str, Any]] = []
+    axis_reserves: list[dict[str, Any]] = []
     min_axis_permille = 1000
+    min_raw_permille = 1000
     over_cap = False
     for axis, ax_row in sorted(env.items()):
         _clean_line(axis, 'budget_envelope.axis', 64)
@@ -620,7 +634,10 @@ def validate_feasibility_study(
         actual_rem = cap - used
         if res_amt > actual_rem:
             raise ValueError(f'budget_envelope.{axis}.reserve_amount exceeds unallocated headroom')
-        fixed_amt = int(fixed_map.get(axis, 0))
+        raw_permille = (actual_rem * 1000) // cap
+        fc_entry = fixed_map.get(axis)
+        fixed_amt = int(fc_entry['amount']) if isinstance(fc_entry, dict) else 0
+        fixed_target = str(fc_entry['target']) if isinstance(fc_entry, dict) else ''
         if fixed_amt > 0:
             if fixed_amt >= cap:
                 raise ValueError(f'budget.reserve_policy.fixed_committed.{axis} must be less than total_cap')
@@ -628,14 +645,30 @@ def validate_feasibility_study(
                 raise ValueError(f'budget_envelope.{axis}.estimated_used cannot be less than fixed_committed')
             eff_permille = (actual_rem * 1000) // (cap - fixed_amt)
         else:
-            eff_permille = (actual_rem * 1000) // cap
+            eff_permille = raw_permille
         axis_req = int(per_axis_req.get(axis, eff_global))
+        min_raw_permille = min(min_raw_permille, raw_permille)
         min_axis_permille = min(min_axis_permille, eff_permille)
+        axis_ok = (eff_permille >= axis_req) and (used <= cap)
+        axis_reserves.append({
+            'axis': axis,
+            'unit': ax_row['unit'],
+            'total_cap': cap,
+            'estimated_used': used,
+            'reserve_amount': actual_rem,
+            'raw_reserve_permille': raw_permille,
+            'fixed_committed_amount': fixed_amt,
+            'fixed_committed_target': fixed_target,
+            'effective_reserve_permille': eff_permille,
+            'required_permille': axis_req,
+            'passed': axis_ok,
+        })
         if eff_permille < axis_req:
             reserve_violations.append({
                 'axis': axis,
                 'total_cap': cap,
                 'estimated_used': used,
+                'raw_reserve_permille': raw_permille,
                 'reserve_permille': eff_permille,
                 'required_permille': axis_req,
             })
@@ -650,8 +683,10 @@ def validate_feasibility_study(
         'verdict': verdict,
         'feasible': verdict != 'INFEASIBLE',
         'reserve_ok': len(reserve_violations) == 0,
+        'min_raw_reserve_permille': min_raw_permille,
         'min_axis_reserve_permille': min_axis_permille,
         'required_min_reserve_permille': eff_global,
+        'axis_reserves': axis_reserves,
         'reserve_violations': reserve_violations,
         'failed_bounds': failed_bounds,
         'failed_probes': failed_probes,
@@ -869,8 +904,9 @@ def validate_ralplan_record(
     if not isinstance(ralplan, dict) or ralplan.get('schema') != RALPLAN_SCHEMA:
         raise ValueError('unsupported ralplan schema')
     allowed_rp_keys = {'schema', 'project', 'epoch', 'intent_sha256', 'max_iterations', 'status', 'iterations'}
-    if 'min_reserve_permille' in ralplan:
-        allowed_rp_keys.add('min_reserve_permille')
+    for opt_rp in ('min_reserve_permille', 'reserve_policy'):
+        if opt_rp in ralplan:
+            allowed_rp_keys.add(opt_rp)
     fields(ralplan, allowed_rp_keys, 'ralplan')
     canonical(ralplan)
 
@@ -882,6 +918,9 @@ def validate_ralplan_record(
                 f'ralplan.min_reserve_permille ({rec_res}) is lower than enforced reserve policy '
                 f'({policy["min_reserve_permille"]})'
             )
+    if 'reserve_policy' in ralplan:
+        if ralplan['reserve_policy'] != policy:
+            raise ValueError('ralplan.reserve_policy does not match enforced frozen governance/budget.yaml policy')
 
     _clean_line(ralplan['project'], 'ralplan.project', 120)
     ep = _safe_int(ralplan['epoch'], 'ralplan.epoch', 1, 10_000)
@@ -940,7 +979,14 @@ def validate_ralplan_record(
             'oracle_tree_sha256',
             'plan_sha256',
         }
-        for opt_ws in ('oracle_controls_passed', 'unimplemented_works'):
+        for opt_ws in (
+            'oracle_controls_passed',
+            'l1_controls_passed',
+            'unimplemented_works',
+            'unimplemented_work_details',
+            'budget_check_verdict',
+            'budget_check_reasons',
+        ):
             if isinstance(ws, dict) and opt_ws in ws:
                 ws_allowed.add(opt_ws)
         fields(ws, ws_allowed, f'iterations[{idx}].walking_skeleton_evidence')
@@ -949,10 +995,19 @@ def validate_ralplan_record(
         for bkey in ('l1_passed', 'dag_dry_run_passed', 'write_scope_tamper_rejected'):
             if type(ws[bkey]) is not bool:
                 raise ValueError(f'walking_skeleton_evidence.{bkey} must be bool')
-        if 'oracle_controls_passed' in ws and type(ws['oracle_controls_passed']) is not bool:
-            raise ValueError('walking_skeleton_evidence.oracle_controls_passed must be bool')
+        for opt_bkey in ('oracle_controls_passed', 'l1_controls_passed'):
+            if opt_bkey in ws and type(ws[opt_bkey]) is not bool:
+                raise ValueError(f'walking_skeleton_evidence.{opt_bkey} must be bool')
         if 'unimplemented_works' in ws:
             _string_list(ws['unimplemented_works'], 'skeleton.unimplemented_works', allow_empty=True)
+        if 'unimplemented_work_details' in ws:
+            uwd = ws['unimplemented_work_details']
+            if not isinstance(uwd, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in uwd.items()):
+                raise ValueError('walking_skeleton_evidence.unimplemented_work_details must be a str->str map')
+        if 'budget_check_verdict' in ws:
+            _clean_line(ws['budget_check_verdict'], 'skeleton.budget_check_verdict', 32)
+        if 'budget_check_reasons' in ws:
+            _string_list(ws['budget_check_reasons'], 'skeleton.budget_check_reasons', allow_empty=True)
         for hkey in ('l1_measurement_sha256', 'oracle_tree_sha256', 'plan_sha256'):
             if ws[hkey]:
                 hex_digest(ws[hkey], f'walking_skeleton_evidence.{hkey}')
@@ -962,11 +1017,12 @@ def validate_ralplan_record(
         _clean_line(ws['tamper_probe_detail'], 'skeleton.tamper_probe_detail', 240)
 
         ch = it['challenger_review']
-        fields(
-            ch,
-            {'model', 'snapshot_sha256', 'verdict', 'steelman_summary', 'work_convergence_ok', 'concerns'},
-            f'iterations[{idx}].challenger_review',
-        )
+        ch_allowed = {'model', 'snapshot_sha256', 'verdict', 'steelman_summary', 'work_convergence_ok', 'concerns'}
+        if isinstance(ch, dict) and 'requires_repo_edit' in ch:
+            ch_allowed.add('requires_repo_edit')
+        fields(ch, ch_allowed, f'iterations[{idx}].challenger_review')
+        if 'requires_repo_edit' in ch and type(ch['requires_repo_edit']) is not bool:
+            raise ValueError('challenger.requires_repo_edit must be bool')
         _clean_line(ch['model'], 'challenger.model', 120)
         if hex_digest(ch['snapshot_sha256'], 'challenger.snapshot_sha256') != snap:
             raise ValueError(f'iterations[{idx}].challenger_review snapshot_sha256 mismatch')
@@ -978,19 +1034,20 @@ def validate_ralplan_record(
         _string_list(ch['concerns'], 'challenger.concerns', allow_empty=True, max_items=16)
 
         cr = it['critic_review']
-        fields(
-            cr,
-            {
-                'model',
-                'snapshot_sha256',
-                'verdict',
-                'p0_loopholes',
-                'p1_findings',
-                'macro_guards_verified',
-                'rationale',
-            },
-            f'iterations[{idx}].critic_review',
-        )
+        cr_allowed = {
+            'model',
+            'snapshot_sha256',
+            'verdict',
+            'p0_loopholes',
+            'p1_findings',
+            'macro_guards_verified',
+            'rationale',
+        }
+        if isinstance(cr, dict) and 'requires_repo_edit' in cr:
+            cr_allowed.add('requires_repo_edit')
+        fields(cr, cr_allowed, f'iterations[{idx}].critic_review')
+        if 'requires_repo_edit' in cr and type(cr['requires_repo_edit']) is not bool:
+            raise ValueError('critic.requires_repo_edit must be bool')
         _clean_line(cr['model'], 'critic.model', 120)
         if hex_digest(cr['snapshot_sha256'], 'critic.snapshot_sha256') != snap:
             raise ValueError(f'iterations[{idx}].critic_review snapshot_sha256 mismatch')
@@ -1113,13 +1170,15 @@ def validate_ralplan_record(
                 'resolution': 'verify/run_l1.py のブロッカーを解消し全ツールチェーン貫通を確認してください（免除不可）。',
             })
         if not ws['dag_dry_run_passed'] or ws['failed_works']:
-            fw_txt = ', '.join(ws['failed_works']) or 'dag_dry_run_passed=false'
+            b_reasons = list(ws.get('budget_check_reasons') or [])
+            parts = list(ws['failed_works']) + [f'A_budget_check:{r}' for r in b_reasons]
+            fw_txt = ', '.join(parts) or 'dag_dry_run_passed=false'
             hard_blockers.append({
                 'code': 'BLK-SKEL-DAG',
                 'scope': 'Design Flow',
                 'category': 'Work Gate Plumbing Failure',
                 'summary': f'ブロック別検証スクリプトの疎通確認（Dry-Run）で失敗が発生しました ({fw_txt})。',
-                'resolution': '全 Work ノードの採点スクリプトと governance/plan.json の整合を修正してください。',
+                'resolution': '全 Work ノードの採点スクリプトおよび governance/plan.json・governance/budget.yaml の整合を修正してください。',
             })
         if not ws['executed_works']:
             pending_checks.append({

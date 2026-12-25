@@ -39,7 +39,17 @@ from .progress import ProgressEmitter
 from .trial_ledger import append_trial_record, load_trial_ledger
 
 ORACLE_PREFIX = 'verify/'
+FIXTURES_PREFIX = 'verify/fixtures/'
 GOVERNANCE_PREFIX = 'governance/'
+
+
+def _oracle_runtime_files(files):
+    """Return frozen verify/* scripts/testbenches excluding verify/fixtures/ control data."""
+    return {
+        k: v
+        for k, v in files.items()
+        if k.startswith(ORACLE_PREFIX) and not k.startswith(FIXTURES_PREFIX)
+    }
 
 
 def oracle_tree_digest(files):
@@ -112,7 +122,7 @@ def run_l1_oracle(root, revision, *, oracle_cmd='verify/run_l1.py', timeout=120)
     with TemporaryDirectory(prefix='prism-l1-oracle-', dir='/tmp') as td:
         scratch = Path(td)
         _write_tree(scratch, {k: v for k, v in files.items() if k.startswith(GOVERNANCE_PREFIX)}, readonly=True)
-        _write_tree(scratch, {k: v for k, v in files.items() if k.startswith(ORACLE_PREFIX)}, readonly=True)
+        _write_tree(scratch, _oracle_runtime_files(files), readonly=True)
         _write_tree(scratch, {k: v for k, v in files.items()
                               if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))}, readonly=True)
         measurement = _exec_oracle(
@@ -141,7 +151,7 @@ def run_work_oracle(
     allow_unfrozen_dry_run=False,
     expected_oracle_sha256=None,
     trial_ledger=None,
-    timeout=120,
+    timeout=None,
 ):
     """Execute HG1-frozen verify/ oracle against a write_scope-checked Work candidate."""
     frozen_commit = commit_sha(frozen_revision)
@@ -165,6 +175,7 @@ def run_work_oracle(
     nodes = compile_dag(parse_dag(frozen_files['governance/dag.yaml']))
     budget = parse_quantities(frozen_files['governance/budget.yaml'])
     plan = parse_json(frozen_files[PLAN_PATH])
+    timeout = int((plan.get('timeouts') or {}).get('oracle_sec', 120)) if timeout is None else int(timeout)
     compiled_graph = compile_execution_graph(nodes, plan, budget)
     plan_sha = compiled_graph['plan_sha256']
 
@@ -184,12 +195,13 @@ def run_work_oracle(
 
     scope = plan['subagent_tasks'][work_id]['write_scope']
     changed = verify_write_scope(frozen_files, candidate_files, scope)
+    eff_timeout = int((plan.get('timeouts') or {}).get('oracle_sec', 120)) if timeout is None else int(timeout)
 
-    with TemporaryDirectory(prefix='prism-work-oracle-', dir='/tmp') as td:
+    with TemporaryDirectory(prefix=f'prism-work-{work_id}-', dir='/tmp') as td:
         scratch = Path(td)
-        # Always populate governance/ and verify/ strictly from the HG1-frozen commit!
+        # Always populate governance/ and verify/ strictly from the HG1-frozen commit (excluding verify/fixtures/)!
         _write_tree(scratch, {k: v for k, v in frozen_files.items() if k.startswith(GOVERNANCE_PREFIX)}, readonly=True)
-        _write_tree(scratch, {k: v for k, v in frozen_files.items() if k.startswith(ORACLE_PREFIX)}, readonly=True)
+        _write_tree(scratch, _oracle_runtime_files(frozen_files), readonly=True)
         # Populate workspace files from frozen base, then overlay ONLY the allowed write_scope from candidate.
         base_ws = {k: v for k, v in frozen_files.items() if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))}
         cand_scope = {k: candidate_files[k] for k in scope if k in candidate_files}
@@ -203,7 +215,7 @@ def run_work_oracle(
                 'PRISM_FROZEN_COMMIT': frozen_commit,
                 'PRISM_CANDIDATE_COMMIT': candidate_commit,
             },
-            timeout=timeout,
+            timeout=eff_timeout,
         )
 
     gate = evaluate_work_gate(plan, budget, measurement)
@@ -374,10 +386,10 @@ def _execute_work_in_isolated_scratch(
     if oracle_cmd not in frozen_files:
         raise ValueError(f'frozen commit missing oracle: {oracle_cmd}')
 
-    with TemporaryDirectory(prefix=f'prism-dag-{work_id}-', dir='/tmp') as td:
+    with TemporaryDirectory(prefix=f'prism-work-{work_id}-', dir='/tmp') as td:
         scratch = Path(td)
         _write_tree(scratch, {k: v for k, v in frozen_files.items() if k.startswith(GOVERNANCE_PREFIX)}, readonly=True)
-        _write_tree(scratch, {k: v for k, v in frozen_files.items() if k.startswith(ORACLE_PREFIX)}, readonly=True)
+        _write_tree(scratch, _oracle_runtime_files(frozen_files), readonly=True)
         base_ws = {k: v for k, v in frozen_files.items() if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))}
         cand_overlay = {k: candidate_files[k] for k in overlay_scopes if k in candidate_files}
         _write_tree(scratch, {**base_ws, **cand_overlay}, readonly=True)
@@ -418,7 +430,7 @@ def run_chip_dag(
     trial_ledger=None,
     meso_propose=True,
     max_workers=4,
-    timeout=120,
+    timeout=None,
     scheduler='frontier',
     duration_hints_ms=None,
     progress_out=None,
@@ -439,6 +451,7 @@ def run_chip_dag(
     nodes = compile_dag(parse_dag(frozen_files['governance/dag.yaml']))
     budget = parse_quantities(frozen_files['governance/budget.yaml'])
     plan = parse_json(frozen_files[PLAN_PATH])
+    timeout = int((plan.get('timeouts') or {}).get('oracle_sec', 120)) if timeout is None else int(timeout)
     models_cfg = None
     if 'prism.json' in frozen_files:
         p_doc = parse_json(frozen_files['prism.json'])

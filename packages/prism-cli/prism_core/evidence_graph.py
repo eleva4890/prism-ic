@@ -911,6 +911,7 @@ def compile_hg1_evidence_graph(
 
     # 3. Walking Skeleton & Integrity Lock Bindings
     rp_policy = gate['ralplan']['reserve_policy']
+    axis_reserves = list(gate['ralplan']['feasibility'].get('axis_reserves') or [])
     req_res_permille = int(rp_policy['min_reserve_permille'])
     unimpl_works = list(ws_ev.get('unimplemented_works') or [])
     if ws_ev.get('oracle_controls_passed') is True:
@@ -920,18 +921,44 @@ def compile_hg1_evidence_graph(
         )
     else:
         plumbing_detail = f'疎通確認済 Work: {", ".join(ws_ev["executed_works"]) or "未実行"}'
+    b_reasons = list(ws_ev.get('budget_check_reasons') or [])
+    if b_reasons:
+        plumbing_detail += f' ／ A_budget_check: {", ".join(b_reasons)}'
+    min_raw_pm = int(gate['ralplan']['feasibility'].get('min_raw_reserve_permille', gate['ralplan']['feasibility']['min_axis_reserve_permille']))
     min_ax_pm = int(gate['ralplan']['feasibility']['min_axis_reserve_permille'])
-    min_ax_sign = '-' if min_ax_pm < 0 else ''
-    min_ax_abs = abs(min_ax_pm)
-    res_detail = f'最小軸予備枠: {min_ax_sign}{min_ax_abs // 10}.{min_ax_abs % 10}%'
+
+    def _pm_txt(val: int) -> str:
+        s = '-' if val < 0 else ''
+        av = abs(val)
+        return f'{s}{av // 10}.{av % 10}%'
+
+    axis_brief = ' / '.join(
+        f'{r["axis"]}: 実余白 {_pm_txt(r["raw_reserve_permille"])}'
+        + (f' (補正後 {_pm_txt(r["effective_reserve_permille"])})' if r['fixed_committed_amount'] > 0 else '')
+        + f' vs 基準 {_pm_txt(r["required_permille"])}'
+        for r in axis_reserves
+    )
+    res_detail = axis_brief or f'実余白最小: {_pm_txt(min_raw_pm)}（補正後最小: {_pm_txt(min_ax_pm)}）'
     if rp_policy.get('customized'):
-        res_detail += f'（凍結 budget.yaml policy: {rp_policy["rationale"]}）'
-    req_res_txt = f'{req_res_permille // 10}.{req_res_permille % 10}%'
+        res_detail += f' ／ 凍結 policy 理由: {rp_policy["rationale"]}'
+    res_check_label = (
+        'Physical Budget Reserve (Per-Axis Frozen Policy)'
+        if rp_policy.get('customized')
+        else f'Physical Budget Reserve (>= {_pm_txt(req_res_permille)})'
+    )
+    if ws_ev['l1_passed'] and not ws_ev['l1_blockers']:
+        l1_detail = (
+            '全ツールチェーン貫通＋L1 正負対照フィクスチャ検証 PASS (blockers: 0)'
+            if ws_ev.get('l1_controls_passed') is True
+            else '全ツールチェーン貫通 (blockers: 0) ※L1 負対照フィクスチャ未設定（run_l1.py の検出能力は未実証）'
+        )
+    else:
+        l1_detail = ', '.join(ws_ev['l1_blockers']) or 'Failed'
     skeleton_rows = [
         {
             'check': 'EDA Flow & Minimal Cell (L1)',
             'status': 'PASS' if (ws_ev['l1_passed'] and not ws_ev['l1_blockers']) else 'FAIL',
-            'detail': '全ツールチェーン貫通 (blockers: 0)' if ws_ev['l1_passed'] else ', '.join(ws_ev['l1_blockers']) or 'Failed',
+            'detail': l1_detail,
         },
         {
             'check': 'Multi-Wave Work Verification Plumbing',
@@ -944,7 +971,7 @@ def compile_hg1_evidence_graph(
             'detail': ws_ev['tamper_probe_detail'],
         },
         {
-            'check': f'Physical Budget Reserve (>= {req_res_txt})',
+            'check': res_check_label,
             'status': 'PASS' if gate['ralplan']['feasibility']['reserve_ok'] else 'FAIL',
             'detail': res_detail,
         },
@@ -1137,6 +1164,7 @@ def compile_hg1_evidence_graph(
             'pre_mortem': gate['ralplan']['pre_mortem_bindings'],
             'skeleton_checks': skeleton_rows,
             'budget_envelope': fe_rep['budget_envelope'],
+            'axis_reserves': axis_reserves,
             'bottlenecks': list(fe_rep['bottlenecks']),
             'meso_slack_plan': list(bp['meso_slack_plan']),
         },
@@ -1148,9 +1176,11 @@ def compile_hg1_evidence_graph(
             'eco_context': intent_spec.get('eco_context'),
             'pre_hg1_clear': gate['freeze_allowed'],
             'infeasible': not gate['ralplan']['feasibility']['feasible'],
+            'min_raw_reserve_permille': min_raw_pm,
             'min_axis_reserve_permille': gate['ralplan']['feasibility']['min_axis_reserve_permille'],
             'required_min_reserve_permille': req_res_permille,
             'reserve_policy': rp_policy,
+            'axis_reserves': axis_reserves,
             'interview_clarity_permille': gate['interview']['weighted_clarity_permille'],
             'ralplan_iterations': gate['ralplan']['iterations_run'],
             'snapshot_sha256': snap_sha,

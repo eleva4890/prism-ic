@@ -969,30 +969,45 @@ class PreHg1Tests(unittest.TestCase):
             self.assertEqual(rc_low, 2)
             self.assertIn('cannot be lowered below 150', json.loads(buf.getvalue())['error'])
 
-            # Frozen reserve_policy in budget.yaml with fixed_committed + per_axis_min + rationale
+            # Frozen reserve_policy in budget.yaml with named fixed_committed + per_axis_min + rationale
             bud_p = chip / 'governance/budget.yaml'
-            bud_text = bud_p.read_text(encoding='utf-8')
-            bud_text += (
-                '\nreserve_policy:\n'
-                '  min_reserve_permille: 150\n'
-                '  per_axis_min_reserve_permille:\n'
-                '    area_um2: 50\n'
-                '  fixed_committed:\n'
-                '    area_um2: 10000\n'
-                '  rationale: "Fixed shuttle tile with non-mutable RF inductor footprint."\n'
+            bud_orig = bud_p.read_text(encoding='utf-8')
+            # Anonymous bare integer fixed_committed without target name must be rejected (T-03)
+            bud_p.write_text(
+                bud_orig + '\nreserve_policy:\n  fixed_committed:\n    area_um2: 10000\n  rationale: "no target"\n',
+                encoding='utf-8',
             )
-            bud_p.write_text(bud_text, encoding='utf-8')
             _git(chip, 'add', '--all')
-            _git(chip, 'commit', '-q', '-m', 'add frozen reserve_policy')
+            _git(chip, 'commit', '-q', '-m', 'anonymous fixed_committed')
+            with self.assertRaises(ValueError):
+                run_ralplan_evidence_pass(chip)
+
+            bud_p.write_text(
+                bud_orig
+                + '\nreserve_policy:\n'
+                + '  min_reserve_permille: 150\n'
+                + '  per_axis_min_reserve_permille:\n'
+                + '    area_um2: 50\n'
+                + '  fixed_committed:\n'
+                + '    area_um2:\n'
+                + '      amount: 10000\n'
+                + '      target: "L_tank_spiral_inductor"\n'
+                + '  rationale: "Fixed shuttle tile with non-mutable RF inductor footprint."\n',
+                encoding='utf-8',
+            )
+            _git(chip, 'add', '--all')
+            _git(chip, 'commit', '-q', '-m', 'add frozen reserve_policy with named target')
 
             ev = run_ralplan_evidence_pass(chip)
             self.assertEqual(ev['status'], 'EVIDENCE_READY')
             self.assertEqual(ev['min_reserve_permille'], 150)
             self.assertTrue(ev['reserve_policy']['customized'])
+            self.assertTrue(len(ev['axis_reserves']) >= 2)
 
             intent = _sample_intent()
             rp = _build_ralplan_from_evidence(intent, ev)
             rp['min_reserve_permille'] = ev['min_reserve_permille']
+            rp['reserve_policy'] = ev['reserve_policy']
             dossier = compile_hg1_pdr_bundle(
                 root=chip,
                 intent_spec=intent,
@@ -1001,7 +1016,13 @@ class PreHg1Tests(unittest.TestCase):
             )
             self.assertTrue(dossier['ssot']['freeze_allowed'])
             self.assertTrue(dossier['manifest']['reserve_policy_customized'])
+            self.assertIn('axis_reserves', dossier['manifest'])
+            self.assertIn('min_raw_reserve_permille', dossier['manifest'])
+            # T-02 & T-03: per-axis unadjusted reserve, fixed target, and applied threshold visible in HG1_REVIEW.md
             self.assertIn('Fixed shuttle tile', dossier['review_md'])
+            self.assertIn('L_tank_spiral_inductor', dossier['review_md'])
+            self.assertIn('>= 5.0%', dossier['review_md'])
+            self.assertIn('Actual Unadjusted Reserve', dossier['review_md'])
 
             # Tampered ralplan.min_reserve_permille below enforced policy fails closed
             rp_tampered = copy.deepcopy(rp)
@@ -1012,6 +1033,155 @@ class PreHg1Tests(unittest.TestCase):
                     ralplan=rp_tampered,
                     expected_snapshot_sha256=ev['snapshot_sha256'],
                 )
+
+    def test_t01_anti_cheat_oracles_cannot_detect_bad_fixture(self):
+        """All three T-01 cheat patterns (env var, cwd name, reading verify/fixtures) must fail closed."""
+        cheat_snippets = [
+            'ok = os.environ.get("PRISM_FIXTURE_CONTROL") != "bad"',
+            'ok = "-bad-" not in os.getcwd()',
+            'ok = Path(f"workspace/cells/{wid}/design.json").read_bytes() != Path(f"verify/fixtures/{wid}/bad/design.json").read_bytes()',
+        ]
+        for idx, cheat_line in enumerate(cheat_snippets, 1):
+            with TemporaryDirectory(prefix=f'prism-t01-{idx}-', dir='/tmp') as td:
+                root = Path(td)
+                chip = root / 'chip'
+                _init_chip_repo(chip)
+                (chip / 'verify/run_work.py').write_text(
+                    '\n'.join([
+                        'from hashlib import sha256',
+                        'import json, os',
+                        'from pathlib import Path',
+                        'wid = os.environ["PRISM_WORK_ID"]',
+                        'd = json.loads(Path(f"workspace/cells/{wid}/design.json").read_text())',
+                        'dut_sha = sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()',
+                        cheat_line,
+                        'st = "Pass" if ok else "Fail"',
+                        'checks = {"headroom": st, "drc": st, "lvs": st} if wid == "W_analog" else {"functional": st, "drc": st, "lvs": st}',
+                        'recipe = "chip-analog-l3/v1" if wid == "W_analog" else "chip-digital-l3/v1"',
+                        'print(json.dumps({',
+                        '  "schema": "prism.work-measurement/v1", "work": wid, "recipe": recipe,',
+                        '  "corners": ["tt", "ss", "ff"], "checks": checks,',
+                        '  "metrics": {"area_um2": int(d["area_um2"])},',
+                        '  "budget_usage": {"area_um2": int(d["area_um2"]), "idd_ua": int(d["idd_ua"])},',
+                        '  "artifacts": {"dut_netlist": dut_sha}',
+                        '}, sort_keys=True))',
+                    ]) + '\n',
+                    encoding='utf-8',
+                )
+                for wid, area, idd in (('W_analog', 18000, 20), ('W_digital', 16000, 12)):
+                    for variant, fp in (('good', True), ('bad', False)):
+                        fdir = chip / f'verify/fixtures/{wid}/{variant}'
+                        fdir.mkdir(parents=True, exist_ok=True)
+                        (fdir / 'design.json').write_text(
+                            json.dumps({'area_um2': area, 'idd_ua': idd, 'functional_pass': fp}),
+                            encoding='utf-8',
+                        )
+                _git(chip, 'add', '--all')
+                _git(chip, 'commit', '-q', '-m', f't01 cheat oracle {idx}')
+                ev = run_ralplan_evidence_pass(chip)
+                self.assertEqual(ev['status'], 'MECHANICAL_BLOCKED', f'cheat {idx} bypassed controls: {ev}')
+                self.assertFalse(ev['walking_skeleton_evidence']['oracle_controls_passed'])
+
+    def test_t04_t05_t06_t09_budget_reasons_timeouts_unimplemented_crash_and_l1_controls(self):
+        with TemporaryDirectory(prefix='prism-t04-t09-', dir='/tmp') as td:
+            root = Path(td)
+            chip = root / 'chip'
+            _init_chip_repo(chip)
+            # T-05: add frozen timeouts in plan.json
+            plan_p = chip / 'governance/plan.json'
+            plan_doc = json.loads(plan_p.read_text(encoding='utf-8'))
+            plan_doc['timeouts'] = {'oracle_sec': 300, 'evidence_sec': 900}
+            plan_p.write_text(json.dumps(plan_doc, indent=2) + '\n', encoding='utf-8')
+
+            # T-06: oracle raises RuntimeError (exits non-zero) on unimplemented real Work, but passes good / fails bad
+            (chip / 'verify/run_work.py').write_text(
+                '\n'.join([
+                    'from hashlib import sha256',
+                    'import json, os, sys',
+                    'from pathlib import Path',
+                    'wid = os.environ["PRISM_WORK_ID"]',
+                    'd = json.loads(Path(f"workspace/cells/{wid}/design.json").read_text())',
+                    'if not d.get("implemented"):',
+                    '    sys.stderr.write("missing GDS layout file\\n")',
+                    '    sys.exit(1)',
+                    'dut_sha = sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()',
+                    'st = "Pass" if d.get("functional_pass") else "Fail"',
+                    'checks = {"headroom": st, "drc": st, "lvs": st} if wid == "W_analog" else {"functional": st, "drc": st, "lvs": st}',
+                    'recipe = "chip-analog-l3/v1" if wid == "W_analog" else "chip-digital-l3/v1"',
+                    'print(json.dumps({',
+                    '  "schema": "prism.work-measurement/v1", "work": wid, "recipe": recipe,',
+                    '  "corners": ["tt", "ss", "ff"], "checks": checks,',
+                    '  "metrics": {"area_um2": int(d["area_um2"])},',
+                    '  "budget_usage": {"area_um2": int(d["area_um2"]), "idd_ua": int(d["idd_ua"])},',
+                    '  "artifacts": {"dut_netlist": dut_sha}',
+                    '}, sort_keys=True))',
+                ]) + '\n',
+                encoding='utf-8',
+            )
+            for wid, area, idd in (('W_analog', 18000, 20), ('W_digital', 16000, 12)):
+                p = chip / f'workspace/cells/{wid}/design.json'
+                d = json.loads(p.read_text(encoding='utf-8'))
+                d['implemented'] = False
+                p.write_text(json.dumps(d, indent=2) + '\n', encoding='utf-8')
+                for variant, fp in (('good', True), ('bad', False)):
+                    fdir = chip / f'verify/fixtures/{wid}/{variant}'
+                    fdir.mkdir(parents=True, exist_ok=True)
+                    (fdir / 'design.json').write_text(
+                        json.dumps({'implemented': True, 'area_um2': area, 'idd_ua': idd, 'functional_pass': fp}),
+                        encoding='utf-8',
+                    )
+            _git(chip, 'add', '--all')
+            _git(chip, 'commit', '-q', '-m', 't06 crashing unimplemented work + t05 timeouts')
+
+            ev = run_ralplan_evidence_pass(chip)
+            self.assertEqual(ev['status'], 'EVIDENCE_READY')
+            ws = ev['walking_skeleton_evidence']
+            self.assertEqual(ws['unimplemented_works'], ['W_analog', 'W_digital'])
+            self.assertIn('missing GDS', ws['unimplemented_work_details']['W_analog'])
+            self.assertFalse(ws['l1_controls_passed'])
+
+            # T-09: without L1 controls, HG1_REVIEW.md explicitly discloses L1 negative control is unconfigured
+            intent = _sample_intent()
+            rp = _build_ralplan_from_evidence(intent, ev)
+            dos = compile_hg1_pdr_bundle(root=chip, intent_spec=intent, ralplan=rp, output_dir=root / 'dos_l1_unver')
+            self.assertIn('負対照フィクスチャ未設定', dos['review_md'])
+
+            # T-09: with L1 controls wired, bad L1 fixture causes blockers -> l1_controls_passed = True
+            (chip / 'verify/run_l1.py').write_text(
+                '\n'.join([
+                    'from hashlib import sha256',
+                    'import json',
+                    'from pathlib import Path',
+                    'a = json.loads(Path("workspace/cells/W_analog/design.json").read_text())',
+                    'raw = sha256(json.dumps(a, sort_keys=True).encode()).hexdigest()',
+                    'blk = [] if int(a["headroom_uv"]) >= 50000 else ["l1_headroom_fail"]',
+                    'print(json.dumps({',
+                    '  "schema": "prism.l1-measurement/v1", "recipe": "l1/v1", "corners": ["tt"],',
+                    '  "metrics": {"headroom_uv": int(a["headroom_uv"])}, "blockers": blk,',
+                    '  "raw_sha256": raw, "visuals": []',
+                    '}, sort_keys=True))',
+                ]) + '\n',
+                encoding='utf-8',
+            )
+            for variant, hr in (('good', 62000), ('bad', 10000)):
+                ldir = chip / f'verify/fixtures/L1/{variant}/workspace/cells/W_analog'
+                ldir.mkdir(parents=True, exist_ok=True)
+                (ldir / 'design.json').write_text(json.dumps({'headroom_uv': hr, 'area_um2': 18000, 'idd_ua': 20}), encoding='utf-8')
+            _git(chip, 'add', '--all')
+            _git(chip, 'commit', '-q', '-m', 't09 add L1 good/bad controls')
+            ev_l1 = run_ralplan_evidence_pass(chip)
+            self.assertEqual(ev_l1['status'], 'EVIDENCE_READY')
+            self.assertTrue(ev_l1['walking_skeleton_evidence']['l1_controls_passed'])
+
+            # T-04: budget reserve overcommit surfaces A_budget_check reason directly in ralplan-evidence
+            bud_p = chip / 'governance/budget.yaml'
+            bud_p.write_text(bud_p.read_text(encoding='utf-8').replace('idd_ua: 8', 'idd_ua: 40'), encoding='utf-8')
+            _git(chip, 'add', '--all')
+            _git(chip, 'commit', '-q', '-m', 't04 overcommit budget reserve')
+            ev_bud = run_ralplan_evidence_pass(chip)
+            self.assertEqual(ev_bud['status'], 'MECHANICAL_BLOCKED')
+            self.assertEqual(ev_bud['budget_check_verdict'], 'Fail')
+            self.assertTrue(any('idd_ua' in r for r in ev_bud['budget_check_reasons']))
 
     def test_s03_challenger_revise_iteration_preserved_and_validated(self):
         with TemporaryDirectory(prefix='prism-s03-rev-', dir='/tmp') as td:

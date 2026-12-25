@@ -53,6 +53,14 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
     if isinstance(plan, dict) and 'regret_policy' in plan:
         allowed_top.add('regret_policy')
         normalize_regret_policy(plan['regret_policy'])
+    if isinstance(plan, dict) and 'timeouts' in plan:
+        allowed_top.add('timeouts')
+        tm = plan['timeouts']
+        fields(tm, {'oracle_sec', 'evidence_sec'}, 'timeouts')
+        o_sec = _int_range(tm['oracle_sec'], 'timeouts.oracle_sec', 30, 3600)
+        e_sec = _int_range(tm['evidence_sec'], 'timeouts.evidence_sec', 60, 7200)
+        if e_sec < o_sec:
+            raise ValueError('timeouts.evidence_sec must be >= timeouts.oracle_sec')
     fields(plan, allowed_top, 'development plan')
     if plan['schema'] != SCHEMA or type(plan['epoch']) is not int or plan['epoch'] != epoch:
         raise ValueError('unsupported development plan schema or epoch')

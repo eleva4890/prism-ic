@@ -12,8 +12,17 @@ const MAX_READ_BYTES = 262_144;
 const REQUIRED_HEAD_JSON_FILES = ['prism.json', 'governance/contract.json', 'governance/plan.json'] as const;
 const REQUIRED_HEAD_TEXT_FILES = ['governance/dag.yaml', 'governance/budget.yaml'] as const;
 const OPTIONAL_HEAD_TEXT_FILES = ['governance/floorplan.yaml'] as const;
-const REPO_DEFECT_PATTERN =
-  /(governance\/|verify\/|\bdag\.yaml\b|\bbudget\.yaml\b|\bcontract\.json\b|\bplan\.json\b|\bfloorplan\.yaml\b|\brun_feasibility\.py\b|\brun_l1\.py\b|\brun_work\.py\b)/i;
+
+function resolvePlanTimeouts(chipContext: Record<string, JsonValue>): { oracleSec: number; evidenceMs: number } {
+  const gov = record(chipContext.governance) ? chipContext.governance : null;
+  const plan = gov && record(gov['governance/plan.json']) ? gov['governance/plan.json'] : null;
+  const tm = plan && record(plan.timeouts) ? plan.timeouts : null;
+  const rawOracle = tm && typeof tm.oracle_sec === 'number' && Number.isSafeInteger(tm.oracle_sec) ? tm.oracle_sec : 120;
+  const rawEvidence = tm && typeof tm.evidence_sec === 'number' && Number.isSafeInteger(tm.evidence_sec) ? tm.evidence_sec : 240;
+  const oracleSec = Math.max(30, Math.min(3600, rawOracle));
+  const evidenceSec = Math.max(oracleSec, Math.max(60, Math.min(7200, rawEvidence)));
+  return { oracleSec, evidenceMs: evidenceSec * 1000 };
+}
 
 function validateIntentPath(raw: unknown): string {
   if (typeof raw !== 'string' || !raw.trim() || raw.length > 512) {
@@ -98,17 +107,6 @@ async function readCommittedChipContext(ctx: Context, intentPath: string): Promi
   return out;
 }
 
-function criticRequiresRepoEdit(critic: Record<string, JsonValue>): boolean {
-  const loopholes = critic.p0_loopholes;
-  if (!Array.isArray(loopholes) || loopholes.length === 0) return false;
-  return loopholes.some(item => {
-    if (!record(item)) return false;
-    const scope = typeof item.scope === 'string' ? item.scope : '';
-    const summary = typeof item.summary === 'string' ? item.summary : '';
-    return REPO_DEFECT_PATTERN.test(scope) || REPO_DEFECT_PATTERN.test(summary);
-  });
-}
-
 async function archiveJson(ctx: Context, payload: JsonValue) {
   return typeof ctx.evidence === 'function' ? ctx.evidence(canonical(payload)) : undefined;
 }
@@ -163,18 +161,22 @@ async function runDeterministicEvidence(
   ctx: Context,
   minReservePermille: number | null,
   maxWorkers: number,
+  timeouts: { oracleSec: number; evidenceMs: number },
 ): Promise<Record<string, JsonValue>> {
   const baseEnv = cliEnvironment();
   const env: Record<string, string> = {
     ...baseEnv,
     PRISM_MAX_WORKERS: String(maxWorkers),
+    PRISM_ORACLE_TIMEOUT: String(timeouts.oracleSec),
   };
-  let cmd = '"$PRISM_CLI" ralplan-evidence --root . --json --workers "$PRISM_MAX_WORKERS"';
+  let cmd =
+    '"$PRISM_CLI" ralplan-evidence --root . --json ' +
+    '--workers "$PRISM_MAX_WORKERS" --timeout "$PRISM_ORACLE_TIMEOUT"';
   if (minReservePermille !== null) {
     env.PRISM_MIN_RESERVE_PERMILLE = String(minReservePermille);
     cmd += ' --min-reserve-permille "$PRISM_MIN_RESERVE_PERMILLE"';
   }
-  const res = await ctx.shell(cmd, { timeoutMs: 240_000, env });
+  const res = await ctx.shell(cmd, { timeoutMs: timeouts.evidenceMs, env });
   if (res.exitCode !== 0 && res.exitCode !== 1) {
     throw new Error(`ralplan-evidence blocked (exit ${res.exitCode})`);
   }
@@ -314,11 +316,12 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
     // Stage 1: Deterministic HEAD context + compile-graph + Feasibility Study + Walking Skeleton BEFORE spending LLM tokens.
     ctx.phase('Pre-HG1 · 1/4 Deterministic compile-graph & ralplan-evidence');
     const chipContext = await readCommittedChipContext(ctx, intentPath);
+    const timeouts = resolvePlanTimeouts(chipContext);
     const compiledGraph = await runCompileGraph(ctx);
     const cgRef = await archiveJson(ctx, compiledGraph);
     if (cgRef) archive['CompiledGraph.json'] = { ...cgRef };
 
-    const evidence = await runDeterministicEvidence(ctx, cliMinReservePermille, maxWorkers);
+    const evidence = await runDeterministicEvidence(ctx, cliMinReservePermille, maxWorkers, timeouts);
     const snapshotSha = typeof evidence.snapshot_sha256 === 'string' ? evidence.snapshot_sha256 : '';
     const effectiveMinReserve =
       typeof evidence.min_reserve_permille === 'number' && Number.isSafeInteger(evidence.min_reserve_permille)
@@ -418,7 +421,9 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
         outputSchema: challengerSchema,
         task:
           'Challenge the planner_blueprint against the deterministic Feasibility Study, Walking Skeleton evidence, ' +
-          'and governance files. Echo the exact snapshot_sha256. Return REVISE if any assumption or binding is unsupported.',
+          'and governance files. Echo the exact snapshot_sha256. Return REVISE if any assumption or binding is unsupported. ' +
+          'Set requires_repo_edit=true ONLY if fixing the issue requires modifying committed governance/* or verify/* files; ' +
+          'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
         data: {
           iteration,
           snapshot_sha256: snapshotSha,
@@ -452,12 +457,34 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
             model: 'skipped/challenger-revise',
             snapshot_sha256: snapshotSha,
             verdict: 'SKIPPED_CHALLENGER_REVISE',
+            requires_repo_edit: false,
             p0_loopholes: [],
             p1_findings: [],
             macro_guards_verified: false,
             rationale: 'Cross-vendor critic skipped because challenger requested revision.',
           },
         });
+        if (challenge.requires_repo_edit === true) {
+          return {
+            report: {
+              schema: 'prism.pre-hg1-ralplan/v1',
+              status: 'COMMIT_REVISION_REQUIRED',
+              requires_repo_edit: true,
+              iterations_used: iteration,
+              snapshot_sha256: snapshotSha,
+              blueprint_sha256: lastBlueprintSha,
+              ralplan_sha256: '',
+              min_reserve_permille: effectiveMinReserve,
+              challenge_verdict: 'REVISE',
+              critic_verdict: 'SKIPPED_CHALLENGER_REVISE',
+              freeze_allowed: false,
+              short_circuited_at: 'challenger_repo_fix',
+              can_promote: false,
+              can_approve_from_file: false,
+            },
+            archive,
+          };
+        }
         priorFeedback = { stage: 'challenger', iteration, report: challenge };
         if (iteration < maxIterations) continue;
         return {
@@ -489,7 +516,9 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
         outputSchema: criticSchema,
         task:
           'Independently audit the planner_blueprint, deterministic evidence, governance files, and challenger_review. ' +
-          'Echo the exact snapshot_sha256. Return REJECT if any P0 loophole, reward-hacking gap, or missing macro guard exists.',
+          'Echo the exact snapshot_sha256. Return REJECT if any P0 loophole, reward-hacking gap, or missing macro guard exists. ' +
+          'Set requires_repo_edit=true ONLY if fixing the defect requires modifying committed governance/* or verify/* files; ' +
+          'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
         data: {
           iteration,
           snapshot_sha256: snapshotSha,
@@ -529,6 +558,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
           epoch: epochNum,
           intent_sha256: intentSha,
           min_reserve_permille: effectiveMinReserve,
+          ...(record(evidence.reserve_policy) ? { reserve_policy: evidence.reserve_policy } : {}),
           max_iterations: maxIterations,
           status: 'CONSENSUS_APPROVED',
           iterations: completedIterations,
@@ -584,7 +614,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
         };
       }
 
-      if (critic.verdict === 'REJECT' && criticRequiresRepoEdit(critic)) {
+      if (critic.verdict === 'REJECT' && critic.requires_repo_edit === true) {
         return {
           report: {
             schema: 'prism.pre-hg1-ralplan/v1',

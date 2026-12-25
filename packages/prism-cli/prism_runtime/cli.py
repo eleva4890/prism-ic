@@ -944,7 +944,7 @@ def main(argv=None):
                         help='diagnostic-only local run without HG1 Freeze (sets work_released=false)')
     o_work.add_argument('--oracle-sha256', help='expected HG1-frozen verify/ tree SHA-256')
     o_work.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path outside chip repo')
-    o_work.add_argument('--timeout', type=int, default=120)
+    o_work.add_argument('--timeout', type=int, default=None, help='override oracle timeout in seconds (defaults to plan.json timeouts.oracle_sec or 120)')
     o_work.add_argument('--json', action='store_true')
     o_work.set_defaults(handler=_oracle_work)
     o_dag = commands.add_parser(
@@ -966,7 +966,7 @@ def main(argv=None):
     o_dag.add_argument('--scheduler', choices=('frontier', 'wave'), default='frontier',
                        help='Work scheduling engine: dynamic dependency-frontier (default) or synchronous wave')
     o_dag.add_argument('--workers', type=int, default=4, help='parallel Work execution width (1-8)')
-    o_dag.add_argument('--timeout', type=int, default=120)
+    o_dag.add_argument('--timeout', type=int, default=None, help='override oracle timeout in seconds (defaults to plan.json timeouts.oracle_sec or 120)')
     o_dag.add_argument('--progress-out', type=Path,
                        help='external JSON path updated atomically on each DAG/Work transition for live dashboard')
     o_dag.add_argument('--json', action='store_true')
@@ -1006,7 +1006,7 @@ def main(argv=None):
         help='tighten minimum physical reserve in permille (>= 150; lower values must be frozen in governance/budget.yaml)',
     )
     rp_ev.add_argument('--workers', type=int, default=4)
-    rp_ev.add_argument('--timeout', type=int, default=120)
+    rp_ev.add_argument('--timeout', type=int, default=None, help='override oracle timeout in seconds (defaults to plan.json timeouts.oracle_sec or 120)')
     rp_ev.add_argument('--output', type=Path, help='external output path for ralplan_evidence.json')
     rp_ev.add_argument('--progress-out', type=Path,
                        help='external JSON path updated atomically during Feasibility, L1, and DAG dry-run stages')

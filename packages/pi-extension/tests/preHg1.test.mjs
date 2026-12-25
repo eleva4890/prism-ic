@@ -34,11 +34,12 @@ const MOCK_PLANNER_SCHEMA = {
 const MOCK_CHALLENGER_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['model', 'snapshot_sha256', 'verdict', 'steelman_summary', 'work_convergence_ok', 'concerns'],
+  required: ['model', 'snapshot_sha256', 'verdict', 'requires_repo_edit', 'steelman_summary', 'work_convergence_ok', 'concerns'],
   properties: {
     model: { type: 'string' },
     snapshot_sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' },
     verdict: { type: 'string', enum: ['PASS', 'REVISE'] },
+    requires_repo_edit: { type: 'boolean' },
     steelman_summary: { type: 'string' },
     work_convergence_ok: { type: 'boolean' },
     concerns: { type: 'array', items: { type: 'string' } },
@@ -47,11 +48,12 @@ const MOCK_CHALLENGER_SCHEMA = {
 const MOCK_CRITIC_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['model', 'snapshot_sha256', 'verdict', 'p0_loopholes', 'p1_findings', 'macro_guards_verified', 'rationale'],
+  required: ['model', 'snapshot_sha256', 'verdict', 'requires_repo_edit', 'p0_loopholes', 'p1_findings', 'macro_guards_verified', 'rationale'],
   properties: {
     model: { type: 'string' },
     snapshot_sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' },
     verdict: { type: 'string', enum: ['APPROVE', 'REJECT'] },
+    requires_repo_edit: { type: 'boolean' },
     p0_loopholes: { type: 'array' },
     p1_findings: { type: 'array' },
     macro_guards_verified: { type: 'boolean' },
@@ -111,7 +113,9 @@ function makeCtx({
   evidenceExit = 0,
   evidenceMinReserve = 150,
   challengeSeq = ['PASS'],
+  challengeRepoEditSeq = [false],
   criticSeq = ['APPROVE'],
+  criticRepoEditSeq = [false],
   criticLoopholesSeq = null,
   macroSeq = [true],
   ralplanFreezeAllowed = true,
@@ -235,11 +239,14 @@ function makeCtx({
         return VALID_BLUEPRINT;
       }
       if (options.prismMode === 'pre_hg1_challenge') {
-        const verdict = challengeSeq[Math.min(chIdx++, challengeSeq.length - 1)];
+        const idx = chIdx++;
+        const verdict = challengeSeq[Math.min(idx, challengeSeq.length - 1)];
+        const repoEdit = challengeRepoEditSeq[Math.min(idx, challengeRepoEditSeq.length - 1)];
         return {
           model: 'google-ai-ultra/gemini-4-carbon:high',
           snapshot_sha256: SNAP,
           verdict,
+          requires_repo_edit: repoEdit,
           steelman_summary: 'Reviewed against evidence.',
           work_convergence_ok: true,
           concerns: [],
@@ -248,6 +255,7 @@ function makeCtx({
       if (options.prismMode === 'pre_hg1_critic') {
         const idx = Math.min(crIdx, criticSeq.length - 1);
         const verdict = criticSeq[idx];
+        const repoEdit = criticRepoEditSeq[Math.min(crIdx, criticRepoEditSeq.length - 1)];
         const macroVerified = macroSeq[Math.min(crIdx, macroSeq.length - 1)];
         const customLoopholes = criticLoopholesSeq ? criticLoopholesSeq[Math.min(crIdx, criticLoopholesSeq.length - 1)] : null;
         crIdx++;
@@ -255,6 +263,7 @@ function makeCtx({
           model: 'openai-codex/gpt-6.3-astra:high',
           snapshot_sha256: SNAP,
           verdict,
+          requires_repo_edit: repoEdit,
           p0_loopholes: customLoopholes ?? (verdict === 'REJECT' ? [{ id: 'P0-1', scope: 'W_analog', summary: 'Missing ss corner check' }] : []),
           p1_findings: [],
           macro_guards_verified: macroVerified,
@@ -411,23 +420,46 @@ test('prismPreHg1Ralplan preserves Challenger REVISE round in Ralplan.json and s
     }
   }));
 
-test('prismPreHg1Ralplan stops immediately with COMMIT_REVISION_REQUIRED when Critic flags governance/ or verify/ defect', () =>
+test('prismPreHg1Ralplan uses explicit requires_repo_edit boolean on Critic and Challenger (T-07)', () =>
   makeEnv(async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'prism-prehg1-repo-'));
     const intentFile = join(tmp, 'intent.json');
     writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Test Chip', epoch: 1 }));
     try {
-      const { ctx, calls } = makeCtx({
+      // 1. Critic REJECT with requires_repo_edit=true (no filenames in text!) -> immediate COMMIT_REVISION_REQUIRED
+      const c1 = makeCtx({
         criticSeq: ['REJECT'],
-        criticLoopholesSeq: [[{ id: 'P0-REPO', scope: 'verify/run_work.py', summary: 'Missing worst corner sweep in verify/run_work.py' }]],
+        criticRepoEditSeq: [true],
+        criticLoopholesSeq: [[{ id: 'P0-REPO', scope: 'Verification', summary: 'Oracle accepts self-reported booleans' }]],
         macroSeq: [false],
       });
-      const { report } = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 4 }, ctx);
-      assert.equal(report.status, 'COMMIT_REVISION_REQUIRED');
-      assert.equal(report.requires_repo_edit, true);
-      assert.equal(report.short_circuited_at, 'critic_repo_fix');
-      assert.equal(report.iterations_used, 1);
-      assert.equal(calls.filter(c => c.kind === 'agent').length, 3);
+      const r1 = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 4 }, c1.ctx);
+      assert.equal(r1.report.status, 'COMMIT_REVISION_REQUIRED');
+      assert.equal(r1.report.requires_repo_edit, true);
+      assert.equal(r1.report.short_circuited_at, 'critic_repo_fix');
+      assert.equal(r1.report.iterations_used, 1);
+
+      // 2. Critic REJECT with requires_repo_edit=false (even mentioning governance/budget.yaml) -> continues iterating!
+      const c2 = makeCtx({
+        criticSeq: ['REJECT', 'APPROVE'],
+        criticRepoEditSeq: [false, false],
+        criticLoopholesSeq: [[{ id: 'P0-PROSE', scope: 'Blueprint', summary: 'Blueprint text mismatches governance/budget.yaml' }], []],
+        macroSeq: [false, true],
+      });
+      const r2 = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 3 }, c2.ctx);
+      assert.equal(r2.report.status, 'READY_FOR_HG1_DOSSIER');
+      assert.equal(r2.report.iterations_used, 2);
+
+      // 3. Challenger REVISE with requires_repo_edit=true -> immediate COMMIT_REVISION_REQUIRED (0 Critic calls)
+      const c3 = makeCtx({
+        challengeSeq: ['REVISE'],
+        challengeRepoEditSeq: [true],
+      });
+      const r3 = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 3 }, c3.ctx);
+      assert.equal(r3.report.status, 'COMMIT_REVISION_REQUIRED');
+      assert.equal(r3.report.short_circuited_at, 'challenger_repo_fix');
+      assert.equal(r3.report.iterations_used, 1);
+      assert.equal(c3.calls.filter(c => c.kind === 'agent' && c.mode === 'pre_hg1_critic').length, 0);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -529,7 +561,9 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
         '  per_axis_min_reserve_permille:',
         '    area_um2: 50',
         '  fixed_committed:',
-        '    area_um2: 40000',
+        '    area_um2:',
+        '      amount: 40000',
+        '      target: "L_rf_spiral_inductor"',
         '  rationale: "Fixed shuttle tile with 40% fixed RF inductor footprint."',
         'allocations:',
         '  W_analog:',
@@ -563,6 +597,7 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
         },
         compute_budget: { hard_cap_usd_cents: 5000, max_tokens: 1000000, max_cpu_minutes: 600, reserve_pct: 15, warn_pct: 80, stop_pct: 100 },
         abort_policy: { stagnation_limit: 3, physical_impossibility_pct: 30, max_oracle_failures: 2 },
+        timeouts: { oracle_sec: 300, evidence_sec: 900 },
       }, null, 2) + '\n');
       // Unimplemented pre-design Works (fail real post-HG1 gate!)
       write('workspace/cells/W_analog/design.json', JSON.stringify({ implemented: false, area_um2: 65000, power_uw: 500 }) + '\n');
@@ -689,6 +724,7 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
               model: 'google-ai-ultra/gemini-4-carbon:high',
               snapshot_sha256: snap,
               verdict: chCount === 1 ? 'REVISE' : 'PASS',
+              requires_repo_edit: false,
               steelman_summary: chCount === 1 ? 'Refine plot plan coverage.' : 'All bindings verified.',
               work_convergence_ok: chCount > 1,
               concerns: chCount === 1 ? ['Clarify worst-case sweep'] : [],
@@ -699,6 +735,7 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
               model: 'openai-codex/gpt-6.3-astra:high',
               snapshot_sha256: snap,
               verdict: 'APPROVE',
+              requires_repo_edit: false,
               p0_loopholes: [],
               p1_findings: [],
               macro_guards_verified: true,

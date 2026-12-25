@@ -584,9 +584,11 @@ def evaluate_hg1_ssot(
         'worst_metric': view['boundary_cliffs']['worst_metric'],
         'bottlenecks': view['boundary_cliffs']['bottlenecks'],
         'budget_envelope': view['boundary_cliffs']['budget_envelope'],
+        'min_raw_reserve_permille': meta.get('min_raw_reserve_permille', meta['min_axis_reserve_permille']),
         'min_axis_reserve_permille': meta['min_axis_reserve_permille'],
         'required_min_reserve_permille': meta.get('required_min_reserve_permille', 150),
         'reserve_policy': meta.get('reserve_policy') or {'min_reserve_permille': 150, 'customized': False, 'rationale': ''},
+        'axis_reserves': list(meta.get('axis_reserves') or []),
         'interview_clarity_permille': meta['interview_clarity_permille'],
         'ralplan_iterations': meta['ralplan_iterations'],
         'alternatives': view['compare']['alternatives'],
@@ -634,14 +636,22 @@ def hg1_pdr_review_md(
     eco = ssot.get('eco_context')
     baseline_lbl = f'Rev. {ep} (Initial Kickoff)' if not eco else f'Rev. {ep} (ECO Re-Freeze)'
     bud = ssot['budget']
+    min_raw_pct = ssot.get('min_raw_reserve_permille', ssot['min_axis_reserve_permille']) / 10.0
     min_res_pct = ssot['min_axis_reserve_permille'] / 10.0
     req_res_pct = ssot.get('required_min_reserve_permille', 150) / 10.0
     rp_pol = ssot.get('reserve_policy') or {}
-    res_policy_note = (
-        f'基準 `>= {req_res_pct:.1f}%`（凍結 `budget.yaml` policy: {_cell_safe(rp_pol.get("rationale", ""))}）'
-        if rp_pol.get('customized')
-        else f'基準 `>= {req_res_pct:.1f}%`（配線寄生・レイアウト膨張に対する安全余白）'
-    )
+    axis_reserves = list(ssot.get('axis_reserves') or [])
+    has_fixed = any(int(r.get('fixed_committed_amount') or 0) > 0 for r in axis_reserves)
+    if rp_pol.get('customized'):
+        res_val_str = (
+            f'実余白 **`{min_raw_pct:.1f}%`**（固定分補正後 `{min_res_pct:.1f}%`）'
+            if has_fixed
+            else f'実余白 **`{min_raw_pct:.1f}%`**'
+        )
+        res_policy_note = f'軸別凍結 `budget.yaml` policy 適用（詳細下表）: {_cell_safe(rp_pol.get("rationale", ""))}'
+    else:
+        res_val_str = f'**`{min_raw_pct:.1f}%`**'
+        res_policy_note = f'基準 `>= {req_res_pct:.1f}%`（配線寄生・レイアウト膨張に対する安全余白）'
 
     status_banner = {
         'EXPLORATION_BLOCKED': f'🔴 **EXPLORATION BLOCKED**（{ssot["headline_reason"]}）',
@@ -697,11 +707,32 @@ def hg1_pdr_review_md(
         f'| **Hard Blocker（免除不可）** | **`{len(ssot["hard_blockers"])} 件`** | 物理不成立・予備枠不足・テスト保護失敗・独立監査差し戻し |',
         f'| **Pending Readiness Check（免除不可）** | **`{len(ssot["pending_checks"])} 件`** | ツール未貫通・抜け穴対策未バインド・仕様曖昧度残存 |',
         f'| **Accepted Boundary / Exclusion** | **`{len(ssot["waivable_risks"])} 件`** | 着工時に人間が明示受容するモデル化境界・対象外条件 |',
-        f'| **物理バジェット最小予備余白** | **`{min_res_pct:.1f}%`** | {res_policy_note} |',
+        f'| **物理バジェット最小予備余白** | {res_val_str} | {res_policy_note} |',
         f'| **投入許可する最大探索予算** | LLM **`{_usd(bud["hard_cap_usd_cents"])}`** · **`{bud["remaining_cpu_h"]:.1f} CPU-h`** | 消化 `{bud["warn_pct"]}%` 警告 ／ `{bud["stop_pct"]}%` 自動強制停止 |',
         f'| **Approve Spec Freeze 可否** | **{"🟢 選択可能" if ssot["freeze_allowed"] else "🔴 選択不可（Unavailable）"}** | {_cell_safe(ssot["allowed_actions"]["APPROVE_SPEC_FREEZE"]["reason"])} |',
         '',
     ])
+
+    if axis_reserves:
+        lines.extend([
+            '### 物理バジェット軸別余白・適用基準一覧（実余白 vs 固定構造物補正後 vs 適用基準）',
+            '| Axis | Estimated Used | Total Cap | Actual Unadjusted Reserve | Fixed Committed (Amount / Target) | Effective Reserve | Applied Threshold | Status |',
+            '|---|---|---|---|---|---|---|---|',
+        ])
+        for ar in axis_reserves:
+            u = f' {ar["unit"]}' if ar.get('unit') else ''
+            raw_p = ar['raw_reserve_permille'] / 10.0
+            eff_p = ar['effective_reserve_permille'] / 10.0
+            req_p = ar['required_permille'] / 10.0
+            fc_amt = int(ar.get('fixed_committed_amount') or 0)
+            fc_str = f'`{fc_amt:,}{u}` ({_cell_safe(ar.get("fixed_committed_target", ""))})' if fc_amt > 0 else '—'
+            st_icon = '🟢 PASS' if ar.get('passed') else '🔴 FAIL'
+            lines.append(
+                f'| **`{_cell_safe(ar["axis"])}`** | `{ar["estimated_used"]:,}{u}` | `{ar["total_cap"]:,}{u}` '
+                f'| **`{ar["reserve_amount"]:,}{u}` (`{raw_p:.1f}%`)** | {fc_str} '
+                f'| `{eff_p:.1f}%` | `>= {req_p:.1f}%` | {st_icon} |'
+            )
+        lines.append('')
 
     if ssot['hard_blockers'] or ssot['pending_checks']:
         lines.extend([
@@ -1668,14 +1699,22 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
         blk_cnt = len(ssot['hard_blockers'])
         scope_val = 'Ready & Locked' if (blk_cnt == 0 and pnd_cnt == 0) else f'Blocked ({blk_cnt + pnd_cnt})'
         scope_tone = 'ok' if (blk_cnt == 0 and pnd_cnt == 0) else ('bad' if blk_cnt > 0 else 'warn')
-        res_pct = ssot.get('min_axis_reserve_permille', 0) / 10.0
+        raw_pct = ssot.get('min_raw_reserve_permille', ssot.get('min_axis_reserve_permille', 0)) / 10.0
+        eff_pct = ssot.get('min_axis_reserve_permille', 0) / 10.0
         req_res_pct = ssot.get('required_min_reserve_permille', 150) / 10.0
-        res_tone = 'ok' if res_pct >= req_res_pct else 'bad'
-        res_sub = (
-            f'Frozen policy >= {req_res_pct:.1f}% (budget.yaml)'
-            if (ssot.get('reserve_policy') or {}).get('customized')
-            else f'Minimum {req_res_pct:.1f}% headroom rule'
+        all_res_ok = all(r.get('passed', True) for r in (ssot.get('axis_reserves') or [])) and (
+            len(ssot.get('axis_reserves') or []) > 0 or eff_pct >= req_res_pct
         )
+        res_tone = 'ok' if all_res_ok else 'bad'
+        has_fixed_hero = any(int(r.get('fixed_committed_amount') or 0) > 0 for r in (ssot.get('axis_reserves') or []))
+        if (ssot.get('reserve_policy') or {}).get('customized'):
+            res_sub = (
+                f'Frozen per-axis policy (adj {eff_pct:.1f}%)'
+                if has_fixed_hero
+                else 'Frozen per-axis policy (see table)'
+            )
+        else:
+            res_sub = f'Minimum {req_res_pct:.1f}% headroom rule'
         cap_cents = bud.get('hard_cap_usd_cents', bud['remaining_usd_cents'])
 
         chips = []
@@ -1698,7 +1737,7 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
             '<div class="kpi-grid">'
             f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
             f'<div class="kpi {scope_tone}"><small>Flow &amp; Testbench Locks</small><b>{_esc(scope_val)}</b><span>Hard Blocker: {blk_cnt} / Pending: {pnd_cnt}</span></div>'
-            f'<div class="kpi {res_tone}"><small>Physical Budget Reserve</small><b>{res_pct:.1f}%</b><span>{_esc(res_sub)}</span></div>'
+            f'<div class="kpi {res_tone}"><small>Actual Budget Reserve</small><b>{raw_pct:.1f}%</b><span>{_esc(res_sub)}</span></div>'
             f'<div class="kpi ok"><small>Max Exploration Spend Cap</small><b>{_usd(cap_cents)}</b><span>{bud["remaining_cpu_h"]:.1f} CPU-h · Auto-stop @ {bud.get("stop_pct", 100)}%</span></div>'
             '</div>'
             f'<div class="hero-actions"><span class="act-lbl">Available Decisions:</span>{"".join(chips)}</div>'
