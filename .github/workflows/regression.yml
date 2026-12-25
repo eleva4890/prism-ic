@@ -32,7 +32,7 @@ jobs:
             exit 0
           fi
           changed=$(git diff --name-only "$base" HEAD || true)
-          if printf '%s\n' "$changed" | grep -Eq '^(packages/prism-cli/tests_legacy/|packages/prism-cli/adapters/undine/|packages/prism-cli/prism_core/(dac|bank_|buffer_bank|sensor|tt_origin|hg2|hg2_ci|l1)|packages/prism-cli/prism_runtime/(dac_|bank_|tt_|undine_|hg2_ci|hg2_rehearsal|hg2_review|hg2_measure|hg2_originals)|ci/undine/|tools/yubikey/(test_hg2_ceremony|e2e)\.py)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(packages/prism-cli/tests_legacy/|packages/prism-cli/adapters/(undine|mock)/|packages/prism-cli/prism_core/(dac|bank_|buffer_bank|sensor|tt_origin|hg2|hg2_ci|l1|search|atomic)|packages/prism-cli/prism_runtime/(dac_|bank_|tt_|undine_|hg2_ci|hg2_rehearsal|hg2_review|hg2_measure|hg2_originals|eco|search|work_pr|reviews|ci|audit)|ci/undine/|tools/yubikey/(test_hg2_ceremony|e2e)\.py)'; then
             echo "run_legacy=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_legacy=false" >> "$GITHUB_OUTPUT"

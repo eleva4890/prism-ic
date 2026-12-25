@@ -28,7 +28,7 @@ Production code does not execute Lean output; [check.py](../formal/budget/check.
 | Ceiling & ppm | `dac_work.audit`, `atomic._ppm` | Unit boundaries, positive/negative margins, fixed-seed random cases |
 | `transfer` | `budget.transfer` | Sequential 2–4 block transfers (accept/reject) plus 128 cases swapping history to another pair's limit overrun |
 
-Production rejects sums ≥ 2^53 (checked on boundary inputs). Pre-transfer receipt, epoch, and Git replay checks live in [test_eco.py](../packages/prism-cli/tests/test_eco.py). For the [reference buffer bank](buffer-bank.md#budget-and-integration), `applicable_iff` and `veto_stops` cross-check all 64 truth-table combinations against `meso.apply_allowed`.
+Production rejects sums ≥ 2^53 (checked on boundary inputs). Pre-transfer receipt, epoch, and Git replay checks live in [test_eco.py](../packages/prism-cli/tests_legacy/test_eco.py). For the [reference buffer bank](buffer-bank.md#budget-and-integration), `applicable_iff` and `veto_stops` cross-check all 64 truth-table combinations against `meso.apply_allowed`.
 
 ## Reproducing the Proof
 
