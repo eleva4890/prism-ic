@@ -132,6 +132,65 @@ def _work(view, report):
     view.update(basis='nominal', charts=[{'label': 'W_dac', 'rows': _rows(DAC, measured, limits)}])
 
 
+def _project_frontier_trace(raw_trace, work_nodes):
+    if not isinstance(raw_trace, list):
+        return [], []
+    trace_out = []
+    traj_out = []
+    for item in raw_trace[:24]:
+        if not isinstance(item, dict):
+            continue
+        wid = item.get('work')
+        res = str(item.get('resolution') or '')[:24]
+        if not isinstance(wid, str) or wid not in work_nodes:
+            continue
+        if res not in ('early_cutoff', 'executed_pass', 'executed_fail', 'quarantined'):
+            continue
+        adm_ms = _number(item.get('admitted_ms', 0))
+        cmp_ms = _number(item.get('completed_ms', adm_ms))
+        dur_ms = _number(item.get('duration_ms', max(0, cmp_ms - adm_ms)))
+        crit = item.get('on_critical_path') is True
+        q_by = [str(x)[:40] for x in (item.get('quarantined_by') or [])[:8] if isinstance(x, str)]
+        trace_out.append({
+            'work': wid,
+            'resolution': res,
+            'admitted_ms': adm_ms,
+            'completed_ms': cmp_ms,
+            'duration_ms': dur_ms,
+            'on_critical_path': crit,
+            'quarantined_by': q_by,
+        })
+        role = 'EarlyCutoff' if res == 'early_cutoff' else ('Quarantine' if res == 'quarantined' else 'Frontier')
+        outcome = {
+            'early_cutoff': '0ms CUTOFF',
+            'executed_pass': 'PASS',
+            'executed_fail': 'FAIL',
+            'quarantined': 'QUARANTINED',
+        }[res]
+        cp_note = ' [Critical Path]' if crit else ''
+        summary = (
+            f'{wid}: Merkle Early Cutoff (0ms Valid reuse){cp_note}'
+            if res == 'early_cutoff'
+            else (
+                f'{wid}: Quarantined due to upstream fail ({", ".join(q_by) or "upstream"}){cp_note}'
+                if res == 'quarantined'
+                else f'{wid}: Frontier execution ({dur_ms} ms) -> {outcome}{cp_note}'
+            )
+        )
+        traj_out.append({
+            'ts': f'+{adm_ms}ms',
+            'role': role,
+            'model': 'prism.frontier/v1',
+            'action': f'{wid}{" ★CP" if crit else ""}',
+            'outcome': outcome,
+            'summary': summary[:240],
+            'start_s': round(adm_ms / 1000.0, 3),
+            'duration_s': round(max(0.05, dur_ms / 1000.0), 3),
+            'node': f'work:{wid}',
+        })
+    return trace_out, traj_out
+
+
 def _chip_progress(view, report):
     """Project chip-agnostic live progress JSON (prism.chip-progress/v1). Never grants authority."""
     _require(isinstance(report.get('project'), str) and 0 < len(report['project']) <= 120)
@@ -143,6 +202,21 @@ def _chip_progress(view, report):
     view['project'] = report['project']
     view['profile'] = report['profile']
     view['work_nodes'] = list(work_nodes)
+    raw_waves = report.get('work_waves')
+    if isinstance(raw_waves, list) and raw_waves:
+        valid_waves = [
+            [w for w in wave if isinstance(w, str) and w in work_nodes]
+            for wave in raw_waves[:8]
+            if isinstance(wave, list)
+        ]
+        valid_waves = [wv for wv in valid_waves if wv]
+        if valid_waves and sorted(w for wv in valid_waves for w in wv) == sorted(work_nodes):
+            view['work_waves'] = valid_waves
+    raw_cp = report.get('critical_path_works')
+    if isinstance(raw_cp, list):
+        cp_works = [w for w in raw_cp[:12] if isinstance(w, str) and w in work_nodes]
+        if cp_works:
+            view['critical_path_works'] = cp_works
     if isinstance(report.get('integration_label'), str) and report['integration_label']:
         view['integration_label'] = report['integration_label'][:80]
     if isinstance(report.get('dag_label'), str) and report['dag_label']:
@@ -157,7 +231,7 @@ def _chip_progress(view, report):
         view['work'] = {k: str(v)[:40] for k, v in raw_work.items() if k in work_nodes}
     # Fail closed on impossible HG1 -> Freeze -> Work/HG2 phase combinations.
     unapproved_hg1 = {'ready_for_review', 'ready_for_checkpoint', 'awaiting_human_signature',
-                      'approved_pending_merge', 'rejected', 'blocked', 'vetoed'}
+                      'approved_pending_merge', 'rejected', 'blocked', 'vetoed', 'EXPLORATION_BLOCKED'}
     hg1_state = view['states'].get('hg1')
     frozen = view['states'].get('freeze') == 'frozen'
     if frozen:
@@ -298,6 +372,11 @@ def _chip_progress(view, report):
                 traj.append(entry)
         if traj:
             view['trajectory'] = traj
+    f_trace, f_traj = _project_frontier_trace(report.get('frontier_trace'), work_nodes)
+    if f_trace:
+        view['frontier_trace'] = f_trace
+        if 'trajectory' not in view and f_traj:
+            view['trajectory'] = f_traj
     raw_margins = report.get('spec_margins')
     if isinstance(raw_margins, list):
         margins = []
@@ -403,13 +482,94 @@ def _chip_progress(view, report):
                 'rationale': str(raw_reg.get('rationale') or '')[:200],
             }
         view['evidence_summary'] = ev_out
+    raw_pre = report.get('pre_hg1_summary')
+    if isinstance(raw_pre, dict):
+        view['pre_hg1_summary'] = {
+            'interview_clarity_pct': _number(raw_pre.get('interview_clarity_pct', 0)),
+            'feasibility_verdict': str(raw_pre.get('feasibility_verdict') or 'PENDING')[:32],
+            'ralplan_status': str(raw_pre.get('ralplan_status') or 'PENDING')[:32],
+            'ralplan_iteration': _number(raw_pre.get('ralplan_iteration', 0)),
+            'ralplan_max_iterations': _number(raw_pre.get('ralplan_max_iterations', 5)),
+            'skeleton_status': str(raw_pre.get('skeleton_status') or 'PENDING')[:24],
+            'options_compared': _number(raw_pre.get('options_compared', 0)),
+            'pre_mortem_bound': _number(raw_pre.get('pre_mortem_bound', 0)),
+            'pre_mortem_total': _number(raw_pre.get('pre_mortem_total', 0)),
+            'min_reserve_pct': _number(raw_pre.get('min_reserve_pct', 0)),
+            'freeze_allowed': raw_pre.get('freeze_allowed') is True,
+        }
+
+
+def _chip_dag_report(view, report):
+    """Project `prism oracle-dag --json` output or `prism.chip-dag-status/v1` directly for live monitoring."""
+    dag_doc = report.get('dag_status') if isinstance(report.get('dag_status'), dict) else report
+    _require(dag_doc.get('schema') == 'prism.chip-dag-status/v1' and dag_doc.get('can_tapeout') is False)
+    nodes = dag_doc.get('nodes')
+    _require(isinstance(nodes, dict) and nodes)
+    waves = dag_doc.get('parallel_waves')
+    _require(isinstance(waves, list) and 1 <= len(waves) <= 8)
+    work_nodes = [w for wave in waves if isinstance(wave, list) for w in wave if isinstance(w, str) and w.startswith('W_')]
+    _require(1 <= len(work_nodes) <= 12)
+    commit_raw = report.get('candidate_commit') or report.get('frozen_commit')
+    if isinstance(commit_raw, str):
+        view['commit'] = commit_sha(commit_raw)
+    view['profile'] = 'prism.chip-dag-status/v1'
+    view['work_nodes'] = work_nodes
+    view['work_waves'] = [[str(w) for w in wave] for wave in waves]
+    raw_cg = report.get('compiled_graph')
+    if isinstance(raw_cg, dict) and isinstance(raw_cg.get('critical_path_works'), list):
+        cp_works = [w for w in raw_cg['critical_path_works'][:12] if isinstance(w, str) and w in work_nodes]
+        if cp_works:
+            view['critical_path_works'] = cp_works
+    f_trace, f_traj = _project_frontier_trace(report.get('frontier_trace'), work_nodes)
+    if f_trace:
+        view['frontier_trace'] = f_trace
+        if f_traj:
+            view['trajectory'] = f_traj
+    g1_node = nodes.get(G1) or {}
+    b_node = nodes.get('A_budget_check') or {}
+    integ_ids = [nid for nid, info in nodes.items() if nid != G1 and isinstance(info, dict) and info.get('kind') == 'Integration']
+    if integ_ids:
+        view['integration_label'] = f'{integ_ids[0]} · 統合'
+    frozen_flag = bool(dag_doc.get('skeleton_frozen'))
+    view['states']['skeleton'] = str(g1_node.get('status') or 'Unverified')[:40]
+    view['states']['freeze'] = 'frozen' if frozen_flag else 'unfrozen'
+    if frozen_flag:
+        view['states']['hg1'] = 'frozen'
+    view['work'] = {w: str((nodes.get(w) or {}).get('status') or 'Unverified')[:40] for w in work_nodes}
+    valid_cnt = sum(1 for v in view['work'].values() if v == 'Valid')
+    view['states']['work'] = f'{valid_cnt} / {len(work_nodes)} Valid'
+    view['states']['budget'] = str(b_node.get('verdict') or b_node.get('status') or 'Pending')[:40]
+    if integ_ids:
+        view['states']['physical'] = str((nodes.get(integ_ids[0]) or {}).get('status') or 'Unverified')[:40]
+    raw_fc = b_node.get('forecast')
+    raw_al = b_node.get('allocated')
+    forecast: dict = raw_fc if isinstance(raw_fc, dict) else {}
+    allocated: dict = raw_al if isinstance(raw_al, dict) else {}
+    rows = []
+    for metric, f_row in sorted(forecast.items()):
+        if isinstance(f_row, dict) and type(f_row.get('used_ceil')) is int:
+            a_row = allocated.get(metric) if isinstance(allocated.get(metric), dict) else {}
+            cap_val = _number(f_row['used_ceil'] + max(0, f_row.get('remaining_floor', 0))) if f_row.get('remaining_floor', 0) >= 0 else None
+            if cap_val is None and isinstance(a_row, dict) and type(a_row.get('used_ceil')) is int and a_row.get('remaining_floor', 0) >= 0:
+                cap_val = _number(a_row['used_ceil'] + a_row['remaining_floor'])
+            rows.append({'metric': str(metric)[:40], 'value': _number(f_row['used_ceil']), 'limit': cap_val})
+    if rows:
+        view['basis'] = 'measured' if valid_cnt == len(work_nodes) else 'forecast'
+        view['charts'] = [{'label': 'Chip Budget', 'rows': rows}]
 
 
 def project(mode, report, *, build=None, live=False):
     """Only whitelisted labels and numeric fields may reach the browser."""
-    _require(report['domain'] == mode and report['can_promote'] is False
+    is_chip_dag = (
+        report.get('schema') == 'prism.chip-dag-status/v1'
+        or (isinstance(report.get('dag_status'), dict) and report['dag_status'].get('schema') == 'prism.chip-dag-status/v1')
+    )
+    _require((is_chip_dag or report.get('domain') == mode) and report.get('can_promote') is False
              and report.get('can_tapeout', False) is False)
     view = empty(mode, 'pi' if live else 'file')
+    if is_chip_dag:
+        _chip_dag_report(view, report)
+        return view
     schema = report.get('schema')
     states = view['states']
     if mode == 'undine' and 'approval_mode' in report:

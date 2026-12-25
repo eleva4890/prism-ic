@@ -1,39 +1,75 @@
 <p align="center">
-  <a href="README.md">English</a> · <strong>日本語</strong> · <a href="LICENSE">Apache-2.0 License</a>
+  <strong>PRISM — Proof-backed Reviewable IC Synthesis for Mixed-Signal</strong><br>
+  AI による高速な Mixed-Signal IC 設計と、決定論的検証・人間レビュー可能な高品質を両立するガバナンス基盤
 </p>
 
-# PRISM — Proof-backed Reviewable IC Synthesis for Mixed-Signal
+<p align="center">
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-22c55e"></a>
+  <img alt="Status: Alpha (Non-Production)" src="https://img.shields.io/badge/status-alpha%20%C2%B7%20non--production-e6c88f">
+  <img alt="Isolation: Rootless Docker" src="https://img.shields.io/badge/isolation-rootless%20docker-0ea5e9">
+  <img alt="Formal Proofs: Lean 4" src="https://img.shields.io/badge/formal%20proofs-Lean%204%20(HG1%20%C2%B7%20HG2%20%C2%B7%20Budget%20%C2%B7%20DAG)-2dd4bf">
+  <img alt="Signing: YubiKey WebAuthn" src="https://img.shields.io/badge/signing-YubiKey%20WebAuthn-f59e0b">
+  <img alt="PDKs: SKY130A · IHP SG13G2 · GF180MCU" src="https://img.shields.io/badge/PDK-SKY130A%20%C2%B7%20SG13G2%20%C2%B7%20GF180MCU-38bdf8">
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> ·
+  <strong>日本語</strong> ·
+  <a href="#7-つの設計柱と-3-つの信頼基盤">7 つの柱と信頼基盤</a> ·
+  <a href="#全体アーキテクチャ">アーキテクチャ</a> ·
+  <a href="#最初に試す">最初に試す</a> ·
+  <a href="#目的から探す">ドキュメント</a> ·
+  <a href="#現行版の到達点">到達点</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="CONTRIBUTING.ja.md">Contributing</a>
+</p>
+
+<p align="center">
+  <img src="docs/images/prism-dag-hero.gif" alt="PRISM Atomic Gate DAG ダッシュボードの遷移デモ" width="100%">
+</p>
+
+<p align="center">
+  <sub>PRISM ローカル開発モニター（loopback 読取専用）による Atomic Gate DAG・バジェットバー・遷移観測画面。</sub>
+</p>
 
 ## 概要
 
 **PRISM** は、従来の半導体ステージゲート法が抱える「承認待ちによる開発停滞」を解消し、**AI による高速・自律的な回路探索** と **人間が短時間で本質をレビューできる高品質な Mixed-Signal IC 開発** を両立させるガバナンス・フレームワークである。
 
-従来のステージゲート法のように各工程に人間の承認ゲートを置くと AI の反復速度が人間待機で律速され、逆にゲートを単純撤廃すると AI の主観的な自己採点・報酬ハッキング・ブロック間結合破綻・終盤での面積/電力超過による致命的な手戻りが発生する。PRISM はこれを **7 つの設計柱** と、それを下支えする **2 つの信頼基盤（YubiKey ハードウェア署名・Lean 4 形式証明）** によって解決する。
+従来のステージゲート法のように各工程に人間の承認ゲートを置くと AI の反復速度が人間待機で律速され、逆にゲートを単純撤廃すると AI の主観的な自己採点・報酬ハッキング・ブロック間結合破綻・終盤での面積/電力超過による致命的な手戻りが発生する。PRISM はこれを **7 つの設計柱** と、それを下支えする **3 つの信頼基盤（Rootless 隔離実行環境・YubiKey ハードウェア署名・Lean 4 形式証明）** によって解決する。
 
-- **4 つのパッケージ責任境界**: 純粋な合否・DAG・予算・Evidence Graph・ベイズ後悔最小化規則は `prism_core`、隔離オラクル・Git・外部試行台帳・CLI・認知レビュー資料・ダッシュボードは `prism_runtime`、実 EDA 測定は `adapters`、フック強制・隔離 Worker・並列制御は `packages/pi-extension` が担う。
+- **4 つのパッケージ責任境界**:
+  - `prism_core`: 純粋な合否判定・Physical-Merkle Graph Compiler・Dependency-Frontier 状態機械・予算保存・Evidence Graph・ベイズ後悔最小化・正規整数 JSON Schema（I/O ゼロ・浮動小数点ゼロ・Lean 4 照合済）。
+  - `prism_runtime`: 隔離読取専用オラクル実行・Git スナップショット・外部ハッシュ連鎖 Trial Ledger・CLI・認知 PDR/TRR レビュー資料・loopback 読取専用ダッシュボード。
+  - `adapters`: 実 EDA / PDK 測定（`Undine` + SKY130A / IHP SG13G2 / GF180MCU）と決定論的 Mock 入力。
+  - `packages/pi-extension`: ツール剥奪 Guard Hooks・使い捨て Rootless Worker 隔離・動的 Frontier スケジューリング・構造化サブエージェント・異種ベンダー監査連携。
 - **Fail-Closed 原則**: **測定の Pass、独立 CI の一致、本人の署名承認、作業の解放はそれぞれ独立した事実**であり、自動マージや失敗時の Mock 代替は一切行わない。現行版は製造提出権限を発行しない（`can_tapeout = false`）。
 
-## 7 つの設計柱と 2 つの信頼基盤
+## 7 つの設計柱と 3 つの信頼基盤
 
 ### 7 つの設計柱
 
 1. **ハードゲートを HG1・HG2 の 2 つに集約（待機停滞の最小化）**:
-   人間の承認待機が生じるハードゲートを、本格的な計算・EDA 資源を投入する前の **HG1（仕様・契約・検証オラクル・開発計画・予算の凍結）** と、最終出荷を裁定する **HG2（テープアウト判断）** の 2 箇所だけに集約し、中間工程の人間待ち停滞を排除する。
-2. **並列開発と局所失効のための Merkle DAG**:
-   開発工程を実行解放条件（`unlock`）とデータ有効性依存（`bind`）を分離した非巡回 DAG として定義する。独立した `Work` ブロックを隔離 Git Worktree 上で並列開発しつつ、公開ポート値のハッシュが変化した下流ノードだけを選択的に `Stale` 化（Early Cutoff）して不要な再検証を防ぐ。
+   人間の承認待機が生じるハードゲートを、本格的な計算・EDA 資源を投入する前の **HG1（仕様・契約・検証オラクル・コンパイル済 DAG 計画・予算の凍結）** と、最終出荷を裁定する **HG2（テープアウト判断）** の 2 箇所だけに集約し、中間工程の人間待ち停滞を排除する。
+2. **並列開発と局所失効のための Merkle DAG & Dependency-Frontier 実行**:
+   開発工程を実行解放条件（`unlock`）とデータ有効性依存（`bind`）を分離した非巡回 DAG として静的コンパイルし、`write_scope` の非重複性と多段推移オーバーレイを証明する。独立した `Work` ブロックをグローバル Wave バリアのない **Dependency-Frontier スケジューラ** で動的並列実行しつつ、公開ポート値のハッシュが不変の下流ノードを `0ms` で連鎖再利用（Early Cutoff）する。
 3. **品質を担保する自己完結型 Atomic Gate**:
    中間ハードゲートを撤廃しても品質を落とさないため、各 `Work` ノードに自己完結した **Atomic Gate** を課す。「HG1 凍結オラクル一致・`write_scope` 厳守・全 PVT コーナー・物理検証（DRC/LVS/PEX）・割当バジェット・テストベンチ間 DUT ハッシュ同一性」を不可分に一括判定し、部分合格での昇格を許さない。
-4. **決定論的 CI/CD・Hooks・Evidence Graph による AI 主観リスクの排除**:
-   Pi の Guard Hooks がサブエージェントから任意のシェル・ファイル操作ツールを剥奪し、HG1 凍結コミットから読取専用（`0o400`/`0o500`）で展開した `verify/` オラクルと独立 CI だけが合否を判定する。さらに 2 階層 **Evidence Graph $G$** と形式認知射影 $P = T(G, Q, H)$ により、AI の未検証テキスト（`origin: ai_unverified`）が主張（`Claim`）を自己証明したりリスクを隠蔽することを構造的に禁止する。
+4. **決定論的 CI/CD・Hooks・構造化出力・Evidence Graph による AI 主観リスクの排除**:
+   Pi の Guard Hooks がサブエージェントから任意のシェル・ファイル操作ツールを剥奪し、終端結果（`prism schema`）は整数限定 JSON Schema と意味論不変条件で二段階検疫（構造エラーのみ最大 2 回有界修復、`VETO`/`BLOCK` の緩和禁止）する。さらに HG1 凍結コミットから読取専用（`0o400`/`0o500`）で展開した `verify/` オラクルと独立 CI だけが合否を判定し、2 階層 **Evidence Graph $G$**（`P = T(G, Q, H)`）が AI 未検証テキスト（`origin: ai_unverified`）による自己証明やリスク隠蔽を構造的に禁止する。
 5. **Walking Skeleton（`G1`）と二層 Budget 管理による手戻り低減**:
-   全 `Work` の解放経路を `G1_walking_skeleton`（最小構成による PDK/EDA フロー貫通確認）の支配下に置くことで環境・境界起因の序盤手戻りを防ぎ、厳密整数保存則（線形 `Sum` / 二乗和平方根 `RSS`・予備枠保護）に基づく **物理リソース予算** と **計算・時間予算**（トークン・CPU・USD 上限と撤退閾値）で終盤の破綻を防ぐ。
+   全 `Work` の解放経路を `G1_walking_skeleton`（最小構成による PDK/EDA フロー貫通確認＋物理予備余白 `>= 15%` の Feasibility Study）の支配下に置くことで環境・境界起因の序盤手戻りを防ぎ、厳密整数保存則（線形 `Sum` / 二乗和平方根 `RSS`・予備枠保護）に基づく **物理リソース予算** と **計算・時間予算**（トークン・CPU・USD 上限と撤退閾値）で終盤の破綻を防ぐ。
 6. **DAG 上の明示的な 3 ループ（ベイズ不確実性低減と期待後悔最小化）**:
    外側 DAG の非巡回性を保ったまま、**Micro ループ**（単一 Work 内のサイジング・回路↔PEX 反復と外部ハッシュ連鎖台帳への失敗蓄積）、**Meso ループ**（下流 `Stale` 再検証コストを考慮した Work 間 Level-1 余剰バジェット移譲）、**Macro ループ**（世代間トポロジ転換・EDV 反証ガード昇格・キラーコーナー事前分布較正）を定義する。各ループの継続・終了・上位昇格は、共役ベイズ学習による不確実性低減と **期待後悔最小化（$\Delta \mathfrak{R} = \text{EVI} - c$）** で統一制御する。
 7. **サブエージェントの明確な権限分離**:
    **Architect**（読取専用の戦略・計画・ドナー候補提案のみ、編集・承認不可）、**Builder**（無権限の使い捨て Worker 上で担当 `workspace/cells/<WorkID>/` の `write_scope` のみ編集可）、**Reviewer**（Builder/Architect と **異種モデルベンダー必須**・読取専用・`BLOCK` / `ESCALATE` 権のみで Approve 権なし）、**Verifier / CI**（非 LLM の決定論的計測）の権限を厳格に分離する。
 
-### 7 つの柱を支える 2 つの信頼基盤
+### 7 つの柱を支える 3 つの信頼基盤
 
+AI エージェントの暴走、プロンプトインジェクション、またはポリシー実装のバグによってガバナンスが密かに無効化されないよう、以下の 3 つの信頼基盤を土台に据えている：
+
+- **Rootless 隔離実行環境（[Worker 隔離](docs/worker-isolation.ja.md)）**:
+  信頼できない AI 推論・試行処理は、権限・ネットワークを絞った使い捨ての **Rootless Docker** コンテナ（`prism-worker`）内で実行し、UID 分離とカーネルのピア資格情報照合によって Gatekeeper / Controller と厳密に隔てる。さらに HG1 凍結済みの `governance/` および `verify/` オラクルは一時領域 `/tmp` に読取専用（`0o400`/`0o500`）で展開し、Builder が認証情報や外部台帳に触れたりテストベンチを改ざんすることを物理的に阻止する。
 - **暗号学的ハードウェア署名（[YubiKey WebAuthn](docs/yubikey-hg1.ja.md) とリポジトリ外台帳）**:
   `HG1` と `HG2` における人間の最終決裁は、正規化マニフェストの SHA-256 ダイジェストに束縛され、Strict モードでは **YubiKey 実機の物理タッチによる FIDO2/WebAuthn（ES256）署名**（[`trustful`](docs/trustful-hg1.ja.md) モードでは Gatekeeper の専用端末鍵）によってリポジトリ外の台帳にのみ記録される。AI がリポジトリ内のファイルやチャット出力を書き換えて承認を偽装することはできない。
 - **機械検証された形式証明（[Lean 4](docs/hg1-proof.ja.md)）**:
@@ -43,11 +79,45 @@
   - **[DAG 支配・失効証明](docs/dag-proof.ja.md)**（`formal/dag`）：`G1` Walking Skeleton 迂回不能性、`unlock` と `bind` の分離、Merkle `Stale` 伝播と Early Cutoff。
   - **[Budget 保存・移譲証明](docs/budget-proof.ja.md)**（`formal/budget`）：整数 `Sum` / `RSS` 保存則、ブロック合格からの全体収支合成、回数制限付き Level-1 余剰移譲の安全性。
 
+## 全体アーキテクチャ
+
+```mermaid
+flowchart LR
+    subgraph PRE["Pre-HG1: 仕様明確化・合意形成"]
+        IV["prism-interview (曖昧度 <= 15%)"]
+        RP["prism-ralplan (Feasibility 余白 >= 15% + G1 + Graph Compiler)"]
+        IV --> RP
+    end
+
+    RP --> HG1["HG1: 仕様・実行グラフ凍結 (YubiKey / 外部台帳)"]
+
+    subgraph EXEC["Post-HG1: Rootless 隔離・動的並列実行"]
+        direction TB
+        FR["Dependency-Frontier 実行 (0ms Early Cutoff)"]
+        AG["Atomic Gates (凍結 verify/ + DUT 同一性 + write_scope)"]
+        LP["3 ループ: Micro / Meso / Macro (ベイズ期待後悔最小化)"]
+        FR --> AG --> LP
+    end
+
+    HG1 --> EXEC
+    EXEC --> HG2["HG2: 3 層最終判定 (CI -> 異ベンダー Veto -> YubiKey)"]
+
+    subgraph TRUST["3 つの信頼基盤"]
+        T1["Rootless Docker & 読取専用サンドボックス"]
+        T2["YubiKey WebAuthn & リポジトリ外台帳"]
+        T3["Lean 4 形式証明 (HG1 / HG2 / DAG / Budget)"]
+    end
+
+    TRUST -.-> PRE
+    TRUST -.-> EXEC
+    TRUST -.-> HG2
+```
+
 ## 基本的な使い方
 
 1. **ローカルで最小デモを動かす**: 下記「[最初に試す](#最初に試す)」のコマンドで、チップ・Pi・EDA・モデル認証なしに Atomic Gate の検出〜再測定を体験する。
 2. **`prism-chip-template` から新規チップリポジトリを作る**: チップ固有の PDK・検証オラクル（`verify/`）・契約（`governance/`）・設計対象（`workspace/cells/<WorkID>/`）はすべてチップ側リポジトリへ置き、PRISM 本体はチップ非依存に保つ（[エージェント起点ガイド](docs/agent-onboarding.ja.md)・[Bootstrap](BOOTSTRAP.ja.md)）。
-3. **Phase 0 / HG1（開発計画・Dossier・凍結）**: `governance/plan.json`（DAG・Atomic Gate・サブエージェント権限・計算資源予算・撤退条件）を定義して `HG1_DOSSIER.md` を確認し、[trustful](docs/trustful-hg1.ja.md)（チャット委任の端末鍵）または [Strict](docs/yubikey-hg1.ja.md)（YubiKey）で承認・凍結して対象 Work を解放する。
+3. **Pre-HG1（`prism-interview` → `prism-ralplan`）と HG1 着工・凍結決裁**: 6 次元の IC 仕様明確度検査（`prism interview-check`、曖昧度 `<= 15%`）を通過後、**Feasibility Study**（物理余白 `>= 15%`）・**Walking Skeleton**（1 バイト改ざん拒否テスト含む `prism ralplan-evidence`）・Pre-Mortem 抜け穴対策のテストベンチ機械束縛・異ベンダー Critic 監査を一体化した合意ループを回し、PDR 形式の着工決裁シート（`prism hg1-dossier`）を確認して [trustful](docs/trustful-hg1.ja.md) または [Strict](docs/yubikey-hg1.ja.md)（YubiKey）で凍結・着工権限を付与する。
 4. **Micro / Meso ループと 3 層 HG2**: Builder は `write_scope` 内のみを編集し、PRISM が HG1 凍結コミットの `verify/` オラクルを隔離実行して Atomic Gate・[Budget / Level 1 ECO](packages/prism-cli/examples/atomic/BUDGET.ja.md) を判定する。最終段階では 3 層 [HG2](docs/hg2.ja.md)（決定論的 CI → 異ベンダー Reviewer Veto → 人間ハードウェア署名）で最終裁定を行う。
 
 ## 最初に試す

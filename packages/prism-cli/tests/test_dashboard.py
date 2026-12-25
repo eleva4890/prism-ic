@@ -351,3 +351,41 @@ class DashboardTests(unittest.TestCase):
         canonical(with_ev['evidence_summary'])
         with self.assertRaises(ValueError):
             project('undine', dict(base, evidence_summary={'claims_verified': -1}))
+
+        # BUG-06 & BUG-07 regression: Direct projection of `prism oracle-dag --json` multi-wave report
+        dag_rep = {
+            'frozen_commit': 'a' * 40,
+            'candidate_commit': 'b' * 40,
+            'can_promote': False,
+            'can_approve_from_file': False,
+            'dag_status': {
+                'schema': 'prism.chip-dag-status/v1',
+                'epoch': 2,
+                'oracle_tree_sha256': 'c' * 64,
+                'skeleton_frozen': True,
+                'parallel_waves': [['W_analog', 'W_digital', 'W_power'], ['W_top']],
+                'can_promote': False,
+                'can_tapeout': False,
+                'nodes': {
+                    'G1_walking_skeleton': {'kind': 'Integration', 'status': 'Valid'},
+                    'W_analog': {'kind': 'Work', 'status': 'Valid'},
+                    'W_digital': {'kind': 'Work', 'status': 'Valid'},
+                    'W_power': {'kind': 'Work', 'status': 'Valid'},
+                    'W_top': {'kind': 'Work', 'status': 'Stale'},
+                    'A_budget_check': {
+                        'kind': 'Check',
+                        'status': 'Unverified',
+                        'verdict': 'Pending',
+                        'allocated': {'area_um2': {'used_ceil': 325000, 'remaining_floor': 315000, 'over': False}},
+                        'forecast': {'area_um2': {'used_ceil': 280000, 'remaining_floor': 360000, 'over': False}},
+                    },
+                    'I_top': {'kind': 'Integration', 'status': 'Unverified'},
+                },
+            },
+        }
+        dag_view = project('undine', dag_rep)
+        self.assertFalse(dag_view['can_tapeout'])
+        self.assertEqual(dag_view['work_waves'], [['W_analog', 'W_digital', 'W_power'], ['W_top']])
+        self.assertEqual(dag_view['states']['work'], '3 / 4 Valid')
+        self.assertEqual(dag_view['states']['freeze'], 'frozen')
+        self.assertEqual(dag_view['integration_label'], 'I_top · 統合')

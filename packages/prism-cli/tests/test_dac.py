@@ -142,7 +142,7 @@ class DacTests(unittest.TestCase):
     def test_topology_and_pin_contract(self):
         self.assertEqual(self.spec['source_sha256'], sha256(SPEC.read_bytes()).hexdigest())
         self.assertEqual(self.build()['recipe'], dac.RECIPE)
-        self.assertEqual(len(self.files), 25)
+        self.assertEqual(len(self.files), 26)
         info = parse_dag(self.files['info.yaml'])
         self.assertEqual([k for k, v in info['pinout'].items() if v], ['ui[0]', 'ui[1]', 'ui[2]', 'ui[3]', 'ua[0]'])
         self.assertEqual(len(info['pinout']), 30)

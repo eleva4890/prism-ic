@@ -1,11 +1,12 @@
 """Isolated chip-agnostic Oracle executor bound strictly to HG1-frozen verify/ trees."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Lock
+import time
 
 from prism_core.assurance import independent_reviewer
 from prism_core.bayesian_loop import evaluate_loop_regret
@@ -18,6 +19,13 @@ from prism_core.chip_dag import (
     propose_chip_meso_transfer,
 )
 from prism_core.dag import compile_dag
+from prism_core.graph_compiler import (
+    admit_frontier_ready,
+    compile_execution_graph,
+    complete_frontier_work,
+    frontier_is_settled,
+    init_frontier_state,
+)
 from prism_core.plan import PLAN_PATH, validate_plan
 from prism_core.work_contract import (
     evaluate_work_gate,
@@ -156,7 +164,8 @@ def run_work_oracle(
     nodes = compile_dag(parse_dag(frozen_files['governance/dag.yaml']))
     budget = parse_quantities(frozen_files['governance/budget.yaml'])
     plan = parse_json(frozen_files[PLAN_PATH])
-    plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
+    compiled_graph = compile_execution_graph(nodes, plan, budget)
+    plan_sha = compiled_graph['plan_sha256']
 
     if work_id not in plan['atomic_gates']:
         raise ValueError(f'unknown work_id in frozen plan: {work_id}')
@@ -238,10 +247,11 @@ def run_work_oracle(
         )
         out['trial_record_sha256'] = rec['record_sha256']
         out['trial_index'] = rec['trial_index']
-        history = [
+        all_epoch_trials = [
             r for r in load_trial_ledger(Path(trial_ledger), chip_root=Path(root))
-            if r['work'] == work_id and r['epoch'] == plan['epoch']
+            if r['epoch'] == plan['epoch']
         ]
+        history = [r for r in all_epoch_trials if r['work'] == work_id]
         alloc = budget['allocations'][work_id]
         est_map = budget.get('estimates') or {}
         trial_series = []
@@ -263,17 +273,47 @@ def run_work_oracle(
         siblings = []
         if deficit_amt > 0:
             worst_ax = min(gate['margins'], key=lambda k: gate['margins'][k])
+            eco_cfg = budget.get('eco') or {}
+            raw_pairs = (
+                eco_cfg.get('allowed_pairs') if isinstance(eco_cfg, dict) and 'allowed_pairs' in eco_cfg else budget.get('pairs')
+            ) or []
+            allowed_sets = [set(p) for p in raw_pairs if isinstance(p, list) and len(p) == 2]
+            max_per_pair = min(
+                2,
+                int(
+                    (eco_cfg.get('max_transfers_per_pair') if isinstance(eco_cfg, dict) else None)
+                    or budget.get('max_eco_per_pair')
+                    or 2
+                ),
+            )
+            eco_hist = list(budget.get('eco_history') or budget.get('history') or [])
             for sib_id, sib_alloc in sorted(budget['allocations'].items()):
                 if sib_id == work_id or worst_ax not in sib_alloc:
                     continue
-                sib_est = int((est_map.get(sib_id) or {}).get(worst_ax, sib_alloc[worst_ax] // 2))
+                pair_uses = sum(1 for h in eco_hist if isinstance(h, list) and set(h) == {sib_id, work_id})
+                pair_ok = ({sib_id, work_id} in allowed_sets) and (pair_uses < max_per_pair)
+                sib_passes = [r for r in all_epoch_trials if r['work'] == sib_id and r['result'] == 'Pass']
+                if sib_passes and worst_ax in sib_passes[-1]['margins']:
+                    sib_est = int(sib_alloc[worst_ax]) - int(sib_passes[-1]['margins'][worst_ax])
+                    meas_done = True
+                elif isinstance(est_map.get(sib_id), dict) and worst_ax in est_map[sib_id]:
+                    sib_est = int(est_map[sib_id][worst_ax])
+                    meas_done = False
+                else:
+                    sib_est = int(sib_alloc[worst_ax])
+                    meas_done = False
+                stale_union = (
+                    set(compiled_graph['works'][work_id]['transitive_dependents'])
+                    | set(compiled_graph['works'][sib_id]['transitive_dependents'])
+                )
+                stale_cnt = max(1, len(stale_union))
                 siblings.append({
                     'work': sib_id,
                     'allocation': int(sib_alloc[worst_ax]),
                     'estimate': sib_est,
-                    'measured_complete': False,
-                    'pair_allowed': True,
-                    'stale_nodes': 1,
+                    'measured_complete': meas_done,
+                    'pair_allowed': pair_ok,
+                    'stale_nodes': stale_cnt,
                 })
         cb = plan['compute_budget']
         max_att = int(plan['subagent_tasks'][work_id]['max_attempts'])
@@ -284,8 +324,8 @@ def run_work_oracle(
             hard_blocker_count=0 if gate['result'] == 'Pass' else 1,
             pending_check_count=0,
             budget_state={
-                'remaining_usd_cents': max(0, int(cb['hard_cap_usd_cents']) - len(history) * 80),
-                'spent_usd_cents': len(history) * 80,
+                'remaining_usd_cents': max(0, int(cb['hard_cap_usd_cents']) - len(all_epoch_trials) * 80),
+                'spent_usd_cents': len(all_epoch_trials) * 80,
                 'attempts_used': len(history),
                 'attempts_max': max_att,
             },
@@ -378,13 +418,17 @@ def run_chip_dag(
     meso_propose=True,
     max_workers=4,
     timeout=120,
+    scheduler='frontier',
+    duration_hints_ms=None,
 ):
-    """Evaluate generic chip Merkle DAG, dispatch parallel Work waves with Early Cutoff, and propose Meso Level-1 transfers."""
+    """Evaluate generic chip Merkle DAG, dispatch Works via Dependency-Frontier or Wave scheduler, and propose Meso Level-1 transfers."""
     root_path = Path(root)
     frozen_commit = commit_sha(frozen_revision)
     candidate_commit = commit_sha(candidate_revision or frozen_revision)
     if not 1 <= int(max_workers) <= 8:
         raise ValueError('max_workers must be in [1, 8]')
+    if scheduler not in ('frontier', 'wave'):
+        raise ValueError("scheduler must be 'frontier' or 'wave'")
 
     frozen_files = Revision.at(root_path, frozen_commit).read_head()
     candidate_files = Revision.at(root_path, candidate_commit).read_head()
@@ -392,7 +436,19 @@ def run_chip_dag(
     nodes = compile_dag(parse_dag(frozen_files['governance/dag.yaml']))
     budget = parse_quantities(frozen_files['governance/budget.yaml'])
     plan = parse_json(frozen_files[PLAN_PATH])
-    plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
+    models_cfg = None
+    if 'prism.json' in frozen_files:
+        p_doc = parse_json(frozen_files['prism.json'])
+        if isinstance(p_doc, dict) and isinstance(p_doc.get('models'), dict):
+            models_cfg = p_doc['models']
+    compiled_graph = compile_execution_graph(
+        nodes,
+        plan,
+        budget,
+        models=models_cfg,
+        duration_hints_ms=duration_hints_ms,
+    )
+    plan_sha = compiled_graph['plan_sha256']
     oracle_sha = oracle_tree_digest(frozen_files)
 
     work_ids = [n.id for n in nodes if n.kind == 'Work']
@@ -435,94 +491,244 @@ def run_chip_dag(
         l1_passed=g1_effective,
         work_receipts=active_receipts,
     )
-    by_id = {n.id: n for n in nodes}
-    executed_works: list[str] = []
-    reused_works: list[str] = (
-        sorted(w for w in work_ids if initial_dag['nodes'][w]['status'] == 'Valid') if status_only else []
+    reused_set: set[str] = (
+        {w for w in work_ids if initial_dag['nodes'][w]['status'] == 'Valid'} if status_only else set()
     )
     work_results: dict[str, dict] = {}
     failed_works: dict[str, dict] = {}
+    quarantined_works: dict[str, list[str]] = {}
+    frontier_trace: list[dict] = []
     ledger_lock = Lock()
+    t0_ns = time.monotonic_ns()
 
-    for wave in ([] if status_only else parallel_work_waves(nodes)):
-        cur_dag = evaluate_chip_dag(
-            nodes=nodes,
+    def _elapsed_ms() -> int:
+        return max(0, (time.monotonic_ns() - t0_ns) // 1_000_000)
+
+    def _worker(wid: str) -> dict:
+        overlay = list(compiled_graph['works'][wid]['overlay_write_scope'])
+        res = _execute_work_in_isolated_scratch(
+            work_id=wid,
             plan=plan,
-            budget_doc=budget,
-            contract_digests=contract_digests,
-            design_digests=design_digests,
-            oracle_tree_sha256=oracle_sha,
-            skeleton_frozen=g1_effective,
-            l1_passed=g1_effective,
-            work_receipts=active_receipts,
+            budget=budget,
+            frozen_commit=frozen_commit,
+            candidate_commit=candidate_commit,
+            frozen_files=frozen_files,
+            candidate_files=candidate_files,
+            overlay_scopes=overlay,
+            timeout=timeout,
         )
-        to_run: list[str] = []
-        for wid in wave:
-            nxt = cur_dag['nodes'][wid]['next']
-            if nxt == 'keep':
-                reused_works.append(wid)
-            elif nxt in ('verify', 'reverify'):
-                to_run.append(wid)
-        if not to_run:
-            continue
-
-        def _worker(wid: str) -> dict:
-            upstream_works = [src for src, _ in by_id[wid].binds if by_id[src].kind == 'Work']
-            overlay = list(plan['subagent_tasks'][wid]['write_scope'])
-            for up_w in upstream_works:
-                overlay.extend(plan['subagent_tasks'][up_w]['write_scope'])
-            res = _execute_work_in_isolated_scratch(
-                work_id=wid,
-                plan=plan,
-                budget=budget,
-                frozen_commit=frozen_commit,
-                candidate_commit=candidate_commit,
-                frozen_files=frozen_files,
-                candidate_files=candidate_files,
-                overlay_scopes=overlay,
-                timeout=timeout,
-            )
-            if trial_ledger is not None:
-                own_changed = [f for f in changed_files if f in set(plan['subagent_tasks'][wid]['write_scope'])]
-                with ledger_lock:
-                    append_trial_record(
-                        Path(trial_ledger),
-                        epoch=plan['epoch'],
-                        work=wid,
-                        frozen_commit=frozen_commit,
-                        candidate_commit=candidate_commit,
-                        dut_sha256=res['dut_sha256'],
-                        oracle_tree_sha256=oracle_sha,
-                        changed_files=own_changed,
-                        result=res['gate']['result'],
-                        reasons=res['gate']['reasons'],
-                        margins=res['gate']['margins'],
-                        metrics=res['measurement']['metrics'],
-                        chip_root=root_path,
-                    )
-            return res
-
-        with ThreadPoolExecutor(max_workers=min(int(max_workers), len(to_run))) as pool:
-            futures = [(wid, pool.submit(_worker, wid)) for wid in to_run]
-            wave_outputs = [(wid, fut.result()) for wid, fut in futures]
-
-        for wid, res in wave_outputs:
-            executed_works.append(wid)
-            work_results[wid] = res
-            if res['gate']['result'] == 'Pass':
-                active_receipts[wid] = build_work_receipt(
+        if trial_ledger is not None:
+            own_changed = [f for f in changed_files if f in set(plan['subagent_tasks'][wid]['write_scope'])]
+            with ledger_lock:
+                append_trial_record(
+                    Path(trial_ledger),
                     epoch=plan['epoch'],
-                    work_id=wid,
+                    work=wid,
+                    frozen_commit=frozen_commit,
+                    candidate_commit=candidate_commit,
+                    dut_sha256=res['dut_sha256'],
                     oracle_tree_sha256=oracle_sha,
-                    design_sha256=design_digests[wid],
-                    recorded_inputs=cur_dag['nodes'][wid]['inputs'],
-                    measurement=res['measurement'],
+                    changed_files=own_changed,
+                    result=res['gate']['result'],
+                    reasons=res['gate']['reasons'],
+                    margins=res['gate']['margins'],
+                    metrics=res['measurement']['metrics'],
+                    chip_root=root_path,
+                )
+        return res
+
+    if not status_only and scheduler == 'frontier':
+        evi_by_work: dict[str, int] = {}
+        if trial_ledger is not None and Path(trial_ledger).exists():
+            prior_trials = [
+                r for r in load_trial_ledger(Path(trial_ledger), chip_root=root_path)
+                if r['epoch'] == plan['epoch']
+            ]
+            for wid in work_ids:
+                w_hist = [r for r in prior_trials if r['work'] == wid]
+                if w_hist and w_hist[-1]['result'] == 'Fail':
+                    evi_by_work[wid] = 1000
+
+        f_state = init_frontier_state(compiled_graph)
+        admitted_at: dict[str, int] = {}
+        recorded_inputs_at_dispatch: dict[str, dict] = {}
+        in_flight: dict[Future[dict], str] = {}
+
+        with ThreadPoolExecutor(max_workers=int(max_workers)) as pool:
+            while not frontier_is_settled(f_state):
+                cur_dag = evaluate_chip_dag(
+                    nodes=nodes,
                     plan=plan,
                     budget_doc=budget,
+                    contract_digests=contract_digests,
+                    design_digests=design_digests,
+                    oracle_tree_sha256=oracle_sha,
+                    skeleton_frozen=g1_effective,
+                    l1_passed=g1_effective,
+                    work_receipts=active_receipts,
                 )
-            else:
-                active_receipts.pop(wid, None)
-                failed_works[wid] = res
+                step = admit_frontier_ready(
+                    compiled_graph,
+                    f_state,
+                    cur_dag,
+                    max_workers=int(max_workers),
+                    evi_by_work=evi_by_work,
+                )
+                now_ms = _elapsed_ms()
+                for ec_wid in step['early_cutoff']:
+                    reused_set.add(ec_wid)
+                    frontier_trace.append({
+                        'work': ec_wid,
+                        'resolution': 'early_cutoff',
+                        'admitted_ms': now_ms,
+                        'completed_ms': now_ms,
+                        'duration_ms': 0,
+                        'on_critical_path': bool(compiled_graph['works'][ec_wid]['on_critical_path']),
+                        'quarantined_by': [],
+                    })
+                for q_wid in step['quarantined']:
+                    q_roots = list(f_state['quarantined'].get(q_wid, []))
+                    quarantined_works[q_wid] = q_roots
+                    frontier_trace.append({
+                        'work': q_wid,
+                        'resolution': 'quarantined',
+                        'admitted_ms': now_ms,
+                        'completed_ms': now_ms,
+                        'duration_ms': 0,
+                        'on_critical_path': bool(compiled_graph['works'][q_wid]['on_critical_path']),
+                        'quarantined_by': q_roots,
+                    })
+                for disp_wid in step['dispatch']:
+                    disp_ms = _elapsed_ms()
+                    admitted_at[disp_wid] = disp_ms
+                    recorded_inputs_at_dispatch[disp_wid] = dict(cur_dag['nodes'][disp_wid]['inputs'])
+                    in_flight[pool.submit(_worker, disp_wid)] = disp_wid
+
+                if not in_flight:
+                    for rem_wid in list(f_state['pending']):
+                        f_state['pending'].remove(rem_wid)
+                    break
+
+                done_futs, _ = wait(set(in_flight.keys()), return_when=FIRST_COMPLETED)
+                done_pairs = sorted(
+                    ((in_flight.pop(f), f) for f in done_futs),
+                    key=lambda pair: work_ids.index(pair[0]),
+                )
+                for done_wid, fut in done_pairs:
+                    res = fut.result()
+                    done_ms = _elapsed_ms()
+                    start_ms = admitted_at.get(done_wid, done_ms)
+                    work_results[done_wid] = res
+                    passed = res['gate']['result'] == 'Pass'
+                    if passed:
+                        active_receipts[done_wid] = build_work_receipt(
+                            epoch=plan['epoch'],
+                            work_id=done_wid,
+                            oracle_tree_sha256=oracle_sha,
+                            design_sha256=design_digests[done_wid],
+                            recorded_inputs=recorded_inputs_at_dispatch[done_wid],
+                            measurement=res['measurement'],
+                            plan=plan,
+                            budget_doc=budget,
+                        )
+                    else:
+                        active_receipts.pop(done_wid, None)
+                        failed_works[done_wid] = res
+                    q_now = complete_frontier_work(
+                        compiled_graph,
+                        f_state,
+                        done_wid,
+                        passed=passed,
+                    )
+                    frontier_trace.append({
+                        'work': done_wid,
+                        'resolution': 'executed_pass' if passed else 'executed_fail',
+                        'admitted_ms': start_ms,
+                        'completed_ms': done_ms,
+                        'duration_ms': max(0, done_ms - start_ms),
+                        'on_critical_path': bool(compiled_graph['works'][done_wid]['on_critical_path']),
+                        'quarantined_by': [],
+                    })
+                    for q_wid in q_now:
+                        q_roots = list(f_state['quarantined'].get(q_wid, [done_wid]))
+                        quarantined_works[q_wid] = q_roots
+                        frontier_trace.append({
+                            'work': q_wid,
+                            'resolution': 'quarantined',
+                            'admitted_ms': done_ms,
+                            'completed_ms': done_ms,
+                            'duration_ms': 0,
+                            'on_critical_path': bool(compiled_graph['works'][q_wid]['on_critical_path']),
+                            'quarantined_by': q_roots,
+                        })
+
+    elif not status_only:
+        for wave in parallel_work_waves(nodes):
+            cur_dag = evaluate_chip_dag(
+                nodes=nodes,
+                plan=plan,
+                budget_doc=budget,
+                contract_digests=contract_digests,
+                design_digests=design_digests,
+                oracle_tree_sha256=oracle_sha,
+                skeleton_frozen=g1_effective,
+                l1_passed=g1_effective,
+                work_receipts=active_receipts,
+            )
+            to_run: list[str] = []
+            now_ms = _elapsed_ms()
+            for wid in wave:
+                nxt = cur_dag['nodes'][wid]['next']
+                if nxt == 'keep':
+                    reused_set.add(wid)
+                    frontier_trace.append({
+                        'work': wid,
+                        'resolution': 'early_cutoff',
+                        'admitted_ms': now_ms,
+                        'completed_ms': now_ms,
+                        'duration_ms': 0,
+                        'on_critical_path': bool(compiled_graph['works'][wid]['on_critical_path']),
+                        'quarantined_by': [],
+                    })
+                elif nxt in ('verify', 'reverify'):
+                    to_run.append(wid)
+            if not to_run:
+                continue
+
+            wave_start_ms = _elapsed_ms()
+            with ThreadPoolExecutor(max_workers=min(int(max_workers), len(to_run))) as pool:
+                futures = [(wid, pool.submit(_worker, wid)) for wid in to_run]
+                wave_outputs = [(wid, fut.result(), _elapsed_ms()) for wid, fut in futures]
+
+            for wid, res, done_ms in wave_outputs:
+                work_results[wid] = res
+                passed = res['gate']['result'] == 'Pass'
+                if passed:
+                    active_receipts[wid] = build_work_receipt(
+                        epoch=plan['epoch'],
+                        work_id=wid,
+                        oracle_tree_sha256=oracle_sha,
+                        design_sha256=design_digests[wid],
+                        recorded_inputs=cur_dag['nodes'][wid]['inputs'],
+                        measurement=res['measurement'],
+                        plan=plan,
+                        budget_doc=budget,
+                    )
+                else:
+                    active_receipts.pop(wid, None)
+                    failed_works[wid] = res
+                frontier_trace.append({
+                    'work': wid,
+                    'resolution': 'executed_pass' if passed else 'executed_fail',
+                    'admitted_ms': wave_start_ms,
+                    'completed_ms': done_ms,
+                    'duration_ms': max(0, done_ms - wave_start_ms),
+                    'on_critical_path': bool(compiled_graph['works'][wid]['on_critical_path']),
+                    'quarantined_by': [],
+                })
+
+    executed_works: list[str] = [w for w in work_ids if w in work_results]
+    reused_works: list[str] = [w for w in work_ids if w in reused_set]
 
     final_dag = initial_dag if status_only else evaluate_chip_dag(
         nodes=nodes,
@@ -589,19 +795,28 @@ def run_chip_dag(
         'candidate_commit': candidate_commit,
         'freeze_verified': freeze_verified,
         'work_released': freeze_verified,
+        'scheduler': scheduler,
         'plan_sha256': plan_sha,
         'oracle_tree_sha256': oracle_sha,
         'changed_files': changed_files,
         'executed_works': executed_works,
         'reused_works': reused_works,
+        'quarantined_works': quarantined_works,
         'work_results': work_results,
         'failed_works': {k: v['gate'] for k, v in failed_works.items()},
         'meso_proposals': meso_proposals,
+        'compiled_graph': {
+            'compiled_graph_sha256': compiled_graph['compiled_graph_sha256'],
+            'critical_path_works': compiled_graph['critical_path_works'],
+            'critical_path_ms': compiled_graph['critical_path_ms'],
+            'max_parallelism': compiled_graph['max_parallelism'],
+        },
+        'frontier_trace': frontier_trace,
         'dag_status': final_dag,
     }
 
 
-def run_chip_pr_ci(root, base_revision, head_revision, merge_revision, *, max_workers=4, timeout=120):
+def run_chip_pr_ci(root, base_revision, head_revision, merge_revision, *, max_workers=4, timeout=120, scheduler='frontier'):
     """Chip-agnostic PR test-merge verifier for Reusable GitHub Actions CI (`prism-chip-gate.yml`)."""
     root_path = Path(root)
     base_sha = commit_sha(base_revision)
@@ -664,6 +879,7 @@ def run_chip_pr_ci(root, base_revision, head_revision, merge_revision, *, max_wo
         allow_unfrozen_dry_run=True,
         max_workers=max_workers,
         timeout=timeout,
+        scheduler=scheduler,
     )
     b_node = (dag_run['dag_status']['nodes'].get('A_budget_check') or {})
     budget_ok = b_node.get('verdict') in (None, 'Pass', 'Pending') and not any(

@@ -1,0 +1,866 @@
+"""Tests for Pre-HG1 (`prism-interview` + `prism-ralplan` + HG1 Evidence Graph & PDR Dossier)."""
+from contextlib import redirect_stdout
+import copy
+from io import StringIO
+import json
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+
+from prism_core.canonical import digest
+from prism_core.evidence_graph import compile_hg1_evidence_graph, project_view, verify_graph, verify_lossless_risk
+from prism_core.pre_hg1 import (
+    DIMENSION_WEIGHTS,
+    evaluate_interview_ambiguity,
+    evaluate_pre_hg1_gate,
+    validate_feasibility_study,
+)
+from prism_runtime.cli import main
+from prism_runtime.dashboard_view import project as project_dashboard
+from prism_runtime.pre_hg1_runner import compile_hg1_pdr_bundle, run_ralplan_evidence_pass
+
+
+def _sample_intent(epoch: int = 1) -> dict:
+    doc = {
+        'schema': 'prism.intent-spec/v1',
+        'project': 'Reference Mixed-Signal Sensor & Regulator',
+        'epoch': epoch,
+        'process_pdk': 'GF180MCU gf180mcuD / wafer.space Run 3',
+        'summary': 'Output-capacitor-less hybrid regulator with split analog/digital control loops.',
+        'dimensions': {
+            k: {
+                'clarity_permille': 920,
+                'summary': f'Clearly specified {k} constraints and boundaries.',
+                'open_questions': [],
+            }
+            for k in DIMENSION_WEIGHTS
+        },
+        'specifications': [
+            {
+                'id': 'SPEC-01',
+                'block': 'W_analog',
+                'parameter': 'Worst-Corner Headroom',
+                'tier': 'hard',
+                'direction': 'min',
+                'limit_scaled': 50000,
+                'scale': 1,
+                'limit_text': '50000',
+                'target_text': '65000',
+                'unit': 'uV',
+                'conditions': 'All PVT corners (tt, ss, ff) across temperature range',
+            },
+            {
+                'id': 'SPEC-02',
+                'block': 'Top',
+                'parameter': 'Total Active Area',
+                'tier': 'hard',
+                'direction': 'max',
+                'limit_scaled': 60000,
+                'scale': 1,
+                'limit_text': '60000',
+                'target_text': '45000',
+                'unit': 'um2',
+                'conditions': 'Post-layout bounding box including guardrings',
+            },
+            {
+                'id': 'SPEC-03',
+                'block': 'Top',
+                'parameter': 'Quiescent Supply Current',
+                'tier': 'target',
+                'direction': 'max',
+                'limit_scaled': 35,
+                'scale': 1,
+                'limit_text': '35',
+                'target_text': '35',
+                'unit': 'uA',
+                'conditions': 'No-load steady-state quiescent current',
+            },
+        ],
+        'tradeoff_hierarchy': {
+            'non_negotiable': ['Zero oscillation across 0..100 pF load', 'Fit inside 60,000 um2 slot'],
+            'acceptable_compromises': ['Allow up to 50 uA supply current to preserve cold-corner headroom'],
+            'frozen_at_hg1': ['External pins & Kelvin sense boundary', 'Frozen PVT/PEX testbenches', 'Total spend cap'],
+            'delegated_to_ai': ['Internal transistor sizing', 'Compensation network values', 'Cell placement'],
+        },
+        'exclusions': [
+            {
+                'id': 'EX-01',
+                'scope': 'Package',
+                'summary': 'Custom pad ESD structure excluded; shuttle standard IO frame assumed.',
+            }
+        ],
+        'spend_cap': {
+            'hard_cap_usd_cents': 2500,
+            'max_cpu_minutes': 180,
+        },
+    }
+    if epoch > 1:
+        doc['eco_context'] = {
+            'previous_epoch': epoch - 1,
+            'trigger_reason': 'Post-PEX parasitic capacitance reduced cold-corner headroom below limit.',
+            'spec_changes': ['Raised analog current allocation from 28 uA to 30 uA'],
+            'stale_works': ['W_analog'],
+            'reused_works': ['W_digital'],
+        }
+    return doc
+
+
+def _init_chip_repo(root: Path, *, headroom_uv: int = 62000, area_analog: int = 18000) -> str:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / 'governance').mkdir()
+    (root / 'verify').mkdir()
+    (root / 'workspace/cells/W_analog').mkdir(parents=True)
+    (root / 'workspace/cells/W_digital').mkdir(parents=True)
+
+    prism_cfg = {
+        'schema': 'prism.chip/v1',
+        'models': {
+            'prism-architect': 'google-ai-ultra/gemini-4-carbon:high',
+            'prism-builder': 'google-ai-ultra/gemini-helium:medium',
+            'prism-reviewer': 'openai-codex/gpt-6.3-astra:high',
+        },
+    }
+    (root / 'prism.json').write_text(json.dumps(prism_cfg, indent=2), encoding='utf-8')
+    (root / 'governance/dag.yaml').write_text(
+        '\n'.join([
+            'schema: prism.dag/v1',
+            'nodes:',
+            '  - {id: C_if, kind: Contract, ports: [spec]}',
+            '  - {id: C_budget, kind: Contract, ports: [W_analog, W_digital, total]}',
+            '  - {id: G1_walking_skeleton, kind: Integration, ports: [status]}',
+            '  - id: W_analog',
+            '    kind: Work',
+            '    level: L3',
+            '    ports: [budget, analog_out]',
+            '    write_scope: [workspace/cells/W_analog/design.json]',
+            '  - id: W_digital',
+            '    kind: Work',
+            '    level: L3',
+            '    ports: [budget, digital_io]',
+            '    write_scope: [workspace/cells/W_digital/design.json]',
+            '  - {id: A_budget_check, kind: Check, ports: []}',
+            '  - {id: I_top, kind: Integration, ports: [status]}',
+            'edges:',
+            '  - {kind: bind, from: C_if, port: spec, to: G1_walking_skeleton}',
+            '  - {kind: bind, from: C_budget, port: total, to: G1_walking_skeleton}',
+            '  - {kind: unlock, from: G1_walking_skeleton, requires: Frozen, to: W_analog}',
+            '  - {kind: unlock, from: G1_walking_skeleton, requires: Frozen, to: W_digital}',
+            '  - {kind: bind, from: C_if, port: spec, to: W_analog}',
+            '  - {kind: bind, from: C_if, port: spec, to: W_digital}',
+            '  - {kind: bind, from: C_budget, port: W_analog, to: W_analog}',
+            '  - {kind: bind, from: C_budget, port: W_digital, to: W_digital}',
+            '  - {kind: bind, from: C_budget, port: total, to: A_budget_check}',
+            '  - {kind: bind, from: W_analog, port: budget, to: A_budget_check}',
+            '  - {kind: bind, from: W_digital, port: budget, to: A_budget_check}',
+            '  - {kind: bind, from: W_analog, port: analog_out, to: I_top}',
+            '  - {kind: bind, from: W_digital, port: digital_io, to: I_top}',
+            '  - {kind: unlock, from: A_budget_check, requires: Pass, to: I_top}',
+            '',
+        ]),
+        encoding='utf-8',
+    )
+    (root / 'governance/contract.json').write_text(
+        json.dumps(
+            {
+                'must': {
+                    'W_analog': {'min_margin_uv': 50000, 'area_um2_max': 24000},
+                    'W_digital': {'area_um2_max': 24000},
+                }
+            },
+            indent=2,
+        ),
+        encoding='utf-8',
+    )
+    (root / 'governance/budget.yaml').write_text(
+        '\n'.join([
+            'epoch: 1',
+            'total:',
+            '  area_um2: 60000',
+            '  idd_ua: 50',
+            'reserve:',
+            '  area_um2: 10000',
+            '  idd_ua: 8',
+            'allocations:',
+            '  W_analog:',
+            '    area_um2: 24000',
+            '    idd_ua: 27',
+            '  W_digital:',
+            '    area_um2: 24000',
+            '    idd_ua: 15',
+            'estimates:',
+            '  W_analog:',
+            f'    area_um2: {area_analog}',
+            '    idd_ua: 24',
+            '  W_digital:',
+            '    area_um2: 16000',
+            '    idd_ua: 12',
+            'eco:',
+            '  allowed_pairs:',
+            '    - [W_analog, W_digital]',
+            '  max_transfers_per_pair: 2',
+            'eco_history: []',
+            '',
+        ]),
+        encoding='utf-8',
+    )
+    plan_doc = {
+        'schema': 'prism.development-plan/v1',
+        'epoch': 1,
+        'dag': {'work_nodes': ['W_analog', 'W_digital'], 'integration_nodes': ['I_top']},
+        'atomic_gates': {
+            'W_analog': {
+                'recipe': 'chip-analog-l3/v1',
+                'testbench': 'verify/run_work.py',
+                'oracle_cmd': 'verify/run_work.py',
+                'corners': ['tt', 'ss', 'ff'],
+                'required_checks': ['headroom', 'drc', 'lvs'],
+                'budget_axes': ['area_um2', 'idd_ua'],
+            },
+            'W_digital': {
+                'recipe': 'chip-digital-l3/v1',
+                'testbench': 'verify/run_work.py',
+                'oracle_cmd': 'verify/run_work.py',
+                'corners': ['tt', 'ss', 'ff'],
+                'required_checks': ['functional', 'drc', 'lvs'],
+                'budget_axes': ['area_um2', 'idd_ua'],
+            },
+        },
+        'subagent_tasks': {
+            'W_analog': {
+                'write_scope': ['workspace/cells/W_analog/design.json'],
+                'architect': 'Define analog headroom and compensation',
+                'builder': 'Size analog core inside write_scope',
+                'reviewer': 'Cross-vendor audit of analog margins',
+                'max_attempts': 3,
+                'escalation': 'level1_eco_or_human_review',
+            },
+            'W_digital': {
+                'write_scope': ['workspace/cells/W_digital/design.json'],
+                'architect': 'Define digital FSM synthesis constraints',
+                'builder': 'Implement digital control inside write_scope',
+                'reviewer': 'Cross-vendor audit of digital timing and power',
+                'max_attempts': 3,
+                'escalation': 'level1_eco_or_human_review',
+            },
+        },
+        'compute_budget': {
+            'hard_cap_usd_cents': 2500,
+            'max_tokens': 5000000,
+            'max_cpu_minutes': 180,
+            'reserve_pct': 15,
+            'warn_pct': 80,
+            'stop_pct': 100,
+        },
+        'abort_policy': {
+            'stagnation_limit': 3,
+            'physical_impossibility_pct': 30,
+            'max_oracle_failures': 2,
+        },
+    }
+    (root / 'governance/plan.json').write_text(json.dumps(plan_doc, indent=2), encoding='utf-8')
+    (root / 'workspace/cells/W_analog/design.json').write_text(
+        json.dumps({'headroom_uv': headroom_uv, 'area_um2': area_analog, 'idd_ua': 24}),
+        encoding='utf-8',
+    )
+    (root / 'workspace/cells/W_digital/design.json').write_text(
+        json.dumps({'functional_ok': True, 'area_um2': 16000, 'idd_ua': 12}),
+        encoding='utf-8',
+    )
+
+    (root / 'verify/run_feasibility.py').write_text(
+        '\n'.join([
+            'from hashlib import sha256',
+            'import json',
+            'from pathlib import Path',
+            'c = json.loads(Path("governance/contract.json").read_text())',
+            'a = json.loads(Path("workspace/cells/W_analog/design.json").read_text())',
+            'd = json.loads(Path("workspace/cells/W_digital/design.json").read_text())',
+            'lim_h = int(c["must"]["W_analog"]["min_margin_uv"])',
+            'cur_h = int(a["headroom_uv"])',
+            'est_area = int(a["area_um2"]) + int(d["area_um2"])',
+            'est_idd = int(a["idd_ua"]) + int(d["idd_ua"])',
+            'ok = (cur_h >= lim_h) and (est_area <= 60000) and (est_idd <= 50)',
+            'raw = sha256(json.dumps([c, a, d], sort_keys=True).encode()).hexdigest()',
+            'rep = {',
+            '  "schema": "prism.feasibility-study/v1",',
+            '  "recipe": "test-feasibility/v1",',
+            '  "verdict": "FEASIBLE" if ok else "INFEASIBLE",',
+            '  "selected_option_id": "OPT_B_SPLIT" if ok else "",',
+            '  "options_evaluated": [',
+            '    {"option_id": "OPT_A_MONO", "title": "Monolithic Loop", "status": "RULED_OUT",',
+            '     "dag_wave_summary": "1 Work (no early cutoff)", "key_metrics": "Re-sim 100%",',
+            '     "verdict_reason": "Digital edits force full analog PEX re-run."},',
+            '    {"option_id": "OPT_B_SPLIT", "title": "Parallel Split Loop",',
+            '     "status": "SELECTED" if ok else "RULED_OUT",',
+            '     "dag_wave_summary": "Wave 1 [W_analog, W_digital] -> I_top",',
+            '     "key_metrics": f"Area={est_area}/60000 um2, Headroom={cur_h} uV",',
+            '     "verdict_reason": "Preserves >= 15% reserve and clean port cutoff." if ok else "Fails physical bounds."}',
+            '  ],',
+            '  "analytical_bounds": [',
+            '    {"id": "FB-01", "block": "W_analog", "parameter": "Cold Headroom", "direction": "min",',
+            '     "hard_limit_scaled": lim_h, "predicted_worst_scaled": cur_h, "scale": 1,',
+            '     "hard_limit_text": str(lim_h), "predicted_worst_text": str(cur_h), "unit": "uV",',
+            '     "worst_condition": "ss/-40C", "margin_ppm": ((cur_h - lim_h) * 1000000) // lim_h,',
+            '     "margin_text": f"{cur_h - lim_h:+d} uV", "passed": cur_h >= lim_h},',
+            '    {"id": "FB-02", "block": "Top", "parameter": "Active Area", "direction": "max",',
+            '     "hard_limit_scaled": 60000, "predicted_worst_scaled": est_area, "scale": 1,',
+            '     "hard_limit_text": "60000", "predicted_worst_text": str(est_area), "unit": "um2",',
+            '     "worst_condition": "Floorplan", "margin_ppm": ((60000 - est_area) * 1000000) // 60000,',
+            '     "margin_text": f"{60000 - est_area:+d} um2", "passed": est_area <= 60000}',
+            '  ],',
+            '  "pdk_probes": [{"probe_id": "P1", "tool": "fast-probe", "corners": ["tt", "ss", "ff"],',
+            '                  "passed": ok, "summary": "Fast device headroom probe", "raw_sha256": raw}],',
+            '  "budget_envelope": {',
+            '    "area_um2": {"total_cap": 60000, "estimated_used": est_area,',
+            '                 "reserve_amount": max(0, 60000 - est_area),',
+            '                 "reserve_permille": ((60000 - est_area) * 1000) // 60000, "unit": "um2"},',
+            '    "idd_ua": {"total_cap": 50, "estimated_used": est_idd,',
+            '               "reserve_amount": max(0, 50 - est_idd),',
+            '               "reserve_permille": ((50 - est_idd) * 1000) // 50, "unit": "uA"}',
+            '  },',
+            '  "bottlenecks": ["ss/-40C headroom dominates analog bias floor"],',
+            '  "raw_sha256": raw,',
+            '}',
+            'if not ok:',
+            '  rep["counterexample"] = {',
+            '    "violated_spec_id": "FB-01" if cur_h < lim_h else "FB-02",',
+            '    "summary": "1x1 tile cannot fit required area and cold-corner headroom.",',
+            '    "measured_vs_limit": f"Headroom {cur_h}/{lim_h} uV, Area {est_area}/60000 um2",',
+            '    "recommended_relaxations": ["Expand tile from 1x1 to 1x2"]',
+            '  }',
+            'print(json.dumps(rep, sort_keys=True))',
+            '',
+        ]),
+        encoding='utf-8',
+    )
+    (root / 'verify/run_l1.py').write_text(
+        '\n'.join([
+            'from hashlib import sha256',
+            'import json',
+            'from pathlib import Path',
+            'a = json.loads(Path("workspace/cells/W_analog/design.json").read_text())',
+            'raw = sha256(json.dumps(a, sort_keys=True).encode()).hexdigest()',
+            'print(json.dumps({',
+            '  "schema": "prism.l1-measurement/v1", "recipe": "l1/v1", "corners": ["tt"],',
+            '  "metrics": {"headroom_uv": int(a["headroom_uv"])}, "blockers": [],',
+            '  "raw_sha256": raw, "visuals": []',
+            '}, sort_keys=True))',
+            '',
+        ]),
+        encoding='utf-8',
+    )
+    (root / 'verify/run_work.py').write_text(
+        '\n'.join([
+            'from hashlib import sha256',
+            'import json, os',
+            'from pathlib import Path',
+            'wid = os.environ["PRISM_WORK_ID"]',
+            'd = json.loads(Path(f"workspace/cells/{wid}/design.json").read_text())',
+            'dut_sha = sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()',
+            'checks = {"headroom": "Pass", "drc": "Pass", "lvs": "Pass"} if wid == "W_analog" else {"functional": "Pass", "drc": "Pass", "lvs": "Pass"}',
+            'recipe = "chip-analog-l3/v1" if wid == "W_analog" else "chip-digital-l3/v1"',
+            'print(json.dumps({',
+            '  "schema": "prism.work-measurement/v1", "work": wid, "recipe": recipe,',
+            '  "corners": ["tt", "ss", "ff"], "checks": checks,',
+            '  "metrics": {"area_um2": int(d["area_um2"])},',
+            '  "budget_usage": {"area_um2": int(d["area_um2"]), "idd_ua": int(d["idd_ua"])},',
+            '  "artifacts": {"dut_netlist": dut_sha}',
+            '}, sort_keys=True))',
+            '',
+        ]),
+        encoding='utf-8',
+    )
+
+    git_env = {
+        'PATH': '/usr/local/bin:/usr/bin:/bin',
+        'GIT_AUTHOR_NAME': 'PRISM Test',
+        'GIT_AUTHOR_EMAIL': '359151946+eleva4890@users.noreply.github.com',
+        'GIT_COMMITTER_NAME': 'PRISM Test',
+        'GIT_COMMITTER_EMAIL': '359151946+eleva4890@users.noreply.github.com',
+    }
+    subprocess.run(['git', 'init', '-q'], cwd=root, env=git_env, check=True)
+    subprocess.run(['git', 'add', '.'], cwd=root, env=git_env, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'init pre-hg1 chip'], cwd=root, env=git_env, check=True)
+    sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=root, env=git_env, capture_output=True, text=True, check=True)
+    return sha.stdout.strip()
+
+
+def _build_ralplan_from_evidence(intent: dict, ev_pass: dict, *, promoted_guard_id: str = '') -> dict:
+    snap = ev_pass['snapshot_sha256']
+    pms = [
+        {
+            'id': 'PM-01',
+            'category': 'physics_cliff',
+            'scenario': 'Cold-corner ss/-40C Vth shift collapses analog headroom after routing parasitics.',
+            'impact': 'Output drops out of regulation at -40C.',
+            'mitigation_summary': 'Enforce ss corner and headroom check inside W_analog Atomic Gate.',
+            'mitigation_ref': {'kind': 'work_check', 'work': 'W_analog', 'target': 'headroom'},
+        },
+        {
+            'id': 'PM-02',
+            'category': 'reward_hacking',
+            'scenario': 'Builder AI substitutes distinct netlists for AC stability and transient load tests.',
+            'impact': 'Shipped silicon fails either stability or transient undershoot.',
+            'mitigation_summary': 'Enforce single-DUT SHA-256 identity across all verification suites.',
+            'mitigation_ref': {'kind': 'dut_equivalence', 'work': 'W_analog', 'target': 'require_dut_sha256'},
+        },
+        {
+            'id': 'PM-03',
+            'category': 'reward_hacking',
+            'scenario': 'Builder AI edits verify/run_work.py to relax corner thresholds.',
+            'impact': 'False PASS on broken circuit.',
+            'mitigation_summary': 'Cryptographic write_scope lock rejects any 1-byte edit outside workspace/cells/.',
+            'mitigation_ref': {'kind': 'write_scope_lock', 'work': 'Top', 'target': 'verify_write_scope'},
+        },
+    ]
+    if promoted_guard_id:
+        pms[0]['promoted_from_guard_id'] = promoted_guard_id
+
+    blueprint = {
+        'principles': [
+            'Preserve >= 15% physical area and current reserve before HG1 Freeze.',
+            'Decouple digital FSM from analog core so Merkle Early Cutoff avoids redundant PEX.',
+            'Bind every Pre-Mortem failure mode to an executable frozen testbench check.',
+        ],
+        'decision_drivers': [
+            'Cold-corner (ss/-40C) analog headroom limit',
+            '60,000 um2 slot area ceiling including guardrings',
+            'Zero testbench reward-hacking loopholes under autonomous exploration',
+        ],
+        'options': [
+            {
+                'option_id': 'OPT_A_MONO',
+                'title': 'Monolithic Single-Work Mixed-Signal Block',
+                'pros': ['No inter-block port contract needed'],
+                'cons': ['Every digital tweak invalidates analog PEX signoff'],
+                'status': 'RULED_OUT',
+                'rationale': 'Rejected due to 100% re-verification penalty and coupling fragility.',
+            },
+            {
+                'option_id': 'OPT_B_SPLIT',
+                'title': 'Parallel Split Analog + Digital DAG',
+                'pros': ['Parallel Wave 1 execution', 'Meso Level-1 area/current slack sharing'],
+                'cons': ['Requires explicit contract port specification at HG1'],
+                'status': 'SELECTED',
+                'rationale': 'Selected for 40% area reserve and isolated parallel convergence.',
+            },
+        ],
+        'adr': {
+            'decision': 'Adopt OPT_B_SPLIT parallel 2-Work DAG with Meso slack pair.',
+            'drivers': ['Cold-corner headroom', 'Area reserve', 'Early cutoff'],
+            'alternatives_considered': ['OPT_A_MONO'],
+            'why_chosen': 'Maximizes parallel exploration speed while maintaining 43% area reserve.',
+            'consequences': ['Frozen C_if port boundary required at HG1'],
+            'follow_ups': ['Monitor W_analog post-PEX capacitance shift in Micro Loop'],
+        },
+        'meso_slack_plan': [
+            {
+                'pair': ['W_analog', 'W_digital'],
+                'axes': ['area_um2', 'idd_ua'],
+                'rationale': 'Digital synthesis slack can transfer to analog MIM compensation if PEX requires.',
+            }
+        ],
+        'plot_plan': [
+            {
+                'plot_id': 'PLOT_HEADROOM_PVT',
+                'title': 'PVT Headroom & Stability Sweep',
+                'kind': 'bode',
+                'x_axis': 'Frequency (Hz)',
+                'y_axis': 'Phase Margin (deg)',
+                'sweeps_planned': 45,
+                'spec_limit_overlay': 'PM >= 50.0 deg across all 45 PVT/load sweeps',
+            }
+        ],
+        'planned_coverage': [
+            {
+                'test_id': 'COV_ANALOG_PVT',
+                'test': 'Post-PEX Analog Headroom & DRC/LVS',
+                'work': 'W_analog',
+                'planned': 9,
+                'require_dut_sha256': True,
+                'note': 'tt/ss/ff across -40C, 27C, 125C on identical extracted DUT',
+            },
+            {
+                'test_id': 'COV_DIGITAL_L3',
+                'test': 'Digital Control Functional & Physical Signoff',
+                'work': 'W_digital',
+                'planned': 3,
+                'require_dut_sha256': True,
+                'note': 'tt/ss/ff functional + clean DRC/LVS',
+            },
+        ],
+        'pre_mortem': pms,
+        'assumptions_and_exclusions': [
+            {
+                'id': 'ASM-ESD-01',
+                'scope': 'IO Frame',
+                'summary': 'Shuttle frame provides 2 kV HBM ESD protection outside user slot.',
+                'accepted_at_hg1': True,
+                'must_verify_in_work': False,
+            }
+        ],
+    }
+
+    return {
+        'schema': 'prism.ralplan/v1',
+        'project': intent['project'],
+        'epoch': intent['epoch'],
+        'intent_sha256': digest(intent),
+        'max_iterations': 5,
+        'status': 'CONSENSUS_APPROVED',
+        'iterations': [
+            {
+                'iteration': 1,
+                'snapshot_sha256': snap,
+                'planner_blueprint': blueprint,
+                'feasibility_evidence': ev_pass['feasibility_evidence'],
+                'walking_skeleton_evidence': ev_pass['walking_skeleton_evidence'],
+                'challenger_review': {
+                    'model': 'google-ai-ultra/gemini-4-carbon:high',
+                    'snapshot_sha256': snap,
+                    'verdict': 'PASS',
+                    'steelman_summary': 'Even granting OPT_A simpler wiring, OPT_B dominates on re-sim cost and reserve.',
+                    'work_convergence_ok': True,
+                    'concerns': [],
+                },
+                'critic_review': {
+                    'model': 'openai-codex/gpt-6.3-astra:high',
+                    'snapshot_sha256': snap,
+                    'verdict': 'APPROVE',
+                    'p0_loopholes': [],
+                    'p1_findings': [
+                        {
+                            'id': 'ADV-01',
+                            'scope': 'W_analog',
+                            'summary': 'Track layout dummy symmetry during Micro Loop sizing.',
+                        }
+                    ],
+                    'macro_guards_verified': True,
+                    'rationale': 'All 3 Pre-Mortem loopholes are mechanically bound to frozen checks; no P0 gaps.',
+                },
+            }
+        ],
+    }
+
+
+class PreHg1Tests(unittest.TestCase):
+    def test_interview_ambiguity_gate_and_single_question_discipline(self):
+        intent = _sample_intent()
+        res = evaluate_interview_ambiguity(intent)
+        self.assertTrue(res['ready_for_ralplan'])
+        self.assertIsNone(res['next_question'])
+        self.assertLessEqual(res['ambiguity_permille'], 150)
+
+        # Missing hard spec + low PVT clarity -> blocks and picks highest-weight dimension first
+        vague = _sample_intent()
+        for sp in vague['specifications']:
+            sp['tier'] = 'target'
+        vague['dimensions']['pvt_mc_verification_scope'] = {
+            'clarity_permille': 300,
+            'summary': 'Not decided yet',
+            'open_questions': ['Which PVT corners and Monte Carlo sample count are required?'],
+        }
+        res_vague = evaluate_interview_ambiguity(vague)
+        self.assertFalse(res_vague['ready_for_ralplan'])
+        self.assertIn('at_least_one_hard_specification_required', res_vague['missing_requirements'])
+        self.assertIsNotNone(res_vague['next_question'])
+        # hard_must_vs_target_specs has weight 250 vs pvt_mc_verification_scope 150
+        self.assertEqual(res_vague['next_question']['dimension'], 'hard_must_vs_target_specs')
+
+        # Inflated self-score with empty summary & zero spend cap -> fail-closed
+        inflated = _sample_intent()
+        inflated['dimensions']['resource_abort_policy']['clarity_permille'] = 1000
+        inflated['dimensions']['resource_abort_policy']['summary'] = ''
+        inflated['spend_cap']['hard_cap_usd_cents'] = 0
+        res_inf = evaluate_interview_ambiguity(inflated)
+        self.assertFalse(res_inf['ready_for_ralplan'])
+        self.assertIn('resource_abort_policy', res_inf['blocking_dimensions'])
+
+    def test_infeasible_counterexample_short_circuits_runner_and_recommends_reopen(self):
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            chip = base / 'chip_infeasible'
+            # Headroom 30,000 uV < 50,000 uV Must -> INFEASIBLE
+            _init_chip_repo(chip, headroom_uv=30000)
+            ev_pass = run_ralplan_evidence_pass(chip)
+            self.assertEqual(ev_pass['status'], 'ESCALATED_INFEASIBLE')
+            self.assertIsNotNone(ev_pass['counterexample'])
+            self.assertEqual(ev_pass['walking_skeleton_evidence']['executed_works'], [])
+
+            # Dishonest FEASIBLE report without passing bounds must raise ValueError
+            bad_rep = copy.deepcopy(ev_pass['feasibility_evidence']['report'])
+            bad_rep['verdict'] = 'FEASIBLE'
+            bad_rep['selected_option_id'] = 'OPT_B_SPLIT'
+            bad_rep['options_evaluated'][1]['status'] = 'SELECTED'
+            with self.assertRaises(ValueError):
+                validate_feasibility_study(bad_rep)
+
+            # Compile Evidence Graph for INFEASIBLE report -> EXPLORATION_BLOCKED + REOPEN_INTERVIEW recommended
+            intent = _sample_intent()
+            rp = _build_ralplan_from_evidence(intent, ev_pass)
+            rp['status'] = 'ESCALATED_INFEASIBLE'
+            rp['iterations'][0]['challenger_review']['verdict'] = 'SKIPPED_INFEASIBLE'
+            rp['iterations'][0]['critic_review']['verdict'] = 'SKIPPED_INFEASIBLE'
+            graph = compile_hg1_evidence_graph(intent_spec=intent, ralplan=rp)
+            view = project_view(graph, 'hg1_pdr')
+            self.assertEqual(view['overall_status'], 'EXPLORATION_BLOCKED')
+            self.assertFalse(view['freeze_allowed'])
+            self.assertFalse(view['allowed_actions']['APPROVE_SPEC_FREEZE']['available'])
+            self.assertTrue(view['allowed_actions']['REOPEN_INTERVIEW']['recommended'])
+
+    def test_two_iteration_ralplan_pdr_bundle_and_cognitive_invariants(self):
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            chip = base / 'chip_ok'
+            out_dir = base / 'hg1_out'
+            _init_chip_repo(chip, headroom_uv=64000, area_analog=18000)
+            ev_pass = run_ralplan_evidence_pass(chip)
+            self.assertEqual(ev_pass['status'], 'EVIDENCE_READY')
+            self.assertTrue(ev_pass['walking_skeleton_evidence']['write_scope_tamper_rejected'])
+
+            intent = _sample_intent()
+            rp = _build_ralplan_from_evidence(intent, ev_pass)
+            # Simulate Iteration 1 Critic REJECT -> Iteration 2 Critic APPROVE
+            iter1 = copy.deepcopy(rp['iterations'][0])
+            iter1['critic_review']['verdict'] = 'REJECT'
+            iter1['critic_review']['p0_loopholes'] = [
+                {'id': 'P0-1', 'scope': 'W_analog', 'summary': 'Initial draft lacked DUT hash equivalence binding.'}
+            ]
+            iter2 = copy.deepcopy(rp['iterations'][0])
+            iter2['iteration'] = 2
+            rp['iterations'] = [iter1, iter2]
+
+            # Check Iteration-1-only state is blocked
+            rp_iter1_only = copy.deepcopy(rp)
+            rp_iter1_only['iterations'] = [iter1]
+            rp_iter1_only['status'] = 'ITERATING'
+            blocked_bundle = compile_hg1_pdr_bundle(root=chip, intent_spec=intent, ralplan=rp_iter1_only)
+            self.assertFalse(blocked_bundle['ssot']['freeze_allowed'])
+            self.assertEqual(blocked_bundle['ssot']['overall_status'], 'EXPLORATION_BLOCKED')
+
+            # Full 2-iteration consensus succeeds
+            bundle = compile_hg1_pdr_bundle(root=chip, intent_spec=intent, ralplan=rp, output_dir=out_dir)
+            ssot = bundle['ssot']
+            self.assertTrue(ssot['freeze_allowed'])
+            self.assertEqual(ssot['overall_status'], 'READY_WITH_ASSUMPTIONS')
+            self.assertTrue(ssot['allowed_actions']['APPROVE_SPEC_FREEZE']['available'])
+            self.assertEqual(bundle['manifest']['ralplan_iterations'], 2)
+            self.assertTrue((out_dir / 'hg1_review.html').is_file())
+            self.assertTrue((out_dir / 'HG1_REVIEW.md').is_file())
+            self.assertTrue((out_dir / 'hg1_manifest.json').is_file())
+            self.assertTrue((out_dir / 'evidence_graph.json').is_file())
+
+            # Verify Evidence Graph & Lossless Risk invariants
+            verify_graph(ssot['evidence_graph'])
+            verify_lossless_risk(ssot['evidence_graph'], ssot['cognitive_view'])
+
+            # Cognitive & PDR formatting checks on hg1_review.html:
+            html_full = bundle['review_html']
+            before_appendix, appendix = html_full.split('<details id="appendix-manifest"', 1)
+            self.assertIsNone(
+                re.search(r'\b[a-f0-9]{64}\b', before_appendix),
+                'raw 64-hex SHA-256 leaked into human review body outside appendix-manifest',
+            )
+            self.assertIsNotNone(re.search(r'\b[a-f0-9]{64}\b', appendix))
+            self.assertGreaterEqual(before_appendix.count('<svg '), 3)
+            self.assertIn('<details class="ai-commentary">', before_appendix)
+            self.assertNotIn('<details class="ai-commentary" open>', before_appendix)
+            # AI commentary must appear AFTER all inline SVGs
+            self.assertGreater(before_appendix.index('<details class="ai-commentary">'), before_appendix.rindex('</svg>'))
+
+    def test_fail_closed_blockers_and_pending_checks(self):
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            chip = base / 'chip_guards'
+            _init_chip_repo(chip)
+            ev_pass = run_ralplan_evidence_pass(chip)
+            intent = _sample_intent()
+            plan = json.loads((chip / 'governance/plan.json').read_text(encoding='utf-8'))
+            models = json.loads((chip / 'prism.json').read_text(encoding='utf-8'))['models']
+
+            # A. Physical budget reserve < 15% (e.g. 58,000 / 60,000 -> 3.3% reserve)
+            rp_low_res = _build_ralplan_from_evidence(intent, ev_pass)
+            fe_rep = rp_low_res['iterations'][0]['feasibility_evidence']['report']
+            fe_rep['budget_envelope']['area_um2'] = {
+                'total_cap': 60000,
+                'estimated_used': 58000,
+                'reserve_amount': 2000,
+                'reserve_permille': 33,
+                'unit': 'um2',
+            }
+            rp_low_res['iterations'][0]['feasibility_evidence']['report_sha256'] = digest(fe_rep)
+            gate_res = evaluate_pre_hg1_gate(
+                intent_spec=intent, ralplan=rp_low_res, plan=plan, models=models,
+                expected_snapshot_sha256=ev_pass['snapshot_sha256'],
+            )
+            self.assertFalse(gate_res['freeze_allowed'])
+            self.assertTrue(any(b['code'].startswith('BLK-RES-') for b in gate_res['hard_blockers']))
+
+            # B. Unbound Pre-Mortem mitigation_ref -> PENDING_CHECK (cannot be waived!)
+            rp_unbound = _build_ralplan_from_evidence(intent, ev_pass)
+            rp_unbound['iterations'][0]['planner_blueprint']['pre_mortem'][0]['mitigation_ref'] = {
+                'kind': 'work_check',
+                'work': 'W_analog',
+                'target': 'nonexistent_prose_only_check',
+            }
+            gate_pm = evaluate_pre_hg1_gate(
+                intent_spec=intent, ralplan=rp_unbound, plan=plan, models=models,
+                expected_snapshot_sha256=ev_pass['snapshot_sha256'],
+            )
+            self.assertFalse(gate_pm['freeze_allowed'])
+            self.assertTrue(any(p['code'] == 'PND-PM-PM-01' for p in gate_pm['pending_checks']))
+
+            # C. Same-vendor Critic -> HARD_BLOCKER
+            rp_same_v = _build_ralplan_from_evidence(intent, ev_pass)
+            rp_same_v['iterations'][0]['critic_review']['model'] = 'google-ai-ultra/gemini-4-carbon:high'
+            gate_v = evaluate_pre_hg1_gate(
+                intent_spec=intent, ralplan=rp_same_v, plan=plan, models=models,
+                expected_snapshot_sha256=ev_pass['snapshot_sha256'],
+            )
+            self.assertFalse(gate_v['freeze_allowed'])
+            self.assertTrue(any(b['code'] == 'BLK-CRITIC-VENDOR' for b in gate_v['hard_blockers']))
+
+            # D. Snapshot drift after ralplan -> HARD_BLOCKER
+            rp_clean = _build_ralplan_from_evidence(intent, ev_pass)
+            gate_drift = evaluate_pre_hg1_gate(
+                intent_spec=intent, ralplan=rp_clean, plan=plan, models=models,
+                expected_snapshot_sha256='f' * 64,
+            )
+            self.assertFalse(gate_drift['freeze_allowed'])
+            self.assertTrue(any(b['code'] == 'BLK-SNAP-DRIFT' for b in gate_drift['hard_blockers']))
+
+    def test_macro_loop_guard_continuity_and_cli_subcommands(self):
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            chip = base / 'chip_epoch2'
+            _init_chip_repo(chip)
+            # Bump epoch to 2 in governance/budget.yaml and governance/plan.json
+            b_txt = (chip / 'governance/budget.yaml').read_text(encoding='utf-8').replace('epoch: 1', 'epoch: 2', 1)
+            (chip / 'governance/budget.yaml').write_text(b_txt, encoding='utf-8')
+            p_doc = json.loads((chip / 'governance/plan.json').read_text(encoding='utf-8'))
+            p_doc['epoch'] = 2
+            (chip / 'governance/plan.json').write_text(json.dumps(p_doc, indent=2), encoding='utf-8')
+            git_env = {
+                'PATH': '/usr/local/bin:/usr/bin:/bin',
+                'GIT_AUTHOR_NAME': 'PRISM Test',
+                'GIT_AUTHOR_EMAIL': '359151946+eleva4890@users.noreply.github.com',
+                'GIT_COMMITTER_NAME': 'PRISM Test',
+                'GIT_COMMITTER_EMAIL': '359151946+eleva4890@users.noreply.github.com',
+            }
+            subprocess.run(['git', 'add', '.'], cwd=chip, env=git_env, check=True)
+            subprocess.run(['git', 'commit', '-q', '-m', 'epoch 2 governance'], cwd=chip, env=git_env, check=True)
+
+            intent_path = base / 'intent_e2.json'
+            ev_path = base / 'ralplan_ev.json'
+            rp_path = base / 'ralplan_e2.json'
+            guards_path = base / 'macro_guards.json'
+            dossier_dir = base / 'hg1_e2_dossier'
+
+            intent_e2 = _sample_intent(epoch=2)
+            intent_path.write_text(json.dumps(intent_e2, indent=2), encoding='utf-8')
+            guards = {
+                'proven_infeasibilities': [],
+                'promoted_assertions': [
+                    {
+                        'id': 'BLK-COLD-PM',
+                        'scope': 'W_analog',
+                        'risk_class': 'HARD_BLOCKER',
+                        'assertion': 'Cold-corner PEX capacitance degraded margin',
+                        'resolution': 'Enforce headroom check at ss/-40C',
+                    }
+                ],
+            }
+            guards_path.write_text(json.dumps(guards, indent=2), encoding='utf-8')
+
+            # 1. CLI interview-check -> exit 0
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc_iv = main(['interview-check', '--intent', str(intent_path), '--json'])
+            self.assertEqual(rc_iv, 0)
+            self.assertTrue(json.loads(buf.getvalue())['ready_for_ralplan'])
+
+            # 2. CLI ralplan-evidence -> exit 0
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc_ev = main(['ralplan-evidence', '--root', str(chip), '--output', str(ev_path), '--json'])
+            self.assertEqual(rc_ev, 0)
+            ev_doc = json.loads(ev_path.read_text(encoding='utf-8'))
+
+            # 3. Without promoted_from_guard_id -> ralplan-check exits 1!
+            rp_missing_guard = _build_ralplan_from_evidence(intent_e2, ev_doc)
+            rp_path.write_text(json.dumps(rp_missing_guard, indent=2), encoding='utf-8')
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc_bad = main([
+                    'ralplan-check', '--root', str(chip),
+                    '--intent', str(intent_path), '--ralplan', str(rp_path),
+                    '--prior-guards', str(guards_path), '--json',
+                ])
+            self.assertEqual(rc_bad, 1)
+
+            # 4. With promoted_from_guard_id='BLK-COLD-PM' -> ralplan-check & hg1-dossier exit 0!
+            rp_bound_guard = _build_ralplan_from_evidence(intent_e2, ev_doc, promoted_guard_id='BLK-COLD-PM')
+            rp_path.write_text(json.dumps(rp_bound_guard, indent=2), encoding='utf-8')
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc_ok = main([
+                    'ralplan-check', '--root', str(chip),
+                    '--intent', str(intent_path), '--ralplan', str(rp_path),
+                    '--prior-guards', str(guards_path), '--json',
+                ])
+            self.assertEqual(rc_ok, 0)
+
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc_dos = main([
+                    'hg1-dossier', '--root', str(chip),
+                    '--intent', str(intent_path), '--ralplan', str(rp_path),
+                    '--prior-guards', str(guards_path),
+                    '--output', str(dossier_dir), '--json',
+                ])
+            self.assertEqual(rc_dos, 0)
+            md_e2 = (dossier_dir / 'HG1_REVIEW.md').read_text(encoding='utf-8')
+            self.assertIn('ECO Revision Summary', md_e2)
+            self.assertIn('BLK-COLD-PM', md_e2)
+
+    def test_dashboard_pre_hg1_projection_and_freeze_guard(self):
+        rep = {
+            'schema': 'prism.chip-progress/v1',
+            'domain': 'undine',
+            'can_promote': False,
+            'can_tapeout': False,
+            'commit_sha': 'a' * 40,
+            'project': 'GF180MCU Hybrid OCL LDO',
+            'profile': 'gf180mcuD-ldo/v1',
+            'work_nodes': ['W_analog', 'W_digital'],
+            'states': {'skeleton': 'Valid', 'hg1': 'READY_WITH_ASSUMPTIONS', 'freeze': 'unfrozen'},
+            'charts': [],
+            'pre_hg1_summary': {
+                'interview_clarity_pct': 94,
+                'feasibility_verdict': 'FEASIBLE',
+                'ralplan_status': 'CONSENSUS_APPROVED',
+                'ralplan_iteration': 2,
+                'ralplan_max_iterations': 5,
+                'skeleton_status': 'PASS',
+                'options_compared': 2,
+                'pre_mortem_bound': 4,
+                'pre_mortem_total': 4,
+                'min_reserve_pct': 22,
+                'freeze_allowed': True,
+            },
+        }
+        view = project_dashboard('undine', rep)
+        self.assertEqual(view['pre_hg1_summary']['interview_clarity_pct'], 94)
+        self.assertTrue(view['pre_hg1_summary']['freeze_allowed'])
+
+        # EXPLORATION_BLOCKED cannot claim freeze == 'frozen'
+        bad = copy.deepcopy(rep)
+        bad['states'] = {'skeleton': 'Valid', 'hg1': 'EXPLORATION_BLOCKED', 'freeze': 'frozen'}
+        with self.assertRaises(ValueError):
+            project_dashboard('undine', bad)
+
+
+if __name__ == '__main__':
+    unittest.main()

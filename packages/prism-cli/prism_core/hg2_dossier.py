@@ -52,6 +52,18 @@ def _check_id(value, label):
     return value
 
 
+def stage_status(value):
+    """Classify a Layer-0 node stage label into 'PASS', 'FAIL', or 'PENDING'."""
+    s = str(value or '').strip().upper()
+    if not s:
+        return 'PENDING'
+    if s.startswith(('FAIL', 'BLOCK', 'ERROR')) or 'FAILED' in s or 'VIOLATION' in s:
+        return 'FAIL'
+    if s in ('N/A', 'NA', '0') or s.startswith(('PASS', 'CLEAN', 'MATCH', 'OK')):
+        return 'PASS'
+    return 'PENDING'
+
+
 def validate_layer0(layer0):
     """Verify Layer-0 deterministic CI facts and recompute fail-closed all_can_tapeout."""
     fields(
@@ -108,6 +120,16 @@ def validate_layer0(layer0):
             text(row[key], f'layer0.node.{key}')
         if type(row['can_tapeout']) is not bool:
             raise ValueError('layer0.node.can_tapeout must be bool')
+        if row['can_tapeout']:
+            bad = [
+                f'{k}={row[k]}'
+                for k in ('formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim')
+                if stage_status(row[k]) != 'PASS'
+            ]
+            if bad:
+                raise ValueError(
+                    f'layer0.node {nid} cannot claim can_tapeout=True with incomplete/failed stages: {", ".join(bad)}'
+                )
 
     checks = layer0['must_checks']
     if not isinstance(checks, list) or not checks:
@@ -259,7 +281,17 @@ def build_manifest(layer0, audit, models):
     excluded = sorted({v for v in (vendor(models['prism-architect']), vendor(models['prism-builder'])) if v})
 
     if not layer0_ok:
-        escalation_state = 'BLOCKED_LAYER0'
+        has_hard_fail = (
+            (not layer0['hg1_freeze_intact'])
+            or bool(layer0['hard_blockers'])
+            or any(not c['passed'] for c in layer0['must_checks'])
+            or any(
+                stage_status(n[k]) == 'FAIL'
+                for n in layer0['nodes']
+                for k in ('formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim')
+            )
+        )
+        escalation_state = 'BLOCKED_LAYER0' if has_hard_fail else 'BLOCKED_PENDING_CHECKS'
     elif audit['verdict'] == 'BLOCK':
         escalation_state = 'BLOCKED_REVIEWER'
     elif audit['verdict'] == 'ESCALATE_WITH_WAIVERS':

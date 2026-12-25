@@ -7,6 +7,8 @@ import { prismSkeletonGate } from './functions/prismSkeletonGate.ts';
 import { prismDistillEpoch } from './functions/prismDistillEpoch.ts';
 import { prismTapeoutGate } from './functions/prismTapeoutGate.ts';
 import { registerDashboard } from './functions/dashboard.ts';
+export { runFrontier } from './functions/parallel.ts';
+export { runStructuredSubagent, validateJsonSchemaSubset, validateWithPrismCli } from './functions/structuredSubagent.ts';
 
 const metadata = { headline: 'PRISM mixed-signal verification', version: '0.3.1-dev.22' };
 

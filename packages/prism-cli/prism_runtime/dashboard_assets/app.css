@@ -160,6 +160,7 @@ section{
   box-shadow:inset 0 1px 0 rgba(254,202,202,.12), 0 0 16px rgba(248,113,113,.15), 0 6px 16px rgba(0,0,0,.4);
 }
 .dag-node.bad small,.dag-node.bad .kind{color:#fca5a5;background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.36)}
+.dag-node.critical{outline:1px dashed rgba(56,189,248,.55);outline-offset:2px}
 .focus{
   padding:14px 22px;font-size:13px;min-height:58px;
   border-top:1px solid var(--line);

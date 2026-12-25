@@ -39,34 +39,59 @@ const NODE_INFO = {
 function dagSpec(profile) {
   const works = (view && Array.isArray(view.work_nodes) && view.work_nodes.length)
     ? view.work_nodes : (WORK_BY_PROFILE[profile] || WORK_BY_PROFILE['dac4-tran/v1']);
+  const waves = (view && Array.isArray(view.work_waves) && view.work_waves.length)
+    ? view.work_waves : [works];
+  const critSet = new Set((view && Array.isArray(view.critical_path_works)) ? view.critical_path_works : []);
   const integTitle = (view && view.integration_label) || INTEGRATION_BY_PROFILE[profile] || '統合・物理';
+  const workNodes = [];
+  waves.forEach((wave, wIdx) => {
+    wave.forEach((name, idx) => {
+      const isCrit = critSet.has(name);
+      const baseKind = waves.length > 1 ? `Wave ${wIdx + 1}` : 'Work';
+      workNodes.push({
+        id: 'work:' + name, workName: name, col: 4 + wIdx, row: idx + 1, isCritical: isCrit,
+        kind: isCrit ? `${baseKind} · CP` : baseKind, title: name,
+        info: name + ' を契約と全コーナー（L3）で検証します。' + (isCrit ? ' [Critical Path 最長経路ノード] ' : '') +
+          'G1 Freeze の unlock が前提で、単一ノードや公称条件の Pass は全体合格を示しません。',
+      });
+    });
+  });
+  const baseCol = 4 + waves.length;
   const nodes = [
     {id: 'skeleton', col: 1, row: 1, kind: NODE_INFO.skeleton[0], title: NODE_INFO.skeleton[1], info: NODE_INFO.skeleton[2]},
-    {id: 'hg1', col: 2, row: 1, kind: NODE_INFO.hg1[0], title: NODE_INFO.hg1[1], info: NODE_INFO.hg1[2]},
+    {id: 'hg1', col: 2, row: 1, kind: NODE_INFO.hg1[0], title: NODE_INFO.hg1[1], info: NODE_INFO.skeleton[2]},
     {id: 'freeze', col: 3, row: 1, kind: NODE_INFO.freeze[0], title: NODE_INFO.freeze[1], info: NODE_INFO.freeze[2]},
-    ...works.map((name, idx) => ({
-      id: 'work:' + name, workName: name, col: 4, row: idx + 1, kind: 'Work', title: name,
-      info: name + ' を契約と全コーナー（L3）で検証します。G1 Freeze の unlock が前提で、単一ノードや公称条件の Pass は全体合格を示しません。',
-    })),
-    {id: 'budget', col: 5, row: 1, kind: NODE_INFO.budget[0], title: NODE_INFO.budget[1], info: NODE_INFO.budget[2]},
-    {id: 'physical', col: 5, row: 2, kind: NODE_INFO.physical[0], title: integTitle, info: NODE_INFO.physical[2]},
-    {id: 'hg2', col: 6, row: 1, kind: NODE_INFO.hg2[0], title: NODE_INFO.hg2[1], info: NODE_INFO.hg2[2]},
-    {id: 'tapeout', col: 7, row: 1, kind: NODE_INFO.tapeout[0], title: NODE_INFO.tapeout[1], info: NODE_INFO.tapeout[2]},
-    {id: 'edv', col: 7, row: 2, kind: NODE_INFO.edv[0], title: NODE_INFO.edv[1], info: NODE_INFO.edv[2]},
+    ...workNodes,
+    {id: 'budget', col: baseCol, row: 1, kind: NODE_INFO.budget[0], title: NODE_INFO.budget[1], info: NODE_INFO.budget[2]},
+    {id: 'physical', col: baseCol, row: 2, kind: NODE_INFO.physical[0], title: integTitle, info: NODE_INFO.physical[2]},
+    {id: 'hg2', col: baseCol + 1, row: 1, kind: NODE_INFO.hg2[0], title: NODE_INFO.hg2[1], info: NODE_INFO.hg2[2]},
+    {id: 'tapeout', col: baseCol + 2, row: 1, kind: NODE_INFO.tapeout[0], title: NODE_INFO.tapeout[1], info: NODE_INFO.tapeout[2]},
+    {id: 'edv', col: baseCol + 2, row: 2, kind: NODE_INFO.edv[0], title: NODE_INFO.edv[1], info: NODE_INFO.edv[2]},
   ];
+  nodes[1].info = NODE_INFO.hg1[2];
+  const waveEdges = [];
+  waves[0].forEach(name => waveEdges.push({from: 'freeze', to: 'work:' + name, kind: 'unlock'}));
+  for (let wIdx = 1; wIdx < waves.length; wIdx++) {
+    for (const prev of waves[wIdx - 1]) {
+      for (const cur of waves[wIdx]) {
+        waveEdges.push({from: 'work:' + prev, to: 'work:' + cur, kind: 'bind'});
+      }
+    }
+  }
+  const leafWave = waves[waves.length - 1];
   const edges = [
     {from: 'skeleton', to: 'hg1', kind: 'bind'},
     {from: 'hg1', to: 'freeze', kind: 'unlock'},
-    ...works.map(name => ({from: 'freeze', to: 'work:' + name, kind: 'unlock'})),
+    ...waveEdges,
     ...works.map(name => ({from: 'work:' + name, to: 'budget', kind: 'bind'})),
-    ...works.map(name => ({from: 'work:' + name, to: 'physical', kind: 'bind'})),
+    ...leafWave.map(name => ({from: 'work:' + name, to: 'physical', kind: 'bind'})),
     {from: 'budget', to: 'physical', kind: 'unlock'},
     {from: 'budget', to: 'hg2', kind: 'bind'},
     {from: 'physical', to: 'hg2', kind: 'bind'},
     {from: 'hg2', to: 'tapeout', kind: 'unlock'},
     {from: 'hg2', to: 'edv', kind: 'branch'},
   ];
-  return {nodes, edges, works};
+  return {nodes, edges, works, waves};
 }
 const labels = {
   observed: '資料あり', ready_for_review: '審査準備済', blocked: '停止', pending_external_ci: 'CI 待ち',
@@ -77,6 +102,8 @@ const labels = {
   unfrozen: '未凍結', Stale: '要再検証', Valid: '有効',
   Pass: '合格', Fail: '不合格', READY_WITH_WAIVERS: 'Waiver 裁定待ち',
   READY_FOR_HUMAN: '人間裁定待ち', BLOCKED_REVIEWER: 'Reviewer 差戻', BLOCKED_LAYER0: 'CI 失格',
+  BLOCKED_PENDING_CHECKS: '必須検証待ち', READY_TO_FREEZE: '着工凍結可',
+  READY_WITH_ASSUMPTIONS: '境界前提確認待ち', EXPLORATION_BLOCKED: '着工停止',
 };
 const metrics = {
   area_um2: ['面積', 'µm²'], power_uw: ['消費電力', 'µW'], noise_uv: ['雑音', 'µV'],
@@ -183,7 +210,7 @@ function drawEdges() {
 }
 function stages() {
   const profile = view.profile in WORK_BY_PROFILE ? view.profile : (view.mode === 'mock' ? 'mock' : 'dac4-tran/v1');
-  const dagKey = profile + ':' + (view.work_nodes || []).join(',') + ':' + (view.integration_label || '');
+  const dagKey = profile + ':' + (view.work_nodes || []).join(',') + ':' + JSON.stringify(view.work_waves || []) + ':' + (view.critical_path_works || []).join(',') + ':' + (view.integration_label || '');
   const container = $('route');
   if (currentProfile !== dagKey) {
     currentProfile = dagKey;
@@ -197,7 +224,7 @@ function stages() {
     container.append(svg);
     const layers = [
       ['phase0', ['skeleton', 'hg1', 'freeze']],
-      ['works', currentDag.works.map(w => 'work:' + w)],
+      ...currentDag.waves.map(wv => ['works', wv.map(w => 'work:' + w)]),
       ['checks', ['budget', 'physical']],
       ['final', ['hg2']],
       ['outcomes', ['tapeout', 'edv']],
@@ -238,7 +265,7 @@ function stages() {
     else if (/Fail|blocked|rejected|vetoed|false/.test(state)) tone = 'bad';
     else if (['Valid', 'frozen', 'Pass', 'full · Pass'].includes(state)) tone = 'seen';
     else tone = 'pending';
-    button.className = 'dag-node' + (tone ? ' ' + tone : '') + (tone === 'pending' ? ' live' : '');
+    button.className = 'dag-node' + (tone ? ' ' + tone : '') + (tone === 'pending' ? ' live' : '') + (node.isCritical ? ' critical' : '');
     button.setAttribute('aria-pressed', String(selected === node.id));
     button.children[2].textContent = labels[state] || state || '未観測';
     const nwBox = button.children[3];
@@ -347,6 +374,7 @@ function paint(data) {
   renderDagWorkers(data);
   charts();
   renderPerf(data);
+  renderPreHg1(data);
   renderEvidence(data);
   $('chatState').textContent = data.chat ? 'Pi 接続中' : 'Pi 未接続';
   $('chatState').className = data.chat ? 'tag active' : 'tag';
@@ -581,6 +609,41 @@ function renderPerf(data) {
     svg.append(mk('text', {x: W - padR, y: H - 6, 'text-anchor': 'end', fill: '#8aa3b2', 'font-size': 9.5, 'font-family': 'Consolas,monospace'}, String(xMax)));
     card.append(svg);
     wBox.append(card);
+  }
+}
+function renderPreHg1(data) {
+  const panel = $('preHg1Panel');
+  if (!panel) return;
+  const pre = data && typeof data.pre_hg1_summary === 'object' ? data.pre_hg1_summary : null;
+  if (!pre) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  const feasBadge = $('preHg1FeasBadge');
+  if (feasBadge) {
+    const fOk = pre.feasibility_verdict === 'FEASIBLE' || pre.feasibility_verdict === 'FEASIBLE_WITH_CONSTRAINTS';
+    feasBadge.textContent = 'Feasibility: ' + pre.feasibility_verdict;
+    feasBadge.className = 'tag ' + (fOk ? 'active' : 'bad');
+  }
+  const frzBadge = $('preHg1FreezeBadge');
+  if (frzBadge) {
+    frzBadge.textContent = pre.freeze_allowed ? 'HG1 着工凍結可能' : 'HG1 着工前ブロック';
+    frzBadge.className = 'tag ' + (pre.freeze_allowed ? 'active' : 'warn');
+  }
+  const kpis = $('preHg1Kpis');
+  if (kpis) {
+    kpis.replaceChildren();
+    const addKpi = (label, val, tone) => {
+      const box = make('div', null, 'ev-kpi');
+      box.append(make('span', label), make('b', String(val), tone || ''));
+      kpis.append(box);
+    };
+    addKpi('仕様明確度 (Interview)', pre.interview_clarity_pct + '%', pre.interview_clarity_pct < 85 ? 'warn' : '');
+    addKpi('合意反復 / 方式比較', `Iter ${pre.ralplan_iteration}/${pre.ralplan_max_iterations} (${pre.options_compared} 案)`, '');
+    addKpi('EDA 貫通 & 改ざん保護', pre.skeleton_status, pre.skeleton_status === 'PASS' ? '' : 'bad');
+    addKpi('抜け穴ロック / 予備余白', `${pre.pre_mortem_bound}/${pre.pre_mortem_total} 件 · 余白 ${pre.min_reserve_pct}%`,
+      (pre.pre_mortem_bound < pre.pre_mortem_total || pre.min_reserve_pct < 15) ? 'bad' : '');
   }
 }
 function renderEvidence(data) {
@@ -1123,10 +1186,10 @@ function renderMarkdown(container, src) {
   container.replaceChildren();
   const lines = String(src || '').replace(/\r\n?/g, '\n').split('\n');
   let i = 0;
-  const splitRow = l => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+  const splitRow = l => l.trim().replace(/^\|/, '').replace(/([^\\])\|$/, '$1').split(/(?<!\\)\|/).map(c => c.replace(/\\\|/g, '|').trim());
   while (i < lines.length) {
     const line = lines[i];
-    if (!line.trim()) { i++; continue; }
+    if (!line.trim() || line.trim().startsWith('<!--')) { i++; continue; }
     if (line.trim().startsWith('```')) {
       const buf = [];
       i++;

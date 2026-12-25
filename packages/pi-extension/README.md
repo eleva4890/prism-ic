@@ -52,7 +52,7 @@ Invoke Pi `workflow` with `name=tapeout-gate`, `scriptPath=workflows/tapeout-gat
 
 ## Parallel Execution of Corners and Candidates
 
-[Shared parallel execution](functions/parallel.ts) accepts caller-fixed task names and handlers, dispatching 1–8 items per batch to Pi `parallel`. Duplicate or invalid names fail before start, and results return in request order regardless of completion order. Missing results, mix-ups, duplicate launches, exceptions, or aborts stop further batches and withhold selection output. Execution logic never decides pass/fail or reuse.
+[Shared parallel execution](functions/parallel.ts) provides both fixed-width `runBatches` and dynamic Dependency-Frontier `runFrontier` (1–8 concurrent lanes, static cycle checks, `0ms` `earlyCutoff` cascades, selective downstream quarantine, and deterministic plan-order output regardless of completion order). [Structured subagent execution](functions/structuredSubagent.ts) validates terminating `workflow_result` payloads against canonical integer JSON Schemas and optional `prism schema --validate` semantic invariants, performing bounded schema-only repairs (`maxRepairs <= 2`) on the identical `facts_sha256` while never granting tools or retrying a valid `VETO` / `BLOCK` / `REJECT` verdict.
 
 - In per-corner diagnostics, the measurement layer verifies contracts, corners, and cached samples and dispatches only remaining corners; diagnostic output carries no promotion authority.
 - In Mock candidate search, 3 verified strategies run in isolated worktrees. Results arriving after abort are ignored (already-sent provider charges cannot be guaranteed cancelled).

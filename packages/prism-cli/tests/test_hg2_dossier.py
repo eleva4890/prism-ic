@@ -503,3 +503,67 @@ class HG2DossierTests(unittest.TestCase):
         psrr_row = [r for r in re.findall(r'<tr>.*?</tr>', html) if 'PSRR @ 1MHz' in r]
         self.assertEqual(len(psrr_row), 1)
         self.assertEqual(psrr_row[0].count('<td>'), 9)
+
+    def test_pending_node_stages_block_manifest_and_cli_auto_renders_svgs_and_macro_artifacts(self):
+        from prism_runtime.review_sheet import evaluate_signoff_ssot, render_dag_topology_svg
+
+        # BUG-01a: Claiming can_tapeout=True while DRC/LVS/PEX is PENDING_G3 must fail closed!
+        forged_pnd = deepcopy(_layer0())
+        forged_pnd['nodes'][0]['drc'] = 'PENDING_G3'
+        with self.assertRaisesRegex(ValueError, 'incomplete/failed stages'):
+            build_manifest(forged_pnd, _audit(), MODELS)
+
+        # BUG-01b: Honest can_tapeout=False with PENDING_G3 (0 hard fails) -> BLOCKED_PENDING_CHECKS
+        honest_pnd = deepcopy(_layer0(all_ok=False))
+        honest_pnd['must_checks'][0]['passed'] = True
+        honest_pnd['nodes'][0]['drc'] = 'PENDING_G3'
+        honest_pnd['nodes'][2]['pex_post_sim'] = 'PENDING_G3'
+        blk_audit = _audit(verdict='BLOCK', findings=[], waivers=[])
+        m_pnd = build_manifest(honest_pnd, blk_audit, MODELS)
+        self.assertEqual(m_pnd['escalation_state'], 'BLOCKED_PENDING_CHECKS')
+        denied = evaluate_human_decision(m_pnd, 'APPROVE_TAPEOUT', verified_hardware_signature=True)
+        self.assertFalse(denied['allowed'])
+        ssot_pnd = evaluate_signoff_ssot(m_pnd, blk_audit)
+        self.assertEqual(ssot_pnd['overall_status'], 'TAPEOUT_BLOCKED')
+        self.assertTrue(any(p['id'].startswith('PND-NODE-') for p in ssot_pnd['pending_checks']))
+
+        # BUG-04, BUG-05, BUG-07: CLI auto-derives scorecard/Near-Cliff, embeds SVGs, and writes Macro priors
+        wave_svg = render_dag_topology_svg(
+            ['W_analog', 'W_digital', 'W_power', 'W_top'],
+            work_waves=[['W_analog', 'W_digital', 'W_power'], ['W_top']],
+        )
+        self.assertIn('WAVE 1', wave_svg)
+        self.assertIn('WAVE 2', wave_svg)
+
+        with TemporaryDirectory(prefix='prism-hg2-macro-') as td:
+            base = Path(td)
+            (base / 'l0.json').write_bytes(canonical(_layer0()))
+            (base / 'audit.json').write_bytes(canonical(_audit()))
+            (base / 'prism.json').write_bytes(canonical({'models': MODELS}))
+            out1 = base / 'ep1'
+            buf1 = StringIO()
+            with redirect_stdout(buf1):
+                rc1 = main([
+                    'hg2-dossier', '--layer0', str(base / 'l0.json'),
+                    '--audit', str(base / 'audit.json'), '--models', str(base / 'prism.json'),
+                    '--output', str(out1), '--json',
+                ])
+            self.assertEqual(rc1, 0)
+            self.assertTrue((out1 / 'macro_compiled_guards.json').is_file())
+            self.assertTrue((out1 / 'bayesian_priors.json').is_file())
+            self.assertTrue((out1 / 'visuals/hg2_margin_dashboard.svg').is_file())
+            html1 = (out1 / 'hg2_review.html').read_text(encoding='utf-8')
+            self.assertIn('<svg', html1)
+            self.assertIn('Near-Cliff Top 3', (out1 / 'HG2_REVIEW.md').read_text(encoding='utf-8'))
+
+            # Feed Epoch 1 bayesian_priors.json directly into Epoch 2 hg2-dossier!
+            out2 = base / 'ep2'
+            buf2 = StringIO()
+            with redirect_stdout(buf2):
+                rc2 = main([
+                    'hg2-dossier', '--layer0', str(base / 'l0.json'),
+                    '--audit', str(base / 'audit.json'), '--models', str(base / 'prism.json'),
+                    '--bayesian-priors', str(out1 / 'bayesian_priors.json'),
+                    '--output', str(out2), '--json',
+                ])
+            self.assertEqual(rc2, 0)

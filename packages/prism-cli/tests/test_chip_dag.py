@@ -319,6 +319,60 @@ class GenericChipDagAndMesoTests(unittest.TestCase):
             self.assertEqual(l3_prop['level'], 3)
             self.assertEqual(l3_prop['route'], 'system_review')
 
+            # BUG-02 regression: Unallocated die/padring area (e.g. 640,000 total vs 325,000 allocated, 0 explicit reserve)
+            # must NEVER be cannibalized by Meso Level-1 or mask an insufficient donor!
+            loose_budget = {
+                'epoch': 1,
+                'total': {'area_um2': 640000, 'idd_ua': 80},
+                'allocations': {
+                    'W_analog': {'area_um2': 250000, 'idd_ua': 25},
+                    'W_digital': {'area_um2': 50000, 'idd_ua': 20},
+                    'W_io': {'area_um2': 15000, 'idd_ua': 15},
+                    'W_top_analog': {'area_um2': 10000, 'idd_ua': 10},
+                },
+                'eco': {'allowed_pairs': [['W_analog', 'W_digital']], 'max_transfers_per_pair': 2},
+                'eco_history': [],
+            }
+            conserved = propose_chip_meso_transfer(
+                nodes=nodes,
+                plan=plan,
+                budget_doc=loose_budget,
+                dag_status=rep['dag_status'],
+                receiver='W_analog',
+                donor='W_digital',
+                demand_usage={
+                    'area_um2': 270000,
+                    'idd_ua': 22,
+                    '__donor_measured_area_um2__': 15000,
+                    '__donor_measured_idd_ua__': 9,
+                },
+            )
+            self.assertEqual(conserved['level'], 1)
+            self.assertEqual(
+                sum(v['area_um2'] for v in conserved['candidate_budget']['allocations'].values()),
+                325000,
+            )
+            self.assertEqual(conserved['candidate_budget']['allocations']['W_digital']['area_um2'], 30000)
+            self.assertEqual(conserved['invalidated_works'], ['W_analog', 'W_digital'])
+
+            fake_donor = propose_chip_meso_transfer(
+                nodes=nodes,
+                plan=plan,
+                budget_doc=loose_budget,
+                dag_status=rep['dag_status'],
+                receiver='W_analog',
+                donor='W_digital',
+                demand_usage={
+                    'area_um2': 270000,
+                    'idd_ua': 22,
+                    '__donor_measured_area_um2__': 44000,  # Only 6,000 slack < 20,000 deficit!
+                    '__donor_measured_idd_ua__': 9,
+                },
+            )
+            self.assertEqual(fake_donor['level'], 2)
+            self.assertEqual(fake_donor['route'], 'insufficient_slack')
+            self.assertTrue(fake_donor['requires_hg1'])
+
     def test_generic_pr_merge_ci_verifier_and_cli_oracle_dag(self):
         with TemporaryDirectory() as td:
             base = Path(td)

@@ -438,14 +438,32 @@ def propose_chip_meso_transfer(
     }
     proposed_allocs[receiver] = requested
 
-    # Donor measured quantities must come from verified donor consumption; infer conservative cap check
+    # Donor measured quantities must come from verified donor consumption; infer conservative cap check.
+    # Lock BOTH `@reserve` AND `@unallocated` system/padring/top headroom so Meso Level-1 never cannibalizes
+    # unallocated die margin or approves a transfer when donor slack alone cannot cover receiver's deficit!
     donor_measured = {
         ax: int(demand_usage.get(f'__donor_measured_{ax}__', proposed_allocs[donor][ax]))
         for ax in rules
     }
-    inv_with_reserve = {**proposed_allocs, '@reserve': reserve}
+    unallocated_sys = {
+        ax: (
+            max(0, int(total_caps[ax]) - (reserve[ax] + sum(int(allocations[w][ax]) for w in allocations)))
+            if rules[ax] == 'Sum'
+            else 0
+        )
+        for ax in rules
+    }
+    inv_with_reserve = {**proposed_allocs, '@reserve': reserve, '@unallocated': unallocated_sys}
     rem_donor = donor_caps(inv_with_reserve, {ax: int(total_caps[ax]) for ax in rules}, donor, donor_measured, rules)
-    if rem_donor is None:
+    pair_conserved = rem_donor is not None and all(
+        not combine(
+            rules[ax],
+            [rem_donor[ax], requested[ax]],
+            combine(rules[ax], [int(allocations[donor][ax]), int(allocations[receiver][ax])], int(total_caps[ax]))['used_ceil'],
+        )['over']
+        for ax in rules
+    )
+    if rem_donor is None or not pair_conserved:
         out_insuf = {
             'schema': MESO_TRANSFER_SCHEMA,
             'level': 2,

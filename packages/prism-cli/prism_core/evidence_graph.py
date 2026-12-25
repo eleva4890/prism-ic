@@ -17,6 +17,7 @@ from typing import Any
 from .analysis import text
 from .bayesian_loop import evaluate_loop_regret
 from .canonical import canonical, digest, fields, hex_digest
+from .pre_hg1 import evaluate_pre_hg1_gate, scaled_margin_ppm
 
 GRAPH_SCHEMA = 'prism.evidence-graph/v1'
 VIEW_SCHEMA = 'prism.cognitive-view/v1'
@@ -309,50 +310,58 @@ def compile_evidence_graph(
                     'resolution': 'HG1 凍結ハッシュと一致する環境で全 CI を再実行すること（Waiver 不可）',
                 },
             )
-        if l0.get('all_can_tapeout') is False:
-            raw_nodes = l0.get('nodes') or l0.get('node_results') or []
-            unready = [str(n.get('id') or n.get('node') or '?') for n in raw_nodes if not n.get('can_tapeout')]
-            # Classify PENDING nodes as PENDING_CHECK, and FAIL nodes as HARD_BLOCKER!
-            any_hard_fail = False
-            for n in raw_nodes:
-                if n.get('can_tapeout'):
-                    continue
-                nid = str(n.get('id') or n.get('node') or 'Node')
-                vals = [str(v).upper() for k, v in n.items() if k not in ('id', 'node', 'node_type', 'can_tapeout')]
-                if any('FAIL' in v for v in vals):
-                    any_hard_fail = True
-                    add_node(
-                        f'RSK:l0:node_fail:{nid}', 'Risk', 'mechanical', nid, 'Open',
-                        f'ノード {nid} の自動サインオフで FAIL を検出',
-                        {
-                            'risk_class': 'HARD_BLOCKER',
-                            'code': f'BLK-NODE-{nid}',
-                            'category': 'Automated Signoff',
-                            'resolution': f'{nid} の物理・電気違反を解消すること（Waiver 不可）',
-                        },
-                    )
-                else:
-                    add_node(
-                        f'RSK:l0:node_pnd:{nid}', 'Risk', 'mechanical', nid, 'Open',
-                        f'ノード {nid} の自動サインオフが未完了（PENDING）',
-                        {
-                            'risk_class': 'PENDING_CHECK',
-                            'code': f'PND-NODE-{nid}',
-                            'category': 'Automated Signoff Pending',
-                            'resolution': f'{nid} の全必須サインオフ工程を完了させること（Waiver 代替不可）',
-                        },
-                    )
-            if not raw_nodes and not any_hard_fail:
+        raw_nodes = l0.get('nodes') or l0.get('node_results') or []
+        any_node_risk = False
+        for n in raw_nodes:
+            nid = str(n.get('id') or n.get('node') or 'Node')
+            stage_keys = [k for k in ('formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim') if k in n]
+            failed_stages = []
+            pending_stages = []
+            for k in stage_keys:
+                sv = str(n[k] or '').strip().upper()
+                if not sv:
+                    pending_stages.append(f'{k}=EMPTY')
+                elif sv.startswith(('FAIL', 'BLOCK', 'ERROR')) or 'FAILED' in sv or 'VIOLATION' in sv:
+                    failed_stages.append(f'{k}={n[k]}')
+                elif not (sv in ('N/A', 'NA', '0') or sv.startswith(('PASS', 'CLEAN', 'MATCH', 'OK'))):
+                    pending_stages.append(f'{k}={n[k]}')
+            if failed_stages:
+                any_node_risk = True
                 add_node(
-                    'RSK:l0:unready', 'Risk', 'mechanical', 'Top', 'Open',
-                    f'Layer-0 自動サインオフ未通過 ({", ".join(unready) or "all_can_tapeout=false"})',
+                    f'RSK:l0:node_fail:{nid}', 'Risk', 'mechanical', nid, 'Open',
+                    f'ノード {nid} の自動サインオフで FAIL を検出 ({", ".join(failed_stages)})',
                     {
                         'risk_class': 'HARD_BLOCKER',
-                        'code': 'BLK-L0',
+                        'code': f'BLK-NODE-{nid}',
                         'category': 'Automated Signoff',
-                        'resolution': '全必須ノードの Automated Signoff を通過させること（Waiver 不可）',
+                        'resolution': f'{nid} の物理・電気違反を解消すること（Waiver 不可）',
                     },
                 )
+            elif pending_stages or (n.get('can_tapeout') is False):
+                any_node_risk = True
+                detail = f' ({", ".join(pending_stages)})' if pending_stages else ''
+                add_node(
+                    f'RSK:l0:node_pnd:{nid}', 'Risk', 'mechanical', nid, 'Open',
+                    f'ノード {nid} の必須サインオフ工程が未完了{detail}',
+                    {
+                        'risk_class': 'PENDING_CHECK',
+                        'code': f'PND-NODE-{nid}',
+                        'category': 'Automated Signoff Pending',
+                        'resolution': f'{nid} の全必須サインオフ工程を完了させること（Waiver 代替不可）',
+                    },
+                )
+        if l0.get('all_can_tapeout') is False and not any_node_risk:
+            unready = [str(n.get('id') or n.get('node') or '?') for n in raw_nodes if not n.get('can_tapeout')]
+            add_node(
+                'RSK:l0:unready', 'Risk', 'mechanical', 'Top', 'Open',
+                f'Layer-0 自動サインオフ未通過 ({", ".join(unready) or "all_can_tapeout=false"})',
+                {
+                    'risk_class': 'HARD_BLOCKER',
+                    'code': 'BLK-L0',
+                    'category': 'Automated Signoff',
+                    'resolution': '全必須ノードの Automated Signoff を通過させること（Waiver 不可）',
+                },
+            )
         for idx, chk in enumerate(l0.get('must_checks') or [], 1):
             if not chk.get('passed', False):
                 cid = _opt_str(chk.get('contract_id') or f'C{idx:02d}', 32)
@@ -679,6 +688,469 @@ def compile_evidence_graph(
     return graph
 
 
+def compile_hg1_evidence_graph(
+    *,
+    intent_spec: dict[str, Any],
+    ralplan: dict[str, Any],
+    plan: dict[str, Any] | None = None,
+    budget: dict[str, Any] | None = None,
+    models: dict[str, str] | None = None,
+    expected_snapshot_sha256: str | None = None,
+    prior_guards: dict[str, Any] | None = None,
+    bayesian_priors: dict[str, Any] | None = None,
+    max_ambiguity_permille: int = 150,
+    min_reserve_permille: int = 150,
+) -> dict[str, Any]:
+    """Compile Pre-HG1 Evidence Graph G_HG1 from Stage-1 IntentSpec + Stage-2 Ralplan consensus."""
+    gate = evaluate_pre_hg1_gate(
+        intent_spec=intent_spec,
+        ralplan=ralplan,
+        plan=plan,
+        budget=budget,
+        models=models,
+        expected_snapshot_sha256=expected_snapshot_sha256,
+        prior_guards=prior_guards,
+        max_ambiguity_permille=max_ambiguity_permille,
+        min_reserve_permille=min_reserve_permille,
+    )
+    proj = _clean_str(intent_spec['project'], 'project', 120)
+    ep = _int_val(intent_spec['epoch'], 'epoch')
+    last_iter = ralplan['iterations'][-1]
+    bp = last_iter['planner_blueprint']
+    fe_rep = last_iter['feasibility_evidence']['report']
+    ws_ev = last_iter['walking_skeleton_evidence']
+    ch_rev = last_iter['challenger_review']
+    cr_rev = last_iter['critic_review']
+    snap_sha = last_iter['snapshot_sha256']
+    cand = f'hg1_rev_{ep:02d}'
+
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def add_node(nid: str, kind: str, origin: str, scope: str, status: str, summary: str,
+                 attrs: dict[str, Any] | None = None) -> str:
+        if kind not in NODE_KINDS or origin not in ORIGINS:
+            raise ValueError(f'invalid node kind/origin: {kind}/{origin}')
+        if nid in seen_ids:
+            raise ValueError(f'duplicate evidence graph node id: {nid}')
+        seen_ids.add(nid)
+        nodes.append({
+            'id': nid,
+            'kind': kind,
+            'origin': origin,
+            'scope': _opt_str(scope, 64) or 'Top',
+            'status': _opt_str(status, 32) or 'Recorded',
+            'summary': _opt_str(summary, 240) or nid,
+            'attrs': attrs or {},
+        })
+        return nid
+
+    def add_edge(src: str, dst: str, kind: str) -> None:
+        if kind not in EDGE_KINDS:
+            raise ValueError(f'invalid edge kind: {kind}')
+        edges.append({'from': src, 'to': dst, 'kind': kind})
+
+    cur_art_id = add_node(
+        f'ART:{cand}',
+        'Artifact',
+        'mechanical',
+        'Top',
+        'Active',
+        f'HG1 Freeze Baseline Rev. {ep} ({proj})',
+        {'candidate_id': cand, 'epoch': ep, 'snapshot_sha256': snap_sha},
+    )
+
+    # 1. Evaluated Architecture Options (Selected vs Ruled-Out via Feasibility Probe)
+    bp_opts_by_id = {o['option_id']: o for o in bp['options']}
+    trial_rows: list[dict[str, Any]] = []
+    alt_rows: list[dict[str, Any]] = []
+    for idx, f_opt in enumerate(fe_rep['options_evaluated'], 1):
+        oid = f_opt['option_id']
+        is_sel = (f_opt['status'] == 'SELECTED') and (fe_rep['verdict'] != 'INFEASIBLE')
+        bp_o = bp_opts_by_id.get(oid) or {}
+        t_res = 'Pass' if is_sel else 'Fail'
+        art_id = cur_art_id if is_sel else add_node(
+            f'ART:opt:{idx:02d}',
+            'Artifact',
+            'mechanical',
+            'Architecture',
+            'Superseded',
+            f'{f_opt["title"]} ({f_opt["status"]})',
+            {'option_id': oid, 'status': f_opt['status']},
+        )
+        ver_id = add_node(
+            f'VER:opt:{idx:02d}',
+            'Verification',
+            'mechanical',
+            'Architecture',
+            t_res,
+            f'{oid}: {f_opt["key_metrics"]} — {f_opt["verdict_reason"]}',
+            {'option_id': oid, 'dag_wave_summary': f_opt['dag_wave_summary']},
+        )
+        add_edge(art_id, ver_id, 'produces')
+        if not is_sel:
+            add_edge(ver_id, art_id, 'falsifies')
+            dec_id = add_node(
+                f'DEC:opt:{idx:02d}',
+                'Decision',
+                'mechanical',
+                'Architecture',
+                'Applied',
+                f'棄却: {f_opt["title"]} ({f_opt["verdict_reason"]})',
+                {'ruled_out_option': oid},
+            )
+            add_edge(dec_id, art_id, 'supersedes')
+            add_edge(dec_id, cur_art_id, 'decides')
+        trial_rows.append({
+            'trial_id': oid,
+            'work': 'Architecture',
+            'result': t_res,
+            'dut_sha256': '',
+            'candidate_commit': '',
+            'summary': f'{f_opt["title"]} · {f_opt["key_metrics"]}',
+            'resolution': '採用アーキテクチャ' if is_sel else f_opt['verdict_reason'],
+            'is_current': is_sel,
+        })
+        alt_rows.append({
+            'option_id': oid,
+            'title': f_opt['title'],
+            'status': 'SELECTED' if is_sel else 'RULED_OUT',
+            'dag_wave_summary': f_opt['dag_wave_summary'],
+            'key_metrics': f_opt['key_metrics'],
+            'pros': list(bp_o.get('pros') or []),
+            'cons': list(bp_o.get('cons') or []),
+            'verdict_reason': f_opt['verdict_reason'],
+        })
+
+    # 2. Feasibility Bounds -> Requirements, Mechanical Evidence, Claims & Near-Cliff Top 3
+    spec_rows: list[dict[str, Any]] = []
+    for idx, b in enumerate(fe_rep['analytical_bounds'], 1):
+        scope = _opt_str(b['block'], 48) or 'Top'
+        name = _opt_str(b['parameter'], 80)
+        direction = b['direction']
+        unit = _opt_str(b['unit'], 24)
+        ppm = scaled_margin_ppm(b['predicted_worst_scaled'], b['hard_limit_scaled'], direction, unit)
+        passed = bool(b['passed'])
+        tone = 'fail' if not passed else ('warn' if ppm < 150_000 else 'pass')
+
+        req_id = add_node(
+            f'REQ:{idx:02d}',
+            'Requirement',
+            'mechanical',
+            scope,
+            'CandidateFreeze',
+            f'{scope} · {name} ({">=" if direction == "min" else "<="} {b["hard_limit_text"]} {unit})'.strip(),
+            {'tier': 'hard', 'direction': direction, 'unit': unit, 'limit_str': b['hard_limit_text']},
+        )
+        evi_id = add_node(
+            f'EVI:feas:{idx:02d}',
+            'Evidence',
+            'mechanical',
+            scope,
+            'Probed',
+            f'Feasibility Worst={b["predicted_worst_text"]} {unit} @ {b["worst_condition"]}'.strip(),
+            {'margin_ppm': ppm, 'margin_text': b['margin_text'], 'raw_sha256': fe_rep['raw_sha256']},
+        )
+        ver_id = add_node(
+            f'VER:feas:{idx:02d}',
+            'Verification',
+            'mechanical',
+            scope,
+            'Pass' if passed else 'Fail',
+            f'{name}: {"PASS" if passed else "FAIL"} ({b["margin_text"]})',
+            {'margin_ppm': ppm, 'tone': tone},
+        )
+        clm_status = 'Verified' if passed else 'Falsified'
+        clm_id = add_node(
+            f'CLM:feas:{idx:02d}',
+            'Claim',
+            'mechanical',
+            scope,
+            clm_status,
+            f'{scope} · {name} physically feasible under worst corner',
+            {'tier': 'hard', 'tone': tone, 'margin_ppm': ppm},
+        )
+        add_edge(clm_id, req_id, 'requires')
+        add_edge(evi_id, ver_id, 'supports')
+        if passed:
+            add_edge(ver_id, clm_id, 'verifies')
+        else:
+            add_edge(ver_id, clm_id, 'falsifies')
+
+        spec_rows.append({
+            'id': b['id'],
+            'block': scope,
+            'name': name,
+            'tier': 'hard',
+            'direction': direction,
+            'unit': unit,
+            'limit_str': b['hard_limit_text'],
+            'typ_str': '—',
+            'measured_str': b['predicted_worst_text'],
+            'corner': b['worst_condition'],
+            'margin_ppm': ppm,
+            'margin_text': b['margin_text'],
+            'tone': tone,
+            'claim_status': clm_status,
+        })
+
+    target_spec_rows: list[dict[str, Any]] = []
+    for sp in intent_spec['specifications']:
+        target_spec_rows.append({
+            'id': sp['id'],
+            'block': sp['block'],
+            'parameter': sp['parameter'],
+            'tier': sp['tier'],
+            'direction': sp['direction'],
+            'limit_text': sp['limit_text'],
+            'target_text': _opt_str(sp.get('target_text') or ('—' if sp['tier'] == 'hard' else sp['limit_text']), 48),
+            'unit': sp['unit'],
+            'conditions': sp['conditions'],
+        })
+
+    # 3. Walking Skeleton & Integrity Lock Bindings
+    skeleton_rows = [
+        {
+            'check': 'EDA Flow & Minimal Cell (L1)',
+            'status': 'PASS' if (ws_ev['l1_passed'] and not ws_ev['l1_blockers']) else 'FAIL',
+            'detail': '全ツールチェーン貫通 (blockers: 0)' if ws_ev['l1_passed'] else ', '.join(ws_ev['l1_blockers']) or 'Failed',
+        },
+        {
+            'check': 'Multi-Wave Work Verification Plumbing',
+            'status': 'PASS' if (ws_ev['dag_dry_run_passed'] and ws_ev['executed_works'] and not ws_ev['failed_works']) else 'FAIL',
+            'detail': f'疎通確認済 Work: {", ".join(ws_ev["executed_works"]) or "未実行"}',
+        },
+        {
+            'check': 'Testbench Write-Scope Tamper Lock',
+            'status': 'PASS' if ws_ev['write_scope_tamper_rejected'] else 'FAIL',
+            'detail': ws_ev['tamper_probe_detail'],
+        },
+        {
+            'check': 'Physical Budget Reserve (>= 15%)',
+            'status': 'PASS' if gate['ralplan']['feasibility']['reserve_ok'] else 'FAIL',
+            'detail': f'最小軸予備枠: {gate["ralplan"]["feasibility"]["min_axis_reserve_permille"] // 10}%',
+        },
+    ]
+    binding_rows: list[dict[str, Any]] = []
+    for idx, s_row in enumerate(skeleton_rows, 1):
+        ver_s = add_node(
+            f'VER:skel:{idx:02d}',
+            'Verification',
+            'mechanical',
+            'Readiness',
+            'Pass' if s_row['status'] == 'PASS' else 'Fail',
+            f'{s_row["check"]}: {s_row["status"]} ({s_row["detail"]})',
+            {'status': s_row['status']},
+        )
+        add_edge(cur_art_id, ver_s, 'produces')
+    if ws_ev['oracle_tree_sha256']:
+        binding_rows.append({
+            'scope': 'Top',
+            'check': 'frozen_verification_tree',
+            'dut_sha256': '',
+            'tb_sha256': ws_ev['oracle_tree_sha256'],
+        })
+
+    # 4. Planned Coverage, Signoff Plot Plan & Pre-Mortem Bindings
+    cov_rows: list[dict[str, Any]] = []
+    for idx, cv in enumerate(bp['planned_coverage'], 1):
+        cov_rows.append({
+            'test_id': cv['test_id'],
+            'test': cv['test'],
+            'work': cv['work'],
+            'planned': cv['planned'],
+            'executed': cv['planned'] if ws_ev['dag_dry_run_passed'] else 0,
+            'failed': 0,
+            'coverage_pct': 100,
+            'required': True,
+            'require_dut_sha256': cv['require_dut_sha256'],
+            'status': 'FROZEN_PLAN',
+            'note': cv['note'],
+        })
+
+    # 5. Assumptions & 4-Tier Risks (Lossless Projection Invariant)
+    seen_asm: set[str] = set()
+    for asm in bp['assumptions_and_exclusions']:
+        aid = asm['id']
+        seen_asm.add(aid)
+        st = 'Verified' if (not asm['accepted_at_hg1'] and asm['must_verify_in_work']) else 'Unverified'
+        asm_node = add_node(
+            f'ASM:{aid}',
+            'Assumption',
+            'mechanical',
+            asm['scope'],
+            st,
+            asm['summary'],
+            {'accepted_at_hg1': asm['accepted_at_hg1'], 'must_verify_in_work': asm['must_verify_in_work']},
+        )
+        add_edge(cur_art_id, asm_node, 'assumes')
+    for ex in intent_spec.get('exclusions') or []:
+        if ex['id'] not in seen_asm:
+            asm_node = add_node(
+                f'ASM:{ex["id"]}',
+                'Assumption',
+                'mechanical',
+                ex['scope'],
+                'Unverified',
+                ex['summary'],
+                {'accepted_at_hg1': True, 'must_verify_in_work': False},
+            )
+            add_edge(cur_art_id, asm_node, 'assumes')
+
+    seen_risk_codes: set[str] = set()
+
+    def _emit_risk(idx_num: int, r_cls: str, item: dict[str, Any], origin: str = 'mechanical') -> None:
+        code = str(item.get('code') or f'{r_cls[:3]}-{idx_num:02d}')
+        if code in seen_risk_codes:
+            return
+        seen_risk_codes.add(code)
+        add_node(
+            f'RSK:{r_cls.lower()}:{idx_num:02d}',
+            'Risk',
+            origin,
+            _opt_str(item.get('scope') or 'Top', 48),
+            'Open',
+            _opt_str(item.get('summary') or code, 230),
+            {
+                'risk_class': r_cls,
+                'code': code,
+                'category': _opt_str(item.get('category') or r_cls, 48),
+                'impact': _opt_str(item.get('impact') or item.get('resolution') or '', 200),
+                'resolution': _opt_str(item.get('resolution') or '', 200),
+                'reviewer_assessment': 'ACCEPTABLE_WITH_CAUTION',
+            },
+        )
+
+    for i_b, r_b in enumerate(gate['hard_blockers'], 1):
+        _emit_risk(i_b, 'HARD_BLOCKER', r_b, 'mechanical')
+    for i_p, r_p in enumerate(gate['pending_checks'], 1):
+        _emit_risk(i_p, 'PENDING_CHECK', r_p, 'mechanical')
+    for i_w, r_w in enumerate(gate['waivable_risks'], 1):
+        _emit_risk(i_w, 'WAIVABLE_RISK', r_w, 'mechanical')
+    for i_a, r_a in enumerate(gate['advisories'], 1):
+        _emit_risk(i_a, 'ADVISORY', r_a, 'ai_unverified')
+
+    # 6. Isolated AI Unverified Commentary Nodes (Planner ADR, Challenger Steelman, Cross-Vendor Critic)
+    adr_node = add_node(
+        'DEC:ai_planner_adr',
+        'Decision',
+        'ai_unverified',
+        'Architecture',
+        'Recorded',
+        f'{bp["adr"]["decision"]} — {bp["adr"]["why_chosen"]}',
+        {'role': 'System Architect (ADR)', 'model': _opt_str((models or {}).get('prism-architect'), 80)},
+    )
+    add_edge(adr_node, cur_art_id, 'supports')
+
+    chal_node = add_node(
+        'DEC:ai_challenger',
+        'Decision',
+        'ai_unverified',
+        'Architecture',
+        'Recorded',
+        ch_rev['steelman_summary'],
+        {'role': 'Architecture Challenger (Steelman Check)', 'model': ch_rev['model']},
+    )
+    add_edge(chal_node, cur_art_id, 'supports')
+
+    crit_node = add_node(
+        'DEC:ai_critic',
+        'Decision',
+        'ai_unverified',
+        'PeerReview',
+        'Recorded',
+        cr_rev['rationale'],
+        {'role': 'Independent Cross-Vendor Reviewer', 'model': cr_rev['model']},
+    )
+    add_edge(crit_node, cur_art_id, 'supports')
+
+    cb = (plan.get('compute_budget') if isinstance(plan, dict) else None) or {}
+    ap = (plan.get('abort_policy') if isinstance(plan, dict) else None) or {}
+    sc = intent_spec['spend_cap']
+    hard_cap_cents = int(cb.get('hard_cap_usd_cents') or sc['hard_cap_usd_cents'])
+    max_cpu_min = int(cb.get('max_cpu_minutes') or sc['max_cpu_minutes'])
+    bud_dict = {
+        'hard_cap_usd_cents': hard_cap_cents,
+        'spent_usd_cents': 0,
+        'remaining_usd_cents': hard_cap_cents,
+        'remaining_pct': 100 if hard_cap_cents > 0 else 0,
+        'remaining_cpu_minutes': max_cpu_min,
+        'attempts_used': 0,
+        'attempts_max': max(
+            (int(t.get('max_attempts', 0)) for t in ((plan or {}).get('subagent_tasks') or {}).values()),
+            default=4,
+        ),
+        'attempts_exhausted': False,
+        'deadline': '',
+        'warn_pct': int(cb.get('warn_pct', 80)),
+        'stop_pct': int(cb.get('stop_pct', 100)),
+        'reserve_pct': int(cb.get('reserve_pct', 15)),
+        'stagnation_limit': int(ap.get('stagnation_limit', 3)),
+        'physical_impossibility_pct': int(ap.get('physical_impossibility_pct', 30)),
+    }
+
+    loop_posterior = evaluate_loop_regret(
+        specs=spec_rows,
+        coverage=cov_rows,
+        trials=trial_rows,
+        hard_blocker_count=len(gate['hard_blockers']),
+        pending_check_count=len(gate['pending_checks']),
+        budget_state=bud_dict,
+        fallback_shippable=False,
+        regret_policy=(plan or {}).get('regret_policy') if isinstance(plan, dict) else None,
+        priors=bayesian_priors,
+    )
+
+    graph = {
+        'schema': GRAPH_SCHEMA,
+        'project': proj,
+        'epoch': ep,
+        'candidate_id': cand,
+        'nodes': nodes,
+        'edges': edges,
+        'tables': {
+            'specs': spec_rows,
+            'target_specs': target_spec_rows,
+            'coverage': cov_rows,
+            'trials': trial_rows,
+            'alternatives': alt_rows,
+            'bindings': binding_rows,
+            'plot_plan': list(bp['plot_plan']),
+            'pre_mortem': gate['ralplan']['pre_mortem_bindings'],
+            'skeleton_checks': skeleton_rows,
+            'budget_envelope': fe_rep['budget_envelope'],
+            'bottlenecks': list(fe_rep['bottlenecks']),
+            'meso_slack_plan': list(bp['meso_slack_plan']),
+        },
+        'meta': {
+            'gate_stage': 'HG1',
+            'process_pdk': intent_spec['process_pdk'],
+            'project_summary': intent_spec['summary'],
+            'tradeoff_hierarchy': intent_spec['tradeoff_hierarchy'],
+            'eco_context': intent_spec.get('eco_context'),
+            'pre_hg1_clear': gate['freeze_allowed'],
+            'infeasible': not gate['ralplan']['feasibility']['feasible'],
+            'min_axis_reserve_permille': gate['ralplan']['feasibility']['min_axis_reserve_permille'],
+            'interview_clarity_permille': gate['interview']['weighted_clarity_permille'],
+            'ralplan_iterations': gate['ralplan']['iterations_run'],
+            'snapshot_sha256': snap_sha,
+            'intent_sha256': gate['interview']['intent_sha256'],
+            'ralplan_sha256': gate['ralplan']['ralplan_sha256'],
+            'all_can_tapeout': False,
+            'hg1_freeze_intact': gate['freeze_allowed'],
+            'reviewer_verdict': 'PASS_TO_HUMAN' if cr_rev['verdict'] == 'APPROVE' else 'BLOCK',
+            'reviewer_model': cr_rev['model'],
+            'reviewer_p0_count': len(cr_rev['p0_loopholes']),
+            'stale_scopes': [],
+            'budget': bud_dict,
+            'loop_posterior': loop_posterior,
+        },
+    }
+    verify_graph(graph)
+    return graph
+
+
 def verify_graph(graph: dict[str, Any]) -> str:
     """Enforce structural, provenance, DUT equivalence, and Merkle stale invariants on G."""
     if not isinstance(graph, dict) or graph.get('schema') != GRAPH_SCHEMA:
@@ -799,28 +1271,6 @@ def project_view(
 
     meta = graph['meta']
     bud = meta['budget']
-    tapeout_allowed = (
-        len(hard_blockers) == 0
-        and len(pending_checks) == 0
-        and bool(meta['all_can_tapeout'])
-        and bool(meta['hg1_freeze_intact'])
-        and meta['reviewer_verdict'] != 'BLOCK'
-    )
-    if not tapeout_allowed:
-        overall_status = 'TAPEOUT_BLOCKED'
-        reasons = []
-        if hard_blockers:
-            reasons.append(f'Hard Blocker {len(hard_blockers)} 件')
-        if pending_checks:
-            reasons.append(f'未完了必須検証（Pending Check）{len(pending_checks)} 件')
-        headline_reason = ' / '.join(reasons) or 'Layer-0 または Layer-1 ゲート未通過'
-    elif waivable_risks:
-        overall_status = 'READY_WITH_WAIVERS'
-        headline_reason = f'全 Hard Spec・必須検証通過 ／ 要裁定 Waiver {len(waivable_risks)} 件'
-    else:
-        overall_status = 'READY_FOR_SIGNOFF'
-        headline_reason = '全 Hard Spec・必須検証・独立ピアレビュー通過（Waiver 不要）'
-
     specs = list(graph['tables']['specs'])
     hard_specs = sorted([s for s in specs if s['tier'] == 'hard'], key=lambda r: r['margin_ppm'])
     near_cliff_top3 = hard_specs[:3]
@@ -837,38 +1287,111 @@ def project_view(
             'tone': 'bad' if w['tone'] == 'fail' else ('warn' if w['tone'] == 'warn' else 'ok'),
         }
 
-    att_exhausted = bool(bud['attempts_exhausted'])
-    allowed_actions = {
-        'APPROVE_TAPEOUT': {
-            'available': tapeout_allowed,
-            'label': 'Approve Tapeout',
-            'reason': '全 Blocker・Pending Check 解消済' if tapeout_allowed else f'不可（{headline_reason}）',
-        },
-        'REJECT_TO_ITERATE': {
-            'available': True,
-            'recommended': not tapeout_allowed,
-            'requires_attempt_override': att_exhausted,
-            'label': 'Local Fix & Re-verify',
-            'reason': '追加試行枠の承認が必要' if att_exhausted else '現行設計の局所修正・再検証へ戻す',
-        },
-        'SCRAP_AND_REBUILD': {
-            'available': True,
-            'fallback_shippable': tapeout_allowed,
-            'requires_attempt_override': att_exhausted,
-            'label': 'Archive & Re-explore',
-            'reason': '合格済フォールバックとして保管し別方式を探索' if tapeout_allowed else '未合格の参考アーカイブとして保管し別方式を探索（出荷保証なし）',
-        },
-        'ECO_ROLLBACK_TO_HG1': {
-            'available': True,
-            'label': 'ECO → HG1',
-            'reason': '仕様・検証計画・予算を見直す',
-        },
-        'ABORT_PROJECT': {
-            'available': True,
-            'label': 'Abort Project',
-            'reason': 'プロジェクトを中止する',
-        },
-    }
+    if query == 'hg1_pdr':
+        freeze_allowed = (
+            len(hard_blockers) == 0
+            and len(pending_checks) == 0
+            and bool(meta.get('pre_hg1_clear', False))
+            and meta.get('reviewer_verdict') != 'BLOCK'
+        )
+        tapeout_allowed = False
+        if not freeze_allowed:
+            overall_status = 'EXPLORATION_BLOCKED'
+            reasons_hg1 = []
+            if hard_blockers:
+                reasons_hg1.append(f'Hard Blocker {len(hard_blockers)} 件')
+            if pending_checks:
+                reasons_hg1.append(f'未完了準備（Pending Check）{len(pending_checks)} 件')
+            headline_reason = ' / '.join(reasons_hg1) or '着工前プリチェックまたは独立監査未通過'
+        elif waivable_risks:
+            overall_status = 'READY_WITH_ASSUMPTIONS'
+            headline_reason = f'全物理成立性・EDA貫通・テスト保護ロック確認済 ／ 明示受容する境界前提 {len(waivable_risks)} 件'
+        else:
+            overall_status = 'READY_TO_FREEZE'
+            headline_reason = '全物理成立性・EDA貫通・テスト保護ロック・独立監査通過（着工・仕様凍結可能）'
+
+        infeasible_flag = bool(meta.get('infeasible', False))
+        allowed_actions = {
+            'APPROVE_SPEC_FREEZE': {
+                'available': freeze_allowed,
+                'recommended': freeze_allowed,
+                'label': 'Approve Spec Freeze & Launch Exploration',
+                'reason': '仕様・検証計画・予算枠を凍結し自律設計を開始' if freeze_allowed else f'不可（{headline_reason}）',
+            },
+            'REJECT_TO_RALPLAN': {
+                'available': True,
+                'recommended': (not freeze_allowed) and (not infeasible_flag),
+                'label': 'Reject — Revise Flow / Verification Plan',
+                'reason': 'ブロック分割・テストベンチ抜け穴ロック・バジェット配分を修正して再提出',
+            },
+            'REOPEN_INTERVIEW': {
+                'available': True,
+                'recommended': infeasible_flag,
+                'label': 'Reopen — Adjust Target Spec & Trade-offs',
+                'reason': '物理不成立または仕様優先順位見直しのため要求仕様定義へ戻す',
+            },
+            'ABORT_PROJECT': {
+                'available': True,
+                'label': 'Abort Project',
+                'reason': 'プロジェクトを中止する',
+            },
+        }
+    else:
+        freeze_allowed = False
+        tapeout_allowed = (
+            len(hard_blockers) == 0
+            and len(pending_checks) == 0
+            and bool(meta['all_can_tapeout'])
+            and bool(meta['hg1_freeze_intact'])
+            and meta['reviewer_verdict'] != 'BLOCK'
+        )
+        if not tapeout_allowed:
+            overall_status = 'TAPEOUT_BLOCKED'
+            reasons = []
+            if hard_blockers:
+                reasons.append(f'Hard Blocker {len(hard_blockers)} 件')
+            if pending_checks:
+                reasons.append(f'未完了必須検証（Pending Check）{len(pending_checks)} 件')
+            headline_reason = ' / '.join(reasons) or 'Layer-0 または Layer-1 ゲート未通過'
+        elif waivable_risks:
+            overall_status = 'READY_WITH_WAIVERS'
+            headline_reason = f'全 Hard Spec・必須検証通過 ／ 要裁定 Waiver {len(waivable_risks)} 件'
+        else:
+            overall_status = 'READY_FOR_SIGNOFF'
+            headline_reason = '全 Hard Spec・必須検証・独立ピアレビュー通過（Waiver 不要）'
+
+        att_exhausted = bool(bud['attempts_exhausted'])
+        allowed_actions = {
+            'APPROVE_TAPEOUT': {
+                'available': tapeout_allowed,
+                'label': 'Approve Tapeout',
+                'reason': '全 Blocker・Pending Check 解消済' if tapeout_allowed else f'不可（{headline_reason}）',
+            },
+            'REJECT_TO_ITERATE': {
+                'available': True,
+                'recommended': not tapeout_allowed,
+                'requires_attempt_override': att_exhausted,
+                'label': 'Local Fix & Re-verify',
+                'reason': '追加試行枠の承認が必要' if att_exhausted else '現行設計の局所修正・再検証へ戻す',
+            },
+            'SCRAP_AND_REBUILD': {
+                'available': True,
+                'fallback_shippable': tapeout_allowed,
+                'requires_attempt_override': att_exhausted,
+                'label': 'Archive & Re-explore',
+                'reason': '合格済フォールバックとして保管し別方式を探索' if tapeout_allowed else '未合格の参考アーカイブとして保管し別方式を探索（出荷保証なし）',
+            },
+            'ECO_ROLLBACK_TO_HG1': {
+                'available': True,
+                'label': 'ECO → HG1',
+                'reason': '仕様・検証計画・予算を見直す',
+            },
+            'ABORT_PROJECT': {
+                'available': True,
+                'label': 'Abort Project',
+                'reason': 'プロジェクトを中止する',
+            },
+        }
 
     bindings = list(graph['tables']['bindings'])
     dut_by_scope: dict[str, set[str]] = defaultdict(set)
@@ -880,6 +1403,7 @@ def project_view(
     claims_verified = sum(1 for n in graph['nodes'] if n['kind'] == 'Claim' and n['status'] == 'Verified')
     unverified_assumptions = [a for a in assumptions_out if a['status'] != 'Verified']
 
+    tables = graph['tables']
     view = {
         'schema': VIEW_SCHEMA,
         'query': query,
@@ -889,24 +1413,32 @@ def project_view(
         'candidate_id': graph['candidate_id'],
         'overall_status': overall_status,
         'tapeout_allowed': tapeout_allowed,
+        'freeze_allowed': freeze_allowed,
         'headline_reason': headline_reason,
         # 5 Cognitive Operations + Trailing Isolated AI Commentary
         'boundary_cliffs': {
             'worst_metric': worst_metric,
             'near_cliff_top3': near_cliff_top3,
+            'bottlenecks': list(tables.get('bottlenecks') or []),
+            'budget_envelope': dict(tables.get('budget_envelope') or {}),
         },
         'match': {
             'specs': specs,
-            'coverage': list(graph['tables']['coverage']),
+            'target_specs': list(tables.get('target_specs') or []),
+            'coverage': list(tables['coverage']),
+            'plot_plan': list(tables.get('plot_plan') or []),
             'claims_verified': claims_verified,
             'claims_total': claims_total,
         },
         'trace': {
             'dut_equivalence_ok': dut_eq_ok,
             'bindings': bindings,
+            'skeleton_checks': list(tables.get('skeleton_checks') or []),
+            'meso_slack_plan': list(tables.get('meso_slack_plan') or []),
         },
         'compare': {
-            'trials': list(graph['tables']['trials']),
+            'trials': list(tables['trials']),
+            'alternatives': list(tables.get('alternatives') or []),
         },
         'falsify': {
             'hard_blockers': hard_blockers,
@@ -915,6 +1447,7 @@ def project_view(
             'advisories': advisories,
             'assumptions': assumptions_out,
             'unverified_assumption_count': len(unverified_assumptions),
+            'pre_mortem': list(tables.get('pre_mortem') or []),
         },
         'ai_commentary': {
             'origin': 'ai_unverified',

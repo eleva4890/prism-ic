@@ -1,0 +1,461 @@
+"""Deterministic Pre-HG1 execution harness for `prism-ralplan` and HG1 PDR Dossier compilation.
+
+Executes inside read-only `/tmp` sandboxes against pinned Git commits:
+1. `run_feasibility_oracle`: Runs `verify/run_feasibility.py` (`prism.feasibility-study/v1`) and validates
+   physics bounds, PDK probe digests, and >= 15% physical budget reserve.
+2. `run_ralplan_evidence_pass`: Executes Feasibility Study (short-circuiting on INFEASIBLE before spending
+   any Reviewer tokens), validates `governance/*`, runs L1 Walking Skeleton + Multi-Wave Work DAG dry-run,
+   and proves 1-byte `verify/` tamper rejection via `verify_write_scope`.
+3. `compile_hg1_pdr_bundle`: Evaluates `G_HG1 -> P_HG1 = T(G_HG1, 'hg1_pdr', H)` SSOT, auto-renders
+   deterministic architecture/budget/DAG SVGs, and publishes `hg1_manifest.json`, `evidence_graph.json`,
+   `HG1_REVIEW.md`, and standalone `hg1_review.html`.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from prism_core.canonical import canonical, commit_sha, digest
+from prism_core.chip_dag import parallel_work_waves
+from prism_core.dag import compile_dag
+from prism_core.graph_compiler import compile_execution_graph
+from prism_core.plan import PLAN_PATH
+from prism_core.pre_hg1 import validate_feasibility_study
+from prism_core.work_contract import validate_oracle_path
+
+from .documents import file_hashes, parse_dag, parse_json, parse_quantities, publish
+from .git_snapshot import Revision, git, require_external
+from .oracle_runner import (
+    GOVERNANCE_PREFIX,
+    ORACLE_PREFIX,
+    _exec_oracle,
+    _write_tree,
+    oracle_tree_digest,
+    run_chip_dag,
+    run_l1_oracle,
+    verify_write_scope,
+)
+from .review_sheet import (
+    compile_review_html,
+    evaluate_hg1_ssot,
+    hg1_pdr_review_md,
+    render_budget_breakdown_svg,
+    render_dag_topology_svg,
+    render_schematic_svg,
+)
+
+RALPLAN_EVIDENCE_SCHEMA = 'prism.ralplan-evidence/v1'
+HG1_MANIFEST_SCHEMA = 'prism.hg1-manifest/v1'
+
+
+def compute_pre_hg1_snapshot_sha256(files: dict[str, bytes]) -> str:
+    """Compute canonical SHA-256 over all Pre-HG1 freeze targets (`governance/*` and `verify/*`)."""
+    selected = {
+        k: v for k, v in files.items()
+        if k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))
+    }
+    if not selected:
+        raise ValueError('repository has no governance/ or verify/ files')
+    return digest(file_hashes(selected))
+
+
+def probe_write_scope_tamper_lock(
+    files: dict[str, bytes],
+    union_write_scope: list[str],
+) -> tuple[bool, str]:
+    """Deterministically prove that a 1-byte modification to `verify/` is rejected by `verify_write_scope`."""
+    verify_targets = sorted(k for k in files if k.startswith(ORACLE_PREFIX))
+    if not verify_targets:
+        return False, 'verify/ 配下に保護対象テストベンチが存在しません'
+    target = 'verify/run_l1.py' if 'verify/run_l1.py' in verify_targets else verify_targets[0]
+    tampered = dict(files)
+    tampered[target] = files[target] + b'\n'
+    try:
+        verify_write_scope(files, tampered, union_write_scope)
+    except ValueError as exc:
+        if target in str(exc):
+            return True, '保護領域への 1 バイト書込シミュレーションが境界違反として即座に遮断済'
+        return True, '境界外書込が遮断済'
+    return False, 'write_scope ロックがテストベンチ改変を遮断できませんでした'
+
+
+def run_feasibility_oracle(
+    root: Path | str,
+    revision: str | None = None,
+    *,
+    oracle_cmd: str = 'verify/run_feasibility.py',
+    min_reserve_permille: int = 150,
+    timeout: int = 120,
+) -> dict[str, Any]:
+    """Execute `verify/run_feasibility.py` inside a read-only `/tmp` sandbox and validate its physics bounds."""
+    root_path = Path(root)
+    rev_str = revision or git(root_path, 'rev-parse', 'HEAD').decode().strip()
+    commit = commit_sha(rev_str)
+    validate_oracle_path(oracle_cmd)
+    files = Revision.at(root_path, commit).read_head()
+    if oracle_cmd not in files:
+        raise ValueError(f'missing feasibility oracle in commit: {oracle_cmd}')
+    snap_sha = compute_pre_hg1_snapshot_sha256(files)
+
+    with TemporaryDirectory(prefix='prism-feasibility-', dir='/tmp') as td:
+        scratch = Path(td)
+        _write_tree(scratch, {k: v for k, v in files.items() if k.startswith(GOVERNANCE_PREFIX)}, readonly=True)
+        _write_tree(scratch, {k: v for k, v in files.items() if k.startswith(ORACLE_PREFIX)}, readonly=True)
+        _write_tree(
+            scratch,
+            {k: v for k, v in files.items() if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))},
+            readonly=True,
+        )
+        report = _exec_oracle(
+            scratch,
+            oracle_cmd,
+            {'PRISM_STAGE': 'FEASIBILITY', 'PRISM_COMMIT': commit},
+            timeout=timeout,
+        )
+    ev = validate_feasibility_study(report, min_reserve_permille=min_reserve_permille)
+    out = {
+        'commit_sha': commit,
+        'snapshot_sha256': snap_sha,
+        'oracle_cmd': oracle_cmd,
+        'report_sha256': ev['report_sha256'],
+        'evaluation': ev,
+        'report': report,
+    }
+    canonical(out)
+    return out
+
+
+def run_ralplan_evidence_pass(
+    root: Path | str,
+    revision: str | None = None,
+    *,
+    feasibility_cmd: str = 'verify/run_feasibility.py',
+    l1_cmd: str = 'verify/run_l1.py',
+    min_reserve_permille: int = 150,
+    max_workers: int = 4,
+    timeout: int = 120,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Run deterministic Feasibility Study + Walking Skeleton + Write-Scope Tamper Probe for one ralplan iteration."""
+    root_path = Path(root)
+    rev_str = revision or git(root_path, 'rev-parse', 'HEAD').decode().strip()
+    commit = commit_sha(rev_str)
+    files = Revision.at(root_path, commit).read_head()
+    snap_sha = compute_pre_hg1_snapshot_sha256(files)
+    oracle_sha = oracle_tree_digest(files)
+
+    feas = run_feasibility_oracle(
+        root_path,
+        commit,
+        oracle_cmd=feasibility_cmd,
+        min_reserve_permille=min_reserve_permille,
+        timeout=timeout,
+    )
+    feas_ev = {
+        'snapshot_sha256': snap_sha,
+        'report_sha256': feas['report_sha256'],
+        'report': feas['report'],
+    }
+
+    if not feas['evaluation']['feasible']:
+        skel_skipped = {
+            'snapshot_sha256': snap_sha,
+            'l1_passed': False,
+            'l1_measurement_sha256': '',
+            'l1_blockers': ['skipped_due_to_physical_infeasibility'],
+            'dag_dry_run_passed': False,
+            'executed_works': [],
+            'failed_works': [],
+            'write_scope_tamper_rejected': False,
+            'tamper_probe_detail': '物理成立性未達のため Walking Skeleton 実行前にエスカレーション停止',
+            'oracle_tree_sha256': oracle_sha,
+            'plan_sha256': '',
+        }
+        payload = {
+            'schema': RALPLAN_EVIDENCE_SCHEMA,
+            'commit_sha': commit,
+            'snapshot_sha256': snap_sha,
+            'status': 'ESCALATED_INFEASIBLE',
+            'feasibility_evidence': feas_ev,
+            'walking_skeleton_evidence': skel_skipped,
+            'waves': [],
+            'counterexample': feas['report'].get('counterexample'),
+        }
+        canonical(payload)
+        if output_path is not None:
+            require_external(root_path, output_path)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(canonical(payload) + b'\n')
+        return payload
+
+    nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
+    budget = parse_quantities(files['governance/budget.yaml'])
+    plan = parse_json(files[PLAN_PATH])
+    models_cfg = None
+    if 'prism.json' in files:
+        p_doc = parse_json(files['prism.json'])
+        if isinstance(p_doc, dict) and isinstance(p_doc.get('models'), dict):
+            models_cfg = p_doc['models']
+    compiled_graph = compile_execution_graph(nodes, plan, budget, models=models_cfg)
+    plan_sha = compiled_graph['plan_sha256']
+    waves = compiled_graph['parallel_waves']
+
+    l1_res = run_l1_oracle(root_path, commit, oracle_cmd=l1_cmd, timeout=timeout)
+    l1_blockers = list(l1_res['measurement']['blockers'])
+    l1_ok = len(l1_blockers) == 0
+
+    dag_res = run_chip_dag(
+        root_path,
+        commit,
+        commit,
+        allow_unfrozen_dry_run=True,
+        max_workers=max_workers,
+        timeout=timeout,
+    )
+    failed_works = sorted(dag_res['failed_works'].keys())
+    b_verdict = (dag_res['dag_status']['nodes'].get('A_budget_check') or {}).get('verdict')
+    dag_ok = (len(failed_works) == 0) and (b_verdict != 'Fail') and bool(dag_res['executed_works'])
+
+    work_ids = [n.id for n in nodes if n.kind == 'Work']
+    union_scope = sorted({p for wid in work_ids for p in plan['subagent_tasks'][wid]['write_scope']})
+    tamper_ok, tamper_detail = probe_write_scope_tamper_lock(files, union_scope)
+
+    skel_ev = {
+        'snapshot_sha256': snap_sha,
+        'l1_passed': l1_ok,
+        'l1_measurement_sha256': l1_res['measurement_sha256'],
+        'l1_blockers': l1_blockers,
+        'dag_dry_run_passed': dag_ok,
+        'executed_works': list(dag_res['executed_works']),
+        'failed_works': failed_works,
+        'write_scope_tamper_rejected': tamper_ok,
+        'tamper_probe_detail': tamper_detail,
+        'oracle_tree_sha256': oracle_sha,
+        'plan_sha256': plan_sha,
+    }
+    all_ready = feas['evaluation']['reserve_ok'] and l1_ok and dag_ok and tamper_ok
+    payload = {
+        'schema': RALPLAN_EVIDENCE_SCHEMA,
+        'commit_sha': commit,
+        'snapshot_sha256': snap_sha,
+        'status': 'EVIDENCE_READY' if all_ready else 'MECHANICAL_BLOCKED',
+        'feasibility_evidence': feas_ev,
+        'walking_skeleton_evidence': skel_ev,
+        'waves': waves,
+        'compiled_graph_sha256': compiled_graph['compiled_graph_sha256'],
+        'critical_path_works': compiled_graph['critical_path_works'],
+        'max_parallelism': compiled_graph['max_parallelism'],
+    }
+    canonical(payload)
+    if output_path is not None:
+        require_external(root_path, output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(canonical(payload) + b'\n')
+    return payload
+
+
+def _auto_block_diagram_spec(
+    project: str,
+    process_pdk: str,
+    waves: list[list[str]],
+    integration_nodes: list[str],
+) -> dict[str, Any]:
+    """Synthesize a clean architectural boundary & domain block diagram when custom SVG is not provided."""
+    blocks: list[dict[str, Any]] = [
+        {'id': 'io_in', 'label': 'External Pins & Power', 'sub': process_pdk[:24], 'kind': 'power', 'x': 18, 'y': 42, 'w': 142, 'h': 58},
+    ]
+    wires: list[dict[str, Any]] = []
+    eff_waves = waves or [['W_core']]
+    prev_ids = ['io_in']
+    for w_idx, wave in enumerate(eff_waves):
+        bx = 198 + w_idx * 172
+        cur_ids: list[str] = []
+        for idx, wid in enumerate(wave):
+            by = 18 + idx * 66
+            low = wid.lower()
+            kind = 'digital' if ('dig' in low or 'rtl' in low or 'ctrl_d' in low) else ('power' if ('pwr' in low or 'pass' in low) else 'analog')
+            blocks.append({
+                'id': wid,
+                'label': wid,
+                'sub': f'Design Stage {w_idx + 1}',
+                'kind': kind,
+                'x': bx,
+                'y': by,
+                'w': 138,
+                'h': 50,
+            })
+            for pid in prev_ids:
+                wires.append({'from': pid, 'to': wid, 'style': 'power' if pid == 'io_in' else 'signal'})
+            cur_ids.append(wid)
+        prev_ids = cur_ids
+
+    integ_x = 198 + len(eff_waves) * 172
+    integ_lbl = integration_nodes[0] if integration_nodes else 'Top Signoff'
+    blocks.append({
+        'id': 'top_out',
+        'label': integ_lbl,
+        'sub': 'Full-Chip Post-PEX',
+        'kind': 'io',
+        'x': integ_x,
+        'y': 42,
+        'w': 144,
+        'h': 58,
+    })
+    for pid in prev_ids:
+        wires.append({'from': pid, 'to': 'top_out', 'style': 'feedback'})
+    return {
+        'title': f'{project} — システム構成・電源／ブロック境界図',
+        'blocks': blocks,
+        'wires': wires,
+    }
+
+
+def compile_hg1_pdr_bundle(
+    *,
+    root: Path | str,
+    intent_spec: dict[str, Any],
+    ralplan: dict[str, Any],
+    output_dir: Path | None = None,
+    revision: str | None = None,
+    models: dict[str, str] | None = None,
+    prior_guards: dict[str, Any] | None = None,
+    bayesian_priors: dict[str, Any] | None = None,
+    extra_visuals: dict[str, str] | None = None,
+    max_ambiguity_permille: int = 150,
+    min_reserve_permille: int = 150,
+) -> dict[str, Any]:
+    """Compile SSOT-verified HG1 PDR Manifest, Evidence Graph, Markdown, SVGs, and standalone HTML."""
+    root_path = Path(root)
+    rev_str = revision or git(root_path, 'rev-parse', 'HEAD').decode().strip()
+    commit = commit_sha(rev_str)
+    files = Revision.at(root_path, commit).read_head()
+    snap_sha = compute_pre_hg1_snapshot_sha256(files)
+
+    plan = parse_json(files[PLAN_PATH]) if PLAN_PATH in files else None
+    budget = parse_quantities(files['governance/budget.yaml']) if 'governance/budget.yaml' in files else None
+    waves: list[list[str]] = []
+    nodes_compiled = None
+    if 'governance/dag.yaml' in files:
+        nodes_compiled = compile_dag(parse_dag(files['governance/dag.yaml']))
+        waves = parallel_work_waves(nodes_compiled)
+
+    eff_models = models
+    if eff_models is None and 'prism.json' in files:
+        prism_cfg = parse_json(files['prism.json'])
+        if isinstance(prism_cfg, dict) and isinstance(prism_cfg.get('models'), dict):
+            eff_models = prism_cfg['models']
+
+    compiled_graph = None
+    if nodes_compiled is not None and plan is not None:
+        compiled_graph = compile_execution_graph(nodes_compiled, plan, budget, models=eff_models)
+
+    ssot = evaluate_hg1_ssot(
+        intent_spec=intent_spec,
+        ralplan=ralplan,
+        plan=plan,
+        budget=budget,
+        models=eff_models,
+        expected_snapshot_sha256=snap_sha,
+        prior_guards=prior_guards,
+        bayesian_priors=bayesian_priors,
+        compiled_graph=compiled_graph,
+        max_ambiguity_permille=max_ambiguity_permille,
+        min_reserve_permille=min_reserve_permille,
+    )
+
+    svg_map: dict[str, str] = dict(extra_visuals or {})
+    if 'hg1_budget_breakdown.svg' not in svg_map:
+        bud_rows = [
+            {
+                'label': f'{ax}',
+                'value': row['estimated_used'],
+                'limit': row['total_cap'],
+                'unit': row['unit'],
+            }
+            for ax, row in sorted((ssot.get('budget_envelope') or {}).items())
+        ]
+        if bud_rows:
+            svg_map['hg1_budget_breakdown.svg'] = render_budget_breakdown_svg(
+                bud_rows,
+                title='物理バジェット配分と予備余白（点線 80% 警戒ライン ／ 最低 15% 余白基準）',
+            )
+    work_nodes = list(((plan or {}).get('dag') or {}).get('work_nodes') or [])
+    integ_nodes = list(((plan or {}).get('dag') or {}).get('integration_nodes') or [])
+    if 'hg1_dag_topology.svg' not in svg_map and (waves or work_nodes):
+        svg_map['hg1_dag_topology.svg'] = render_dag_topology_svg(
+            work_nodes,
+            integration_label=integ_nodes[0] if integ_nodes else 'Top Integration',
+            work_waves=waves or None,
+            title='ブロック別並列設計フローと独立レビュー配置',
+        )
+    if 'hg1_block_diagram.svg' not in svg_map:
+        svg_map['hg1_block_diagram.svg'] = render_schematic_svg(
+            _auto_block_diagram_spec(
+                intent_spec['project'],
+                intent_spec['process_pdk'],
+                waves,
+                integ_nodes,
+            )
+        )
+
+    last_iter = ralplan['iterations'][-1]
+    manifest = {
+        'schema': HG1_MANIFEST_SCHEMA,
+        'project': intent_spec['project'],
+        'epoch': intent_spec['epoch'],
+        'process_pdk': intent_spec['process_pdk'],
+        'commit_sha': commit,
+        'snapshot_sha256': snap_sha,
+        'intent_sha256': ssot['intent_sha256'],
+        'ralplan_sha256': ssot['ralplan_sha256'],
+        'feasibility_report_sha256': last_iter['feasibility_evidence']['report_sha256'],
+        'oracle_tree_sha256': last_iter['walking_skeleton_evidence']['oracle_tree_sha256'],
+        'plan_sha256': last_iter['walking_skeleton_evidence']['plan_sha256'],
+        'compiled_graph_sha256': compiled_graph['compiled_graph_sha256'] if compiled_graph else '',
+        'critical_path_works': compiled_graph['critical_path_works'] if compiled_graph else [],
+        'evidence_graph_sha256': ssot['cognitive_view']['graph_sha256'],
+        'overall_status': ssot['overall_status'],
+        'freeze_allowed': ssot['freeze_allowed'],
+        'reviewer_model': last_iter['critic_review']['model'],
+        'reviewer_verdict': last_iter['critic_review']['verdict'],
+        'ralplan_iterations': len(ralplan['iterations']),
+        'approval_authority': 'external_hg1_hardware_or_trustful_ledger',
+        'can_promote': False,
+        'can_approve_from_file': False,
+    }
+    canonical(manifest)
+
+    review_md = hg1_pdr_review_md(ssot, manifest_link='./hg1_manifest.json')
+    review_html = compile_review_html(
+        f'[HG1] Architecture & Spec Freeze Review · {intent_spec["project"]}',
+        review_md,
+        svg_map,
+        manifest,
+        ssot=ssot,
+    )
+
+    if output_dir is not None:
+        out_path = Path(output_dir)
+        require_external(root_path, out_path)
+        publish(
+            out_path,
+            {
+                'hg1_manifest.json': canonical(manifest),
+                'evidence_graph.json': canonical(ssot['evidence_graph']),
+                'HG1_REVIEW.md': review_md.encode('utf-8'),
+                'hg1_review.html': review_html.encode('utf-8'),
+            },
+        )
+        vis_files = {k: v.encode('utf-8') for k, v in sorted(svg_map.items()) if v}
+        if vis_files:
+            publish(out_path / 'visuals', vis_files)
+
+    return {
+        'manifest': manifest,
+        'manifest_sha256': digest(manifest),
+        'ssot': ssot,
+        'review_md': review_md,
+        'review_html': review_html,
+        'visuals': svg_map,
+    }

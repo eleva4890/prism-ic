@@ -1,0 +1,652 @@
+"""Canonical Proof-Bound Structured Output Registry and Two-Stage Validator.
+
+Localizes Oh-My-Pi's `structured-subagent` / `submit_result` / `--output-schema` architecture
+for PRISM's zero-trust Mixed-Signal IC workflows (zero external dependencies, zero floats):
+1. Exports strict LLM-tool-compatible JSON Schemas (`additionalProperties: False`, exact integers)
+   for all 9 PRISM agent deliverables across Pre-HG1, Post-HG1 Micro/Meso Loops, HG2, and Macro EDV.
+2. Dynamically binds `enum` constraints to a chip's compiled `plan.json` (e.g. restricting Builder
+   `work_design_patch` file paths strictly to `write_scope` and Pre-Mortem `mitigation_ref.work`
+   to declared `Work` IDs).
+3. Performs two-stage validation (`Stage A`: canonical integer + JSON Schema AST; `Stage B`:
+   `prism_core` semantic invariants such as cross-vendor Critic independence, `p0_loopholes => REJECT`,
+   and executable `mitigation_ref` existence) and generates bounded `repair_instruction` text
+   without ever softening a `BLOCK` / `REJECT` / `VETO` verdict.
+"""
+import re
+from typing import Any
+
+from .analysis import AUDIT, EDV, HASH, ID, TEXT, validate_audit
+from .canonical import canonical, digest
+from .hg2_dossier import RECOMMENDATIONS, SEVERITIES, VERDICTS as HG2_VERDICTS, WAIVER_ASSESSMENTS
+from .pre_hg1 import (
+    DIMENSION_WEIGHTS,
+    INTENT_SCHEMA,
+    MITIGATION_REF_KINDS,
+    PRE_MORTEM_CATEGORIES,
+    _resolve_vendor,
+    _validate_planner_blueprint,
+    validate_intent_spec,
+    verify_pre_mortem_binding,
+)
+
+SCHEMA_REGISTRY_VERSION = 'prism.schema-registry/v1'
+VALIDATION_SCHEMA = 'prism.structured-validation/v1'
+
+SCHEMA_NAMES = (
+    'intent_spec',
+    'planner_blueprint',
+    'challenger_review',
+    'critic_review',
+    'work_design_patch',
+    'meso_donor_proposal',
+    'hg2_reviewer_audit',
+    'edv_proposal',
+    'edv_ballot',
+)
+
+
+def _obj(props: dict[str, Any], *, required: list[str] | None = None, title: str | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        'type': 'object',
+        'additionalProperties': False,
+        'required': list(props.keys()) if required is None else list(required),
+        'properties': props,
+    }
+    if title:
+        out['title'] = title
+    return out
+
+
+def _arr(items: dict[str, Any], min_items: int = 0, max_items: int = 64, *, unique: bool = False) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        'type': 'array',
+        'items': items,
+        'minItems': min_items,
+        'maxItems': max_items,
+    }
+    if unique:
+        out['uniqueItems'] = True
+    return out
+
+
+def _str(min_len: int = 1, max_len: int = 240, *, pattern: str | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {'type': 'string', 'minLength': min_len, 'maxLength': max_len}
+    if pattern:
+        out['pattern'] = pattern
+    return out
+
+
+def _int(low: int = -(2**52), high: int = 2**52) -> dict[str, Any]:
+    return {'type': 'integer', 'minimum': low, 'maximum': high}
+
+
+def export_json_schema(
+    schema_name: str,
+    *,
+    plan: dict[str, Any] | None = None,
+    work_id: str | None = None,
+    eligible_donors: list[str] | None = None,
+) -> dict[str, Any]:
+    """Return a strict, canonical JSON Schema for `submit_result` / `--output-schema` subagent calls."""
+    if schema_name not in SCHEMA_NAMES:
+        raise ValueError(f'unknown PRISM structured schema: {schema_name!r}')
+
+    work_ids = sorted(((plan or {}).get('atomic_gates') or {}).keys()) if isinstance(plan, dict) else []
+    work_or_top_enum = sorted(set(work_ids) | {'Top'}) if work_ids else None
+
+    if schema_name == 'intent_spec':
+        dim_entry = _obj({
+            'clarity_permille': _int(0, 1000),
+            'summary': _str(0, 300),
+            'open_questions': _arr(_str(1, 240), 0, 16),
+        })
+        spec_item = _obj(
+            {
+                'id': _str(1, 48),
+                'block': _str(1, 64),
+                'parameter': _str(1, 96),
+                'tier': {'type': 'string', 'enum': ['hard', 'target']},
+                'direction': {'type': 'string', 'enum': ['min', 'max']},
+                'limit_scaled': _int(),
+                'scale': _int(1, 10**12),
+                'limit_text': _str(1, 48),
+                'target_text': _str(1, 48),
+                'unit': _str(0, 32),
+                'conditions': _str(1, 200),
+            },
+            required=[
+                'id', 'block', 'parameter', 'tier', 'direction',
+                'limit_scaled', 'scale', 'limit_text', 'unit', 'conditions',
+            ],
+        )
+        root = _obj(
+            {
+                'schema': {'type': 'string', 'const': INTENT_SCHEMA},
+                'project': _str(1, 120),
+                'epoch': _int(1, 10_000),
+                'process_pdk': _str(1, 160),
+                'summary': _str(1, 300),
+                'dimensions': _obj({k: dim_entry for k in DIMENSION_WEIGHTS}),
+                'specifications': _arr(spec_item, 1, 64),
+                'tradeoff_hierarchy': _obj({
+                    'non_negotiable': _arr(_str(1, 240), 1, 24),
+                    'acceptable_compromises': _arr(_str(1, 240), 0, 24),
+                    'delegated_to_ai': _arr(_str(1, 240), 0, 24),
+                    'frozen_at_hg1': _arr(_str(1, 240), 0, 24),
+                }),
+                'exclusions': _arr(
+                    _obj({'id': _str(1, 48), 'scope': _str(1, 64), 'summary': _str(1, 240)}),
+                    0,
+                    24,
+                ),
+                'spend_cap': _obj({
+                    'hard_cap_usd_cents': _int(1, 100_000_000),
+                    'max_cpu_minutes': _int(1, 1_000_000),
+                }),
+                'eco_context': _obj({
+                    'previous_epoch': _int(1, 10_000),
+                    'trigger_reason': _str(1, 240),
+                    'spec_changes': _arr(_str(1, 240), 1, 24),
+                    'stale_works': _arr(_str(1, 64), 0, 32),
+                    'reused_works': _arr(_str(1, 64), 0, 32),
+                }),
+            },
+            required=[
+                'schema', 'project', 'epoch', 'process_pdk', 'summary',
+                'dimensions', 'specifications', 'tradeoff_hierarchy', 'spend_cap',
+            ],
+            title='PRISM Stage-1 IntentSpec',
+        )
+
+    elif schema_name == 'planner_blueprint':
+        work_field: dict[str, Any] = (
+            {'type': 'string', 'enum': work_or_top_enum}
+            if work_or_top_enum
+            else _str(1, 64)
+        )
+        pair_item: dict[str, Any] = (
+            {'type': 'string', 'enum': work_ids}
+            if work_ids
+            else _str(1, 64)
+        )
+        root = _obj(
+            {
+                'principles': _arr(_str(1, 240), 3, 5),
+                'decision_drivers': _arr(_str(1, 240), 3, 3),
+                'options': _arr(
+                    _obj({
+                        'option_id': _str(1, 64),
+                        'title': _str(1, 140),
+                        'pros': _arr(_str(1, 240), 1, 12),
+                        'cons': _arr(_str(1, 240), 1, 12),
+                        'status': {'type': 'string', 'enum': ['SELECTED', 'RULED_OUT']},
+                        'rationale': _str(1, 240),
+                    }),
+                    1,
+                    8,
+                ),
+                'single_option_physical_rationale': _str(1, 240),
+                'adr': _obj({
+                    'decision': _str(1, 240),
+                    'drivers': _arr(_str(1, 240), 1, 8),
+                    'alternatives_considered': _arr(_str(1, 140), 1, 12),
+                    'why_chosen': _str(1, 300),
+                    'consequences': _arr(_str(1, 240), 1, 12),
+                    'follow_ups': _arr(_str(1, 240), 0, 12),
+                }),
+                'meso_slack_plan': _arr(
+                    _obj({
+                        'pair': _arr(pair_item, 2, 2, unique=True),
+                        'axes': _arr(_str(1, 64), 1, 8, unique=True),
+                        'rationale': _str(1, 240),
+                    }),
+                    0,
+                    16,
+                ),
+                'plot_plan': _arr(
+                    _obj({
+                        'plot_id': _str(1, 64),
+                        'title': _str(1, 140),
+                        'kind': _str(1, 48),
+                        'x_axis': _str(1, 80),
+                        'y_axis': _str(1, 80),
+                        'sweeps_planned': _int(1, 1_000_000),
+                        'spec_limit_overlay': _str(1, 160),
+                    }),
+                    1,
+                    24,
+                ),
+                'planned_coverage': _arr(
+                    _obj({
+                        'test_id': _str(1, 64),
+                        'test': _str(1, 120),
+                        'work': work_field,
+                        'planned': _int(1, 10_000_000),
+                        'require_dut_sha256': {'type': 'boolean'},
+                        'note': _str(0, 200),
+                    }),
+                    1,
+                    32,
+                ),
+                'pre_mortem': _arr(
+                    _obj(
+                        {
+                            'id': _str(1, 48),
+                            'category': {'type': 'string', 'enum': list(PRE_MORTEM_CATEGORIES)},
+                            'scenario': _str(1, 240),
+                            'impact': _str(1, 200),
+                            'mitigation_summary': _str(1, 240),
+                            'mitigation_ref': _obj({
+                                'kind': {'type': 'string', 'enum': list(MITIGATION_REF_KINDS)},
+                                'work': work_field,
+                                'target': _str(1, 96),
+                            }),
+                            'promoted_from_guard_id': _str(1, 64),
+                        },
+                        required=['id', 'category', 'scenario', 'impact', 'mitigation_summary', 'mitigation_ref'],
+                    ),
+                    3,
+                    24,
+                ),
+                'assumptions_and_exclusions': _arr(
+                    _obj({
+                        'id': _str(1, 48),
+                        'scope': _str(1, 64),
+                        'summary': _str(1, 240),
+                        'accepted_at_hg1': {'type': 'boolean'},
+                        'must_verify_in_work': {'type': 'boolean'},
+                    }),
+                    0,
+                    24,
+                ),
+            },
+            required=[
+                'principles', 'decision_drivers', 'options', 'adr',
+                'meso_slack_plan', 'plot_plan', 'planned_coverage',
+                'pre_mortem', 'assumptions_and_exclusions',
+            ],
+            title='PRISM Stage-2 Ralplan PlannerBlueprint',
+        )
+
+    elif schema_name == 'challenger_review':
+        root = _obj(
+            {
+                'model': _str(1, 120),
+                'snapshot_sha256': HASH,
+                'verdict': {'type': 'string', 'enum': ['PASS', 'REVISE']},
+                'steelman_summary': _str(1, 300),
+                'work_convergence_ok': {'type': 'boolean'},
+                'concerns': _arr(_str(1, 240), 0, 16),
+            },
+            title='PRISM Stage-2 ChallengerReview',
+        )
+
+    elif schema_name == 'critic_review':
+        finding = _obj({'id': _str(1, 48), 'scope': _str(1, 64), 'summary': _str(1, 240)})
+        root = _obj(
+            {
+                'model': _str(1, 120),
+                'snapshot_sha256': HASH,
+                'verdict': {'type': 'string', 'enum': ['APPROVE', 'REJECT']},
+                'p0_loopholes': _arr(finding, 0, 24),
+                'p1_findings': _arr(finding, 0, 24),
+                'macro_guards_verified': {'type': 'boolean'},
+                'rationale': _str(1, 300),
+            },
+            title='PRISM Stage-2 Cross-Vendor CriticReview',
+        )
+
+    elif schema_name == 'work_design_patch':
+        allowed_paths: list[str] = []
+        if isinstance(plan, dict) and work_id and work_id in (plan.get('subagent_tasks') or {}):
+            allowed_paths = list(plan['subagent_tasks'][work_id]['write_scope'])
+        path_schema: dict[str, Any] = (
+            {'type': 'string', 'enum': allowed_paths}
+            if allowed_paths
+            else _str(1, 180, pattern=r'^workspace/cells/W_[A-Za-z0-9_]+/[A-Za-z0-9_][A-Za-z0-9_.-]*$')
+        )
+        work_const: dict[str, Any] = (
+            {'type': 'string', 'const': work_id}
+            if work_id
+            else _str(3, 64, pattern=r'^W_[A-Za-z0-9_]+$')
+        )
+        root = _obj(
+            {
+                'work': work_const,
+                'files': _arr(
+                    _obj({
+                        'path': path_schema,
+                        'content': _str(1, 65536),
+                    }),
+                    1,
+                    16,
+                ),
+                'rationale': TEXT,
+            },
+            title='PRISM Scoped Builder Design Patch',
+        )
+
+    elif schema_name == 'meso_donor_proposal':
+        donor_schema: dict[str, Any]
+        if eligible_donors:
+            donor_schema = {'anyOf': [{'type': 'string', 'enum': sorted(set(eligible_donors))}, {'type': 'null'}]}
+        else:
+            donor_schema = {'anyOf': [ID, {'type': 'null'}]}
+        root = _obj(
+            {
+                'donor': donor_schema,
+                'reason': TEXT,
+            },
+            title='PRISM Meso Level-1 Donor Proposal',
+        )
+
+    elif schema_name == 'hg2_reviewer_audit':
+        finding_item = _obj(
+            {
+                'id': _str(1, 32),
+                'severity': {'type': 'string', 'enum': list(SEVERITIES)},
+                'node': _str(1, 64),
+                'category': _str(1, 64),
+                'evidence_ref': _str(1, 120),
+                'summary': _str(1, 240),
+                'waiver_id': _str(1, 32),
+            },
+            required=['id', 'severity', 'node', 'category', 'evidence_ref', 'summary'],
+        )
+        waiver_item = _obj(
+            {
+                'id': _str(1, 32),
+                'source': _str(1, 64),
+                'rule': _str(1, 240),
+                'impact': _str(1, 240),
+                'reviewer_assessment': {'type': 'string', 'enum': list(WAIVER_ASSESSMENTS)},
+            },
+        )
+        root = _obj(
+            {
+                'schema': {'type': 'string', 'const': 'prism.hg2-reviewer-audit/v1'},
+                'candidate_id': _str(1, 64, pattern=r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$'),
+                'reviewer_model': _str(1, 120),
+                'verdict': {'type': 'string', 'enum': list(HG2_VERDICTS)},
+                'integrity_checks': _obj({
+                    'hg1_oracle_intact': {'type': 'boolean'},
+                    'test_conditions_valid': {'type': 'boolean'},
+                    'physical_sanity_ok': {'type': 'boolean'},
+                    'no_margin_cliff': {'type': 'boolean'},
+                }),
+                'findings': _arr(finding_item, 0, 32),
+                'waivers': _arr(waiver_item, 0, 16),
+                'recommendation': {'type': 'string', 'enum': list(RECOMMENDATIONS)},
+                'rationale': _str(1, 300),
+            },
+            title='PRISM Layer-1 HG2 Reviewer Audit',
+        )
+
+    elif schema_name == 'edv_proposal':
+        root = {'title': 'PRISM Macro EDV Proposal', **EDV['proposal']}
+
+    else:  # 'edv_ballot'
+        root = {'title': 'PRISM Macro EDV Ballot', **EDV['verify']}
+
+    out = {'$schema': 'https://json-schema.org/draft/2020-12/schema', **root}
+    canonical(out)
+    return out
+
+
+def validate_schema_instance(schema: dict[str, Any], instance: Any, path: str = '$') -> list[dict[str, str]]:
+    """Zero-dependency validator for PRISM's strict JSON Schema subset."""
+    errors: list[dict[str, str]] = []
+
+    if 'anyOf' in schema:
+        branches = schema['anyOf']
+        if not any(len(validate_schema_instance(br, instance, path)) == 0 for br in branches):
+            errors.append({'path': path, 'code': 'any_of_mismatch', 'message': 'value did not match any allowed schema branch'})
+        return errors
+
+    if 'const' in schema and instance != schema['const']:
+        errors.append({'path': path, 'code': 'const_mismatch', 'message': f'expected exact value {schema["const"]!r}'})
+        return errors
+
+    if 'enum' in schema and instance not in schema['enum']:
+        errors.append({'path': path, 'code': 'enum_mismatch', 'message': f'expected one of {schema["enum"]}'})
+        return errors
+
+    expected_type = schema.get('type')
+    if expected_type == 'null':
+        if instance is not None:
+            errors.append({'path': path, 'code': 'type_error', 'message': 'expected null'})
+        return errors
+
+    if expected_type == 'boolean':
+        if type(instance) is not bool:
+            errors.append({'path': path, 'code': 'type_error', 'message': 'expected boolean'})
+        return errors
+
+    if expected_type == 'integer':
+        if type(instance) is not int:
+            msg = 'floating-point numbers are forbidden; use exact integer' if isinstance(instance, float) else 'expected integer'
+            errors.append({'path': path, 'code': 'type_error', 'message': msg})
+            return errors
+        if 'minimum' in schema and instance < schema['minimum']:
+            errors.append({'path': path, 'code': 'min_violation', 'message': f'integer below minimum {schema["minimum"]}'})
+        if 'maximum' in schema and instance > schema['maximum']:
+            errors.append({'path': path, 'code': 'max_violation', 'message': f'integer above maximum {schema["maximum"]}'})
+        return errors
+
+    if expected_type == 'string':
+        if not isinstance(instance, str):
+            errors.append({'path': path, 'code': 'type_error', 'message': 'expected string'})
+            return errors
+        if 'minLength' in schema and len(instance) < schema['minLength']:
+            errors.append({'path': path, 'code': 'min_length', 'message': f'string shorter than {schema["minLength"]}'})
+        if 'maxLength' in schema and len(instance) > schema['maxLength']:
+            errors.append({'path': path, 'code': 'max_length', 'message': f'string longer than {schema["maxLength"]}'})
+        if 'pattern' in schema and not re.fullmatch(schema['pattern'], instance) and not re.search(schema['pattern'], instance):
+            errors.append({'path': path, 'code': 'pattern_mismatch', 'message': 'string failed pattern constraint'})
+        return errors
+
+    if expected_type == 'array':
+        if not isinstance(instance, list):
+            errors.append({'path': path, 'code': 'type_error', 'message': 'expected array'})
+            return errors
+        if 'minItems' in schema and len(instance) < schema['minItems']:
+            errors.append({'path': path, 'code': 'min_items', 'message': f'array has fewer than {schema["minItems"]} items'})
+        if 'maxItems' in schema and len(instance) > schema['maxItems']:
+            errors.append({'path': path, 'code': 'max_items', 'message': f'array exceeds {schema["maxItems"]} items'})
+        if schema.get('uniqueItems'):
+            seen_bytes: set[bytes] = set()
+            for idx, elem in enumerate(instance):
+                try:
+                    c_bytes = canonical(elem)
+                except ValueError:
+                    continue
+                if c_bytes in seen_bytes:
+                    errors.append({'path': f'{path}[{idx}]', 'code': 'duplicate_item', 'message': 'duplicate item in uniqueItems array'})
+                seen_bytes.add(c_bytes)
+        item_schema = schema.get('items')
+        if isinstance(item_schema, dict):
+            for idx, elem in enumerate(instance):
+                errors.extend(validate_schema_instance(item_schema, elem, f'{path}[{idx}]'))
+        return errors
+
+    if expected_type == 'object':
+        if not isinstance(instance, dict):
+            errors.append({'path': path, 'code': 'type_error', 'message': 'expected JSON object'})
+            return errors
+        props = schema.get('properties') or {}
+        req = schema.get('required') or []
+        for req_key in req:
+            if req_key not in instance:
+                errors.append({'path': f'{path}.{req_key}', 'code': 'missing_required', 'message': f'missing required key {req_key!r}'})
+        if schema.get('additionalProperties') is False:
+            for k in sorted(instance.keys()):
+                if k not in props:
+                    errors.append({'path': f'{path}.{k}', 'code': 'unexpected_property', 'message': f'unexpected property {k!r}'})
+        for k, sub_schema in props.items():
+            if k in instance:
+                errors.extend(validate_schema_instance(sub_schema, instance[k], f'{path}.{k}'))
+        return errors
+
+    return errors
+
+
+def validate_structured_output(
+    schema_name: str,
+    payload: Any,
+    *,
+    plan: dict[str, Any] | None = None,
+    models: dict[str, str] | None = None,
+    work_id: str | None = None,
+    eligible_donors: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run two-stage (JSON Schema + prism_core semantic invariant) check on a `submit_result` payload."""
+    schema = export_json_schema(
+        schema_name,
+        plan=plan,
+        work_id=work_id,
+        eligible_donors=eligible_donors,
+    )
+    errors: list[dict[str, str]] = []
+    payload_sha = ''
+    try:
+        canonical(payload)
+        payload_sha = digest(payload)
+    except ValueError as exc:
+        errors.append({'path': '$', 'code': 'non_canonical_json', 'message': str(exc)})
+
+    errors.extend(validate_schema_instance(schema, payload))
+
+    # Stage B: Pure prism_core semantic checks when syntactic shape is valid
+    if not errors and isinstance(payload, dict):
+        if schema_name == 'intent_spec':
+            try:
+                validate_intent_spec(payload)
+            except ValueError as exc:
+                errors.append({'path': '$', 'code': 'semantic_intent_error', 'message': str(exc)})
+
+        elif schema_name == 'planner_blueprint':
+            try:
+                _validate_planner_blueprint(payload, 1)
+            except ValueError as exc:
+                errors.append({'path': '$', 'code': 'semantic_blueprint_error', 'message': str(exc)})
+            pms = payload.get('pre_mortem') or []
+            phys = sum(1 for p in pms if p.get('category') == 'physics_cliff')
+            hack = sum(1 for p in pms if p.get('category') == 'reward_hacking')
+            if phys < 1:
+                errors.append({
+                    'path': '$.pre_mortem',
+                    'code': 'missing_physics_cliff',
+                    'message': 'pre_mortem must include at least 1 physics_cliff scenario',
+                })
+            if hack < 2:
+                errors.append({
+                    'path': '$.pre_mortem',
+                    'code': 'missing_reward_hacking',
+                    'message': 'pre_mortem must include at least 2 reward_hacking scenarios',
+                })
+            if isinstance(plan, dict):
+                skel_stub = {'write_scope_tamper_rejected': True}
+                for idx, pm in enumerate(pms):
+                    ok, detail = verify_pre_mortem_binding(
+                        pm,
+                        plan=plan,
+                        plot_plan=payload.get('plot_plan') or [],
+                        planned_coverage=payload.get('planned_coverage') or [],
+                        skeleton_evidence=skel_stub,
+                    )
+                    if not ok:
+                        errors.append({
+                            'path': f'$.pre_mortem[{idx}].mitigation_ref',
+                            'code': 'unbound_mitigation_ref',
+                            'message': detail,
+                        })
+
+        elif schema_name == 'critic_review':
+            if payload.get('verdict') == 'APPROVE' and payload.get('p0_loopholes'):
+                errors.append({
+                    'path': '$.verdict',
+                    'code': 'contradictory_approve_with_p0',
+                    'message': 'verdict cannot be APPROVE when p0_loopholes is non-empty',
+                })
+            if models is not None:
+                c_v = _resolve_vendor(str(payload.get('model') or ''))
+                a_v = _resolve_vendor(str(models.get('prism-architect') or ''))
+                b_v = _resolve_vendor(str(models.get('prism-builder') or ''))
+                if not c_v or c_v in (a_v, b_v):
+                    errors.append({
+                        'path': '$.model',
+                        'code': 'same_vendor_critic',
+                        'message': 'critic_review.model must belong to an independent vendor distinct from architect and builder',
+                    })
+
+        elif schema_name == 'work_design_patch':
+            files = payload.get('files') or []
+            seen_paths: set[str] = set()
+            for idx, f_item in enumerate(files):
+                p_str = str(f_item.get('path') or '')
+                if p_str in seen_paths:
+                    errors.append({
+                        'path': f'$.files[{idx}].path',
+                        'code': 'duplicate_patch_path',
+                        'message': f'duplicate file path in patch: {p_str}',
+                    })
+                seen_paths.add(p_str)
+
+        elif schema_name == 'hg2_reviewer_audit':
+            findings = payload.get('findings') or []
+            waivers = payload.get('waivers') or []
+            waiver_ids = {str(w.get('id') or '') for w in waivers}
+            has_p0 = any(f.get('severity') == 'P0' for f in findings)
+            has_p1 = any(f.get('severity') == 'P1' for f in findings)
+            verdict = payload.get('verdict')
+            if has_p0 and verdict != 'BLOCK':
+                errors.append({
+                    'path': '$.verdict',
+                    'code': 'p0_requires_block',
+                    'message': 'P0 finding requires verdict="BLOCK"',
+                })
+            if has_p1 and verdict == 'PASS_TO_HUMAN':
+                errors.append({
+                    'path': '$.verdict',
+                    'code': 'p1_requires_waiver_escalation',
+                    'message': 'P1 finding requires verdict="ESCALATE_WITH_WAIVERS" or "BLOCK"',
+                })
+            for idx, f_item in enumerate(findings):
+                if f_item.get('severity') == 'P1':
+                    wid = str(f_item.get('waiver_id') or '')
+                    if not wid or wid not in waiver_ids:
+                        errors.append({
+                            'path': f'$.findings[{idx}].waiver_id',
+                            'code': 'missing_p1_waiver_entry',
+                            'message': 'P1 finding must reference a matching id in waivers[]',
+                        })
+
+    # Legacy AUDIT helper compatibility when validating 5-axis Work/Gate AuditReport
+    if schema_name == 'legacy_audit' and isinstance(payload, dict):
+        try:
+            validate_audit(payload)
+        except ValueError as exc:
+            errors.append({'path': '$', 'code': 'audit_error', 'message': str(exc)})
+
+    repair_lines: list[str] = []
+    if errors:
+        repair_lines.append(
+            f'Structured output failed `{schema_name}` validation ({len(errors)} issue(s)). '
+            'Fix ONLY the schema/reference errors below and return the corrected JSON object '
+            '(never soften a BLOCK/REJECT/VETO ruling):'
+        )
+        for err in errors[:8]:
+            repair_lines.append(f'- {err["path"]} [{err["code"]}]: {err["message"]}')
+
+    out = {
+        'schema': VALIDATION_SCHEMA,
+        'target_schema': schema_name,
+        'valid': len(errors) == 0,
+        'payload_sha256': payload_sha if len(errors) == 0 else '',
+        'error_count': len(errors),
+        'errors': errors[:24],
+        'repair_instruction': '\n'.join(repair_lines),
+        'audit_five_axis_available': bool(AUDIT),
+    }
+    canonical(out)
+    return out

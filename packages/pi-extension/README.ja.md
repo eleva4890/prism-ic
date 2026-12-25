@@ -52,7 +52,7 @@ Pi の `workflow` は `name=tapeout-gate`、`scriptPath=workflows/tapeout-gate.j
 
 ## 条件と候補の並列実行
 
-[共通の実行処理](functions/parallel.ts)は、呼出し元が確定した作業名と処理を受け取り、Pi の `parallel` に一度に 1〜8 件ずつ渡す。重複や不正な名前は開始前に拒否し、完了順にかかわらず依頼順に結果を返す。欠落、取り違え、重複起動、例外、中断があれば次の組に進まず、選抜用の結果を返さない。実行処理は測定の合否や再利用を決めない。
+[共通の実行処理](functions/parallel.ts)は、固定幅バッチの `runBatches` に加え、動的 Dependency-Frontier スケジューラの `runFrontier`（同時実行 1〜8 件、開始前の閉路拒否、`0ms` `earlyCutoff` 連鎖解決、選択的下流隔離、完了順に依存しない計画順返却）を提供する。また [構造化サブエージェント実行](functions/structuredSubagent.ts) は、終端結果スキーマに対する整数正規化・`prism schema --validate` 二段階検疫を行い、構造違反時のみ同一 `facts_sha256` 上で最大 2 回の有界修復を行う（任意ツールの付与や有効な `VETO` / `BLOCK` / `REJECT` 判定の再試行・緩和は一切行わない）。
 
 - 条件別の診断では、測定側が契約、条件、保存済み試料を照合し、残った条件だけを渡す。診断結果に昇格の効力はない。
 - Mock の候補探索では、検証済みの 3 戦略を別々の Worktree で実行する。中断後に届いた推論や試行の結果は使わない。すでに送信した推論の課金取消は保証しない。

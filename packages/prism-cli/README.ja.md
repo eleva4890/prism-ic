@@ -42,8 +42,14 @@
 | `epoch-init` | mock | 任意 | 既に宣言された次世代の HG1 をプレビュー | 読み取りのみ。状態や履歴を書き換えない。終了値は `review` と同じ |
 | `oracle-l1` | — | 任意 | チップ側 `verify/` の L1 オラクル（`prism.l1-measurement/v1`）を隔離実行 | チップは読取のみ。`blockers: []` は 0、阻害ありは 1、異常は 2。承認権限なし |
 | `oracle-work` | — | 任意 | HG1 凍結済みの `verify/` Work オラクル（`prism.work-measurement/v1`）を実行 | `write_scope` と凍結 `verify/` ハッシュを強制。Pass は 0、Fail は 1、違反・異常は 2 |
-| `oracle-dag` | — | 任意 | 汎用チップ Merkle DAG 評価・並列 Work ウェーブ実行（Early Cutoff）・Meso Level-1 移譲提案 | 外部 `--receipts-in`/`--receipts-out` および `--pr-merge` CI 検証対応。全通過は 0、Fail は 1、違反は 2 |
+| `oracle-dag` | — | 任意 | 汎用チップ Merkle DAG 評価・Dependency-Frontier（`--scheduler frontier` 既定）または Wave 並列実行・0ms Early Cutoff・Meso Level-1 移譲提案 | 外部 `--receipts-in`/`--receipts-out` および `--pr-merge` CI 検証対応。全通過は 0、Fail は 1、違反は 2 |
 | `hg2-dossier` | — | 任意 | 3 層 HG2 マニフェスト・`REVIEWER_AUDIT.md`・`HG2_DOSSIER.md` を生成 | 承認状態を持たない純粋投影。上程可能は 0、BLOCK は 1 |
+| `interview-check` | — | 任意 | Stage 1 要求仕様書（`prism.intent-spec/v1`）の 6 次元曖昧度を整数採点 | 読み取りのみ。曖昧度 `<= 15%` かつ全次元 `>= 70%` で 0、不足時は最優先質問を返して 1 |
+| `ralplan-evidence` | — | 任意 | `verify/run_feasibility.py`・L1 Walking Skeleton・Work DAG 疎通・1 バイト改ざん拒否テストを隔離実行 | 任意の `--output` はチップ外限定。物理不成立時は即停止。全通過は 0、阻害ありは 1 |
+| `ralplan-check` | — | 任意 | Stage 2 `prism.ralplan/v1` の合意記録・Pre-Mortem 機械束縛・異ベンダー Critic・前世代ガード引継ぎを検証 | コミットスナップショットと照合。`freeze_allowed: true` は 0、阻害ありは 1 |
+| `hg1-dossier` | — | 任意 | Evidence Graph SSOT（`hg1_pdr`）から `[HG1]` PDR 着工決裁 HTML・`HG1_REVIEW.md`・`hg1_manifest.json` を生成 | 承認権限を持たない純粋投影。`freeze_allowed: true` は 0、着工不可は 1 |
+| `compile-graph` | — | 任意 | `dag.yaml`・`plan.json`・`budget.yaml` を静的コンパイルし、推移的 `write_scope`・爆発半径・クリティカルパス（`prism.compiled-graph/v1`）を出力 | 読み取りのみ（`--revision` または作業ツリー）。`write_scope` 重複や不整合で即停止 |
+| `schema` | — | 任意 | 全 9 種 AI 出力の構造化 JSON Schema 一覧（`--list`）・出力（`--name`）・二段階検疫（`--validate`） | `--root`/`--work` 指定時は `plan.json` の `write_scope` 等を動的 `enum` 束縛。`--validate` は合格 0、違反時は修復指示付きで 1 |
 
 Undine の `review` は Epoch 1 の `hg1_skeleton` のみ。`--dac-numerics` は DAC 限定で `--json` が必要。`hg1-request` と `ci-verify` の追加引数は各モードの手順に従う。DAC Work の外部照合は `undine-work --receipt` を使う。
 

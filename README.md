@@ -6,15 +6,18 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-22c55e"></a>
   <img alt="Status: Alpha (Non-Production)" src="https://img.shields.io/badge/status-alpha%20%C2%B7%20non--production-e6c88f">
+  <img alt="Isolation: Rootless Docker" src="https://img.shields.io/badge/isolation-rootless%20docker-0ea5e9">
   <img alt="Formal Proofs: Lean 4" src="https://img.shields.io/badge/formal%20proofs-Lean%204%20(HG1%20%C2%B7%20HG2%20%C2%B7%20Budget%20%C2%B7%20DAG)-2dd4bf">
-  <img alt="PDKs: SKY130A · IHP SG13G2" src="https://img.shields.io/badge/PDK-SKY130A%20%C2%B7%20IHP%20SG13G2-38bdf8">
+  <img alt="Signing: YubiKey WebAuthn" src="https://img.shields.io/badge/signing-YubiKey%20WebAuthn-f59e0b">
+  <img alt="PDKs: SKY130A · IHP SG13G2 · GF180MCU" src="https://img.shields.io/badge/PDK-SKY130A%20%C2%B7%20SG13G2%20%C2%B7%20GF180MCU-38bdf8">
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3b82f6">
 </p>
 
 <p align="center">
   <strong>English</strong> ·
   <a href="README.ja.md">日本語</a> ·
-  <a href="#seven-pillars-and-foundations">7 Pillars</a> ·
+  <a href="#seven-pillars-and-trust-foundations">7 Pillars & Foundations</a> ·
+  <a href="#architecture">Architecture</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#documentation">Documentation</a> ·
   <a href="#current-scope">Current Scope</a> ·
@@ -34,40 +37,42 @@
 
 **PRISM** solves the fundamental bottleneck of traditional semiconductor Stage-Gate methodologies in the era of AI-driven design: it enables **high-speed autonomous AI circuit exploration** while guaranteeing **human-reviewable, auditable mixed-signal IC quality**.
 
-Conventional Stage-Gate flows place human sign-off gates after every sub-phase, creating human-wait stagnation that throttles AI iteration speed. Simply removing gates, however, exposes tapeouts to subjective AI self-grading, reward hacking, silent coupling regressions, and late-stage physical/budget overruns. PRISM resolves both problems through **seven architectural pillars** anchored by **hardware cryptographic signing (YubiKey WebAuthn)** and **machine-checked formal proofs (Lean 4)**.
+Conventional Stage-Gate flows place human sign-off gates after every sub-phase, creating human-wait stagnation that throttles AI iteration speed. Simply removing gates, however, exposes tapeouts to subjective AI self-grading, reward hacking, silent coupling regressions, and late-stage physical/budget overruns. PRISM resolves both problems through **seven architectural pillars** anchored by **three tamper-resistant trust foundations**: **rootless isolated execution**, **hardware cryptographic signing (YubiKey WebAuthn)**, and **machine-checked formal proofs (Lean 4)**.
 
 - **Four strict package boundaries**:
-  - `prism_core`: Pure policy, Merkle DAG, budget conservation, Evidence Graph, Bayesian regret stopping, and gate decision kernels (zero I/O, zero floats, formally cross-checked against Lean 4).
-  - `prism_runtime`: Isolated oracle execution, Git snapshots, external hash-chained Trial Ledger, CLI, cognitive PDR/TRR review sheets, and read-only loopback dashboard.
+  - `prism_core`: Pure policy, Physical-Merkle Graph Compiler, Dependency-Frontier state machine, budget conservation, Evidence Graph, Bayesian regret stopping, canonical integer JSON Schemas, and gate decision kernels (zero I/O, zero floats, formally cross-checked against Lean 4).
+  - `prism_runtime`: Isolated read-only oracle execution, Git snapshots, external hash-chained Trial Ledger, CLI, cognitive PDR/TRR review sheets, and read-only loopback dashboard.
   - `adapters`: Real EDA / PDK measurements (`Undine` + SKY130A / IHP SG13G2 / GF180MCU) and deterministic mock fixtures.
-  - `packages/pi-extension`: Guard hooks, disposable worker isolation, parallel worktree scheduling, and cross-vendor review orchestration.
+  - `packages/pi-extension`: Narrowing-only guard hooks, disposable rootless worker isolation, dynamic frontier scheduling, proof-bound structured subagents, and cross-vendor review orchestration.
 
 > [!IMPORTANT]
 > PRISM is research-stage alpha software and **does not authorize tapeout or manufacturing submission** (`can_tapeout` is always `false` in the current release). Local personal ledgers cannot detect full-disk rollback.
 
-## Seven Pillars and Foundations
+## Seven Pillars and Trust Foundations
 
 ### The 7 Architectural Pillars
 
 1. **Two Hard Gates Only (`HG1` & `HG2`) — Eliminating Stage-Gate Stagnation**:
-   Human wait states are reduced to exactly two sovereign checkpoints: **HG1** (freezing specifications, interfaces, verification testbenches, DAG plan, and budgets *before* committing heavy compute/EDA resources) and **HG2** (the final pre-tapeout sign-off decision). Intermediate phases never stall waiting for human meetings.
-2. **Parallel Execution via Acyclic Merkle DAG**:
-   Chip development is structured as a declarative DAG separating execution prerequisites (`unlock`) from data-validity dependencies (`bind`). Independent `Work` blocks run concurrently in isolated Git worktrees, while Merkle port digests enforce **early cutoff** and selective `Stale` propagation — re-verifying only downstream nodes whose bound upstream port values actually changed.
+   Human wait states are reduced to exactly two sovereign checkpoints: **HG1** (freezing specifications, interfaces, verification testbenches, compiled DAG plan, and budgets *before* committing heavy compute/EDA resources) and **HG2** (the final pre-tapeout sign-off decision). Intermediate phases never stall waiting for human meetings.
+2. **Parallel Execution via Acyclic Merkle DAG & Dependency-Frontier Scheduling**:
+   Chip development is statically compiled into an acyclic graph separating execution prerequisites (`unlock`) from data-validity dependencies (`bind`), proving pairwise `write_scope` disjointness and multi-hop transitive overlays. Independent `Work` blocks run dynamically on a **Dependency-Frontier scheduler** (no global wave barriers), cascading `0ms` Merkle **early cutoff** when bound port digests remain unchanged and selectively quarantining only transitive dependents on failure.
 3. **Self-Contained Atomic Gates**:
    To preserve quality without intermediate human stage-gates, each `Work` node is governed by a self-contained **Atomic Gate**. Promotion requires passing all frozen contracts, full PVT corners, physical checks (DRC/LVS/PEX), `write_scope` boundaries, budget caps, and mechanical DUT hash equivalence (`dut_sha256`) as a single indivisible unit.
-4. **Deterministic CI/CD, Guard Hooks & Evidence Graph**:
-   Subjective AI judgment is excluded from pass/fail decisions. Runtime Pi Guard Hooks strip arbitrary shell and filesystem tools from subagents; frozen `verify/` testbenches execute read-only (`0o400`/`0o500`) in isolated sandboxes and CI; and the 2-tier **Evidence Graph $G$** (`P = T(G, Q, H)`) structurally forbids `origin: ai_unverified` prose from emitting `verifies` edges or hiding risks.
+4. **Deterministic CI/CD, Guard Hooks, Structured Output & Evidence Graph**:
+   Subjective AI judgment is excluded from pass/fail decisions. Runtime Pi Guard Hooks strip arbitrary shell and filesystem tools from subagents; terminating results are quarantined through **canonical integer JSON Schemas** with bounded schema-only repair (`prism schema`); frozen `verify/` testbenches execute read-only (`0o400`/`0o500`) in isolated sandboxes and CI; and the 2-tier **Evidence Graph $G$** (`P = T(G, Q, H)`) structurally forbids `origin: ai_unverified` prose from emitting `verifies` edges or hiding risks.
 5. **Walking Skeleton (`G1`) & Dual-Layer Budget Governance**:
-   Early-to-late rework risk is mitigated before exploration begins. Every `Work` unlock path is dominated by `G1_walking_skeleton` (end-to-end PDK/EDA flow readiness check), while exact integer **Physical Budgets** (`Sum` / `RSS` conservation with protected reserves) and **Compute Budgets** (token / CPU / USD caps and abort thresholds) prevent late-stage area, power, or cost blowups.
+   Early-to-late rework risk is mitigated before exploration begins. Every `Work` unlock path is dominated by `G1_walking_skeleton` (end-to-end PDK/EDA flow readiness check + Feasibility Study requiring `>= 15%` physical reserve), while exact integer **Physical Budgets** (`Sum` / `RSS` conservation with protected reserves) and **Compute Budgets** (token / CPU / USD caps and abort thresholds) prevent late-stage area, power, or cost blowups.
 6. **Explicit 3-Tier Loops on the DAG (Bayesian Uncertainty Reduction & Regret Minimization)**:
    Three nested loops improve quality iteratively without introducing cycles into the outer DAG: **Micro Loop** (intra-Work sizing & layout↔PEX convergence recorded in an external hash-chained Trial Ledger), **Meso Loop** (bounded Level-1 inter-Work budget slack transfer accounting for downstream `Stale` rework cost), and **Macro Loop** (cross-Epoch architecture pivot, EDV guard distillation, and killer-corner prior calibration). Loop termination and escalation are governed by conjugate Bayesian uncertainty reduction and **Expected Regret Minimization** ($\Delta \mathfrak{R} = \text{EVI} - c$).
 7. **Strict Subagent Privilege Separation**:
    Zero-trust boundaries separate every role: **Architect** (read-only strategy, `SearchCharter`, and donor proposals — no code edits or self-approval), **Builder** (unprivileged disposable worker strictly confined to its assigned `workspace/cells/<WorkID>/` `write_scope`), **Reviewer** (read-only **cross-vendor** auditor with `BLOCK` / `ESCALATE` authority only — never Approve authority), and **Verifier / CI** (deterministic non-LLM execution).
 
-### Supporting Cryptographic & Formal Foundations
+### The 3 Supporting Trust Foundations
 
-The seven pillars are reinforced by two tamper-resistant foundations so neither an AI agent nor a policy bug can silently subvert governance:
+The seven pillars rest on three concrete, tamper-resistant security and verification foundations so neither an AI agent, a prompt injection, nor a policy bug can silently subvert governance:
 
+- **Rootless Isolated Execution Environment ([Worker Isolation](docs/worker-isolation.md))**:
+  Untrusted AI reasoning runs inside disposable **Rootless Docker** worker containers (`prism-worker`) with strict resource/network isolation and cross-UID kernel peer-credential handoff separating the privileged Gatekeeper/Controller from workers. Frozen `governance/` and `verify/` oracle trees are materialized read-only (`0o400`/`0o500`) inside ephemeral `/tmp` sandboxes, ensuring builders cannot access host credentials, external ledgers, or modify testbenches.
 - **Hardware Cryptographic Signing ([YubiKey WebAuthn](docs/yubikey-hg1.md) & Out-of-Repo Ledger)**:
   Sovereign human rulings at `HG1` and `HG2` are bound to exact canonical manifest SHA-256 digests and signed in an external ledger — using FIDO2/WebAuthn ES256 physical touch on a **YubiKey** in `Strict` mode (or an out-of-repo Gatekeeper device key in [`trustful`](docs/trustful-hg1.md) mode). Approval state never lives in repository files or chat transcripts where an agent could edit or spoof it.
 - **Machine-Checked Formal Proofs ([Lean 4](docs/hg1-proof.md))**:
@@ -77,11 +82,45 @@ The seven pillars are reinforced by two tamper-resistant foundations so neither 
   - **[DAG Proof](docs/dag-proof.md)** (`formal/dag`): `G1` Walking Skeleton dominance, `unlock` vs `bind` safety, and Merkle `Stale` invalidation / early cutoff.
   - **[Budget Proof](docs/budget-proof.md)** (`formal/budget`): Exact integer `Sum` / `RSS` conservation, block-to-chip composition, and bounded Level-1 slack transfers.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph PRE["Pre-HG1: Disambiguation & Consensus"]
+        IV["prism-interview (Ambiguity <= 15%)"]
+        RP["prism-ralplan (Feasibility >= 15% + G1 Skeleton + Graph Compiler)"]
+        IV --> RP
+    end
+
+    RP --> HG1["HG1: Spec & Execution Graph Freeze (YubiKey / External Ledger)"]
+
+    subgraph EXEC["Post-HG1: Rootless Isolated Frontier Execution"]
+        direction TB
+        FR["Dependency-Frontier Scheduler (0ms Early Cutoff)"]
+        AG["Atomic Gates (Frozen verify/ + DUT Hash + Write-Scope Lock)"]
+        LP["3 Loops: Micro / Meso / Macro (Bayesian Regret Minimization)"]
+        FR --> AG --> LP
+    end
+
+    HG1 --> EXEC
+    EXEC --> HG2["HG2: 3-Layer Sign-Off (CI -> Cross-Vendor Veto -> YubiKey)"]
+
+    subgraph TRUST["3 Supporting Trust Foundations"]
+        T1["Rootless Docker & Read-Only Sandboxes"]
+        T2["YubiKey WebAuthn & Out-of-Repo Ledger"]
+        T3["Lean 4 Formal Proofs (HG1 / HG2 / DAG / Budget)"]
+    end
+
+    TRUST -.-> PRE
+    TRUST -.-> EXEC
+    TRUST -.-> HG2
+```
+
 ## Basic Workflow
 
 1. **Try the zero-dependency local demo**: Run the command in [Quick Start](#quick-start) below to experience Atomic Gate budget overflow detection and re-measurement without a chip repo, Pi, EDA tools, or model credentials.
 2. **Create a chip repository from `prism-chip-template`**: Keep chip-specific PDKs, testbenches (`verify/`), contracts (`governance/`), and DUTs (`workspace/cells/<WorkID>/`) in your own chip repo — PRISM Core stays chip-agnostic (see [Agent Onboarding](docs/agent-onboarding.md) and [Bootstrap](BOOTSTRAP.md)).
-3. **Phase 0 / HG1 (DevelopmentPlan, Dossier & Freeze)**: Define `governance/plan.json` (DAG, Atomic Gates, Subagent Tasks, `compute_budget`, `abort_policy`), inspect `HG1_DOSSIER.md`, and approve via [trustful](docs/trustful-hg1.md) (chat-delegated device key) or [Strict](docs/yubikey-hg1.md) (YubiKey) to freeze `G1` and unlock target Work nodes.
+3. **Pre-HG1 (`prism-interview` → `prism-ralplan`) & HG1 Freeze**: Disambiguate the 6 IC specification dimensions (`prism interview-check`, ambiguity `<= 15%`), run the adversarial `ralplan` consensus loop coupling deterministic **Feasibility Study** (`>= 15%` physical budget reserve), **Walking Skeleton** + 1-byte `write_scope` tamper probe (`prism ralplan-evidence`), executable Pre-Mortem testbench locks, and cross-vendor Critic audit, then inspect the cognitive PDR review sheet (`prism hg1-dossier`) and approve Exploration Authorization via [trustful](docs/trustful-hg1.md) or [Strict](docs/yubikey-hg1.md) (YubiKey) to freeze `G1`.
 4. **Micro / Meso Loops & 3-Layer HG2**: Run Work exploration strictly inside `write_scope` against frozen `verify/` oracles (`prism.work-measurement/v1`), audit physical budgets / [Level 1 ECO](packages/prism-cli/examples/atomic/BUDGET.md), and conclude with the 3-layer [HG2](docs/hg2.md) gate (CI → cross-vendor Reviewer Veto → human hardware sign-off).
 
 ## Quick Start

@@ -65,7 +65,7 @@ def _oracle_dag(args):
             raise ValueError('--pr-merge requires explicit --candidate <HEAD_SHA>')
         ci_rep = run_chip_pr_ci(
             args.root, args.frozen, args.candidate, args.pr_merge,
-            max_workers=args.workers, timeout=args.timeout,
+            max_workers=args.workers, timeout=args.timeout, scheduler=args.scheduler,
         )
         if args.json:
             print(canonical(ci_rep).decode('utf-8'))
@@ -87,6 +87,7 @@ def _oracle_dag(args):
         meso_propose=not args.no_meso,
         max_workers=args.workers,
         timeout=args.timeout,
+        scheduler=args.scheduler,
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
@@ -102,42 +103,310 @@ def _oracle_dag(args):
     return 0 if (not report['failed_works'] and b_verdict != 'Fail') else 1
 
 
+def _interview_check(args):
+    from prism_core.pre_hg1 import evaluate_interview_ambiguity
+    intent = load_json(args.intent)
+    report = evaluate_interview_ambiguity(
+        intent,
+        max_ambiguity_permille=args.max_ambiguity_permille,
+        min_dimension_clarity_permille=args.min_dimension_clarity_permille,
+    )
+    payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    else:
+        clar_pct = report['weighted_clarity_permille'] / 10.0
+        amb_pct = report['ambiguity_permille'] / 10.0
+        st = 'READY_FOR_RALPLAN' if report['ready_for_ralplan'] else 'NEEDS_CLARIFICATION'
+        print(f'INTERVIEW CHECK · {report["project"]} · {st} · clarity={clar_pct:.1f}% (ambiguity={amb_pct:.1f}%)')
+        if report['next_question']:
+            print(f'NEXT QUESTION [{report["next_question"]["dimension"]}]: {report["next_question"]["question"]}')
+    return 0 if report['ready_for_ralplan'] else 1
+
+
+def _ralplan_evidence(args):
+    from .pre_hg1_runner import run_ralplan_evidence_pass
+    report = run_ralplan_evidence_pass(
+        args.root,
+        args.revision,
+        feasibility_cmd=args.feasibility_cmd,
+        l1_cmd=args.l1_cmd,
+        min_reserve_permille=args.min_reserve_permille,
+        max_workers=args.workers,
+        timeout=args.timeout,
+        output_path=args.output,
+    )
+    payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    else:
+        print(
+            f'RALPLAN EVIDENCE · {report["commit_sha"][:12]} · {report["status"]} '
+            f'· snapshot={report["snapshot_sha256"][:12]}'
+        )
+    return 0 if report['status'] == 'EVIDENCE_READY' else 1
+
+
+def _ralplan_check(args):
+    from prism_core.dag import compile_dag
+    from prism_core.plan import PLAN_PATH, validate_plan
+    from prism_core.pre_hg1 import evaluate_pre_hg1_gate
+    from .documents import parse_dag, parse_quantities
+    from .git_snapshot import Revision, git
+    from .pre_hg1_runner import compute_pre_hg1_snapshot_sha256
+    rev = args.revision or git(args.root, 'rev-parse', 'HEAD').decode().strip()
+    files = Revision.at(args.root, rev).read_head()
+    snap_sha = compute_pre_hg1_snapshot_sha256(files)
+    plan = parse_json(files[PLAN_PATH]) if PLAN_PATH in files else None
+    budget = parse_quantities(files['governance/budget.yaml']) if 'governance/budget.yaml' in files else None
+    if plan is not None and 'governance/dag.yaml' in files:
+        nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
+        validate_plan(plan, nodes, budget, epoch=plan['epoch'])
+
+    models = None
+    if args.models is not None:
+        m_doc = load_json(args.models)
+        models = m_doc['models'] if isinstance(m_doc, dict) and 'models' in m_doc else m_doc
+    elif 'prism.json' in files:
+        prism_cfg = parse_json(files['prism.json'])
+        if isinstance(prism_cfg, dict) and isinstance(prism_cfg.get('models'), dict):
+            models = prism_cfg['models']
+
+    prior_guards = load_json(args.prior_guards) if args.prior_guards is not None else None
+    intent = load_json(args.intent)
+    ralplan = load_json(args.ralplan)
+    gate = evaluate_pre_hg1_gate(
+        intent_spec=intent,
+        ralplan=ralplan,
+        plan=plan,
+        budget=budget,
+        models=models,
+        expected_snapshot_sha256=snap_sha,
+        prior_guards=prior_guards,
+        max_ambiguity_permille=args.max_ambiguity_permille,
+        min_reserve_permille=args.min_reserve_permille,
+    )
+    payload = {**gate, 'can_promote': False, 'can_approve_from_file': False}
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    else:
+        print(
+            f'RALPLAN CHECK · {gate["project"]} · {gate["overall_status"]} · '
+            f'freeze_allowed={gate["freeze_allowed"]} · blockers={len(gate["hard_blockers"])} '
+            f'· pending={len(gate["pending_checks"])}'
+        )
+    return 0 if gate['freeze_allowed'] else 1
+
+
+def _hg1_dossier(args):
+    from .pre_hg1_runner import compile_hg1_pdr_bundle
+    intent = load_json(args.intent)
+    ralplan = load_json(args.ralplan)
+    models = None
+    if args.models is not None:
+        m_doc = load_json(args.models)
+        models = m_doc['models'] if isinstance(m_doc, dict) and 'models' in m_doc else m_doc
+    prior_guards = load_json(args.prior_guards) if args.prior_guards is not None else None
+    priors = load_json(args.bayesian_priors) if args.bayesian_priors is not None else None
+    extra_vis: dict[str, str] = {}
+    if args.visuals_dir is not None and args.visuals_dir.is_dir():
+        for svg_file in sorted(args.visuals_dir.glob('*.svg')):
+            extra_vis[svg_file.name] = svg_file.read_text(encoding='utf-8')
+    bundle = compile_hg1_pdr_bundle(
+        root=args.root,
+        intent_spec=intent,
+        ralplan=ralplan,
+        output_dir=args.output,
+        revision=args.revision,
+        models=models,
+        prior_guards=prior_guards,
+        bayesian_priors=priors,
+        extra_visuals=extra_vis,
+        max_ambiguity_permille=args.max_ambiguity_permille,
+        min_reserve_permille=args.min_reserve_permille,
+    )
+    ssot = bundle['ssot']
+    payload = {
+        'manifest': bundle['manifest'],
+        'manifest_sha256': bundle['manifest_sha256'],
+        'overall_status': ssot['overall_status'],
+        'freeze_allowed': ssot['freeze_allowed'],
+        'hard_blocker_count': len(ssot['hard_blockers']),
+        'pending_check_count': len(ssot['pending_checks']),
+        'waivable_risk_count': len(ssot['waivable_risks']),
+        'can_promote': False,
+        'can_approve_from_file': False,
+    }
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    else:
+        print(
+            f'HG1 DOSSIER · {bundle["manifest"]["project"]} (Rev. {bundle["manifest"]["epoch"]}) · '
+            f'{ssot["overall_status"]} · freeze_allowed={ssot["freeze_allowed"]}'
+        )
+    return 0 if ssot['freeze_allowed'] else 1
+
+
+def _compile_graph(args):
+    from prism_core.dag import compile_dag
+    from prism_core.graph_compiler import compile_execution_graph
+    from prism_core.plan import PLAN_PATH
+    from .documents import parse_dag, parse_quantities
+    from .git_snapshot import Revision
+    if args.revision:
+        files = Revision.at(args.root, args.revision).read_head()
+        dag_raw = files['governance/dag.yaml']
+        plan = parse_json(files[PLAN_PATH])
+        budget = parse_quantities(files['governance/budget.yaml']) if 'governance/budget.yaml' in files else None
+        prism_doc = parse_json(files['prism.json']) if 'prism.json' in files else None
+    else:
+        dag_raw = read_file(args.root / 'governance/dag.yaml')
+        plan = load_json(args.root / PLAN_PATH)
+        bud_path = args.root / 'governance/budget.yaml'
+        budget = parse_quantities(read_file(bud_path)) if bud_path.is_file() else None
+        p_path = args.root / 'prism.json'
+        prism_doc = load_json(p_path) if p_path.is_file() else None
+    models = prism_doc['models'] if isinstance(prism_doc, dict) and isinstance(prism_doc.get('models'), dict) else None
+    nodes = compile_dag(parse_dag(dag_raw))
+    compiled = compile_execution_graph(nodes, plan, budget, models=models)
+    payload = {**compiled, 'can_promote': False, 'can_approve_from_file': False}
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    else:
+        cp = ' -> '.join(compiled['critical_path_works']) or 'none'
+        print(
+            f'COMPILED GRAPH · epoch={compiled["epoch"]} · max_parallelism={compiled["max_parallelism"]} '
+            f'· critical_path=[{cp}] · sha256={compiled["compiled_graph_sha256"][:12]}'
+        )
+    return 0
+
+
+def _schema_cmd(args):
+    from prism_core.plan import PLAN_PATH
+    from prism_core.schemas import SCHEMA_NAMES, SCHEMA_REGISTRY_VERSION, export_json_schema, validate_structured_output
+    plan = None
+    models = None
+    if args.root is not None:
+        plan_path = args.root / PLAN_PATH
+        if plan_path.is_file():
+            plan = load_json(plan_path)
+        p_path = args.root / 'prism.json'
+        if p_path.is_file():
+            p_doc = load_json(p_path)
+            if isinstance(p_doc, dict) and isinstance(p_doc.get('models'), dict):
+                models = p_doc['models']
+    donors = [d.strip() for d in args.donors.split(',') if d.strip()] if args.donors else None
+
+    if args.list:
+        payload = {
+            'schema': SCHEMA_REGISTRY_VERSION,
+            'schemas': list(SCHEMA_NAMES),
+            'can_promote': False,
+            'can_approve_from_file': False,
+        }
+        if args.json:
+            print(canonical(payload).decode('utf-8'))
+        else:
+            for name in SCHEMA_NAMES:
+                print(name)
+        return 0
+
+    if args.name:
+        exported = export_json_schema(args.name, plan=plan, work_id=args.work, eligible_donors=donors)
+        print(canonical(exported).decode('utf-8'))
+        return 0
+
+    raw = sys.stdin.buffer.read(524289) if args.input == '-' else read_file(Path(args.input))
+    if len(raw) > 524288:
+        raise ValueError('structured output payload exceeds 512 KiB')
+    instance = parse_json(raw)
+    res = validate_structured_output(
+        args.validate,
+        instance,
+        plan=plan,
+        models=models,
+        work_id=args.work,
+        eligible_donors=donors,
+    )
+    payload = {**res, 'can_promote': False, 'can_approve_from_file': False}
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    elif res['valid']:
+        print(f'SCHEMA VALID · {args.validate} · sha256={res["payload_sha256"][:12]}')
+    else:
+        print(res['repair_instruction'])
+    return 0 if res['valid'] else 1
+
+
 def _hg2_dossier(args):
     from prism_core.canonical import digest
     from prism_core.hg2_dossier import build_manifest
+    from prism_core.knowledge import extract_bayesian_priors, extract_compiled_guards
     from .brief import hg2_dossier, hg2_reviewer_audit
     from .documents import publish
-    from .review_sheet import compile_review_html, evaluate_signoff_ssot, hg2_review_md
+    from .review_sheet import (
+        compile_review_html,
+        evaluate_signoff_ssot,
+        hg2_review_md,
+        render_margin_heatmap_svg,
+        render_uncertainty_regret_svg,
+    )
     from .trial_ledger import load_trial_ledger, project_trials_for_graph
     layer0 = load_json(args.layer0)
     audit = load_json(args.audit)
     models_doc = load_json(args.models)
     models = models_doc['models'] if isinstance(models_doc, dict) and 'models' in models_doc else models_doc
+    priors = load_json(args.bayesian_priors) if getattr(args, 'bayesian_priors', None) is not None else None
     manifest = build_manifest(layer0, audit, models)
     trials = None
     if args.trial_ledger is not None:
         records = load_trial_ledger(args.trial_ledger)
         trials = project_trials_for_graph(records, current_candidate_id=manifest['candidate_id'])
-    ssot = evaluate_signoff_ssot(manifest, audit, trials=trials)
+    ssot = evaluate_signoff_ssot(manifest, audit, trials=trials, bayesian_priors=priors)
+    if not ssot['tapeout_allowed'] and manifest['escalation_state'] in ('READY_FOR_HUMAN', 'READY_WITH_WAIVERS'):
+        manifest = {
+            **manifest,
+            'escalation_state': 'BLOCKED_LAYER0' if ssot['hard_blockers'] else 'BLOCKED_PENDING_CHECKS',
+        }
+    svg_map: dict[str, str] = {}
+    vis_dir = args.layer0.parent / 'visuals'
+    if vis_dir.is_dir():
+        for svg_file in sorted(vis_dir.glob('*.svg')):
+            svg_map[svg_file.name] = svg_file.read_text(encoding='utf-8')
+    if 'hg2_margin_dashboard.svg' not in svg_map and ssot.get('derived_scorecard'):
+        svg_map['hg2_margin_dashboard.svg'] = render_margin_heatmap_svg(ssot['derived_scorecard'])
+    lp_traj = (ssot['loop_posterior'].get('uncertainty_trajectory') or [])
+    if 'hg2_uncertainty_regret.svg' not in svg_map and len(lp_traj) >= 2:
+        svg_map['hg2_uncertainty_regret.svg'] = render_uncertainty_regret_svg(ssot['loop_posterior'])
+
+    compiled_guards = extract_compiled_guards(ssot['evidence_graph'])
+    next_priors = extract_bayesian_priors(ssot['evidence_graph'])
     audit_md = hg2_reviewer_audit(manifest, audit)
     dossier_md = hg2_dossier(manifest, audit)
     review_md = hg2_review_md(manifest, audit, trials=trials, ssot=ssot)
     review_html = compile_review_html(f'[HG2] Pre-Tapeout Signoff Review · {manifest["project"]}',
-                                      review_md, {}, manifest, ssot=ssot)
+                                      review_md, svg_map, manifest, ssot=ssot)
     if args.output is not None:
-        publish(args.output, {
+        out_files = {
             'hg2_manifest.json': canonical(manifest),
             'evidence_graph.json': canonical(ssot['evidence_graph']),
             'loop_posterior.json': canonical(ssot['loop_posterior']),
+            'macro_compiled_guards.json': canonical(compiled_guards),
+            'bayesian_priors.json': canonical(next_priors),
             'REVIEWER_AUDIT.md': audit_md.encode('utf-8'),
             'HG2_DOSSIER.md': dossier_md.encode('utf-8'),
             'HG2_REVIEW.md': review_md.encode('utf-8'),
             'hg2_review.html': review_html.encode('utf-8'),
-        })
+        }
+        publish(args.output, out_files)
+        vis_files = {svg_name: svg_body.encode('utf-8') for svg_name, svg_body in sorted(svg_map.items()) if svg_body}
+        if vis_files:
+            publish(args.output / 'visuals', vis_files)
     payload = {
         'manifest': manifest,
         'manifest_sha256': digest(manifest),
         'escalation_state': manifest['escalation_state'],
+        'tapeout_allowed': ssot['tapeout_allowed'],
         'recommended_loop_transition': ssot['loop_posterior']['decision']['recommended_transition'],
         'required_waiver_ids': manifest['required_waiver_ids'],
         'can_promote': False,
@@ -148,7 +417,7 @@ def _hg2_dossier(args):
     else:
         print(f'HG2 DOSSIER · {manifest["candidate_id"]} · {manifest["escalation_state"]} · '
               f'waivers={manifest["required_waiver_ids"]}')
-    return 0 if manifest['escalation_state'] in ('READY_FOR_HUMAN', 'READY_WITH_WAIVERS') else 1
+    return 0 if (manifest['escalation_state'] in ('READY_FOR_HUMAN', 'READY_WITH_WAIVERS') and ssot['tapeout_allowed']) else 1
 
 
 def _status(args):
@@ -672,6 +941,8 @@ def main(argv=None):
     o_dag.add_argument('--receipts-out', type=Path, help='external output path for updated Work receipts JSON')
     o_dag.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path outside chip repo')
     o_dag.add_argument('--no-meso', action='store_true', help='disable automatic Meso Level-1 transfer proposals')
+    o_dag.add_argument('--scheduler', choices=('frontier', 'wave'), default='frontier',
+                       help='Work scheduling engine: dynamic dependency-frontier (default) or synchronous wave')
     o_dag.add_argument('--workers', type=int, default=4, help='parallel Work execution width (1-8)')
     o_dag.add_argument('--timeout', type=int, default=120)
     o_dag.add_argument('--json', action='store_true')
@@ -681,9 +952,87 @@ def main(argv=None):
     h2_doc.add_argument('--audit', type=Path, required=True, help='Layer-1 Reviewer audit JSON')
     h2_doc.add_argument('--models', type=Path, required=True, help='prism.json or models JSON')
     h2_doc.add_argument('--trial-ledger', type=Path, help='optional external JSONL Trial Ledger for lineage')
+    h2_doc.add_argument('--bayesian-priors', type=Path, help='optional prior Epoch bayesian_priors.json')
     h2_doc.add_argument('--output', type=Path, help='optional output directory for dossier files')
     h2_doc.add_argument('--json', action='store_true')
     h2_doc.set_defaults(handler=_hg2_dossier)
+    iv_chk = commands.add_parser(
+        'interview-check',
+        help='score Stage-1 Mixed-Signal IC specification ambiguity before entering ralplan',
+    )
+    iv_chk.add_argument('--intent', type=Path, required=True, help='IntentSpec JSON (prism.intent-spec/v1)')
+    iv_chk.add_argument('--max-ambiguity-permille', type=int, default=150)
+    iv_chk.add_argument('--min-dimension-clarity-permille', type=int, default=700)
+    iv_chk.add_argument('--json', action='store_true')
+    iv_chk.set_defaults(handler=_interview_check)
+    rp_ev = commands.add_parser(
+        'ralplan-evidence',
+        help='run Feasibility Study, Walking Skeleton, and write_scope tamper probe in read-only sandbox',
+    )
+    rp_ev.add_argument('--root', type=Path, default=Path.cwd())
+    rp_ev.add_argument('--revision', help='Git commit SHA (default: HEAD)')
+    rp_ev.add_argument('--feasibility-cmd', default='verify/run_feasibility.py')
+    rp_ev.add_argument('--l1-cmd', default='verify/run_l1.py')
+    rp_ev.add_argument('--min-reserve-permille', type=int, default=150)
+    rp_ev.add_argument('--workers', type=int, default=4)
+    rp_ev.add_argument('--timeout', type=int, default=120)
+    rp_ev.add_argument('--output', type=Path, help='external output path for ralplan_evidence.json')
+    rp_ev.add_argument('--json', action='store_true')
+    rp_ev.set_defaults(handler=_ralplan_evidence)
+    rp_chk = commands.add_parser(
+        'ralplan-check',
+        help='verify Stage-2 ralplan consensus, Pre-Mortem bindings, cross-vendor Critic, and Macro guards',
+    )
+    rp_chk.add_argument('--root', type=Path, default=Path.cwd())
+    rp_chk.add_argument('--intent', type=Path, required=True, help='IntentSpec JSON (prism.intent-spec/v1)')
+    rp_chk.add_argument('--ralplan', type=Path, required=True, help='Ralplan record JSON (prism.ralplan/v1)')
+    rp_chk.add_argument('--models', type=Path, help='optional prism.json or models JSON')
+    rp_chk.add_argument('--prior-guards', type=Path, help='optional prior Epoch macro_compiled_guards.json')
+    rp_chk.add_argument('--revision', help='Git commit SHA (default: HEAD)')
+    rp_chk.add_argument('--max-ambiguity-permille', type=int, default=150)
+    rp_chk.add_argument('--min-reserve-permille', type=int, default=150)
+    rp_chk.add_argument('--json', action='store_true')
+    rp_chk.set_defaults(handler=_ralplan_check)
+    h1_doc = commands.add_parser(
+        'hg1-dossier',
+        help='compile SSOT-verified HG1 PDR Review HTML, Evidence Graph, and Manifest for freeze sign-off',
+    )
+    h1_doc.add_argument('--root', type=Path, default=Path.cwd())
+    h1_doc.add_argument('--intent', type=Path, required=True, help='IntentSpec JSON (prism.intent-spec/v1)')
+    h1_doc.add_argument('--ralplan', type=Path, required=True, help='Ralplan record JSON (prism.ralplan/v1)')
+    h1_doc.add_argument('--models', type=Path, help='optional prism.json or models JSON')
+    h1_doc.add_argument('--prior-guards', type=Path, help='optional prior Epoch macro_compiled_guards.json')
+    h1_doc.add_argument('--bayesian-priors', type=Path, help='optional prior Epoch bayesian_priors.json')
+    h1_doc.add_argument('--visuals-dir', type=Path, help='optional directory of custom SVG diagrams')
+    h1_doc.add_argument('--revision', help='Git commit SHA (default: HEAD)')
+    h1_doc.add_argument('--max-ambiguity-permille', type=int, default=150)
+    h1_doc.add_argument('--min-reserve-permille', type=int, default=150)
+    h1_doc.add_argument('--output', type=Path, help='external output directory for HG1 PDR dossier bundle')
+    h1_doc.add_argument('--json', action='store_true')
+    h1_doc.set_defaults(handler=_hg1_dossier)
+    cg_cmd = commands.add_parser(
+        'compile-graph',
+        help='statically compile chip DAG + plan into transitive write_scope overlays, blast radius, and critical path',
+    )
+    cg_cmd.add_argument('--root', type=Path, default=Path.cwd())
+    cg_cmd.add_argument('--revision', help='optional Git commit SHA (defaults to working tree or HEAD)')
+    cg_cmd.add_argument('--json', action='store_true')
+    cg_cmd.set_defaults(handler=_compile_graph)
+    from prism_core.schemas import SCHEMA_NAMES
+    sc_cmd = commands.add_parser(
+        'schema',
+        help='export canonical JSON Schemas or run two-stage structured output validation for subagents',
+    )
+    sc_mode = sc_cmd.add_mutually_exclusive_group(required=True)
+    sc_mode.add_argument('--list', action='store_true', help='list all canonical PRISM structured output schemas')
+    sc_mode.add_argument('--name', choices=SCHEMA_NAMES, help='export JSON Schema for --output-schema / submit_result')
+    sc_mode.add_argument('--validate', choices=SCHEMA_NAMES, help='validate subagent JSON output (exits 1 with repair prompt on error)')
+    sc_cmd.add_argument('--root', type=Path, help='optional chip root to bind plan.json enums and cross-vendor models')
+    sc_cmd.add_argument('--work', help='optional Work ID to bind write_scope file enum on work_design_patch')
+    sc_cmd.add_argument('--donors', help='optional comma-separated eligible Meso donor Work IDs')
+    sc_cmd.add_argument('--input', default='-', help='JSON payload path or - for stdin (used with --validate)')
+    sc_cmd.add_argument('--json', action='store_true')
+    sc_cmd.set_defaults(handler=_schema_cmd)
     args = parser.parse_args(argv)
     try:
         return args.handler(args)

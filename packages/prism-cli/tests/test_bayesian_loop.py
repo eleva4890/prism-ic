@@ -287,7 +287,8 @@ class BayesianLoopRegretTests(unittest.TestCase):
             (chip / 'governance/budget.yaml').write_text(
                 'epoch: 1\ntotal: {area_um2: 50000}\n'
                 'allocations:\n  W_analog: {area_um2: 20000}\n  W_digital: {area_um2: 30000}\n'
-                'estimates:\n  W_analog: {area_um2: 18000}\n  W_digital: {area_um2: 10000}\n',
+                'estimates:\n  W_analog: {area_um2: 18000}\n  W_digital: {area_um2: 10000}\n'
+                'eco:\n  allowed_pairs:\n    - [W_analog, W_digital]\n',
                 encoding='utf-8',
             )
             plan = {

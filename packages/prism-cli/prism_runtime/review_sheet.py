@@ -13,6 +13,7 @@ import re
 
 from prism_core.evidence_graph import (
     compile_evidence_graph,
+    compile_hg1_evidence_graph,
     project_view,
     verify_graph,
     verify_lossless_risk,
@@ -34,9 +35,12 @@ __all__ = [
     'PLOT_CATALOG',
     'PLOT_PLAN_SCHEMA',
     'compile_evidence_graph',
+    'compile_hg1_evidence_graph',
     'compile_review_html',
+    'evaluate_hg1_ssot',
     'evaluate_signoff_ssot',
     'format_physical_margin',
+    'hg1_pdr_review_md',
     'hg1_review_md',
     'hg2_review_md',
     'normalize_xschem_render',
@@ -172,11 +176,15 @@ def render_budget_breakdown_svg(rows: list[dict], *, title: str = '電力・面�
 
 
 def render_dag_topology_svg(work_nodes: list[str], integration_label: str = 'Top 統合', *,
+                            work_waves: list[list[str]] | None = None,
                             title: str = 'チップ別 Atomic Gate DAG と担当体制') -> str:
-    """Deterministic SVG DAG topology diagram."""
-    works = work_nodes or ['W_main']
-    w = 720
-    h = max(170, 76 + len(works) * 56)
+    """Deterministic SVG DAG topology diagram supporting multi-wave Work dependencies."""
+    waves = [w for w in (work_waves or []) if w] or [work_nodes or ['W_main']]
+    max_wave_len = max(len(wv) for wv in waves)
+    n_waves = len(waves)
+    extra_w = max(0, n_waves - 1) * 144
+    w = 720 + extra_w
+    h = max(170, 76 + max_wave_len * 56)
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" role="img" aria-label="{_esc(title)}">',
         '<defs><marker id="dag-arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
@@ -200,22 +208,40 @@ def render_dag_topology_svg(work_nodes: list[str], integration_label: str = 'Top
     box(16, mid_y - 23, 92, 46, 'G1', 'Skeleton', '#2dd4bf')
     box(134, mid_y - 23, 88, 46, 'GATE', 'HG1 Freeze', '#f59e0b')
     edge(108, mid_y, 134, mid_y)
-    start_y = mid_y - (len(works) * 54 - 8) / 2
-    for i, work in enumerate(works):
-        wy = start_y + i * 54
-        box(252, wy, 118, 44, 'WORK', work, '#38bdf8')
-        edge(222, mid_y, 252, wy + 22, dashed=True)
-        edge(370, wy + 22, 404, mid_y - 28)
-        edge(370, wy + 22, 404, mid_y + 28)
-    box(404, mid_y - 50, 114, 44, 'CHECK', 'Budget Audit', '#2dd4bf')
-    box(404, mid_y + 6, 114, 44, 'INTEG', integration_label[:14], '#818cf8')
-    edge(518, mid_y - 28, 548, mid_y)
-    edge(518, mid_y + 28, 548, mid_y)
-    box(548, mid_y - 23, 72, 46, 'GATE', 'HG2', '#f59e0b')
-    edge(620, mid_y, 644, mid_y - 22, dashed=True)
-    edge(620, mid_y, 644, mid_y + 22, dashed=True)
-    box(644, mid_y - 44, 62, 38, 'SHIP', 'Tapeout', '#f87171')
-    box(644, mid_y + 6, 62, 38, 'EDV', 'Next', '#7dd3fc')
+
+    chk_x = 404 + extra_w
+    prev_centers: list[tuple[float, float]] = []
+    for w_idx, wave in enumerate(waves):
+        wx = 252 + w_idx * 144
+        start_y = mid_y - (len(wave) * 54 - 8) / 2
+        cur_centers: list[tuple[float, float]] = []
+        kind_lbl = 'WORK' if n_waves == 1 else f'WAVE {w_idx + 1}'
+        for i, work in enumerate(wave):
+            wy = start_y + i * 54
+            cy = wy + 22
+            box(wx, wy, 118, 44, kind_lbl, work, '#38bdf8')
+            if w_idx == 0:
+                edge(222, mid_y, wx, cy, dashed=True)
+            else:
+                for px, py in prev_centers:
+                    edge(px, py, wx, cy)
+            if w_idx == n_waves - 1:
+                edge(wx + 118, cy, chk_x, mid_y - 28)
+                edge(wx + 118, cy, chk_x, mid_y + 28)
+            cur_centers.append((wx + 118, cy))
+        prev_centers = cur_centers
+
+    box(chk_x, mid_y - 50, 114, 44, 'CHECK', 'Budget Audit', '#2dd4bf')
+    box(chk_x, mid_y + 6, 114, 44, 'INTEG', integration_label[:14], '#818cf8')
+    hg2_x = 548 + extra_w
+    ship_x = 644 + extra_w
+    edge(chk_x + 114, mid_y - 28, hg2_x, mid_y)
+    edge(chk_x + 114, mid_y + 28, hg2_x, mid_y)
+    box(hg2_x, mid_y - 23, 72, 46, 'GATE', 'HG2', '#f59e0b')
+    edge(hg2_x + 72, mid_y, ship_x, mid_y - 22, dashed=True)
+    edge(hg2_x + 72, mid_y, ship_x, mid_y + 22, dashed=True)
+    box(ship_x, mid_y - 44, 62, 38, 'SHIP', 'Tapeout', '#f87171')
+    box(ship_x, mid_y + 6, 62, 38, 'EDV', 'Next', '#7dd3fc')
     parts.append('</svg>')
     return ''.join(parts)
 
@@ -500,9 +526,486 @@ def hg1_review_md(
     return '\n'.join(lines)
 
 
+def evaluate_hg1_ssot(
+    *,
+    intent_spec: dict,
+    ralplan: dict,
+    plan: dict | None = None,
+    budget: dict | None = None,
+    models: dict | None = None,
+    expected_snapshot_sha256: str | None = None,
+    prior_guards: dict | None = None,
+    bayesian_priors: dict | None = None,
+    compiled_graph: dict | None = None,
+    collapse_ai_first: bool = True,
+    max_ambiguity_permille: int = 150,
+    min_reserve_permille: int = 150,
+) -> dict:
+    """Deterministic Single Source of Truth (SSOT) Evaluator for HG1 PDR Freeze & Exploration Authorization.
+
+    Compiles Evidence Graph G_HG1, enforces verify_graph(G_HG1), projects P_HG1 = T(G_HG1, 'hg1_pdr', H),
+    and guarantees Lossless Risk consistency across Decision Hero, Tables, Actions, and Manifest.
+    """
+    graph = compile_hg1_evidence_graph(
+        intent_spec=intent_spec,
+        ralplan=ralplan,
+        plan=plan,
+        budget=budget,
+        models=models,
+        expected_snapshot_sha256=expected_snapshot_sha256,
+        prior_guards=prior_guards,
+        bayesian_priors=bayesian_priors,
+        max_ambiguity_permille=max_ambiguity_permille,
+        min_reserve_permille=min_reserve_permille,
+    )
+    view = project_view(graph, 'hg1_pdr', collapse_ai_first=collapse_ai_first)
+    meta = graph['meta']
+    bud = view['budget']
+    falsify = view['falsify']
+    return {
+        'gate_stage': 'HG1',
+        'project': graph['project'],
+        'epoch': graph['epoch'],
+        'process_pdk': meta['process_pdk'],
+        'project_summary': meta['project_summary'],
+        'tradeoff_hierarchy': meta['tradeoff_hierarchy'],
+        'eco_context': meta.get('eco_context'),
+        'overall_status': view['overall_status'],
+        'freeze_allowed': view['freeze_allowed'],
+        'tapeout_allowed': False,
+        'headline_reason': view['headline_reason'],
+        'hard_blockers': falsify['hard_blockers'],
+        'pending_checks': falsify['pending_checks'],
+        'waivable_risks': falsify['waivable_risks'],
+        'advisories': falsify['advisories'],
+        'assumptions': falsify['assumptions'],
+        'pre_mortem': falsify['pre_mortem'],
+        'near_cliff_top3': view['boundary_cliffs']['near_cliff_top3'],
+        'worst_metric': view['boundary_cliffs']['worst_metric'],
+        'bottlenecks': view['boundary_cliffs']['bottlenecks'],
+        'budget_envelope': view['boundary_cliffs']['budget_envelope'],
+        'min_axis_reserve_permille': meta['min_axis_reserve_permille'],
+        'interview_clarity_permille': meta['interview_clarity_permille'],
+        'ralplan_iterations': meta['ralplan_iterations'],
+        'alternatives': view['compare']['alternatives'],
+        'target_specs': view['match']['target_specs'],
+        'coverage': view['match']['coverage'],
+        'plot_plan': view['match']['plot_plan'],
+        'skeleton_checks': view['trace']['skeleton_checks'],
+        'meso_slack_plan': view['trace']['meso_slack_plan'],
+        'reviewer_model': meta['reviewer_model'],
+        'reviewer_verdict': meta['reviewer_verdict'],
+        'reviewer_p0_count': meta['reviewer_p0_count'],
+        'ai_commentary': view['ai_commentary'],
+        'loop_posterior': view['loop_posterior'],
+        'budget': {
+            'hard_cap_usd_cents': bud['hard_cap_usd_cents'],
+            'remaining_usd_cents': bud['remaining_usd_cents'],
+            'remaining_pct': bud['remaining_pct'],
+            'remaining_cpu_h': round(bud['remaining_cpu_minutes'] / 60.0, 2),
+            'attempts_used': bud['attempts_used'],
+            'attempts_max': bud['attempts_max'],
+            'attempts_exhausted': bud['attempts_exhausted'],
+            'deadline': bud['deadline'],
+            'warn_pct': bud.get('warn_pct', 80),
+            'stop_pct': bud.get('stop_pct', 100),
+            'reserve_pct': bud.get('reserve_pct', 15),
+            'stagnation_limit': bud.get('stagnation_limit', 3),
+            'physical_impossibility_pct': bud.get('physical_impossibility_pct', 30),
+        },
+        'allowed_actions': view['allowed_actions'],
+        'intent_sha256': meta['intent_sha256'],
+        'ralplan_sha256': meta['ralplan_sha256'],
+        'compiled_graph': compiled_graph,
+        'evidence_graph': graph,
+        'cognitive_view': view,
+    }
+
+
+def hg1_pdr_review_md(
+    ssot: dict,
+    *,
+    manifest_link: str = './hg1_manifest.json',
+) -> str:
+    """Render P_HG1 = T(G_HG1, 'hg1_pdr', H) Mixed-Signal PDR Review Sheet (zero internal jargon, zero raw SHA-256)."""
+    ep = int(ssot['epoch'])
+    eco = ssot.get('eco_context')
+    baseline_lbl = f'Rev. {ep} (Initial Kickoff)' if not eco else f'Rev. {ep} (ECO Re-Freeze)'
+    bud = ssot['budget']
+    min_res_pct = ssot['min_axis_reserve_permille'] / 10.0
+
+    status_banner = {
+        'EXPLORATION_BLOCKED': f'🔴 **EXPLORATION BLOCKED**（{ssot["headline_reason"]}）',
+        'READY_WITH_ASSUMPTIONS': f'🟡 **READY WITH BOUNDARY ASSUMPTIONS**（{ssot["headline_reason"]}）',
+        'READY_TO_FREEZE': f'🟢 **READY TO FREEZE & LAUNCH**（{ssot["headline_reason"]}）',
+    }[ssot['overall_status']]
+
+    pre_ok = len(ssot['hard_blockers']) == 0 and len(ssot['pending_checks']) == 0
+    pre_badge = (
+        '🟢 **PASS**（物理成立性・EDA フロー貫通・テストベンチ書込保護ロック確認済）'
+        if pre_ok
+        else f'🔴 **BLOCKED**（Hard Blocker: `{len(ssot["hard_blockers"])} 件` ／ Pending Check: `{len(ssot["pending_checks"])} 件`）'
+    )
+    rev_badge = (
+        '🟢 **PASS**（致命的抜け穴 P0: `0 件`）'
+        if ssot['reviewer_verdict'] != 'BLOCK' and ssot['reviewer_p0_count'] == 0
+        else f'🔴 **BLOCK**（指摘 P0: `{ssot["reviewer_p0_count"]} 件`）'
+    )
+
+    lines = [
+        f'# [HG1] Architecture & Spec Freeze Review: {ssot["project"]}',
+        '',
+        '> **本レビューの決裁論点（Exploration Authorization）**: この目標仕様（Hard Spec）・検証計画（テストベンチ／網羅条件）・予算枠（物理余白＋計算コスト上限）を凍結し、AI エージェント群に高コストな自律実装・最適化ループを回させてよいか？',
+        '',
+        f'* **Overall Gate Verdict**: {status_banner}',
+        f'* **Baseline**: `{baseline_lbl}`　｜　**Target Process / Shuttle**: `{ssot["process_pdk"]}`',
+        f'* **Automated Pre-Freeze Readiness**: {pre_badge}',
+        f'* **Independent Cross-Vendor Peer Review (`{ssot["reviewer_model"]}`)**: {rev_badge}',
+        f'* **Machine Manifest**: [`hg1_manifest.json`]({manifest_link})',
+        '',
+    ]
+
+    if eco:
+        stale_txt = ', '.join(f'`{w}`' for w in (eco.get('stale_works') or [])) or '全ブロック'
+        reuse_txt = ', '.join(f'`{w}`' for w in (eco.get('reused_works') or [])) or 'なし'
+        chg_txt = ' ／ '.join(eco.get('spec_changes') or [])
+        lines.extend([
+            f'> **🔄 【ECO Revision Summary：Rev. {eco["previous_epoch"]} からの仕様・計画変更点】**',
+            f'> * **ECO 事由**: {eco["trigger_reason"]}',
+            f'> * **変更内容**: {chg_txt}',
+            f'> * **再設計・再検証範囲**: {stale_txt}（変更なし・再利用ブロック: {reuse_txt}）',
+            '',
+        ])
+
+    lines.extend([
+        '---',
+        '',
+        '## 0. Authorization Summary & Feasibility Cliffs（着工判定サマリ・物理律速境界）',
+        '',
+        '| 項目 | 判定 / 設定値 | 判断上の意味 |',
+        '|---|---|---|',
+        f'| **着工・凍結ステータス** | `{ssot["overall_status"]}` | {_cell_safe(ssot["headline_reason"])} |',
+        f'| **Hard Blocker（免除不可）** | **`{len(ssot["hard_blockers"])} 件`** | 物理不成立・予備枠不足・テスト保護失敗・独立監査差し戻し |',
+        f'| **Pending Readiness Check（免除不可）** | **`{len(ssot["pending_checks"])} 件`** | ツール未貫通・抜け穴対策未バインド・仕様曖昧度残存 |',
+        f'| **Accepted Boundary / Exclusion** | **`{len(ssot["waivable_risks"])} 件`** | 着工時に人間が明示受容するモデル化境界・対象外条件 |',
+        f'| **物理バジェット最小予備余白** | **`{min_res_pct:.1f}%`** | 基準 `>= 15.0%`（配線寄生・レイアウト膨張に対する安全余白） |',
+        f'| **投入許可する最大探索予算** | LLM **`{_usd(bud["hard_cap_usd_cents"])}`** · **`{bud["remaining_cpu_h"]:.1f} CPU-h`** | 消化 `{bud["warn_pct"]}%` 警告 ／ `{bud["stop_pct"]}%` 自動強制停止 |',
+        f'| **Approve Spec Freeze 可否** | **{"🟢 選択可能" if ssot["freeze_allowed"] else "🔴 選択不可（Unavailable）"}** | {_cell_safe(ssot["allowed_actions"]["APPROVE_SPEC_FREEZE"]["reason"])} |',
+        '',
+    ])
+
+    if ssot['hard_blockers'] or ssot['pending_checks']:
+        lines.extend([
+            '### 着工前に解消が必須の Blocker / Pending Check（免除不可）',
+            '| Class | ID | Category | 内容 | 解決条件 |',
+            '|---|---|---|---|---|',
+        ])
+        for b in ssot['hard_blockers']:
+            lines.append(
+                f'| 🔴 **Hard Blocker** | `{b["id"]}` | {_cell_safe(b["category"])} | {_cell_safe(b["summary"])} | {_cell_safe(b["resolution"])} |'
+            )
+        for p in ssot['pending_checks']:
+            lines.append(
+                f'| 🟠 **Pending Check** | `{p["id"]}` | {_cell_safe(p["category"])} | {_cell_safe(p["summary"])} | {_cell_safe(p["resolution"])} |'
+            )
+        lines.append('')
+
+    cliffs = ssot.get('near_cliff_top3') or []
+    if cliffs:
+        lines.extend([
+            '### Feasibility Near-Cliff Top 3（事前物理試算で最も余裕が厳しい律速上位 3 項目）',
+            '| Rank | Block | Parameter | Feasibility Worst | Hard Spec | Predicted Margin | Worst Condition |',
+            '|---|---|---|---|---|---|---|',
+        ])
+        for rnk, cl in enumerate(cliffs, 1):
+            u = (' ' + cl['unit']) if cl['unit'] else ''
+            op = '>=' if cl['direction'] == 'min' else '<='
+            icon = '🔴' if cl['tone'] == 'fail' else ('🟡' if cl['tone'] == 'warn' else '🟢')
+            lines.append(
+                f'| **#{rnk}** | {_cell_safe(cl["block"])} | {_cell_safe(cl["name"])} | **`{cl["measured_str"]}{u}`** '
+                f'| `{op} {cl["limit_str"]}{u}` | {icon} `{_cell_safe(cl["margin_text"])}` | {_cell_safe(cl["corner"])} |'
+            )
+        lines.append('')
+
+    if ssot.get('bottlenecks'):
+        lines.append('* **支配的物理ボトルネック（Pre-Study Bottleneck Ranking）**:')
+        for bn in ssot['bottlenecks']:
+            lines.append(f'  * {bn}')
+        lines.append('')
+
+    th = ssot['tradeoff_hierarchy']
+    lines.extend([
+        '---',
+        '',
+        '## 1. System Architecture, Physical Budgets & Ruled-Out Alternatives（構成・バジェット・方式比較）',
+        f'* **設計対象概要**: {ssot["project_summary"]}',
+        f'* **最優先で死守する制約（Non-Negotiable）**: {" ／ ".join(th.get("non_negotiable") or ["—"])}',
+        f'* **許容・割り切るトレードオフ**: {" ／ ".join(th.get("acceptable_compromises") or ["—"])}',
+        f'* **本レビューで凍結する境界（What / Boundary）**: {" ／ ".join(th.get("frozen_at_hg1") or ["—"])}',
+        f'* **実装フェーズへ委任する範囲（How / Implementation）**: {" ／ ".join(th.get("delegated_to_ai") or ["—"])}',
+        '',
+        '![Top-Level Block Diagram & Boundary Constraints](./visuals/hg1_block_diagram.svg)',
+        '*▲ 確認点：外部ピン・電源ドメイン分離・アナログ／デジタル境界に無理がないか*',
+        '',
+        '![Physical Power & Area Budget Allocation](./visuals/hg1_budget_breakdown.svg)',
+        '*▲ 確認点：各軸の割当合計がチップ上限に対し最低 15〜20% の予備余白を残しているか*',
+        '',
+    ])
+
+    alts = ssot.get('alternatives') or []
+    if alts:
+        lines.extend([
+            '### 1.1 Architecture Trade-off Comparison（採用方式 vs 事前検討で棄却した代替方式）',
+            '| Option | Architecture / Topology | Design Flow Split | Feasibility Key Metrics | Status | 採否の物理的根拠 |',
+            '|---|---|---|---|---|---|',
+        ])
+        for alt in alts:
+            st_icon = '🟢 **SELECTED**' if alt['status'] == 'SELECTED' else '⚪ RULED OUT'
+            lines.append(
+                f'| **`{_cell_safe(alt["option_id"])}`** | {_cell_safe(alt["title"])} | {_cell_safe(alt["dag_wave_summary"])} '
+                f'| `{_cell_safe(alt["key_metrics"])}` | {st_icon} | {_cell_safe(alt["verdict_reason"])} |'
+            )
+        lines.append('')
+
+    lines.extend([
+        '---',
+        '',
+        '## 2. Target Specification, Coverage Plan & Testbench Defenses（凍結仕様・検証網羅計画・抜け穴ロック）',
+        '本レビュー承認後、以下の **Hard Spec**・**検証スイープ網羅条件**・**必須提出グラフ定義** は暗号凍結され、実装担当 AI からは編集不可となります。**「このテストに通ったチップなら本当に欲しいものと言えるか？」** を確認してください。',
+        '',
+        '### 2.1 Target Specification Matrix（Hard Spec vs Optimization Target）',
+        '| Block | Parameter | Tier | Hard Spec / Limit | Opt. Target | Verification Conditions (PVT / Load / MC) |',
+        '|---|---|---|---|---|---|',
+    ])
+    for sp in ssot['target_specs']:
+        u = (' ' + sp['unit']) if sp['unit'] else ''
+        op = '>=' if sp['direction'] == 'min' else '<='
+        tier_lbl = '**Hard**' if sp['tier'] == 'hard' else 'Target'
+        hard_col = f'`{op} {sp["limit_text"]}{u}`' if sp['tier'] == 'hard' else '—'
+        tgt_col = f'`{sp["target_text"]}{u}`' if sp['target_text'] != '—' else '—'
+        lines.append(
+            f'| **{_cell_safe(sp["block"])}** | {_cell_safe(sp["parameter"])} | {tier_lbl} | {hard_col} | {tgt_col} | {_cell_safe(sp["conditions"])} |'
+        )
+
+    if ssot['coverage']:
+        lines.extend([
+            '',
+            '### 2.2 Planned Verification Coverage Matrix（凍結する検証スイープ・サンプル数と同一回路拘束）',
+            '| Verification Suite | Target Scope | Planned Sweeps / Samples | Single-DUT Identity Lock | Note / Worst-Case Focus |',
+            '|---|---|---|---|---|',
+        ])
+        for cv in ssot['coverage']:
+            dut_lbl = '🟢 **強制（全ベンチ同一ネットリスト必須）**' if cv.get('require_dut_sha256') else '個別チェック'
+            lines.append(
+                f'| **{_cell_safe(cv["test"])}** | `{_cell_safe(cv["work"])}` | **`{cv["planned"]}`** | {dut_lbl} | {_cell_safe(cv["note"] or "—")} |'
+            )
+
+    if ssot['plot_plan']:
+        lines.extend([
+            '',
+            '### 2.3 Required Signoff Plots Freeze（HG2 テープアウト判定での必須提出グラフ定義）',
+            '| Plot ID | Characteristic Plot | X / Y Axis | Planned Curves | Mandatory Spec Boundary Overlay |',
+            '|---|---|---|---|---|',
+        ])
+        for pl in ssot['plot_plan']:
+            lines.append(
+                f'| `{_cell_safe(pl["plot_id"])}` | **{_cell_safe(pl["title"])}** | `{_cell_safe(pl["x_axis"])}` / `{_cell_safe(pl["y_axis"])}` '
+                f'| `{pl["sweeps_planned"]} curves` | {_cell_safe(pl["spec_limit_overlay"])} |'
+            )
+
+    if ssot['pre_mortem']:
+        cat_map = {
+            'physics_cliff': '物理・寄生崖',
+            'reward_hacking': 'テスト抜け穴（AI 報酬ハッキング）',
+            'integration_drift': 'ブロック統合不整合',
+        }
+        lines.extend([
+            '',
+            '### 2.4 Anti-Loophole Testbench Defenses（想定される失敗・抜け穴とテストベンチ機械ロック対応表）',
+            '口頭の注意書きによる対策は禁止されています。全シナリオが凍結テストベンチ内の実行可能チェックへ束縛されていることを機械検証しています。',
+            '',
+            '| ID | Risk Type | 想定される物理崖 / テスト抜け穴シナリオ | テストベンチ側の防御設計 | Mechanical Lock |',
+            '|---|---|---|---|---|',
+        ])
+        for pm in ssot['pre_mortem']:
+            lock_badge = f'🟢 **LOCKED** (`{pm["binding_target"]}`)' if pm['bound'] else f'🟠 **UNBOUND** (`{pm["binding_target"]}`)'
+            guard_tag = f' *(前 Rev 昇格: `{pm["promoted_from_guard_id"]}`)*' if pm.get('promoted_from_guard_id') else ''
+            lines.append(
+                f'| **`{_cell_safe(pm["id"])}`** | {_cell_safe(cat_map.get(pm["category"], pm["category"]))} '
+                f'| {_cell_safe(pm["scenario"])}{guard_tag} | {_cell_safe(pm["mitigation_summary"])} | {lock_badge} |'
+            )
+
+    lines.extend([
+        '',
+        '---',
+        '',
+        '## 3. Design Flow, EDA/PDK Readiness & Protection Check（設計フロー・ツール貫通・保護ロック証明）',
+        '',
+        '![Block-Level Parallel Design Flow & Independent Review Structure](./visuals/hg1_dag_topology.svg)',
+        '*▲ 確認点：並列設計ステージの構成、物理バジェット検査、および設計担当と異なる AI モデルベンダーによる独立監査配置を確認*',
+        '',
+    ])
+    cg = ssot.get('compiled_graph')
+    if isinstance(cg, dict) and cg.get('critical_path_works'):
+        cp_chain = ' → '.join(f'`{w}`' for w in cg['critical_path_works'])
+        lines.extend([
+            f'* **コンパイル済並列実行フロー（Dependency-Frontier Graph）**: クリティカルパス {cp_chain} ／ '
+            f'最大並列度 **`{cg.get("max_parallelism", 1)} 並列`** ／ '
+            f'ブロック間書込境界の非重複検証 **`VERIFIED`（保護対象 `{cg.get("total_protected_scope_files", 0)}` ファイル）**',
+            '',
+        ])
+    lines.extend([
+        '### 3.1 EDA Flow, PDK Plumbing & Testbench Protection Proof（着工前実機確認）',
+        '| Readiness Verification Item | Status | 実機確認結果 |',
+        '|---|---|---|',
+    ])
+    for sk in ssot['skeleton_checks']:
+        s_icon = '🟢 **PASS**' if sk['status'] == 'PASS' else '🔴 **FAIL**'
+        lines.append(f'| **{_cell_safe(sk["check"])}** | {s_icon} | {_cell_safe(sk["detail"])} |')
+
+    if ssot.get('meso_slack_plan'):
+        lines.extend([
+            '',
+            '### 3.2 Pre-Authorized Block Budget Rebalance Pairs（総枠死守のブロック間余剰融通ペア）',
+            '| Pair | Rebalanceable Axes | 事前許可する理由（総上限・予備枠は不変） |',
+            '|---|---|---|',
+        ])
+        for mp in ssot['meso_slack_plan']:
+            p_str = f'`{mp["pair"][0]}` ↔ `{mp["pair"][1]}`'
+            ax_str = ', '.join(f'`{a}`' for a in mp['axes'])
+            lines.append(f'| {p_str} | {ax_str} | {_cell_safe(mp["rationale"])} |')
+
+    lines.extend([
+        '',
+        '---',
+        '',
+        '## 4. Boundaries, Budget Brakes & Independent Commentary（境界前提・予算ブレーキ・独立所見）',
+        '',
+        '### 4.1 Accepted Modeling Boundaries & Exclusions（着工時に明示受容する前提・対象外条件）',
+    ])
+    if ssot['waivable_risks']:
+        lines.extend([
+            '| ID | Scope | 前提・検証対象外条件の内容 | 影響・扱い | Design Authority 確認 |',
+            '|---|---|---|---|---|',
+        ])
+        for w in ssot['waivable_risks']:
+            lines.append(
+                f'| **`{_cell_safe(w["id"])}`** | `{_cell_safe(w["category"])}` | {_cell_safe(w["summary"])} | {_cell_safe(w["impact"])} | `[ ] ACCEPT` / `[ ] REJECT` |'
+            )
+        lines.append('')
+    else:
+        lines.extend(['* 🟢 特段の検証除外前提はありません（全仕様項目を凍結テストベンチで評価）。', ''])
+
+    lines.extend([
+        '### 4.2 Exploration Resource Cap & Automatic Stop / Escalation Rules（予算上限と自動停止ブレーキ）',
+        f'* **総探索予算ハードキャップ**: LLM **`{_usd(bud["hard_cap_usd_cents"])}`** ／ 計算資源 **`{bud["remaining_cpu_h"]:.1f} CPU-h`**（うち `{bud["reserve_pct"]}%` は診断・仕様見直し予備枠）',
+        '* **自動停止して人間へエスカレーションする条件**:',
+        f'  1. 予算消化率が **`{bud["warn_pct"]}%`** 到達でアラート通知、**`{bud["stop_pct"]}%`** 到達で自律ループを強制停止',
+        f'  2. 同一ブロックで **`{bud["stagnation_limit"]} 回連続`** 仕様違反量が改善しない（局所解停滞）場合',
+        f'  3. レイアウト寄生抽出（Post-PEX）後に Hard Spec から **`{bud["physical_impossibility_pct"]}%` 以上** 乖離した場合',
+        '  4. 期待情報価値（追加試行による欠陥リスク低減額）が試行コストを下回った場合',
+        '',
+    ])
+
+    if ssot['advisories']:
+        lines.append('### 4.3 Peer Review Advisory Notes（探索フェーズへの参考留意事項）')
+        for adv in ssot['advisories']:
+            lines.append(f'* **`{adv["id"]}`**: {adv["summary"]}')
+        lines.append('')
+
+    ai_comm = ssot.get('ai_commentary') or {}
+    ai_tag = 'COLLAPSED' if ai_comm.get('collapse_by_default', True) else 'OPEN'
+    lines.extend([
+        '### 4.4 AI Design Rationale & Cross-Vendor Peer Review Commentary（`origin: ai_unverified` — 物理根拠の確認後に参照）',
+        f'<!-- AI_COMMENTARY_START:{ai_tag} -->',
+        '> ⚠️ **Cognitive Independence Guard (`origin: ai_unverified`)**: AI の設計説明・監査コメントは機械的証拠ではありません。上のブロック図・バジェット余白・採点ロック表からご自身の判断を形成した後に参照してください。',
+        '',
+    ])
+    for item in ai_comm.get('items') or []:
+        m_lbl = f' (`{item["model"]}`)' if item.get('model') else ''
+        lines.append(f'* **{_cell_safe(item["role"])}{m_lbl}**: {_cell_safe(item["summary"])}')
+    lines.extend([
+        '<!-- AI_COMMENTARY_END -->',
+        '',
+        '---',
+        '',
+        '## 5. Exploration Authorization Decision（着工・仕様凍結決裁）',
+        '',
+        '| 選択肢 | 決裁内容 | 許可する最大予算 | 実行可否・ステータス |',
+        '|---|---|---|---|',
+    ])
+    if ssot['freeze_allowed']:
+        lines.append(
+            f'| **A. Approve Spec Freeze & Launch** | 本仕様・検証計画・予算枠を暗号凍結し、AI 自律設計を開始 | 最大 `{_usd(bud["hard_cap_usd_cents"])}` / `{bud["remaining_cpu_h"]:.1f} CPU-h` | 🟢 **選択可能（推奨）** |'
+        )
+    else:
+        lines.append(
+            f'| ~~**A. Approve Spec Freeze & Launch**~~ | 選択不可（{_cell_safe(ssot["headline_reason"])}） | — | 🔴 **UNAVAILABLE** |'
+        )
+    rej_act = ssot['allowed_actions']['REJECT_TO_RALPLAN']
+    reop_act = ssot['allowed_actions']['REOPEN_INTERVIEW']
+    lines.extend([
+        f'| **B. Reject — Revise Plan & Verification** | ブロック分割・テストベンチ抜け穴ロック・バジェット配分を修正して再審査 | `$0`（着工保留） | {"🟢 **推奨**" if rej_act.get("recommended") else "選択可能"} |',
+        f'| **C. Reopen — Renegotiate Target Spec** | 要求仕様（面積枠・電力枠・Hard Spec）のトレードオフを再設定 | `$0`（着工保留） | {"🟢 **推奨**" if reop_act.get("recommended") else "選択可能"} |',
+        '| **D. Abort Project** | プロジェクトを中止する | `$0` | 選択可能 |',
+        '',
+    ])
+    if ssot['freeze_allowed']:
+        lines.append('* [ ] **🟢 A. APPROVE SPEC FREEZE & LAUNCH EXPLORATION** — 本仕様・検証計画・境界前提・予算上限を凍結し、詳細設計を開始する')
+    else:
+        lines.append(f'* ⛔ **A. APPROVE SPEC FREEZE（UNAVAILABLE）** — {ssot["headline_reason"]} のため承認ブロック中')
+    lines.extend([
+        '* [ ] **🟡 B. REJECT — Revise Architecture / Verification Plan**（条件付き承認は不可：修正後に再提出）',
+        '* [ ] **🟠 C. REOPEN — Adjust Target Specification & Trade-offs**',
+        '* [ ] **⚫ D. ABORT PROJECT**',
+        '',
+        '> **Review Comments / Action Items**: （差し戻し・仕様再設定時のみ記入）',
+        '',
+        '*Design Authority Sign-off (Name / YubiKey / Date)*: `____________________`',
+        '',
+    ])
+    return '\n'.join(lines)
+
+
 def _cell_safe(text: object) -> str:
     """Escape raw pipes so a Markdown table cell can never split columns."""
     return str(text).replace('|', r'\|').replace('\n', ' ')
+
+
+def _scorecard_from_must_checks(must_checks: list[dict]) -> list[dict]:
+    """Deterministically parse Layer-0 must_checks into typed scorecard rows when explicit scorecard is omitted."""
+    rows: list[dict] = []
+    for chk in (must_checks or []):
+        lim_raw = str(chk.get('must_limit') or '').strip()
+        meas_raw = str(chk.get('worst_measured') or '').strip()
+        m_lim = re.match(r'^(>=|<=|>|<|==|=)?\s*([+-]?\d+(?:\.\d+)?)\s*(.*)$', lim_raw)
+        if not m_lim:
+            continue
+        op_str = m_lim.group(1) or '<='
+        direction = 'min' if op_str in ('>=', '>') else 'max'
+        lim_val = float(m_lim.group(2))
+        unit = m_lim.group(3).strip()
+        nums = [float(x) for x in re.findall(r'[+-]?\d+(?:\.\d+)?', meas_raw)]
+        if not nums:
+            continue
+        meas_val = min(nums) if direction == 'min' else max(nums)
+        if unit.lower() == 'db' and lim_val < 0 and meas_val < 0 and direction == 'max':
+            # Convert negative dB attenuation (e.g. <= -45 dB vs -66 dB) to positive magnitude (>= 45 dB vs 66 dB)
+            lim_val = abs(lim_val)
+            meas_val = abs(meas_val)
+            direction = 'min'
+        rows.append({
+            'block': str(chk.get('contract_id') or 'Top'),
+            'name': str(chk.get('metric') or chk.get('contract_id') or 'Must Check'),
+            'unit': unit,
+            'direction': direction,
+            'limit': lim_val,
+            'measured': meas_val,
+            'corner': str(chk.get('worst_corner') or 'All PVT'),
+            'spec_tier': 'hard',
+            'status': 'PASS' if chk.get('passed', True) else 'FAIL',
+        })
+    return rows
 
 
 def evaluate_signoff_ssot(
@@ -530,8 +1033,11 @@ def evaluate_signoff_ssot(
     and verifies Lossless Risk Invariant so no Blocker, Pending Check, Waiver, or Unverified
     Assumption can ever be omitted or contradicted across Banner, Tables, Actions, and Manifest.
     """
+    eff_scorecard = scorecard if scorecard is not None else _scorecard_from_must_checks(
+        (manifest.get('layer0_ci') or {}).get('must_checks') or []
+    )
     enriched_specs: list[dict] = []
-    for row in (scorecard or []):
+    for row in eff_scorecard:
         m_txt, tone = format_physical_margin(row)
         enriched_specs.append({**row, 'margin_text': m_txt, 'tone': tone})
 
@@ -586,6 +1092,7 @@ def evaluate_signoff_ssot(
             'deadline': bud['deadline'],
         },
         'allowed_actions': view['allowed_actions'],
+        'derived_scorecard': eff_scorecard,
         'evidence_graph': graph,
         'cognitive_view': view,
     }
@@ -1134,6 +1641,55 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[
 
 def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
     st = ssot['overall_status']
+    is_hg1 = (ssot.get('gate_stage') == 'HG1') or ('APPROVE_SPEC_FREEZE' in (ssot.get('allowed_actions') or {}))
+    if is_hg1:
+        cls = 'blocked' if st == 'EXPLORATION_BLOCKED' else ('waiver' if st == 'READY_WITH_ASSUMPTIONS' else 'ready')
+        badge_txt = st.replace('_', ' ')
+        proj = (manifest or {}).get('project') or ssot.get('project') or 'PRISM Spec Freeze Review'
+        ep = (manifest or {}).get('epoch') or ssot.get('epoch', 1)
+        pdk = (manifest or {}).get('process_pdk') or ssot.get('process_pdk') or ''
+        wm = ssot.get('worst_metric') or {
+            'label': 'Pre-Freeze Readiness',
+            'value': badge_txt,
+            'sub': ssot['headline_reason'],
+            'tone': 'bad' if cls == 'blocked' else 'ok',
+        }
+        bud = ssot['budget']
+        pnd_cnt = len(ssot['pending_checks'])
+        blk_cnt = len(ssot['hard_blockers'])
+        scope_val = 'Ready & Locked' if (blk_cnt == 0 and pnd_cnt == 0) else f'Blocked ({blk_cnt + pnd_cnt})'
+        scope_tone = 'ok' if (blk_cnt == 0 and pnd_cnt == 0) else ('bad' if blk_cnt > 0 else 'warn')
+        res_pct = ssot.get('min_axis_reserve_permille', 0) / 10.0
+        res_tone = 'ok' if res_pct >= 15.0 else 'bad'
+        cap_cents = bud.get('hard_cap_usd_cents', bud['remaining_usd_cents'])
+
+        chips = []
+        for key in ('APPROVE_SPEC_FREEZE', 'REJECT_TO_RALPLAN', 'REOPEN_INTERVIEW', 'ABORT_PROJECT'):
+            act = ssot['allowed_actions'][key]
+            if not act['available']:
+                chips.append(f'<span class="act-chip unavailable">⛔ {_esc(act["label"])} · Unavailable</span>')
+            elif act.get('recommended'):
+                chips.append(f'<span class="act-chip recommended">★ {_esc(act["label"])} · 推奨</span>')
+            else:
+                chips.append(f'<span class="act-chip available">✓ {_esc(act["label"])}</span>')
+
+        return (
+            f'<section class="decision-hero {cls}" aria-label="Deterministic Spec Freeze Authorization Banner">'
+            '<div class="hero-top">'
+            f'<div><div class="hero-kicker">HG1 · ARCHITECTURE &amp; SPEC FREEZE REVIEW · Rev. {ep} · {_esc(pdk)}</div>'
+            f'<div class="hero-title">{_esc(proj)}</div></div>'
+            f'<div class="hero-verdict {cls}"><strong>{_esc(badge_txt)}</strong><span>{_esc(ssot["headline_reason"])}</span></div>'
+            '</div>'
+            '<div class="kpi-grid">'
+            f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
+            f'<div class="kpi {scope_tone}"><small>Flow &amp; Testbench Locks</small><b>{_esc(scope_val)}</b><span>Hard Blocker: {blk_cnt} / Pending: {pnd_cnt}</span></div>'
+            f'<div class="kpi {res_tone}"><small>Physical Budget Reserve</small><b>{res_pct:.1f}%</b><span>Minimum 15.0% headroom rule</span></div>'
+            f'<div class="kpi ok"><small>Max Exploration Spend Cap</small><b>{_usd(cap_cents)}</b><span>{bud["remaining_cpu_h"]:.1f} CPU-h · Auto-stop @ {bud.get("stop_pct", 100)}%</span></div>'
+            '</div>'
+            f'<div class="hero-actions"><span class="act-lbl">Available Decisions:</span>{"".join(chips)}</div>'
+            '</section>'
+        )
+
     cls = 'blocked' if st == 'TAPEOUT_BLOCKED' else ('waiver' if st == 'READY_WITH_WAIVERS' else 'ready')
     badge_txt = st.replace('_', ' ')
     proj = (manifest or {}).get('project') or 'PRISM Signoff Review'
@@ -1203,9 +1759,9 @@ def compile_review_html(
         manifest_payload = dict(manifest)
         if ssot is not None:
             cv = ssot.get('cognitive_view') or {}
-            manifest_payload['ssot_evaluation'] = {
+            ssot_eval_summary = {
                 'overall_status': ssot['overall_status'],
-                'tapeout_allowed': ssot['tapeout_allowed'],
+                'tapeout_allowed': ssot.get('tapeout_allowed', False),
                 'evidence_graph_sha256': cv.get('graph_sha256'),
                 'dut_equivalence_ok': ssot.get('dut_equivalence_ok', True),
                 'hard_blocker_count': len(ssot['hard_blockers']),
@@ -1213,6 +1769,9 @@ def compile_review_html(
                 'waivable_risk_count': len(ssot['waivable_risks']),
                 'allowed_actions': {k: v['available'] for k, v in ssot['allowed_actions'].items()},
             }
+            if 'freeze_allowed' in ssot:
+                ssot_eval_summary['freeze_allowed'] = bool(ssot['freeze_allowed'])
+            manifest_payload['ssot_evaluation'] = ssot_eval_summary
         pretty = _esc(json.dumps(manifest_payload, ensure_ascii=False, indent=2))
         manifest_block = (
             '<details id="appendix-manifest" class="manifest-drawer">'
