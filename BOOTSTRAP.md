@@ -22,7 +22,7 @@ export PRISM_CI_SHA=2249f1055631df0e8b4d86ecfc9ba564fa63802f
 
 ## 1 Check Environment
 1. Check `uname -s` and `--version` for git, uv, python3, node, npm, pi. If any is missing, report only the missing names and stop.
-2. Linux / WSL2, Python 3.11+, uv >=0.10.12 <0.11, Node 22.19.0+, Pi 1.10.0 (verified on Ubuntu 24.04). Also check [pinned Node for Worker builds](docs/worker-isolation.md#personal-environment-setup).
+2. Linux / WSL2, Python 3.11+, uv >=0.10.12 <0.11, Node 22.19.0+, Pi 1.10.0 pinned (1.11.0 compatible; verified on Ubuntu 24.04). Also check [pinned Node for Worker builds](docs/worker-isolation.md#personal-environment-setup).
 3. `CHIP` must be an empty dedicated directory on a native Linux filesystem (no `/mnt/c`, symlinks, or existing Git repo).
 4. Stop if non-empty, `.git` exists, or purpose is unclear. Never clear it by deleting, moving, or resetting.
 5. Run all remaining steps in Bash outside the chip. Across shells, re-apply `set -euo pipefail`, pinned SHAs, and paths. Stop on any failure.
@@ -34,7 +34,7 @@ set -euo pipefail
 [[ $RUNBOOK_SHA =~ ^[0-9a-f]{40}$ && $CHIP = /* ]]
 TOOLS=$(mktemp -d "$HOME/prism-tools.XXXXXXXX")
 ENGINE="$TOOLS/engine"
-git clone --no-checkout https://github.com/eleva4890/prism.git "$ENGINE"
+git clone --no-checkout https://github.com/eleva4890/prism-ic.git "$ENGINE"
 GIT_GRAFT_FILE=/dev/null git -C "$ENGINE" --no-replace-objects merge-base --is-ancestor "$PRISM_ENGINE_SHA" "$PRISM_CI_SHA"
 GIT_GRAFT_FILE=/dev/null git -C "$ENGINE" --no-replace-objects merge-base --is-ancestor "$PRISM_CI_SHA" "$RUNBOOK_SHA"
 git -C "$ENGINE" --no-replace-objects checkout --detach "$PRISM_ENGINE_SHA"
@@ -86,7 +86,7 @@ test -z "$history$remotes"
 git -C "$CHIP" var GIT_AUTHOR_IDENT >/dev/null
 git -C "$CHIP" var GIT_COMMITTER_IDENT >/dev/null
 git -C "$CHIP" add --all
-if [[ $PRISM_MODE == undine ]]; then test "$(git -C "$CHIP" ls-files | wc -l)" -eq 26; else test "$(git -C "$CHIP" ls-files | wc -l)" -eq 23; fi
+if [[ $PRISM_MODE == undine ]]; then test "$(git -C "$CHIP" ls-files | wc -l)" -eq 27; else test "$(git -C "$CHIP" ls-files | wc -l)" -eq 24; fi
 git -C "$CHIP" diff --cached --check
 git -C "$CHIP" diff --exit-code --quiet
 "$PRISM_CLI" sync --check --root "$CHIP" --ci-sha "$PRISM_CI_SHA" --json

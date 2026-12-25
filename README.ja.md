@@ -187,4 +187,4 @@ Stage 0 と Stage 1 は設計題材、Phase 0 は初期の骨格審査を指す�
 | 新規 Mock | HG1 骨格審査と検査依頼、テストマージの照合 | 外部の宣言発行元が未接続。G1 は未凍結。Work、知見抽出（EDV）、HG2 は進めない |
 | 隔離した Mock 試験 | 試験用の宣言を使う Type A 並列探索、再測定、受領証更新、Level 1 ECO、HG2 資料 | 試験履歴を運用に持ち込まない。Type B 投機、本番 ECO、正式 HG2、Epoch 遷移・Champion 更新は未実装 |
 
-この表はソフトウェアの対応範囲を示す。特定のチップの状態は対象 SHA、測定原本、最新の CI と本人の台帳で確認する。新規導入には[非公開 Bootstrap](BOOTSTRAP.ja.md) の固定値を使う。過去の `prism-chip-template` は履歴参照に限る。
+この表はソフトウェアの対応範囲を示す。特定のチップの状態は対象 SHA、測定原本、最新の CI と本人の台帳で確認する。汎用 Mixed-Signal チップの新規開始は `eleva4890/prism-chip-template` を複製し、[エージェント起点の立ち上げガイド](docs/agent-onboarding.ja.md)（`clone → モデル選択 → sync → doctor → launch → Pre-HG1`）に従う。旧 Mock/Undine 固定版 Bootstrap は [BOOTSTRAP.ja.md](BOOTSTRAP.ja.md) を参照。

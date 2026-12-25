@@ -63,6 +63,7 @@ pi --offline --list-models
 `prism init` の前に、ホストエージェントは次の 3 点を 1 ターンで確認する：
 
 1. **モード**：
+   - `chip` — 汎用 Mixed-Signal チップテンプレート（`prism-chip-template` 派生。任意の `governance/`・`verify/` オラクル・`prism.json`）。
    - `mock` — 合成 2 セル／6 ノード（PDK 不要。Pi・ダッシュボード・予算／ECO の流れを最短で試せる）。
    - `undine` — 実 EDA 測定（`Stage 0` SKY130A 4-bit DAC または `Stage 1` SG13G2 温度センサー。`PRISM_UNDINE_ROOT`・`PRISM_PDK_ROOT`・`PRISM_SPEC` が必要）。
 2. **作成先ディレクトリ（`CHIP`）**：
@@ -87,9 +88,15 @@ pi --offline --list-models
 - OpenAI（`openai-codex/...:medium`）→ Anthropic または Google Reviewer
 - **1 社しか認証がない場合の Mock 例外**：OpenAI Codex のみで `mock` を試す場合は、既定構成（`openai-codex/gpt-6.2-sol:medium` ＋ Reviewer `openai-codex/gpt-6.3-astra:high`）が `vendors: WARN` 付きで許可される。
 
-## Step 3: 雛形生成・厳格診断・ダッシュボード起動
+## Step 3: 同期・厳格診断・ダッシュボード起動
 
-[Bootstrap](../BOOTSTRAP.ja.md) の §2〜6 に従って隔離環境へ固定エンジンを導入し、`prism init` → `prism sync --check` → `prism doctor --strict` → 初回コミット（`bootstrap/prism-v031`）を完了する。
+**推奨の汎用テンプレート経路（`prism-chip-template`、`mode: "chip"`）**：
+1. `https://github.com/eleva4890/prism-chip-template.git` を `$CHIP` に clone する。
+2. `prism.json` に `pi --offline --list-models` から選んだ異ベンダー `models` と、40 桁固定の `PRISM_CI_SHA` を記入する。
+3. `"$PRISM_CLI" sync --root "$CHIP"` を実行し、`.pi/pi-extensible-workflows/settings.json`（`modelAliases`）・5 本の `workflows/*.js`・SHA 固定版 `.github/workflows/prism-ci.yml` を生成する。
+4. `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode chip --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` を確認して初回コミットする。
+
+**同梱 `mock` / `undine` を新規初期化する場合**のみ、[Bootstrap](../BOOTSTRAP.ja.md) の §2〜6 に従って `prism init` → `prism sync --check` → `prism doctor --strict` → 初回コミット（`bootstrap/prism-v031`）を実行する。
 
 初期化後、進捗を視覚的に追うにはローカル専用のダッシュボードを起動する：
 
@@ -102,12 +109,13 @@ pi --offline --list-models
 初回コミットが `doctor --strict` を通ったら、ホストエージェントはチップリポジトリの操作を終え、[Pi 拡張](../packages/pi-extension/README.ja.md) の起動手順を利用者に渡す：
 
 - [Worker 隔離](worker-isolation.ja.md) に沿って環境変数（`PRISM_ENGINE_SHA`、`PRISM_CI_SHA`、`PRISM_MODE`、`PRISM_CLI`、`PRISM_WORKER_IMAGE`）を設定し、`bash "$ENGINE/packages/pi-extension/start.sh"` で Pi を起動。
-- Pi 内で `/prism-status`（4 ワークフロー登録確認）と `/prism-dashboard` を確認し、`workflows/phase0-skeleton.js`（`{"epoch":1}`）から開始する。
+- Pi 内で `/prism-status`（5 ワークフロー登録確認）と `/prism-dashboard` を確認し、汎用 Pre-HG1 は `workflows/pre-hg1.js`（`{}`）、または `workflows/phase0-skeleton.js`（`{"epoch":1}`）から開始する。
 - **承認モードの選び方**：YubiKey なしでローカル HG1 を進める場合は [trustful モード](trustful-hg1.ja.md)（Gatekeeper の専用ソフトウェア鍵）が手軽。高保証な HG1 および HG2 には [Strict（YubiKey）](yubikey-hg1.ja.md) を使う。
 
 ## あとからモデルを変更する場合
 
 審査・凍結の途中でない既存チップでモデルを切り替える場合：
-1. `governance/project.json` の `models` を更新する（異種ベンダー Reviewer 制約を維持）。
-2. `"$PRISM_CLI" sync --root "$CHIP"` で `.pi/pi-extensible-workflows/settings.json` を再生成する。
-3. `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode "$PRISM_MODE" --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` で再確認する。
+1. `pi --offline --list-models` で認証済みモデル一覧を確認する（テンプレート既定の `gemini-3.1-pro` 等が手元環境にあるとは限らない）。
+2. `prism.json` の `models`（および仮文字列の `ci_sha` があれば固定ワークフロー SHA）を更新する（異種ベンダー Reviewer 制約を維持。`governance/project.json` は互換フォールバックのみで、両方あって内容が異なると停止する）。
+3. `"$PRISM_CLI" sync --root "$CHIP"` で `.pi/pi-extensible-workflows/settings.json`（`modelAliases`）・ラッパー・CI caller を再生成する。
+4. `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode "$PRISM_MODE" --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` で再確認する。

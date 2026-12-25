@@ -24,7 +24,7 @@ export PRISM_CI_SHA=2249f1055631df0e8b4d86ecfc9ba564fa63802f
 
 ## 1 環境を確認する
 1. `uname -s` と git、uv、python3、node、npm、pi の `--version` を確認。不足なら不足名だけ報告し停止。
-2. Linux / WSL2、Python 3.11+、uv 0.10.12 以上 0.11 未満、Node 22.19.0+、Pi 1.10.0。検証環境は Ubuntu 24.04。[Worker 構築時の Node 固定値](docs/worker-isolation.ja.md#個人環境の準備)も確認する。
+2. Linux / WSL2、Python 3.11+、uv 0.10.12 以上 0.11 未満、Node 22.19.0+、Pi 1.10.0 固定（1.11.0 互換、検証環境 Ubuntu 24.04）。[Worker 構築時の Node 固定値](docs/worker-isolation.ja.md#個人環境の準備)も確認する。
 3. `CHIP` は通常の Linux ファイルシステム上の空の専用ディレクトリ。`/mnt/c`、リンク、既存 Git 内は禁止。
 4. 空でない、`.git` がある、用途不明なら停止。削除・退避・リセットで空にしない。
 5. 以降はチップ外の Bash で実行。シェルをまたぐ場合は `set -euo pipefail` と確定値・パスを再設定する。失敗時は停止。
@@ -36,7 +36,7 @@ set -euo pipefail
 [[ $RUNBOOK_SHA =~ ^[0-9a-f]{40}$ && $CHIP = /* ]]
 TOOLS=$(mktemp -d "$HOME/prism-tools.XXXXXXXX")
 ENGINE="$TOOLS/engine"
-git clone --no-checkout https://github.com/eleva4890/prism.git "$ENGINE"
+git clone --no-checkout https://github.com/eleva4890/prism-ic.git "$ENGINE"
 GIT_GRAFT_FILE=/dev/null git -C "$ENGINE" --no-replace-objects merge-base --is-ancestor "$PRISM_ENGINE_SHA" "$PRISM_CI_SHA"
 GIT_GRAFT_FILE=/dev/null git -C "$ENGINE" --no-replace-objects merge-base --is-ancestor "$PRISM_CI_SHA" "$RUNBOOK_SHA"
 git -C "$ENGINE" --no-replace-objects checkout --detach "$PRISM_ENGINE_SHA"
@@ -88,7 +88,7 @@ test -z "$history$remotes"
 git -C "$CHIP" var GIT_AUTHOR_IDENT >/dev/null
 git -C "$CHIP" var GIT_COMMITTER_IDENT >/dev/null
 git -C "$CHIP" add --all
-if [[ $PRISM_MODE == undine ]]; then test "$(git -C "$CHIP" ls-files | wc -l)" -eq 26; else test "$(git -C "$CHIP" ls-files | wc -l)" -eq 23; fi
+if [[ $PRISM_MODE == undine ]]; then test "$(git -C "$CHIP" ls-files | wc -l)" -eq 27; else test "$(git -C "$CHIP" ls-files | wc -l)" -eq 24; fi
 git -C "$CHIP" diff --cached --check
 git -C "$CHIP" diff --exit-code --quiet
 "$PRISM_CLI" sync --check --root "$CHIP" --ci-sha "$PRISM_CI_SHA" --json

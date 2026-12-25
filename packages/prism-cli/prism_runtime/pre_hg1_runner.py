@@ -51,14 +51,11 @@ HG1_MANIFEST_SCHEMA = 'prism.hg1-manifest/v1'
 
 
 def compute_pre_hg1_snapshot_sha256(files: dict[str, bytes]) -> str:
-    """Compute canonical SHA-256 over all Pre-HG1 freeze targets (`governance/*` and `verify/*`)."""
-    selected = {
-        k: v for k, v in files.items()
-        if k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))
-    }
-    if not selected:
+    """Compute canonical SHA-256 over all files mounted into the Pre-HG1 feasibility sandbox."""
+    has_gov_or_oracle = any(k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX)) for k in files)
+    if not has_gov_or_oracle:
         raise ValueError('repository has no governance/ or verify/ files')
-    return digest(file_hashes(selected))
+    return digest(file_hashes(files))
 
 
 def probe_write_scope_tamper_lock(

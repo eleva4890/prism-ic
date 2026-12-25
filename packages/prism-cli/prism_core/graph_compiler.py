@@ -203,6 +203,29 @@ def compile_execution_graph(
             'on_critical_path': wid in critical_set,
         }
 
+    # 5. Optional early budget-overcommit warnings (non-blocking at compile time; ralplan-evidence still enforces)
+    budget_warnings: list[str] = []
+    if isinstance(budget_doc, dict) and isinstance(budget_doc.get('total'), dict) and isinstance(budget_doc.get('allocations'), dict):
+        totals = budget_doc['total']
+        raw_reserve = budget_doc.get('reserve')
+        reserves: dict[str, Any] = raw_reserve if isinstance(raw_reserve, dict) else {}
+        allocs = budget_doc['allocations']
+        for ax in sorted(totals):
+            cap = totals[ax]
+            if isinstance(cap, bool) or not isinstance(cap, int):
+                continue
+            used = sum(
+                int(allocs[w][ax])
+                for w in work_order
+                if isinstance(allocs.get(w), dict) and isinstance(allocs[w].get(ax), int) and not isinstance(allocs[w].get(ax), bool)
+            )
+            res = reserves.get(ax, 0)
+            res_int = res if (isinstance(res, int) and not isinstance(res, bool)) else 0
+            if used > cap:
+                budget_warnings.append(f'{ax}:allocations_exceed_total:{used}>{cap}')
+            elif used + res_int > cap:
+                budget_warnings.append(f'{ax}:allocations_plus_reserve_exceed_total:{used}+{res_int}>{cap}')
+
     # Precompute deterministic static priority rank over all Works
     priority_order = sorted(
         work_order,
@@ -223,6 +246,7 @@ def compile_execution_graph(
         'write_scope_disjoint': True,
         'total_protected_scope_files': len(owner_by_path),
         'early_cutoff_warnings': sorted(cutoff_warnings),
+        'budget_warnings': budget_warnings,
         'role_models': role_models,
         'works': works_compiled,
     }

@@ -13,10 +13,10 @@
 | コマンド | `--mode` | `--json` | 用途・対象 | 書き込み・注意点 |
 |---|---|---|---|---|
 | `dashboard` | mock / undine | — | [開発ダッシュボード](../../docs/dashboard.ja.md)を起動 | 任意の `--report` で観測対象を指定。単独起動時は閲覧のみ |
-| `init` | mock / undine | 任意 | 空の専用ディレクトリに Mock または SKY130A / SG13G2 チップを生成 | Git 初期化まで。合格・コミット・remote なし。[Bootstrap](../../BOOTSTRAP.ja.md) 専用 |
+| `init` | mock / undine / chip | 任意 | 空の専用ディレクトリに Mock・SKY130A / SG13G2・汎用 Mixed-Signal チップを生成 | Git 初期化まで。合格・コミット・remote なし。[Bootstrap](../../BOOTSTRAP.ja.md) 専用 |
 | `sync` | — | 任意 | 外部生成物との照合 | `--check` は読み取りのみ、差分は 1。指定なしは既知の管理ファイルを修復 |
-| `doctor` | (mock / undine) | 任意 | Git・依存・導入元・Pi 登録の診断 | 一時環境で試験。運用は `--strict`。`--mode` 省略時は宣言を読み、JSON の `mode_source` は `project`、明示時は `explicit`。診断失敗は 1、推論なし |
-| `launch` | mock / undine | — | [Pi 起動スクリプト](../pi-extension/start.sh) 用 | strict 診断と同じ一時環境で [Worker の隔離](../../docs/worker-isolation.ja.md)を検査後、Pi を起動し、子プロセスの終了値を返す |
+| `doctor` | (mock / undine / chip) | 任意 | Git・依存・導入元・Pi 登録の診断 | 一時環境で試験。運用は `--strict`。`--mode` 省略時は宣言を読み、JSON の `mode_source` は `project`、明示時は `explicit`。診断失敗は 1、推論なし |
+| `launch` | mock / undine / chip | — | [Pi 起動スクリプト](../pi-extension/start.sh) 用 | strict 診断と同じ一時環境で [Worker の隔離](../../docs/worker-isolation.ja.md)を検査後、Pi を起動し、子プロセスの終了値を返す |
 | `dag-status` | — | 任意 | `--dag`、`--snapshot`、任意の `--passes` で有効性を計算 | 読み取りのみ。履歴省略は合格なし。`Stale` でも解析成功は 0 |
 | `gate-check` | mock | 任意 | [単一 Work の測定](examples/atomic/README.ja.md) | `--output` は外部の新規ディレクトリ。測定 Fail は 1。`--fast` は合格証跡なし |
 | `budget-audit` | — | 任意 | [収支と ECO 候補](examples/atomic/BUDGET.ja.md) | 読み取りのみ。`flags` ありは 1、警告のない `Pending` は 0 |
@@ -55,7 +55,7 @@ Undine の `review` は Epoch 1 の `hg1_skeleton` のみ。`--dac-numerics` は
 
 ## 設定と失効の読み方
 
-- **管理境界**：[scaffold.py](prism_runtime/scaffold.py) の `generated()` が `governance/project.json` から `AGENTS.md`、`SKILL.md`、`.gitattributes`、`.worktreeinclude`、Pi 設定、4 ラッパー、CI caller を生成する。`.pi/`、`workflows/`、`.github/workflows/` の未知ファイル、管理パスのリンクは停止条件。`sync` は設計・予算・`AGENTS.local.md` を修復しない。
+- **管理境界**：[scaffold.py](prism_runtime/scaffold.py) の `generated()` が `prism.json`（互換フォールバックとして `governance/project.json`、両方あり内容相違時は停止）から `AGENTS.md`、`SKILL.md`、`.gitattributes`、`.worktreeinclude`、Pi 設定（`modelAliases`）、5 ラッパー、CI caller を生成する。`.pi/`、`workflows/`、`.github/workflows/` の未知ファイル、管理パスのリンクは停止条件。`sync` は設計・予算・`AGENTS.local.md` を修復しない。
 - **信頼元**　`sync --check --ci-sha` はチップの宣言も外部の期待値と比較する。SHA 省略時は内部整合だけ。[doctor](prism_runtime/doctor.py) は固定版の Git blob・依存・Workflow 全文を照合し、検証済み npm lock から一時環境をオフライン再構築する。初回コミット前は初期入力とファイル集合、以降は Git 履歴と審査入力を検査する。`Stale` や信号・見積の未達だけなら起動できるが、審査自体は通らない。作業用ファイルは ignore 設定にかかわらずチップ外に置く。モデル一覧の確認は API 疎通試験ではない。
 - **着手と有効性**：[dag.yaml](prism_runtime/templates/dag.yaml) の `unlock` は着手順序、`bind(port)` は有効性の依存。両者を合わせた閉路は禁止。密結合部分はあらかじめ 1 Work とする。L2 / L3 Work への全 unlock 経路は `G1_walking_skeleton` を経由し、G1 からは `Frozen` が必要。[矩形配置](prism_runtime/templates/floorplan.yaml) と知見ファイルも G1 の判定に影響する。
 - **再検証**：[Merkle 判定](prism_core/merkle.py) は設計・公開値・種別・レベル・レシピ・環境・直接参照するポート集合と値・上流の有効性を照合する。履歴なしは `Unverified → verify`、失効は `Stale → reverify`、一致は `Valid → keep`。ただしロック中や上流未検証では `next: wait`。`locked_by` と `waiting_on` を分けて確認する。Git SHA だけの変更では一律に失効せず、上流再合格後に公開値が同じなら下流を再利用できる。

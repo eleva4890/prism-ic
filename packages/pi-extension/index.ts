@@ -6,6 +6,7 @@ import { prismRefineBlock } from './functions/prismRefineBlock.ts';
 import { prismSkeletonGate } from './functions/prismSkeletonGate.ts';
 import { prismDistillEpoch } from './functions/prismDistillEpoch.ts';
 import { prismTapeoutGate } from './functions/prismTapeoutGate.ts';
+import { prismPreHg1Ralplan } from './functions/prismPreHg1.ts';
 import { registerDashboard } from './functions/dashboard.ts';
 export { runFrontier } from './functions/parallel.ts';
 export { runStructuredSubagent, validateJsonSchemaSubset, validateWithPrismCli } from './functions/structuredSubagent.ts';
@@ -29,7 +30,7 @@ export default function extension(pi: ExtensionAPI) {
       throw new Error(`Missing, shadowed or model-bound PRISM role: ${role}`);
     }
   }
-  const functions = { prismSkeletonGate, prismRefineBlock, prismDistillEpoch, prismTapeoutGate };
+  const functions = { prismPreHg1Ralplan, prismSkeletonGate, prismRefineBlock, prismDistillEpoch, prismTapeoutGate };
   registerWorkflowExtension({ ...metadata, source: import.meta.url, functions, ...prismGuardHooks });
   registerDashboard(pi);
   // The doctor reads the actual registration via offline get_commands, not a chip-side list.

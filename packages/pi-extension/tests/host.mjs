@@ -46,7 +46,7 @@ try {
   for (const activate of start) await activate();
   const reg = registry.loadingRegistry();
   reg.freeze();
-  assert.deepEqual(Object.keys(reg.functions()).sort(), ['prismDistillEpoch', 'prismRefineBlock', 'prismSkeletonGate', 'prismTapeoutGate']);
+  assert.deepEqual(Object.keys(reg.functions()).sort(), ['prismDistillEpoch', 'prismPreHg1Ralplan', 'prismRefineBlock', 'prismSkeletonGate', 'prismTapeoutGate']);
   execFileSync('python3', ['-c', `
 from pathlib import Path
 from sys import argv

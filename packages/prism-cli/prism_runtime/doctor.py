@@ -12,13 +12,25 @@ import yaml
 
 from adapters import mock
 from prism_core.dag import compile_dag
+from prism_core.plan import PLAN_PATH, validate_plan
 from prism_core.review import DISTILL, HG1
 from . import release
-from .documents import parse_dag, parse_json, read_file, resolve_root, safe_path
+from .documents import parse_dag, parse_json, parse_quantities, read_file, resolve_root, safe_path
 from .gate import DAG, HISTORY, project
 from .git_snapshot import git, working_paths
 from .reviews import review_project
-from .scaffold import MODELS, PROJECT, WRAPPERS, check_model_policy, generated, mock_inputs, read_declaration, sync
+from .scaffold import (
+    CHIP_WORKFLOW,
+    MODELS,
+    PROJECT,
+    SUPPORTED_MODES,
+    WRAPPERS,
+    check_model_policy,
+    generated,
+    mock_inputs,
+    read_declaration,
+    sync,
+)
 
 ERRORS = (OSError, ValueError, yaml.YAMLError, RecursionError, subprocess.TimeoutExpired, metadata.PackageNotFoundError)
 
@@ -113,6 +125,20 @@ def _mock(root, config):
             mock.validate_design(parse_json(inputs[node.write_scope[0]]))
 
 
+def _chip(root, config):
+    required = ('governance/dag.yaml', 'governance/contract.json', 'governance/budget.yaml',
+                'governance/floorplan.yaml', PLAN_PATH,
+                'verify/run_feasibility.py', 'verify/run_l1.py', 'verify/run_work.py')
+    for rel in required:
+        if not safe_path(root, rel).is_file():
+            raise ValueError(f'missing generic chip file: {rel}')
+    nodes = compile_dag(parse_dag(read_file(safe_path(root, 'governance/dag.yaml'))))
+    budget = parse_quantities(read_file(safe_path(root, 'governance/budget.yaml')))
+    plan = parse_json(read_file(safe_path(root, PLAN_PATH)))
+    parse_json(read_file(safe_path(root, 'governance/contract.json')))
+    validate_plan(plan, nodes, budget, epoch=plan['epoch'])
+
+
 def doctor(root, *, mode=None, strict=False, expected_ci=None, engine=None, engine_sha=None):
     with TemporaryDirectory(prefix='prism-pi-deps-') as folder:
         return _diagnose(root, Path(folder), mode=mode, strict=strict, expected_ci=expected_ci,
@@ -121,7 +147,7 @@ def doctor(root, *, mode=None, strict=False, expected_ci=None, engine=None, engi
 
 def launch(root, engine, engine_sha, ci_sha, args, *, mode):
     """Keep the exact offline RPC probe tree alive for the interactive child."""
-    if mode not in ('mock', 'undine'):
+    if mode not in SUPPORTED_MODES:
         raise ValueError('explicit PRISM mode required')
     if any(arg.startswith(('-e', '--extension')) for arg in args):
         raise ValueError('additional Pi extensions are not permitted')
@@ -203,6 +229,9 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
               'verify external Undine/PDK paths, pinned environment, views and chip inputs')
     elif matching and config['mode'] == 'mock':
         probe('mock', lambda: _mock(root, config), 'lock, TB, DAG, floorplan, budgets and data parsed', 'invalid mock inputs')
+    elif matching and config['mode'] == 'chip':
+        probe('chip', lambda: _chip(root, config), 'generic chip governance, plan and verify oracles validated',
+              'check governance/{dag,contract,budget,floorplan,plan.json} and verify/*.py')
     verified = probe('engine', lambda: release.identity(root, engine, engine_sha), 'installed files match engine SHA',
                      'provide a trusted --engine-root and --engine-sha matching the installed CLI',
                      prerequisite=engine_sha is None)
@@ -210,8 +239,13 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
         probe('dependencies', lambda: release.locked(engine, engine_sha), 'versions match uv.lock',
               'installed CLI or PyYAML differs from uv.lock')
     if verified and pin == expected_ci:
-        probe('workflow', lambda: release.workflow(engine, engine_sha, pin), 'reusable workflow pins Python engine',
-              'missing, legacy or mismatched v0.3.1 Python gate', prerequisite=True)
+        if config['mode'] == 'chip':
+            probe('workflow', lambda: release.workflow_blob(engine, engine_sha, pin, CHIP_WORKFLOW),
+                  'reusable generic chip workflow found at ci_sha',
+                  'missing prism-chip-gate.yml at --ci-sha', prerequisite=True)
+        else:
+            probe('workflow', lambda: release.workflow(engine, engine_sha, pin), 'reusable workflow pins Python engine',
+                  'missing, legacy or mismatched v0.3.1 Python gate', prerequisite=True)
     else:
         check('workflow', False, '', 'cannot verify engine/workflow pair', prerequisite=True)
 

@@ -3,6 +3,9 @@ import type { WorkflowExtension } from 'pi-extensible-workflows/types';
 export const roles = new Set(['prism-architect', 'prism-builder', 'prism-reviewer']);
 const modes = {
   plan_charter: ['prism-architect', 'Define distinct topology classes, trade-off anchors and quantitative pruning.'],
+  pre_hg1_plan: ['prism-architect', 'Draft a falsifiable Pre-HG1 mixed-signal blueprint, trade-offs, options, and executable pre-mortem bindings.'],
+  pre_hg1_challenge: ['prism-architect', 'Steelman the blueprint, test assumptions against deterministic evidence, and flag any gaps or optimistic estimates.'],
+  pre_hg1_critic: ['prism-reviewer', 'Independently audit the Pre-HG1 blueprint and evidence for P0 loopholes, reward-hacking gaps, and macro guards.'],
   edv_distill: ['prism-architect', 'Use only provided evidence to propose scoped deltas. Do not verify them.'],
   edv_verify: ['prism-reviewer', 'Apply the four EDV veto tests to each delta. No rewriting.'],
   hg1_audit: ['prism-reviewer', 'Challenge L1 connectivity, frozen boundaries, initial budgets and watchlist.'],

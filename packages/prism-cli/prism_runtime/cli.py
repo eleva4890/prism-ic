@@ -281,6 +281,8 @@ def _compile_graph(args):
             f'COMPILED GRAPH · epoch={compiled["epoch"]} · max_parallelism={compiled["max_parallelism"]} '
             f'· critical_path=[{cp}] · sha256={compiled["compiled_graph_sha256"][:12]}'
         )
+        for warning in compiled.get('budget_warnings') or []:
+            print(f'WARNING [budget]: {warning}', file=sys.stderr)
     return 0
 
 
@@ -705,16 +707,16 @@ def main(argv=None):
         command.add_argument('--root', type=Path, default=Path.cwd())
         command.add_argument('--ci-sha', required=command is init, help='trusted workflow commit, 40 lowercase hex digits')
         command.add_argument('--json', action='store_true')
-    init.add_argument('--mode', required=True, choices=['mock', 'undine'])
+    init.add_argument('--mode', required=True, choices=['mock', 'undine', 'chip'])
     for role in ('architect', 'builder', 'reviewer'):
         init.add_argument('--' + role, help='provider/model:thinking')
     sync.add_argument('--check', action='store_true', help='never write changes')
-    doctor.add_argument('--mode', choices=['mock', 'undine'])
+    doctor.add_argument('--mode', choices=['mock', 'undine', 'chip'])
     doctor.add_argument('--strict', action='store_true')
     doctor.add_argument('--engine-root', type=Path, help='trusted external PRISM Git checkout')
     doctor.add_argument('--engine-sha', help='trusted CLI and Pi extension commit')
     launch = commands.add_parser('launch', help='start Pi using the exact extensions tested by strict diagnosis')
-    launch.add_argument('--mode', choices=['mock', 'undine'], required=True)
+    launch.add_argument('--mode', choices=['mock', 'undine', 'chip'], required=True)
     launch.add_argument('--engine-root', type=Path, required=True)
     launch.add_argument('--engine-sha', required=True)
     launch.add_argument('--ci-sha', required=True)

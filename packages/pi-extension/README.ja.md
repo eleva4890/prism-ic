@@ -16,14 +16,14 @@
 (
   set -eu
   export PRISM_ENGINE_SHA="${PRISM_ENGINE_SHA:?}" PRISM_CI_SHA="${PRISM_CI_SHA:?}"
-  export PRISM_MODE="${PRISM_MODE:?mock または undine を指定}"
+  export PRISM_MODE="${PRISM_MODE:?mock, undine, または chip を指定}"
   export PRISM_CLI="${PRISM_CLI:?}" PRISM_WORKER_IMAGE="${PRISM_WORKER_IMAGE:?}"
   cd "${CHIP:?}"
   bash "${ENGINE:?}/packages/pi-extension/start.sh"
 )
 ```
 
-起動前にチップの宣言に合わせて `export PRISM_MODE=mock` または `export PRISM_MODE=undine` を実行する。未指定では停止する。[start.sh](start.sh) は外部 CLI の `launch` を通じて strict 診断を行い、同じ一時領域の Workflow ホスト → Trajectory → roles → 本拡張を読み込む。起動ごとに固定 lock と npm オフラインキャッシュが必要。手元の `node_modules` は使わず、追加拡張も指定しない。プロジェクトを信頼するかは人間が判断する。Pi の `/prism-status` で 4 関数を確認する。診断は推論しないが、ワークフローは機械条件が揃うとモデルへ入力を送る。
+起動前にチップの宣言に合わせて `export PRISM_MODE=mock`、`export PRISM_MODE=undine`、または `export PRISM_MODE=chip` を実行する。未指定では停止する。[start.sh](start.sh) は外部 CLI の `launch` を通じて strict 診断を行い、同じ一時領域の Workflow ホスト → Trajectory → roles → 本拡張を読み込む。起動ごとに固定 lock と npm オフラインキャッシュが必要。手元の `node_modules` は使わず、追加拡張も指定しない。プロジェクトを信頼するかは人間が判断する。Pi の `/prism-status` で 5 関数を確認する。診断は推論しないが、ワークフローは機械条件が揃うとモデルへ入力を送る。
 
 [Undine](../prism-cli/adapters/undine/README.ja.md) では EDA 環境変数も export する。Epoch 1 の `prismSkeletonGate` と、専用の依頼を指定した [Work の独立監査](#work-の独立監査)に対応する。通常の審査では回答を同じ測定に結合し、`pending_external_ci` で停止する。[HG1 の手順](../../docs/undine-hg1.ja.md)で取込を済ませたテストマージだけが前景の `checkpoint()` に進める。本人回答の run ではモデル呼出し、署名、マージを行わない。
 
@@ -37,6 +37,7 @@ Undine HG1 の Architect と Reviewer は各 600 秒、測定と回答照合の 
 
 | scriptPath | 登録関数 | args 例 | 開始条件と目的 |
 |---|---|---|---|
+| `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{}` | Pre-HG1 ralplan：Architect 設計案 → 決定論的 `ralplan-evidence` → Challenger → 異ベンダー Critic |
 | `workflows/phase0-skeleton.js` | `prismSkeletonGate` | `{"epoch":1}` | 初回コミット後の入口。G1 凍結前に L1 疎通・配置・見積収支・Watchlist を審査 |
 | `workflows/refine-block.js` | `prismRefineBlock` | `{"node":"W_frontend","base":"<変更前SHA>"}` | 解放済み Work の再検証。測定 Fail のときだけ並列探索 |
 | `workflows/distill-epoch.js` | `prismDistillEpoch` | `{"epoch":1}` | 有効な全条件測定が 1 Work 以上あれば知見の草案を作成 |
@@ -84,7 +85,7 @@ Work の実行には [外部の宣言照合](../../docs/work-pr.ja.md) が必要
 
 ## 権限と停止条件
 
-[登録処理](index.ts) はロールの提供元・本文・モデル非固定を検査する。`modelAliases` の参照元は `governance/project.json` から生成した `.pi/pi-extensible-workflows/settings.json`。モデルをロール本文に書かない。
+[登録処理](index.ts) はロールの提供元・本文・モデル非固定を検査する。`modelAliases` の参照元は `prism.json`（互換フォールバックとして `governance/project.json`）から生成した `.pi/pi-extensible-workflows/settings.json`。モデルをロール本文に書かない。
 
 - [Architect](roles/prism-architect.md)：戦略・判断根拠・知見案。`plan_charter` / `edv_distill`。
 - [Builder](roles/prism-builder.md)：割当戦略だけを提案。ファイル変更はせず、候補生成は Runtime が担う。

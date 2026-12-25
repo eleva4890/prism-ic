@@ -16,14 +16,14 @@ Launch only after [Bootstrap](../../BOOTSTRAP.md) is complete and a design or re
 (
   set -eu
   export PRISM_ENGINE_SHA="${PRISM_ENGINE_SHA:?}" PRISM_CI_SHA="${PRISM_CI_SHA:?}"
-  export PRISM_MODE="${PRISM_MODE:?Specify mock or undine}"
+  export PRISM_MODE="${PRISM_MODE:?Specify mock, undine, or chip}"
   export PRISM_CLI="${PRISM_CLI:?}" PRISM_WORKER_IMAGE="${PRISM_WORKER_IMAGE:?}"
   cd "${CHIP:?}"
   bash "${ENGINE:?}/packages/pi-extension/start.sh"
 )
 ```
 
-Export `PRISM_MODE=mock` or `PRISM_MODE=undine` to match the chip manifest before launching (unset stops). [start.sh](start.sh) runs strict diagnostics via external `prism launch`, then loads the workflow host → trajectory → roles → this extension inside the same temp environment. Every launch requires the pinned lockfile and offline npm cache; local `node_modules` are never executed and no extra extensions are loaded. Project trust is a human decision. Verify all 4 registered functions with `/prism-status`. Diagnostics never call models, whereas workflows send inputs to models once mechanical preconditions pass.
+Export `PRISM_MODE=mock`, `PRISM_MODE=undine`, or `PRISM_MODE=chip` to match the chip manifest before launching (unset stops). [start.sh](start.sh) runs strict diagnostics via external `prism launch`, then loads the workflow host → trajectory → roles → this extension inside the same temp environment. Every launch requires the pinned lockfile and offline npm cache; local `node_modules` are never executed and no extra extensions are loaded. Project trust is a human decision. Verify all 5 registered functions with `/prism-status`. Diagnostics never call models, whereas workflows send inputs to models once mechanical preconditions pass.
 
 In [Undine mode](../prism-cli/adapters/undine/README.md), also export the EDA environment variables. Undine supports Epoch 1 `prismSkeletonGate` and [Independent Work Audit](#independent-work-audit) via a dedicated request. Standard reviews bind responses to the same measurement and stop at `pending_external_ci`; only a test merge that has completed intake per [Undine HG1](../../docs/undine-hg1.md) may proceed to foreground `checkpoint()`. Human-decision runs perform no model calls, signing, or merges.
 
@@ -37,6 +37,7 @@ Pass `scriptPath` (chip-root relative) and `args` to the `workflow` tool. Wrappe
 
 | scriptPath | Registered Function | Example args | Start Conditions & Purpose |
 |---|---|---|---|
+| `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{}` | Pre-HG1 ralplan: Architect blueprint → deterministic `ralplan-evidence` → Challenger → cross-vendor Critic |
 | `workflows/phase0-skeleton.js` | `prismSkeletonGate` | `{"epoch":1}` | Post-init entry. Reviews L1 connectivity, floorplan, budget estimates, and Watchlist before G1 Freeze |
 | `workflows/refine-block.js` | `prismRefineBlock` | `{"node":"W_frontend","base":"<pre-change SHA>"}` | Re-verifies an unlocked Work; runs parallel search only on measurement Fail |
 | `workflows/distill-epoch.js` | `prismDistillEpoch` | `{"epoch":1}` | Drafts knowledge deltas when at least one Work has valid full-corner measurements |
@@ -84,7 +85,7 @@ Inspect `report.eco_event` for post-Pass budget warnings or search-exhaustion bu
 
 ## Permissions and Stop Conditions
 
-[Registration](index.ts) checks role provenance, body integrity, and unpinned models. `modelAliases` come from `.pi/pi-extensible-workflows/settings.json` generated from `governance/project.json`; never hardcode models in role files.
+[Registration](index.ts) checks role provenance, body integrity, and unpinned models. `modelAliases` come from `.pi/pi-extensible-workflows/settings.json` generated from `prism.json` (legacy `governance/project.json` fallback); never hardcode models in role files.
 
 - [Architect](roles/prism-architect.md): Strategy, rationales, and knowledge drafts (`plan_charter` / `edv_distill`).
 - [Builder](roles/prism-builder.md): Proposes allocation strategies only; never edits files (Runtime generates candidates).
