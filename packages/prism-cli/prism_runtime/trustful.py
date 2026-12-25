@@ -17,7 +17,12 @@ def _operator():
     if not uid:
         raise ValueError('trustful signing cannot run as root')
     home = Path.home()
-    if home.resolve(strict=True) != home or home.stat().st_uid != uid:
+    try:
+        resolved = home.resolve(strict=True)
+        owner = home.stat().st_uid
+    except OSError as exc:
+        raise ValueError('trustful signing requires a non-root user with its own HOME') from exc
+    if resolved != home or owner != uid:
         raise ValueError('trustful signing requires a non-root user with its own HOME')
 
 
