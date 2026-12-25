@@ -16,6 +16,7 @@ from prism_core.work_contract import (
 from . import approval
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities
 from .git_snapshot import Revision
+from .trial_ledger import append_trial_record
 
 ORACLE_PREFIX = 'verify/'
 GOVERNANCE_PREFIX = 'governance/'
@@ -119,6 +120,7 @@ def run_work_oracle(
     repo_id=None,
     allow_unfrozen_dry_run=False,
     expected_oracle_sha256=None,
+    trial_ledger=None,
     timeout=120,
 ):
     """Execute HG1-frozen verify/ oracle against a write_scope-checked Work candidate."""
@@ -186,7 +188,14 @@ def run_work_oracle(
     gate = evaluate_work_gate(plan, budget, measurement)
     if gate['work'] != work_id:
         raise ValueError('oracle returned measurement for a different work_id')
-    return {
+
+    scope_blobs = {k: candidate_files[k] for k in scope if k in candidate_files}
+    dut_sha = (
+        measurement['artifacts'].get('dut_netlist')
+        or measurement['artifacts'].get('dut')
+        or digest(file_hashes(scope_blobs))
+    )
+    out = {
         'work': work_id,
         'frozen_commit': frozen_commit,
         'candidate_commit': candidate_commit,
@@ -195,7 +204,27 @@ def run_work_oracle(
         'plan_sha256': plan_sha,
         'oracle_cmd': oracle_cmd,
         'oracle_tree_sha256': oracle_sha,
+        'dut_sha256': dut_sha,
         'changed_files': changed,
         'gate': gate,
         'measurement': measurement,
     }
+    if trial_ledger is not None:
+        rec = append_trial_record(
+            Path(trial_ledger),
+            epoch=plan['epoch'],
+            work=work_id,
+            frozen_commit=frozen_commit,
+            candidate_commit=candidate_commit,
+            dut_sha256=dut_sha,
+            oracle_tree_sha256=oracle_sha,
+            changed_files=changed,
+            result=gate['result'],
+            reasons=gate['reasons'],
+            margins=gate['margins'],
+            metrics=measurement['metrics'],
+            chip_root=Path(root),
+        )
+        out['trial_record_sha256'] = rec['record_sha256']
+        out['trial_index'] = rec['trial_index']
+    return out

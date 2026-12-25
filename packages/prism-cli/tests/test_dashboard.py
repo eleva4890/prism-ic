@@ -305,3 +305,33 @@ class DashboardTests(unittest.TestCase):
         ):
             filtered = project('undine', dict(base, xschem=bad_xschem))
             self.assertNotIn('xschem', filtered)
+
+        with_ev = project('undine', dict(base, evidence_summary={
+            'claims_verified': 7,
+            'claims_total': 7,
+            'unverified_assumptions': 0,
+            'dut_equivalence_ok': True,
+            'hard_blockers': 0,
+            'pending_checks': 2,
+            'near_cliffs': [
+                {'name': 'Phase Margin', 'measured': '60.0 deg', 'limit': '>= 50.0 deg',
+                 'margin': '+10.0°', 'corner': 'ss/125°C', 'tone': 'warn'},
+            ],
+            'trials': [
+                {'trial_id': 'cand_003_pex', 'work': 'W_analog', 'result': 'Fail',
+                 'dut_short': '8c12f4a9b011', 'summary': 'PM 38.5 deg @ 0.1mA',
+                 'resolution': 'cand_004_loop2 で解消', 'is_current': False},
+                {'trial_id': 'cand_004_loop2', 'work': 'W_analog', 'result': 'Pass',
+                 'dut_short': '4f91e073c8a2', 'summary': '45/45 AC PASS',
+                 'resolution': '現行候補', 'is_current': True},
+            ],
+        }))
+        self.assertFalse(with_ev['can_tapeout'])
+        self.assertEqual(with_ev['evidence_summary']['claims_verified'], 7)
+        self.assertEqual(with_ev['evidence_summary']['pending_checks'], 2)
+        self.assertTrue(with_ev['evidence_summary']['dut_equivalence_ok'])
+        self.assertEqual(len(with_ev['evidence_summary']['near_cliffs']), 1)
+        self.assertEqual(len(with_ev['evidence_summary']['trials']), 2)
+        canonical(with_ev['evidence_summary'])
+        with self.assertRaises(ValueError):
+            project('undine', dict(base, evidence_summary={'claims_verified': -1}))

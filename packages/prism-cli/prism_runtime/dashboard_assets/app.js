@@ -347,6 +347,7 @@ function paint(data) {
   renderDagWorkers(data);
   charts();
   renderPerf(data);
+  renderEvidence(data);
   $('chatState').textContent = data.chat ? 'Pi 接続中' : 'Pi 未接続';
   $('chatState').className = data.chat ? 'tag active' : 'tag';
   renderUndine(data);
@@ -580,6 +581,82 @@ function renderPerf(data) {
     svg.append(mk('text', {x: W - padR, y: H - 6, 'text-anchor': 'end', fill: '#8aa3b2', 'font-size': 9.5, 'font-family': 'Consolas,monospace'}, String(xMax)));
     card.append(svg);
     wBox.append(card);
+  }
+}
+function renderEvidence(data) {
+  const panel = $('evidencePanel');
+  if (!panel) return;
+  const ev = data && typeof data.evidence_summary === 'object' ? data.evidence_summary : null;
+  if (!ev) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  const dutBadge = $('evDutBadge');
+  if (dutBadge) {
+    dutBadge.textContent = ev.dut_equivalence_ok ? 'DUT 同一性: VERIFIED' : 'DUT 同一性: MISMATCH';
+    dutBadge.className = 'tag ' + (ev.dut_equivalence_ok ? 'active' : 'bad');
+  }
+  const clmBadge = $('evClaimBadge');
+  if (clmBadge) {
+    clmBadge.textContent = `Verified Claims ${ev.claims_verified} / ${ev.claims_total}`;
+    clmBadge.className = 'tag ' + (ev.claims_total > 0 && ev.claims_verified === ev.claims_total ? 'active' : 'warn');
+  }
+  const kpis = $('evKpis');
+  if (kpis) {
+    kpis.replaceChildren();
+    const addKpi = (label, val, tone) => {
+      const box = make('div', null, 'ev-kpi');
+      box.append(make('span', label), make('b', String(val), tone || ''));
+      kpis.append(box);
+    };
+    addKpi('Hard Blocker（免除不可）', ev.hard_blockers + ' 件', ev.hard_blockers > 0 ? 'bad' : '');
+    addKpi('Pending Check（必須未完）', ev.pending_checks + ' 件', ev.pending_checks > 0 ? 'warn' : '');
+    addKpi('未検証 Assumption', ev.unverified_assumptions + ' 件', ev.unverified_assumptions > 0 ? 'warn' : '');
+    addKpi('機械記録 Trial 数', (ev.trials || []).length + ' 試行', '');
+  }
+  const cliffBox = $('evCliffs');
+  if (cliffBox) {
+    cliffBox.replaceChildren();
+    const cliffs = Array.isArray(ev.near_cliffs) ? ev.near_cliffs : [];
+    if (!cliffs.length) {
+      cliffBox.append(make('div', 'Hard Spec 測定完了後にマージン最薄上位 3 項目を表示します。', 'blank'));
+    } else {
+      cliffs.forEach((cl, idx) => {
+        const tone = cl.tone === 'fail' ? 'bad' : (cl.tone === 'warn' ? 'warn' : '');
+        const card = make('div', null, 'ev-card' + (cl.tone === 'fail' ? ' fail' : ''));
+        const head = make('div', null, 'ev-head');
+        head.append(make('code', '#' + (idx + 1)), make('strong', cl.name));
+        if (cl.margin) head.append(make('span', cl.margin, 'ev-pill' + (tone ? ' ' + tone : '')));
+        card.append(head);
+        const sub = `Worst ${cl.measured} (Limit ${cl.limit})` + (cl.corner ? ` @ ${cl.corner}` : '');
+        card.append(make('div', sub, 'ev-sub'));
+        cliffBox.append(card);
+      });
+    }
+  }
+  const trialBox = $('evTrials');
+  if (trialBox) {
+    trialBox.replaceChildren();
+    const trials = Array.isArray(ev.trials) ? ev.trials : [];
+    if (!trials.length) {
+      trialBox.append(make('div', '外部 Trial Ledger の試行・棄却履歴が届くとここに表示されます。', 'blank'));
+    } else {
+      for (const tr of trials) {
+        const isPass = tr.result === 'Pass';
+        const card = make('div', null, 'ev-card' + (tr.is_current ? ' cur' : (!isPass ? ' fail' : '')));
+        const head = make('div', null, 'ev-head');
+        head.append(make('strong', tr.trial_id), make('code', tr.work));
+        if (tr.dut_short) head.append(make('code', 'DUT ' + tr.dut_short));
+        const pillTxt = tr.is_current ? ('CURRENT · ' + tr.result) : ('SUPERSEDED · ' + tr.result);
+        const pillTone = !isPass ? 'bad' : (tr.is_current ? '' : 'warn');
+        head.append(make('span', pillTxt, 'ev-pill' + (pillTone ? ' ' + pillTone : '')));
+        card.append(head);
+        if (tr.summary) card.append(make('div', tr.summary, 'ev-sub'));
+        if (tr.resolution) card.append(make('div', '→ ' + tr.resolution, 'ev-res'));
+        trialBox.append(card);
+      }
+    }
   }
 }
 function xschemTextBox(t, w, h, scale) {

@@ -341,6 +341,49 @@ def _chip_progress(view, report):
             waves.append(wave)
         if waves:
             view['waveforms'] = waves
+    raw_ev = report.get('evidence_summary')
+    if isinstance(raw_ev, dict):
+        cliffs = []
+        for cl in (raw_ev.get('near_cliffs') or [])[:3]:
+            if not isinstance(cl, dict) or not isinstance(cl.get('name'), str):
+                continue
+            tone = str(cl.get('tone') or 'pass')
+            if tone not in ('pass', 'warn', 'fail'):
+                tone = 'pass'
+            cliffs.append({
+                'name': cl['name'][:60],
+                'measured': str(cl.get('measured') or '')[:32],
+                'limit': str(cl.get('limit') or '')[:32],
+                'margin': str(cl.get('margin') or '')[:32],
+                'corner': str(cl.get('corner') or '')[:40],
+                'tone': tone,
+            })
+        trials = []
+        for tr in (raw_ev.get('trials') or [])[:8]:
+            if not isinstance(tr, dict) or not isinstance(tr.get('trial_id'), str):
+                continue
+            res = str(tr.get('result') or 'Fail')
+            if res not in ('Pass', 'Fail'):
+                continue
+            trials.append({
+                'trial_id': tr['trial_id'][:40],
+                'work': str(tr.get('work') or 'Top')[:40],
+                'result': res,
+                'dut_short': str(tr.get('dut_short') or '')[:16],
+                'summary': str(tr.get('summary') or '')[:140],
+                'resolution': str(tr.get('resolution') or '')[:140],
+                'is_current': tr.get('is_current') is True,
+            })
+        view['evidence_summary'] = {
+            'claims_verified': _number(raw_ev.get('claims_verified', 0)),
+            'claims_total': _number(raw_ev.get('claims_total', 0)),
+            'unverified_assumptions': _number(raw_ev.get('unverified_assumptions', 0)),
+            'dut_equivalence_ok': raw_ev.get('dut_equivalence_ok') is not False,
+            'hard_blockers': _number(raw_ev.get('hard_blockers', 0)),
+            'pending_checks': _number(raw_ev.get('pending_checks', 0)),
+            'near_cliffs': cliffs,
+            'trials': trials,
+        }
 
 
 def project(mode, report, *, build=None, live=False):

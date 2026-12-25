@@ -177,3 +177,39 @@ def compile_history(snapshot, states, plan, packets, floorplan, *, expirations):
     return {'estimates': estimates, 'applied_calibration': applied,
             'carry_over_candidates': sorted(carry), 'active_deltas': list(active.values()),
             'expired': expired, 'mock_baseline': baseline, 'proven_infeasibilities': [], 'promoted_assertions': []}
+
+
+def extract_compiled_guards(graph, *, scope_digests=None):
+    """Distill verified falsifications and hard blockers from Evidence Graph G into Macro Loop guard candidates.
+
+    Never auto-mutates frozen testbenches; produces canonical candidates for EDV / next-Epoch HG1 review.
+    """
+    from .evidence_graph import verify_graph
+    graph_sha = verify_graph(graph)
+    scopes = scope_digests or {}
+    infeasibilities = []
+    assertions = []
+    for tr in graph['tables']['trials']:
+        if tr['result'] == 'Fail' and not tr['is_current']:
+            infeasibilities.append({
+                'trial_id': tr['trial_id'],
+                'scope': tr['work'],
+                'dut_sha256': tr['dut_sha256'],
+                'failure_summary': tr['summary'],
+                'scope_sha256': scopes.get(tr['work'], ''),
+                'source_graph_sha256': graph_sha,
+            })
+    for n in graph['nodes']:
+        if n['kind'] == 'Risk' and n['attrs'].get('risk_class') in ('HARD_BLOCKER', 'PENDING_CHECK'):
+            assertions.append({
+                'id': str(n['attrs'].get('code') or n['id']),
+                'scope': n['scope'],
+                'risk_class': n['attrs']['risk_class'],
+                'assertion': n['summary'],
+                'resolution': str(n['attrs'].get('resolution') or ''),
+                'source_graph_sha256': graph_sha,
+            })
+    return {
+        'proven_infeasibilities': infeasibilities,
+        'promoted_assertions': assertions,
+    }

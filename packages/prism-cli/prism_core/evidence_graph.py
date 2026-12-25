@@ -1,0 +1,924 @@
+"""Two-tier Merkle Evidence Graph G and formal cognitive transformation P = T(G, Q, H).
+
+Pure functional core module (zero I/O, zero floats, 100% chip/PDK-agnostic):
+1. Nodes: Requirement, Assumption, Decision, Claim, Evidence, Verification, Risk, Artifact.
+2. Edges: requires, assumes, decides, supports, verifies, falsifies, exposes_risk, supersedes, produces.
+3. Provenance origins: mechanical | ai_unverified | human_signed.
+   - Structural invariant: ai_unverified nodes can NEVER emit a `verifies` edge or certify a Claim.
+4. Mechanical DUT equivalence check: conflicting dut_sha256 across checks of the same scope
+   automatically materializes a violated Assumption and a HARD_BLOCKER Risk.
+5. Lossless Risk Projection P = T(G, Q, H): compresses G into 5 human cognitive operations
+   (boundary_cliffs, match, compare, trace, falsify) + trailing ai_commentary while guaranteeing
+   zero omission of HARD_BLOCKER, PENDING_CHECK, WAIVABLE_RISK, or unverified Assumptions.
+"""
+from collections import defaultdict
+from typing import Any
+
+from .analysis import text
+from .canonical import canonical, digest, fields, hex_digest
+
+GRAPH_SCHEMA = 'prism.evidence-graph/v1'
+VIEW_SCHEMA = 'prism.cognitive-view/v1'
+
+NODE_KINDS = (
+    'Requirement',
+    'Assumption',
+    'Decision',
+    'Claim',
+    'Evidence',
+    'Verification',
+    'Risk',
+    'Artifact',
+)
+EDGE_KINDS = (
+    'requires',
+    'assumes',
+    'decides',
+    'supports',
+    'verifies',
+    'falsifies',
+    'exposes_risk',
+    'supersedes',
+    'produces',
+)
+ORIGINS = ('mechanical', 'ai_unverified', 'human_signed')
+RISK_CLASSES = ('HARD_BLOCKER', 'PENDING_CHECK', 'WAIVABLE_RISK', 'ADVISORY')
+QUERIES = ('hg1_pdr', 'work_gate', 'hg2_trr', 'macro_edv')
+
+
+def _clean_str(val: object, label: str, max_len: int = 240) -> str:
+    s = str(val or '').strip()
+    if not s:
+        raise ValueError(f'expected non-empty string for {label}')
+    return text(s[:max_len], label)
+
+
+def _opt_str(val: object, max_len: int = 240) -> str:
+    s = str(val or '').strip()
+    if not s:
+        return ''
+    return s.replace('\x00', '')[:max_len]
+
+
+def _int_val(val: object, label: str) -> int:
+    if type(val) is not int or abs(val) >= 2**53:
+        raise ValueError(f'expected safe integer for {label}')
+    return val
+
+
+def _margin_ppm(measured: float, limit: float, direction: str, unit: str) -> int:
+    """Convert any physical metric margin into an integer parts-per-million ranking score."""
+    u = unit.strip().lower()
+    if u in ('err', 'error', 'errors', 'violation', 'violations') and limit == 0:
+        return 1_000_000 if measured <= 0 else -1_000_000 * int(round(max(1.0, measured)))
+    delta = (measured - limit) if direction == 'min' else (limit - measured)
+    denom = abs(limit) if abs(limit) > 1e-9 else 1.0
+    raw = int(round((delta / denom) * 1_000_000))
+    return max(-(2**50), min(2**50, raw))
+
+
+def compile_evidence_graph(
+    *,
+    project: str,
+    epoch: int,
+    candidate_id: str = 'cand_current',
+    dag_states: dict[str, dict[str, Any]] | None = None,
+    requirements: list[dict[str, Any]] | None = None,
+    assumptions: list[dict[str, Any]] | None = None,
+    check_bindings: list[dict[str, Any]] | None = None,
+    coverage: list[dict[str, Any]] | None = None,
+    trials: list[dict[str, Any]] | None = None,
+    pending_checks: list[dict[str, Any]] | None = None,
+    waivable_risks: list[dict[str, Any]] | None = None,
+    advisories: list[dict[str, Any]] | None = None,
+    layer0_ci: dict[str, Any] | None = None,
+    layer1_reviewer: dict[str, Any] | None = None,
+    audit: dict[str, Any] | None = None,
+    attempt_budget: dict[str, Any] | None = None,
+    require_dut_sha256: bool = False,
+) -> dict[str, Any]:
+    """Compile a canonical, two-tier Merkle Evidence Graph G from PRISM lifecycle facts."""
+    proj = _clean_str(project, 'project', 120)
+    ep = _int_val(epoch, 'epoch')
+    if ep < 1:
+        raise ValueError('epoch must be >= 1')
+    cand = _clean_str(candidate_id, 'candidate_id', 64)
+
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def add_node(nid: str, kind: str, origin: str, scope: str, status: str, summary: str,
+                 attrs: dict[str, Any] | None = None) -> str:
+        if kind not in NODE_KINDS or origin not in ORIGINS:
+            raise ValueError(f'invalid node kind/origin: {kind}/{origin}')
+        if nid in seen_ids:
+            raise ValueError(f'duplicate evidence graph node id: {nid}')
+        seen_ids.add(nid)
+        nodes.append({
+            'id': nid,
+            'kind': kind,
+            'origin': origin,
+            'scope': _opt_str(scope, 64) or 'Top',
+            'status': _opt_str(status, 32) or 'Recorded',
+            'summary': _opt_str(summary, 240) or nid,
+            'attrs': attrs or {},
+        })
+        return nid
+
+    def add_edge(src: str, dst: str, kind: str) -> None:
+        if kind not in EDGE_KINDS:
+            raise ValueError(f'invalid edge kind: {kind}')
+        edges.append({'from': src, 'to': dst, 'kind': kind})
+
+    # 1. Current candidate Artifact & Superseded Trial Lineage (Micro / Meso Loops)
+    cur_art_id = add_node(
+        f'ART:{cand}', 'Artifact', 'mechanical', 'Top', 'Active',
+        f'Current candidate {cand} (Epoch {ep})',
+        {'candidate_id': cand, 'epoch': ep},
+    )
+
+    trial_rows: list[dict[str, Any]] = []
+    for idx, tr in enumerate(trials or [], 1):
+        tid = _opt_str(tr.get('trial_id') or f'trial_{idx:03d}', 48)
+        t_work = _opt_str(tr.get('work') or 'Top', 48)
+        t_res = 'Pass' if tr.get('result') == 'Pass' else 'Fail'
+        t_dut = _opt_str(tr.get('dut_sha256'), 64)
+        if t_dut:
+            hex_digest(t_dut, 'trial.dut_sha256')
+        t_commit = _opt_str(tr.get('candidate_commit'), 40)
+        reasons = [_opt_str(r, 120) for r in (tr.get('reasons') or []) if _opt_str(r, 120)]
+        summary = _opt_str(tr.get('summary') or (', '.join(reasons) if reasons else f'{t_work} {t_res}'), 220)
+        is_current = (tid == cand) or (bool(tr.get('is_current')))
+        art_status = 'Active' if is_current else 'Superseded'
+        t_art_id = cur_art_id if is_current else add_node(
+            f'ART:{tid}', 'Artifact', 'mechanical', t_work, art_status,
+            f'Trial {tid} ({t_work}): {t_res}',
+            {'trial_id': tid, 'candidate_commit': t_commit, 'dut_sha256': t_dut, 'result': t_res},
+        )
+        ver_id = add_node(
+            f'VER:trial:{idx:03d}', 'Verification', 'mechanical', t_work, t_res,
+            f'{tid}: {summary}',
+            {'reasons': reasons, 'dut_sha256': t_dut},
+        )
+        add_edge(t_art_id, ver_id, 'produces')
+        if not is_current:
+            if t_res == 'Fail':
+                add_edge(ver_id, t_art_id, 'falsifies')
+            dec_id = add_node(
+                f'DEC:supersede:{idx:03d}', 'Decision', 'mechanical', t_work, 'Applied',
+                _opt_str(tr.get('resolution') or f'Superseded {tid} ({summary}) -> {cand}', 220),
+                {'from_trial': tid, 'to_candidate': cand},
+            )
+            add_edge(dec_id, t_art_id, 'supersedes')
+            add_edge(dec_id, cur_art_id, 'decides')
+        if tr.get('unverified_hypothesis'):
+            hyp_id = add_node(
+                f'DEC:ai_hyp:{idx:03d}', 'Decision', 'ai_unverified', t_work, 'Advisory',
+                _opt_str(tr['unverified_hypothesis'], 220),
+                {'trial_id': tid},
+            )
+            add_edge(hyp_id, t_art_id, 'supports')
+        trial_rows.append({
+            'trial_id': tid,
+            'work': t_work,
+            'result': t_res,
+            'dut_sha256': t_dut,
+            'candidate_commit': t_commit,
+            'summary': summary,
+            'resolution': _opt_str(tr.get('resolution') or ('現行候補' if is_current else f'{cand} で修正'), 160),
+            'is_current': is_current,
+        })
+
+    # 2. Explicit Assumptions & Mechanical DUT Equivalence Extraction
+    for idx, asm in enumerate(assumptions or [], 1):
+        aid = _opt_str(asm.get('id') or f'ASM-{idx:02d}', 48)
+        scope = _opt_str(asm.get('scope') or 'Top', 48)
+        verified = bool(asm.get('verified', False))
+        origin = str(asm.get('origin') or 'mechanical')
+        if origin not in ORIGINS:
+            origin = 'mechanical'
+        if origin == 'ai_unverified':
+            verified = False
+        st = 'Verified' if verified else 'Unverified'
+        asm_node = add_node(
+            f'ASM:{aid}', 'Assumption', origin, scope, st,
+            _opt_str(asm.get('summary') or aid, 220),
+            {'verified': verified, 'exclusion': bool(asm.get('exclusion', False))},
+        )
+        add_edge(cur_art_id, asm_node, 'assumes')
+        if not verified and bool(asm.get('must_verify_before_tapeout', False)):
+            r_id = add_node(
+                f'RSK:asm:{aid}', 'Risk', 'mechanical', scope, 'Open',
+                f'未検証の必須前提 ({aid}): {_opt_str(asm.get("summary"), 180)}',
+                {
+                    'risk_class': 'PENDING_CHECK',
+                    'code': f'PND-ASM-{aid}',
+                    'category': 'Unverified Assumption',
+                    'resolution': 'テープアウト前に検証または明示的な境界契約へ昇格が必要（Waiver 代替不可）',
+                },
+            )
+            add_edge(asm_node, r_id, 'exposes_risk')
+
+    dut_by_scope: dict[str, set[str]] = defaultdict(set)
+    missing_dut_checks: list[tuple[str, str]] = []
+    binding_rows: list[dict[str, Any]] = []
+    for idx, cb in enumerate(check_bindings or [], 1):
+        scope = _opt_str(cb.get('scope') or cb.get('work') or 'Top', 48)
+        chk = _opt_str(cb.get('check') or f'check_{idx}', 64)
+        dut_sha = _opt_str(cb.get('dut_sha256'), 64)
+        tb_sha = _opt_str(cb.get('tb_sha256'), 64)
+        if dut_sha:
+            hex_digest(dut_sha, f'check_bindings[{chk}].dut_sha256')
+            dut_by_scope[scope].add(dut_sha)
+        elif require_dut_sha256:
+            missing_dut_checks.append((scope, chk))
+        if tb_sha:
+            hex_digest(tb_sha, f'check_bindings[{chk}].tb_sha256')
+        evi_id = add_node(
+            f'EVI:bind:{idx:02d}', 'Evidence', 'mechanical', scope, 'Recorded',
+            f'{scope} · {chk} binding',
+            {'check': chk, 'dut_sha256': dut_sha, 'tb_sha256': tb_sha},
+        )
+        add_edge(cur_art_id, evi_id, 'produces')
+        binding_rows.append({'scope': scope, 'check': chk, 'dut_sha256': dut_sha, 'tb_sha256': tb_sha})
+
+    for scope, shas in sorted(dut_by_scope.items()):
+        if len(shas) > 1:
+            asm_m = add_node(
+                f'ASM:dut_eq:{scope}', 'Assumption', 'mechanical', scope, 'Violated',
+                f'{scope} の複数テストベンチ間で DUT ネットリスト SHA-256 が不一致（{len(shas)} 種の異なる回路を別々に測定）',
+                {'verified': False, 'dut_hashes': sorted(shas)},
+            )
+            rsk_m = add_node(
+                f'RSK:dut_eq:{scope}', 'Risk', 'mechanical', scope, 'Open',
+                f'{scope}: テストベンチ間 DUT 不一致（暗黙の回路差分を検出 — 同一 DUT で全検証を再実行必須）',
+                {
+                    'risk_class': 'HARD_BLOCKER',
+                    'code': f'BLK-DUT-{scope}',
+                    'category': 'DUT Equivalence Mismatch',
+                    'resolution': '全テストベンチ（AC/過渡/PSRR/LVS/PEX）で完全に同一の DUT ハッシュを検証すること（Waiver 不可）',
+                },
+            )
+            add_edge(asm_m, rsk_m, 'exposes_risk')
+
+    for scope, chk in missing_dut_checks:
+        add_node(
+            f'RSK:dut_missing:{scope}:{chk}', 'Risk', 'mechanical', scope, 'Open',
+            f'{scope} · {chk}: DUT ネットリスト SHA-256 が未報告のため同一回路検証を証明できません',
+            {
+                'risk_class': 'PENDING_CHECK',
+                'code': f'PND-DUT-{chk[:12]}',
+                'category': 'Unbound DUT Hash',
+                'resolution': '測定オラクルから dut_sha256 を出力して同一性を証明すること（Waiver 代替不可）',
+            },
+        )
+
+    # 3. Merkle DAG Stale / Unlock State Integration
+    stale_scopes: set[str] = set()
+    for node_id, st_info in sorted((dag_states or {}).items()):
+        st = str(st_info.get('status') or 'Unverified')
+        if st in ('Stale', 'Unverified'):
+            stale_scopes.add(node_id)
+            reason_str = ', '.join(str(r) for r in (st_info.get('reasons') or [st]))
+            add_node(
+                f'RSK:dag:{node_id}', 'Risk', 'mechanical', node_id, 'Open',
+                f'DAG ノード {node_id} が {st}（理由: {reason_str}）のため下流の主張は未確定',
+                {
+                    'risk_class': 'PENDING_CHECK',
+                    'code': f'PND-DAG-{node_id}',
+                    'category': f'DAG {st}',
+                    'resolution': f'{node_id} を現在の凍結入力に対して再検証し Valid にすること（Waiver 不可）',
+                },
+            )
+
+    # 4. Layer-0 CI Structural Gates
+    l0 = layer0_ci or {}
+    if l0:
+        if not l0.get('hg1_freeze_intact', True):
+            add_node(
+                'RSK:l0:freeze', 'Risk', 'mechanical', 'Top', 'Open',
+                'HG1 凍結契約またはテストベンチの改ざん・ハッシュ不一致を検出',
+                {
+                    'risk_class': 'HARD_BLOCKER',
+                    'code': 'BLK-FREEZE',
+                    'category': 'HG1 Freeze Integrity',
+                    'resolution': 'HG1 凍結ハッシュと一致する環境で全 CI を再実行すること（Waiver 不可）',
+                },
+            )
+        if l0.get('all_can_tapeout') is False:
+            raw_nodes = l0.get('nodes') or l0.get('node_results') or []
+            unready = [str(n.get('id') or n.get('node') or '?') for n in raw_nodes if not n.get('can_tapeout')]
+            # Classify PENDING nodes as PENDING_CHECK, and FAIL nodes as HARD_BLOCKER!
+            any_hard_fail = False
+            for n in raw_nodes:
+                if n.get('can_tapeout'):
+                    continue
+                nid = str(n.get('id') or n.get('node') or 'Node')
+                vals = [str(v).upper() for k, v in n.items() if k not in ('id', 'node', 'node_type', 'can_tapeout')]
+                if any('FAIL' in v for v in vals):
+                    any_hard_fail = True
+                    add_node(
+                        f'RSK:l0:node_fail:{nid}', 'Risk', 'mechanical', nid, 'Open',
+                        f'ノード {nid} の自動サインオフで FAIL を検出',
+                        {
+                            'risk_class': 'HARD_BLOCKER',
+                            'code': f'BLK-NODE-{nid}',
+                            'category': 'Automated Signoff',
+                            'resolution': f'{nid} の物理・電気違反を解消すること（Waiver 不可）',
+                        },
+                    )
+                else:
+                    add_node(
+                        f'RSK:l0:node_pnd:{nid}', 'Risk', 'mechanical', nid, 'Open',
+                        f'ノード {nid} の自動サインオフが未完了（PENDING）',
+                        {
+                            'risk_class': 'PENDING_CHECK',
+                            'code': f'PND-NODE-{nid}',
+                            'category': 'Automated Signoff Pending',
+                            'resolution': f'{nid} の全必須サインオフ工程を完了させること（Waiver 代替不可）',
+                        },
+                    )
+            if not raw_nodes and not any_hard_fail:
+                add_node(
+                    'RSK:l0:unready', 'Risk', 'mechanical', 'Top', 'Open',
+                    f'Layer-0 自動サインオフ未通過 ({", ".join(unready) or "all_can_tapeout=false"})',
+                    {
+                        'risk_class': 'HARD_BLOCKER',
+                        'code': 'BLK-L0',
+                        'category': 'Automated Signoff',
+                        'resolution': '全必須ノードの Automated Signoff を通過させること（Waiver 不可）',
+                    },
+                )
+        for idx, chk in enumerate(l0.get('must_checks') or [], 1):
+            if not chk.get('passed', False):
+                cid = _opt_str(chk.get('contract_id') or f'C{idx:02d}', 32)
+                add_node(
+                    f'RSK:l0:must:{idx:02d}', 'Risk', 'mechanical', cid, 'Open',
+                    f'{chk["metric"]}: {chk["worst_measured"]} ({chk["worst_corner"]}) が Must {chk["must_limit"]} 未達',
+                    {
+                        'risk_class': 'HARD_BLOCKER',
+                        'code': f'BLK-{cid}',
+                        'category': 'Hard Spec Violation',
+                        'resolution': 'Local Fix で Hard Spec を満たすよう修正し再検証すること（Waiver 不可）',
+                    },
+                )
+
+    # 5. Requirements, Mechanical Measurements, Claims & Near-Cliff Calculation
+    spec_rows: list[dict[str, Any]] = []
+    for idx, req in enumerate(requirements or [], 1):
+        scope = _opt_str(req.get('block') or req.get('scope') or 'Top', 48)
+        name = _opt_str(req.get('name') or req.get('parameter') or f'Spec-{idx}', 80)
+        tier = 'target' if str(req.get('spec_tier', 'hard')).lower() == 'target' else 'hard'
+        direction = 'min' if req.get('direction') == 'min' else 'max'
+        unit = _opt_str(req.get('unit'), 24)
+        lim_f = float(req['limit'])
+        meas_f = float(req['measured'])
+        ppm = _margin_ppm(meas_f, lim_f, direction, unit)
+        margin_display = _opt_str(req.get('margin_text'), 64)
+        tone = _opt_str(req.get('tone'), 16)
+        if not tone:
+            tone = 'fail' if ppm < 0 else ('warn' if ppm < 150_000 else 'pass')
+        passed = (tone != 'fail')
+
+        req_id = add_node(
+            f'REQ:{idx:02d}', 'Requirement', 'mechanical', scope, 'Frozen',
+            f'{scope} · {name} ({">=" if direction == "min" else "<="} {req["limit"]} {unit})'.strip(),
+            {'tier': tier, 'direction': direction, 'unit': unit, 'limit_str': str(req['limit'])},
+        )
+        evi_id = add_node(
+            f'EVI:spec:{idx:02d}', 'Evidence', 'mechanical', scope, 'Measured',
+            f'Worst={req["measured"]} {unit} @ {_opt_str(req.get("corner"), 64)}'.strip(),
+            {
+                'measured_str': str(req['measured']),
+                'typ_str': '' if req.get('typ') is None else str(req['typ']),
+                'corner': _opt_str(req.get('corner') or 'All PVT', 64),
+                'margin_ppm': ppm,
+                'margin_text': margin_display,
+            },
+        )
+        ver_id = add_node(
+            f'VER:spec:{idx:02d}', 'Verification', 'mechanical', scope, 'Pass' if passed else 'Fail',
+            f'{name}: {"PASS" if passed else "FAIL"} ({margin_display or ppm})',
+            {'margin_ppm': ppm, 'tone': tone},
+        )
+        if scope in stale_scopes:
+            clm_status = 'Stale'
+        elif passed:
+            clm_status = 'Verified'
+        else:
+            clm_status = 'Falsified'
+        clm_id = add_node(
+            f'CLM:spec:{idx:02d}', 'Claim', 'mechanical', scope, clm_status,
+            f'{scope} · {name} meets {tier.upper()} specification',
+            {'tier': tier, 'tone': tone, 'margin_ppm': ppm},
+        )
+        add_edge(clm_id, req_id, 'requires')
+        add_edge(evi_id, ver_id, 'supports')
+        if passed and scope not in stale_scopes:
+            add_edge(ver_id, clm_id, 'verifies')
+        elif not passed:
+            add_edge(ver_id, clm_id, 'falsifies')
+            if tier == 'hard':
+                rsk_id = add_node(
+                    f'RSK:spec:{idx:02d}', 'Risk', 'mechanical', scope, 'Open',
+                    f'{name}: {req["measured"]} {unit} ({_opt_str(req.get("corner"), 48)}) が Hard Spec 未達 ({margin_display})'.strip(),
+                    {
+                        'risk_class': 'HARD_BLOCKER',
+                        'code': f'BLK-SPEC-{idx:02d}',
+                        'category': f'Hard Spec · {scope}',
+                        'resolution': 'Local Fix で Hard Spec を満たすよう修正し再検証すること（Waiver 不可）',
+                    },
+                )
+                add_edge(ver_id, rsk_id, 'exposes_risk')
+            else:
+                rsk_id = add_node(
+                    f'RSK:target:{idx:02d}', 'Risk', 'mechanical', scope, 'Open',
+                    f'{name}: 設計 Target ({req["limit"]} {unit}) に対し {req["measured"]} {unit} ({margin_display})',
+                    {
+                        'risk_class': 'ADVISORY',
+                        'code': f'ADV-TGT-{idx:02d}',
+                        'category': f'Design Target · {scope}',
+                        'resolution': 'Hard Spec は適合済。残予算に余裕がある場合のみ改善検討',
+                    },
+                )
+                add_edge(ver_id, rsk_id, 'exposes_risk')
+
+        spec_rows.append({
+            'id': f'REQ:{idx:02d}',
+            'block': scope,
+            'name': name,
+            'tier': tier,
+            'direction': direction,
+            'unit': unit,
+            'limit_str': str(req['limit']),
+            'typ_str': '—' if req.get('typ') is None else str(req['typ']),
+            'measured_str': str(req['measured']),
+            'corner': _opt_str(req.get('corner') or 'All PVT', 64),
+            'margin_ppm': ppm,
+            'margin_text': margin_display,
+            'tone': tone,
+            'claim_status': clm_status,
+        })
+
+    # 6. Verification Coverage Matrix
+    cov_rows: list[dict[str, Any]] = []
+    for idx, c in enumerate(coverage or [], 1):
+        t_name = _clean_str(c.get('test') or f'Test-{idx}', 'coverage.test', 80)
+        planned = max(0, _int_val(int(c.get('planned', 0)), 'coverage.planned'))
+        executed = max(0, _int_val(int(c.get('executed', 0)), 'coverage.executed'))
+        failed = max(0, _int_val(int(c.get('failed', 0)), 'coverage.failed'))
+        required = bool(c.get('required', True))
+        pct = int(round(executed * 100 / planned)) if planned > 0 else 100
+        if failed > 0:
+            st = 'FAIL'
+            add_node(
+                f'RSK:cov_fail:{idx:02d}', 'Risk', 'mechanical', 'Verification', 'Open',
+                f'{t_name}: {failed} 件の失敗または収束不良を検出',
+                {
+                    'risk_class': 'HARD_BLOCKER',
+                    'code': f'BLK-COV-{idx:02d}',
+                    'category': 'Verification Failure',
+                    'resolution': '失敗・非収束条件を解消して全件再実行すること（Waiver 不可）',
+                },
+            )
+        elif required and executed < planned:
+            st = 'PENDING'
+            add_node(
+                f'RSK:cov_pnd:{idx:02d}', 'Risk', 'mechanical', 'Verification', 'Open',
+                f'{t_name}: 計画 {planned} 条件中 {executed} 条件のみ実行（網羅率 {pct}%）',
+                {
+                    'risk_class': 'PENDING_CHECK',
+                    'code': f'PND-COV-{idx:02d}',
+                    'category': 'Incomplete Coverage',
+                    'resolution': '未実行の必須条件を全件完走させること（Waiver 代替不可）',
+                },
+            )
+        else:
+            st = 'COMPLETE'
+        add_node(
+            f'VER:cov:{idx:02d}', 'Verification', 'mechanical', 'Verification', st,
+            f'{t_name}: {executed}/{planned} executed ({pct}%), failed={failed}',
+            {'planned': planned, 'executed': executed, 'failed': failed, 'coverage_pct': pct},
+        )
+        cov_rows.append({
+            'test': t_name,
+            'planned': planned,
+            'executed': executed,
+            'failed': failed,
+            'coverage_pct': pct,
+            'required': required,
+            'status': st,
+            'note': _opt_str(c.get('note'), 160),
+        })
+
+    # 7. Explicit Pending Checks, Waivable Risks & Advisories
+    for idx, p in enumerate(pending_checks or [], 1):
+        pid = _opt_str(p.get('id') or f'PND-{idx:02d}', 32)
+        add_node(
+            f'RSK:pnd:{idx:02d}', 'Risk', 'mechanical', _opt_str(p.get('category') or 'Signoff', 48), 'Open',
+            _opt_str(p.get('summary') or p.get('rule') or pid, 220),
+            {
+                'risk_class': 'PENDING_CHECK',
+                'code': pid,
+                'category': _opt_str(p.get('category') or 'Pending Verification', 48),
+                'resolution': _opt_str(p.get('resolution') or '製造リリース前に完了・証跡照合必須（Waiver 不可）', 200),
+            },
+        )
+
+    l1 = layer1_reviewer or {}
+    aud = audit or {}
+    if l1.get('verdict') == 'BLOCK' and int(l1.get('p0_count', 0)) > 0:
+        add_node(
+            'RSK:l1:p0', 'Risk', 'mechanical', 'PeerReview', 'Open',
+            f'独立レビュアーが P0 指摘 {int(l1["p0_count"])} 件により BLOCK 判定',
+            {
+                'risk_class': 'HARD_BLOCKER',
+                'code': 'BLK-REV-P0',
+                'category': 'Independent Peer Review',
+                'resolution': 'P0 指摘箇所を修正し独立再監査を通過させること',
+            },
+        )
+
+    raw_waivers = waivable_risks if waivable_risks is not None else (aud.get('waivers') or [])
+    for idx, w in enumerate(raw_waivers, 1):
+        wid = _opt_str(w.get('id') or f'W-{idx:02d}', 32)
+        cls = str(w.get('classification') or 'WAIVABLE_RISK').upper()
+        if cls == 'PENDING_CHECK':
+            add_node(
+                f'RSK:wpnd:{idx:02d}', 'Risk', 'mechanical', _opt_str(w.get('source') or 'Pending', 48), 'Open',
+                _opt_str(w.get('rule') or w.get('summary') or wid, 220),
+                {
+                    'risk_class': 'PENDING_CHECK',
+                    'code': wid,
+                    'category': _opt_str(w.get('source') or 'Pending Check', 48),
+                    'resolution': _opt_str(w.get('impact') or '完了必須（Waiver 不可）', 200),
+                },
+            )
+        elif cls == 'ADVISORY':
+            add_node(
+                f'RSK:wadv:{idx:02d}', 'Risk', 'ai_unverified', _opt_str(w.get('source') or 'Advisory', 48), 'Open',
+                _opt_str(w.get('rule') or wid, 220),
+                {
+                    'risk_class': 'ADVISORY',
+                    'code': wid,
+                    'category': 'Advisory',
+                    'resolution': _opt_str(w.get('impact'), 200),
+                },
+            )
+        else:
+            add_node(
+                f'RSK:waiv:{idx:02d}', 'Risk', 'mechanical', _opt_str(w.get('category') or w.get('source') or 'Risk', 48), 'Open',
+                _opt_str(w.get('rule') or w.get('summary') or wid, 220),
+                {
+                    'risk_class': 'WAIVABLE_RISK',
+                    'code': wid,
+                    'category': _opt_str(w.get('category') or w.get('source') or 'Residual Risk', 48),
+                    'impact': _opt_str(w.get('impact'), 200),
+                    'reviewer_assessment': _opt_str(w.get('reviewer_assessment') or 'ACCEPTABLE_WITH_CAUTION', 48),
+                    'resolution': 'Design Authority による明示的 ACCEPT または REJECT 裁定が必要',
+                },
+            )
+
+    for idx, adv in enumerate(advisories or [], 1):
+        aid = _opt_str(adv.get('id') or f'ADV-{idx:02d}', 32)
+        add_node(
+            f'RSK:adv:{idx:02d}', 'Risk', 'ai_unverified', 'Advisory', 'Open',
+            _opt_str(adv.get('summary') or aid, 220),
+            {'risk_class': 'ADVISORY', 'code': aid, 'category': _opt_str(adv.get('note') or 'Advisory', 48), 'resolution': ''},
+        )
+    for idx, f in enumerate(aud.get('findings') or [], 1):
+        if str(f.get('severity', '')).upper() in ('P2', 'P3'):
+            fid = _opt_str(f.get('id') or f'F-{idx:02d}', 32)
+            add_node(
+                f'RSK:fadv:{idx:02d}', 'Risk', 'ai_unverified', _opt_str(f.get('node') or 'Advisory', 48), 'Open',
+                f'{_opt_str(f.get("node"), 32)}: {_opt_str(f.get("summary"), 190)}'.strip(': '),
+                {'risk_class': 'ADVISORY', 'code': fid, 'category': _opt_str(f.get('category') or 'Advisory', 48), 'resolution': ''},
+            )
+
+    # 8. AI Unverified Commentary Nodes (strictly isolated from `verifies` edges!)
+    if aud.get('rationale'):
+        rev_node = add_node(
+            'DEC:ai_reviewer', 'Decision', 'ai_unverified', 'PeerReview', 'Recorded',
+            _opt_str(aud['rationale'], 240),
+            {'role': 'Independent Peer Reviewer', 'model': _opt_str(l1.get('model_id') or aud.get('reviewer_model'), 80)},
+        )
+        add_edge(rev_node, cur_art_id, 'supports')
+
+    ba = (l0.get('budget_accounting') if isinstance(l0, dict) else None) or {}
+    hard_cap_cents = int(ba.get('hard_cap_usd_cents', 0))
+    spent_cents = int(ba.get('spent_usd_cents', 0))
+    max_cpu_min = int(ba.get('max_cpu_minutes', 0))
+    spent_cpu_min = int(ba.get('spent_cpu_minutes', 0))
+    att_used = int((attempt_budget or {}).get('used', ba.get('attempts_used', 0)))
+    att_max = int((attempt_budget or {}).get('max', ba.get('max_attempts', 0)))
+    deadline = _opt_str((attempt_budget or {}).get('deadline'), 64)
+
+    graph = {
+        'schema': GRAPH_SCHEMA,
+        'project': proj,
+        'epoch': ep,
+        'candidate_id': cand,
+        'nodes': nodes,
+        'edges': edges,
+        'tables': {
+            'specs': spec_rows,
+            'coverage': cov_rows,
+            'trials': trial_rows,
+            'bindings': binding_rows,
+        },
+        'meta': {
+            'all_can_tapeout': bool(l0.get('all_can_tapeout', True)) if l0 else True,
+            'hg1_freeze_intact': bool(l0.get('hg1_freeze_intact', True)) if l0 else True,
+            'reviewer_verdict': _opt_str(l1.get('verdict') or aud.get('verdict') or 'PASS_TO_HUMAN', 32),
+            'reviewer_p0_count': int(l1.get('p0_count', 0)),
+            'stale_scopes': sorted(stale_scopes),
+            'budget': {
+                'hard_cap_usd_cents': hard_cap_cents,
+                'spent_usd_cents': spent_cents,
+                'remaining_usd_cents': max(0, hard_cap_cents - spent_cents),
+                'remaining_pct': int(round(max(0, hard_cap_cents - spent_cents) * 100 / max(1, hard_cap_cents))) if hard_cap_cents else 0,
+                'remaining_cpu_minutes': max(0, max_cpu_min - spent_cpu_min),
+                'attempts_used': att_used,
+                'attempts_max': att_max,
+                'attempts_exhausted': att_max > 0 and att_used >= att_max,
+                'deadline': deadline,
+            },
+        },
+    }
+    verify_graph(graph)
+    return graph
+
+
+def verify_graph(graph: dict[str, Any]) -> str:
+    """Enforce structural, provenance, DUT equivalence, and Merkle stale invariants on G."""
+    if not isinstance(graph, dict) or graph.get('schema') != GRAPH_SCHEMA:
+        raise ValueError('unsupported evidence graph schema')
+    canonical(graph)  # Strictly reject floats, NaNs, or non-canonical types.
+
+    by_id: dict[str, dict[str, Any]] = {}
+    for n in graph.get('nodes') or []:
+        fields(n, {'id', 'kind', 'origin', 'scope', 'status', 'summary', 'attrs'}, 'graph.node')
+        if n['kind'] not in NODE_KINDS or n['origin'] not in ORIGINS:
+            raise ValueError(f'invalid node kind or origin: {n["id"]}')
+        if n['id'] in by_id:
+            raise ValueError(f'duplicate node id: {n["id"]}')
+        if n['kind'] == 'Risk':
+            rc = n['attrs'].get('risk_class')
+            if rc not in RISK_CLASSES:
+                raise ValueError(f'invalid risk_class on {n["id"]}: {rc!r}')
+        by_id[n['id']] = n
+
+    verified_claims: set[str] = set()
+    for e in graph.get('edges') or []:
+        fields(e, {'from', 'to', 'kind'}, 'graph.edge')
+        if e['kind'] not in EDGE_KINDS:
+            raise ValueError(f'invalid edge kind: {e["kind"]}')
+        if e['from'] not in by_id or e['to'] not in by_id:
+            raise ValueError(f'dangling edge: {e["from"]} -> {e["to"]}')
+        src = by_id[e['from']]
+        dst = by_id[e['to']]
+        # Invariant 1: No AI self-certification!
+        if e['kind'] == 'verifies':
+            if src['origin'] == 'ai_unverified':
+                raise ValueError(f'ai_unverified node cannot emit verifies edge: {src["id"]}')
+            if dst['kind'] == 'Claim':
+                verified_claims.add(dst['id'])
+
+    stale_scopes = set((graph.get('meta') or {}).get('stale_scopes') or [])
+    for nid, n in by_id.items():
+        if n['kind'] == 'Claim' and n['status'] == 'Verified':
+            if nid not in verified_claims:
+                raise ValueError(f'Verified Claim lacks mechanical verifies edge: {nid}')
+            # Invariant 3: Merkle Stale Propagation!
+            if n['scope'] in stale_scopes:
+                raise ValueError(f'Claim in stale DAG scope cannot be Verified: {nid}')
+
+    # Invariant 2: Mechanical DUT Equivalence Check!
+    duts_per_scope: dict[str, set[str]] = defaultdict(set)
+    for b in ((graph.get('tables') or {}).get('bindings') or []):
+        if b.get('dut_sha256'):
+            duts_per_scope[b['scope']].add(b['dut_sha256'])
+    blocker_scopes = {
+        n['scope'] for n in by_id.values()
+        if n['kind'] == 'Risk' and n['attrs'].get('risk_class') == 'HARD_BLOCKER'
+        and n['attrs'].get('category') == 'DUT Equivalence Mismatch'
+    }
+    for scope, shas in duts_per_scope.items():
+        if len(shas) > 1 and scope not in blocker_scopes:
+            raise ValueError(f'unrecorded DUT equivalence mismatch for scope {scope}')
+
+    return digest(graph)
+
+
+def project_view(
+    graph: dict[str, Any],
+    query: str = 'hg2_trr',
+    *,
+    collapse_ai_first: bool = True,
+) -> dict[str, Any]:
+    """Formal cognitive projection P = T(G, Q, H) with Lossless Risk verification."""
+    graph_sha = verify_graph(graph)
+    if query not in QUERIES:
+        raise ValueError(f'unsupported cognitive query: {query}')
+
+    hard_blockers: list[dict[str, Any]] = []
+    pending_checks: list[dict[str, Any]] = []
+    waivable_risks: list[dict[str, Any]] = []
+    advisories: list[dict[str, Any]] = []
+    assumptions_out: list[dict[str, Any]] = []
+    ai_items: list[dict[str, Any]] = []
+
+    for n in graph['nodes']:
+        if n['kind'] == 'Risk':
+            rc = n['attrs']['risk_class']
+            entry = {
+                'node_id': n['id'],
+                'id': str(n['attrs'].get('code') or n['id']),
+                'category': str(n['attrs'].get('category') or n['scope']),
+                'summary': n['summary'],
+                'rule': n['summary'],
+                'impact': str(n['attrs'].get('impact') or n['attrs'].get('resolution') or ''),
+                'resolution': str(n['attrs'].get('resolution') or ''),
+                'reviewer_assessment': str(n['attrs'].get('reviewer_assessment') or 'ACCEPTABLE_WITH_CAUTION'),
+            }
+            if rc == 'HARD_BLOCKER':
+                hard_blockers.append(entry)
+            elif rc == 'PENDING_CHECK':
+                pending_checks.append(entry)
+            elif rc == 'WAIVABLE_RISK':
+                waivable_risks.append(entry)
+            else:
+                advisories.append(entry)
+        elif n['kind'] == 'Assumption':
+            assumptions_out.append({
+                'node_id': n['id'],
+                'id': n['id'].removeprefix('ASM:'),
+                'scope': n['scope'],
+                'status': n['status'],
+                'origin': n['origin'],
+                'summary': n['summary'],
+            })
+        elif n['origin'] == 'ai_unverified' and n['kind'] == 'Decision':
+            ai_items.append({
+                'node_id': n['id'],
+                'scope': n['scope'],
+                'role': str(n['attrs'].get('role') or 'AI Agent'),
+                'model': str(n['attrs'].get('model') or ''),
+                'summary': n['summary'],
+            })
+
+    meta = graph['meta']
+    bud = meta['budget']
+    tapeout_allowed = (
+        len(hard_blockers) == 0
+        and len(pending_checks) == 0
+        and bool(meta['all_can_tapeout'])
+        and bool(meta['hg1_freeze_intact'])
+        and meta['reviewer_verdict'] != 'BLOCK'
+    )
+    if not tapeout_allowed:
+        overall_status = 'TAPEOUT_BLOCKED'
+        reasons = []
+        if hard_blockers:
+            reasons.append(f'Hard Blocker {len(hard_blockers)} 件')
+        if pending_checks:
+            reasons.append(f'未完了必須検証（Pending Check）{len(pending_checks)} 件')
+        headline_reason = ' / '.join(reasons) or 'Layer-0 または Layer-1 ゲート未通過'
+    elif waivable_risks:
+        overall_status = 'READY_WITH_WAIVERS'
+        headline_reason = f'全 Hard Spec・必須検証通過 ／ 要裁定 Waiver {len(waivable_risks)} 件'
+    else:
+        overall_status = 'READY_FOR_SIGNOFF'
+        headline_reason = '全 Hard Spec・必須検証・独立ピアレビュー通過（Waiver 不要）'
+
+    specs = list(graph['tables']['specs'])
+    hard_specs = sorted([s for s in specs if s['tier'] == 'hard'], key=lambda r: r['margin_ppm'])
+    near_cliff_top3 = hard_specs[:3]
+
+    worst_metric = None
+    if hard_specs:
+        w = hard_specs[0]
+        unit = (' ' + w['unit']) if w['unit'] else ''
+        lim_op = '>=' if w['direction'] == 'min' else '<='
+        worst_metric = {
+            'label': w['name'],
+            'value': f'{w["measured_str"]}{unit}',
+            'sub': f'Hard Spec {lim_op} {w["limit_str"]}{unit} ({w["margin_text"]})',
+            'tone': 'bad' if w['tone'] == 'fail' else ('warn' if w['tone'] == 'warn' else 'ok'),
+        }
+
+    att_exhausted = bool(bud['attempts_exhausted'])
+    allowed_actions = {
+        'APPROVE_TAPEOUT': {
+            'available': tapeout_allowed,
+            'label': 'Approve Tapeout',
+            'reason': '全 Blocker・Pending Check 解消済' if tapeout_allowed else f'不可（{headline_reason}）',
+        },
+        'REJECT_TO_ITERATE': {
+            'available': True,
+            'recommended': not tapeout_allowed,
+            'requires_attempt_override': att_exhausted,
+            'label': 'Local Fix & Re-verify',
+            'reason': '追加試行枠の承認が必要' if att_exhausted else '現行設計の局所修正・再検証へ戻す',
+        },
+        'SCRAP_AND_REBUILD': {
+            'available': True,
+            'fallback_shippable': tapeout_allowed,
+            'requires_attempt_override': att_exhausted,
+            'label': 'Archive & Re-explore',
+            'reason': '合格済フォールバックとして保管し別方式を探索' if tapeout_allowed else '未合格の参考アーカイブとして保管し別方式を探索（出荷保証なし）',
+        },
+        'ECO_ROLLBACK_TO_HG1': {
+            'available': True,
+            'label': 'ECO → HG1',
+            'reason': '仕様・検証計画・予算を見直す',
+        },
+        'ABORT_PROJECT': {
+            'available': True,
+            'label': 'Abort Project',
+            'reason': 'プロジェクトを中止する',
+        },
+    }
+
+    bindings = list(graph['tables']['bindings'])
+    dut_by_scope: dict[str, set[str]] = defaultdict(set)
+    for b in bindings:
+        if b['dut_sha256']:
+            dut_by_scope[b['scope']].add(b['dut_sha256'])
+    dut_eq_ok = all(len(v) <= 1 for v in dut_by_scope.values())
+    claims_total = sum(1 for n in graph['nodes'] if n['kind'] == 'Claim')
+    claims_verified = sum(1 for n in graph['nodes'] if n['kind'] == 'Claim' and n['status'] == 'Verified')
+    unverified_assumptions = [a for a in assumptions_out if a['status'] != 'Verified']
+
+    view = {
+        'schema': VIEW_SCHEMA,
+        'query': query,
+        'graph_sha256': graph_sha,
+        'project': graph['project'],
+        'epoch': graph['epoch'],
+        'candidate_id': graph['candidate_id'],
+        'overall_status': overall_status,
+        'tapeout_allowed': tapeout_allowed,
+        'headline_reason': headline_reason,
+        # 5 Cognitive Operations + Trailing Isolated AI Commentary
+        'boundary_cliffs': {
+            'worst_metric': worst_metric,
+            'near_cliff_top3': near_cliff_top3,
+        },
+        'match': {
+            'specs': specs,
+            'coverage': list(graph['tables']['coverage']),
+            'claims_verified': claims_verified,
+            'claims_total': claims_total,
+        },
+        'trace': {
+            'dut_equivalence_ok': dut_eq_ok,
+            'bindings': bindings,
+        },
+        'compare': {
+            'trials': list(graph['tables']['trials']),
+        },
+        'falsify': {
+            'hard_blockers': hard_blockers,
+            'pending_checks': pending_checks,
+            'waivable_risks': waivable_risks,
+            'advisories': advisories,
+            'assumptions': assumptions_out,
+            'unverified_assumption_count': len(unverified_assumptions),
+        },
+        'ai_commentary': {
+            'origin': 'ai_unverified',
+            'placed_after_evidence': True,
+            'collapse_by_default': bool(collapse_ai_first),
+            'items': ai_items,
+        },
+        'budget': bud,
+        'allowed_actions': allowed_actions,
+    }
+    verify_lossless_risk(graph, view)
+    canonical(view)
+    return view
+
+
+def verify_lossless_risk(graph: dict[str, Any], view: dict[str, Any]) -> None:
+    """Guarantee that P = T(G, Q, H) never drops any Blocker, Pending Check, Waiver, or Unverified Assumption."""
+    falsify = view.get('falsify') or {}
+    projected_risk_nodes = {
+        r['node_id']
+        for group in ('hard_blockers', 'pending_checks', 'waivable_risks')
+        for r in (falsify.get(group) or [])
+    }
+    expected_risk_nodes = {
+        n['id'] for n in graph['nodes']
+        if n['kind'] == 'Risk' and n['attrs'].get('risk_class') in ('HARD_BLOCKER', 'PENDING_CHECK', 'WAIVABLE_RISK')
+    }
+    missing_risks = expected_risk_nodes - projected_risk_nodes
+    if missing_risks:
+        raise ValueError(f'lossy risk projection blocked; omitted risks: {sorted(missing_risks)}')
+
+    projected_asm_nodes = {a['node_id'] for a in (falsify.get('assumptions') or [])}
+    expected_asm_nodes = {n['id'] for n in graph['nodes'] if n['kind'] == 'Assumption' and n['status'] != 'Verified'}
+    missing_asms = expected_asm_nodes - projected_asm_nodes
+    if missing_asms:
+        raise ValueError(f'lossy risk projection blocked; omitted unverified assumptions: {sorted(missing_asms)}')

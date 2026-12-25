@@ -53,11 +53,11 @@ def validate_l1_measurement(data):
 
 def validate_work_measurement(data):
     """Validate chip-agnostic Work Atomic Gate output (prism.work-measurement/v1)."""
-    fields(
-        data,
-        {'schema', 'work', 'recipe', 'corners', 'checks', 'metrics', 'budget_usage', 'artifacts'},
-        'work measurement',
-    )
+    allowed = {'schema', 'work', 'recipe', 'corners', 'checks', 'metrics', 'budget_usage', 'artifacts'}
+    for opt in ('check_bindings', 'assumptions'):
+        if isinstance(data, dict) and opt in data:
+            allowed.add(opt)
+    fields(data, allowed, 'work measurement')
     if data['schema'] != WORK_SCHEMA:
         raise ValueError('unsupported work measurement schema')
     if not isinstance(data['work'], str) or not _WORK_ID.fullmatch(data['work']):
@@ -95,6 +95,35 @@ def validate_work_measurement(data):
     for key, val in artifacts.items():
         text(key, 'work.artifact')
         hex_digest(val, f'work.artifacts.{key}')
+
+    if 'check_bindings' in data:
+        bindings = data['check_bindings']
+        if not isinstance(bindings, list):
+            raise ValueError('work.check_bindings must be a list')
+        for item in bindings:
+            if not isinstance(item, dict):
+                raise ValueError('work.check_binding must be a dict')
+            req_keys = {'check', 'dut_sha256', 'planned', 'executed', 'failed'}
+            if 'tb_sha256' in item:
+                req_keys.add('tb_sha256')
+                hex_digest(item['tb_sha256'], 'work.check_binding.tb_sha256')
+            fields(item, req_keys, 'work.check_binding')
+            text(item['check'], 'work.check_binding.check')
+            hex_digest(item['dut_sha256'], 'work.check_binding.dut_sha256')
+            for cnt_key in ('planned', 'executed', 'failed'):
+                if type(item[cnt_key]) is not int or item[cnt_key] < 0:
+                    raise ValueError(f'work.check_binding.{cnt_key} must be a nonnegative int')
+
+    if 'assumptions' in data:
+        assumptions = data['assumptions']
+        if not isinstance(assumptions, list):
+            raise ValueError('work.assumptions must be a list')
+        for item in assumptions:
+            fields(item, {'id', 'summary', 'verified'}, 'work.assumption')
+            text(item['id'], 'work.assumption.id')
+            text(item['summary'], 'work.assumption.summary')
+            if type(item['verified']) is not bool:
+                raise ValueError('work.assumption.verified must be bool')
 
     return digest(data)
 

@@ -497,3 +497,40 @@ footer{text-align:center;padding:20px;color:#6f8897}
 .dossier-md th{background:rgba(45,212,191,.10);color:#99f6e4;font-weight:600}
 .dossier-md tr:nth-child(even) td{background:rgba(255,255,255,.02)}
 .dossier-md strong{color:#f1fbff}
+/* Evidence Graph & Trial Falsification Panel */
+.evidence-panel{margin-top:18px}
+.tag.warn{background:rgba(245,158,11,.15);color:#fcd34d;border-color:rgba(245,158,11,.38)}
+.tag.bad{background:rgba(248,113,113,.15);color:#fca5a5;border-color:rgba(248,113,113,.40)}
+.ev-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:8px}
+.ev-kpi{
+  padding:9px 12px;border-radius:9px;background:var(--glass-inset);border:1px solid var(--line);
+  display:flex;flex-direction:column;gap:2px;
+}
+.ev-kpi span{font:600 11px var(--mono);color:var(--muted)}
+.ev-kpi b{font:700 15px var(--mono);color:var(--teal)}
+.ev-kpi b.warn{color:var(--amber)}
+.ev-kpi b.bad{color:var(--coral)}
+.ev-cols{display:grid;grid-template-columns:1fr 1.25fr;gap:16px}
+.ev-cols h3{margin:8px 0}
+.ev-list{display:flex;flex-direction:column;gap:8px}
+.ev-card{
+  padding:9px 12px;border-radius:9px;background:var(--glass-inset);border:1px solid var(--line);
+  font-size:12.5px;display:flex;flex-direction:column;gap:4px;
+}
+.ev-card.cur{border-color:rgba(45,212,191,.48);box-shadow:inset 0 1px 0 rgba(153,246,228,.12)}
+.ev-card.fail{border-color:rgba(248,113,113,.38)}
+.ev-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ev-head strong{color:var(--ink);font-size:12.5px}
+.ev-head code{font-size:11px}
+.ev-pill{
+  margin-left:auto;font:700 10.5px var(--mono);padding:1px 7px;border-radius:4px;
+  background:rgba(45,212,191,.15);color:#5eead4;border:1px solid rgba(45,212,191,.36);
+}
+.ev-pill.warn{background:rgba(245,158,11,.15);color:#fcd34d;border-color:rgba(245,158,11,.36)}
+.ev-pill.bad{background:rgba(248,113,113,.15);color:#fca5a5;border-color:rgba(248,113,113,.38)}
+.ev-sub{color:var(--muted);font-size:12px;line-height:1.45}
+.ev-res{color:#9cc0d0;font:11.5px var(--mono)}
+@media(max-width:860px){
+  .ev-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ev-cols{grid-template-columns:1fr}
+}

@@ -46,7 +46,8 @@ def _oracle_work(args):
     report = run_work_oracle(
         args.root, args.frozen, cand, args.work,
         repo_id=args.repo_id, allow_unfrozen_dry_run=args.dry_run_unfrozen,
-        expected_oracle_sha256=args.oracle_sha256, timeout=args.timeout,
+        expected_oracle_sha256=args.oracle_sha256, trial_ledger=args.trial_ledger,
+        timeout=args.timeout,
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
@@ -62,20 +63,26 @@ def _hg2_dossier(args):
     from .brief import hg2_dossier, hg2_reviewer_audit
     from .documents import publish
     from .review_sheet import compile_review_html, evaluate_signoff_ssot, hg2_review_md
+    from .trial_ledger import load_trial_ledger, project_trials_for_graph
     layer0 = load_json(args.layer0)
     audit = load_json(args.audit)
     models_doc = load_json(args.models)
     models = models_doc['models'] if isinstance(models_doc, dict) and 'models' in models_doc else models_doc
     manifest = build_manifest(layer0, audit, models)
-    ssot = evaluate_signoff_ssot(manifest, audit)
+    trials = None
+    if args.trial_ledger is not None:
+        records = load_trial_ledger(args.trial_ledger)
+        trials = project_trials_for_graph(records, current_candidate_id=manifest['candidate_id'])
+    ssot = evaluate_signoff_ssot(manifest, audit, trials=trials)
     audit_md = hg2_reviewer_audit(manifest, audit)
     dossier_md = hg2_dossier(manifest, audit)
-    review_md = hg2_review_md(manifest, audit, ssot=ssot)
+    review_md = hg2_review_md(manifest, audit, trials=trials, ssot=ssot)
     review_html = compile_review_html(f'[HG2] Pre-Tapeout Signoff Review · {manifest["project"]}',
                                       review_md, {}, manifest, ssot=ssot)
     if args.output is not None:
         publish(args.output, {
             'hg2_manifest.json': canonical(manifest),
+            'evidence_graph.json': canonical(ssot['evidence_graph']),
             'REVIEWER_AUDIT.md': audit_md.encode('utf-8'),
             'HG2_DOSSIER.md': dossier_md.encode('utf-8'),
             'HG2_REVIEW.md': review_md.encode('utf-8'),
@@ -598,6 +605,7 @@ def main(argv=None):
     o_work.add_argument('--dry-run-unfrozen', action='store_true',
                         help='diagnostic-only local run without HG1 Freeze (sets work_released=false)')
     o_work.add_argument('--oracle-sha256', help='expected HG1-frozen verify/ tree SHA-256')
+    o_work.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path outside chip repo')
     o_work.add_argument('--timeout', type=int, default=120)
     o_work.add_argument('--json', action='store_true')
     o_work.set_defaults(handler=_oracle_work)
@@ -605,6 +613,7 @@ def main(argv=None):
     h2_doc.add_argument('--layer0', type=Path, required=True, help='Layer-0 CI signoff JSON')
     h2_doc.add_argument('--audit', type=Path, required=True, help='Layer-1 Reviewer audit JSON')
     h2_doc.add_argument('--models', type=Path, required=True, help='prism.json or models JSON')
+    h2_doc.add_argument('--trial-ledger', type=Path, help='optional external JSONL Trial Ledger for lineage')
     h2_doc.add_argument('--output', type=Path, help='optional output directory for dossier files')
     h2_doc.add_argument('--json', action='store_true')
     h2_doc.set_defaults(handler=_hg2_dossier)

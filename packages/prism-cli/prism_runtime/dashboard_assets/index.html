@@ -51,6 +51,27 @@
     </section>
   </div>
 
+  <section id="evidencePanel" class="evidence-panel" aria-label="Evidence Graph 反証・境界・試行系譜" hidden>
+    <div class="title">
+      <h2>Evidence Graph · 反証 &amp; 試行系譜</h2>
+      <div class="gantt-meta">
+        <span id="evDutBadge" class="tag">DUT 照合</span>
+        <span id="evClaimBadge" class="tag">Claims</span>
+      </div>
+    </div>
+    <div id="evKpis" class="ev-kpis"></div>
+    <div class="ev-cols">
+      <div>
+        <h3>Near-Cliff Top 3（マージン最薄境界）</h3>
+        <div id="evCliffs" class="ev-list"></div>
+      </div>
+      <div>
+        <h3>Candidate &amp; Ruled-Out Trial Lineage（棄却試行系譜）</h3>
+        <div id="evTrials" class="ev-list"></div>
+      </div>
+    </div>
+  </section>
+
   <section class="gantt-panel" aria-label="エージェント Trajectory ガントチャート">
     <div class="title">
       <h2>エージェント Trajectory</h2>

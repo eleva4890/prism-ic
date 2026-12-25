@@ -11,6 +11,12 @@ from html import escape
 import json
 import re
 
+from prism_core.evidence_graph import (
+    compile_evidence_graph,
+    project_view,
+    verify_graph,
+    verify_lossless_risk,
+)
 from .signoff_plots import (
     PLOT_CATALOG,
     PLOT_PLAN_SCHEMA,
@@ -26,12 +32,14 @@ from .xschem_svg import normalize_xschem_render, render_xschem_svg, validate_xsc
 __all__ = [
     'PLOT_CATALOG',
     'PLOT_PLAN_SCHEMA',
+    'compile_evidence_graph',
     'compile_review_html',
     'evaluate_signoff_ssot',
     'format_physical_margin',
     'hg1_review_md',
     'hg2_review_md',
     'normalize_xschem_render',
+    'project_view',
     'render_bode_sweep_svg',
     'render_budget_breakdown_svg',
     'render_dag_topology_svg',
@@ -44,6 +52,8 @@ __all__ = [
     'render_xschem_svg',
     'validate_plot_plan',
     'validate_xschem_doc',
+    'verify_graph',
+    'verify_lossless_risk',
     'verify_plot_bundle',
 ]
 
@@ -503,260 +513,81 @@ def evaluate_signoff_ssot(
     waivable_risks: list[dict] | None = None,
     advisory_notes: list[dict] | None = None,
     attempt_budget: dict | None = None,
+    assumptions: list[dict] | None = None,
+    check_bindings: list[dict] | None = None,
+    trials: list[dict] | None = None,
+    dag_states: dict[str, dict] | None = None,
+    require_dut_sha256: bool = False,
+    collapse_ai_first: bool = True,
 ) -> dict:
-    """Deterministic Single Source of Truth (SSOT) Signoff Evaluator.
+    """Deterministic Single Source of Truth (SSOT) Signoff Evaluator backed by Evidence Graph G.
 
-    Guarantees that the Executive Banner, Compliance Matrix, Coverage Matrix,
-    4-class Findings, Allowed Actions, and Appendix Manifest NEVER contradict each other.
+    Compiles Evidence Graph G, enforces verify_graph(G), projects P = T(G, 'hg2_trr', H),
+    and verifies Lossless Risk Invariant so no Blocker, Pending Check, Waiver, or Unverified
+    Assumption can ever be omitted or contradicted across Banner, Tables, Actions, and Manifest.
     """
-    l0 = manifest['layer0_ci']
-    l1 = manifest['layer1_reviewer']
-    ba = l0['budget_accounting']
-
-    hard_blockers: list[dict] = []
-    pending_list: list[dict] = []
-    waivable_list: list[dict] = []
-    advisories: list[dict] = list(advisory_notes or [])
-
-    # 1. Layer-0 CI structural gates
-    if not l0.get('hg1_freeze_intact', False):
-        hard_blockers.append({
-            'id': 'BLK-FREEZE',
-            'category': 'HG1 Freeze Integrity',
-            'summary': 'HG1 凍結契約またはテストベンチの改ざん・不一致を検出',
-            'evidence': 'layer0_ci.hg1_freeze_intact == false',
-            'resolution': 'HG1 凍結ハッシュと一致する環境で全 CI を再実行すること（Waiver 不可）',
-        })
-    if not l0.get('all_can_tapeout', False):
-        failing_nodes = [n['node'] for n in (l0.get('node_results') or []) if not n.get('can_tapeout')]
-        hard_blockers.append({
-            'id': 'BLK-L0',
-            'category': 'Automated Signoff',
-            'summary': f'Layer-0 自動検証未達ノード: {", ".join(failing_nodes) or "all_can_tapeout=false"}',
-            'evidence': 'layer0_ci.all_can_tapeout == false',
-            'resolution': '全必須ノードの Automated Signoff を通過させること（Waiver 不可）',
-        })
-    for chk in (l0.get('must_checks') or []):
-        if not chk.get('passed', False):
-            hard_blockers.append({
-                'id': f'BLK-{chk.get("contract_id", "SPEC")}',
-                'category': 'Hard Spec Violation',
-                'summary': f'{chk["metric"]}: {chk["worst_measured"]} ({chk["worst_corner"]}) が Must {chk["must_limit"]} 未達',
-                'evidence': f'layer0_ci.must_checks#{chk.get("contract_id", "SPEC")}',
-                'resolution': '回路・レイアウト修正（Local Fix）または ECO→HG1（Waiver 不可）',
-            })
-
-    # 2. Scorecard Hard Spec evaluation (overrides stale/optimistic manifest fail-closed!)
-    worst_metric_card: dict | None = None
+    enriched_specs: list[dict] = []
     for row in (scorecard or []):
-        margin_txt, tone = format_physical_margin(row)
-        tier = str(row.get('spec_tier', 'hard')).lower()
-        if tier == 'hard' and tone == 'fail':
-            unit = (' ' + str(row.get('unit', ''))) if row.get('unit') else ''
-            lim_op = '>=' if row.get('direction') == 'min' else '<='
-            hard_blockers.append({
-                'id': f'BLK-{row.get("contract_id") or row["name"][:12]}',
-                'category': f'Hard Spec · {row.get("block", "Top")}',
-                'summary': f'{row["name"]}: {row["measured"]}{unit} ({row.get("corner", "")}) が Hard Spec {lim_op} {row["limit"]}{unit} 未達（{margin_txt}）',
-                'evidence': str(row.get('evidence_ref') or f'scorecard#{row["name"]}'),
-                'resolution': 'Local Fix で Hard Spec を満たすよう修正し再検証すること（Waiver 不可）',
-            })
-            if worst_metric_card is None:
-                worst_metric_card = {
-                    'label': row['name'],
-                    'value': f'{row["measured"]}{unit}',
-                    'sub': f'Hard Spec {lim_op} {row["limit"]}{unit} ({margin_txt})',
-                    'tone': 'bad',
-                }
-        elif worst_metric_card is None and tier == 'hard':
-            unit = (' ' + str(row.get('unit', ''))) if row.get('unit') else ''
-            lim_op = '>=' if row.get('direction') == 'min' else '<='
-            worst_metric_card = {
-                'label': row['name'],
-                'value': f'{row["measured"]}{unit}',
-                'sub': f'Hard Spec {lim_op} {row["limit"]}{unit} ({margin_txt})',
-                'tone': 'warn' if tone == 'warn' else 'ok',
-            }
+        m_txt, tone = format_physical_margin(row)
+        enriched_specs.append({**row, 'margin_text': m_txt, 'tone': tone})
 
-    # 3. Verification Coverage Matrix (incomplete required checks -> Pending Check; failed -> Hard Blocker)
-    cov_rows: list[dict] = []
-    for c in (coverage or []):
-        planned = max(0, int(c.get('planned', 0)))
-        executed = max(0, int(c.get('executed', 0)))
-        failed = max(0, int(c.get('failed', 0)))
-        required = bool(c.get('required', True))
-        pct = int(round(executed * 100 / planned)) if planned > 0 else 100
-        if failed > 0:
-            st = 'FAIL'
-            hard_blockers.append({
-                'id': f'BLK-COV-{c["test"][:12]}',
-                'category': 'Verification Failure',
-                'summary': f'{c["test"]}: {failed} 件の失敗または収束不良を検出',
-                'evidence': f'coverage#{c["test"]}',
-                'resolution': '失敗条件を修正して再実行すること（Waiver 不可）',
-            })
-        elif required and executed < planned:
-            st = 'PENDING'
-            pending_list.append({
-                'id': f'PND-COV-{c["test"][:12]}',
-                'category': 'Incomplete Coverage',
-                'summary': f'{c["test"]}: 計画 {planned} 条件中 {executed} 条件のみ実行（網羅率 {pct}%）',
-                'evidence': f'coverage#{c["test"]}',
-                'resolution': '残りの必須条件を全件実行し結果を確定させること（Waiver 代替不可）',
-            })
-        else:
-            st = 'COMPLETE'
-        cov_rows.append({
-            'test': str(c['test']),
-            'planned': planned,
-            'executed': executed,
-            'failed': failed,
-            'coverage_pct': pct,
-            'required': required,
-            'status': st,
-            'note': str(c.get('note') or ''),
-        })
-
-    # 4. Explicit Pending Checks (non-waivable mandatory verification items)
-    for idx, p in enumerate(pending_checks or [], 1):
-        pending_list.append({
-            'id': str(p.get('id') or f'PND-{idx:02d}'),
-            'category': str(p.get('category') or 'Pending Verification'),
-            'summary': str(p.get('summary') or p.get('rule') or ''),
-            'evidence': str(p.get('evidence') or p.get('source') or 'Required Signoff Check'),
-            'resolution': str(p.get('resolution') or '製造リリース前に完了・証跡照合必須（Waiver 不可）'),
-        })
-
-    # 5. Layer-1 Reviewer P0 -> Hard Blocker; classify waivers cleanly into Pending vs Waivable vs Advisory
-    if l1.get('verdict') == 'BLOCK' or int(l1.get('p0_count', 0)) > 0:
-        hard_blockers.append({
-            'id': 'BLK-REVIEWER-P0',
-            'category': 'Independent Peer Review',
-            'summary': f'独立レビュアーが P0 指摘 {l1.get("p0_count", 0)} 件により BLOCK 判定',
-            'evidence': 'REVIEWER_AUDIT.md',
-            'resolution': '指摘箇所を修正して再監査を通すこと',
-        })
-
-    if waivable_risks is not None:
-        for w in waivable_risks:
-            waivable_list.append({
-                'id': str(w.get('id', 'W-01')),
-                'category': str(w.get('category') or w.get('source') or 'Residual Risk'),
-                'rule': str(w.get('rule') or w.get('summary') or ''),
-                'impact': str(w.get('impact') or ''),
-                'reviewer_assessment': str(w.get('reviewer_assessment') or 'ACCEPTABLE_WITH_CAUTION'),
-            })
-    else:
-        for w in (audit.get('waivers') or []):
-            cls = str(w.get('classification') or 'WAIVABLE_RISK').upper()
-            if cls == 'PENDING_CHECK':
-                pending_list.append({
-                    'id': str(w['id']),
-                    'category': str(w.get('source') or 'Pending Check'),
-                    'summary': str(w['rule']),
-                    'evidence': str(w.get('source') or 'audit.waivers'),
-                    'resolution': str(w['impact']),
-                })
-            elif cls == 'ADVISORY':
-                advisories.append({'id': str(w['id']), 'summary': str(w['rule']), 'note': str(w['impact'])})
-            else:
-                waivable_list.append({
-                    'id': str(w['id']),
-                    'category': str(w.get('source') or 'Residual Risk'),
-                    'rule': str(w['rule']),
-                    'impact': str(w['impact']),
-                    'reviewer_assessment': str(w.get('reviewer_assessment') or 'ACCEPTABLE_WITH_CAUTION'),
-                })
-
-    for f in (audit.get('findings') or []):
-        if str(f.get('severity', '')).upper() in ('P2', 'P3'):
-            advisories.append({'id': str(f['id']), 'summary': f'{f.get("node", "")}: {f["summary"]}', 'note': str(f.get('category', 'Info'))})
-
-    # 6. Budget & Attempt feasibility
-    rem_usd = max(0, ba['hard_cap_usd_cents'] - ba['spent_usd_cents'])
-    rem_pct = int(round(rem_usd * 100 / max(1, ba['hard_cap_usd_cents'])))
-    rem_cpu_h = max(0.0, (ba['max_cpu_minutes'] - ba['spent_cpu_minutes']) / 60.0)
-    att_used = int((attempt_budget or {}).get('used', ba.get('attempts_used', 0)))
-    att_max = int((attempt_budget or {}).get('max', ba.get('max_attempts', 0)))
-    att_exhausted = att_max > 0 and att_used >= att_max
-    deadline = str((attempt_budget or {}).get('deadline') or '')
-
-    # 7. Final Deterministic Tapeout Gate & Allowed Actions
-    tapeout_allowed = (
-        len(hard_blockers) == 0
-        and len(pending_list) == 0
-        and bool(l0.get('all_can_tapeout'))
-        and bool(l0.get('hg1_freeze_intact'))
-        and l1.get('verdict') != 'BLOCK'
+    graph = compile_evidence_graph(
+        project=manifest['project'],
+        epoch=int((manifest.get('parent_hg1') or {}).get('epoch', 1)),
+        candidate_id=manifest['candidate_id'],
+        dag_states=dag_states,
+        requirements=enriched_specs,
+        assumptions=assumptions,
+        check_bindings=check_bindings,
+        coverage=coverage,
+        trials=trials,
+        pending_checks=pending_checks,
+        waivable_risks=waivable_risks,
+        advisories=advisory_notes,
+        layer0_ci=manifest['layer0_ci'],
+        layer1_reviewer=manifest['layer1_reviewer'],
+        audit=audit,
+        attempt_budget=attempt_budget,
+        require_dut_sha256=require_dut_sha256,
     )
-    if not tapeout_allowed:
-        overall_status = 'TAPEOUT_BLOCKED'
-        reasons = []
-        if hard_blockers:
-            reasons.append(f'Hard Blocker {len(hard_blockers)} 件')
-        if pending_list:
-            reasons.append(f'未完了必須検証（Pending Check）{len(pending_list)} 件')
-        headline_reason = ' / '.join(reasons) or 'Layer-0 または Layer-1 ゲート未通過'
-    elif waivable_list:
-        overall_status = 'READY_WITH_WAIVERS'
-        headline_reason = f'全 Hard Spec・必須検証通過 ／ 要裁定 Waiver {len(waivable_list)} 件'
-    else:
-        overall_status = 'READY_FOR_SIGNOFF'
-        headline_reason = '全 Hard Spec・必須検証・独立ピアレビュー通過（Waiver 不要）'
-
-    allowed_actions = {
-        'APPROVE_TAPEOUT': {
-            'available': tapeout_allowed,
-            'label': 'Approve Tapeout',
-            'reason': '全 Blocker・Pending Check 解消済' if tapeout_allowed else f'不可（{headline_reason}）',
-        },
-        'REJECT_TO_ITERATE': {
-            'available': True,
-            'recommended': not tapeout_allowed,
-            'requires_attempt_override': att_exhausted,
-            'label': 'Local Fix & Re-verify',
-            'reason': '追加試行枠の承認が必要' if att_exhausted else '現行設計の局所修正・再検証へ戻す',
-        },
-        'SCRAP_AND_REBUILD': {
-            'available': True,
-            'fallback_shippable': tapeout_allowed,
-            'requires_attempt_override': att_exhausted,
-            'label': 'Archive & Re-explore',
-            'reason': '合格済フォールバックとして保管し別方式を探索' if tapeout_allowed else '未合格の参考アーカイブとして保管し別方式を探索（出荷保証なし）',
-        },
-        'ECO_ROLLBACK_TO_HG1': {
-            'available': True,
-            'label': 'ECO → HG1',
-            'reason': '仕様・検証計画・予算を見直す',
-        },
-        'ABORT_PROJECT': {
-            'available': True,
-            'label': 'Abort Project',
-            'reason': 'プロジェクトを中止する',
-        },
-    }
-
+    view = project_view(graph, 'hg2_trr', collapse_ai_first=collapse_ai_first)
+    bud = view['budget']
+    falsify = view['falsify']
     return {
-        'overall_status': overall_status,
-        'tapeout_allowed': tapeout_allowed,
-        'headline_reason': headline_reason,
-        'hard_blockers': hard_blockers,
-        'pending_checks': pending_list,
-        'waivable_risks': waivable_list,
-        'advisories': advisories,
-        'coverage': cov_rows,
-        'worst_metric': worst_metric_card,
+        'overall_status': view['overall_status'],
+        'tapeout_allowed': view['tapeout_allowed'],
+        'headline_reason': view['headline_reason'],
+        'hard_blockers': falsify['hard_blockers'],
+        'pending_checks': falsify['pending_checks'],
+        'waivable_risks': falsify['waivable_risks'],
+        'advisories': falsify['advisories'],
+        'assumptions': falsify['assumptions'],
+        'coverage': view['match']['coverage'],
+        'near_cliff_top3': view['boundary_cliffs']['near_cliff_top3'],
+        'worst_metric': view['boundary_cliffs']['worst_metric'],
+        'trials': view['compare']['trials'],
+        'bindings': view['trace']['bindings'],
+        'dut_equivalence_ok': view['trace']['dut_equivalence_ok'],
+        'ai_commentary': view['ai_commentary'],
         'budget': {
-            'remaining_usd_cents': rem_usd,
-            'remaining_pct': rem_pct,
-            'remaining_cpu_h': round(rem_cpu_h, 2),
-            'attempts_used': att_used,
-            'attempts_max': att_max,
-            'attempts_exhausted': att_exhausted,
-            'deadline': deadline,
+            'remaining_usd_cents': bud['remaining_usd_cents'],
+            'remaining_pct': bud['remaining_pct'],
+            'remaining_cpu_h': round(bud['remaining_cpu_minutes'] / 60.0, 2),
+            'attempts_used': bud['attempts_used'],
+            'attempts_max': bud['attempts_max'],
+            'attempts_exhausted': bud['attempts_exhausted'],
+            'deadline': bud['deadline'],
         },
-        'allowed_actions': allowed_actions,
+        'allowed_actions': view['allowed_actions'],
+        'evidence_graph': graph,
+        'cognitive_view': view,
     }
+
+
+def _short_sha(sha: str) -> str:
+    """Short 12-char digest fingerprint for human tables (full 64-hex lives in Manifest)."""
+    s = str(sha or '').strip()
+    return f'{s[:12]}…' if len(s) > 12 else (s or '—')
 
 
 def hg2_review_md(
@@ -775,14 +606,23 @@ def hg2_review_md(
     waivable_risks: list[dict] | None = None,
     advisory_notes: list[dict] | None = None,
     attempt_budget: dict | None = None,
+    assumptions: list[dict] | None = None,
+    check_bindings: list[dict] | None = None,
+    trials: list[dict] | None = None,
+    dag_states: dict[str, dict] | None = None,
+    require_dut_sha256: bool = False,
+    collapse_ai_first: bool = True,
     layout_scope_title: str | None = None,
     ssot: dict | None = None,
 ) -> str:
-    """Render SSOT-backed Mixed-Signal TRR HG2 Pre-Tapeout Signoff Review (zero raw SHA-256)."""
+    """Render P = T(G, 'hg2_trr', H) Mixed-Signal TRR Review (zero raw 64-hex SHA-256, AI prose last)."""
     ev = ssot or evaluate_signoff_ssot(
         manifest, audit, scorecard=scorecard, coverage=coverage,
         pending_checks=pending_checks, waivable_risks=waivable_risks,
         advisory_notes=advisory_notes, attempt_budget=attempt_budget,
+        assumptions=assumptions, check_bindings=check_bindings,
+        trials=trials, dag_states=dag_states,
+        require_dut_sha256=require_dut_sha256, collapse_ai_first=collapse_ai_first,
     )
     l0 = manifest['layer0_ci']
     l1 = manifest['layer1_reviewer']
@@ -800,26 +640,27 @@ def hg2_review_md(
     l0_ok = len(ev['hard_blockers']) == 0 and bool(l0.get('all_can_tapeout')) and bool(l0.get('hg1_freeze_intact'))
     l0_badge = '🟢 **PASS**（全評価済 Hard Spec 適合・HG1 凍結基準無改ざん）' if l0_ok else f'🔴 **BLOCKED**（Hard Blocker: `{len(ev["hard_blockers"])} 件` — Waiver 不可）'
     pnd_badge = f'🟡 **PENDING ({len(ev["pending_checks"])} 件)**（必須検証未完了 — Waiver 代替不可）' if ev['pending_checks'] else '🟢 **COMPLETE**（必須検証全件完了）'
+    dut_badge = '🟢 **VERIFIED**（全テストベンチ同一 DUT）' if ev.get('dut_equivalence_ok', True) else '🔴 **MISMATCH**（テストベンチ間 DUT 不一致検出）'
 
     lines = [
         f'# [HG2] Pre-Tapeout Signoff Review: {manifest["project"]}',
         '',
-        f'* **Overall Gate Verdict (Deterministic SSOT)**: {status_banner}',
+        f'* **Overall Gate Verdict (Evidence Graph SSOT)**: {status_banner}',
         f'* **Candidate**: `{cand}`{archive_note}　｜　**Spec Baseline**: `HG1 Rev. {manifest["parent_hg1"]["epoch"]}`',
         f'* **Layer 0 · Automated Signoff**: {l0_badge}',
-        f'* **Mandatory Verification Scope**: {pnd_badge}',
+        f'* **Mandatory Verification Scope**: {pnd_badge}　｜　**DUT Equivalence**: {dut_badge}',
         f'* **Layer 1 · Independent Peer Review (`{l1["model_id"]}`)**: `{l1["verdict"]}`（P0: `{l1["p0_count"]}` ／ Waivable Risk: `{len(ev["waivable_risks"])}`）',
-        f'* **Signoff Manifest & Evidence**: [`hg2_manifest.json`]({manifest_link})',
+        f'* **Signoff Manifest & Evidence Graph**: [`hg2_manifest.json`]({manifest_link})',
         '',
         '---',
         '',
-        '## 0. Decision Summary（意思決定サマリ）',
+        '## 0. Decision Summary & Boundary Cliffs（意思決定サマリ・境界判定）',
         '',
         '| 項目 | 判定 / 値 | 備考 |',
         '|---|---|---|',
         f'| **最終ゲート状態** | `{ev["overall_status"]}` | {_cell_safe(ev["headline_reason"])} |',
-        f'| **Hard Blocker（免除不可）** | **`{len(ev["hard_blockers"])} 件`** | 必須仕様違反・Layer-0 失格・Reviewer P0 |',
-        f'| **Pending Check（免除不可）** | **`{len(ev["pending_checks"])} 件`** | 必須検証の未完了・網羅性不足（Waiver 代替不可） |',
+        f'| **Hard Blocker（免除不可）** | **`{len(ev["hard_blockers"])} 件`** | 必須仕様違反・DUT 不一致・Layer-0 失格・Reviewer P0 |',
+        f'| **Pending Check（免除不可）** | **`{len(ev["pending_checks"])} 件`** | 必須検証の未完了・網羅性不足・未検証前提（Waiver 代替不可） |',
         f'| **Waivable Risk（人間裁定）** | **`{len(ev["waivable_risks"])} 件`** | 許容可能な残留リスク（明示的 Accept が必要） |',
         f'| **残予算 / 試行枠** | LLM `{_usd(bud["remaining_usd_cents"])}` ({bud["remaining_pct"]}%) · `{bud["remaining_cpu_h"]:.1f} CPU-h` | 試行 `{bud["attempts_used"]} / {bud["attempts_max"]}`{" ⚠️ 追加試行には裁定が必要" if bud["attempts_exhausted"] else ""} |',
         f'| **Approve Tapeout 可否** | **{"🟢 選択可能" if ev["tapeout_allowed"] else "🔴 選択不可（Unavailable）"}** | {_cell_safe(ev["allowed_actions"]["APPROVE_TAPEOUT"]["reason"])} |',
@@ -838,10 +679,27 @@ def hg2_review_md(
             lines.append(f'| 🟠 **Pending Check** | `{p["id"]}` | {_cell_safe(p["category"])} | {_cell_safe(p["summary"])} | {_cell_safe(p["resolution"])} |')
         lines.append('')
 
+    cliffs = ev.get('near_cliff_top3') or []
+    if cliffs:
+        lines.extend([
+            '### Near-Cliff Top 3（最もマージンが薄い上位 3 項目 — 全 PASS 時も反証確認のため強制表示）',
+            '| Rank | Block | Parameter | Worst-Case | Hard Limit | Physical Margin | Worst Corner |',
+            '|---|---|---|---|---|---|---|',
+        ])
+        for rnk, cl in enumerate(cliffs, 1):
+            u = (' ' + cl['unit']) if cl['unit'] else ''
+            op = '>=' if cl['direction'] == 'min' else '<='
+            icon = '🔴' if cl['tone'] == 'fail' else ('🟡' if cl['tone'] == 'warn' else '🟢')
+            lines.append(
+                f'| **#{rnk}** | {_cell_safe(cl["block"])} | {_cell_safe(cl["name"])} | **`{cl["measured_str"]}{u}`** '
+                f'| `{op} {cl["limit_str"]}{u}` | {icon} `{_cell_safe(cl["margin_text"])}` | {_cell_safe(cl["corner"])} |'
+            )
+        lines.append('')
+
     lines.extend([
         '---',
         '',
-        '## 1. Spec Compliance & Verification Coverage（仕様適合と検証網羅性）',
+        '## 1. Spec Compliance, Coverage & Assumptions（仕様照合・網羅性・前提反証）',
         '',
         '![Spec Margin Dashboard](./visuals/hg2_margin_dashboard.svg)',
         '*▲ 緑＝十分マージンあり ／ 黄＝マージン薄（要確認） ／ 赤＝未達（すべて Post-PEX シミュレーション／物理検証結果）*',
@@ -894,11 +752,53 @@ def hg2_review_md(
                 f'| **{_cell_safe(c["test"])}** | {c["planned"]} | {c["executed"]} | {c["failed"]} | `{c["coverage_pct"]}%` | {st_icon} | {_cell_safe(c["note"] or "—")} |'
             )
 
+    ev_bindings = ev.get('bindings') or []
+    ev_assumptions = ev.get('assumptions') or []
+    if ev_bindings or ev_assumptions:
+        lines.extend([
+            '',
+            '### 1.3 Assumptions & Mechanical DUT Equivalence（前提条件と DUT 同一性検査）',
+            '暗黙のテストベンチ間回路改変を防ぐため、各検証が参照した DUT ダイジェストの一致と前提条件の検証状態を機械管理しています。',
+            '',
+        ])
+        if ev_bindings:
+            lines.extend([
+                '| Scope | Verification Check | DUT Fingerprint | Testbench Fingerprint | Equivalence |',
+                '|---|---|---|---|---|',
+            ])
+            by_sc: dict[str, set[str]] = {}
+            for b in ev_bindings:
+                if b['dut_sha256']:
+                    by_sc.setdefault(b['scope'], set()).add(b['dut_sha256'])
+            for b in ev_bindings:
+                if not b['dut_sha256']:
+                    eq_st = '🟠 UNBOUND'
+                elif len(by_sc.get(b['scope'], set())) == 1:
+                    eq_st = '🟢 MATCH'
+                else:
+                    eq_st = '🔴 MISMATCH'
+                lines.append(
+                    f'| **{ _cell_safe(b["scope"]) }** | {_cell_safe(b["check"])} | `{_short_sha(b["dut_sha256"])}` '
+                    f'| `{_short_sha(b["tb_sha256"])}` | {eq_st} |'
+                )
+            lines.append('')
+        if ev_assumptions:
+            lines.extend([
+                '| Assumption ID | Scope | Origin | Status | 前提・除外条件の内容 |',
+                '|---|---|---|---|---|',
+            ])
+            for a in ev_assumptions:
+                ast_icon = '🟢 Verified' if a['status'] == 'Verified' else ('🔴 Violated' if a['status'] == 'Violated' else '🟠 Unverified')
+                lines.append(
+                    f'| `{_cell_safe(a["id"])}` | {_cell_safe(a["scope"])} | `{a["origin"]}` | {ast_icon} | {_cell_safe(a["summary"])} |'
+                )
+            lines.append('')
+
     lines.extend([
         '',
         '---',
         '',
-        '## 2. Design Inspection（回路図・レイアウト・設計意図）',
+        '## 2. Design Inspection & Candidate Lineage（回路図・レイアウト・棄却試行系譜）',
         '',
     ])
     layout_heading = layout_scope_title or 'Physical Layout & Floorplan Inspection'
@@ -916,12 +816,26 @@ def hg2_review_md(
             f'### 2.1 {layout_heading}',
             f'![{layout_heading}](./visuals/hg2_layout_top.svg)',
         ])
-    lines.extend([
-        '* **確認ポイント**: 電源・グラウンド配線幅（IR ドロップ・EM）、アナログ／デジタル間ガードリング、ピン位置整合、対称配置',
-        f'* **設計意図（Design Rationale 要約）**: {architect_rationale or "HG1 で凍結した Hard Spec と安定性・電力トレードオフを満たす構成を採用。"}',
-    ])
+    lines.append('* **確認ポイント**: 電源・グラウンド配線幅（IR ドロップ・EM）、アナログ／デジタル間ガードリング、ピン位置整合、対称配置')
     if fallback_summary:
-        lines.append(f'* **前回候補（`{prev_cand or "前回候補"}`）からの差分**: {fallback_summary}')
+        lines.append(f'* **前回候補（`{prev_cand or "前回候補"}`）からの機械的差分**: {fallback_summary}')
+
+    ev_trials = ev.get('trials') or []
+    if ev_trials:
+        lines.extend([
+            '',
+            '### 2.3 Candidate & Ruled-Out Trial Lineage（設計過程で蓄積された棄却・改善系譜）',
+            '`Trial Ledger` にハッシュ連鎖で機械記録された試行履歴です。どの設計領域がどの物理条件で棄却（反証）されたかを追跡できます。',
+            '',
+            '| Trial / Candidate | Scope | DUT Fingerprint | Result | 機械計測された失敗モード / 達成結果 | 採否・後継アクション |',
+            '|---|---|---|---|---|---|',
+        ])
+        for tr in ev_trials:
+            tr_icon = '🟢 PASS (Active)' if (tr['result'] == 'Pass' and tr['is_current']) else ('🟢 PASS (Archived)' if tr['result'] == 'Pass' else '🔴 FAIL (Ruled Out)')
+            lines.append(
+                f'| **`{_cell_safe(tr["trial_id"])}`** | {_cell_safe(tr["work"])} | `{_short_sha(tr["dut_sha256"])}` '
+                f'| {tr_icon} | {_cell_safe(tr["summary"])} | {_cell_safe(tr["resolution"])} |'
+            )
 
     lines.extend([
         '',
@@ -955,13 +869,9 @@ def hg2_review_md(
         '',
         '---',
         '',
-        '## 4. Independent Review & Risk Classification（独立技術監査とリスク分類）',
+        '## 4. Risk Classification & Independent AI Commentary（リスク分類と AI 解釈）',
         '',
-        '### 4.1 独立ピアレビュー所見（補足情報 — 合否判定は Layer 0 SSOT に従属）',
-        f'> **Reviewer Comment (`{l1["model_id"]}`)**:',
-        f'> {audit["rationale"]}',
-        '',
-        '### 4.2 Waivable Risk List（人間による免除裁定対象）',
+        '### 4.1 Waivable Risk List（人間による免除裁定対象）',
         '※ **Hard Blocker** および **Pending Check（未完了必須検証）** はここには含まれず、Waiver 承認による代替はできません。',
         '',
     ])
@@ -979,10 +889,23 @@ def hg2_review_md(
         lines.extend(['* 🟢 裁定対象の Waivable Risk はありません（未完了の必須検証は Section 0 の Pending Check を参照）。', ''])
 
     if ev['advisories']:
-        lines.extend(['### 4.3 Advisory Notes（参考・将来的改善提案 — ブロッカー非該当）'])
+        lines.extend(['### 4.2 Advisory Notes（参考・将来的改善提案 — ブロッカー非該当）'])
         for adv in ev['advisories']:
-            lines.append(f'* **`{adv["id"]}`**: {adv["summary"]}（{adv.get("note", "Advisory")}）')
+            lines.append(f'* **`{adv["id"]}`**: {adv["summary"]}（{adv.get("category") or adv.get("note") or "Advisory"}）')
         lines.append('')
+
+    # Cognitive Independence Protection: AI interpretations are placed AFTER all mechanical tables, plots, and waivers!
+    ai_tag = 'COLLAPSED' if (ev.get('ai_commentary') or {}).get('collapse_by_default', True) else 'OPEN'
+    lines.extend([
+        '### 4.3 AI Interpretation & Peer Review Commentary（`origin: ai_unverified` — 物理証拠の確認後に参照）',
+        f'<!-- AI_COMMENTARY_START:{ai_tag} -->',
+        '> ⚠️ **Cognitive Independence Guard (`origin: ai_unverified`)**: AI の説明・所見は機械的証拠（`verifies`）ではありません。上の図面・波形・境界条件からご自身の判断を形成した後に、見落とし確認の補助として参照してください。',
+        '',
+        f'* **Architect Design Rationale (`ai_unverified`)**: {architect_rationale or "HG1 で凍結した Hard Spec と安定性・電力トレードオフを満たす構成を採用。"}',
+        f'* **Independent Peer Reviewer (`{l1["model_id"]}`, `ai_unverified`)**: {audit["rationale"]}',
+        '<!-- AI_COMMENTARY_END -->',
+        '',
+    ])
 
     att_note = (
         f' ／ **試行枠 `{bud["attempts_used"]} / {bud["attempts_max"]}`（⚠️ 追加試行には人間裁定が必要）**'
@@ -1082,6 +1005,19 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[
         line = lines[i]
         stripped = line.strip()
         if not stripped:
+            i += 1
+            continue
+        if stripped.startswith('<!-- AI_COMMENTARY_START:'):
+            open_attr = '' if 'COLLAPSED' in stripped else ' open'
+            out.append(
+                f'<details class="ai-commentary"{open_attr}>'
+                '<summary>AI 解釈・ピアレビュー所見を表示（origin: ai_unverified — 物理証拠を先に確認推奨）</summary>'
+                '<div class="ai-body">'
+            )
+            i += 1
+            continue
+        if stripped == '<!-- AI_COMMENTARY_END -->':
+            out.append('</div></details>')
             i += 1
             continue
         img = re.fullmatch(r'!\[([^\]]*)\]\(([^)]+)\)', stripped)
@@ -1214,9 +1150,12 @@ def compile_review_html(
     if manifest is not None:
         manifest_payload = dict(manifest)
         if ssot is not None:
+            cv = ssot.get('cognitive_view') or {}
             manifest_payload['ssot_evaluation'] = {
                 'overall_status': ssot['overall_status'],
                 'tapeout_allowed': ssot['tapeout_allowed'],
+                'evidence_graph_sha256': cv.get('graph_sha256'),
+                'dut_equivalence_ok': ssot.get('dut_equivalence_ok', True),
                 'hard_blocker_count': len(ssot['hard_blockers']),
                 'pending_check_count': len(ssot['pending_checks']),
                 'waivable_risk_count': len(ssot['waivable_risks']),
@@ -1292,6 +1231,9 @@ figcaption{{margin-top:7px;font-size:12px;color:#8aa3b2;text-align:center}}
 .manifest-drawer{{margin-top:28px;border:1px solid rgba(118,176,204,.22);border-radius:10px;padding:12px 16px;background:rgba(4,9,14,.65);scroll-margin-top:64px}}
 .manifest-drawer summary{{cursor:pointer;font-weight:600;color:#9cc0d0;font-size:13px}}
 .manifest-drawer pre{{margin:10px 0 0;max-height:420px;overflow:auto;font:11.5px/1.45 Consolas,ui-monospace,monospace;color:#8ab1c4}}
+.ai-commentary{{margin:12px 0;border:1px dashed rgba(245,158,11,.42);border-radius:10px;padding:10px 14px;background:rgba(20,16,8,.45)}}
+.ai-commentary summary{{cursor:pointer;font:600 13px Consolas,ui-monospace,monospace;color:#fcd34d}}
+.ai-commentary .ai-body{{margin-top:10px}}
 footer{{text-align:center;margin-top:22px;font-size:12px;color:#6f8897}}
 @media(max-width:900px){{.kpi-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}main{{padding:18px 16px}}}}
 </style>
