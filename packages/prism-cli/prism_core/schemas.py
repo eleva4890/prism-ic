@@ -349,9 +349,9 @@ def export_json_schema(
                 'category': _str(1, 64),
                 'evidence_ref': _str(1, 120),
                 'summary': _str(1, 240),
-                'waiver_id': _str(1, 32),
+                'waiver_id': {'anyOf': [_str(1, 32), {'type': 'null'}]},
             },
-            required=['id', 'severity', 'node', 'category', 'evidence_ref', 'summary'],
+            required=['id', 'severity', 'node', 'category', 'evidence_ref', 'summary', 'waiver_id'],
         )
         waiver_item = _obj(
             {
