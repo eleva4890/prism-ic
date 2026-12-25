@@ -27,6 +27,8 @@ __all__ = [
     'PLOT_CATALOG',
     'PLOT_PLAN_SCHEMA',
     'compile_review_html',
+    'evaluate_signoff_ssot',
+    'format_physical_margin',
     'hg1_review_md',
     'hg2_review_md',
     'normalize_xschem_render',
@@ -206,11 +208,59 @@ def render_dag_topology_svg(work_nodes: list[str], integration_label: str = 'Top
     return ''.join(parts)
 
 
-def render_margin_heatmap_svg(metrics: list[dict], *, title: str = '性能・マージン一覧ヒートマップ（緑＝余裕 / 黄＝崖際 / 赤＝未達）') -> str:
-    """Deterministic SVG margin heatmap for HG2 1-minute report card."""
+def format_physical_margin(metric: dict) -> tuple[str, str]:
+    """Compute physically meaningful unit margin and tone ('pass' | 'warn' | 'fail').
+
+    Avoids meaningless percentages on angles (deg), decibels (dB), and zero-violation rules.
+    """
+    val = float(metric['measured'])
+    lim = float(metric['limit'])
+    direction = metric.get('direction', 'max')
+    unit = str(metric.get('unit') or '').strip()
+    unit_low = unit.lower()
+    delta = (val - lim) if direction == 'min' else (lim - val)
+    status_hint = str(metric.get('status') or '').upper()
+
+    if unit_low in ('err', 'error', 'errors', 'violation', 'violations') and lim == 0:
+        if val <= 0 and 'FAIL' not in status_hint:
+            return ('0 violations', 'pass')
+        return (f'{int(round(val))} violations', 'fail')
+
+    if delta < 0 or 'FAIL' in status_hint:
+        tone = 'fail'
+    elif 'WARN' in status_hint or 'WAIVER' in status_hint:
+        tone = 'warn'
+    elif unit_low in ('deg', '°'):
+        tone = 'warn' if delta < 8.0 else 'pass'
+    elif unit_low in ('db', 'dbc', 'dbfs'):
+        tone = 'warn' if delta < 3.0 else 'pass'
+    elif lim > 0 and (delta / lim) < 0.15:
+        tone = 'warn'
+    else:
+        tone = 'pass'
+
+    if unit_low in ('deg', '°'):
+        return (f'{delta:+.1f}°', tone)
+    if unit_low in ('db', 'dbc', 'dbfs'):
+        return (f'{delta:+.1f} {unit}', tone)
+    if unit_low in ('mv', 'v', 'uv', 'µv', 'ns', 'us', 'µs', 'ms', 'mhz', 'khz', 'ghz', 'hz'):
+        return (f'{delta:+.1f} {unit}', tone)
+    if unit_low in ('ma', 'ua', 'µa', 'mw', 'uw', 'µw', 'um2', 'µm²'):
+        if lim > 0:
+            pct = (delta / lim) * 100.0
+            return (f'{delta:+.2f} {unit} ({pct:+.1f}%)', tone)
+        return (f'{delta:+.2f} {unit}', tone)
+    if lim > 0:
+        pct = (delta / lim) * 100.0
+        return (f'{delta:+.2g}{(" " + unit) if unit else ""} ({pct:+.0f}%)', tone)
+    return (f'{delta:+.2g}{(" " + unit) if unit else ""}', tone)
+
+
+def render_margin_heatmap_svg(metrics: list[dict], *, title: str = '性能・仕様マージン一覧（緑＝余裕 / 黄＝要注意 / 赤＝未達）') -> str:
+    """Deterministic SVG margin heatmap using physically meaningful units."""
     if not metrics:
         return ''
-    w, row_h = 700, 44
+    w, row_h = 740, 44
     h = 44 + len(metrics) * row_h + 12
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" role="img" aria-label="{_esc(title)}">',
@@ -219,31 +269,27 @@ def render_margin_heatmap_svg(metrics: list[dict], *, title: str = '性能・マ
     ]
     for idx, m in enumerate(metrics):
         y = 42 + idx * row_h
-        status = str(m.get('status', 'PASS')).upper()
-        val = float(m['measured'])
-        lim = float(m['limit'])
+        margin_txt, tone = format_physical_margin(m)
+        val, lim = float(m['measured']), float(m['limit'])
         direction = m.get('direction', 'max')
         if lim > 0:
             pct = ((val - lim) / lim * 100.0) if direction == 'min' else ((lim - val) / lim * 100.0)
         else:
             pct = 100.0 if val == 0 else -100.0
-        if 'FAIL' in status or pct < 0:
-            col, badge = '#f87171', f'未達 {pct:+.0f}%'
-        elif 'WARN' in status or pct < 15:
-            col, badge = '#f59e0b', f'崖際 +{pct:.0f}%'
-        else:
-            col, badge = '#2dd4bf', f'余裕 +{pct:.0f}%'
+        col = '#f87171' if tone == 'fail' else ('#f59e0b' if tone == 'warn' else '#2dd4bf')
+        tier = 'TARGET' if str(m.get('spec_tier', 'hard')).lower() == 'target' else 'HARD'
         unit = (' ' + str(m.get('unit', ''))) if m.get('unit') else ''
         fill_ratio = max(0.08, min(1.0, (pct + 20.0) / 100.0)) if pct >= 0 else 0.08
-        parts.append(f'<text x="16" y="{y + 18}" fill="#e6f6fc" font-size="12" font-family="Segoe UI,sans-serif" font-weight="600">{_esc(m["name"])}</text>')
-        parts.append(f'<text x="16" y="{y + 33}" fill="#7f9bab" font-size="10" font-family="Consolas,monospace">{_esc(m.get("corner", ""))}</text>')
-        bx, bw = 250, 230
+        name_txt = f'{m["name"]} [{tier}]' if tier == 'TARGET' else str(m['name'])
+        parts.append(f'<text x="16" y="{y + 18}" fill="#e6f6fc" font-size="11.8" font-family="Segoe UI,sans-serif" font-weight="600">{_esc(name_txt)}</text>')
+        parts.append(f'<text x="16" y="{y + 33}" fill="#7f9bab" font-size="9.8" font-family="Consolas,monospace">{_esc(m.get("corner", ""))}</text>')
+        bx, bw = 270, 190
         parts.append(f'<rect x="{bx}" y="{y + 11}" width="{bw}" height="14" rx="5" fill="rgba(148,179,196,0.14)"/>')
         parts.append(f'<rect x="{bx}" y="{y + 11}" width="{bw * fill_ratio:.1f}" height="14" rx="5" fill="{col}"/>')
         meas_txt = f"{m['measured']}{unit}"
-        parts.append(f'<text x="{bx + bw + 12}" y="{y + 22}" fill="#effaff" font-size="12" font-family="Consolas,monospace" font-weight="700">{_esc(meas_txt)}</text>')
-        parts.append(f'<rect x="{w - 110}" y="{y + 8}" width="94" height="20" rx="5" fill="rgba(14,28,40,0.9)" stroke="{col}"/>')
-        parts.append(f'<text x="{w - 63}" y="{y + 22}" text-anchor="middle" fill="{col}" font-size="10.5" font-family="Consolas,monospace" font-weight="700">{_esc(badge)}</text>')
+        parts.append(f'<text x="{bx + bw + 10}" y="{y + 22}" fill="#effaff" font-size="11.5" font-family="Consolas,monospace" font-weight="700">{_esc(meas_txt)}</text>')
+        parts.append(f'<rect x="{w - 168}" y="{y + 8}" width="152" height="20" rx="5" fill="rgba(14,28,40,0.9)" stroke="{col}"/>')
+        parts.append(f'<text x="{w - 92}" y="{y + 22}" text-anchor="middle" fill="{col}" font-size="10.2" font-family="Consolas,monospace" font-weight="700">{_esc(margin_txt)}</text>')
     parts.append('</svg>')
     return ''.join(parts)
 
@@ -442,19 +488,275 @@ def hg1_review_md(
     return '\n'.join(lines)
 
 
-def _margin_pill(metric: dict) -> str:
-    status = str(metric.get('status', 'PASS')).upper()
-    val, lim = float(metric['measured']), float(metric['limit'])
-    direction = metric.get('direction', 'max')
-    if lim > 0:
-        pct = ((val - lim) / lim * 100.0) if direction == 'min' else ((lim - val) / lim * 100.0)
+def _cell_safe(text: object) -> str:
+    """Escape raw pipes so a Markdown table cell can never split columns."""
+    return str(text).replace('|', r'\|').replace('\n', ' ')
+
+
+def evaluate_signoff_ssot(
+    manifest: dict,
+    audit: dict,
+    *,
+    scorecard: list[dict] | None = None,
+    coverage: list[dict] | None = None,
+    pending_checks: list[dict] | None = None,
+    waivable_risks: list[dict] | None = None,
+    advisory_notes: list[dict] | None = None,
+    attempt_budget: dict | None = None,
+) -> dict:
+    """Deterministic Single Source of Truth (SSOT) Signoff Evaluator.
+
+    Guarantees that the Executive Banner, Compliance Matrix, Coverage Matrix,
+    4-class Findings, Allowed Actions, and Appendix Manifest NEVER contradict each other.
+    """
+    l0 = manifest['layer0_ci']
+    l1 = manifest['layer1_reviewer']
+    ba = l0['budget_accounting']
+
+    hard_blockers: list[dict] = []
+    pending_list: list[dict] = []
+    waivable_list: list[dict] = []
+    advisories: list[dict] = list(advisory_notes or [])
+
+    # 1. Layer-0 CI structural gates
+    if not l0.get('hg1_freeze_intact', False):
+        hard_blockers.append({
+            'id': 'BLK-FREEZE',
+            'category': 'HG1 Freeze Integrity',
+            'summary': 'HG1 凍結契約またはテストベンチの改ざん・不一致を検出',
+            'evidence': 'layer0_ci.hg1_freeze_intact == false',
+            'resolution': 'HG1 凍結ハッシュと一致する環境で全 CI を再実行すること（Waiver 不可）',
+        })
+    if not l0.get('all_can_tapeout', False):
+        failing_nodes = [n['node'] for n in (l0.get('node_results') or []) if not n.get('can_tapeout')]
+        hard_blockers.append({
+            'id': 'BLK-L0',
+            'category': 'Automated Signoff',
+            'summary': f'Layer-0 自動検証未達ノード: {", ".join(failing_nodes) or "all_can_tapeout=false"}',
+            'evidence': 'layer0_ci.all_can_tapeout == false',
+            'resolution': '全必須ノードの Automated Signoff を通過させること（Waiver 不可）',
+        })
+    for chk in (l0.get('must_checks') or []):
+        if not chk.get('passed', False):
+            hard_blockers.append({
+                'id': f'BLK-{chk.get("contract_id", "SPEC")}',
+                'category': 'Hard Spec Violation',
+                'summary': f'{chk["metric"]}: {chk["worst_measured"]} ({chk["worst_corner"]}) が Must {chk["must_limit"]} 未達',
+                'evidence': f'layer0_ci.must_checks#{chk.get("contract_id", "SPEC")}',
+                'resolution': '回路・レイアウト修正（Local Fix）または ECO→HG1（Waiver 不可）',
+            })
+
+    # 2. Scorecard Hard Spec evaluation (overrides stale/optimistic manifest fail-closed!)
+    worst_metric_card: dict | None = None
+    for row in (scorecard or []):
+        margin_txt, tone = format_physical_margin(row)
+        tier = str(row.get('spec_tier', 'hard')).lower()
+        if tier == 'hard' and tone == 'fail':
+            unit = (' ' + str(row.get('unit', ''))) if row.get('unit') else ''
+            lim_op = '>=' if row.get('direction') == 'min' else '<='
+            hard_blockers.append({
+                'id': f'BLK-{row.get("contract_id") or row["name"][:12]}',
+                'category': f'Hard Spec · {row.get("block", "Top")}',
+                'summary': f'{row["name"]}: {row["measured"]}{unit} ({row.get("corner", "")}) が Hard Spec {lim_op} {row["limit"]}{unit} 未達（{margin_txt}）',
+                'evidence': str(row.get('evidence_ref') or f'scorecard#{row["name"]}'),
+                'resolution': 'Local Fix で Hard Spec を満たすよう修正し再検証すること（Waiver 不可）',
+            })
+            if worst_metric_card is None:
+                worst_metric_card = {
+                    'label': row['name'],
+                    'value': f'{row["measured"]}{unit}',
+                    'sub': f'Hard Spec {lim_op} {row["limit"]}{unit} ({margin_txt})',
+                    'tone': 'bad',
+                }
+        elif worst_metric_card is None and tier == 'hard':
+            unit = (' ' + str(row.get('unit', ''))) if row.get('unit') else ''
+            lim_op = '>=' if row.get('direction') == 'min' else '<='
+            worst_metric_card = {
+                'label': row['name'],
+                'value': f'{row["measured"]}{unit}',
+                'sub': f'Hard Spec {lim_op} {row["limit"]}{unit} ({margin_txt})',
+                'tone': 'warn' if tone == 'warn' else 'ok',
+            }
+
+    # 3. Verification Coverage Matrix (incomplete required checks -> Pending Check; failed -> Hard Blocker)
+    cov_rows: list[dict] = []
+    for c in (coverage or []):
+        planned = max(0, int(c.get('planned', 0)))
+        executed = max(0, int(c.get('executed', 0)))
+        failed = max(0, int(c.get('failed', 0)))
+        required = bool(c.get('required', True))
+        pct = int(round(executed * 100 / planned)) if planned > 0 else 100
+        if failed > 0:
+            st = 'FAIL'
+            hard_blockers.append({
+                'id': f'BLK-COV-{c["test"][:12]}',
+                'category': 'Verification Failure',
+                'summary': f'{c["test"]}: {failed} 件の失敗または収束不良を検出',
+                'evidence': f'coverage#{c["test"]}',
+                'resolution': '失敗条件を修正して再実行すること（Waiver 不可）',
+            })
+        elif required and executed < planned:
+            st = 'PENDING'
+            pending_list.append({
+                'id': f'PND-COV-{c["test"][:12]}',
+                'category': 'Incomplete Coverage',
+                'summary': f'{c["test"]}: 計画 {planned} 条件中 {executed} 条件のみ実行（網羅率 {pct}%）',
+                'evidence': f'coverage#{c["test"]}',
+                'resolution': '残りの必須条件を全件実行し結果を確定させること（Waiver 代替不可）',
+            })
+        else:
+            st = 'COMPLETE'
+        cov_rows.append({
+            'test': str(c['test']),
+            'planned': planned,
+            'executed': executed,
+            'failed': failed,
+            'coverage_pct': pct,
+            'required': required,
+            'status': st,
+            'note': str(c.get('note') or ''),
+        })
+
+    # 4. Explicit Pending Checks (non-waivable mandatory verification items)
+    for idx, p in enumerate(pending_checks or [], 1):
+        pending_list.append({
+            'id': str(p.get('id') or f'PND-{idx:02d}'),
+            'category': str(p.get('category') or 'Pending Verification'),
+            'summary': str(p.get('summary') or p.get('rule') or ''),
+            'evidence': str(p.get('evidence') or p.get('source') or 'Required Signoff Check'),
+            'resolution': str(p.get('resolution') or '製造リリース前に完了・証跡照合必須（Waiver 不可）'),
+        })
+
+    # 5. Layer-1 Reviewer P0 -> Hard Blocker; classify waivers cleanly into Pending vs Waivable vs Advisory
+    if l1.get('verdict') == 'BLOCK' or int(l1.get('p0_count', 0)) > 0:
+        hard_blockers.append({
+            'id': 'BLK-REVIEWER-P0',
+            'category': 'Independent Peer Review',
+            'summary': f'独立レビュアーが P0 指摘 {l1.get("p0_count", 0)} 件により BLOCK 判定',
+            'evidence': 'REVIEWER_AUDIT.md',
+            'resolution': '指摘箇所を修正して再監査を通すこと',
+        })
+
+    if waivable_risks is not None:
+        for w in waivable_risks:
+            waivable_list.append({
+                'id': str(w.get('id', 'W-01')),
+                'category': str(w.get('category') or w.get('source') or 'Residual Risk'),
+                'rule': str(w.get('rule') or w.get('summary') or ''),
+                'impact': str(w.get('impact') or ''),
+                'reviewer_assessment': str(w.get('reviewer_assessment') or 'ACCEPTABLE_WITH_CAUTION'),
+            })
     else:
-        pct = 100.0 if val == 0 else -100.0
-    if 'FAIL' in status or pct < 0:
-        return f'🔴 {pct:+.0f}% 未達'
-    if 'WARN' in status or pct < 15:
-        return f'🟡 +{pct:.0f}%（崖際）'
-    return f'🟢 +{pct:.0f}% 余白'
+        for w in (audit.get('waivers') or []):
+            cls = str(w.get('classification') or 'WAIVABLE_RISK').upper()
+            if cls == 'PENDING_CHECK':
+                pending_list.append({
+                    'id': str(w['id']),
+                    'category': str(w.get('source') or 'Pending Check'),
+                    'summary': str(w['rule']),
+                    'evidence': str(w.get('source') or 'audit.waivers'),
+                    'resolution': str(w['impact']),
+                })
+            elif cls == 'ADVISORY':
+                advisories.append({'id': str(w['id']), 'summary': str(w['rule']), 'note': str(w['impact'])})
+            else:
+                waivable_list.append({
+                    'id': str(w['id']),
+                    'category': str(w.get('source') or 'Residual Risk'),
+                    'rule': str(w['rule']),
+                    'impact': str(w['impact']),
+                    'reviewer_assessment': str(w.get('reviewer_assessment') or 'ACCEPTABLE_WITH_CAUTION'),
+                })
+
+    for f in (audit.get('findings') or []):
+        if str(f.get('severity', '')).upper() in ('P2', 'P3'):
+            advisories.append({'id': str(f['id']), 'summary': f'{f.get("node", "")}: {f["summary"]}', 'note': str(f.get('category', 'Info'))})
+
+    # 6. Budget & Attempt feasibility
+    rem_usd = max(0, ba['hard_cap_usd_cents'] - ba['spent_usd_cents'])
+    rem_pct = int(round(rem_usd * 100 / max(1, ba['hard_cap_usd_cents'])))
+    rem_cpu_h = max(0.0, (ba['max_cpu_minutes'] - ba['spent_cpu_minutes']) / 60.0)
+    att_used = int((attempt_budget or {}).get('used', ba.get('attempts_used', 0)))
+    att_max = int((attempt_budget or {}).get('max', ba.get('max_attempts', 0)))
+    att_exhausted = att_max > 0 and att_used >= att_max
+    deadline = str((attempt_budget or {}).get('deadline') or '')
+
+    # 7. Final Deterministic Tapeout Gate & Allowed Actions
+    tapeout_allowed = (
+        len(hard_blockers) == 0
+        and len(pending_list) == 0
+        and bool(l0.get('all_can_tapeout'))
+        and bool(l0.get('hg1_freeze_intact'))
+        and l1.get('verdict') != 'BLOCK'
+    )
+    if not tapeout_allowed:
+        overall_status = 'TAPEOUT_BLOCKED'
+        reasons = []
+        if hard_blockers:
+            reasons.append(f'Hard Blocker {len(hard_blockers)} 件')
+        if pending_list:
+            reasons.append(f'未完了必須検証（Pending Check）{len(pending_list)} 件')
+        headline_reason = ' / '.join(reasons) or 'Layer-0 または Layer-1 ゲート未通過'
+    elif waivable_list:
+        overall_status = 'READY_WITH_WAIVERS'
+        headline_reason = f'全 Hard Spec・必須検証通過 ／ 要裁定 Waiver {len(waivable_list)} 件'
+    else:
+        overall_status = 'READY_FOR_SIGNOFF'
+        headline_reason = '全 Hard Spec・必須検証・独立ピアレビュー通過（Waiver 不要）'
+
+    allowed_actions = {
+        'APPROVE_TAPEOUT': {
+            'available': tapeout_allowed,
+            'label': 'Approve Tapeout',
+            'reason': '全 Blocker・Pending Check 解消済' if tapeout_allowed else f'不可（{headline_reason}）',
+        },
+        'REJECT_TO_ITERATE': {
+            'available': True,
+            'recommended': not tapeout_allowed,
+            'requires_attempt_override': att_exhausted,
+            'label': 'Local Fix & Re-verify',
+            'reason': '追加試行枠の承認が必要' if att_exhausted else '現行設計の局所修正・再検証へ戻す',
+        },
+        'SCRAP_AND_REBUILD': {
+            'available': True,
+            'fallback_shippable': tapeout_allowed,
+            'requires_attempt_override': att_exhausted,
+            'label': 'Archive & Re-explore',
+            'reason': '合格済フォールバックとして保管し別方式を探索' if tapeout_allowed else '未合格の参考アーカイブとして保管し別方式を探索（出荷保証なし）',
+        },
+        'ECO_ROLLBACK_TO_HG1': {
+            'available': True,
+            'label': 'ECO → HG1',
+            'reason': '仕様・検証計画・予算を見直す',
+        },
+        'ABORT_PROJECT': {
+            'available': True,
+            'label': 'Abort Project',
+            'reason': 'プロジェクトを中止する',
+        },
+    }
+
+    return {
+        'overall_status': overall_status,
+        'tapeout_allowed': tapeout_allowed,
+        'headline_reason': headline_reason,
+        'hard_blockers': hard_blockers,
+        'pending_checks': pending_list,
+        'waivable_risks': waivable_list,
+        'advisories': advisories,
+        'coverage': cov_rows,
+        'worst_metric': worst_metric_card,
+        'budget': {
+            'remaining_usd_cents': rem_usd,
+            'remaining_pct': rem_pct,
+            'remaining_cpu_h': round(rem_cpu_h, 2),
+            'attempts_used': att_used,
+            'attempts_max': att_max,
+            'attempts_exhausted': att_exhausted,
+            'deadline': deadline,
+        },
+        'allowed_actions': allowed_actions,
+    }
 
 
 def hg2_review_md(
@@ -468,109 +770,172 @@ def hg2_review_md(
     soa_summary: str | None = None,
     fallback_summary: str | None = None,
     include_xschem: bool = False,
+    coverage: list[dict] | None = None,
+    pending_checks: list[dict] | None = None,
+    waivable_risks: list[dict] | None = None,
+    advisory_notes: list[dict] | None = None,
+    attempt_budget: dict | None = None,
+    layout_scope_title: str | None = None,
+    ssot: dict | None = None,
 ) -> str:
-    """Render the Mixed-Signal TRR-style HG2 Pre-Tapeout Signoff Review (zero raw SHA-256)."""
+    """Render SSOT-backed Mixed-Signal TRR HG2 Pre-Tapeout Signoff Review (zero raw SHA-256)."""
+    ev = ssot or evaluate_signoff_ssot(
+        manifest, audit, scorecard=scorecard, coverage=coverage,
+        pending_checks=pending_checks, waivable_risks=waivable_risks,
+        advisory_notes=advisory_notes, attempt_budget=attempt_budget,
+    )
     l0 = manifest['layer0_ci']
     l1 = manifest['layer1_reviewer']
-    ba = l0['budget_accounting']
-    rem_usd = max(0, ba['hard_cap_usd_cents'] - ba['spent_usd_cents'])
-    rem_pct = int(round(rem_usd * 100 / max(1, ba['hard_cap_usd_cents'])))
-    rem_cpu_h = max(0.0, (ba['max_cpu_minutes'] - ba['spent_cpu_minutes']) / 60.0)
-    l0_badge = '🟢 **ALL PASS**（全 Hard Spec 適合・凍結テストベンチ改ざん無し）' if l0['all_can_tapeout'] and l0['hg1_freeze_intact'] else '🔴 **FAIL**（Automated Signoff 失格 — Waiver 不可）'
-    if l1['verdict'] == 'PASS_TO_HUMAN':
-        l1_badge = '🟢 **PASS**（致命的指摘 P0: `0 件` ／ 要裁定 Waiver: `0 件`）'
-    elif l1['verdict'] == 'ESCALATE_WITH_WAIVERS':
-        l1_badge = f'🟡 **PASS WITH WAIVERS**（致命的指摘 P0: `0 件` ／ 要裁定 Waiver: `{len(manifest["required_waiver_ids"])} 件`）'
-    else:
-        l1_badge = f'🔴 **BLOCK**（致命的指摘 P0: `{l1["p0_count"]} 件` — 修正差し戻し必須）'
-
+    bud = ev['budget']
     cand = manifest['candidate_id']
     prev_cand = manifest['fallback_archive_refs'][0] if manifest.get('fallback_archive_refs') else None
     archive_note = f'（比較対象アーカイブ: `{prev_cand}`）' if prev_cand else '（初回候補）'
+
+    status_banner = {
+        'TAPEOUT_BLOCKED': f'🔴 **TAPEOUT BLOCKED**（{ev["headline_reason"]}）',
+        'READY_WITH_WAIVERS': f'🟡 **READY WITH WAIVERS**（{ev["headline_reason"]}）',
+        'READY_FOR_SIGNOFF': f'🟢 **READY FOR SIGN-OFF**（{ev["headline_reason"]}）',
+    }[ev['overall_status']]
+
+    l0_ok = len(ev['hard_blockers']) == 0 and bool(l0.get('all_can_tapeout')) and bool(l0.get('hg1_freeze_intact'))
+    l0_badge = '🟢 **PASS**（全評価済 Hard Spec 適合・HG1 凍結基準無改ざん）' if l0_ok else f'🔴 **BLOCKED**（Hard Blocker: `{len(ev["hard_blockers"])} 件` — Waiver 不可）'
+    pnd_badge = f'🟡 **PENDING ({len(ev["pending_checks"])} 件)**（必須検証未完了 — Waiver 代替不可）' if ev['pending_checks'] else '🟢 **COMPLETE**（必須検証全件完了）'
+
     lines = [
         f'# [HG2] Pre-Tapeout Signoff Review: {manifest["project"]}',
         '',
+        f'* **Overall Gate Verdict (Deterministic SSOT)**: {status_banner}',
         f'* **Candidate**: `{cand}`{archive_note}　｜　**Spec Baseline**: `HG1 Rev. {manifest["parent_hg1"]["epoch"]}`',
-        f'* **Automated Signoff (DRC/LVS/PEX/Sim)**: {l0_badge}',
-        f'* **Independent Peer Review (Cross-Vendor Audit)**: {l1_badge}',
-        f'* **Signoff Manifest & GDS Digest**: [`hg2_manifest.json`]({manifest_link})',
+        f'* **Layer 0 · Automated Signoff**: {l0_badge}',
+        f'* **Mandatory Verification Scope**: {pnd_badge}',
+        f'* **Layer 1 · Independent Peer Review (`{l1["model_id"]}`)**: `{l1["verdict"]}`（P0: `{l1["p0_count"]}` ／ Waivable Risk: `{len(ev["waivable_risks"])}`）',
+        f'* **Signoff Manifest & Evidence**: [`hg2_manifest.json`]({manifest_link})',
         '',
         '---',
         '',
-        '## 1. Executive Summary & Margin Overview（総合評価）',
+        '## 0. Decision Summary（意思決定サマリ）',
         '',
-        '![Spec Margin Dashboard](./visuals/hg2_margin_dashboard.svg)',
-        '*▲ 緑＝十分マージンあり ／ 黄＝マージン薄（要確認） ／ 赤＝未達*',
+        '| 項目 | 判定 / 値 | 備考 |',
+        '|---|---|---|',
+        f'| **最終ゲート状態** | `{ev["overall_status"]}` | {_cell_safe(ev["headline_reason"])} |',
+        f'| **Hard Blocker（免除不可）** | **`{len(ev["hard_blockers"])} 件`** | 必須仕様違反・Layer-0 失格・Reviewer P0 |',
+        f'| **Pending Check（免除不可）** | **`{len(ev["pending_checks"])} 件`** | 必須検証の未完了・網羅性不足（Waiver 代替不可） |',
+        f'| **Waivable Risk（人間裁定）** | **`{len(ev["waivable_risks"])} 件`** | 許容可能な残留リスク（明示的 Accept が必要） |',
+        f'| **残予算 / 試行枠** | LLM `{_usd(bud["remaining_usd_cents"])}` ({bud["remaining_pct"]}%) · `{bud["remaining_cpu_h"]:.1f} CPU-h` | 試行 `{bud["attempts_used"]} / {bud["attempts_max"]}`{" ⚠️ 追加試行には裁定が必要" if bud["attempts_exhausted"] else ""} |',
+        f'| **Approve Tapeout 可否** | **{"🟢 選択可能" if ev["tapeout_allowed"] else "🔴 選択不可（Unavailable）"}** | {_cell_safe(ev["allowed_actions"]["APPROVE_TAPEOUT"]["reason"])} |',
         '',
     ]
-    if fallback_summary:
+
+    if ev['hard_blockers'] or ev['pending_checks']:
         lines.extend([
-            f'* **前回アーカイブ候補（`{prev_cand or "前回候補"}`）からの変化**: {fallback_summary}',
-            '',
+            '### 解決が必要な Blocker / Pending Check 一覧（Waiver 不可）',
+            '| Class | ID | Category | 内容 | 解決条件 |',
+            '|---|---|---|---|---|',
         ])
+        for b in ev['hard_blockers']:
+            lines.append(f'| 🔴 **Hard Blocker** | `{b["id"]}` | {_cell_safe(b["category"])} | {_cell_safe(b["summary"])} | {_cell_safe(b["resolution"])} |')
+        for p in ev['pending_checks']:
+            lines.append(f'| 🟠 **Pending Check** | `{p["id"]}` | {_cell_safe(p["category"])} | {_cell_safe(p["summary"])} | {_cell_safe(p["resolution"])} |')
+        lines.append('')
 
     lines.extend([
         '---',
         '',
-        '## 2. Spec Compliance Matrix（Post-Layout / PEX 最終結果）',
-        '凍結された全検証条件（PEX 後・全 PVT および Monte Carlo）に対する Typ と Worst-Case の対比一覧です。',
+        '## 1. Spec Compliance & Verification Coverage（仕様適合と検証網羅性）',
         '',
-        '| Block | Parameter | Hard Spec | Typ (`tt/27°C`) | Worst-Case | Worst Corner / Stat | Margin | Status |',
-        '|---|---|---|---|---|---|---|---|',
+        '![Spec Margin Dashboard](./visuals/hg2_margin_dashboard.svg)',
+        '*▲ 緑＝十分マージンあり ／ 黄＝マージン薄（要確認） ／ 赤＝未達（すべて Post-PEX シミュレーション／物理検証結果）*',
+        '',
+        '### 1.1 Spec Compliance Matrix（Post-PEX シミュレーション結果：Typ vs Worst-Case）',
+        '物理量ごとの実単位マージン（`°` / `mV` / `dB` / `mA` / `violations`）と、`Hard Spec`（必須）vs `Target`（設計目標）の区分を明示しています。',
+        '',
+        '| Block | Parameter | Tier | Limit | Typ (`tt/27°C`) | Worst-Case | Worst Corner / Stat | Physical Margin | Status |',
+        '|---|---|---|---|---|---|---|---|---|',
     ])
     if scorecard:
         for row in scorecard:
             unit = (' ' + str(row.get('unit', ''))) if row.get('unit') else ''
-            blk = row.get('block') or 'Top'
+            blk = _cell_safe(row.get('block') or 'Top')
+            tier = 'Target' if str(row.get('spec_tier', 'hard')).lower() == 'target' else '**Hard**'
             limit_str = ('`>= ' if row.get('direction') == 'min' else '`<= ') + f'{row["limit"]}{unit}`'
             typ_val = f'`{row["typ"]}{unit}`' if row.get('typ') is not None else '—'
             meas_str = f'**`{row["measured"]}{unit}`**'
-            corner = row.get('corner') or 'All PVT'
-            status_raw = str(row.get('status', 'PASS')).upper()
-            st_badge = '🔴 FAIL' if 'FAIL' in status_raw else ('🟡 **WAIVER**' if 'WARN' in status_raw or 'WAIVER' in status_raw else '🟢 PASS')
+            corner = _cell_safe(row.get('corner') or 'All PVT')
+            margin_txt, tone = format_physical_margin(row)
+            if tone == 'fail':
+                st_badge = '🔴 FAIL' if tier == '**Hard**' else '🟡 TARGET MISS'
+            elif tone == 'warn':
+                st_badge = '🟡 MARGINAL'
+            else:
+                st_badge = '🟢 PASS'
             lines.append(
-                f'| **{blk}** | {row["name"]} | {limit_str} | {typ_val} | {meas_str} | {corner} | {_margin_pill(row)} | {st_badge} |'
+                f'| **{blk}** | {_cell_safe(row["name"])} | {tier} | {limit_str} | {typ_val} | {meas_str} | {corner} | `{_cell_safe(margin_txt)}` | {st_badge} |'
             )
     else:
         for chk in l0['must_checks']:
             st_badge = '🟢 PASS' if chk['passed'] else '🔴 FAIL'
             lines.append(
-                f'| **{chk.get("contract_id", "Top")}** | {chk["metric"]} | `{chk["must_limit"]}` | — '
-                f'| **`{chk["worst_measured"]}`** | {chk["worst_corner"]} | {chk["margin"]} | {st_badge} |'
+                f'| **{_cell_safe(chk.get("contract_id", "Top"))}** | {_cell_safe(chk["metric"])} | **Hard** | `{_cell_safe(chk["must_limit"])}` | — '
+                f'| **`{_cell_safe(chk["worst_measured"])}`** | {_cell_safe(chk["worst_corner"])} | `{_cell_safe(chk["margin"])}` | {st_badge} |'
+            )
+
+    if ev['coverage']:
+        lines.extend([
+            '',
+            '### 1.2 Verification Coverage Matrix（検証網羅性）',
+            '未実行条件・失敗条件を明示し、必須条件が 100% 未満の場合は自動で `Pending Check` として Tapeout をブロックします。',
+            '',
+            '| Test | Planned | Executed | Failed / Non-Conv | Coverage | Status | Note |',
+            '|---|---|---|---|---|---|---|',
+        ])
+        for c in ev['coverage']:
+            st_icon = '🟢 COMPLETE' if c['status'] == 'COMPLETE' else ('🔴 FAIL' if c['status'] == 'FAIL' else '🟠 PENDING')
+            lines.append(
+                f'| **{_cell_safe(c["test"])}** | {c["planned"]} | {c["executed"]} | {c["failed"]} | `{c["coverage_pct"]}%` | {st_icon} | {_cell_safe(c["note"] or "—")} |'
             )
 
     lines.extend([
         '',
         '---',
         '',
-        '## 3. Physical, Waveform & Operating Point Inspection（視覚・電気チェック）',
+        '## 2. Design Inspection（回路図・レイアウト・設計意図）',
         '',
     ])
+    layout_heading = layout_scope_title or 'Physical Layout & Floorplan Inspection'
     if include_xschem:
         lines.extend([
-            '### 3.1 Top-Level Schematic & Physical Layout（回路図・物理レイアウト）',
-            '![Top-Level Schematic (Undine xschem.render)](./visuals/ldo_hybrid_xschem.svg)',
-            '* **回路図確認ポイント**: ブロック間結線、バイアス／帰還ループ、保護・補償素子の構成妥当性',
+            '### 2.1 Schematic（Undine `xschem.render()` 決定論的 SVG）',
+            '![Schematic (Undine xschem.render)](./visuals/ldo_hybrid_xschem.svg)',
+            '* **回路図確認ポイント**: ブロック間結線、バイアス／帰還ループ、保護・補償素子の定数および構成妥当性',
             '',
-            '![Top-Level Layout & Critical Analog Floorplan](./visuals/hg2_layout_top.svg)',
+            f'### 2.2 {layout_heading}',
+            f'![{layout_heading}](./visuals/hg2_layout_top.svg)',
         ])
     else:
         lines.extend([
-            '### 3.1 Top-Level Layout & Critical Analog Floorplan',
-            '![Top-Level Layout](./visuals/hg2_layout_top.svg)',
+            f'### 2.1 {layout_heading}',
+            f'![{layout_heading}](./visuals/hg2_layout_top.svg)',
         ])
     lines.extend([
-        '* **確認ポイント**: 電源・グラウンド配線幅（IR ドロップ・EM）、アナログ／デジタル間ガードリング、外部ピン位置整合、対称配置',
+        '* **確認ポイント**: 電源・グラウンド配線幅（IR ドロップ・EM）、アナログ／デジタル間ガードリング、ピン位置整合、対称配置',
         f'* **設計意図（Design Rationale 要約）**: {architect_rationale or "HG1 で凍結した Hard Spec と安定性・電力トレードオフを満たす構成を採用。"}',
+    ])
+    if fallback_summary:
+        lines.append(f'* **前回候補（`{prev_cand or "前回候補"}`）からの差分**: {fallback_summary}')
+
+    lines.extend([
         '',
-        '### 3.2 Key Characteristic Plots（ブロック別・必須特性グラフ）',
-        'HG1 で凍結された `Signoff Plot Plan` に基づき、ポストレイアウト（PEX）実測データから決定論的レンダラが自動描画したグラフ一式です（軸スケール固定・全コーナー重畳・最悪ケース赤強調・Spec 境界線自動重畳）。',
+        '---',
+        '',
+        '## 3. Electrical Characteristics（必須特性グラフ・動作点・SOA）',
+        '',
+        'HG1 で凍結された `Signoff Plot Plan` に基づき、Post-PEX シミュレーション結果（`ngspice`）から決定論的レンダラが自動描画したグラフ一式です（軸スケール固定・全コーナー重畳・最悪ケース赤強調・Spec 境界線自動重畳）。',
         '',
     ])
     if signature_plots:
         for idx, sp in enumerate(signature_plots, 1):
             lines.extend([
-                f'#### ({idx}) {sp["block"]} — {sp["title"]}',
+                f'### 3.{idx} {sp["block"]} — {sp["title"]}',
                 f'![{sp["title"]}](./visuals/{sp["filename"]})',
                 f'* **スイープ条件**: {sp["sweep"]}',
                 f'* **最悪ポイント（赤線）**: {sp["worst_summary"]}',
@@ -585,54 +950,83 @@ def hg2_review_md(
         ])
 
     lines.extend([
-        '### 3.3 Operating Point & SOA Check（動作点・安全動作領域チェック）',
+        '### Operating Point & SOA Check（動作点・安全動作領域チェック）',
         f'* **動作点・SOA（Safe Operating Area）チェック**: {soa_summary or "🟢 全 MOSFET の過電圧・過電流・意図しない線形領域落ちなし（全 PVT コーナーで飽和余裕 Vds - Vdsat >= 50 mV を確認）"}',
         '',
         '---',
         '',
-        '## 4. Independent Peer Review & Waiver List（独立技術監査と Waiver 裁定）',
+        '## 4. Independent Review & Risk Classification（独立技術監査とリスク分類）',
         '',
-        '### 4.1 独立ピアレビュー所見（設計担当と別ベンダーによる一次証跡監査）',
+        '### 4.1 独立ピアレビュー所見（補足情報 — 合否判定は Layer 0 SSOT に従属）',
         f'> **Reviewer Comment (`{l1["model_id"]}`)**:',
         f'> {audit["rationale"]}',
         '',
-        '### 4.2 Signoff Waiver List（全項目「ACCEPT」されない限り Tapeout 不可）',
+        '### 4.2 Waivable Risk List（人間による免除裁定対象）',
+        '※ **Hard Blocker** および **Pending Check（未完了必須検証）** はここには含まれず、Waiver 承認による代替はできません。',
         '',
     ])
-    waivers = audit.get('waivers') or []
-    if waivers:
+    if ev['waivable_risks']:
         lines.extend([
-            '| ID | Category | 内容・違反/懸念の詳細 | 実シリコンでの影響（最悪シナリオ） | Reviewer 見解 | Design Authority 裁定 |',
+            '| ID | Category | 残留リスクの詳細 | 実シリコンでの影響（最悪シナリオ） | Reviewer 見解 | Design Authority 裁定 |',
             '|---|---|---|---|---|---|',
         ])
-        for w in waivers:
+        for w in ev['waivable_risks']:
             lines.append(
-                f'| **{w["id"]}** | `{w["source"]}` | {w["rule"]} | {w["impact"]} | `{w["reviewer_assessment"]}` | `[ ] ACCEPT` / `[ ] REJECT` |'
+                f'| **{w["id"]}** | `{_cell_safe(w["category"])}` | {_cell_safe(w["rule"])} | {_cell_safe(w["impact"])} | `{_cell_safe(w["reviewer_assessment"])}` | `[ ] ACCEPT` / `[ ] REJECT` |'
             )
         lines.append('')
     else:
-        lines.extend(['* 🟢 要裁定リスク（Waiver）はありません。', ''])
+        lines.extend(['* 🟢 裁定対象の Waivable Risk はありません（未完了の必須検証は Section 0 の Pending Check を参照）。', ''])
+
+    if ev['advisories']:
+        lines.extend(['### 4.3 Advisory Notes（参考・将来的改善提案 — ブロッカー非該当）'])
+        for adv in ev['advisories']:
+            lines.append(f'* **`{adv["id"]}`**: {adv["summary"]}（{adv.get("note", "Advisory")}）')
+        lines.append('')
+
+    att_note = (
+        f' ／ **試行枠 `{bud["attempts_used"]} / {bud["attempts_max"]}`（⚠️ 追加試行には人間裁定が必要）**'
+        if bud['attempts_exhausted']
+        else (f' ／ 試行枠 `{bud["attempts_used"]} / {bud["attempts_max"]}`' if bud['attempts_max'] > 0 else '')
+    )
+    deadline_note = f' ／ 締切残: `{bud["deadline"]}`' if bud['deadline'] else ''
+    fb_label = (
+        f'**`{cand}` を合格済みの保険として保管**し、残予算で別トポロジを探索（失敗しても `{cand}` で出荷可）'
+        if ev['tapeout_allowed']
+        else f'`{cand}` を参考アーカイブとして保管し別トポロジを探索（**未合格のため出荷フォールバック保証なし**）'
+    )
+    approve_opt = (
+        f'| **A. Approve Tapeout** | `{cand}` を最終 GDS として凍結・提出 | `$0` | 🟢 **選択可能** |'
+        if ev['tapeout_allowed']
+        else f'| ~~**A. Approve Tapeout**~~ | 選択不可（{ev["headline_reason"]}） | — | 🔴 **UNAVAILABLE** |'
+    )
+    local_fix_badge = '🟢 **推奨**' + ('（要・追加試行承認）' if bud['attempts_exhausted'] else '') if not ev['tapeout_allowed'] else '選択可能'
 
     lines.extend([
         '---',
         '',
-        '## 5. Remaining Budget & Next-Step Options（残予算と選択肢）',
-        f'現在残高：**LLM `{_usd(rem_usd)}`（残 {rem_pct}%） ／ 計算資源 `{rem_cpu_h:.1f} CPU-h`**',
+        '## 5. Decision Options & Feasibility（残予算・実行可能性と選択肢）',
+        f'現在残高：**LLM `{_usd(bud["remaining_usd_cents"])}`（残 {bud["remaining_pct"]}%） ／ 計算資源 `{bud["remaining_cpu_h"]:.1f} CPU-h`**{att_note}{deadline_note}',
         '',
-        '| 選択肢 | 実行内容 | 見込み消費 | 納期・リスク面の特徴 |',
+        '| 選択肢 | 実行内容 | 見込み消費 | 実行可否・ステータス |',
         '|---|---|---|---|',
-        f'| **A. Tapeout 承認** | `{cand}` を最終 GDS として凍結・提出 | `$0` | 即時完了（上記 Waiver を受容） |',
-        '| **B. 局所修正（Local Fix）** | 現行レイアウト上で指摘箇所を修正・再検証 | 約 `$4〜6` | 最小コストでマージン改善可能 |',
-        f'| **C. 別方式再検討（保険付き）** | **`{cand}` を合格済みの保険として保管**し、残予算で別トポロジを再探索 | 最大 `{_usd(rem_usd)}` | **失敗しても `{cand}` で確実に出荷可能** |',
-        '| **D. 仕様見直し（ECO→HG1）** | Spec・検証条件・予算を見直す（HG1 再承認が必要） | 新規見積 | 根本的な制約緩和が必要な場合 |',
+        approve_opt,
+        f'| **B. Local Fix & Re-verify** | 現行設計上で指摘箇所・未完了検証を修正し再レビュー | 約 `$4〜6` | {local_fix_badge} |',
+        f'| **C. Archive & Re-explore** | {fb_label} | 最大 `{_usd(bud["remaining_usd_cents"])}` | 選択可能{"（要・追加試行承認）" if bud["attempts_exhausted"] else ""} |',
+        '| **D. ECO Rollback to HG1** | 仕様・検証計画・予算を見直す（HG1 再承認が必要） | 新規見積 | 選択可能 |',
         '',
         '---',
         '',
-        '## 6. Final Tapeout Sign-off（最終判定）',
+        '## 6. Human Sign-off（最終判定 — 機械的に許可されたアクションのみ有効）',
         '',
-        '* [ ] **🟢 A. APPROVE TAPEOUT** — 全 Waiver を受容し、本 GDSII のテープアウトを承認・凍結する',
-        '* [ ] **🟡 B. REJECT — Local Fix** — 現行設計上で指摘箇所を修正し再レビューさせる',
-        '* [ ] **🔵 C. ARCHIVE & RE-EXPLORE** — 本候補をフォールバック解として保管し、別方針で再設計させる',
+    ])
+    if ev['tapeout_allowed']:
+        lines.append('* [ ] **🟢 A. APPROVE TAPEOUT** — 全 Waivable Risk を受容し、本 GDSII のテープアウトを承認・凍結する')
+    else:
+        lines.append(f'* ⛔ **A. APPROVE TAPEOUT（UNAVAILABLE）** — {ev["headline_reason"]} のため外部台帳でも承認ブロック対象')
+    lines.extend([
+        f'* [ ] **🟡 B. REJECT — Local Fix & Re-verify**{"（★推奨）" if not ev["tapeout_allowed"] else ""}{" — 追加試行枠の承認を含む" if bud["attempts_exhausted"] else ""}',
+        f'* [ ] **🔵 C. ARCHIVE & RE-EXPLORE** — 本候補を{"合格済フォールバック" if ev["tapeout_allowed"] else "参考アーカイブ（未合格）"}として保管し、別方針で再設計させる',
         '* [ ] **🟠 D. ECO ROLLBACK TO HG1** — 仕様・検証計画の見直しのため HG1 へ差し戻す',
         '* [ ] **⚫ E. ABORT** — プロジェクトを中止する',
         '',
@@ -646,19 +1040,43 @@ def hg2_review_md(
 
 def _inline_html(text: str) -> str:
     escaped = _esc(text)
+    escaped = re.sub(r'~~([^~]+)~~', r'<del>\1</del>', escaped)
     escaped = re.sub(r'\*\*([^*]+)\*\*', r'<strong>\1</strong>', escaped)
     escaped = re.sub(r'`([^`]+)`', r'<code>\1</code>', escaped)
     escaped = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', r'<a href="\2">\1</a>', escaped)
     return escaped
 
 
-def _md_to_html(md_text: str, visuals: dict[str, str]) -> str:
+def _split_md_table_row(raw: str) -> list[str]:
+    """Split a Markdown table row honoring escaped ``\\|`` pipes inside cells."""
+    s = raw.strip()
+    if s.startswith('|'):
+        s = s[1:]
+    if s.endswith('|') and not s.endswith(r'\|'):
+        s = s[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    idx = 0
+    while idx < len(s):
+        if s[idx] == '\\' and idx + 1 < len(s) and s[idx + 1] == '|':
+            buf.append('|')
+            idx += 2
+        elif s[idx] == '|':
+            cells.append(''.join(buf).strip())
+            buf = []
+            idx += 1
+        else:
+            buf.append(s[idx])
+            idx += 1
+    cells.append(''.join(buf).strip())
+    return cells
+
+
+def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[str, str]]]:
     lines = md_text.replace('\r\n', '\n').split('\n')
     out: list[str] = []
+    toc: list[tuple[str, str]] = []
     i = 0
-
-    def split_row(raw: str) -> list[str]:
-        return [c.strip() for c in raw.strip().strip('|').split('|')]
 
     while i < len(lines):
         line = lines[i]
@@ -680,7 +1098,13 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> str:
         hdr = re.match(r'^(#{1,4})\s+(.*)$', line)
         if hdr:
             lvl = len(hdr.group(1))
-            out.append(f'<h{lvl}>{_inline_html(hdr.group(2))}</h{lvl}>')
+            text = hdr.group(2).strip()
+            if lvl == 2:
+                sec_id = f'sec-{len(toc)}'
+                toc.append((sec_id, re.sub(r'（[^）]*）', '', text).strip()))
+                out.append(f'<h2 id="{sec_id}">{_inline_html(text)}</h2>')
+            else:
+                out.append(f'<h{lvl}>{_inline_html(text)}</h{lvl}>')
             i += 1
             continue
         if re.fullmatch(r'---+', stripped):
@@ -695,14 +1119,14 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> str:
             out.append('<blockquote>' + '<br>'.join(buf) + '</blockquote>')
             continue
         if '|' in line and i + 1 < len(lines) and re.fullmatch(r'[\s|:-]+', lines[i + 1].strip()) and '|' in lines[i + 1]:
-            ths = ''.join(f'<th>{_inline_html(c)}</th>' for c in split_row(line))
+            ths = ''.join(f'<th>{_inline_html(c)}</th>' for c in _split_md_table_row(line))
             i += 2
             rows_html = []
             while i < len(lines) and '|' in lines[i] and lines[i].strip():
-                tds = ''.join(f'<td>{_inline_html(c)}</td>' for c in split_row(lines[i]))
+                tds = ''.join(f'<td>{_inline_html(c)}</td>' for c in _split_md_table_row(lines[i]))
                 rows_html.append(f'<tr>{tds}</tr>')
                 i += 1
-            out.append(f'<table><thead><tr>{ths}</tr></thead><tbody>{"".join(rows_html)}</tbody></table>')
+            out.append(f'<div class="table-wrap"><table><thead><tr>{ths}</tr></thead><tbody>{"".join(rows_html)}</tbody></table></div>')
             continue
         if re.match(r'^\s*[-*]\s+', line):
             items = []
@@ -722,7 +1146,51 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> str:
             continue
         out.append(f'<p>{_inline_html(stripped)}</p>')
         i += 1
-    return '\n'.join(out)
+    return '\n'.join(out), toc
+
+
+def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
+    st = ssot['overall_status']
+    cls = 'blocked' if st == 'TAPEOUT_BLOCKED' else ('waiver' if st == 'READY_WITH_WAIVERS' else 'ready')
+    badge_txt = st.replace('_', ' ')
+    proj = (manifest or {}).get('project') or 'PRISM Signoff Review'
+    cand = (manifest or {}).get('candidate_id') or ''
+    ep = ((manifest or {}).get('parent_hg1') or {}).get('epoch', 1)
+    wm = ssot.get('worst_metric') or {'label': 'Automated Signoff', 'value': badge_txt, 'sub': ssot['headline_reason'], 'tone': 'bad' if cls == 'blocked' else 'ok'}
+    bud = ssot['budget']
+    pnd_cnt = len(ssot['pending_checks'])
+    scope_val = 'Complete' if pnd_cnt == 0 else f'Pending ({pnd_cnt})'
+    scope_tone = 'ok' if pnd_cnt == 0 else 'warn'
+    att_val = f'{bud["attempts_used"]} / {bud["attempts_max"]}' if bud['attempts_max'] > 0 else '—'
+    att_sub = '追加試行には裁定が必要' if bud['attempts_exhausted'] else '試行枠内'
+    att_tone = 'warn' if bud['attempts_exhausted'] else 'ok'
+
+    chips = []
+    for key in ('APPROVE_TAPEOUT', 'REJECT_TO_ITERATE', 'SCRAP_AND_REBUILD', 'ECO_ROLLBACK_TO_HG1'):
+        act = ssot['allowed_actions'][key]
+        if not act['available']:
+            chips.append(f'<span class="act-chip unavailable">⛔ {_esc(act["label"])} · Unavailable</span>')
+        elif act.get('recommended'):
+            chips.append(f'<span class="act-chip recommended">★ {_esc(act["label"])} · 推奨</span>')
+        else:
+            chips.append(f'<span class="act-chip available">✓ {_esc(act["label"])}</span>')
+
+    return (
+        f'<section class="decision-hero {cls}" aria-label="Deterministic Signoff Decision Banner">'
+        '<div class="hero-top">'
+        f'<div><div class="hero-kicker">HG2 · PRE-TAPEOUT REVIEW · {_esc(cand)} / HG1 Rev. {ep}</div>'
+        f'<div class="hero-title">{_esc(proj)}</div></div>'
+        f'<div class="hero-verdict {cls}"><strong>{_esc(badge_txt)}</strong><span>{_esc(ssot["headline_reason"])}</span></div>'
+        '</div>'
+        '<div class="kpi-grid">'
+        f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
+        f'<div class="kpi {scope_tone}"><small>Verification Scope</small><b>{_esc(scope_val)}</b><span>Hard Blocker: {len(ssot["hard_blockers"])} / Pending: {pnd_cnt}</span></div>'
+        f'<div class="kpi ok"><small>Remaining Budget</small><b>{_usd(bud["remaining_usd_cents"])}</b><span>{bud["remaining_cpu_h"]:.1f} CPU-h ({bud["remaining_pct"]}%)</span></div>'
+        f'<div class="kpi {att_tone}"><small>Attempt Budget</small><b>{_esc(att_val)}</b><span>{_esc(att_sub)}</span></div>'
+        '</div>'
+        f'<div class="hero-actions"><span class="act-lbl">Available Decisions:</span>{"".join(chips)}</div>'
+        '</section>'
+    )
 
 
 def compile_review_html(
@@ -730,14 +1198,34 @@ def compile_review_html(
     review_md: str,
     visuals: dict[str, str],
     manifest: dict | None = None,
+    *,
+    ssot: dict | None = None,
 ) -> str:
-    """Compile a 3-minute human review sheet + inline deterministic SVGs + collapsed manifest into one HTML file."""
-    body_html = _md_to_html(review_md, visuals)
+    """Compile a 1360px read-only executive Human Decision Interface HTML with sticky TOC & SSOT-synced manifest."""
+    body_html, toc = _md_to_html(review_md, visuals)
+    hero_html = _render_decision_hero(ssot, manifest) if ssot is not None else ''
+
+    toc_links = ''.join(f'<a href="#{sid}">{_esc(lbl)}</a>' for sid, lbl in toc)
+    if manifest is not None:
+        toc_links += '<a href="#appendix-manifest">Appendix · Manifest</a>'
+    toc_nav = f'<nav class="toc" aria-label="Section Navigation">{toc_links}</nav>' if toc_links else ''
+
     manifest_block = ''
     if manifest is not None:
-        pretty = _esc(json.dumps(manifest, ensure_ascii=False, indent=2))
+        manifest_payload = dict(manifest)
+        if ssot is not None:
+            manifest_payload['ssot_evaluation'] = {
+                'overall_status': ssot['overall_status'],
+                'tapeout_allowed': ssot['tapeout_allowed'],
+                'hard_blocker_count': len(ssot['hard_blockers']),
+                'pending_check_count': len(ssot['pending_checks']),
+                'waivable_risk_count': len(ssot['waivable_risks']),
+                'allowed_actions': {k: v['available'] for k, v in ssot['allowed_actions'].items()},
+            }
+        pretty = _esc(json.dumps(manifest_payload, ensure_ascii=False, indent=2))
         manifest_block = (
-            '<details class="manifest-drawer"><summary>機械正本・暗号ダイジェスト（manifest 詳細を展開）</summary>'
+            '<details id="appendix-manifest" class="manifest-drawer">'
+            '<summary>Appendix · 機械正本・暗号ダイジェスト・SSOT 評価結果（Manifest 詳細を展開）</summary>'
             f'<pre>{pretty}</pre></details>'
         )
     return f"""<!doctype html>
@@ -748,37 +1236,73 @@ def compile_review_html(
 <title>{_esc(title)}</title>
 <style>
 *{{box-sizing:border-box}}
-body{{margin:0;padding:28px 18px 48px;background:radial-gradient(900px 420px at 14% -4%,rgba(45,212,191,.13),transparent 62%),#060b10;color:#dce8ee;font:15px/1.7 "Segoe UI","Yu Gothic UI","Hiragino Sans",sans-serif}}
-main{{max-width:920px;margin:auto;background:rgba(11,20,28,.82);border:1px solid rgba(118,176,204,.2);border-top-color:rgba(125,224,235,.32);border-radius:16px;padding:30px 36px;box-shadow:0 16px 40px rgba(0,0,0,.45)}}
-h1{{font-size:24px;color:#f2fbff;margin:0 0 14px;padding-bottom:10px;border-bottom:1px solid rgba(118,176,204,.22)}}
-h2{{font-size:18px;color:#2dd4bf;margin:26px 0 10px}}
+html{{scroll-behavior:smooth}}
+body{{margin:0;padding:18px 20px 52px;background:radial-gradient(1100px 460px at 14% -4%,rgba(45,212,191,.13),transparent 62%),#060b10;color:#dce8ee;font:14.5px/1.68 "Segoe UI","Yu Gothic UI","Hiragino Sans",sans-serif}}
+.toc{{position:sticky;top:0;z-index:20;max-width:1360px;margin:0 auto 14px;padding:9px 16px;border-radius:12px;background:rgba(7,15,23,.90);backdrop-filter:blur(10px);border:1px solid rgba(118,176,204,.22);display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}}
+.toc a{{color:#9cc0d0;text-decoration:none;font:600 12px/1.4 Consolas,ui-monospace,monospace;padding:3px 8px;border-radius:6px;transition:background .12s,color .12s}}
+.toc a:hover{{background:rgba(45,212,191,.14);color:#5eead4}}
+main{{max-width:1360px;margin:auto;background:rgba(11,20,28,.84);border:1px solid rgba(118,176,204,.22);border-top-color:rgba(125,224,235,.34);border-radius:16px;padding:28px 34px;box-shadow:0 16px 40px rgba(0,0,0,.45)}}
+.decision-hero{{margin-bottom:22px;padding:18px 22px;border-radius:14px;background:rgba(6,13,20,.88);border:1px solid rgba(118,176,204,.26)}}
+.decision-hero.blocked{{border-color:rgba(248,113,113,.55);box-shadow:0 0 24px rgba(248,113,113,.12)}}
+.decision-hero.waiver{{border-color:rgba(245,158,11,.55);box-shadow:0 0 24px rgba(245,158,11,.10)}}
+.decision-hero.ready{{border-color:rgba(45,212,191,.55);box-shadow:0 0 24px rgba(45,212,191,.12)}}
+.hero-top{{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:14px}}
+.hero-kicker{{font:700 11px Consolas,ui-monospace,monospace;letter-spacing:.8px;color:#7dd3fc;text-transform:uppercase}}
+.hero-title{{font-size:22px;font-weight:700;color:#f2fbff;margin-top:2px}}
+.hero-verdict{{padding:8px 14px;border-radius:10px;text-align:right}}
+.hero-verdict strong{{display:block;font:800 14px Consolas,ui-monospace,monospace;letter-spacing:.6px}}
+.hero-verdict span{{font-size:12px;color:#cfe2ec}}
+.hero-verdict.blocked{{background:rgba(248,113,113,.15);border:1px solid rgba(248,113,113,.45);color:#fca5a5}}
+.hero-verdict.waiver{{background:rgba(245,158,11,.15);border:1px solid rgba(245,158,11,.45);color:#fcd34d}}
+.hero-verdict.ready{{background:rgba(45,212,191,.15);border:1px solid rgba(45,212,191,.45);color:#5eead4}}
+.kpi-grid{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}}
+.kpi{{padding:12px 14px;border-radius:10px;background:rgba(12,24,34,.85);border:1px solid rgba(118,176,204,.2)}}
+.kpi small{{display:block;font:600 11px Consolas,ui-monospace,monospace;color:#8aa3b2}}
+.kpi b{{display:block;font:700 20px Consolas,ui-monospace,monospace;color:#effaff;margin:3px 0}}
+.kpi span{{font-size:11.5px;color:#9cc0d0}}
+.kpi.bad{{border-color:rgba(248,113,113,.45)}}.kpi.bad b{{color:#fca5a5}}
+.kpi.warn{{border-color:rgba(245,158,11,.45)}}.kpi.warn b{{color:#fcd34d}}
+.kpi.ok b{{color:#5eead4}}
+.hero-actions{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding-top:10px;border-top:1px solid rgba(118,176,204,.16)}}
+.act-lbl{{font:600 11.5px Consolas,ui-monospace,monospace;color:#8aa3b2;margin-right:4px}}
+.act-chip{{font:600 11.5px Consolas,ui-monospace,monospace;padding:4px 10px;border-radius:999px;border:1px solid rgba(118,176,204,.28)}}
+.act-chip.unavailable{{background:rgba(248,113,113,.10);border-color:rgba(248,113,113,.38);color:#fca5a5;text-decoration:line-through}}
+.act-chip.recommended{{background:rgba(45,212,191,.18);border-color:rgba(45,212,191,.55);color:#99f6e4}}
+.act-chip.available{{background:rgba(56,189,248,.10);border-color:rgba(56,189,248,.34);color:#bae6fd}}
+h1{{font-size:23px;color:#f2fbff;margin:0 0 12px;padding-bottom:10px;border-bottom:1px solid rgba(118,176,204,.22)}}
+h2{{font-size:18px;color:#2dd4bf;margin:28px 0 10px;scroll-margin-top:64px}}
 h3{{font-size:15px;color:#7dd3fc;margin:18px 0 8px}}
-h4{{font-size:14.5px;color:#fcd34d;margin:16px 0 6px}}
+h4{{font-size:14px;color:#fcd34d;margin:14px 0 6px}}
 p{{margin:8px 0;color:#d2e6f0}}
+del{{color:#8aa3b2}}
 blockquote{{margin:12px 0;padding:12px 16px;border-left:3px solid #38bdf8;background:rgba(56,189,248,.09);border-radius:0 10px 10px 0;color:#d9f1fc}}
 hr{{border:0;border-top:1px solid rgba(118,176,204,.18);margin:22px 0}}
 ul,ol{{margin:8px 0 12px;padding-left:22px}}
 li{{margin:5px 0}}
-code{{font-family:Consolas,ui-monospace,monospace;font-size:12.5px;color:#7dd3fc;background:rgba(56,189,248,.12);padding:1px 6px;border-radius:4px}}
+code{{font-family:Consolas,ui-monospace,monospace;font-size:12px;color:#7dd3fc;background:rgba(56,189,248,.12);padding:1px 6px;border-radius:4px}}
 a{{color:#5eead4}}
-table{{width:100%;border-collapse:collapse;margin:14px 0;font-size:13.5px}}
-th,td{{padding:9px 11px;border:1px solid rgba(118,176,204,.22);text-align:left;vertical-align:top}}
-th{{background:rgba(45,212,191,.11);color:#99f6e4;font-weight:600}}
+.table-wrap{{overflow-x:auto;margin:12px 0}}
+table{{width:100%;border-collapse:collapse;font-size:13px}}
+th,td{{padding:8px 10px;border:1px solid rgba(118,176,204,.22);text-align:left;vertical-align:top}}
+th{{background:rgba(45,212,191,.11);color:#99f6e4;font-weight:600;white-space:nowrap}}
 tr:nth-child(even) td{{background:rgba(255,255,255,.02)}}
-figure.visual{{margin:16px 0;padding:10px;border-radius:12px;background:rgba(5,10,16,.7);border:1px solid rgba(118,176,204,.18)}}
+figure.visual{{margin:16px 0;padding:12px;border-radius:12px;background:rgba(5,10,16,.76);border:1px solid rgba(118,176,204,.2)}}
 figure.visual svg{{display:block;width:100%;height:auto}}
-figcaption{{margin-top:6px;font-size:12px;color:#8aa3b2;text-align:center}}
-.manifest-drawer{{margin-top:28px;border:1px solid rgba(118,176,204,.2);border-radius:10px;padding:10px 14px;background:rgba(4,9,14,.6)}}
+figcaption{{margin-top:7px;font-size:12px;color:#8aa3b2;text-align:center}}
+.manifest-drawer{{margin-top:28px;border:1px solid rgba(118,176,204,.22);border-radius:10px;padding:12px 16px;background:rgba(4,9,14,.65);scroll-margin-top:64px}}
 .manifest-drawer summary{{cursor:pointer;font-weight:600;color:#9cc0d0;font-size:13px}}
-.manifest-drawer pre{{margin:10px 0 0;max-height:360px;overflow:auto;font:11.5px/1.45 Consolas,ui-monospace,monospace;color:#8ab1c4}}
-footer{{text-align:center;margin-top:20px;font-size:12px;color:#6f8897}}
+.manifest-drawer pre{{margin:10px 0 0;max-height:420px;overflow:auto;font:11.5px/1.45 Consolas,ui-monospace,monospace;color:#8ab1c4}}
+footer{{text-align:center;margin-top:22px;font-size:12px;color:#6f8897}}
+@media(max-width:900px){{.kpi-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}main{{padding:18px 16px}}}}
 </style>
 </head>
 <body>
+{toc_nav}
 <main>
+{hero_html}
 {body_html}
 {manifest_block}
-<footer>PRISM Human Decision Sheet · この画面単体では承認権限を持ちません（署名は外部台帳・YubiKey CLI で実行）</footer>
+<footer>PRISM Read-Only Human Decision Interface · この画面単体では承認権限を持ちません（署名は外部台帳・YubiKey CLI で実行）</footer>
 </main>
 </body>
 </html>

@@ -196,23 +196,33 @@ def _fmt_eng(val: float, log_axis: bool) -> str:
     return f'{val:.1f}'
 
 
-def _stamp_box(parts: list[str], x: float, y: float, lines: list[str], *, align_right: bool = True) -> None:
+def _stamp_box(
+    parts: list[str],
+    x: float,
+    y: float,
+    lines: list[str],
+    *,
+    align_right: bool = True,
+    min_x: float = 62.0,
+    max_x: float = 700.0,
+) -> None:
     if not lines:
         return
     clean = [str(ln)[:64] for ln in lines[:5]]
-    box_w = max(len(ln) for ln in clean) * 6.4 + 18.0
+    box_w = max(len(ln) for ln in clean) * 6.3 + 18.0
     box_h = len(clean) * 14.5 + 12.0
-    bx = x - box_w if align_right else x
+    bx = (x - box_w) if align_right else x
+    bx = max(min_x, min(bx, max_x - box_w))
     parts.append(
         f'<rect x="{bx:.1f}" y="{y:.1f}" width="{box_w:.1f}" height="{box_h:.1f}" rx="6" '
-        f'fill="rgba(7,16,25,0.90)" stroke="rgba(248,113,113,0.58)" stroke-width="1.1"/>'
+        f'fill="rgba(7,16,25,0.92)" stroke="rgba(248,113,113,0.62)" stroke-width="1.1"/>'
     )
     for idx, ln in enumerate(clean):
         col = '#fca5a5' if idx == 0 else '#d8ecf4'
         wt = ' font-weight="700"' if idx == 0 else ''
         parts.append(
             f'<text x="{bx + 9:.1f}" y="{y + 15 + idx * 14.5:.1f}" fill="{col}" '
-            f'font-size="10.2" font-family="Consolas,monospace"{wt}>{_esc(ln)}</text>'
+            f'font-size="10.0" font-family="Consolas,monospace"{wt}>{_esc(ln)}</text>'
         )
 
 
@@ -343,9 +353,19 @@ def render_multi_trace_svg(plot: dict) -> str:
             f'font-size="10.2" transform="rotate(-90 15 {(pad_t + h - pad_b) / 2:.1f})">{_esc(plot["y_label"])}</text>'
         )
 
-    # Machine-stamped annotation box
-    _stamp_box(parts, w - pad_r - 6, pad_t + 6, list(plot.get('annotations') or []),
-               align_right=plot.get('stamp_align', 'right') != 'left')
+    # Machine-stamped annotation box (strictly clamped within plot viewport)
+    align_right = plot.get('stamp_align', 'right') != 'left'
+    stamp_x = (w - pad_r - 6) if align_right else (pad_l + 8)
+    stamp_y = (h - pad_b - len(list(plot.get('annotations') or [])) * 14.5 - 18) if plot.get('stamp_valign') == 'bottom' else (pad_t + 6)
+    _stamp_box(
+        parts,
+        stamp_x,
+        max(pad_t + 4, stamp_y),
+        list(plot.get('annotations') or []),
+        align_right=align_right,
+        min_x=pad_l + 4,
+        max_x=w - pad_r - 4,
+    )
     parts.append('</svg>')
     return ''.join(parts)
 
@@ -448,7 +468,8 @@ def render_bode_sweep_svg(plot: dict) -> str:
     parts.append(f'<text x="15" y="{(p_top + p_bot) / 2:.1f}" text-anchor="middle" fill="#9cc0d0" font-size="10" transform="rotate(-90 15 {(p_top + p_bot) / 2:.1f})">Phase Margin (°)</text>')
     parts.append(f'<text x="{(pad_l + w - pad_r) / 2:.1f}" y="{h - 6}" text-anchor="middle" fill="#9cc0d0" font-size="10">Frequency (Hz, log scale)</text>')
 
-    _stamp_box(parts, w - pad_r - 6, g_top + 6, list(plot.get('annotations') or []), align_right=True)
+    _stamp_box(parts, w - pad_r - 6, g_top + 6, list(plot.get('annotations') or []),
+               align_right=True, min_x=pad_l + 4, max_x=w - pad_r - 4)
     parts.append('</svg>')
     return ''.join(parts)
 
@@ -491,7 +512,8 @@ def render_histogram_svg(plot: dict) -> str:
             parts.append(f'<text x="{lx + 4:.1f}" y="{pad_t + 12}" fill="#fca5a5" font-size="9.5" font-family="Consolas,monospace">{_esc(lim["label"])}</text>')
 
     parts.append(f'<text x="{(pad_l + w - pad_r) / 2:.1f}" y="{h - 6}" text-anchor="middle" fill="#9cc0d0" font-size="10">{_esc(plot.get("x_label", ""))}</text>')
-    _stamp_box(parts, w - pad_r - 6, pad_t + 6, list(plot.get('annotations') or []), align_right=True)
+    _stamp_box(parts, w - pad_r - 6, pad_t + 6, list(plot.get('annotations') or []),
+               align_right=True, min_x=pad_l + 4, max_x=w - pad_r - 4)
     parts.append('</svg>')
     return ''.join(parts)
 

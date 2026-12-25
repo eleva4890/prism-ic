@@ -61,16 +61,18 @@ def _hg2_dossier(args):
     from prism_core.hg2_dossier import build_manifest
     from .brief import hg2_dossier, hg2_reviewer_audit
     from .documents import publish
-    from .review_sheet import compile_review_html, hg2_review_md
+    from .review_sheet import compile_review_html, evaluate_signoff_ssot, hg2_review_md
     layer0 = load_json(args.layer0)
     audit = load_json(args.audit)
     models_doc = load_json(args.models)
     models = models_doc['models'] if isinstance(models_doc, dict) and 'models' in models_doc else models_doc
     manifest = build_manifest(layer0, audit, models)
+    ssot = evaluate_signoff_ssot(manifest, audit)
     audit_md = hg2_reviewer_audit(manifest, audit)
     dossier_md = hg2_dossier(manifest, audit)
-    review_md = hg2_review_md(manifest, audit)
-    review_html = compile_review_html(f'【HG2 決裁】 {manifest["project"]}', review_md, {}, manifest)
+    review_md = hg2_review_md(manifest, audit, ssot=ssot)
+    review_html = compile_review_html(f'[HG2] Pre-Tapeout Signoff Review · {manifest["project"]}',
+                                      review_md, {}, manifest, ssot=ssot)
     if args.output is not None:
         publish(args.output, {
             'hg2_manifest.json': canonical(manifest),

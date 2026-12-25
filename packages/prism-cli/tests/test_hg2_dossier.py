@@ -281,7 +281,7 @@ class HG2DossierTests(unittest.TestCase):
         html_doc = compile_review_html('【HG2】<script>alert(1)</script>', hg2_md, visuals, manifest)
         self.assertNotIn('<script>alert(1)</script>', html_doc)
         self.assertIn('<figure class="visual"><svg ', html_doc)
-        self.assertIn('<details class="manifest-drawer">', html_doc)
+        self.assertIn('class="manifest-drawer"', html_doc)
 
     def test_xschem_svg_renderer_escapes_xml_and_draws_junctions(self):
         from prism_runtime.xschem_svg import normalize_xschem_render, render_xschem_svg
@@ -429,5 +429,77 @@ class HG2DossierTests(unittest.TestCase):
         )
         self.assertIn('[HG2] Pre-Tapeout Signoff Review', trr)
         self.assertIn('Typ (`tt/27°C`)', trr)
-        self.assertIn('3.3 Operating Point & SOA Check', trr)
+        self.assertIn('Operating Point & SOA Check', trr)
         self.assertIn('🔴 FAIL', trr)
+
+    def test_ssot_evaluator_blocks_tapeout_on_hard_blocker_or_pending_coverage_and_fixes_html_bugs(self):
+        from prism_runtime.review_sheet import (
+            compile_review_html,
+            evaluate_signoff_ssot,
+            format_physical_margin,
+            hg2_review_md,
+            render_signature_plot_svg,
+        )
+
+        # Physical unit margin formatting (no meaningless % on deg, dB, or DRC violations)
+        self.assertEqual(format_physical_margin({'measured': 38.5, 'limit': 50.0, 'direction': 'min', 'unit': 'deg'}), ('-11.5°', 'fail'))
+        self.assertEqual(format_physical_margin({'measured': 84.0, 'limit': 45.0, 'direction': 'min', 'unit': 'dB'}), ('+39.0 dB', 'pass'))
+        self.assertEqual(format_physical_margin({'measured': 0, 'limit': 0, 'direction': 'max', 'unit': 'err'}), ('0 violations', 'pass'))
+        self.assertEqual(format_physical_margin({'measured': 13.73, 'limit': 10.0, 'direction': 'min', 'unit': 'mA'})[0], '+3.73 mA (+37.3%)')
+
+        manifest = build_manifest(_layer0(), _audit(), MODELS)
+        scorecard = [
+            {'block': 'LDO', 'name': 'Phase Margin', 'unit': 'deg', 'direction': 'min', 'limit': 50.0,
+             'typ': 99.6, 'measured': 38.5, 'corner': 'ss/125C 0.1mA 100pF', 'spec_tier': 'hard'},
+            {'block': 'LDO', 'name': 'PSRR @ 1MHz |dB|', 'unit': 'dB', 'direction': 'min', 'limit': 35.0,
+             'typ': 45.1, 'measured': 33.0, 'corner': 'ss/125C', 'spec_tier': 'target'},
+        ]
+        coverage = [
+            {'test': 'AC Stability', 'planned': 45, 'executed': 9, 'failed': 1, 'required': True},
+            {'test': 'Monte Carlo', 'planned': 200, 'executed': 0, 'failed': 0, 'required': True},
+        ]
+        pending = [{'id': 'PND-TOP', 'category': 'Full-Chip Integration', 'summary': 'Top DRC/LVS/EM/IR pending'}]
+        ssot = evaluate_signoff_ssot(
+            manifest, _audit(),
+            scorecard=scorecard, coverage=coverage, pending_checks=pending,
+            waivable_risks=[], attempt_budget={'used': 3, 'max': 3},
+        )
+        # Hard Blocker + Pending Check MUST force TAPEOUT_BLOCKED & disable APPROVE_TAPEOUT!
+        self.assertEqual(ssot['overall_status'], 'TAPEOUT_BLOCKED')
+        self.assertFalse(ssot['tapeout_allowed'])
+        self.assertFalse(ssot['allowed_actions']['APPROVE_TAPEOUT']['available'])
+        self.assertTrue(ssot['allowed_actions']['REJECT_TO_ITERATE']['recommended'])
+        self.assertTrue(ssot['budget']['attempts_exhausted'])
+        self.assertGreaterEqual(len(ssot['hard_blockers']), 1)
+        self.assertGreaterEqual(len(ssot['pending_checks']), 2)
+        # Target miss must NOT create a Hard Blocker!
+        self.assertFalse(any('PSRR' in b['summary'] for b in ssot['hard_blockers']))
+
+        md = hg2_review_md(manifest, _audit(), scorecard=scorecard, coverage=coverage,
+                           pending_checks=pending, waivable_risks=[], attempt_budget={'used': 3, 'max': 3}, ssot=ssot)
+        self.assertIn('TAPEOUT BLOCKED', md)
+        self.assertIn('APPROVE TAPEOUT（UNAVAILABLE）', md)
+        self.assertNotIn('確実に出荷可能', md)
+
+        # Left-aligned annotation box must stay clamped inside the 720px SVG viewport!
+        psrr_svg = render_signature_plot_svg({
+            'kind': 'xy', 'log_x': True, 'title': 'PSRR', 'x_range': [100.0, 1e8], 'y_range': [-110.0, 0.0],
+            'stamp_align': 'left',
+            'traces': [{'worst': True, 'points': [[100.0, -90.0], [1e6, -45.0], [1e8, -20.0]]}],
+            'annotations': ['WORST @1MHz = -44.8 dB (ss/125C 25mA 100pF)'],
+        })
+        import re
+        rect_m = re.search(r'<rect x="([0-9.]+)" y="[0-9.]+" width="([0-9.]+)" height="[0-9.]+" rx="6"', psrr_svg)
+        self.assertIsNotNone(rect_m)
+        bx, bw = float(rect_m.group(1)), float(rect_m.group(2))
+        self.assertGreaterEqual(bx, 58.0)
+        self.assertLessEqual(bx + bw, 700.0)
+
+        # HTML table with escaped pipe in parameter name must preserve exact 9 columns (never split into 11)!
+        html = compile_review_html('[HG2] Test', md, {}, manifest, ssot=ssot)
+        self.assertIn('decision-hero blocked', html)
+        self.assertIn('<nav class="toc"', html)
+        self.assertIn('&quot;tapeout_allowed&quot;: false', html)
+        psrr_row = [r for r in re.findall(r'<tr>.*?</tr>', html) if 'PSRR @ 1MHz' in r]
+        self.assertEqual(len(psrr_row), 1)
+        self.assertEqual(psrr_row[0].count('<td>'), 9)
