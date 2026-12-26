@@ -475,6 +475,7 @@ def evaluate_signoff_ssot(
         project=manifest['project'],
         epoch=int((manifest.get('parent_hg1') or {}).get('epoch', 1)),
         candidate_id=manifest['candidate_id'],
+        current_commit=str(manifest.get('worktree_ref') or ''),
         dag_states=dag_states,
         requirements=enriched_specs,
         assumptions=assumptions,

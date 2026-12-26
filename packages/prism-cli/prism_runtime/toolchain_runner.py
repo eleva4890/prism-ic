@@ -1152,12 +1152,16 @@ def resolve_oracle_toolchain_env(
 def verify_measurement_toolchain_provenance(
     measurement: dict[str, Any],
     expected_provenance: dict[str, Any] | None,
+    *,
+    require_provenance: bool = False,
 ) -> None:
-    """Reject results measured with a different PDK revision or tool version than declared (G-06)."""
+    """Reject results measured with a different PDK revision or tool version than declared (G-06/RC-05)."""
     if expected_provenance is None:
         return
     reported = measurement.get('toolchain_provenance')
     if reported is None:
+        if require_provenance:
+            raise ValueError('measurement missing required toolchain_provenance for active toolchain')
         return
     if not isinstance(reported, dict):
         raise ValueError('oracle measurement toolchain_provenance must be an object')

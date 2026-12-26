@@ -100,6 +100,18 @@ def add_layer0_risks(g: GraphBuilder, l0: dict[str, Any]) -> None:
                 'resolution': 'HG1 凍結ハッシュと一致する環境で全 CI を再実行すること（Waiver 不可）',
             },
         )
+    if l0.get('diagnostic_reused_receipts'):
+        reused_str = ', '.join(str(x) for x in l0['diagnostic_reused_receipts'])
+        g.add_node(
+            'RSK:l0:diagnostic_reused', 'Risk', 'mechanical', 'Top', 'Open',
+            f'未署名再利用受領証による診断用 Layer-0（reused={reused_str}）は正式 HG2 承認に使用できません',
+            {
+                'risk_class': 'HARD_BLOCKER',
+                'code': 'BLK-DIAG-REUSED',
+                'category': 'Diagnostic Reused Receipts',
+                'resolution': '--receipts-in なしで oracle-dag を全件新規実行し、Layer-0 を再生成すること（Waiver 不可）',
+            },
+        )
     raw_nodes = l0.get('nodes') or l0.get('node_results') or []
     any_node_risk = False
     for n in raw_nodes:

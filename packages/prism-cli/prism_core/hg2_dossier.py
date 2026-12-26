@@ -8,6 +8,7 @@ import re
 from . import assurance, compute_budget, decision
 from .analysis import text, vendor
 from .canonical import digest, fields, hex_digest
+from .chip_dag import evaluate_dag_check_nodes
 from .work_contract import resolve_top_integration_node
 
 _FAIL_TEXT_RE = re.compile(r'\b(?:FAIL|FAILED|UNVERIFIED|PENDING|STALE|MISSING|ERROR|SKIPPED)\b', re.IGNORECASE)
@@ -90,7 +91,7 @@ def validate_layer0(layer0):
         'visuals',
         'hard_blockers',
     }
-    for opt_key in ('missing_artifacts', 'artifact_manifest_sha256', 'integration_policy'):
+    for opt_key in ('missing_artifacts', 'artifact_manifest_sha256', 'integration_policy', 'diagnostic_reused_receipts'):
         if isinstance(layer0, dict) and opt_key in layer0:
             allowed_top.add(opt_key)
     fields(layer0, allowed_top, 'hg2 layer0')
@@ -125,6 +126,10 @@ def validate_layer0(layer0):
             raise ValueError('invalid layer0.missing_artifacts')
         if ma:
             artifacts_complete = False
+    if 'diagnostic_reused_receipts' in layer0:
+        drr = layer0['diagnostic_reused_receipts']
+        if not isinstance(drr, list) or not drr or not all(isinstance(x, str) and text(x, 'diagnostic_reused_receipt') == x for x in drr):
+            raise ValueError('invalid layer0.diagnostic_reused_receipts')
 
     nodes = layer0['nodes']
     if not isinstance(nodes, list) or not nodes:
@@ -352,6 +357,7 @@ def build_manifest(layer0, audit, models):
             **({'missing_artifacts': list(layer0['missing_artifacts'])} if layer0.get('missing_artifacts') else {}),
             **({'artifact_manifest_sha256': layer0['artifact_manifest_sha256']} if layer0.get('artifact_manifest_sha256') else {}),
             **({'integration_policy': dict(layer0['integration_policy'])} if 'integration_policy' in layer0 else {}),
+            **({'diagnostic_reused_receipts': list(layer0['diagnostic_reused_receipts'])} if layer0.get('diagnostic_reused_receipts') else {}),
         },
         'layer1_reviewer': {
             'model_id': audit['reviewer_model'],
@@ -615,11 +621,27 @@ def build_chip_layer0_signoff(
     if not hg1_freeze_intact:
         hard_blockers.append('HG1 Freeze was not cryptographically verified during oracle-dag execution')
 
-    # RC-04 (Decision B1): Official HG2 signoff blocks reused unsigned receipts unless explicitly allowed.
+    # RC-04 / RB2-01 / RC2-01 (Decision B1/D1): Official HG2 signoff blocks reused unsigned receipts
+    # unless explicitly allowed for diagnostics, and cross-checks receipt_sha256 / executed_works consistency.
+    all_work_ids = sorted(plan['atomic_gates'].keys())
+    exec_works_list = [str(w) for w in (dag_report.get('executed_works') or []) if w]
+    invalid_exec = sorted(set(exec_works_list) - set(all_work_ids))
+    if invalid_exec:
+        hard_blockers.append(
+            f'invalid_dag_report: non-work nodes listed in executed_works ({invalid_exec})'
+        )
+    exec_set = set(exec_works_list)
     reused_nodes = sorted(
         {str(w) for w in (dag_report.get('reused_works') or []) if w}
-        | {str(w) for w, r in work_results.items() if isinstance(r, dict) and r.get('reused')}
-        | {str(i) for i, r in integ_results.items() if isinstance(r, dict) and r.get('reused')}
+        | {
+            str(w) for w, r in work_results.items()
+            if isinstance(r, dict) and (r.get('reused') or bool(r.get('receipt_sha256')))
+        }
+        | {
+            str(i) for i, r in integ_results.items()
+            if isinstance(r, dict) and (r.get('reused') or bool(r.get('receipt_sha256')))
+        }
+        | {w for w in all_work_ids if w in work_results and w not in exec_set}
     )
     if reused_nodes and not allow_reused_receipts:
         hard_blockers.append(
@@ -702,25 +724,26 @@ def build_chip_layer0_signoff(
                 'ci_ref': f'{official_ci_run_id}#{wid}.budget.{ax}',
             })
 
-    b_node = dag_nodes.get('A_budget_check')
-    if isinstance(b_node, dict):
-        b_ok = b_node.get('status') == 'Valid' and b_node.get('verdict') == 'Pass'
-        b_reasons = [str(r) for r in (b_node.get('reasons') or [])]
+    # RA-06 / RB2-07: Share single Check-node rule with chip_dag.evaluate_dag_completion.
+    chk_eval = evaluate_dag_check_nodes(dag_nodes, dag_nodes_def=dag_nodes_def)
+    for row in chk_eval['checks']:
+        cid = row['id']
+        b_ok = row['ok']
+        b_reasons = row['reasons']
         must_checks.append({
-            'contract_id': 'A_budget_check',
+            'contract_id': cid,
             'metric': 'chip_budget_conservation',
             'must_limit': 'Pass',
-            'worst_measured': str(b_node.get('verdict') or b_node.get('status') or 'Pending'),
+            'worst_measured': row['verdict'],
             'worst_corner': 'chip_total',
             'margin': 'PASS' if b_ok else (', '.join(b_reasons) or 'PENDING'),
             'passed': b_ok,
-            'ci_ref': f'{official_ci_run_id}#A_budget_check',
+            'ci_ref': f'{official_ci_run_id}#{cid}',
         })
-        if b_node.get('verdict') == 'Fail':
-            hard_blockers.append(f'A_budget_check failed: {", ".join(b_reasons) or "budget_over"}')
-    elif dag_nodes_def and any(dn.kind == 'Check' or dn.id == 'A_budget_check' for dn in dag_nodes_def):
-        # RA-06: Do not silently drop chip-wide budget conservation when Check is declared in frozen DAG.
-        hard_blockers.append('missing_budget_check_node: A_budget_check declared in frozen DAG is missing from dag_report')
+        if not b_ok and (row['verdict'] == 'Fail' or row['has_over']):
+            hard_blockers.append(f'{cid} failed: {", ".join(b_reasons) or "budget_over"}')
+    for mcid in chk_eval['missing_checks']:
+        hard_blockers.append(f'missing_budget_check_node: {mcid} declared in frozen DAG is missing from dag_report')
 
     ig_cfg = plan.get('integration_gate') if isinstance(plan.get('integration_gate'), dict) else None
     for iid in list((plan.get('dag') or {}).get('integration_nodes') or []):
@@ -772,7 +795,6 @@ def build_chip_layer0_signoff(
                 'can_tapeout': False,
             })
 
-    all_work_ids = sorted(plan['atomic_gates'].keys())
     top_integ_node = resolve_top_integration_node(plan, require_unambiguous=True) or ''
     # R3: A declared top Integration is the only source of tapeout artifacts. Block-level files never stand in for it.
     # Without one, a single Work is the chip, and several Works may offer only chip-level keys that agree.
@@ -934,6 +956,7 @@ def build_chip_layer0_signoff(
         },
         **({'missing_artifacts': missing_artifacts} if missing_artifacts else {}),
         **({'artifact_manifest_sha256': eff_art_manifest_sha} if eff_art_manifest_sha else {}),
+        **({'diagnostic_reused_receipts': reused_nodes} if (reused_nodes and allow_reused_receipts) else {}),
         'integration_policy': integration_policy,
         'all_can_tapeout': all_can_tapeout,
         'hg1_freeze_intact': hg1_freeze_intact,

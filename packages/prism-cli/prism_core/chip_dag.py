@@ -651,22 +651,48 @@ def propose_chip_meso_transfer(
     return out_l1
 
 
-def evaluate_dag_completion(dag_run: dict[str, Any]) -> dict[str, Any]:
-    """Single source of truth for pass/fail/budget-stop completion across oracle-dag CLI and PR CI (RA-04/RB-03)."""
-    nodes = ((dag_run.get('dag_status') or {}).get('nodes') or {})
-    b_node = nodes.get(CHECK)
+def evaluate_dag_check_nodes(
+    dag_nodes: dict[str, Any],
+    *,
+    dag_nodes_def: tuple[Node, ...] | None = None,
+) -> dict[str, Any]:
+    """Single source of truth for chip Check/budget-conservation nodes across DAG completion and HG2 Layer 0 (RA-06/RB2-07)."""
     check_nodes = [
-        (nid, info) for nid, info in sorted(nodes.items())
+        (nid, info) for nid, info in sorted(dag_nodes.items())
         if isinstance(info, dict) and (nid == CHECK or info.get('kind') == 'Check')
     ]
-    budget_ok = bool(check_nodes) and all(
-        info.get('verdict') == 'Pass'
-        and info.get('status') == 'Valid'
-        and not any(str(r).endswith('_over') or '_over:' in str(r) for r in (info.get('reasons') or []))
-        for _, info in check_nodes
+    present_ids = {nid for nid, _ in check_nodes}
+    declared_ids = (
+        {dn.id for dn in dag_nodes_def if dn.kind == 'Check' or dn.id == CHECK}
+        if dag_nodes_def is not None else present_ids
     )
-    if b_node is not None and not isinstance(b_node, dict):
-        budget_ok = False
+    missing_checks = sorted(declared_ids - present_ids)
+    malformed_check = dag_nodes.get(CHECK) is not None and not isinstance(dag_nodes.get(CHECK), dict)
+    rows: list[dict[str, Any]] = []
+    for cid, info in check_nodes:
+        reasons = [str(r) for r in (info.get('reasons') or [])]
+        has_over = any(r.endswith('_over') or '_over:' in r for r in reasons)
+        ok = info.get('verdict') == 'Pass' and info.get('status') == 'Valid' and not has_over
+        rows.append({
+            'id': cid,
+            'ok': ok,
+            'verdict': str(info.get('verdict') or info.get('status') or 'Pending'),
+            'reasons': reasons,
+            'has_over': has_over,
+        })
+    budget_ok = (not missing_checks) and (not malformed_check) and all(r['ok'] for r in rows)
+    return {'budget_ok': budget_ok, 'missing_checks': missing_checks, 'checks': rows}
+
+
+def evaluate_dag_completion(
+    dag_run: dict[str, Any],
+    *,
+    dag_nodes_def: tuple[Node, ...] | None = None,
+) -> dict[str, Any]:
+    """Single source of truth for pass/fail/budget-stop completion across oracle-dag CLI and PR CI (RA-04/RB-03/RA2-01/RB2-07)."""
+    nodes = ((dag_run.get('dag_status') or {}).get('nodes') or {})
+    chk_eval = evaluate_dag_check_nodes(nodes, dag_nodes_def=dag_nodes_def)
+    budget_ok = bool(nodes) and chk_eval['budget_ok']
     cbs = dag_run.get('compute_budget_status') or {}
     budget_stopped_works = list(dag_run.get('budget_stopped_works') or [])
     compute_budget_stopped = (
@@ -680,20 +706,17 @@ def evaluate_dag_completion(dag_run: dict[str, Any]) -> dict[str, Any]:
     integ_failed = any(
         (res.get('gate') or {}).get('result') != 'Pass' for res in integ_results.values() if isinstance(res, dict)
     )
+    # RA2-01 / RB2-02: Every declared Integration node (other than G1) must reach Valid; never exempt ready_for_top_signoff.
     unverified_integrations = [
         nid for nid, info in sorted(nodes.items())
         if isinstance(info, dict)
         and info.get('kind') == 'Integration'
         and nid != G1
         and info.get('status') != 'Valid'
-        and not (
-            info.get('status') == 'Unverified'
-            and list(info.get('reasons') or []) == ['ready_for_top_signoff']
-            and not integ_results
-        )
     ]
     passed = (
-        len(dag_run.get('failed_works') or {}) == 0
+        bool(nodes)
+        and len(dag_run.get('failed_works') or {}) == 0
         and budget_ok
         and not compute_budget_stopped
         and not unverified_works

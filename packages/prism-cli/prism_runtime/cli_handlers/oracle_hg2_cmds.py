@@ -132,7 +132,7 @@ def _decision(args: Any) -> Any:
         return gate_card.serve(args)
     if args.request_card is not None:
         return gate_card.request(args)
-    from ..approval import decide
+    from ..approval import FREEZE_ATTESTATION_DEFAULT_TTL_SEC, decide
     return decide(
         args.root,
         args.repo_id,
@@ -145,8 +145,12 @@ def _decision(args: Any) -> Any:
         latest=args.latest,
         mode=args.mode,
         commit=getattr(args, 'commit', None),
+        prepare_freeze_attestation_path=getattr(args, 'prepare_freeze_attestation', None),
         export_freeze_attestation_path=getattr(args, 'export_freeze_attestation', None),
         freeze_attestation_out=getattr(args, 'freeze_attestation_out', None),
+        strict_attestation_assertion_path=getattr(args, 'strict_attestation_assertion', None),
+        attestation_issued_at=getattr(args, 'attestation_issued_at', None),
+        attestation_ttl_sec=getattr(args, 'attestation_ttl_sec', FREEZE_ATTESTATION_DEFAULT_TTL_SEC),
     )
 
 
@@ -188,7 +192,9 @@ def _hg2_decision(args: Any) -> Any:
     dag_kw = {
         'dag_report_path': args.dag_report,
         'hg1_manifest_path': args.hg1_manifest,
-        'allow_reused_receipts': bool(args.allow_reused_receipts),
+        'verify_fresh': bool(args.verify_fresh),
+        'budget_ledger': args.budget_ledger,
+        'trial_ledger': args.trial_ledger,
     }
     if args.inspect:
         return hg2_chip.inspect_hg2(
@@ -356,15 +362,40 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     action.add_argument('--latest', action='store_true', help='verify history and show the last ruling without activating it')
     action.add_argument('--export-response', type=Path, help='write latest verified response to a new external file')
     action.add_argument(
+        '--prepare-freeze-attestation',
+        type=Path,
+        help='chip mode (Gate, Strict YubiKey Phase 1): compute deterministic WebAuthn challenge for freeze attestation export',
+    )
+    action.add_argument(
         '--export-freeze-attestation',
         type=Path,
         help='chip mode (Gate): export a signed read-only HG1 Freeze attestation for Worker verification',
     )
-    decision.add_argument('--commit', help='chip mode --activate/--status: target frozen Git commit SHA (default: HEAD)')
+    decision.add_argument(
+        '--commit',
+        help='chip mode --activate/--status/--prepare-freeze-attestation/--export-freeze-attestation: target frozen Git commit SHA (default: HEAD)',
+    )
     decision.add_argument(
         '--freeze-attestation-out',
         type=Path,
         help='chip mode --activate: also export a signed read-only HG1 Freeze attestation to this external path',
+    )
+    decision.add_argument(
+        '--strict-attestation-assertion',
+        type=Path,
+        help='chip mode (Strict YubiKey Phase 2): external WebAuthn assertion JSON bound to challenge from --prepare-freeze-attestation',
+    )
+    decision.add_argument(
+        '--attestation-issued-at',
+        type=int,
+        default=None,
+        help='chip mode (Strict YubiKey): exact unix timestamp from --prepare-freeze-attestation for Phase 2 binding',
+    )
+    decision.add_argument(
+        '--attestation-ttl-sec',
+        type=int,
+        default=7 * 86_400,
+        help='chip mode: freeze attestation TTL in seconds (60..2592000, default 604800)',
     )
 
     trustful = parsers['hg1-trustful']
@@ -542,9 +573,19 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_dec.add_argument('--hg2-manifest', type=Path, required=True, help='external hg2_manifest.json from hg2-dossier')
     h2_dec.add_argument('--hg1-commit', help='optional HG1-frozen Git commit SHA (defaults to active freeze)')
     h2_dec.add_argument('--artifacts-dir', type=Path, help='optional external --artifacts-out dir to re-hash on disk')
-    h2_dec.add_argument('--dag-report', type=Path, help='optional oracle-dag JSON to deterministically rebuild and cross-verify layer0.json')
-    h2_dec.add_argument('--hg1-manifest', type=Path, help='HG1 manifest JSON paired with --dag-report')
-    h2_dec.add_argument('--allow-reused-receipts', action='store_true', help='diagnostic-only: permit reused receipts when cross-verifying --dag-report')
+    h2_dec.add_argument(
+        '--verify-fresh',
+        action='store_true',
+        help='Gate-authoritative verification: re-execute oracle-dag freshly from frozen+candidate commits (receipts_in=None) and cross-check layer0.json',
+    )
+    h2_dec.add_argument(
+        '--dag-report',
+        type=Path,
+        help='oracle-dag JSON to deterministically rebuild and cross-verify layer0.json (required unless --verify-fresh is set)',
+    )
+    h2_dec.add_argument('--hg1-manifest', type=Path, help='HG1 manifest JSON paired with --verify-fresh or --dag-report')
+    h2_dec.add_argument('--budget-ledger', type=Path, help='external compute budget accounting JSON path for Layer-0 rebuild/fresh verification')
+    h2_dec.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path for Layer-0 rebuild/fresh verification')
     h2_dec.add_argument('--confirm-subject', help='expected HG2 subject_sha256 (required with --decision)')
     h2_dec.add_argument('--accept-waiver', action='append', help='waiver ID explicitly accepted by human (repeatable)')
     h2_dec.add_argument('--override-reviewer-block', action='store_true', help='override Layer-1 Reviewer P0 block when Layer-0 passed')

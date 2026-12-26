@@ -95,8 +95,9 @@ def _add_trials(
         epoch_conflict = (t_epoch is not None and int(t_epoch) != int(epoch))
         if epoch_conflict:
             is_current = False
-        elif current_commit:
-            is_current = bool(t_commit) and (t_commit == current_commit)
+        elif t_commit or current_commit:
+            # RC-07 / RB2-04: Never fall back to tid==cand whenever either commit is known.
+            is_current = bool(t_commit and current_commit and t_commit == current_commit)
         else:
             is_current = (tid == cand) or (bool(tr.get('is_current')))
         art_status = 'Active' if is_current else 'Superseded'
@@ -417,6 +418,7 @@ def compile_evidence_graph(
     project: str,
     epoch: int,
     candidate_id: str = 'cand_current',
+    current_commit: str = '',
     dag_states: dict[str, dict[str, Any]] | None = None,
     requirements: list[dict[str, Any]] | None = None,
     assumptions: list[dict[str, Any]] | None = None,
@@ -450,7 +452,7 @@ def compile_evidence_graph(
     l0 = layer0_ci or {}
     l1 = layer1_reviewer or {}
     aud = audit or {}
-    cur_commit = _extract_commit_sha(l0.get('worktree_ref'))
+    cur_commit = _extract_commit_sha(current_commit) or _extract_commit_sha(l0.get('worktree_ref'))
     # Section order is part of the graph digest.
     trial_rows = _add_trials(g, trials, cand, cur_art_id, epoch=ep, current_commit=cur_commit)
     _add_assumptions(g, assumptions, cur_art_id)

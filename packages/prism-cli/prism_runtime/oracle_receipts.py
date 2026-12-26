@@ -154,7 +154,7 @@ def _try_restore_single_work(
         gate_eval = evaluate_work_gate(plan, budget, meas)
         if toolchain_env is not None:
             expected_prov = toolchain_env.get('provenance') if 'provenance' in toolchain_env else toolchain_env
-            verify_measurement_toolchain_provenance(meas, expected_prov)
+            verify_measurement_toolchain_provenance(meas, expected_prov, require_provenance=True)
     except ValueError:
         return None
     if gate_eval['result'] != 'Pass':
@@ -223,7 +223,7 @@ def _try_restore_integration(
                 ig_gate = evaluate_integration_gate(plan, ig_meas)
                 if toolchain_env is not None:
                     expected_prov = toolchain_env.get('provenance') if 'provenance' in toolchain_env else toolchain_env
-                    verify_measurement_toolchain_provenance(ig_meas, expected_prov)
+                    verify_measurement_toolchain_provenance(ig_meas, expected_prov, require_provenance=True)
             except ValueError:
                 ig_gate = None
             if ig_gate is not None and ig_gate['result'] == 'Pass':
