@@ -165,10 +165,16 @@ def _v1_subject(
     snap_sha = compute_pre_hg1_snapshot_sha256(files)
     if not isinstance(ralplan, dict) or ralplan.get('status') != 'CONSENSUS_APPROVED':
         raise ValueError('HG1 approval requires a CONSENSUS_APPROVED prism.ralplan/v1 record')
+    if intent_path is not None and skip_interview:
+        raise ValueError('--intent and --skip-interview are mutually exclusive')
     if intent_path is not None:
         intent_spec = load_json(intent_path)
-        eff_skip = bool(skip_interview or intent_spec.get('interview_skipped') or ralplan.get('interview_skipped'))
-    elif skip_interview or ralplan.get('interview_skipped') is True:
+        if intent_spec.get('interview_skipped') is True:
+            raise ValueError('external intent_spec cannot set interview_skipped=true; pass explicit --skip-interview')
+        if ralplan.get('interview_skipped') is True:
+            raise ValueError('ralplan skipped prism-interview; human approver must explicitly pass --skip-interview to acknowledge')
+        eff_skip = False
+    elif skip_interview:
         fp_text = files['governance/floorplan.yaml'].decode('utf-8', errors='replace') if 'governance/floorplan.yaml' in files else ''
         intent_spec = synthesize_skipped_intent(
             project_name=root.name or 'prism-chip',
@@ -179,7 +185,9 @@ def _v1_subject(
         )
         eff_skip = True
     else:
-        raise ValueError('HG1 approval requires --intent <intent.json> or explicit --skip-interview')
+        raise ValueError(
+            'HG1 approval requires --intent <intent.json> or explicit human --skip-interview acknowledgment'
+        )
 
     gate = evaluate_pre_hg1_gate(
         intent_spec=intent_spec,
@@ -230,6 +238,7 @@ def _v1_subject(
             'ralplan_sha256': ralplan_sha,
             'hg1_manifest_sha256': hg1_manifest_sha,
             'interview_skipped': eff_skip,
+            'interview_skip_acknowledged': eff_skip,
             'recipe': meas['recipe'],
         },
         'fingerprint': owner['fingerprint'], 'pi_run_id': pi_run_id,
@@ -237,7 +246,7 @@ def _v1_subject(
     }
     metrics = meas.get('metrics', {})
     summary = ', '.join(f'{k}={v}' for k, v in list(metrics.items())[:6])
-    iv_tag = 'interview=skipped' if eff_skip else 'interview=checked'
+    iv_tag = '⚠️ INTERVIEW SKIPPED (explicit human ack)' if eff_skip else 'interview=checked'
     context = f"v1 Generic L1 ({meas['recipe']}) blockers=0 · {iv_tag} · manifest={hg1_manifest_sha[:12]} · {summary}"
     return subject, l1, hg1_manifest_sha, context
 

@@ -829,11 +829,29 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
     }
   }, process.env.PRISM_CLI));
 
-test('V-11 & D-03: prismPreHg1Ralplan supports optional interview (skip_interview) and surfaces structured blocked_reasons', () =>
+test('V-11 & D-03: prismPreHg1Ralplan never auto-skips on {}, requires explicit skip_interview: true, and guides prism-interview on incomplete', () =>
   makeEnv(async () => {
+    // 1. Omitting BOTH intent_path and skip_interview -> BLOCKED with INTERVIEW_REQUIRED (zero shell/inference)!
+    const { ctx: reqCtx, calls: reqCalls } = makeCtx({ evidenceStatus: 'EVIDENCE_READY', evidenceExit: 0 });
+    const reqRes = await prismPreHg1Ralplan.run({}, reqCtx);
+    assert.equal(reqRes.report.status, 'INTERVIEW_REQUIRED');
+    assert.equal(reqRes.report.interview_skipped, false);
+    assert.equal(reqRes.report.iterations_used, 0);
+    assert.equal(reqRes.report.blocked_reasons[0].code, 'INTERVIEW_REQUIRED');
+    assert.match(String(reqRes.report.blocked_reasons[0].next_action), /prism-interview/);
+    assert.match(String(reqRes.report.blocked_reasons[0].next_action), /skip_interview/);
+    assert.equal(reqCalls.filter(c => c.kind === 'agent').length, 0);
+    assert.equal(reqCalls.filter(c => c.kind === 'shell' && c.cmd.includes('interview-check')).length, 0);
+
+    // 2. Passing BOTH intent_path and skip_interview: true -> mutually exclusive error!
+    await assert.rejects(
+      () => prismPreHg1Ralplan.run({ intent_path: '/tmp/intent.json', skip_interview: true }, reqCtx),
+      /mutually exclusive/,
+    );
+
+    // 3. Explicit skip_interview: true runs --skip-interview and surfaces structured blocked_reasons!
     const { ctx, calls } = makeCtx({ evidenceStatus: 'MECHANICAL_BLOCKED', evidenceExit: 1 });
-    // Omit intent_path -> interview_skipped=true, runs --skip-interview, returns blocked_reasons + summary_text.
-    const { report } = await prismPreHg1Ralplan.run({}, ctx);
+    const { report } = await prismPreHg1Ralplan.run({ skip_interview: true }, ctx);
     assert.equal(report.status, 'MECHANICAL_BLOCKED');
     assert.equal(report.interview_skipped, true);
     assert.equal(report.iterations_used, 0);
@@ -858,6 +876,8 @@ test('H-10, H-12a, PHY-005, PHY-006: interview stop uses real HEAD SHA, compares
       const blk = stopRes.report.blocked_reasons[0];
       assert.match(String(blk.actual), /曖昧度 37\.7%.*明確度 62\.3%/);
       assert.match(String(blk.threshold), /曖昧度 <= 15\.0%/);
+      assert.match(String(blk.next_action), /prism-interview/);
+      assert.ok(!String(blk.next_action).includes('skip_interview'));
 
       // Verify progress.json written to PRISM_STATE_DIR
       const { readdirSync } = await import('node:fs');

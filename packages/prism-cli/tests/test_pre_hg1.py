@@ -1477,6 +1477,114 @@ class PreHg1Tests(unittest.TestCase):
             self.assertIn('明確度 62.3%', blk['actual'])
             self.assertIn('曖昧度 <= 15.0%', blk['threshold'])
 
+    def test_interview_skip_hardening_essentials_unification_and_hg1_ack(self):
+        from unittest.mock import patch
+        from prism_core.pre_hg1 import check_planning_essentials, synthesize_skipped_intent
+        from prism_runtime import confirmation, oracle_runner
+
+        # 1. Strict check_planning_essentials rejects bare 'um' substring in floorplan, non-numeric must,
+        #    missing PVT corners, and missing interface/tradeoff directives.
+        ess_loose = check_planning_essentials(
+            contract={'pdk': 'gf180mcuD', 'must': {'W_a': {'note': 'fast'}}},
+            budget={'total': {'idd_ua': 50}},
+            floorplan_text='summary: assumption only\n',
+            plan={'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 60}},
+        )
+        self.assertFalse(ess_loose['ok'])
+        miss_fields = {m['field'] for m in ess_loose['missing']}
+        self.assertEqual(miss_fields, {'tile_boundary', 'must_specs', 'pvt_conditions', 'interface_tradeoff'})
+
+        # Structured floorplan + numeric must + PVT corners + objective passes & yields non-zero clarity (700) per dimension.
+        good_contract = {'pdk': 'gf180mcuD', 'objective': 'Minimize Iq', 'must': {'W_a': {'min_margin_uv': 5000}}}
+        good_plan = {
+            'epoch': 1,
+            'atomic_gates': {'W_a': {'corners': ['typical', 'ss', 'ff'], 'required_checks': ['drc', 'lvs']}},
+            'subagent_tasks': {'W_a': {'architect': 'Size analog core'}},
+            'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 60},
+            'abort_policy': {'stagnation_limit': 3},
+        }
+        ess_ok = check_planning_essentials(
+            contract=good_contract,
+            budget={'total': {'idd_ua': 50}},
+            floorplan_text='die_um: [200, 200]\n',
+            plan=good_plan,
+        )
+        self.assertTrue(ess_ok['ok'], ess_ok)
+        synth = synthesize_skipped_intent(
+            project_name='gf-demo',
+            contract=good_contract,
+            budget={'total': {'idd_ua': 50}},
+            floorplan_text='die_um: [200, 200]\n',
+            plan=good_plan,
+        )
+        self.assertTrue(all(d['clarity_permille'] == 700 for d in synth['dimensions'].values()))
+
+        # 2. External intent_spec with interview_skipped=true MUST be rejected unless allow_skipped=True.
+        iv_smuggle = _sample_intent()
+        iv_smuggle['interview_skipped'] = True
+        with self.assertRaisesRegex(ValueError, 'external intent_spec cannot set interview_skipped=true'):
+            evaluate_interview_ambiguity(iv_smuggle)
+
+        # 3. Unacknowledged ralplan.interview_skipped=True MUST block freeze_allowed and HG1 _v1_subject!
+        with TemporaryDirectory(prefix='prism-skip-ack-', dir='/tmp') as td:
+            root = Path(td)
+            chip = root / 'chip'
+            _init_chip_repo(chip)
+            c_path = chip / 'governance/contract.json'
+            c_doc = json.loads(c_path.read_text(encoding='utf-8'))
+            c_doc['pdk'] = 'gf180mcuD'
+            c_doc['objective'] = 'Minimize quiescent current'
+            c_path.write_text(json.dumps(c_doc, indent=2), encoding='utf-8')
+            _git(chip, 'add', '--all')
+            _git(chip, 'commit', '-q', '-m', 'add pdk and objective')
+
+            ev = run_ralplan_evidence_pass(chip)
+            plan_doc = json.loads((chip / 'governance/plan.json').read_text(encoding='utf-8'))
+            bud_doc = {'total': {'area_um2': 60000, 'idd_ua': 50}}
+            synth_chip = synthesize_skipped_intent(
+                project_name='chip', contract=c_doc, budget=bud_doc, floorplan_text='die_um: [200, 200]\n', plan=plan_doc,
+            )
+            rp_skip = _build_ralplan_from_evidence(synth_chip, ev)
+            rp_skip['interview_skipped'] = True
+
+            # Without explicit interview_skipped=True -> blocked with PND-INTERVIEW-SKIP-ACK (or rejected)
+            with self.assertRaisesRegex(ValueError, 'external intent_spec cannot set interview_skipped=true'):
+                evaluate_pre_hg1_gate(intent_spec=synth_chip, ralplan=rp_skip, plan=plan_doc, interview_skipped=False)
+
+            # Even with a normal intent_spec, a ralplan with interview_skipped=True without explicit flag fails freeze_allowed!
+            normal_iv = _sample_intent()
+            rp_mismatch = _build_ralplan_from_evidence(normal_iv, ev)
+            rp_mismatch['interview_skipped'] = True
+            gate_unack = evaluate_pre_hg1_gate(intent_spec=normal_iv, ralplan=rp_mismatch, plan=plan_doc, interview_skipped=False)
+            self.assertFalse(gate_unack['freeze_allowed'])
+            self.assertTrue(any(p['code'] == 'PND-INTERVIEW-SKIP-ACK' for p in gate_unack['pending_checks']))
+
+            # Explicit skip_interview=True passes dossier compilation & requires explicit skip_interview=True in HG1 subject!
+            out_dir = root / 'hg1_dossier'
+            bundle = compile_hg1_pdr_bundle(root=chip, intent_spec=None, ralplan=rp_skip, output_dir=out_dir, skip_interview=True)
+            self.assertTrue(bundle['ssot']['freeze_allowed'])
+
+            head = _git(chip, 'rev-parse', 'HEAD')
+            l1 = oracle_runner.run_l1_oracle(chip, head)
+            l1_path, rp_path, hm_path = root / 'l1.json', root / 'rp.json', out_dir / 'hg1_manifest.json'
+            l1_path.write_text(json.dumps(l1), encoding='utf-8')
+            rp_path.write_text(json.dumps(rp_skip), encoding='utf-8')
+            owner = {'repo': 'eleva4890/prism-test', 'repo_id': 99912, 'approver': 'tester', 'fingerprint': 'SHA256:test'}
+
+            with patch('prism_runtime.release.verify_local', return_value=None):
+                with self.assertRaisesRegex(ValueError, 'explicit human --skip-interview'):
+                    confirmation._v1_subject(
+                        owner, chip, root / 'eng', 'a' * 40, 'b' * 40, l1_path,
+                        ralplan_path=rp_path, hg1_manifest_path=hm_path, skip_interview=False,
+                    )
+                subject, _, _, ctx_txt = confirmation._v1_subject(
+                    owner, chip, root / 'eng', 'a' * 40, 'b' * 40, l1_path,
+                    ralplan_path=rp_path, hg1_manifest_path=hm_path, skip_interview=True,
+                )
+                self.assertTrue(subject['hg1']['interview_skipped'])
+                self.assertTrue(subject['hg1']['interview_skip_acknowledged'])
+                self.assertIn('INTERVIEW SKIPPED', ctx_txt)
+
 
 if __name__ == '__main__':
     unittest.main()

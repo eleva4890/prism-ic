@@ -202,16 +202,22 @@ def _interview_check(args):
             floorplan_text=fp_text,
             plan=plan,
         )
-        report = evaluate_interview_ambiguity(synth)
-        report = {**report, 'ready_for_ralplan': True, 'interview_skipped': True}
+        # Evaluate synthesized intent honestly using governance-verified dimension clarity (700/1000) rather than forcing True.
+        report = evaluate_interview_ambiguity(
+            synth,
+            max_ambiguity_permille=350,
+            min_dimension_clarity_permille=700,
+            allow_skipped=True,
+        )
     else:
         if args.intent is None:
-            raise ValueError('pass --intent <intent.json> or --skip-interview')
+            raise ValueError('pass --intent <intent.json> or explicit --skip-interview')
         intent = load_json(args.intent)
         report = evaluate_interview_ambiguity(
             intent,
             max_ambiguity_permille=args.max_ambiguity_permille,
             min_dimension_clarity_permille=args.min_dimension_clarity_permille,
+            allow_skipped=False,
         )
 
     eff_progress = args.progress_out if getattr(args, 'progress_out', None) is not None else (
@@ -312,10 +318,12 @@ def _ralplan_check(args):
     else:
         ralplan = load_json(args.ralplan)
 
+    if args.intent is not None and args.skip_interview:
+        raise ValueError('--intent and --skip-interview are mutually exclusive')
     if args.intent is not None:
         intent = load_json(args.intent)
-        eff_skip = bool(args.skip_interview or intent.get('interview_skipped') or ralplan.get('interview_skipped'))
-    elif args.skip_interview or ralplan.get('interview_skipped') is True:
+        eff_skip = False
+    elif args.skip_interview:
         intent = synthesize_skipped_intent(
             project_name=args.root.name or 'prism-chip',
             contract=contract,
@@ -325,7 +333,7 @@ def _ralplan_check(args):
         )
         eff_skip = True
     else:
-        raise ValueError('ralplan-check requires --intent <intent.json> or --skip-interview')
+        raise ValueError('ralplan-check requires --intent <intent.json> or explicit --skip-interview')
 
     gate = evaluate_pre_hg1_gate(
         intent_spec=intent,
@@ -355,8 +363,10 @@ def _hg1_dossier(args):
     from .pre_hg1_runner import compile_hg1_pdr_bundle
     intent = load_json(args.intent) if args.intent is not None else None
     ralplan = load_json(args.ralplan)
-    if intent is None and not (args.skip_interview or ralplan.get('interview_skipped') is True):
-        raise ValueError('hg1-dossier requires --intent <intent.json> or --skip-interview')
+    if intent is not None and args.skip_interview:
+        raise ValueError('--intent and --skip-interview are mutually exclusive')
+    if intent is None and not args.skip_interview:
+        raise ValueError('hg1-dossier requires --intent <intent.json> or explicit --skip-interview')
     models = None
     if args.models is not None:
         m_doc = load_json(args.models)

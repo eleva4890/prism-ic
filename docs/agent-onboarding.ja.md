@@ -125,11 +125,11 @@ pi --offline --list-models
 
 - [Worker 隔離](worker-isolation.ja.md) に沿って環境変数（`PRISM_ENGINE_SHA`、`PRISM_CI_SHA`、`PRISM_MODE`、`PRISM_CLI`、`PRISM_WORKER_IMAGE`、`PRISM_STATE_DIR`）を設定し、`bash "$ENGINE/packages/pi-extension/start.sh"` で Pi を起動。
 - Pi 起動直後にチップ名と `/prism-dashboard`・`workflows/pre-hg1.js` の案内が表示される。`/prism-dashboard` でライブ画面を開き、`/prism-status` で 5 ワークフロー登録を確認する。
-- **統一 Pre-HG1 入口（`prism-interview` は任意、`prism-ralplan` は HG1 必須）**：
-  1. （任意）曖昧な要求を整理したい場合は `prism-interview` でチップ外の `intent.json` を作成し、`prism interview-check --intent <path> --root . --json` で確認する。省略する場合は `governance/` に必須 4 項目（PDK・タイル／面積境界・`must` 仕様・計算予算上限）を記入してコミットする。
+- **統一 Pre-HG1 入口（仕様が曖昧なら `prism-interview` は必須、`skip_interview: true` は明示的な人間判断、`prism-ralplan` は HG1 必須）**：
+  1. 仕様に曖昧さがある場合は `prism-interview` でチップ外の `intent.json` を作成し、`prism interview-check --intent <path> --root . --json` で確認する（`intent_path` も `skip_interview: true` も未指定の場合は自動スキップせず `INTERVIEW_REQUIRED` で停止）。仕様に曖昧さが無いことを人間が確認した上で明示的に省略する場合のみ `governance/` の必須 6 項目（PDK・数値フロアプラン境界・数値 `must` 仕様・計算予算上限・PVT/検証条件・I/F・トレードオフ方針）を揃えてコミットし、`{"skip_interview":true}` を指定する。
   2. 初期の `governance/*` と `verify/*`（未実装 Work 用の対照フィクスチャ `verify/fixtures/<Work>/{good,bad}/` またはチェック別 `verify/fixtures/<Work>/checks/<check>/{good,bad}/` を含む）をコミットする。
-  3. Pi で `workflows/pre-hg1.js` を実行する（`intent.json` あり: `{"intent_path":"/abs/path/outside-chip/intent.json"}`、インタビュー省略: `{"skip_interview":true}`）。`MECHANICAL_BLOCKED` で止まった場合は表示される `blocked_reasons`（および `/prism-dashboard` 最上部パネル）の指示どおりに `governance/` や `verify/` を修正・コミットして再実行する。
-  4. 合意完了（`READY_FOR_HG1_DOSSIER`）後、`prism hg1-dossier` で `hg1_manifest.json` とレビュー資料を生成し、**承認モード**（ローカル端末鍵 [trustful モード](trustful-hg1.ja.md) またはハードウェア [Strict（YubiKey）](yubikey-hg1.ja.md)）で **`ralplan.json` と `hg1_manifest.json` を束縛して** HG1 を署名・凍結する。
+  3. Pi で `workflows/pre-hg1.js` を実行する（`intent.json` あり: `{"intent_path":"/abs/path/outside-chip/intent.json"}`、明示省略: `{"skip_interview":true}`）。`MECHANICAL_BLOCKED` で止まった場合は表示される `blocked_reasons`（および `/prism-dashboard` 最上部パネル）の指示どおりに `governance/` や `verify/` を修正・コミットして再実行する。
+  4. 合意完了（`READY_FOR_HG1_DOSSIER`）後、`prism hg1-dossier` で `hg1_manifest.json` とレビュー資料を生成し、**承認モード**（ローカル端末鍵 [trustful モード](trustful-hg1.ja.md) またはハードウェア [Strict（YubiKey）](yubikey-hg1.ja.md)）で **`ralplan.json` と `hg1_manifest.json` を束縛して** HG1 を署名・凍結する（インタビューを省略した場合は承認側にも `--skip-interview` の明示指定が必須となり、署名対象 subject に記録される）。
 
 ## モデル変更・旧テンプレートからの移行
 

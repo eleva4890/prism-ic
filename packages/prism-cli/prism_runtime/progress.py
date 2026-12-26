@@ -253,10 +253,12 @@ def emit_interview_progress(
     missing_ess = [m for m in (report.get('missing_essentials') or []) if isinstance(m, dict)]
     missing_by_field = {str(m.get('field') or ''): m for m in missing_ess}
     essential_defs = [
-        ('pdk', 'PDK'),
-        ('floorplan', 'タイル・面積境界'),
-        ('hard_specs', '必須仕様'),
-        ('budget', '支出上限'),
+        ('pdk', '対象 PDK / プロセス'),
+        ('tile_boundary', 'タイル・面積境界'),
+        ('must_specs', '必須仕様（Hard Spec / must）'),
+        ('spend_cap', '支出・計算資源の上限'),
+        ('pvt_conditions', 'PVT コーナー・検証条件'),
+        ('interface_tradeoff', 'インターフェース・トレードオフ方針'),
     ]
     essentials_detail = [
         {
@@ -310,7 +312,7 @@ def emit_interview_progress(
                 'node': 'interview',
                 'actual': f'曖昧度 {amb_pm // 10}.{amb_pm % 10}%（明確度 {clarity_pm // 10}.{clarity_pm % 10}%）',
                 'threshold': f'曖昧度 <= {max_amb_pm // 10}.{max_amb_pm % 10}%',
-                'next_action': str(nq.get('question') or '未確定の要求仕様を明確化してください')[:200],
+                'next_action': str(nq.get('question') or 'prism-interview で未確定の仕様項目を明確化して intent_spec.json を更新し、再実行してください')[:200],
                 'owner': 'human',
             })
     eff_works = work_nodes or ['W_core']
@@ -339,7 +341,7 @@ def emit_interview_progress(
         'interview_detail': interview_detail,
         'pre_hg1_pipeline': {
             'stages': [
-                {'id': 'interview', 'label': '聞き取り（任意）', 'optional': True,
+                {'id': 'interview', 'label': '聞き取り（曖昧なら必須）', 'optional': True,
                  'status': 'skipped' if report.get('interview_skipped') else ('done' if report.get('ready_for_ralplan') else 'stopped')},
                 {'id': 'plan', 'label': '計画（HG1 必須）', 'required': True, 'status': 'not_run'},
                 {'id': 'evidence', 'label': '機械検査', 'status': 'not_run'},
@@ -771,7 +773,7 @@ def emit_hg1_dossier_progress(
         'charts': charts,
         'pre_hg1_pipeline': {
             'stages': [
-                {'id': 'interview', 'label': '聞き取り（任意）', 'optional': True, 'status': 'skipped' if iv_skipped else 'done'},
+                {'id': 'interview', 'label': '聞き取り（曖昧なら必須）', 'optional': True, 'status': 'skipped' if iv_skipped else 'done'},
                 {'id': 'plan', 'label': '計画（HG1 必須）', 'required': True, 'status': 'done'},
                 {'id': 'evidence', 'label': '機械検査', 'status': 'done' if feas_ok else 'stopped'},
                 {'id': 'challenge', 'label': '反論', 'status': 'done' if ssot.get('freeze_allowed') else 'revised'},

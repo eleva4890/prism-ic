@@ -700,6 +700,7 @@ def compile_hg1_evidence_graph(
     bayesian_priors: dict[str, Any] | None = None,
     max_ambiguity_permille: int = 150,
     min_reserve_permille: int | None = None,
+    interview_skipped: bool = False,
 ) -> dict[str, Any]:
     """Compile Pre-HG1 Evidence Graph G_HG1 from Stage-1 IntentSpec + Stage-2 Ralplan consensus."""
     gate = evaluate_pre_hg1_gate(
@@ -712,6 +713,7 @@ def compile_hg1_evidence_graph(
         prior_guards=prior_guards,
         max_ambiguity_permille=max_ambiguity_permille,
         min_reserve_permille=min_reserve_permille,
+        interview_skipped=interview_skipped,
     )
     proj = _clean_str(intent_spec['project'], 'project', 120)
     ep = _int_val(intent_spec['epoch'], 'epoch')

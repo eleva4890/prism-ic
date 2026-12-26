@@ -1208,9 +1208,11 @@ def compile_hg1_pdr_bundle(
     budget = parse_quantities(files['governance/budget.yaml']) if 'governance/budget.yaml' in files else None
     contract = parse_json(files['governance/contract.json']) if 'governance/contract.json' in files else None
     fp_text = files['governance/floorplan.yaml'].decode('utf-8', errors='replace') if 'governance/floorplan.yaml' in files else ''
+    if intent_spec is not None and skip_interview:
+        raise ValueError('intent_spec and skip_interview=True are mutually exclusive')
     if intent_spec is None:
-        if not (skip_interview or ralplan.get('interview_skipped') is True):
-            raise ValueError('intent_spec is required unless skip_interview=True')
+        if not skip_interview:
+            raise ValueError('intent_spec is required unless skip_interview=True is explicitly passed')
         intent_spec = synthesize_skipped_intent(
             project_name=root_path.name or 'prism-chip',
             contract=contract,
@@ -1246,6 +1248,7 @@ def compile_hg1_pdr_bundle(
         compiled_graph=compiled_graph,
         max_ambiguity_permille=max_ambiguity_permille,
         min_reserve_permille=min_reserve_permille,
+        interview_skipped=bool(skip_interview),
     )
 
     svg_map: dict[str, str] = dict(extra_visuals or {})

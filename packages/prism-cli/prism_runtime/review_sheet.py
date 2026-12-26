@@ -540,6 +540,7 @@ def evaluate_hg1_ssot(
     collapse_ai_first: bool = True,
     max_ambiguity_permille: int = 150,
     min_reserve_permille: int | None = None,
+    interview_skipped: bool = False,
 ) -> dict:
     """Deterministic Single Source of Truth (SSOT) Evaluator for HG1 PDR Freeze & Exploration Authorization.
 
@@ -557,6 +558,7 @@ def evaluate_hg1_ssot(
         bayesian_priors=bayesian_priors,
         max_ambiguity_permille=max_ambiguity_permille,
         min_reserve_permille=min_reserve_permille,
+        interview_skipped=interview_skipped,
     )
     view = project_view(graph, 'hg1_pdr', collapse_ai_first=collapse_ai_first)
     meta = graph['meta']

@@ -125,11 +125,11 @@ After the initial commit passes `doctor --strict`, the host agent stops editing 
 
 - Launch Pi via `bash "$ENGINE/packages/pi-extension/start.sh"` (with `PRISM_ENGINE_SHA`, `PRISM_CI_SHA`, `PRISM_MODE`, `PRISM_CLI`, `PRISM_WORKER_IMAGE`, and `PRISM_STATE_DIR` set per [Worker Isolation](worker-isolation.md)).
 - Pi immediately displays your chip name and one-step commands (`/prism-dashboard` and `workflows/pre-hg1.js`). Run `/prism-dashboard` to connect the live monitor and `/prism-status` to verify all 5 workflows.
-- **Unified Pre-HG1 flow (`prism-interview` optional, `prism-ralplan` mandatory for HG1)**:
-  1. *(Optional)* Run `prism-interview` (`prism interview-check --intent <outside-chip/intent.json> --root . --json`) to disambiguate specs. If skipping the interview, ensure `governance/` defines the 4 mandatory planning essentials (PDK, tile/area boundary, `must` specs, and compute `spend_cap`).
+- **Unified Pre-HG1 flow (`prism-interview` required whenever specs have ambiguity; `skip_interview: true` requires explicit human confirmation; `prism-ralplan` mandatory for HG1)**:
+  1. When specifications have any ambiguity, run `prism-interview` (`prism interview-check --intent <outside-chip/intent.json> --root . --json`). Omitting both `intent_path` and `skip_interview: true` stops fail-closed with `INTERVIEW_REQUIRED` (never auto-skips). Only when a human explicitly confirms zero ambiguity may you pass `{"skip_interview":true}`, which still checks all 6 structured governance essentials (PDK, numeric floorplan/die boundary, numeric `must` specs, compute `spend_cap`, PVT/check conditions, and interface/trade-off policy).
   2. Commit initial `governance/*` and `verify/*` (including whole-Work `verify/fixtures/<Work>/{good,bad}/` or per-check `verify/fixtures/<Work>/checks/<check>/{good,bad}/` controls for unimplemented Works).
-  3. Run `workflows/pre-hg1.js` (`{"intent_path":"/abs/path/outside-chip/intent.json"}` or `{"skip_interview":true}`). If stopped at `MECHANICAL_BLOCKED`, follow the structured `blocked_reasons` shown in Pi and at the top of `/prism-dashboard`, commit fixes, and re-run.
-  4. After `READY_FOR_HG1_DOSSIER`, run `prism hg1-dossier` to produce `hg1_manifest.json` and review sheets, then approve HG1 via [trustful mode](trustful-hg1.md) or [Strict YubiKey mode](yubikey-hg1.md) bound to both `ralplan.json` and `hg1_manifest.json`.
+  3. Run `workflows/pre-hg1.js` (`{"intent_path":"/abs/path/outside-chip/intent.json"}` or explicit `{"skip_interview":true}`). If stopped at `MECHANICAL_BLOCKED`, follow the structured `blocked_reasons` shown in Pi and at the top of `/prism-dashboard`, commit fixes, and re-run.
+  4. After `READY_FOR_HG1_DOSSIER`, run `prism hg1-dossier` to produce `hg1_manifest.json` and review sheets, then approve HG1 via [trustful mode](trustful-hg1.md) or [Strict YubiKey mode](yubikey-hg1.md) bound to both `ralplan.json` and `hg1_manifest.json` (if the interview was skipped, the human approver must also explicitly pass `--skip-interview` so the skip acknowledgment is cryptographically bound into the signed HG1 subject).
 
 ## Changing Your Models Later & Migrating Legacy Templates
 

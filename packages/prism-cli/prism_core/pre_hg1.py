@@ -13,6 +13,7 @@ Pure functional core module (zero I/O, zero floats, 100% chip/PDK-agnostic):
    review, Cross-Vendor Critic adversarial loophole audit, and Macro Loop guard continuity
    under a single cryptographic snapshot SHA-256.
 """
+import re
 from typing import Any
 
 from .analysis import text, vendor
@@ -383,9 +384,15 @@ def evaluate_interview_ambiguity(
     *,
     max_ambiguity_permille: int = 150,
     min_dimension_clarity_permille: int = 700,
+    allow_skipped: bool = False,
 ) -> dict[str, Any]:
     """Deterministically score Stage-1 specification ambiguity across 6 Mixed-Signal IC dimensions."""
     intent_sha = validate_intent_spec(intent_spec)
+    if intent_spec.get('interview_skipped') is True and not allow_skipped:
+        raise ValueError(
+            'external intent_spec cannot set interview_skipped=true; '
+            'run prism-interview or pass explicit --skip-interview / skip_interview: true'
+        )
     max_amb = _safe_int(max_ambiguity_permille, 'max_ambiguity_permille', 0, 500)
     min_clar = _safe_int(min_dimension_clarity_permille, 'min_dimension_clarity_permille', 100, 1000)
 
@@ -485,7 +492,7 @@ def evaluate_interview_ambiguity(
         }
     else:
         scored_by = {'role': 'unspecified', 'agent': 'unspecified', 'independent': False}
-    interview_skipped = bool(intent_spec.get('interview_skipped'))
+    interview_skipped = bool(allow_skipped and intent_spec.get('interview_skipped'))
 
     out = {
         'schema': INTERVIEW_GATE_SCHEMA,
@@ -509,6 +516,58 @@ def evaluate_interview_ambiguity(
     return out
 
 
+_FLOORPLAN_DIM_KEY_RE = re.compile(
+    r'^\s*(die_um|tile_um|regions_um|width_um|height_um|area_um2|die|tile|regions)\s*:\s*(.*)$',
+    re.IGNORECASE,
+)
+_POSITIVE_NUM_RE = re.compile(r'(?<![0-9.-])[1-9][0-9]*(?:\.[0-9]+)?')
+
+
+def _has_structured_floorplan_boundary(floorplan_text: str | None) -> bool:
+    """Require structured dimension keys with positive numeric bounds (never bare 'um' substring)."""
+    if not isinstance(floorplan_text, str) or not floorplan_text.strip():
+        return False
+    lines = floorplan_text.splitlines()
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        m = _FLOORPLAN_DIM_KEY_RE.match(line)
+        if not m:
+            continue
+        val_tail = m.group(2).strip()
+        if val_tail and not val_tail.startswith('#') and _POSITIVE_NUM_RE.search(val_tail):
+            return True
+        if not val_tail:
+            # Indented nested YAML block (e.g. die_um:\n  width: 200 or regions_um:\n  W_a: [0, 0, 100, 100])
+            base_indent = len(line) - len(line.lstrip())
+            for sub in lines[idx + 1:]:
+                if not sub.strip() or sub.strip().startswith('#'):
+                    continue
+                if (len(sub) - len(sub.lstrip())) <= base_indent:
+                    break
+                if _POSITIVE_NUM_RE.search(sub):
+                    return True
+    return False
+
+
+def _has_structured_must_specs(must_map: object) -> bool:
+    """Require at least one numeric Hard Spec bound (not arbitrary non-empty prose dict)."""
+    if not isinstance(must_map, dict) or not must_map:
+        return False
+    for key, val in must_map.items():
+        if not isinstance(key, str) or not key.strip() or _is_placeholder_text(key):
+            continue
+        if type(val) is int:
+            return True
+        if isinstance(val, dict) and any(
+            isinstance(pk, str) and pk.strip() and not _is_placeholder_text(pk) and type(pv) is int
+            for pk, pv in val.items()
+        ):
+            return True
+    return False
+
+
 def check_planning_essentials(
     *,
     contract: dict[str, Any] | None,
@@ -516,7 +575,7 @@ def check_planning_essentials(
     floorplan_text: str | None,
     plan: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Check the 4 mandatory planning fields required even when `prism-interview` is skipped."""
+    """Check structured governance essentials across all 6 dimensions when `prism-interview` is explicitly skipped."""
     missing: list[dict[str, str]] = []
 
     pdk = ''
@@ -541,11 +600,7 @@ def check_planning_essentials(
             'next_action': 'governance/contract.json の "pdk"（未記入ひな形不可）と governance/toolchain.json を記入してください',
         })
 
-    has_tile = False
-    if isinstance(floorplan_text, str) and floorplan_text.strip():
-        low_fp = floorplan_text.lower()
-        if any(tok in low_fp for tok in ('width', 'height', 'die', 'tile', 'regions', 'area', 'um')):
-            has_tile = True
+    has_tile = _has_structured_floorplan_boundary(floorplan_text)
     if not has_tile and isinstance(budget, dict) and isinstance(budget.get('total'), dict):
         area_val = budget['total'].get('area_um2')
         if type(area_val) is int and area_val > 0:
@@ -554,29 +609,84 @@ def check_planning_essentials(
         missing.append({
             'field': 'tile_boundary',
             'label': 'タイル・面積境界',
-            'next_action': 'governance/floorplan.yaml のダイ／タイル寸法、または governance/budget.yaml の total.area_um2 を記入してください',
+            'next_action': 'governance/floorplan.yaml に数値寸法（die_um / tile_um / regions_um 等）または governance/budget.yaml に正の total.area_um2 を記入してください',
         })
 
     must_map = contract.get('must') if isinstance(contract, dict) else None
-    has_must = isinstance(must_map, dict) and any(
-        (isinstance(v, dict) and bool(v)) or (type(v) is int) for v in must_map.values()
-    )
+    has_must = _has_structured_must_specs(must_map)
     if not has_must:
         missing.append({
             'field': 'must_specs',
             'label': '必須仕様（Hard Spec / must）',
-            'next_action': 'governance/contract.json に最低 1 件の "must" 制約を記入してください',
+            'next_action': 'governance/contract.json の "must" に数値制約（min_* / *_max 等の整数境界）を最低 1 件記入してください',
         })
 
     cb = plan.get('compute_budget') if isinstance(plan, dict) else None
-    if not (isinstance(cb, dict) and _spend_cap_satisfied(cb)):
+    has_spend = isinstance(cb, dict) and _spend_cap_satisfied(cb)
+    if not has_spend:
         missing.append({
             'field': 'spend_cap',
             'label': '支出・計算資源の上限',
             'next_action': 'governance/plan.json の compute_budget に正の hard_cap_usd_cents（定額契約で $0 の場合は billing_mode: "subscription"）と正の max_cpu_minutes を記入してください',
         })
 
-    out = {'ok': len(missing) == 0, 'pdk': pdk, 'missing': missing}
+    # Simplified ambiguity check on skip: require explicit PVT/verification scope in plan.atomic_gates.
+    gates = plan.get('atomic_gates') if isinstance(plan, dict) else None
+    has_pvt = (
+        isinstance(gates, dict)
+        and len(gates) > 0
+        and all(
+            isinstance(g, dict)
+            and isinstance(g.get('corners'), list)
+            and len(g['corners']) > 0
+            and all(isinstance(c, str) and bool(c.strip()) for c in g['corners'])
+            and isinstance(g.get('required_checks'), list)
+            and len(g['required_checks']) > 0
+            and all(isinstance(c, str) and bool(c.strip()) for c in g['required_checks'])
+            for g in gates.values()
+        )
+    )
+    if not has_pvt:
+        missing.append({
+            'field': 'pvt_conditions',
+            'label': 'PVT コーナー・検証条件',
+            'next_action': 'governance/plan.json の atomic_gates に各 Work の corners と required_checks を明記してください',
+        })
+
+    # Simplified ambiguity check on skip: require explicit interface / trade-off / objective directives.
+    has_contract_obj = isinstance(contract, dict) and any(
+        (isinstance(contract.get(k), str) and not _is_placeholder_text(contract.get(k)))
+        or (isinstance(contract.get(k), (list, dict)) and bool(contract.get(k)))
+        for k in ('objective', 'tradeoffs', 'tradeoff_hierarchy', 'interfaces', 'ports')
+    )
+    tasks = plan.get('subagent_tasks') if isinstance(plan, dict) else None
+    has_task_dirs = (
+        isinstance(tasks, dict)
+        and len(tasks) > 0
+        and all(
+            isinstance(t, dict) and isinstance(t.get('architect'), str) and not _is_placeholder_text(t.get('architect'))
+            for t in tasks.values()
+        )
+        and isinstance(plan.get('abort_policy') if isinstance(plan, dict) else None, dict)
+    )
+    has_interface_tradeoff = has_contract_obj or has_task_dirs
+    if not has_interface_tradeoff:
+        missing.append({
+            'field': 'interface_tradeoff',
+            'label': 'インターフェース・トレードオフ方針',
+            'next_action': 'governance/contract.json に objective / interfaces / tradeoffs を記述するか、prism-interview で intent_spec.json を作成してください',
+        })
+
+    dimension_ready = {
+        'process_shuttle_boundary': bool(pdk) and has_tile,
+        'power_clock_interface': has_interface_tradeoff,
+        'hard_must_vs_target_specs': has_must,
+        'pvt_mc_verification_scope': has_pvt,
+        'tradeoff_hierarchy': has_interface_tradeoff,
+        'resource_abort_policy': has_spend and isinstance(plan.get('abort_policy') if isinstance(plan, dict) else None, dict),
+    }
+
+    out = {'ok': len(missing) == 0, 'pdk': pdk, 'missing': missing, 'dimension_ready': dimension_ready}
     canonical(out)
     return out
 
@@ -650,18 +760,23 @@ def synthesize_skipped_intent(
             'conditions': 'Derived from committed governance/contract.json (interview skipped)',
         })
 
+    dim_ready = ess.get('dimension_ready') or {}
     doc: dict[str, Any] = {
         'schema': INTENT_SCHEMA,
         'project': proj,
         'epoch': ep,
         'process_pdk': pdk,
-        'summary': f'Pre-HG1 specification derived directly from governance/ (prism-interview skipped for {proj}).',
+        'summary': f'Pre-HG1 specification derived directly from committed governance/ (prism-interview explicitly skipped for {proj}).',
         'interview_skipped': True,
-        'scored_by': {'role': 'skipped', 'agent': 'interview_skipped', 'independent': False},
+        'scored_by': {'role': 'skipped', 'agent': 'governance_essentials_check', 'independent': False},
         'dimensions': {
             k: {
-                'clarity_permille': 0,
-                'summary': 'Interview skipped; verified via committed governance essentials.',
+                'clarity_permille': 700 if dim_ready.get(k, False) else 0,
+                'summary': (
+                    f'Verified via committed governance essentials ({k}); full interactive interview skipped by explicit human flag.'
+                    if dim_ready.get(k, False)
+                    else f'Missing governance detail for {k}.'
+                ),
                 'open_questions': [],
             }
             for k in DIMENSION_WEIGHTS
@@ -1645,9 +1760,15 @@ def evaluate_pre_hg1_gate(
     min_reserve_permille: int | None = None,
     interview_skipped: bool = False,
 ) -> dict[str, Any]:
-    """Authoritative Pre-HG1 readiness gate combining optional Stage-1 Interview and mandatory Stage-2 Ralplan."""
-    iv = evaluate_interview_ambiguity(intent_spec, max_ambiguity_permille=max_ambiguity_permille)
-    skipped = bool(interview_skipped or iv.get('interview_skipped') or ralplan.get('interview_skipped'))
+    """Authoritative Pre-HG1 readiness gate combining Stage-1 Interview (or explicit skip) and mandatory Stage-2 Ralplan."""
+    # Unify skip authority: ONLY the explicit caller flag (`--skip-interview` / `skip_interview: true`)
+    # may authorize skipping the interview — never an unverified field inside an external intent.json or ralplan.json.
+    skipped = bool(interview_skipped)
+    iv = evaluate_interview_ambiguity(
+        intent_spec,
+        max_ambiguity_permille=max_ambiguity_permille,
+        allow_skipped=skipped,
+    )
     rp = validate_ralplan_record(
         ralplan,
         plan=plan,
@@ -1667,10 +1788,21 @@ def evaluate_pre_hg1_gate(
         waivable_risks.append({
             'code': 'INT-SKIPPED',
             'scope': 'Specification',
-            'category': 'Interview Skipped',
-            'summary': 'Pre-HG1 インタビュー（prism-interview）を省略し、governance/ の必須計画項目のみで着工計画を策定しました。',
-            'impact': '6 次元の曖昧度評価は未実施です。HG1 承認時に仕様の抜け漏れがないか人間が直接確認する必要があります。',
+            'category': 'Explicit Human Acknowledgment Required: Interview Skipped',
+            'summary': 'Pre-HG1 インタビュー（prism-interview）を明示省略し、governance/ の必須計画項目のみで着工計画を策定しました。',
+            'impact': 'HG1 承認署名（subject）に interview 省略が記録されます。人間承認者が仕様の抜け漏れが無いことを明示確認してください。',
         })
+    elif ralplan.get('interview_skipped') is True:
+        pending_checks.insert(
+            0,
+            {
+                'code': 'PND-INTERVIEW-SKIP-ACK',
+                'scope': 'Specification',
+                'category': 'Unacknowledged Interview Skip',
+                'summary': 'Ralplan は prism-interview 省略で作成されていますが、明示的な --skip-interview 確認が渡されていません。',
+                'resolution': 'prism-interview を実施して intent_spec.json を用意するか、仕様に曖昧さが無いことを人間が確認した上で --skip-interview を明示指定して承認してください。',
+            },
+        )
     else:
         if not iv['ready_for_ralplan']:
             nq = iv['next_question']['question'] if iv['next_question'] else '曖昧度閾値超過'

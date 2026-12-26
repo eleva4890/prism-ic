@@ -440,7 +440,7 @@ test('E-09: simulated-model pre-hg1 connected to real chip dashboard across all 
   assert.equal(s1.res.report.status, 'READY_FOR_HG1_DOSSIER');
   assert.equal(s1.snap.project, 'ttihp27a-ble-beacon');
   assert.equal(s1.snap.interview_detail.skipped, true);
-  assert.equal(s1.snap.interview_detail.essentials.length, 4);
+  assert.equal(s1.snap.interview_detail.essentials.length, 6);
   assert.equal(s1.snap.pre_hg1_pipeline.stages.map(s => s.id).join(','), 'interview,plan,evidence,challenge,critic,consensus,hg1_dossier');
   assert.equal(s1.snap.pre_hg1_pipeline.stages[0].status, 'skipped');
   assert.equal(s1.snap.pre_hg1_pipeline.stages[5].status, 'done');

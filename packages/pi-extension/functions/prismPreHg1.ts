@@ -259,10 +259,12 @@ function buildInterviewDetail(interview: Record<string, JsonValue>, skipped: boo
   const missingEss = Array.isArray(interview.missing_essentials) ? interview.missing_essentials.filter(record) : [];
   const missingFields = new Set(missingEss.map(m => String(m.field ?? '')));
   const essentialDefs: Array<[string, string]> = [
-    ['pdk', 'PDK'],
-    ['floorplan', 'タイル・面積境界'],
-    ['hard_specs', '必須仕様'],
-    ['budget', '支出上限'],
+    ['pdk', '対象 PDK / プロセス'],
+    ['tile_boundary', 'タイル・面積境界'],
+    ['must_specs', '必須仕様（Hard Spec / must）'],
+    ['spend_cap', '支出・計算資源の上限'],
+    ['pvt_conditions', 'PVT コーナー・検証条件'],
+    ['interface_tradeoff', 'インターフェース・トレードオフ方針'],
   ];
   const essentials: JsonValue[] = skipped
     ? essentialDefs.map(([field, label]) => {
@@ -668,7 +670,7 @@ async function runRalplanCheck(
 
 export const prismPreHg1Ralplan: WorkflowFunction = {
   description:
-    'Pre-HG1 ralplan (1-5 iterations): clean-worktree guard -> optional interview-check (or essentials check) -> HEAD compile-graph & ralplan-evidence -> CLI-schema Planner/Challenger/Critic -> prism.ralplan/v1 & ralplan-check. No HG1 freeze or approval.',
+    'Pre-HG1 ralplan (1-5 iterations): clean-worktree guard -> mandatory intent_path or explicit skip_interview: true -> HEAD compile-graph & ralplan-evidence -> CLI-schema Planner/Challenger/Critic -> prism.ralplan/v1 & ralplan-check. No HG1 freeze or approval.',
   input: {
     type: 'object',
     additionalProperties: false,
@@ -687,8 +689,14 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
     properties: { report: { type: 'object' }, archive: { type: 'object' } },
   },
   async run(args, ctx) {
-    const rawIntentPath = args.skip_interview === true ? null : validateOptionalIntentPath(args.intent_path);
-    const interviewSkipped = rawIntentPath === null;
+    const hasIntentArg = args.intent_path !== undefined && args.intent_path !== null && args.intent_path !== '';
+    const explicitSkip = args.skip_interview === true;
+    if (hasIntentArg && explicitSkip) {
+      throw new Error('intent_path and skip_interview: true are mutually exclusive');
+    }
+    const rawIntentPath = hasIntentArg ? validateOptionalIntentPath(args.intent_path) : null;
+    const interviewSkipped = explicitSkip;
+    const interviewUnspecified = !hasIntentArg && !explicitSkip;
     const cliMinReservePermille = typeof args.min_reserve_permille === 'number' ? args.min_reserve_permille : null;
     const maxWorkers = typeof args.max_workers === 'number' ? args.max_workers : 4;
     const maxIterations = typeof args.max_iterations === 'number' ? args.max_iterations : 5;
@@ -712,6 +720,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       return await runPreHg1Workflow(ctx, {
         rawIntentPath,
         interviewSkipped,
+        interviewUnspecified,
         cliMinReservePermille,
         maxWorkers,
         maxIterations,
@@ -727,12 +736,13 @@ async function runPreHg1Workflow(
   opts: {
     rawIntentPath: string | null;
     interviewSkipped: boolean;
+    interviewUnspecified: boolean;
     cliMinReservePermille: number | null;
     maxWorkers: number;
     maxIterations: number;
   },
 ) {
-  const { rawIntentPath, interviewSkipped, cliMinReservePermille, maxWorkers, maxIterations } = opts;
+  const { rawIntentPath, interviewSkipped, interviewUnspecified, cliMinReservePermille, maxWorkers, maxIterations } = opts;
   const archive: Record<string, JsonValue> = {};
   const domain = cliEnvironment().PRISM_MODE;
   const runStartMs = Date.now();
@@ -751,7 +761,7 @@ async function runPreHg1Workflow(
   let revVendor = 'unassigned';
 
   const pipelineStages: PipelineStage[] = [
-    { id: 'interview', label: '聞き取り（任意）', optional: true, status: 'not_run' },
+    { id: 'interview', label: '聞き取り（曖昧なら必須）', optional: true, status: 'not_run' },
     { id: 'plan', label: '計画（HG1 必須）', required: true, status: 'not_run' },
     { id: 'evidence', label: '機械検査', status: 'not_run' },
     { id: 'challenge', label: '反論', status: 'not_run' },
@@ -966,6 +976,53 @@ async function runPreHg1Workflow(
   const initialHeadSha = await resolveHeadCommitSha(ctx);
   if (initialHeadSha) commitSha = initialHeadSha;
 
+  // Do NOT auto-skip interview when neither intent_path nor skip_interview: true is provided!
+  if (interviewUnspecified) {
+    setStage('interview', { status: 'stopped', detail: 'intent_path または明示 skip 未指定' });
+    const blocked: BlockedReason[] = [{
+      code: 'INTERVIEW_REQUIRED',
+      target: 'Pre-HG1 Stage 1 (prism-interview)',
+      node: 'interview',
+      actual: 'intent_path / skip_interview 未指定',
+      threshold: 'intent_path 指定、または明示的な skip_interview: true',
+      next_action:
+        '(1) prism-interview で intent_spec.json を作成し {"intent_path": "/abs/path/intent.json"} で実行するか、' +
+        '(2) 仕様に曖昧さが無いことを人間が確認した上で明示的に {"skip_interview": true} を指定してください',
+      owner: 'human',
+    }];
+    const summaryText = formatBlockedSummary(
+      'Pre-HG1 は intent_path も skip_interview: true も指定されていないため停止しました（自動スキップ禁止・推論 0 回）',
+      blocked,
+    );
+    emitLive({
+      action: 'Interview Gate (Explicit Choice Required)',
+      outcome: 'BLOCKED',
+      summary: summaryText,
+      node: 'interview',
+      blocked,
+    });
+    return {
+      report: {
+        schema: 'prism.pre-hg1-ralplan/v1',
+        status: 'INTERVIEW_REQUIRED',
+        interview_skipped: false,
+        iterations_used: 0,
+        snapshot_sha256: '',
+        blueprint_sha256: '',
+        ralplan_sha256: '',
+        challenge_verdict: null,
+        critic_verdict: null,
+        freeze_allowed: false,
+        short_circuited_at: 'interview_required',
+        blocked_reasons: blocked,
+        summary_text: summaryText,
+        can_promote: false,
+        can_approve_from_file: false,
+      },
+      archive,
+    };
+  }
+
   // Clean worktree guard: uncommitted edits would drift from HEAD measured by ralplan-evidence.
   const dirtyFiles = await checkCleanWorktree(ctx);
   if (dirtyFiles.length > 0) {
@@ -1048,7 +1105,7 @@ async function runPreHg1Workflow(
             threshold: `曖昧度 <= ${(maxAmbPmVal / 10).toFixed(1)}%`,
             next_action: record(interview.next_question) && typeof interview.next_question.question === 'string'
               ? interview.next_question.question
-              : '未確定の仕様項目を補完するか、skip_interview: true で再実行してください',
+              : 'prism-interview で未確定の仕様項目を明確化して intent_spec.json を更新し、再実行してください',
             owner: 'human' as const,
           }];
         })();
@@ -1093,7 +1150,7 @@ async function runPreHg1Workflow(
   setStage('interview', {
     status: interviewSkipped ? 'skipped' : 'done',
     elapsed_s: ivDurS,
-    detail: interviewSkipped ? '省略（任意・4 必須項目確認済）' : '明確度合格',
+    detail: interviewSkipped ? '明示省略（6 必須項目・簡易曖昧度確認済）' : '明確度合格',
   });
 
   const intentSha = typeof interview.intent_sha256 === 'string' ? interview.intent_sha256 : '';
