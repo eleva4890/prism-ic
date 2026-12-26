@@ -7,7 +7,7 @@
 // against synthetic disposable chip repos under the OS temp dir.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -436,15 +436,10 @@ test('REG-02: exhausted refine ends in a terminal progress state with the real c
   assert.match(String(progress.status).toUpperCase(), /EXHAUSTED|STOPPED|FAIL|ERROR/);
 });
 
-// KNOWN DEFECT (reproduced 2026 by W1-L3, see reports/W1-L3-pi-e2e.md):
-// runChipRefineBlock emits RUNNING progress at attempt start but has no
-// try/catch/finally terminal emit, so a builder exception leaves the
-// persisted progress.json stuck at RUNNING (PHY-008 violation on the
-// Refine path; commit_sha itself is the real HEAD, so PHY-006 holds).
-// prismPreHg1 handles this via emitFatalError; the Refine path does not.
-// Marked todo so the suite stays green while the regression stays pinned:
-// remove { todo } once W4-F2 adds a terminal-emit guard to the Refine path.
-test('REG-02: builder exception must not leave progress stuck at RUNNING with a zero SHA', { todo: 'W1-L3 reproduced defect: Refine exception path leaves progress RUNNING (PHY-008); fix in W4-F2' }, async t => {
+// REG-02 (PHY-008): runChipRefineBlock protects Stage 1-3 execution with
+// try/catch so a builder exception writes a terminal progress state with the
+// real commit SHA before propagating the error.
+test('REG-02: builder exception must not leave progress stuck at RUNNING with a zero SHA', async t => {
   const baseDir = mkdtempSync(join(tmpdir(), 'prism-l3-reg02err-'));
   const stateDir = setupEnv(t, baseDir);
   const repo = join(baseDir, 'chip');
@@ -466,4 +461,83 @@ test('REG-02: builder exception must not leave progress stuck at RUNNING with a 
   assert.notEqual(progress.commit_sha, ZERO_SHA);
   assert.notEqual(String(progress.status).toUpperCase(), 'RUNNING',
     `progress stuck at ${progress.status} after exception`);
+});
+
+test('W2-F1B: refine stops immediately with status=budget_stopped on compute_budget_status.hard_stop and pre-dispatch cap', async t => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'prism-w2b-budget-stop-'));
+  const stateDir = setupEnv(t, baseDir);
+  const repo = join(baseDir, 'chip');
+  mkdirSync(repo, { recursive: true });
+  const head = createChipRepo(repo);
+  process.chdir(repo);
+
+  // Case 1: oracle-work returns compute_budget_status.hard_stop=true on Attempt 1 -> zero further Builder calls.
+  let builderCalls = 0;
+  let oracleCalls = 0;
+  const { ctx: hardStopCtx } = makeShellCtx(repo, (_prompt, options) => {
+    assert.equal(options.role, 'prism-builder');
+    builderCalls++;
+    return {
+      work: 'W_digital',
+      files: [{ path: RTL, content: `module broken_b_${builderCalls}(); endmodule\n` }],
+      rationale: 'Attempt that crosses compute budget threshold',
+    };
+  });
+  const origShell = hardStopCtx.shell.bind(hardStopCtx);
+  hardStopCtx.shell = async (cmd, opts) => {
+    const res = await origShell(cmd, opts);
+    if (cmd.includes('oracle-work') && (res.exitCode === 0 || res.exitCode === 1)) {
+      oracleCalls++;
+      if (oracleCalls === 2) {
+        const parsed = JSON.parse(res.stdout);
+        parsed.compute_budget_status = {
+          ...(parsed.compute_budget_status || {}),
+          schema: 'prism.compute-budget-status/v1',
+          status: 'STOP',
+          hard_stop: true,
+          violations: ['compute_budget_exceeded:cpu_minutes (6120001ms > 120m * 85%)'],
+        };
+        return { ...res, stdout: JSON.stringify(parsed) };
+      }
+    }
+    return res;
+  };
+
+  const outHardStop = await prismRefineBlock.run(
+    { node: 'W_digital', base: head, dry_run_unfrozen: true, max_attempts: 4 },
+    hardStopCtx,
+  );
+  assert.equal(outHardStop.report.status, 'budget_stopped');
+  assert.equal(builderCalls, 1, 'must stop immediately without launching attempt 2');
+  assert.equal(outHardStop.report.can_promote, false);
+  assert.equal(outHardStop.report.can_checkpoint, false);
+  assert.equal(outHardStop.report.compute_budget_status.hard_stop, true);
+  assert.match(String(outHardStop.report.budget_stop_reason), /compute_budget_exceeded:cpu_minutes/);
+  const prog1 = readProgress(stateDir);
+  assert.equal(prog1.commit_sha, head);
+  assert.equal(String(prog1.status).toUpperCase(), 'BUDGET_STOPPED');
+
+  // Case 2: real CLI pre-dispatch cap via shared trial_ledger already at max_attempts=4 -> Stage 1 stops with 0 Builder calls.
+  const ledger = join(baseDir, 'exhausted_trials.jsonl');
+  for (let i = 0; i < 4; i++) {
+    const r = spawnSync(process.env.PRISM_CLI, [
+      'oracle-work', '--root', repo, '--frozen', head, '--candidate', head,
+      '--work', 'W_digital', '--dry-run-unfrozen', '--trial-ledger', ledger, '--json',
+    ], { encoding: 'utf8' });
+    assert.equal(r.status, 1, `expected failing gate exit=1 on seed trial ${i + 1}, got ${r.status}: ${r.stdout} ${r.stderr}`);
+  }
+  let builderCalls2 = 0;
+  const { ctx: preCapCtx } = makeShellCtx(repo, () => {
+    builderCalls2++;
+    throw new Error('Builder must not be called when compute budget is already exhausted');
+  });
+  const outPreCap = await prismRefineBlock.run(
+    { node: 'W_digital', base: head, dry_run_unfrozen: true, trial_ledger: ledger, max_attempts: 4 },
+    preCapCtx,
+  );
+  assert.equal(outPreCap.report.status, 'budget_stopped');
+  assert.equal(outPreCap.report.attempts, 0);
+  assert.equal(builderCalls2, 0);
+  assert.equal(outPreCap.report.can_promote, false);
+  assert.match(String(outPreCap.report.budget_stop_reason), /compute_budget_exceeded:attempts/);
 });

@@ -1154,9 +1154,8 @@ class AdversarialP0BudgetTests(unittest.TestCase):
                         ))
 
     # =========================================================================
-    # P1-05 exploration-side gap: explicitly tracked as expected failure (W2-F1B)
+    # P1-05 exploration-side enforcement (landed in W2-F1B)
     # =========================================================================
-    @unittest.expectedFailure
     def test_p1_05_exploration_budget_enforcement_gap_w2_f1b(self):
         """W2-F1B exploration budget enforcement: oracle_runner cumulative attempt cap."""
         with TemporaryDirectory(prefix='prism-w1l1-p105-gap-') as td:
