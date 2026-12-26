@@ -484,19 +484,38 @@ class GateAcceptance(OfflineCase):
         self.assertLess(above, cap)
         self.assertIs(layer(spent_cpu_minutes=above)['all_can_tapeout'], True)
 
-    def test_p1_05_search_gap_replays_more_than_frozen_attempts(self):
+    def test_p1_05_search_blocks_fifth_attempt_before_dispatch(self):
         self.freeze()
         ledger = self.base / 'usage.jsonl'
         cap = self.plan['subagent_tasks'][WORK]['max_attempts']
-        for index in range(1, cap + 2):
-            work = oracle_runner.run_work_oracle(
+        self.assertEqual(cap, 4)
+
+        def attempt():
+            return oracle_runner.run_work_oracle(
                 self.repo, self.head, self.head, WORK, repo_id=REPO_ID,
                 freeze_attestation=self.att, trial_ledger=ledger)
+
+        previous_ms = 0
+        for index in range(1, cap + 1):
+            work = attempt()
             self.assertEqual(work['trial_index'], index)
             self.assertEqual(work['gate']['result'], 'Pass')
-            self.assertNotIn('compute_budget_status', work)
-        blocked = self.layer_cli(self.run_dag(), '--artifacts-dir', self.archive, '--trial-ledger', ledger, rc=1)
-        self.assertIn(f'compute_budget_exceeded:attempts ({cap + 1} > {cap})', ' '.join(blocked['hard_blockers']))
+            status = work['compute_budget_status']
+            self.assertEqual(status['limits']['max_attempts'], cap)
+            self.assertEqual(status['usage']['attempts_used'], index)
+            self.assertIs(status['hard_stop'], False)
+            self.assertEqual(status['status'], 'WARN' if index >= 3 else 'OK')
+            self.assertGreaterEqual(status['usage']['spent_cpu_ms'], previous_ms)
+            previous_ms = status['usage']['spent_cpu_ms']
+
+        accounting = self.base / 'usage.jsonl.budget.json'
+        before = ledger.read_bytes(), accounting.read_bytes()
+        with patch.object(oracle_runner, '_exec_oracle', side_effect=AssertionError('fifth oracle dispatched')):
+            with self.assertRaisesRegex(ValueError, r'compute_budget_exceeded:attempts \(5 > 4\)'):
+                attempt()
+        self.assertEqual((ledger.read_bytes(), accounting.read_bytes()), before)
+        at_cap = self.layer_cli(self.run_dag(), '--artifacts-dir', self.archive, '--trial-ledger', ledger)
+        self.assertEqual(at_cap['layer0']['budget_accounting']['attempts_used'], cap)
 
     def test_p2_01_doctor_traces_decimal_and_keeps_independent_checks(self):
         # Never start Pi, enter a user trust store or probe EDA on the host.
