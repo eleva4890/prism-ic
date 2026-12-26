@@ -40,7 +40,13 @@ jobs:
               doc = json.loads(raw.decode("utf-8"))
               kind = doc.get("kind")
               if kind == "tool":
-                  for ver, rinfo in sorted((doc.get("releases") or {}).items()):
+                  raw_rels = doc.get("releases") or []
+                  rel_items = (
+                      [(k, v) for k, v in sorted(raw_rels.items())]
+                      if isinstance(raw_rels, dict)
+                      else [(r.get("version", str(i)), r) for i, r in enumerate(raw_rels)]
+                  )
+                  for ver, rinfo in rel_items:
                       urls.append((f"{rel}@{ver}", rinfo["url"], rinfo["sha256"]))
                       for idx, extra in enumerate(rinfo.get("extra_archives") or ()):
                           urls.append((f"{rel}@{ver}:extra[{idx}]", extra["url"], extra["sha256"]))
