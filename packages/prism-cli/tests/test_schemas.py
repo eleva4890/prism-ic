@@ -227,6 +227,62 @@ class StructuredOutputSchemaTests(unittest.TestCase):
             self.assertEqual(rc_ok, 0)
             self.assertTrue(json.loads(b_ok.getvalue())['valid'])
 
+    def test_phy012_schema_pins_assigned_google_reviewer_model_and_distinguishes_unrecognized_model(self):
+        google_rev_models = {
+            'prism-architect': 'openai-codex/gpt-6.3-astra:high',
+            'prism-builder': 'openai-codex/gpt-6.3-astra:medium',
+            'prism-reviewer': 'google-ai-ultra/gemini-4-carbon:high',
+        }
+        # 1. Exported critic_review / challenger_review / hg2_reviewer_audit schemas pin assigned alias enum
+        cr_schema = export_json_schema('critic_review', plan=SAMPLE_PLAN, models=google_rev_models)
+        self.assertEqual(
+            cr_schema['properties']['model']['enum'],
+            ['google-ai-ultra/gemini-4-carbon:high', 'google-ai-ultra/gemini-4-carbon'],
+        )
+        self.assertIn('google-ai-ultra/gemini-4-carbon:high', cr_schema['properties']['model']['description'])
+
+        ch_schema = export_json_schema('challenger_review', plan=SAMPLE_PLAN, models=google_rev_models)
+        self.assertEqual(
+            ch_schema['properties']['model']['enum'],
+            ['openai-codex/gpt-6.3-astra:high', 'openai-codex/gpt-6.3-astra'],
+        )
+
+        hg2_schema = export_json_schema('hg2_reviewer_audit', plan=SAMPLE_PLAN, models=google_rev_models)
+        self.assertEqual(
+            hg2_schema['properties']['reviewer_model']['enum'],
+            ['google-ai-ultra/gemini-4-carbon:high', 'google-ai-ultra/gemini-4-carbon'],
+        )
+
+        # Misconfigured same-vendor reviewer must NOT pin an invalid enum
+        bad_models = {**google_rev_models, 'prism-reviewer': 'openai-codex/gpt-6.3-astra:high'}
+        cr_bad_schema = export_json_schema('critic_review', plan=SAMPLE_PLAN, models=bad_models)
+        self.assertNotIn('enum', cr_bad_schema['properties']['model'])
+
+        # 2. Unrecognized short model string ('gemini-4-carbon') reports unrecognized_critic_model with assigned hint,
+        #    distinct from genuine same_vendor_critic!
+        base_critic = {
+            'model': 'gemini-4-carbon',
+            'snapshot_sha256': 'a' * 64,
+            'verdict': 'APPROVE',
+            'requires_repo_edit': False,
+            'p0_loopholes': [],
+            'p1_findings': [],
+            'macro_guards_verified': True,
+            'rationale': 'All checks verified.',
+        }
+        res_unrec = validate_structured_output('critic_review', base_critic, models=google_rev_models)
+        self.assertFalse(res_unrec['valid'])
+        self.assertTrue(any(e['code'] == 'unrecognized_critic_model' for e in res_unrec['errors']))
+        self.assertIn('google-ai-ultra/gemini-4-carbon:high', res_unrec['repair_instruction'])
+
+        # 3. Assigned Google alias passes immediately on attempt 1
+        res_ok = validate_structured_output(
+            'critic_review',
+            {**base_critic, 'model': 'google-ai-ultra/gemini-4-carbon:high'},
+            models=google_rev_models,
+        )
+        self.assertTrue(res_ok['valid'])
+
 
 if __name__ == '__main__':
     unittest.main()

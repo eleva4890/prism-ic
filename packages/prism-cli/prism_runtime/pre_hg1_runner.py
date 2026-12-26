@@ -551,11 +551,14 @@ def build_pre_hg1_blocked_reasons(
             'owner': 'human',
         })
     if l1_blockers:
+        l1_head = ', '.join(l1_blockers[:3])
+        if len(l1_blockers) > 3:
+            l1_head = f'{l1_head} (+{len(l1_blockers) - 3} more)'
         reasons.append({
             'code': 'L1_SKELETON_FAILED',
             'target': 'G1_walking_skeleton',
             'node': 'skeleton',
-            'actual': ', '.join(l1_blockers[:3])[:120],
+            'actual': l1_head[:120],
             'threshold': 'blockers = 0',
             'next_action': 'verify/run_l1.py（および任意の verify/fixtures/L1/{good,bad}）を修正して L1 を通過させる',
             'owner': 'ai',
@@ -967,11 +970,12 @@ def run_ralplan_evidence_pass(
                 )
                 if res['gate']['result'] == 'Pass':
                     return wid, True, 'Pass'
-                return wid, False, 'gate_fail: ' + ', '.join(res['gate']['reasons'][:4])
+                return wid, False, 'gate_fail: ' + ', '.join(res['gate']['reasons'])
             except TimeoutExpired:
                 return wid, False, f'oracle_timeout ({eff_timeout}s)'
             except ValueError as exc:
-                return wid, False, f'oracle_error: {str(exc)[:160]}'
+                err_line = ' '.join(str(exc).split())
+                return wid, False, f'oracle_error: {err_line[:512]}'
 
         with ThreadPoolExecutor(max_workers=max(1, min(8, int(max_workers)))) as pool:
             for wid, passed_real, detail in pool.map(_probe_real_work, work_ids):

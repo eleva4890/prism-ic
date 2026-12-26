@@ -482,7 +482,7 @@ def _schema_cmd(args):
         return 0
 
     if args.name:
-        exported = export_json_schema(args.name, plan=plan, work_id=args.work, eligible_donors=donors)
+        exported = export_json_schema(args.name, plan=plan, models=models, work_id=args.work, eligible_donors=donors)
         print(canonical(exported).decode('utf-8'))
         return 0
 

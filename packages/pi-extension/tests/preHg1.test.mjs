@@ -790,11 +790,29 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
         },
       };
 
-      // S-01 + S-02/Q-01 + S-03: pre-design unimplemented Works + Challenger REVISE -> READY_FOR_HG1_DOSSIER
+      // S-01 + S-02/Q-01 + S-03 + PHY-012: pre-design unimplemented Works + Challenger REVISE + assigned_model pinning
+      let sawChallengeAssignedModel = '';
+      let sawCriticAssignedModel = '';
+      let sawCriticEnum = null;
+      const origAgent = realCtx.agent;
+      realCtx.agent = async (prompt, options) => {
+        const parsedInput = JSON.parse(prompt.split('\n').at(-1));
+        if (options.prismMode === 'pre_hg1_challenge') {
+          sawChallengeAssignedModel = String(parsedInput.assigned_model || '');
+        }
+        if (options.prismMode === 'pre_hg1_critic') {
+          sawCriticAssignedModel = String(parsedInput.assigned_model || '');
+          sawCriticEnum = options.outputSchema?.properties?.model?.enum ?? null;
+        }
+        return origAgent(prompt, options);
+      };
       const { report, archive } = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 3 }, realCtx);
       assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
       assert.equal(report.freeze_allowed, true);
       assert.equal(report.iterations_used, 2);
+      assert.equal(sawChallengeAssignedModel, 'google-ai-ultra/gemini-4-carbon:high');
+      assert.equal(sawCriticAssignedModel, 'openai-codex/gpt-6.3-astra:high');
+      assert.deepEqual(sawCriticEnum, ['openai-codex/gpt-6.3-astra:high', 'openai-codex/gpt-6.3-astra']);
       const rpDoc = JSON.parse(archivedPayloads.get(archive['Ralplan.json'].sha256));
       assert.equal(rpDoc.iterations.length, 2);
       assert.equal(rpDoc.iterations[0].challenger_review.verdict, 'REVISE');

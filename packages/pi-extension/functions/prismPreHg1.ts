@@ -97,8 +97,10 @@ function parseVendorFromModel(modelStr: string): string {
 
 function buildRoleModels(chipContext: Record<string, JsonValue>): {
   architectModel: string;
+  architectModelAlias: string;
   architectVendor: string;
   reviewerModel: string;
+  reviewerModelAlias: string;
   reviewerVendor: string;
   roleModelsDoc: Record<string, JsonValue>;
 } {
@@ -145,8 +147,10 @@ function buildRoleModels(chipContext: Record<string, JsonValue>): {
   ];
   return {
     architectModel: archModel,
+    architectModelAlias: archRaw,
     architectVendor: archVendor,
     reviewerModel: revModel,
+    reviewerModelAlias: revRaw,
     reviewerVendor: revVendor,
     roleModelsDoc: {
       roles,
@@ -756,8 +760,10 @@ async function runPreHg1Workflow(
   let interviewDetail: Record<string, JsonValue> | null = null;
   let activeRole: ActiveRoleState | null = null;
   let archModel = '';
+  let archAlias = '';
   let archVendor = 'unassigned';
   let revModel = '';
+  let revAlias = '';
   let revVendor = 'unassigned';
 
   const pipelineStages: PipelineStage[] = [
@@ -1178,8 +1184,10 @@ async function runPreHg1Workflow(
   }
   const rmInfo = buildRoleModels(chipContext);
   archModel = rmInfo.architectModel;
+  archAlias = rmInfo.architectModelAlias;
   archVendor = rmInfo.architectVendor;
   revModel = rmInfo.reviewerModel;
+  revAlias = rmInfo.reviewerModelAlias;
   revVendor = rmInfo.reviewerVendor;
   roleModelsDoc = rmInfo.roleModelsDoc;
 
@@ -1542,11 +1550,13 @@ async function runPreHg1Workflow(
       outputSchema: challengerSchema,
       task:
         'Challenge the planner_blueprint against the deterministic Feasibility Study, Walking Skeleton evidence, ' +
-        'and governance files. Echo the exact snapshot_sha256. Return REVISE if any assumption or binding is unsupported. ' +
+        'and governance files. Set model to your exact assigned_model and echo the exact snapshot_sha256. ' +
+        'Return REVISE if any assumption or binding is unsupported. ' +
         'Set requires_repo_edit=true ONLY if fixing the issue requires modifying committed governance/* or verify/* files; ' +
         'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
       data: {
         iteration,
+        assigned_model: archAlias || archModel || 'prism-architect',
         snapshot_sha256: snapshotSha,
         interview_check: interview,
         ...chipContext,
@@ -1748,11 +1758,13 @@ async function runPreHg1Workflow(
       outputSchema: criticSchema,
       task:
         'Independently audit the planner_blueprint, deterministic evidence, governance files, and challenger_review. ' +
-        'Echo the exact snapshot_sha256. Return REJECT if any P0 loophole, reward-hacking gap, or missing macro guard exists. ' +
+        'Set model to your exact assigned_model and echo the exact snapshot_sha256. ' +
+        'Return REJECT if any P0 loophole, reward-hacking gap, or missing macro guard exists. ' +
         'Set requires_repo_edit=true ONLY if fixing the defect requires modifying committed governance/* or verify/* files; ' +
         'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
       data: {
         iteration,
+        assigned_model: revAlias || revModel || 'prism-reviewer',
         snapshot_sha256: snapshotSha,
         interview_check: interview,
         ...chipContext,

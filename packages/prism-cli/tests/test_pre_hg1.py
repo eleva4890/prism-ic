@@ -1585,6 +1585,74 @@ class PreHg1Tests(unittest.TestCase):
                 self.assertTrue(subject['hg1']['interview_skip_acknowledged'])
                 self.assertIn('INTERVIEW SKIPPED', ctx_txt)
 
+    def test_phy010_unimplemented_work_details_keeps_all_gate_reasons_past_four(self):
+        with TemporaryDirectory(prefix='prism-phy010-', dir='/tmp') as td:
+            chip = Path(td) / 'chip'
+            _init_chip_repo(chip)
+
+            # Expand W_analog required_checks to 4 checks + 1 budget axis ('idd_ua') = 5 distinct gate failures!
+            plan_path = chip / 'governance/plan.json'
+            plan_doc = json.loads(plan_path.read_text(encoding='utf-8'))
+            plan_doc['atomic_gates']['W_analog']['required_checks'] = ['drc', 'lvs', 'ac_pm', 'tran_os']
+            plan_doc['atomic_gates']['W_analog']['budget_axes'] = ['area_um2', 'idd_ua']
+            plan_path.write_text(json.dumps(plan_doc, indent=2), encoding='utf-8')
+
+            # Wire frozen good/bad fixtures so oracle controls pass, while real workspace misses all 4 checks + idd_ua.
+            (chip / 'verify/fixtures/W_analog/good').mkdir(parents=True, exist_ok=True)
+            (chip / 'verify/fixtures/W_analog/bad').mkdir(parents=True, exist_ok=True)
+            (chip / 'verify/fixtures/W_digital/good').mkdir(parents=True, exist_ok=True)
+            (chip / 'verify/fixtures/W_digital/bad').mkdir(parents=True, exist_ok=True)
+            (chip / 'verify/fixtures/W_analog/good/design.json').write_text(
+                json.dumps({'ok': True, 'area_um2': 10000, 'idd_ua': 10}), encoding='utf-8',
+            )
+            (chip / 'verify/fixtures/W_analog/bad/design.json').write_text(
+                json.dumps({'ok': False, 'area_um2': 10000}), encoding='utf-8',
+            )
+            (chip / 'verify/fixtures/W_digital/good/design.json').write_text(
+                json.dumps({'ok': True, 'area_um2': 10000, 'idd_ua': 5}), encoding='utf-8',
+            )
+            (chip / 'verify/fixtures/W_digital/bad/design.json').write_text(
+                json.dumps({'ok': False, 'area_um2': 10000}), encoding='utf-8',
+            )
+            (chip / 'workspace/cells/W_analog/design.json').write_text(
+                json.dumps({'ok': False, 'area_um2': 10000, 'headroom_uv': 90000, 'idd_ua': 24}), encoding='utf-8',
+            )
+            (chip / 'verify/run_work.py').write_text(
+                'import json, os\n'
+                'from pathlib import Path\n'
+                'wid = os.environ["PRISM_WORK_ID"]\n'
+                'doc = json.loads(Path(f"workspace/cells/{wid}/design.json").read_text())\n'
+                'ok = bool(doc.get("ok"))\n'
+                'if wid == "W_analog":\n'
+                '    recipe = "chip-analog-l3/v1"\n'
+                '    checks = {k: ("Pass" if ok else "Fail") for k in ("drc", "lvs", "ac_pm", "tran_os")}\n'
+                '    usage = {"area_um2": int(doc["area_um2"])}\n'
+                '    if ok and "idd_ua" in doc:\n'
+                '        usage["idd_ua"] = int(doc["idd_ua"])\n'
+                'else:\n'
+                '    recipe = "chip-digital-l3/v1"\n'
+                '    checks = {k: ("Pass" if ok else "Fail") for k in ("functional", "drc", "lvs")}\n'
+                '    usage = {"area_um2": int(doc["area_um2"]), "idd_ua": int(doc.get("idd_ua", 5))}\n'
+                'print(json.dumps({"schema": "prism.work-measurement/v1", "work": wid, "recipe": recipe, '
+                '"corners": ["tt", "ss", "ff"], "checks": checks, "metrics": {"m": 1}, "budget_usage": usage, '
+                '"artifacts": {"raw_sha256": "a" * 64}}))\n',
+                encoding='utf-8',
+            )
+            _git(chip, 'add', '--all')
+            _git(chip, 'commit', '-q', '-m', 'add 5-reason unimplemented work test')
+
+            ev = run_ralplan_evidence_pass(chip)
+            self.assertEqual(ev['status'], 'EVIDENCE_READY', ev)
+            details = ev['walking_skeleton_evidence']['unimplemented_work_details']['W_analog']
+            for expected in (
+                'check_failed:drc',
+                'check_failed:lvs',
+                'check_failed:ac_pm',
+                'check_failed:tran_os',
+                'missing_budget_axis:idd_ua',
+            ):
+                self.assertIn(expected, details)
+
 
 if __name__ == '__main__':
     unittest.main()

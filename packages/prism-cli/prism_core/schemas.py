@@ -80,10 +80,25 @@ def _int(low: int = -(2**52), high: int = 2**52) -> dict[str, Any]:
     return {'type': 'integer', 'minimum': low, 'maximum': high}
 
 
+def _pinned_model_schema(alias: str, role_label: str) -> dict[str, Any]:
+    cleaned = alias.strip()
+    allowed = [cleaned]
+    if ':' in cleaned:
+        base = cleaned.rsplit(':', 1)[0]
+        if base and base not in allowed:
+            allowed.append(base)
+    return {
+        'type': 'string',
+        'enum': allowed,
+        'description': f'Exact assigned {role_label} model alias from prism.json (use {cleaned!r})',
+    }
+
+
 def export_json_schema(
     schema_name: str,
     *,
     plan: dict[str, Any] | None = None,
+    models: dict[str, str] | None = None,
     work_id: str | None = None,
     eligible_donors: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -276,9 +291,14 @@ def export_json_schema(
         )
 
     elif schema_name == 'challenger_review':
+        ch_model_field: dict[str, Any] = _str(1, 120)
+        if isinstance(models, dict):
+            arch_alias = str(models.get('prism-architect') or '').strip()
+            if arch_alias and _resolve_vendor(arch_alias):
+                ch_model_field = _pinned_model_schema(arch_alias, 'challenger')
         root = _obj(
             {
-                'model': _str(1, 120),
+                'model': ch_model_field,
                 'snapshot_sha256': HASH,
                 'verdict': {'type': 'string', 'enum': ['PASS', 'REVISE']},
                 'requires_repo_edit': {'type': 'boolean'},
@@ -291,9 +311,17 @@ def export_json_schema(
 
     elif schema_name == 'critic_review':
         finding = _obj({'id': _str(1, 48), 'scope': _str(1, 64), 'summary': _str(1, 240)})
+        cr_model_field: dict[str, Any] = _str(1, 120)
+        if isinstance(models, dict):
+            rev_alias = str(models.get('prism-reviewer') or '').strip()
+            rev_v = _resolve_vendor(rev_alias)
+            arch_v = _resolve_vendor(str(models.get('prism-architect') or ''))
+            bld_v = _resolve_vendor(str(models.get('prism-builder') or ''))
+            if rev_alias and rev_v and rev_v not in (arch_v, bld_v):
+                cr_model_field = _pinned_model_schema(rev_alias, 'reviewer')
         root = _obj(
             {
-                'model': _str(1, 120),
+                'model': cr_model_field,
                 'snapshot_sha256': HASH,
                 'verdict': {'type': 'string', 'enum': ['APPROVE', 'REJECT']},
                 'requires_repo_edit': {'type': 'boolean'},
@@ -371,11 +399,19 @@ def export_json_schema(
                 'reviewer_assessment': {'type': 'string', 'enum': list(WAIVER_ASSESSMENTS)},
             },
         )
+        hg2_rev_field: dict[str, Any] = _str(1, 120)
+        if isinstance(models, dict):
+            rev_alias = str(models.get('prism-reviewer') or '').strip()
+            rev_v = _resolve_vendor(rev_alias)
+            arch_v = _resolve_vendor(str(models.get('prism-architect') or ''))
+            bld_v = _resolve_vendor(str(models.get('prism-builder') or ''))
+            if rev_alias and rev_v and rev_v not in (arch_v, bld_v):
+                hg2_rev_field = _pinned_model_schema(rev_alias, 'reviewer')
         root = _obj(
             {
                 'schema': {'type': 'string', 'const': 'prism.hg2-reviewer-audit/v1'},
                 'candidate_id': _str(1, 64, pattern=r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$'),
-                'reviewer_model': _str(1, 120),
+                'reviewer_model': hg2_rev_field,
                 'verdict': {'type': 'string', 'enum': list(HG2_VERDICTS)},
                 'integrity_checks': _obj({
                     'hg1_oracle_intact': {'type': 'boolean'},
@@ -578,14 +614,28 @@ def validate_structured_output(
                     'message': 'verdict cannot be APPROVE when p0_loopholes is non-empty',
                 })
             if models is not None:
-                c_v = _resolve_vendor(str(payload.get('model') or ''))
+                raw_m = str(payload.get('model') or '').strip()
+                c_v = _resolve_vendor(raw_m)
                 a_v = _resolve_vendor(str(models.get('prism-architect') or ''))
                 b_v = _resolve_vendor(str(models.get('prism-builder') or ''))
-                if not c_v or c_v in (a_v, b_v):
+                expected_rev = str(models.get('prism-reviewer') or '').strip()
+                if not c_v:
+                    hint = f' (use assigned alias {expected_rev!r})' if expected_rev else ''
+                    errors.append({
+                        'path': '$.model',
+                        'code': 'unrecognized_critic_model',
+                        'message': (
+                            f'critic_review.model {raw_m!r} could not be mapped to a known provider/family vendor{hint}'
+                        ),
+                    })
+                elif c_v in (a_v, b_v):
                     errors.append({
                         'path': '$.model',
                         'code': 'same_vendor_critic',
-                        'message': 'critic_review.model must belong to an independent vendor distinct from architect and builder',
+                        'message': (
+                            f'critic_review.model ({raw_m!r}, vendor={c_v}) must belong to an independent vendor '
+                            f'distinct from architect ({a_v}) and builder ({b_v})'
+                        ),
                     })
 
         elif schema_name == 'work_design_patch':

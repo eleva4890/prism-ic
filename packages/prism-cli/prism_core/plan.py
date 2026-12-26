@@ -41,8 +41,8 @@ def _validate_compute_and_abort(plan):
     _int_range(cb['max_tokens'], 'compute_budget.max_tokens', 1000, 10_000_000_000)
     _int_range(cb['max_cpu_minutes'], 'compute_budget.max_cpu_minutes', 1, 1_000_000)
     _int_range(cb['reserve_pct'], 'compute_budget.reserve_pct', 5, 40)
-    warn = _int_range(cb['warn_pct'], 'compute_budget.warn_pct', 50, 99)
-    stop = _int_range(cb['stop_pct'], 'compute_budget.stop_pct', 100, 100)
+    warn = _int_range(cb['warn_pct'], 'compute_budget.warn_pct', 10, 99)
+    stop = _int_range(cb['stop_pct'], 'compute_budget.stop_pct', 50, 100)
     if warn >= stop:
         raise ValueError('compute_budget.warn_pct must be less than stop_pct')
 
