@@ -202,6 +202,9 @@ class ArchitectureTests(unittest.TestCase):
             ENGINE / 'packages/pi-extension/functions/prismPreHg1.ts',
             ENGINE / 'packages/pi-extension/functions/preHg1Repair.ts',
             ENGINE / 'packages/pi-extension/functions/preHg1Consensus.ts',
+            ENGINE / 'packages/pi-extension/functions/prismRefineBlock.ts',
+            ENGINE / 'packages/pi-extension/functions/chipRefineBlock.ts',
+            ENGINE / 'packages/pi-extension/functions/mockRefineBlock.ts',
             ENGINE / 'packages/pi-extension/functions/preHg1Dashboard.ts',
             ENGINE / 'packages/pi-extension/functions/preHg1Cli.ts',
         ]
