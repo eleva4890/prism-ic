@@ -449,7 +449,7 @@ def evaluate_interview_ambiguity(
         )
     if not _spend_cap_satisfied(sc):
         structural_penalties['resource_abort_policy'] = (
-            '自律探索に投入を許可する最大予算上限（従量課金は正の hard_cap_usd_cents、定額契約で追加課金 $0 の場合は billing_mode: "subscription" と正の max_cpu_minutes）を指定してください。'
+            '自律探索に投入を許可する最大リソース上限（従量管理は正の hard_cap_usd_cents、定額契約で追加上限なし 0 の場合は billing_mode: "subscription" と正の max_cpu_minutes）を指定してください。'
         )
 
     weighted_sum = 0
@@ -729,7 +729,7 @@ def check_planning_essentials(
         missing.append({
             'field': 'spend_cap',
             'label': '支出・計算資源の上限',
-            'next_action': 'governance/plan.json の compute_budget に正の hard_cap_usd_cents（定額契約で $0 の場合は billing_mode: "subscription"）と正の max_cpu_minutes を記入してください',
+            'next_action': 'governance/plan.json の compute_budget に正の hard_cap_usd_cents（定額契約で追加上限 0 の場合は billing_mode: "subscription"）と正の max_cpu_minutes を記入してください',
         })
 
     # Simplified ambiguity check on skip: require explicit PVT/verification scope in plan.atomic_gates.

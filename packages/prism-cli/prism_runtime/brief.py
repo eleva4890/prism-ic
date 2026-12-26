@@ -206,8 +206,11 @@ def _cross_vendor_ok(models):
     return True
 
 
-def _usd(cents):
-    return f'${cents // 100}.{cents % 100:02d}'
+def _budget_units(cents):
+    """Currency-neutral budget unit display (no hardcoded '$' or implied monetary billing)."""
+    if cents <= 0:
+        return '計算資源枠管理（追加枠 0）'
+    return f'{cents // 100}.{cents % 100:02d} units'
 
 
 def hg1_manifest(report, *, plan=None, models=None):
@@ -371,8 +374,8 @@ def hg1_dossier(report, *, plan=None, models=None, manifest=None):
     cb, ap = data['compute_budget'], data['abort_policy']
     if cb and ap:
         lines.extend([
-            f'- **全体ハードキャップ**: `{_usd(cb["hard_cap_usd_cents"])}` / `{cb["max_tokens"]:,} tokens` / '
-            f'`{cb["max_cpu_minutes"]} CPU-min`（予備枠 `{cb["reserve_pct"]}%`）',
+            f'- **全体ハードキャップ**: `{cb["max_tokens"]:,} tokens` / `{cb["max_cpu_minutes"]} CPU-min` / '
+            f'`{_budget_units(cb["hard_cap_usd_cents"])}`（予備枠 `{cb["reserve_pct"]}%`・非課金管理）',
             f'- **警告 / 強制停止閾値**: `{cb["warn_pct"]}%` で警告、`{cb["stop_pct"]}%` で即停止',
             f'- **停滞検知（Stagnation）**: 同一 Work で `{ap["stagnation_limit"]}` 回連続 Must 改善なし → ECO/人間判断',
             f'- **物理的不可能検知**: PEX 後の Must 乖離 `> {ap["physical_impossibility_pct"]}%` かつ余裕枯渇 → 撤退判定',
@@ -530,7 +533,7 @@ def hg2_dossier(manifest, audit, *, fallback_comparison=None, rationale=None):
         '', '## 5. Budget & Runtime Accounting（探索継続判断の材料）',
         '| 項目 | HG1 承認上限 | 消費済み実績 | 残余 |',
         '|---|---:|---:|---:|',
-        f'| LLM 予算 | `{_usd(b["hard_cap_usd_cents"])}` | `{_usd(b["spent_usd_cents"])}` | `{_usd(rem_usd)}` |',
+        f'| 探索予算枠（参考・非課金） | `{_budget_units(b["hard_cap_usd_cents"])}` | `{_budget_units(b["spent_usd_cents"])}` | `{_budget_units(rem_usd)}` |',
         f'| 計算時間 | `{b["max_cpu_minutes"]} CPU-min` | `{b["spent_cpu_minutes"]} CPU-min` | `{rem_cpu} CPU-min` |',
         f'| 反復回数 | `{b["max_attempts"]}` | `{b["attempts_used"]}` | `{rem_att}` |',
     ])

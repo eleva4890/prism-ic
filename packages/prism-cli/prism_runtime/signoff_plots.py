@@ -593,10 +593,10 @@ def render_uncertainty_regret_svg(
         parts.append(f'<text x="{cx:.1f}" y="{p_bot + 14:.1f}" text-anchor="middle" fill="#9cc0d0" font-size="8.8" font-family="Consolas,monospace">{_esc(lbl)}</text>')
         parts.append(f'<text x="{cx:.1f}" y="{p_bot + 25:.1f}" text-anchor="middle" fill="#6f8897" font-size="8.2" font-family="Consolas,monospace">σ={stds_pct[i]:.0f}%</text>')
 
-    # Panel 2 (Right): Expected Regret Trajectory ($ USD)
+    # Panel 2 (Right): Expected Regret Trajectory (Dimensionless Index Points)
     r_x0, r_x1 = 406.0, 700.0
-    regrets_usd = [float(t['expected_regret_cents']) / 100.0 for t in traj]
-    y2_max = max(max(regrets_usd) * 1.18, 10.0)
+    regrets_pts = [float(t['expected_regret_cents']) / 100.0 for t in traj]
+    y2_max = max(max(regrets_pts) * 1.18, 10.0)
 
     def rx_pos(idx: int) -> float:
         if n_pts <= 1:
@@ -608,23 +608,23 @@ def render_uncertainty_regret_svg(
         return p_top + (1.0 - clamped / y2_max) * (p_bot - p_top)
 
     parts.append(f'<rect x="{r_x0:.1f}" y="{p_top:.1f}" width="{r_x1 - r_x0:.1f}" height="{p_bot - p_top:.1f}" rx="4" fill="rgba(12,24,36,0.65)" stroke="rgba(118,176,204,0.16)"/>')
-    parts.append(f'<text x="{r_x0 + 6:.1f}" y="{p_top - 6:.1f}" fill="#9cc0d0" font-size="10" font-family="Segoe UI,sans-serif" font-weight="600">② 期待後悔 E[Regret] の推移 (USD 換算)</text>')
+    parts.append(f'<text x="{r_x0 + 6:.1f}" y="{p_top - 6:.1f}" fill="#9cc0d0" font-size="10" font-family="Segoe UI,sans-serif" font-weight="600">② 期待後悔 E[Regret] の推移（無次元指数 pts）</text>')
     for frac in (0.0, 0.5, 1.0):
         yv = y2_max * frac
         yy = ry_pos(yv)
         parts.append(f'<line x1="{r_x0:.1f}" y1="{yy:.1f}" x2="{r_x1:.1f}" y2="{yy:.1f}" stroke="rgba(118,176,204,0.12)" stroke-width="1"/>')
-        parts.append(f'<text x="{r_x0 - 5:.1f}" y="{yy + 3:.1f}" text-anchor="end" fill="#8aa3b2" font-size="8.8" font-family="Consolas,monospace">${yv:,.0f}</text>')
+        parts.append(f'<text x="{r_x0 - 5:.1f}" y="{yy + 3:.1f}" text-anchor="end" fill="#8aa3b2" font-size="8.8" font-family="Consolas,monospace">{yv:,.0f}</text>')
 
     if n_pts >= 2:
-        reg_d = ' '.join(('L' if i else 'M') + f' {rx_pos(i):.1f} {ry_pos(regrets_usd[i]):.1f}' for i in range(n_pts))
+        reg_d = ' '.join(('L' if i else 'M') + f' {rx_pos(i):.1f} {ry_pos(regrets_pts[i]):.1f}' for i in range(n_pts))
         parts.append(f'<path d="{reg_d}" fill="none" stroke="#38bdf8" stroke-width="2.2"/>')
 
     for i, t in enumerate(traj):
-        cx, cy = rx_pos(i), ry_pos(regrets_usd[i])
+        cx, cy = rx_pos(i), ry_pos(regrets_pts[i])
         col = '#38bdf8' if t['result'] == 'Pass' else '#f87171'
         parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="3.8" fill="{col}" stroke="#071019" stroke-width="1.2"/>')
         ty = max(p_top + 12.0, cy - 7.0)
-        parts.append(f'<text x="{cx:.1f}" y="{ty:.1f}" text-anchor="middle" fill="#effaff" font-size="8.8" font-family="Consolas,monospace" font-weight="600">${regrets_usd[i]:,.0f}</text>')
+        parts.append(f'<text x="{cx:.1f}" y="{ty:.1f}" text-anchor="middle" fill="#effaff" font-size="8.8" font-family="Consolas,monospace" font-weight="600">{regrets_pts[i]:,.0f} pts</text>')
         lbl = str(t['trial_id'])[:14]
         parts.append(f'<text x="{cx:.1f}" y="{p_bot + 14:.1f}" text-anchor="middle" fill="#9cc0d0" font-size="8.8" font-family="Consolas,monospace">{_esc(lbl)}</text>')
 

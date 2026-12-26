@@ -212,7 +212,8 @@ def chip_inputs():
             },
         },
         'compute_budget': {
-            'hard_cap_usd_cents': 2500, 'max_tokens': 5000000, 'max_cpu_minutes': 120,
+            'billing_mode': 'subscription',
+            'hard_cap_usd_cents': 0, 'max_tokens': 5000000, 'max_cpu_minutes': 120,
             'reserve_pct': 15, 'warn_pct': 70, 'stop_pct': 85,
         },
         'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},

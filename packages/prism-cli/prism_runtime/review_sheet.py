@@ -68,8 +68,19 @@ def _esc(text: object) -> str:
     return escape(str(text), quote=True)
 
 
-def _usd(cents: int) -> str:
-    return f'${cents / 100:.2f}'
+def _budget_units(cents: int) -> str:
+    """Currency-neutral resource budget display (never hardcodes '$' or implies real monetary billing)."""
+    if cents <= 0:
+        return '計算資源枠管理（追加上限なし）'
+    return f'{cents / 100:,.2f} units（参考上限・非課金管理）'
+
+
+def _regret_pts(cents: int, *, signed: bool = False) -> str:
+    """Dimensionless Bayesian regret / EVI index points (never formatted as currency)."""
+    val = cents / 100.0
+    if signed:
+        return f'{val:+,.2f} pts'
+    return f'{val:,.2f} pts'
 
 
 def render_schematic_svg(schematic: dict) -> str:
@@ -504,8 +515,10 @@ def hg1_review_md(
         '* **EDA Flow & PDK Readiness（ツール環境貫通確認）**:',
         f'  * {readiness_txt}',
         '* **リソース上限とエスカレーション（中断・ECO 検討）基準**:',
-        (f'  * **総予算上限**: LLM `{_usd(compute_budget["hard_cap_usd_cents"])}` ／ '
-         f'計算資源 `{compute_budget["max_cpu_minutes"] / 60:.1f} CPU-h`（うち {compute_budget["reserve_pct"]}% はデバッグ・ECO 検討予備枠）'),
+        (f'  * **総リソース上限**: 計算資源 `{compute_budget["max_cpu_minutes"] / 60:.1f} CPU-h` ／ '
+         + (f'トークン枠 `{compute_budget["max_tokens"]:,} tokens` ／ ' if compute_budget.get('max_tokens') else '')
+         + f'`{_budget_units(compute_budget["hard_cap_usd_cents"])}`'
+         + f'（うち {compute_budget["reserve_pct"]}% はデバッグ・ECO 検討予備枠）'),
         '  * **自動停止して人間へ相談する条件**:',
         f'    1. 予算消化が **{compute_budget["warn_pct"]}%** で警告、**{compute_budget["stop_pct"]}%** で強制停止',
         f'    2. 同一ブロックで **{abort_policy["stagnation_limit"]} 回連続** Spec 違反量が改善しない場合',
@@ -727,7 +740,7 @@ def hg1_pdr_review_md(
         f'| **Pending Readiness Check（免除不可）** | **`{len(ssot["pending_checks"])} 件`** | ツール未貫通・抜け穴対策未バインド・仕様曖昧度残存 |',
         f'| **Accepted Boundary / Exclusion** | **`{len(ssot["waivable_risks"])} 件`** | 着工時に人間が明示受容するモデル化境界・対象外条件 |',
         f'| **物理バジェット最小予備余白** | {res_val_str} | {res_policy_note} |',
-        f'| **投入許可する最大探索予算** | LLM **`{_usd(bud["hard_cap_usd_cents"])}`** · **`{bud["remaining_cpu_h"]:.1f} CPU-h`** | 消化 `{bud["warn_pct"]}%` 警告 ／ `{bud["stop_pct"]}%` 自動強制停止 |',
+        f'| **投入許可する最大探索リソース** | **`{bud["remaining_cpu_h"]:.1f} CPU-h`** · `{_budget_units(bud["hard_cap_usd_cents"])}` | 消化 `{bud["warn_pct"]}%` 警告 ／ `{bud["stop_pct"]}%` 自動強制停止 |',
         f'| **Approve Spec Freeze 可否** | **{"🟢 選択可能" if ssot["freeze_allowed"] else "🔴 選択不可（Unavailable）"}** | {_cell_safe(ssot["allowed_actions"]["APPROVE_SPEC_FREEZE"]["reason"])} |',
         '',
     ])
@@ -975,13 +988,13 @@ def hg1_pdr_review_md(
         lines.append('')
 
     lines.extend([
-        '### 4.2 Exploration Resource Cap & Automatic Stop / Escalation Rules（予算上限と自動停止ブレーキ）',
-        f'* **総探索予算ハードキャップ**: LLM **`{_usd(bud["hard_cap_usd_cents"])}`** ／ 計算資源 **`{bud["remaining_cpu_h"]:.1f} CPU-h`**（うち `{bud["reserve_pct"]}%` は診断・仕様見直し予備枠）',
+        '### 4.2 Exploration Resource Cap & Automatic Stop / Escalation Rules（リソース上限と自動停止ブレーキ）',
+        f'* **総探索リソース上限**: 計算資源 **`{bud["remaining_cpu_h"]:.1f} CPU-h`** ／ `{_budget_units(bud["hard_cap_usd_cents"])}`（うち `{bud["reserve_pct"]}%` は診断・仕様見直し予備枠・PRISM による実通貨課金なし）',
         '* **自動停止して人間へエスカレーションする条件**:',
-        f'  1. 予算消化率が **`{bud["warn_pct"]}%`** 到達でアラート通知、**`{bud["stop_pct"]}%`** 到達で自律ループを強制停止',
+        f'  1. リソース消化率が **`{bud["warn_pct"]}%`** 到達でアラート通知、**`{bud["stop_pct"]}%`** 到達で自律ループを強制停止',
         f'  2. 同一ブロックで **`{bud["stagnation_limit"]} 回連続`** 仕様違反量が改善しない（局所解停滞）場合',
         f'  3. レイアウト寄生抽出（Post-PEX）後に Hard Spec から **`{bud["physical_impossibility_pct"]}%` 以上** 乖離した場合',
-        '  4. 期待情報価値（追加試行による欠陥リスク低減額）が試行コストを下回った場合',
+        '  4. 期待情報価値（追加試行による欠陥リスク低減指数）が試行コスト指数を下回った場合',
         '',
     ])
 
@@ -1009,12 +1022,12 @@ def hg1_pdr_review_md(
         '',
         '## 5. Exploration Authorization Decision（着工・仕様凍結決裁）',
         '',
-        '| 選択肢 | 決裁内容 | 許可する最大予算 | 実行可否・ステータス |',
+        '| 選択肢 | 決裁内容 | 許可する最大リソース | 実行可否・ステータス |',
         '|---|---|---|---|',
     ])
     if ssot['freeze_allowed']:
         lines.append(
-            f'| **A. Approve Spec Freeze & Launch** | 本仕様・検証計画・予算枠を暗号凍結し、AI 自律設計を開始 | 最大 `{_usd(bud["hard_cap_usd_cents"])}` / `{bud["remaining_cpu_h"]:.1f} CPU-h` | 🟢 **選択可能（推奨）** |'
+            f'| **A. Approve Spec Freeze & Launch** | 本仕様・検証計画・リソース枠を暗号凍結し、AI 自律設計を開始 | 最大 `{bud["remaining_cpu_h"]:.1f} CPU-h`（{_budget_units(bud["hard_cap_usd_cents"])}） | 🟢 **選択可能（推奨）** |'
         )
     else:
         lines.append(
@@ -1023,9 +1036,9 @@ def hg1_pdr_review_md(
     rej_act = ssot['allowed_actions']['REJECT_TO_RALPLAN']
     reop_act = ssot['allowed_actions']['REOPEN_INTERVIEW']
     lines.extend([
-        f'| **B. Reject — Revise Plan & Verification** | ブロック分割・テストベンチ抜け穴ロック・バジェット配分を修正して再審査 | `$0`（着工保留） | {"🟢 **推奨**" if rej_act.get("recommended") else "選択可能"} |',
-        f'| **C. Reopen — Renegotiate Target Spec** | 要求仕様（面積枠・電力枠・Hard Spec）のトレードオフを再設定 | `$0`（着工保留） | {"🟢 **推奨**" if reop_act.get("recommended") else "選択可能"} |',
-        '| **D. Abort Project** | プロジェクトを中止する | `$0` | 選択可能 |',
+        f'| **B. Reject — Revise Plan & Verification** | ブロック分割・テストベンチ抜け穴ロック・バジェット配分を修正して再審査 | 消費なし（着工保留） | {"🟢 **推奨**" if rej_act.get("recommended") else "選択可能"} |',
+        f'| **C. Reopen — Renegotiate Target Spec** | 要求仕様（面積枠・電力枠・Hard Spec）のトレードオフを再設定 | 消費なし（着工保留） | {"🟢 **推奨**" if reop_act.get("recommended") else "選択可能"} |',
+        '| **D. Abort Project** | プロジェクトを中止する | 消費なし | 選択可能 |',
         '',
     ])
     if ssot['freeze_allowed']:
@@ -1254,7 +1267,7 @@ def hg2_review_md(
         f'| **Hard Blocker（免除不可）** | **`{len(ev["hard_blockers"])} 件`** | 必須仕様違反・DUT 不一致・Layer-0 失格・Reviewer P0 |',
         f'| **Pending Check（免除不可）** | **`{len(ev["pending_checks"])} 件`** | 必須検証の未完了・網羅性不足・未検証前提（Waiver 代替不可） |',
         f'| **Waivable Risk（人間裁定）** | **`{len(ev["waivable_risks"])} 件`** | 許容可能な残留リスク（明示的 Accept が必要） |',
-        f'| **残予算 / 試行枠** | LLM `{_usd(bud["remaining_usd_cents"])}` ({bud["remaining_pct"]}%) · `{bud["remaining_cpu_h"]:.1f} CPU-h` | 試行 `{bud["attempts_used"]} / {bud["attempts_max"]}`{" ⚠️ 追加試行には裁定が必要" if bud["attempts_exhausted"] else ""} |',
+        f'| **残リソース / 試行枠** | 計算資源 `{bud["remaining_cpu_h"]:.1f} CPU-h`（残 {bud["remaining_pct"]}%） · `{_budget_units(bud["remaining_usd_cents"])}` | 試行 `{bud["attempts_used"]} / {bud["attempts_max"]}`{" ⚠️ 追加試行には裁定が必要" if bud["attempts_exhausted"] else ""} |',
         f'| **Approve Tapeout 可否** | **{"🟢 選択可能" if ev["tapeout_allowed"] else "🔴 選択不可（Unavailable）"}** | {_cell_safe(ev["allowed_actions"]["APPROVE_TAPEOUT"]["reason"])} |',
         '',
     ]
@@ -1518,7 +1531,7 @@ def hg2_review_md(
         else f'`{cand}` を参考アーカイブとして保管し別トポロジを探索（**未合格のため出荷フォールバック保証なし**）'
     )
     approve_opt = (
-        f'| **A. Approve Tapeout** | `{cand}` を最終 GDS として凍結・提出 | `$0` | 🟢 **選択可能** |'
+        f'| **A. Approve Tapeout** | `{cand}` を最終 GDS として凍結・提出 | 消費なし | 🟢 **選択可能** |'
         if ev['tapeout_allowed']
         else f'| ~~**A. Approve Tapeout**~~ | 選択不可（{ev["headline_reason"]}） | — | 🔴 **UNAVAILABLE** |'
     )
@@ -1534,7 +1547,7 @@ def hg2_review_md(
         '---',
         '',
         '## 5. Bayesian Regret Stopping & Decision Options（不確実性・期待後悔と選択肢）',
-        f'現在残高：**LLM `{_usd(bud["remaining_usd_cents"])}`（残 {bud["remaining_pct"]}%） ／ 計算資源 `{bud["remaining_cpu_h"]:.1f} CPU-h`**{att_note}{deadline_note}',
+        f'現在残高：**計算資源 `{bud["remaining_cpu_h"]:.1f} CPU-h`（残 {bud["remaining_pct"]}%） ／ `{_budget_units(bud["remaining_usd_cents"])}`**{att_note}{deadline_note}',
         '',
     ])
     if lp_unc and lp_reg:
@@ -1549,26 +1562,26 @@ def hg2_review_md(
         lines.extend([
             '### 5.1 3-Loop Bayesian Uncertainty & Expected Regret Analysis（後悔最小化によるループ終了・遷移判定）',
             f'* **残余不確実性（Uncertainty）**: 忠実度 `{lp_unc.get("fidelity_stage", "—")}` ／ 最大標準偏差 `σ = {std_pct:.1f}%` ／ 95% 下側信頼マージン `LCB95 = {lcb_pct:+.1f}%` ／ 支配要因 `{lp_unc.get("dominant_source", "—")}`',
-            f'* **現在停止時の期待損失 `L*(D_t)`**: **`{_usd(lp_reg.get("stop_loss_cents", 0))}`**（欠陥リスク後悔 `{_usd(lp_reg.get("defect_regret_cents", 0))}` [`P(defect) = {def_pct:.2f}%`] ＋ Target 機会損失 `{_usd(lp_reg.get("opportunity_regret_cents", 0))}`）',
+            f'* **現在停止時の期待損失指数 `L*(D_t)`**（無次元指数・通貨換算なし）: **`{_regret_pts(lp_reg.get("stop_loss_cents", 0))}`**（欠陥リスク後悔 `{_regret_pts(lp_reg.get("defect_regret_cents", 0))}` [`P(defect) = {def_pct:.2f}%`] ＋ Target 機会損失 `{_regret_pts(lp_reg.get("opportunity_regret_cents", 0))}`）',
             f'* **後悔最小化コントローラ推奨遷移**: **`{rec_tr}`** — {_cell_safe(lp_dec.get("rationale", ""))}',
             '',
-            '| Loop / Action | 低減する不確実性・対象 | 期待情報価値 `EVI` | ステップ/Stale 費用 `c` | 純後悔削減 `ΔR = EVI - c` | 判定 |',
+            '| Loop / Action | 低減する不確実性・対象 | 期待情報価値 `EVI` (pts) | ステップ/Stale 負荷 `c` (pts) | 純後悔削減 `ΔR = EVI - c` | 判定 |',
             '|---|---|---|---|---|---|',
-            f'| **Verify Pending Checks** | 未完了必須検証・MC 網羅性 (`σ_coverage`) | `{_usd(v_act.get("evi_cents", 0))}` | `{_usd(v_act.get("cost_cents", 0))}` | **`{_usd(v_act.get("net_regret_reduction_cents", 0))}`** | {"🟢 **最優先 (Max ΔR)**" if rec_tr == "VERIFY_PENDING_CHECKS" else "選択可"} |',
-            f'| **Loop 1 · Micro Continue** | 同一 Work 内の素子サイジング (`σ_search`) | `{_usd(mi_act.get("evi_cents", 0))}` | `{_usd(mi_act.get("cost_cents", 0))}` | **`{_usd(mi_act.get("net_regret_reduction_cents", 0))}`** | {"🟢 **継続推奨**" if rec_tr == "CONTINUE_MICRO" else "情報価値低下"} |',
-            f'| **Loop 2 · Meso Transfer** | 隣接 Work 余剰移譲 ＋ Stale 再検証 (`σ_coupling`) | `{_usd(me_act.get("evi_cents", 0))}` | `{_usd(me_act.get("cost_cents", 0))}` | **`{_usd(me_act.get("net_regret_reduction_cents", 0))}`** | {"🟢 **早期昇格推奨**" if rec_tr == "ESCALATE_MESO_TRANSFER" else "移譲不要"} |',
-            f'| **Loop 3 · Macro / ECO** | 別トポロジ探索または HG1 仕様再設定 | `{_usd(ma_act.get("evi_cents", 0))}` | `{_usd(ma_act.get("cost_cents", 0))}` | **`{_usd(ma_act.get("net_regret_reduction_cents", 0))}`** | {"🟢 **推奨**" if rec_tr in ("PROPOSE_SCRAP_AND_REBUILD", "ESCALATE_MACRO_ECO") else ("Fallback 保護可" if ma_act.get("fallback_protected") else "予備選択肢")} |',
+            f'| **Verify Pending Checks** | 未完了必須検証・MC 網羅性 (`σ_coverage`) | `{_regret_pts(v_act.get("evi_cents", 0))}` | `{_regret_pts(v_act.get("cost_cents", 0))}` | **`{_regret_pts(v_act.get("net_regret_reduction_cents", 0), signed=True)}`** | {"🟢 **最優先 (Max ΔR)**" if rec_tr == "VERIFY_PENDING_CHECKS" else "選択可"} |',
+            f'| **Loop 1 · Micro Continue** | 同一 Work 内の素子サイジング (`σ_search`) | `{_regret_pts(mi_act.get("evi_cents", 0))}` | `{_regret_pts(mi_act.get("cost_cents", 0))}` | **`{_regret_pts(mi_act.get("net_regret_reduction_cents", 0), signed=True)}`** | {"🟢 **継続推奨**" if rec_tr == "CONTINUE_MICRO" else "情報価値低下"} |',
+            f'| **Loop 2 · Meso Transfer** | 隣接 Work 余剰移譲 ＋ Stale 再検証 (`σ_coupling`) | `{_regret_pts(me_act.get("evi_cents", 0))}` | `{_regret_pts(me_act.get("cost_cents", 0))}` | **`{_regret_pts(me_act.get("net_regret_reduction_cents", 0), signed=True)}`** | {"🟢 **早期昇格推奨**" if rec_tr == "ESCALATE_MESO_TRANSFER" else "移譲不要"} |',
+            f'| **Loop 3 · Macro / ECO** | 別トポロジ探索または HG1 仕様再設定 | `{_regret_pts(ma_act.get("evi_cents", 0))}` | `{_regret_pts(ma_act.get("cost_cents", 0))}` | **`{_regret_pts(ma_act.get("net_regret_reduction_cents", 0), signed=True)}`** | {"🟢 **推奨**" if rec_tr in ("PROPOSE_SCRAP_AND_REBUILD", "ESCALATE_MACRO_ECO") else ("Fallback 保護可" if ma_act.get("fallback_protected") else "予備選択肢")} |',
             '',
             '### 5.2 Sovereign Decision Feasibility（人間の最終決裁オプション）',
         ])
 
     lines.extend([
-        '| 選択肢 | 実行内容 | 見込み消費 | 実行可否・ステータス |',
+        '| 選択肢 | 実行内容 | 見込みリソース消費 | 実行可否・ステータス |',
         '|---|---|---|---|',
         approve_opt,
-        f'| **B. Local Fix & Re-verify** | 現行設計上で指摘箇所・未完了検証を修正し再レビュー | 約 `$4〜6` | {local_fix_badge} |',
-        f'| **C. Archive & Re-explore** | {fb_label} | 最大 `{_usd(bud["remaining_usd_cents"])}` | 選択可能{"（要・追加試行承認）" if bud["attempts_exhausted"] else ""} |',
-        '| **D. ECO Rollback to HG1** | 仕様・検証計画・予算を見直す（HG1 再承認が必要） | 新規見積 | 選択可能 |',
+        f'| **B. Local Fix & Re-verify** | 現行設計上で指摘箇所・未完了検証を修正し再レビュー | 1〜2 試行分（計算資源枠内） | {local_fix_badge} |',
+        f'| **C. Archive & Re-explore** | {fb_label} | 最大 `{bud["remaining_cpu_h"]:.1f} CPU-h` | 選択可能{"（要・追加試行承認）" if bud["attempts_exhausted"] else ""} |',
+        '| **D. ECO Rollback to HG1** | 仕様・検証計画・リソース枠を見直す（HG1 再承認が必要） | 新規見積 | 選択可能 |',
         '',
         '---',
         '',
@@ -1753,7 +1766,6 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
             )
         else:
             res_sub = f'Minimum {req_res_pct:.1f}% headroom rule'
-        cap_cents = bud.get('hard_cap_usd_cents', bud['remaining_usd_cents'])
 
         chips = []
         for key in ('APPROVE_SPEC_FREEZE', 'REJECT_TO_RALPLAN', 'REOPEN_INTERVIEW', 'ABORT_PROJECT'):
@@ -1776,7 +1788,7 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
             f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
             f'<div class="kpi {scope_tone}"><small>Flow &amp; Testbench Locks</small><b>{_esc(scope_val)}</b><span>Hard Blocker: {blk_cnt} / Pending: {pnd_cnt}</span></div>'
             f'<div class="kpi {res_tone}"><small>Actual Budget Reserve</small><b>{raw_pct:.1f}%</b><span>{_esc(res_sub)}</span></div>'
-            f'<div class="kpi ok"><small>Max Exploration Spend Cap</small><b>{_usd(cap_cents)}</b><span>{bud["remaining_cpu_h"]:.1f} CPU-h · Auto-stop @ {bud.get("stop_pct", 100)}%</span></div>'
+            f'<div class="kpi ok"><small>Max Exploration Resource Cap</small><b>{bud["remaining_cpu_h"]:.1f} CPU-h</b><span>Auto-stop @ {bud.get("stop_pct", 100)}% · Reserve {bud.get("reserve_pct", 15)}%</span></div>'
             '</div>'
             f'<div class="hero-actions"><span class="act-lbl">Available Decisions:</span>{"".join(chips)}</div>'
             '</section>'
@@ -1816,7 +1828,7 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
         '<div class="kpi-grid">'
         f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
         f'<div class="kpi {scope_tone}"><small>Verification Scope</small><b>{_esc(scope_val)}</b><span>Hard Blocker: {len(ssot["hard_blockers"])} / Pending: {pnd_cnt}</span></div>'
-        f'<div class="kpi ok"><small>Remaining Budget</small><b>{_usd(bud["remaining_usd_cents"])}</b><span>{bud["remaining_cpu_h"]:.1f} CPU-h ({bud["remaining_pct"]}%)</span></div>'
+        f'<div class="kpi ok"><small>Remaining Compute Budget</small><b>{bud["remaining_cpu_h"]:.1f} CPU-h</b><span>残 {bud["remaining_pct"]}% · 非課金リソース管理</span></div>'
         f'<div class="kpi {att_tone}"><small>Attempt Budget</small><b>{_esc(att_val)}</b><span>{_esc(att_sub)}</span></div>'
         '</div>'
         f'<div class="hero-actions"><span class="act-lbl">Available Decisions:</span>{"".join(chips)}</div>'

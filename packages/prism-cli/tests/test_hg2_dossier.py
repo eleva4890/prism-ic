@@ -210,9 +210,10 @@ class HG2DossierTests(unittest.TestCase):
         self.assertNotIn('<script>', dossier_md)
         self.assertIn('W_analog', dossier_md)
         self.assertIn('W_digital', dossier_md)
-        self.assertIn('$25.00', dossier_md)
-        self.assertIn('$16.20', dossier_md)
-        self.assertIn('$8.80', dossier_md)
+        self.assertIn('25.00 units', dossier_md)
+        self.assertIn('16.20 units', dossier_md)
+        self.assertIn('8.80 units', dossier_md)
+        self.assertNotIn('$', dossier_md)
         self.assertIn('条件付き承認は禁止', dossier_md)
         self.assertIn('SCRAP_AND_REBUILD', dossier_md)
 

@@ -816,6 +816,29 @@ class R16FindingsTests(unittest.TestCase):
             self.assertIn('no floats', str(ctx.exception))
             self.assertIn('scaled integer units', str(ctx.exception))
 
+    def test_r18_zero_hardcoded_dollar_displays_in_ui_and_reports(self):
+        import re
+        runtime_dir = Path(__file__).resolve().parents[1] / 'prism_runtime'
+        py_dollar_pat = re.compile(r'(\$[0-9]|[\+\-]\$|USD 換算|\$\{yv|\$\{regrets|def _usd\()')
+        for rel in ('review_sheet.py', 'brief.py', 'signoff_plots.py'):
+            txt = (runtime_dir / rel).read_text(encoding='utf-8')
+            self.assertIsNone(py_dollar_pat.search(txt), f'Found hardcoded dollar currency display in {rel}')
+        js_txt = (runtime_dir / 'dashboard_assets/app.js').read_text(encoding='utf-8')
+        js_dollar_pat = re.compile(r"(fmtUsd|現在停止損失 \$|'USD'|\"USD\"|'\+\$'|'-\$'|\"\+\$\"|\"-\$\")")
+        self.assertIsNone(js_dollar_pat.search(js_txt), 'Found hardcoded dollar currency display in app.js')
+        # Verify SVG uncertainty/regret chart renders index points (pts), never $ or USD
+        from prism_runtime.signoff_plots import render_uncertainty_regret_svg
+        svg = render_uncertainty_regret_svg({
+            'uncertainty_trajectory': [
+                {'trial_id': 'T1', 'result': 'Fail', 'posterior_mean_ppm': -50_000, 'uncertainty_std_ppm': 120_000, 'expected_regret_cents': 450_000},
+                {'trial_id': 'T2', 'result': 'Pass', 'posterior_mean_ppm': 180_000, 'uncertainty_std_ppm': 40_000, 'expected_regret_cents': 12_000},
+            ],
+            'decision': {'recommended_transition': 'STOP_AND_SHIP'},
+        })
+        self.assertIn('pts', svg)
+        self.assertNotIn('$', svg)
+        self.assertNotIn('USD', svg)
+
 
 if __name__ == '__main__':
     unittest.main()

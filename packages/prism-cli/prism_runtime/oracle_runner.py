@@ -458,8 +458,8 @@ def run_work_oracle(
             hard_blocker_count=0 if gate['result'] == 'Pass' else 1,
             pending_check_count=0,
             budget_state={
-                'remaining_usd_cents': max(0, int(cb['hard_cap_usd_cents']) - len(all_epoch_trials) * 80),
-                'spent_usd_cents': len(all_epoch_trials) * 80,
+                'remaining_usd_cents': int(cb['hard_cap_usd_cents']),
+                'spent_usd_cents': 0,
                 'attempts_used': len(history),
                 'attempts_max': max_att,
             },

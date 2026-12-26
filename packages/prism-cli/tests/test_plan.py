@@ -121,7 +121,8 @@ class DevelopmentPlanTests(unittest.TestCase):
         for sec in ('## 0.', '## 1.', '## 2.', '## 3.', '## 4.', '## 5.', '## 6.', '## 7.', '## 8.'):
             self.assertIn(sec, dossier)
         self.assertNotIn('<script>', dossier)
-        self.assertIn('$25.00', dossier)
+        self.assertIn('25.00 units', dossier)
+        self.assertNotIn('$', dossier)
         self.assertIn('W_analog', dossier)
         self.assertIn('W_digital', dossier)
         self.assertIn('条件付き承認は禁止', dossier)

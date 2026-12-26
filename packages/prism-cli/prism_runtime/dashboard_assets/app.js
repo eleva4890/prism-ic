@@ -158,7 +158,7 @@ const metrics = {
   area_um2: ['面積', 'µm²'], power_uw: ['消費電力', 'µW'], noise_uv: ['雑音', 'µV'],
   i_tx_ua: ['送信電流', 'µA'], static_na: ['静止電流', 'nA'], static_nw: ['静的電力', 'nW'],
   idd_ua: ['電源電流', 'µA'], iq_ua: ['静止電流 (IQ)', 'µA'], power_nw_at_1320mv: ['電力 @ 1.32 V', 'nW'],
-  tokens: ['トークン', 'tokens'], costUsd: ['費用', 'USD'], durationMs: ['経過時間', 'ms'], agentLaunches: ['起動数', '回'],
+  tokens: ['トークン', 'tokens'], costUsd: ['API 報告コスト(参考)', 'est.'], durationMs: ['経過時間', 'ms'], agentLaunches: ['起動数', '回'],
 };
 const bases = {
   empty: ['記録待ち', 'まだ記録がありません。Pi で Pre-HG1 を実行すると、ここにバジェットが表示されます。'],
@@ -1144,12 +1144,12 @@ function renderEvidence(data) {
     const rs = ev.regret_summary;
     regBox.hidden = false;
     regBox.replaceChildren();
-    const fmtUsd = c => (c >= 0 ? '+$' : '-$') + (Math.abs(c) / 100).toFixed(2);
+    const fmtPts = c => (c >= 0 ? '+' : '-') + (Math.abs(c) / 100).toFixed(2) + ' pts';
     const head = make('div', null, 'ev-regret-head');
     head.append(
       make('strong', 'Bayesian Regret 判定: ' + rs.recommended_transition),
       make('code', '残余リスク ' + (rs.joint_defect_risk_ppm / 10000).toFixed(1) + '%'),
-      make('code', '現在停止損失 $' + (rs.stop_loss_cents / 100).toFixed(0)),
+      make('code', '現在停止損失指数 ' + (rs.stop_loss_cents / 100).toFixed(0) + ' pts'),
       make('code', '主因: ' + (rs.dominant_uncertainty || '—'))
     );
     regBox.append(head);
@@ -1160,7 +1160,7 @@ function renderEvidence(data) {
       ['Meso ΔR', rs.meso_net_cents],
       ['Macro/ECO ΔR', rs.macro_net_cents],
     ]) {
-      bars.append(make('span', lbl + ' ' + fmtUsd(val), 'ev-loop-chip' + (val > 0 ? ' pos' : '')));
+      bars.append(make('span', lbl + ' ' + fmtPts(val), 'ev-loop-chip' + (val > 0 ? ' pos' : '')));
     }
     regBox.append(bars);
     if (rs.rationale) regBox.append(make('div', rs.rationale, 'ev-sub'));
