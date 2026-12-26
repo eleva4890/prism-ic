@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -8,7 +8,13 @@ import { tmpdir } from 'node:os';
 
 // Stub Worker host before importing workflow modules (mirrors host.mjs).
 await import('./worker-fixture.mjs');
-const { prismPreHg1Ralplan } = await import('../functions/prismPreHg1.ts');
+const { prismPreHg1Ralplan: workflow } = await import('../functions/prismPreHg1.ts');
+// Without cache_dir the owner baseline lives in a /tmp file shared by every test file that runs in this directory.
+const cacheRoot = mkdtempSync(join(tmpdir(), 'prism-prehg1-cache-'));
+after(() => rmSync(cacheRoot, { recursive: true, force: true }));
+const prismPreHg1Ralplan = {
+  run: (args, ctx) => workflow.run({ cache_dir: mkdtempSync(join(cacheRoot, 'run-')), ...args }, ctx),
+};
 const { cliEnvironment } = await import('../functions/cli.ts');
 const { prismGuardHooks } = await import('../hooks/prismGuardHooks.ts');
 
