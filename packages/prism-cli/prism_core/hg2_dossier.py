@@ -8,6 +8,9 @@ import re
 from . import assurance, compute_budget, decision
 from .analysis import text, vendor
 from .canonical import digest, fields, hex_digest
+from .work_contract import resolve_top_integration_node
+
+_FAIL_TEXT_RE = re.compile(r'\b(?:FAIL|FAILED|UNVERIFIED|PENDING|STALE|MISSING|ERROR|SKIPPED)\b', re.IGNORECASE)
 
 MANIFEST_SCHEMA = 'prism.hg2-manifest/v1'
 AUDIT_SCHEMA = 'prism.hg2-reviewer-audit/v1'
@@ -165,6 +168,15 @@ def validate_layer0(layer0):
             text(row[key], f'layer0.must_check.{key}')
         if type(row['passed']) is not bool:
             raise ValueError('layer0.must_check.passed must be bool')
+        # RC-02: Reject contradictory self-reported passed=True when measurement or margin declares Fail/Missing/Unverified.
+        if row['passed'] and (
+            _FAIL_TEXT_RE.search(row['worst_measured']) or _FAIL_TEXT_RE.search(row['margin'])
+        ):
+            raise ValueError(
+                f'layer0.must_check {row["contract_id"]}.{row["metric"]} claims passed=True '
+                f'with failing/unverified measurement or margin '
+                f'(worst_measured={row["worst_measured"]!r}, margin={row["margin"]!r})'
+            )
 
     budget = layer0['budget_accounting']
     allowed_bud = {'hard_cap_usd_cents', 'spent_usd_cents', 'max_cpu_minutes', 'spent_cpu_minutes', 'attempts_used', 'max_attempts'}
@@ -531,10 +543,11 @@ def build_chip_layer0_signoff(
     archive_verification_error=None,
     contract=None,
     dag_nodes_def=None,
-    spent_usd_cents=0,
-    spent_cpu_minutes=0,
+    spent_usd_cents=None,
+    spent_cpu_minutes=None,
     spent_tokens=None,
     attempts_used=None,
+    allow_reused_receipts=False,
     fallback_archive_refs=(),
     visuals=(),
 ):
@@ -545,11 +558,38 @@ def build_chip_layer0_signoff(
         raise ValueError('expected prism.hg1-manifest/v1 for hg1_manifest')
     _check_id(candidate_id, 'candidate_id')
     text(official_ci_run_id, 'official_ci_run_id')
-    usage_verified = (spent_usd_cents is not None) and (spent_cpu_minutes is not None)
-    eff_spent_usd = 0 if spent_usd_cents is None else _nonneg_int(spent_usd_cents, 'spent_usd_cents')
-    eff_spent_cpu = 0 if spent_cpu_minutes is None else _nonneg_int(spent_cpu_minutes, 'spent_cpu_minutes')
-    if spent_tokens is not None:
-        _nonneg_int(spent_tokens, 'spent_tokens')
+
+    # RA-01 / RB-05 / RC-03: Never default missing usage to verified zero! Inherit monotonically
+    # from dag_report.compute_budget_status when present, else fail closed with usage_verified=False.
+    dag_cbs = dag_report.get('compute_budget_status') if isinstance(dag_report.get('compute_budget_status'), dict) else None
+    raw_dag_usage = dag_cbs.get('usage') if isinstance(dag_cbs, dict) else None
+    dag_usage: dict = raw_dag_usage if isinstance(raw_dag_usage, dict) else {}
+    dag_usage_ok = isinstance(dag_cbs, dict) and dag_cbs.get('usage_verified') is not False
+
+    def _opt_nonneg(val, label):
+        return None if val is None else _nonneg_int(val, label)
+
+    caller_usd = _opt_nonneg(spent_usd_cents, 'spent_usd_cents')
+    caller_cpu = _opt_nonneg(spent_cpu_minutes, 'spent_cpu_minutes')
+    caller_tok = _opt_nonneg(spent_tokens, 'spent_tokens')
+    dag_usd = _opt_nonneg(dag_usage.get('spent_usd_cents'), 'dag_report.compute_budget_status.usage.spent_usd_cents') if dag_usage_ok else None
+    dag_cpu = _opt_nonneg(dag_usage.get('spent_cpu_minutes'), 'dag_report.compute_budget_status.usage.spent_cpu_minutes') if dag_usage_ok else None
+    dag_tok = _opt_nonneg(dag_usage.get('spent_tokens'), 'dag_report.compute_budget_status.usage.spent_tokens') if dag_usage_ok else None
+    dag_att = _opt_nonneg(dag_usage.get('attempts_used'), 'dag_report.compute_budget_status.usage.attempts_used') if dag_usage_ok else None
+
+    usd_vals = [v for v in (caller_usd, dag_usd) if v is not None]
+    cpu_vals = [v for v in (caller_cpu, dag_cpu) if v is not None]
+    tok_vals = [v for v in (caller_tok, dag_tok) if v is not None]
+    # RC-03 / RA-01: Caller (CLI args or verified budget_ledger) MUST explicitly supply both USD and CPU
+    # usage; dag_report.compute_budget_status only supplies monotonic lower bounds and stop flags.
+    usage_verified = (
+        caller_usd is not None
+        and caller_cpu is not None
+        and not (isinstance(dag_cbs, dict) and dag_cbs.get('usage_verified') is False)
+    )
+    eff_spent_usd = max(usd_vals) if usd_vals else 0
+    eff_spent_cpu = max(cpu_vals) if cpu_vals else 0
+    eff_spent_tok = max(tok_vals) if tok_vals else None
 
     frozen_commit = str(dag_report.get('frozen_commit') or '')
     cand_commit = str(dag_report.get('candidate_commit') or '')
@@ -574,6 +614,26 @@ def build_chip_layer0_signoff(
 
     if not hg1_freeze_intact:
         hard_blockers.append('HG1 Freeze was not cryptographically verified during oracle-dag execution')
+
+    # RC-04 (Decision B1): Official HG2 signoff blocks reused unsigned receipts unless explicitly allowed.
+    reused_nodes = sorted(
+        {str(w) for w in (dag_report.get('reused_works') or []) if w}
+        | {str(w) for w, r in work_results.items() if isinstance(r, dict) and r.get('reused')}
+        | {str(i) for i, r in integ_results.items() if isinstance(r, dict) and r.get('reused')}
+    )
+    if reused_nodes and not allow_reused_receipts:
+        hard_blockers.append(
+            f'unverified_reused_receipts: official HG2 Layer-0 requires fresh execution without --receipts-in (reused={reused_nodes})'
+        )
+
+    # RA-01 / RB-05: Carry forward budget hard-stop / violations recorded on dag_report.
+    if (
+        (isinstance(dag_cbs, dict) and (dag_cbs.get('hard_stop') or dag_cbs.get('status') in ('STOP', 'UNVERIFIED')))
+        or bool(dag_report.get('budget_stopped_works'))
+    ):
+        cbs_viol = [str(v) for v in ((dag_cbs or {}).get('violations') or []) if str(v)]
+        detail = '; '.join(cbs_viol) if cbs_viol else str((dag_cbs or {}).get('status') or 'budget_stopped')
+        hard_blockers.append(f'compute_budget_exceeded:budget_stopped ({detail})')
 
     for wid in sorted(plan['atomic_gates']):
         gate_cfg = plan['atomic_gates'][wid]
@@ -658,6 +718,9 @@ def build_chip_layer0_signoff(
         })
         if b_node.get('verdict') == 'Fail':
             hard_blockers.append(f'A_budget_check failed: {", ".join(b_reasons) or "budget_over"}')
+    elif dag_nodes_def and any(dn.kind == 'Check' or dn.id == 'A_budget_check' for dn in dag_nodes_def):
+        # RA-06: Do not silently drop chip-wide budget conservation when Check is declared in frozen DAG.
+        hard_blockers.append('missing_budget_check_node: A_budget_check declared in frozen DAG is missing from dag_report')
 
     ig_cfg = plan.get('integration_gate') if isinstance(plan.get('integration_gate'), dict) else None
     for iid in list((plan.get('dag') or {}).get('integration_nodes') or []):
@@ -710,12 +773,7 @@ def build_chip_layer0_signoff(
             })
 
     all_work_ids = sorted(plan['atomic_gates'].keys())
-    integ_nodes_declared = list((plan.get('dag') or {}).get('integration_nodes') or [])
-    top_integ_node = (
-        str(ig_cfg.get('node'))
-        if isinstance(ig_cfg, dict) and ig_cfg.get('node')
-        else (integ_nodes_declared[-1] if integ_nodes_declared else '')
-    )
+    top_integ_node = resolve_top_integration_node(plan, require_unambiguous=True) or ''
     # R3: A declared top Integration is the only source of tapeout artifacts. Block-level files never stand in for it.
     # Without one, a single Work is the chip, and several Works may offer only chip-level keys that agree.
     chip_nodes = [('integration', top_integ_node)] if top_integ_node else [('work', wid) for wid in all_work_ids]
@@ -829,11 +887,8 @@ def build_chip_layer0_signoff(
     }
 
     cb = plan['compute_budget']
-    eff_attempts = int(
-        attempts_used
-        if attempts_used is not None
-        else len(dag_report.get('executed_works') or [])
-    )
+    att_vals = [v for v in (attempts_used, dag_att) if v is not None]
+    eff_attempts = max(att_vals) if att_vals else len(dag_report.get('executed_works') or [])
     max_attempts = max(1, sum(int(t['max_attempts']) for t in plan['subagent_tasks'].values()))
 
     budget_accounting = {
@@ -843,8 +898,8 @@ def build_chip_layer0_signoff(
         'spent_cpu_minutes': eff_spent_cpu,
         'attempts_used': eff_attempts,
         'max_attempts': max_attempts,
-        **({'usage_verified': False} if not usage_verified else {}),
-        **({'max_tokens': int(cb['max_tokens']), 'spent_tokens': int(spent_tokens)} if spent_tokens is not None and 'max_tokens' in cb else {}),
+        'usage_verified': bool(usage_verified),
+        **({'max_tokens': int(cb['max_tokens']), 'spent_tokens': int(eff_spent_tok)} if eff_spent_tok is not None and 'max_tokens' in cb else {}),
     }
     # P1-05: Enforce frozen compute budget hard caps!
     hard_blockers.extend(evaluate_compute_budget_compliance(budget_accounting))

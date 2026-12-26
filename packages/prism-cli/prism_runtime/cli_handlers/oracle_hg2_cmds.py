@@ -50,6 +50,7 @@ def _oracle_work(args: Any) -> int:
         freeze_attestation=args.freeze_attestation,
         expected_oracle_sha256=args.oracle_sha256,
         trial_ledger=args.trial_ledger,
+        budget_ledger=args.budget_ledger,
         artifacts_out=args.artifacts_out,
         timeout=args.timeout,
         patch=patch_doc,
@@ -59,6 +60,9 @@ def _oracle_work(args: Any) -> int:
         print(canonical(payload).decode('utf-8'))
     else:
         print(f'ORACLE WORK · {args.work}: {report["gate"]["result"]} · margins={report["gate"]["margins"]}')
+    cbs = report.get('compute_budget_status') or {}
+    if bool(cbs.get('hard_stop')) or cbs.get('status') in ('STOP', 'UNVERIFIED'):
+        return 2
     return 0 if report['gate']['result'] == 'Pass' else 1
 
 
@@ -97,6 +101,7 @@ def _oracle_dag(args: Any) -> int:
         receipts_in=args.receipts_in,
         receipts_out=args.receipts_out,
         trial_ledger=args.trial_ledger,
+        budget_ledger=args.budget_ledger,
         artifacts_out=args.artifacts_out,
         meso_propose=not args.no_meso,
         max_workers=args.workers,
@@ -114,24 +119,11 @@ def _oracle_dag(args: Any) -> int:
         )
     if args.status_only:
         return 0
-    b_verdict = (report['dag_status']['nodes'].get('A_budget_check') or {}).get('verdict')
-    integ_failed = any(
-        (res.get('gate') or {}).get('result') != 'Pass'
-        for res in (report.get('integration_results') or {}).values()
-    )
-    cbs = report.get('compute_budget_status') or {}
-    budget_stopped = (
-        bool(report.get('budget_stopped_works'))
-        or bool(cbs.get('hard_stop'))
-        or cbs.get('status') in ('STOP', 'UNVERIFIED')
-    )
-    incomplete_works = any(
-        isinstance(info, dict) and info.get('kind') == 'Work' and info.get('status') != 'Valid'
-        for info in ((report.get('dag_status') or {}).get('nodes') or {}).values()
-    )
-    if budget_stopped:
+    from prism_core.chip_dag import evaluate_dag_completion
+    comp = evaluate_dag_completion(report)
+    if comp['compute_budget_stopped']:
         return 2
-    return 0 if (not report['failed_works'] and b_verdict != 'Fail' and not integ_failed and not incomplete_works) else 1
+    return 0 if comp['passed'] else 1
 
 
 def _decision(args: Any) -> Any:
@@ -174,9 +166,11 @@ def _hg2_layer0(args: Any) -> int:
         ci_run_id=args.ci_run_id,
         artifacts_dir=args.artifacts_dir,
         trial_ledger=args.trial_ledger,
+        budget_ledger=args.budget_ledger,
         spent_usd_cents=args.spent_usd_cents,
         spent_cpu_minutes=args.spent_cpu_minutes,
         spent_tokens=args.spent_tokens,
+        allow_reused_receipts=bool(args.allow_reused_receipts),
         output_path=args.output,
     )
     if args.json:
@@ -191,19 +185,24 @@ def _hg2_layer0(args: Any) -> int:
 
 def _hg2_decision(args: Any) -> Any:
     from .. import hg2_chip
+    dag_kw = {
+        'dag_report_path': args.dag_report,
+        'hg1_manifest_path': args.hg1_manifest,
+        'allow_reused_receipts': bool(args.allow_reused_receipts),
+    }
     if args.inspect:
         return hg2_chip.inspect_hg2(
             args.root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha,
             layer0_path=args.layer0, audit_path=args.audit,
             models_path=args.models, hg2_manifest_path=args.hg2_manifest,
-            hg1_commit=args.hg1_commit, artifacts_dir=args.artifacts_dir,
+            hg1_commit=args.hg1_commit, artifacts_dir=args.artifacts_dir, **dag_kw,
         )
     if args.verify_preship:
         return hg2_chip.verify_preship(
             args.root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha,
             layer0_path=args.layer0, audit_path=args.audit,
             models_path=args.models, hg2_manifest_path=args.hg2_manifest,
-            hg1_commit=args.hg1_commit, artifacts_dir=args.artifacts_dir,
+            hg1_commit=args.hg1_commit, artifacts_dir=args.artifacts_dir, **dag_kw,
         )
     if args.prepare_challenge:
         if not args.confirm_subject:
@@ -218,7 +217,7 @@ def _hg2_decision(args: Any) -> Any:
             override_reason=args.override_reason or '',
             pivot_counterexample=bool(args.pivot_counterexample),
             hg1_commit=args.hg1_commit, artifacts_dir=args.artifacts_dir,
-            ttl_sec=args.ttl_sec,
+            ttl_sec=args.ttl_sec, **dag_kw,
         )
     if not args.confirm_subject:
         raise ValueError('--decision requires --confirm-subject <subject_sha256>')
@@ -233,7 +232,7 @@ def _hg2_decision(args: Any) -> Any:
         pivot_counterexample=bool(args.pivot_counterexample),
         hg1_commit=args.hg1_commit, artifacts_dir=args.artifacts_dir,
         webauthn_assertion_path=args.webauthn_assertion,
-        challenge_sha256=args.challenge_sha256,
+        challenge_sha256=args.challenge_sha256, **dag_kw,
     )
 
 
@@ -261,7 +260,16 @@ def _hg2_dossier(args: Any) -> int:
     trials = None
     if args.trial_ledger is not None:
         records = load_trial_ledger(args.trial_ledger)
-        trials = project_trials_for_graph(records, current_candidate_id=manifest['candidate_id'])
+        wt_ref = str(layer0.get('worktree_ref') or '').strip()
+        wt_tail = wt_ref.rsplit('@', 1)[-1].strip() if '@' in wt_ref else wt_ref
+        cur_commit = wt_tail if len(wt_tail) == 40 and all(c in '0123456789abcdef' for c in wt_tail) else ''
+        l0_epoch = int((layer0.get('parent_hg1') or {}).get('epoch', 1))
+        trials = project_trials_for_graph(
+            records,
+            current_candidate_id=manifest['candidate_id'],
+            current_candidate_commit=cur_commit,
+            epoch=l0_epoch,
+        )
     ssot = evaluate_signoff_ssot(manifest, audit, trials=trials, bayesian_priors=priors)
     if not ssot['tapeout_allowed'] and manifest['escalation_state'] in ('READY_FOR_HUMAN', 'READY_WITH_WAIVERS'):
         manifest = {
@@ -432,6 +440,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     )
     o_work.add_argument('--oracle-sha256', help='expected HG1-frozen verify/ tree SHA-256')
     o_work.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path outside chip repo')
+    o_work.add_argument('--budget-ledger', type=Path, help='external compute budget accounting JSON path outside chip repo')
     o_work.add_argument(
         '--artifacts-out',
         type=Path,
@@ -465,6 +474,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     o_dag.add_argument('--receipts-in', type=Path, help='external Work receipts JSON for Merkle Early Cutoff')
     o_dag.add_argument('--receipts-out', type=Path, help='external output path for updated Work receipts JSON')
     o_dag.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path outside chip repo')
+    o_dag.add_argument('--budget-ledger', type=Path, help='external compute budget accounting JSON path outside chip repo')
     o_dag.add_argument(
         '--artifacts-out',
         type=Path,
@@ -496,9 +506,11 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_l0.add_argument('--ci-run-id', help='CI run identifier (defaults to oracle-dag-<commit[:12]>)')
     h2_l0.add_argument('--artifacts-dir', type=Path, help='optional external --artifacts-out dir to re-hash and bind')
     h2_l0.add_argument('--trial-ledger', type=Path, help='optional external JSONL Trial Ledger for attempt count')
-    h2_l0.add_argument('--spent-usd-cents', type=int, default=0)
-    h2_l0.add_argument('--spent-cpu-minutes', type=int, default=0)
+    h2_l0.add_argument('--budget-ledger', type=Path, help='optional external compute budget accounting JSON path')
+    h2_l0.add_argument('--spent-usd-cents', type=int, default=None)
+    h2_l0.add_argument('--spent-cpu-minutes', type=int, default=None)
     h2_l0.add_argument('--spent-tokens', type=int, default=None, help='optional LLM token usage checked against plan.compute_budget.max_tokens')
+    h2_l0.add_argument('--allow-reused-receipts', action='store_true', help='diagnostic-only: allow reused unsigned receipts in Layer-0 signoff')
     h2_l0.add_argument('--output', type=Path, help='optional external output path for Layer-0 JSON')
     h2_l0.add_argument('--json', action='store_true')
     h2_l0.set_defaults(handler=_hg2_layer0)
@@ -530,6 +542,9 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_dec.add_argument('--hg2-manifest', type=Path, required=True, help='external hg2_manifest.json from hg2-dossier')
     h2_dec.add_argument('--hg1-commit', help='optional HG1-frozen Git commit SHA (defaults to active freeze)')
     h2_dec.add_argument('--artifacts-dir', type=Path, help='optional external --artifacts-out dir to re-hash on disk')
+    h2_dec.add_argument('--dag-report', type=Path, help='optional oracle-dag JSON to deterministically rebuild and cross-verify layer0.json')
+    h2_dec.add_argument('--hg1-manifest', type=Path, help='HG1 manifest JSON paired with --dag-report')
+    h2_dec.add_argument('--allow-reused-receipts', action='store_true', help='diagnostic-only: permit reused receipts when cross-verifying --dag-report')
     h2_dec.add_argument('--confirm-subject', help='expected HG2 subject_sha256 (required with --decision)')
     h2_dec.add_argument('--accept-waiver', action='append', help='waiver ID explicitly accepted by human (repeatable)')
     h2_dec.add_argument('--override-reviewer-block', action='store_true', help='override Layer-1 Reviewer P0 block when Layer-0 passed')

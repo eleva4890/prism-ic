@@ -164,16 +164,17 @@ def project_trials_for_graph(
     *,
     current_candidate_id: str = '',
     current_candidate_commit: str = '',
+    epoch: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Convert verified TrialRecords into Evidence Graph ``trials`` input entries."""
+    """Convert verified TrialRecords into Evidence Graph ``trials`` input entries, enforcing epoch & commit binding (RC-07)."""
     out: list[dict[str, Any]] = []
     for rec in records:
-        is_cur = bool(
-            (current_candidate_id and rec['trial_id'] == current_candidate_id)
-            or (current_candidate_commit and rec['candidate_commit'] == current_candidate_commit)
-        )
+        if epoch is not None and int(rec['epoch']) != int(epoch):
+            continue
+        is_cur = bool(current_candidate_commit) and rec['candidate_commit'] == current_candidate_commit
         out.append({
             'trial_id': rec['trial_id'],
+            'epoch': int(rec['epoch']),
             'work': rec['work'],
             'result': rec['result'],
             'dut_sha256': rec['dut_sha256'],

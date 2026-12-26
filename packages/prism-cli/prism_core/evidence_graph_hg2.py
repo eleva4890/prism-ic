@@ -89,7 +89,7 @@ def add_layer0_risks(g: GraphBuilder, l0: dict[str, Any]) -> None:
     """Layer-0 CI structural gates: freeze integrity, per-node signoff stages and Must limits."""
     if not l0:
         return
-    if not l0.get('hg1_freeze_intact', True):
+    if l0.get('hg1_freeze_intact') is not True:
         g.add_node(
             'RSK:l0:freeze', 'Risk', 'mechanical', 'Top', 'Open',
             'HG1 凍結契約またはテストベンチの改ざん・ハッシュ不一致を検出',
@@ -214,14 +214,15 @@ def _final_top_rejection(
         return f'{tid} は宣言された最終トップ統合ノード {explicit_top_id} ではありません'
     if not explicit_top_id and _PARTIAL_RE.search(tid):
         return f'{tid} は部分統合ノードであり最終トップ統合を代替できません'
-    # An empty coverage list is a known result (zero Works covered), not absent information.
-    # The declared top must prove coverage: with no record at all it covers nothing.
+    # RB-01: Never treat absent coverage metadata as full coverage when top integration is required.
     known_coverage: list[list[str]] = []
     covered_raw = tn.get('covered_works')
     if isinstance(covered_raw, list):
         known_coverage.append([str(x) for x in covered_raw if str(x)])
-    if explicit_top_id and (not known_coverage or policy_coverage is not None):
-        known_coverage.append(policy_coverage or [])
+    if policy_coverage is not None:
+        known_coverage.append(policy_coverage)
+    if not known_coverage:
+        return f'{tid} に依存被覆証跡（covered_works / integration_policy）がありません'
     for covered in known_coverage:
         missing_cov = sorted(set(eff_req_works) - set(covered))
         if missing_cov:

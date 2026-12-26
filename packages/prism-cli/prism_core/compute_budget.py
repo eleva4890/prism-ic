@@ -287,9 +287,16 @@ def evaluate_compute_budget_compliance(budget_accounting: dict[str, Any]) -> lis
         if req_key not in budget_accounting:
             raise ValueError(f'missing required compute budget field: budget.{req_key}')
 
-    usage_verified = budget_accounting.get('usage_verified', True)
-    if type(usage_verified) is not bool:
-        raise ValueError('expected bool for budget.usage_verified')
+    # RA-02: Never default missing usage_verified to True, and never drop max_tokens when spent_tokens is missing.
+    # Always validate all numeric/optional field types BEFORE returning violations so malformed types raise ValueError.
+    leading_violations: list[str] = []
+    if 'usage_verified' not in budget_accounting:
+        usage_verified = True  # Avoid duplicating unverified text; prepend explicit missing message below.
+        leading_violations.append('compute_budget_unverified: budget.usage_verified is missing')
+    else:
+        usage_verified = budget_accounting['usage_verified']
+        if type(usage_verified) is not bool:
+            raise ValueError('expected bool for budget.usage_verified')
 
     policy: dict[str, Any] = {
         'hard_cap_usd_cents': budget_accounting['hard_cap_usd_cents'],
@@ -298,8 +305,11 @@ def evaluate_compute_budget_compliance(budget_accounting: dict[str, Any]) -> lis
     }
     if 'billing_mode' in budget_accounting:
         policy['billing_mode'] = budget_accounting['billing_mode']
+    extra_violations: list[str] = []
     if 'max_tokens' in budget_accounting:
         policy['max_tokens'] = require_pos_int(budget_accounting['max_tokens'], 'budget.max_tokens')
+        if 'spent_tokens' not in budget_accounting:
+            extra_violations.append('compute_budget_unverified: budget.spent_tokens missing while max_tokens is set')
     spent_tokens_val: int | None = None
     if 'spent_tokens' in budget_accounting:
         spent_tokens_val = require_nonneg_int(budget_accounting['spent_tokens'], 'budget.spent_tokens')
@@ -314,7 +324,7 @@ def evaluate_compute_budget_compliance(budget_accounting: dict[str, Any]) -> lis
         enforce_stop_pct=False,
         label_prefix='budget',
     )
-    return list(res['violations'])
+    return [*leading_violations, *list(res['violations']), *extra_violations]
 
 
 def build_accounting_document(

@@ -25,6 +25,7 @@ from . import approval, personal, release, webauthn
 from .documents import load_json, parse_dag, parse_json, parse_quantities, safe_path
 from .git_snapshot import Revision, require_external
 from .oracle_runner import ARTIFACT_MANIFEST_SCHEMA
+from .oracle_sandbox import _load_budget_accounting, _resolve_budget_paths
 from .review_sheet import evaluate_signoff_ssot
 from .trial_ledger import load_trial_ledger
 
@@ -150,9 +151,11 @@ def build_layer0_from_dag(
     ci_run_id: str | None = None,
     artifacts_dir: Path | None = None,
     trial_ledger: Path | None = None,
-    spent_usd_cents: int | None = 0,
-    spent_cpu_minutes: int | None = 0,
+    budget_ledger: Path | None = None,
+    spent_usd_cents: int | None = None,
+    spent_cpu_minutes: int | None = None,
     spent_tokens: int | None = None,
+    allow_reused_receipts: bool = False,
     output_path: Path | None = None,
 ) -> dict[str, Any]:
     """Runtime entry for `prism hg2-layer0` converting `oracle-dag` JSON into validated Layer-0 JSON (F-19/P0-01/P0-02/P1-05)."""
@@ -210,11 +213,29 @@ def build_layer0_from_dag(
         )
 
     eff_attempts: int | None = None
+    eff_usd = spent_usd_cents
+    eff_cpu = spent_cpu_minutes
+    eff_tok = spent_tokens
     if trial_ledger is not None:
         require_external(root_path, trial_ledger)
         if trial_ledger.exists():
             recs = [r for r in load_trial_ledger(trial_ledger, chip_root=root_path) if r['epoch'] == plan['epoch']]
             eff_attempts = len(recs)
+    # RB-05: Inherit monotonic cumulative CPU/USD/tokens/attempts from budget_ledger or trial_ledger sidecar.
+    if budget_ledger is not None or trial_ledger is not None:
+        read_paths, _, _ = _resolve_budget_paths(
+            root_path, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
+        )
+        if any(p.exists() for p in read_paths):
+            b_state, _ = _load_budget_accounting(
+                root_path, read_paths, epoch=int(plan['epoch']), trial_ledger=trial_ledger,
+            )
+            acc_cpu_min = (int(b_state['spent_cpu_ms']) + 59_999) // 60_000 if int(b_state['spent_cpu_ms']) > 0 else 0
+            eff_cpu = max(eff_cpu, acc_cpu_min) if eff_cpu is not None else acc_cpu_min
+            eff_usd = max(eff_usd, int(b_state['spent_usd_cents'])) if eff_usd is not None else int(b_state['spent_usd_cents'])
+            if int(b_state['spent_tokens']) > 0:
+                eff_tok = max(eff_tok, int(b_state['spent_tokens'])) if eff_tok is not None else int(b_state['spent_tokens'])
+            eff_attempts = max(eff_attempts or 0, int(b_state['attempts_used']))
 
     eff_cand_id = candidate_id or f'cand-{cand_commit[:12]}'
     eff_run_id = ci_run_id or f'oracle-dag-{cand_commit[:12]}'
@@ -230,10 +251,11 @@ def build_layer0_from_dag(
         archive_verification_error=archive_err,
         contract=contract,
         dag_nodes_def=nodes,
-        spent_usd_cents=spent_usd_cents,
-        spent_cpu_minutes=spent_cpu_minutes,
-        spent_tokens=spent_tokens,
+        spent_usd_cents=eff_usd,
+        spent_cpu_minutes=eff_cpu,
+        spent_tokens=eff_tok,
         attempts_used=eff_attempts,
+        allow_reused_receipts=allow_reused_receipts,
     )
     if output_path is not None:
         require_external(root_path, output_path)
@@ -320,12 +342,35 @@ def _rebuild_and_bind(
     hg2_manifest_path: Path,
     hg1_commit: str | None = None,
     artifacts_dir: Path | None = None,
+    dag_report_path: Path | None = None,
+    hg1_manifest_path: Path | None = None,
+    allow_reused_receipts: bool = False,
 ) -> dict[str, Any]:
     release.verify_local(root, engine_root, engine_sha, ci_sha)
     for p in (layer0_path, audit_path, models_path, hg2_manifest_path):
         require_external(root, p)
 
     layer0 = load_json(layer0_path)
+    # RC-02 / CLUE-08 (Decision B1): When --dag-report is supplied, deterministically rebuild Layer 0
+    # from the frozen commit, DAG report, and archived artifacts and require exact equality.
+    if dag_report_path is not None:
+        if hg1_manifest_path is None:
+            raise ValueError('--dag-report requires --hg1-manifest for deterministic Layer-0 verification')
+        raw_bud_in = layer0.get('budget_accounting') if isinstance(layer0, dict) else None
+        bud_in: dict[str, Any] = raw_bud_in if isinstance(raw_bud_in, dict) else {}
+        rebuilt_l0 = build_layer0_from_dag(
+            root, dag_report_path, hg1_manifest_path,
+            revision=hg1_commit,
+            candidate_id=str(layer0.get('candidate_id') or '') or None,
+            ci_run_id=str(layer0.get('official_ci_run_id') or '') or None,
+            artifacts_dir=artifacts_dir,
+            spent_usd_cents=bud_in.get('spent_usd_cents') if bud_in.get('usage_verified') is True else None,
+            spent_cpu_minutes=bud_in.get('spent_cpu_minutes') if bud_in.get('usage_verified') is True else None,
+            spent_tokens=bud_in.get('spent_tokens'),
+            allow_reused_receipts=allow_reused_receipts,
+        )['layer0']
+        if canonical(rebuilt_l0) != canonical(layer0):
+            raise ValueError('layer0.json does not match deterministic rebuild from dag_report + hg1_manifest + artifacts')
     audit = load_json(audit_path)
     models_doc = load_json(models_path)
     models = models_doc['models'] if isinstance(models_doc, dict) and 'models' in models_doc else models_doc
@@ -466,6 +511,9 @@ def inspect_hg2(
     hg2_manifest_path: Path,
     hg1_commit: str | None = None,
     artifacts_dir: Path | None = None,
+    dag_report_path: Path | None = None,
+    hg1_manifest_path: Path | None = None,
+    allow_reused_receipts: bool = False,
 ) -> dict[str, Any]:
     """Read-only chip/v1 HG2 preflight verifying freeze, manifest rebuild, artifacts, and decision matrix (F-24)."""
     _operator()
@@ -477,6 +525,8 @@ def inspect_hg2(
             layer0_path=layer0_path, audit_path=audit_path,
             models_path=models_path, hg2_manifest_path=hg2_manifest_path,
             hg1_commit=hg1_commit, artifacts_dir=artifacts_dir,
+            dag_report_path=dag_report_path, hg1_manifest_path=hg1_manifest_path,
+            allow_reused_receipts=allow_reused_receipts,
         )
         prior_records = _hg2_records(folder, owner)
         amode = hg1.MODES.get(owner['schema'], 'legacy')
@@ -517,6 +567,9 @@ def prepare_strict_challenge(
     pivot_counterexample: bool = False,
     hg1_commit: str | None = None,
     artifacts_dir: Path | None = None,
+    dag_report_path: Path | None = None,
+    hg1_manifest_path: Path | None = None,
+    allow_reused_receipts: bool = False,
     ttl_sec: int = STRICT_HG2_CHALLENGE_DEFAULT_TTL_SEC,
     now_override: int | None = None,
 ) -> dict[str, Any]:
@@ -536,6 +589,8 @@ def prepare_strict_challenge(
             layer0_path=layer0_path, audit_path=audit_path,
             models_path=models_path, hg2_manifest_path=hg2_manifest_path,
             hg1_commit=hg1_commit, artifacts_dir=artifacts_dir,
+            dag_report_path=dag_report_path, hg1_manifest_path=hg1_manifest_path,
+            allow_reused_receipts=allow_reused_receipts,
         )
         if bound['subject_sha256'] != expected_sub:
             raise ValueError('HG2 subject_sha256 mismatch; run --inspect to verify current subject')
@@ -619,6 +674,9 @@ def record(
     pivot_counterexample: bool = False,
     hg1_commit: str | None = None,
     artifacts_dir: Path | None = None,
+    dag_report_path: Path | None = None,
+    hg1_manifest_path: Path | None = None,
+    allow_reused_receipts: bool = False,
     webauthn_assertion_path: Path | None = None,
     challenge_sha256: str | None = None,
     now_override: int | None = None,
@@ -640,6 +698,8 @@ def record(
             layer0_path=layer0_path, audit_path=audit_path,
             models_path=models_path, hg2_manifest_path=hg2_manifest_path,
             hg1_commit=hg1_commit, artifacts_dir=artifacts_dir,
+            dag_report_path=dag_report_path, hg1_manifest_path=hg1_manifest_path,
+            allow_reused_receipts=allow_reused_receipts,
         )
         if bound['subject_sha256'] != expected_sub:
             raise ValueError('HG2 subject_sha256 mismatch; run --inspect to verify current subject')
@@ -688,7 +748,12 @@ def record(
             fields(pending, {'schema', 'challenge_sha256', 'issued_at', 'expires_at', 'ballot'}, 'HG2 pending challenge')
             if pending['schema'] != CHIP_HG2_CHALLENGE_SCHEMA or pending['challenge_sha256'] != want_ch:
                 raise ValueError('corrupted or mismatched Strict HG2 pending challenge')
-            if now > int(pending['expires_at']):
+            p_issued, p_expires = pending['issued_at'], pending['expires_at']
+            if type(p_issued) is not int or type(p_expires) is not int or p_expires <= p_issued:
+                raise ValueError('invalid Strict HG2 pending challenge timestamps')
+            if now + 60 < p_issued:
+                raise ValueError('Strict HG2 pending challenge issued_at is in the future')
+            if now > p_expires:
                 raise ValueError('Strict HG2 challenge has expired; run --prepare-challenge again')
             ballot = pending['ballot']
             if (ballot.get('sequence') != seq or ballot.get('previous') != previous
@@ -769,6 +834,9 @@ def verify_preship(
     hg2_manifest_path: Path,
     hg1_commit: str | None = None,
     artifacts_dir: Path | None = None,
+    dag_report_path: Path | None = None,
+    hg1_manifest_path: Path | None = None,
+    allow_reused_receipts: bool = False,
 ) -> dict[str, Any]:
     """Post-signing pre-ship verification proving freeze, manifest rebuild, artifacts, waivers, and signature (F-24)."""
     _operator()
@@ -781,6 +849,8 @@ def verify_preship(
             layer0_path=layer0_path, audit_path=audit_path,
             models_path=models_path, hg2_manifest_path=hg2_manifest_path,
             hg1_commit=hg1_commit, artifacts_dir=artifacts_dir,
+            dag_report_path=dag_report_path, hg1_manifest_path=hg1_manifest_path,
+            allow_reused_receipts=allow_reused_receipts,
         )
         records = _hg2_records(folder, owner)
         if not records:

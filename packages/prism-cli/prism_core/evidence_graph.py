@@ -63,10 +63,23 @@ def _margin_ppm(measured: float, limit: float, direction: str, unit: str) -> int
     return max(-(2**50), min(2**50, raw))
 
 
+def _extract_commit_sha(ref: Any) -> str:
+    raw = str(ref or '').strip()
+    if '@' in raw:
+        raw = raw.rsplit('@', 1)[-1].strip()
+    return raw if len(raw) == 40 and all(c in '0123456789abcdef' for c in raw) else ''
+
+
 def _add_trials(
-    g: GraphBuilder, trials: list[dict[str, Any]] | None, cand: str, cur_art_id: str,
+    g: GraphBuilder,
+    trials: list[dict[str, Any]] | None,
+    cand: str,
+    cur_art_id: str,
+    *,
+    epoch: int = 1,
+    current_commit: str = '',
 ) -> list[dict[str, Any]]:
-    """Superseded trial lineage (Micro / Meso Loops)."""
+    """Superseded trial lineage (Micro / Meso Loops), strictly binding epoch and candidate_commit (RC-07)."""
     trial_rows: list[dict[str, Any]] = []
     for idx, tr in enumerate(trials or [], 1):
         tid = opt_str(tr.get('trial_id') or f'trial_{idx:03d}', 48)
@@ -78,10 +91,20 @@ def _add_trials(
         t_commit = opt_str(tr.get('candidate_commit'), 40)
         reasons = [opt_str(r, 120) for r in (tr.get('reasons') or []) if opt_str(r, 120)]
         summary = opt_str(tr.get('summary') or (', '.join(reasons) if reasons else f'{t_work} {t_res}'), 220)
-        is_current = (tid == cand) or (bool(tr.get('is_current')))
+        t_epoch = tr.get('epoch')
+        epoch_conflict = (t_epoch is not None and int(t_epoch) != int(epoch))
+        if epoch_conflict:
+            is_current = False
+        elif current_commit:
+            is_current = bool(t_commit) and (t_commit == current_commit)
+        else:
+            is_current = (tid == cand) or (bool(tr.get('is_current')))
         art_status = 'Active' if is_current else 'Superseded'
+        hist_art_nid = f'ART:{tid}'
+        if hist_art_nid == cur_art_id or hist_art_nid in g._seen_ids:
+            hist_art_nid = f'ART:trial:{idx:03d}:{tid}'
         t_art_id = cur_art_id if is_current else g.add_node(
-            f'ART:{tid}', 'Artifact', 'mechanical', t_work, art_status,
+            hist_art_nid, 'Artifact', 'mechanical', t_work, art_status,
             f'Trial {tid} ({t_work}): {t_res}',
             {'trial_id': tid, 'candidate_commit': t_commit, 'dut_sha256': t_dut, 'result': t_res},
         )
@@ -424,14 +447,15 @@ def compile_evidence_graph(
         f'Current candidate {cand} (Epoch {ep})',
         {'candidate_id': cand, 'epoch': ep},
     )
-    # Section order is part of the graph digest.
-    trial_rows = _add_trials(g, trials, cand, cur_art_id)
-    _add_assumptions(g, assumptions, cur_art_id)
-    binding_rows = _add_check_bindings(g, check_bindings, cur_art_id, require_dut_sha256)
-    stale_scopes = _add_dag_state_risks(g, dag_states)
     l0 = layer0_ci or {}
     l1 = layer1_reviewer or {}
     aud = audit or {}
+    cur_commit = _extract_commit_sha(l0.get('worktree_ref'))
+    # Section order is part of the graph digest.
+    trial_rows = _add_trials(g, trials, cand, cur_art_id, epoch=ep, current_commit=cur_commit)
+    _add_assumptions(g, assumptions, cur_art_id)
+    binding_rows = _add_check_bindings(g, check_bindings, cur_art_id, require_dut_sha256)
+    stale_scopes = _add_dag_state_risks(g, dag_states)
     add_layer0_risks(g, l0)
     spec_rows = _add_requirements(g, requirements, stale_scopes)
     cov_rows = _add_coverage(g, coverage)
@@ -444,9 +468,10 @@ def compile_evidence_graph(
     bud_dict = signoff_budget_state(l0, attempt_budget)
     hard_blk_cnt = g.count_risks('HARD_BLOCKER')
     pnd_chk_cnt = g.count_risks('PENDING_CHECK')
-    rev_verdict = opt_str(l1.get('verdict') or aud.get('verdict') or 'PASS_TO_HUMAN', 32)
-    all_can_tp = bool(l0.get('all_can_tapeout', True)) if l0 else True
-    frz_intact = bool(l0.get('hg1_freeze_intact', True)) if l0 else True
+    # RA-05: Empty/missing Layer-0 or audit must fail closed (never default to True / PASS_TO_HUMAN).
+    rev_verdict = opt_str(l1.get('verdict') or aud.get('verdict') or 'BLOCK', 32)
+    all_can_tp = bool(l0.get('all_can_tapeout') is True)
+    frz_intact = bool(l0.get('hg1_freeze_intact') is True)
     tapeout_clear = (
         hard_blk_cnt == 0
         and pnd_chk_cnt == 0
