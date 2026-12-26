@@ -1,4 +1,5 @@
 """Personal HG1. Verify original Pi records, live CI and a signed decision before manual merge."""
+import fcntl
 import os
 from pathlib import Path
 import pwd
@@ -32,9 +33,14 @@ FREEZE_ATTESTATION_DEFAULT_TTL_SEC = 7 * 86_400
 FREEZE_ATTESTATION_MAX_TTL_SEC = 30 * 86_400
 
 
-def strict_freeze_attestation_challenge(owner_public: dict, payload_sha256: str) -> bytes:
-    """Return 32-byte domain-separated WebAuthn challenge binding a Strict HG1 Freeze Attestation payload (RC-01)."""
+def strict_freeze_attestation_challenge(
+    owner_public: dict,
+    payload_sha256: str,
+    decision_bundle_sha256: str,
+) -> bytes:
+    """Return 32-byte domain-separated WebAuthn challenge binding Strict HG1 payload + decision_bundle (RC-01/RC2-02)."""
     hex_digest(payload_sha256, 'payload_sha256')
+    hex_digest(decision_bundle_sha256, 'decision_bundle_sha256')
     fp = str((owner_public or {}).get('fingerprint') or '')
     if not fp:
         raise ValueError('missing owner_public.fingerprint for strict freeze attestation challenge')
@@ -42,6 +48,7 @@ def strict_freeze_attestation_challenge(owner_public: dict, payload_sha256: str)
         'schema': 'prism.strict-freeze-attestation-challenge/v1',
         'owner_fingerprint': fp,
         'payload_sha256': payload_sha256,
+        'decision_bundle_sha256': decision_bundle_sha256,
     }))
 
 
@@ -208,33 +215,51 @@ def _track_attestation_path(folder: Path, out_path: Path) -> None:
 
 
 def _merge_revocation_list(path: Path, *, mode: int, payloads: set[str], decisions: set[str], subjects: set[str]) -> None:
-    existing_p: set[str] = set()
-    existing_d: set[str] = set()
-    existing_s: set[str] = set()
-    if path.is_file() and not path.is_symlink():
-        try:
-            cur = load_json(path)
-            if isinstance(cur, dict) and cur.get('schema') == FREEZE_REVOCATION_LIST_SCHEMA:
-                existing_p.update(str(x) for x in (cur.get('revoked_payload_sha256s') or []) if isinstance(x, str))
-                existing_d.update(str(x) for x in (cur.get('revoked_decision_sha256s') or []) if isinstance(x, str))
-                existing_s.update(str(x) for x in (cur.get('revoked_subject_sha256s') or []) if isinstance(x, str))
-        except (OSError, ValueError):
-            pass
-    doc = {
-        'schema': FREEZE_REVOCATION_LIST_SCHEMA,
-        'revoked_payload_sha256s': sorted(existing_p | payloads),
-        'revoked_decision_sha256s': sorted(existing_d | decisions),
-        'revoked_subject_sha256s': sorted(existing_s | subjects),
-        'updated_at': int(time()),
-    }
+    """Atomically and fail-closed update a Gate-owned freeze revocation list under an exclusive file lock (RC-08/RB2-03)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f'.{path.name}.tmp.{os.getpid()}')
-    with os.fdopen(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, mode), 'wb') as stream:
-        stream.write(canonical(doc) + b'\n')
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    lock_path = path.with_name(f'.{path.name}.lock')
+    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR, mode), 'r+b') as lock_fd:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+        existing_p: set[str] = set()
+        existing_d: set[str] = set()
+        existing_s: set[str] = set()
+        if path.exists() or path.is_symlink():
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f'untrusted freeze revocation list: {path}')
+            try:
+                cur = load_json(path)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f'corrupt freeze revocation list (refusing to overwrite): {path}') from exc
+            if not isinstance(cur, dict) or cur.get('schema') != FREEZE_REVOCATION_LIST_SCHEMA:
+                raise ValueError(f'corrupt freeze revocation list schema (refusing to overwrite): {path}')
+            for key, dest in (
+                ('revoked_payload_sha256s', existing_p),
+                ('revoked_decision_sha256s', existing_d),
+                ('revoked_subject_sha256s', existing_s),
+            ):
+                vals = cur.get(key)
+                if not isinstance(vals, list) or any(not isinstance(x, str) for x in vals):
+                    raise ValueError(f'corrupt freeze revocation list field {key}: {path}')
+                dest.update(vals)
+        doc = {
+            'schema': FREEZE_REVOCATION_LIST_SCHEMA,
+            'revoked_payload_sha256s': sorted(existing_p | payloads),
+            'revoked_decision_sha256s': sorted(existing_d | decisions),
+            'revoked_subject_sha256s': sorted(existing_s | subjects),
+            'updated_at': int(time()),
+        }
+        tmp = path.with_name(f'.{path.name}.tmp.{os.getpid()}')
+        with os.fdopen(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, mode), 'wb') as stream:
+            stream.write(canonical(doc) + b'\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+
+
+def ensure_revocation_list(path: Path, *, mode: int = 0o644) -> None:
+    """Create or validate a Gate-owned freeze revocation list without erasing existing revocations (RC-08)."""
+    _merge_revocation_list(path, mode=mode, payloads=set(), decisions=set(), subjects=set())
 
 
 def _check_revocation_file(
@@ -245,8 +270,11 @@ def _check_revocation_file(
     subject_sha: str,
     caller_name: str,
     require_public_perms: bool,
+    require_exists: bool = False,
 ) -> None:
-    if not rev_path.exists():
+    if not rev_path.exists() and not rev_path.is_symlink():
+        if require_exists:
+            raise ValueError(f'missing Gate-owned freeze revocation list: {rev_path}')
         return
     if rev_path.is_symlink() or not rev_path.is_file():
         raise ValueError(f'untrusted freeze revocation list: {rev_path}')
@@ -254,7 +282,11 @@ def _check_revocation_file(
     if require_public_perms:
         if st.st_mode & 0o022:
             raise ValueError('freeze revocation list must not be group- or world-writable')
-        if caller_name == 'prism-worker' and (st.st_uid == os.geteuid() or rev_path.parent.stat().st_uid == os.geteuid()):
+        if caller_name == 'prism-worker' and (
+            st.st_uid == os.geteuid()
+            or rev_path.parent.stat().st_uid == os.geteuid()
+            or (rev_path.parent.stat().st_mode & 0o022) != 0
+        ):
             raise ValueError('prism-worker cannot own the freeze revocation list or its directory')
     raw = load_json(rev_path)
     if not isinstance(raw, dict) or raw.get('schema') != FREEZE_REVOCATION_LIST_SCHEMA:
@@ -268,7 +300,7 @@ def _check_revocation_file(
 
 
 def invalidate_freeze_attestations(folder: Path) -> list[str]:
-    """Mark Gate-exported HG1 freeze attestations and revocation lists as revoked on HG1 revocation (P1-01/RC-08)."""
+    """Mark Gate-exported HG1 freeze attestations and revocation lists as revoked on HG1 revocation (P1-01/RC-08/RB2-03)."""
     revoked_paths: list[str] = []
     all_payloads: set[str] = set()
     all_decisions: set[str] = set()
@@ -298,32 +330,31 @@ def invalidate_freeze_attestations(folder: Path) -> list[str]:
     for p_str in raw_paths:
         p = Path(p_str)
         dir_sets = by_dir.setdefault(p.parent, (set(), set(), set()))
-        if not p.is_file() or p.is_symlink():
+        if not p.exists() and not p.is_symlink():
             continue
-        try:
-            doc = load_json(p)
-            if isinstance(doc, dict) and doc.get('schema') == FREEZE_ATTESTATION_SCHEMA:
-                p_sha = doc.get('payload_sha256')
-                raw_pl = doc.get('payload')
-                pl: dict = raw_pl if isinstance(raw_pl, dict) else {}
-                d_sha = pl.get('decision_sha256')
-                s_sha = pl.get('subject_sha256')
-                if isinstance(p_sha, str):
-                    all_payloads.add(p_sha)
-                    dir_sets[0].add(p_sha)
-                if isinstance(d_sha, str):
-                    all_decisions.add(d_sha)
-                    dir_sets[1].add(d_sha)
-                if isinstance(s_sha, str):
-                    all_subjects.add(s_sha)
-                    dir_sets[2].add(s_sha)
-                doc['revoked'] = True
-                doc['revoked_at'] = int(time())
-                doc['proof'] = {'revoked': True}
-                _write_public_attestation(p, doc)
-                revoked_paths.append(str(p))
-        except (OSError, ValueError):
-            continue
+        if p.is_symlink() or not p.is_file():
+            raise ValueError(f'untrusted tracked freeze attestation path: {p}')
+        doc = load_json(p)
+        if isinstance(doc, dict) and doc.get('schema') == FREEZE_ATTESTATION_SCHEMA:
+            p_sha = doc.get('payload_sha256')
+            raw_pl = doc.get('payload')
+            pl: dict = raw_pl if isinstance(raw_pl, dict) else {}
+            d_sha = pl.get('decision_sha256')
+            s_sha = pl.get('subject_sha256')
+            if isinstance(p_sha, str):
+                all_payloads.add(p_sha)
+                dir_sets[0].add(p_sha)
+            if isinstance(d_sha, str):
+                all_decisions.add(d_sha)
+                dir_sets[1].add(d_sha)
+            if isinstance(s_sha, str):
+                all_subjects.add(s_sha)
+                dir_sets[2].add(s_sha)
+            doc['revoked'] = True
+            doc['revoked_at'] = int(time())
+            doc['proof'] = {'revoked': True}
+            _write_public_attestation(p, doc)
+            revoked_paths.append(str(p))
 
     if all_payloads or all_decisions or all_subjects:
         _merge_revocation_list(
@@ -335,28 +366,22 @@ def invalidate_freeze_attestations(folder: Path) -> list[str]:
         )
         env_rev = os.environ.get('PRISM_FREEZE_REVOCATIONS', '').strip()
         if env_rev:
-            try:
-                _merge_revocation_list(
-                    Path(env_rev),
-                    mode=0o644,
-                    payloads=all_payloads,
-                    decisions=all_decisions,
-                    subjects=all_subjects,
-                )
-            except OSError:
-                pass
+            _merge_revocation_list(
+                Path(env_rev),
+                mode=0o644,
+                payloads=all_payloads,
+                decisions=all_decisions,
+                subjects=all_subjects,
+            )
     for att_dir, (dp, dd, ds) in by_dir.items():
         if dp or dd or ds or all_payloads or all_decisions or all_subjects:
-            try:
-                _merge_revocation_list(
-                    att_dir / FREEZE_REVOCATION_FILENAME,
-                    mode=0o644,
-                    payloads=dp | all_payloads,
-                    decisions=dd | all_decisions,
-                    subjects=ds | all_subjects,
-                )
-            except OSError:
-                continue
+            _merge_revocation_list(
+                att_dir / FREEZE_REVOCATION_FILENAME,
+                mode=0o644,
+                payloads=dp | all_payloads,
+                decisions=dd | all_decisions,
+                subjects=ds | all_subjects,
+            )
     return revoked_paths
 
 
@@ -461,7 +486,7 @@ def export_freeze_attestation_locked(
                 'strict HG1 freeze attestation requires a WebAuthn assertion bound to payload_sha256 '
                 '(RC-01: unsigned decision_bundle reuse is forbidden)'
             )
-        att_challenge = strict_freeze_attestation_challenge(owner_public, payload_sha)
+        att_challenge = strict_freeze_attestation_challenge(owner_public, payload_sha, digest(last['response']))
         webauthn.verify_freeze_attestation(owner_public, att_challenge, strict_assertion)
         proof = {
             'kind': 'strict_webauthn_attestation',
@@ -478,6 +503,12 @@ def export_freeze_attestation_locked(
     }
     _write_public_attestation(out_path, doc)
     _track_attestation_path(folder, out_path)
+    # RC-08 / RB2-03: Initialize Gate-owned revocation list beside every exported attestation
+    # (and central PRISM_FREEZE_REVOCATIONS if set) so missing/deleted lists fail closed on verify.
+    ensure_revocation_list(out_path.parent / FREEZE_REVOCATION_FILENAME, mode=0o644)
+    env_rev = os.environ.get('PRISM_FREEZE_REVOCATIONS', '').strip()
+    if env_rev:
+        ensure_revocation_list(Path(env_rev), mode=0o644)
     return {
         'status': 'freeze_attestation_exported',
         'approval_mode': amode,
@@ -491,6 +522,74 @@ def export_freeze_attestation_locked(
         'work': list(anchor['work']),
         'can_tapeout': False,
     }
+
+
+def prepare_strict_freeze_attestation(
+    root: Path,
+    repo_id: int,
+    merged: str,
+    output_path: Path,
+    *,
+    ttl_sec: int = FREEZE_ATTESTATION_DEFAULT_TTL_SEC,
+    issued_at: int | None = None,
+) -> dict:
+    """Gate-side Phase 1 helper (RC2-03): compute deterministic WebAuthn challenge for Strict freeze attestation export."""
+    if type(ttl_sec) is not int or not (60 <= ttl_sec <= FREEZE_ATTESTATION_MAX_TTL_SEC):
+        raise ValueError(f'ttl_sec must be integer in [60, {FREEZE_ATTESTATION_MAX_TTL_SEC}]')
+    root_p = Path(root).resolve(strict=True)
+    out_path = Path(output_path)
+    require_external(root_p, out_path)
+    with personal.locked(root_p, repo_id, mode='chip') as (folder, owner):
+        if out_path.resolve().is_relative_to(folder.parent.resolve()):
+            raise ValueError('freeze attestation must be written outside the private Personal store')
+        if hg1.MODES[owner['schema']] != 'strict':
+            raise ValueError('--prepare-freeze-attestation is only for Strict YubiKey registrations')
+        target = commit_sha(merged)
+        anchor = verify_oracle_freeze_locked(folder, owner, target, work_id=None)
+        last, _, _ = personal.history(folder, owner)
+        vote = last['response']['signed']
+        files = Revision.at(root_p, target).read_head()
+        nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
+        budget = parse_quantities(files['governance/budget.yaml'])
+        plan = parse_json(files[PLAN_PATH])
+        plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
+        contract_sha = digest(parse_json(files['governance/contract.json']))
+        oracle_sha = oracle_tree_digest(files)
+        work_scopes = {
+            wid: list(plan['subagent_tasks'][wid]['write_scope'])
+            for wid in sorted(anchor['work'])
+            if wid in (plan.get('subagent_tasks') or {})
+        }
+        owner_public = {
+            'schema': owner['schema'], 'repo': owner['repo'], 'repo_id': owner['repo_id'],
+            'approver': owner['approver'], 'fingerprint': owner['fingerprint'],
+            'rp': owner['rp'], 'credential': owner['credential'], 'user_id': owner['user_id'],
+        }
+        now = int(time()) if issued_at is None else int(issued_at)
+        payload = {
+            'schema': FREEZE_ATTESTATION_SCHEMA, 'repository_id': owner['repo_id'], 'repository': owner['repo'],
+            'epoch': anchor['epoch'], 'sequence': int(vote['sequence']), 'merged_sha': target,
+            'contract_sha256': contract_sha, 'plan_sha256': plan_sha, 'oracle_tree_sha256': oracle_sha,
+            'hg1_manifest_sha256': anchor.get('hg1_manifest_sha256', ''),
+            'ralplan_sha256': anchor.get('ralplan_sha256', ''),
+            'subject_sha256': anchor['subject_sha256'], 'decision_sha256': anchor['decision_sha256'],
+            'work': list(anchor['work']), 'work_scopes': work_scopes, 'approval_mode': 'strict',
+            'issued_at': now, 'expires_at': now + ttl_sec, 'owner_public': owner_public,
+        }
+        payload_sha = digest(payload)
+        chal = strict_freeze_attestation_challenge(owner_public, payload_sha, digest(last['response']))
+        return {
+            'status': 'freeze_attestation_prepared',
+            'approval_mode': 'strict',
+            'attestation_path': str(out_path),
+            'payload_sha256': payload_sha,
+            'challenge_sha256': chal.hex(),
+            'issued_at': now,
+            'expires_at': now + ttl_sec,
+            'ttl_sec': ttl_sec,
+            'merged_sha': target,
+            'can_tapeout': False,
+        }
 
 
 def export_freeze_attestation(
@@ -535,9 +634,13 @@ def verify_freeze_attestation(
     if st.st_mode & 0o022:
         raise ValueError('freeze attestation must not be group- or world-writable (require mode 0644/0640/0444)')
     caller_name = pwd.getpwuid(os.geteuid()).pw_name
-    if caller_name == 'prism-worker' and (st.st_uid == os.geteuid() or att_path.parent.stat().st_uid == os.geteuid()):
+    if caller_name == 'prism-worker' and (
+        st.st_uid == os.geteuid()
+        or att_path.parent.stat().st_uid == os.geteuid()
+        or (att_path.parent.stat().st_mode & 0o022) != 0
+    ):
         raise ValueError(
-            'prism-worker cannot own the freeze attestation or its directory (must be owned by prism-gate/root)'
+            'prism-worker cannot own the freeze attestation or its directory (must be non-writable and owned by prism-gate/root)'
         )
 
     doc = load_json(att_path)
@@ -570,16 +673,19 @@ def verify_freeze_attestation(
     if commit_sha(payload['merged_sha']) != target:
         raise ValueError('freeze attestation merged_sha does not match target frozen commit')
 
-    # RC-08: Verify revocation against Gate-owned revocation lists without touching private Personal state (P1-01).
+    # RC-08 / RB2-03: Require an existing Gate-owned revocation list without touching private Personal state (P1-01).
+    # Deleting the revocation list or copying an attestation to an untracked directory MUST fail closed!
     p_sha = doc['payload_sha256']
     d_sha = hex_digest(payload['decision_sha256'], 'decision_sha256')
     s_sha = hex_digest(payload['subject_sha256'], 'subject_sha256')
+    eff_rev_list = revocation_list or os.environ.get('PRISM_FREEZE_REVOCATIONS', '').strip() or None
+    sibling_rev = att_path.parent / FREEZE_REVOCATION_FILENAME
     _check_revocation_file(
-        att_path.parent / FREEZE_REVOCATION_FILENAME,
+        sibling_rev,
         payload_sha=p_sha, decision_sha=d_sha, subject_sha=s_sha,
         caller_name=caller_name, require_public_perms=True,
+        require_exists=(eff_rev_list is None),
     )
-    eff_rev_list = revocation_list or os.environ.get('PRISM_FREEZE_REVOCATIONS', '').strip() or None
     if eff_rev_list is not None:
         rev_p = Path(eff_rev_list)
         if not rev_p.is_absolute():
@@ -588,6 +694,7 @@ def verify_freeze_attestation(
         _check_revocation_file(
             rev_p, payload_sha=p_sha, decision_sha=d_sha, subject_sha=s_sha,
             caller_name=caller_name, require_public_perms=True,
+            require_exists=True,
         )
 
     eff_now = int(time()) if now is None else int(now)
@@ -621,11 +728,11 @@ def verify_freeze_attestation(
             raise ValueError('strict freeze attestation missing decision_bundle object')
         if not isinstance(att_assertion, dict):
             raise ValueError('strict freeze attestation missing attestation_assertion object')
-        # RC-01 (Option A1): Cryptographically bind the entire attestation payload (including issued_at,
-        # expires_at, work, work_scopes) to the hardware WebAuthn assertion over payload_sha256!
+        # RC-01 / RC2-02 (Option A1): Cryptographically bind the entire attestation payload AND the
+        # embedded decision_bundle digest to the hardware WebAuthn assertion!
         webauthn.verify_freeze_attestation(
             owner_public,
-            strict_freeze_attestation_challenge(owner_public, doc['payload_sha256']),
+            strict_freeze_attestation_challenge(owner_public, doc['payload_sha256'], digest(bundle)),
             att_assertion,
         )
         personal.signed_ballot(owner_public, bundle)
@@ -649,10 +756,13 @@ def verify_freeze_attestation(
             raise ValueError('strict freeze attestation signed hg1_manifest_sha256 mismatch')
         if subj['hg1'].get('ralplan_sha256') != payload['ralplan_sha256']:
             raise ValueError('strict freeze attestation signed ralplan_sha256 mismatch')
-        if 'plan_sha256' in subj['hg1'] and subj['hg1']['plan_sha256'] != payload['plan_sha256']:
+        # RC2-02: Require plan_sha256 and oracle_tree_sha256 unconditionally in strict signed subject.
+        if subj['hg1'].get('plan_sha256') != payload['plan_sha256']:
             raise ValueError('strict freeze attestation signed plan_sha256 mismatch')
-        if 'oracle_tree_sha256' in subj['hg1'] and subj['hg1']['oracle_tree_sha256'] != payload['oracle_tree_sha256']:
+        if subj['hg1'].get('oracle_tree_sha256') != payload['oracle_tree_sha256']:
             raise ValueError('strict freeze attestation signed oracle_tree_sha256 mismatch')
+        if 'decision_bundle_sha256' in proof and proof['decision_bundle_sha256'] != digest(bundle):
+            raise ValueError('strict freeze attestation decision_bundle_sha256 mismatch')
     else:
         raise ValueError(f'unsupported freeze attestation approval_mode: {amode!r}')
 
@@ -742,20 +852,47 @@ def activate_v1_freeze(root, repo_id, merged, *, freeze_attestation_out=None, tt
 
 
 def decide(root, repo_id, engine, revision, ci, *, activate=False, status=False,
-           export_response=None, export_freeze_attestation_path=None, freeze_attestation_out=None,
+           export_response=None, export_freeze_attestation_path=None, prepare_freeze_attestation_path=None,
+           freeze_attestation_out=None, strict_attestation_assertion_path=None, attestation_issued_at=None,
+           attestation_ttl_sec=FREEZE_ATTESTATION_DEFAULT_TTL_SEC,
            latest=False, mode='undine', commit=None):
-    if (export_response is not None) + (export_freeze_attestation_path is not None) + activate + status + latest > 1:
+    actions = (
+        (export_response is not None)
+        + (export_freeze_attestation_path is not None)
+        + (prepare_freeze_attestation_path is not None)
+        + activate + status + latest
+    )
+    if actions > 1:
         raise ValueError('choose one Personal action')
     root = root.resolve(strict=True)
     if mode == 'chip':
+        strict_assertion = None
+        if strict_attestation_assertion_path is not None:
+            ass_p = Path(strict_attestation_assertion_path)
+            require_external(root, ass_p)
+            strict_assertion = load_json(ass_p)
         if activate:
             release.verify_local(root, engine, revision, ci)
             target = commit_sha(commit) if commit is not None else Source.current(root).head
-            return activate_v1_freeze(root, repo_id, target, freeze_attestation_out=freeze_attestation_out)
+            return activate_v1_freeze(
+                root, repo_id, target, freeze_attestation_out=freeze_attestation_out,
+                ttl_sec=attestation_ttl_sec,
+            )
+        if prepare_freeze_attestation_path is not None:
+            release.verify_local(root, engine, revision, ci)
+            target = commit_sha(commit) if commit is not None else Source.current(root).head
+            return prepare_strict_freeze_attestation(
+                root, repo_id, target, Path(prepare_freeze_attestation_path),
+                ttl_sec=attestation_ttl_sec, issued_at=attestation_issued_at,
+            )
         if export_freeze_attestation_path is not None:
             release.verify_local(root, engine, revision, ci)
             target = commit_sha(commit) if commit is not None else Source.current(root).head
-            return export_freeze_attestation(root, repo_id, target, Path(export_freeze_attestation_path))
+            return export_freeze_attestation(
+                root, repo_id, target, Path(export_freeze_attestation_path),
+                ttl_sec=attestation_ttl_sec, strict_assertion=strict_assertion,
+                issued_at=attestation_issued_at,
+            )
         if status:
             release.verify_local(root, engine, revision, ci)
             target = commit_sha(commit) if commit is not None else Source.current(root).head
@@ -765,11 +902,22 @@ def decide(root, repo_id, engine, revision, ci, *, activate=False, status=False,
             return {'status': 'frozen', 'approval_mode': amode, 'anchor': anchor,
                     'freeze_verified': True, 'can_tapeout': False}
         if commit is not None:
-            raise ValueError('--commit is only valid with --mode chip and --activate, --status, or --export-freeze-attestation')
+            raise ValueError(
+                '--commit is only valid with --mode chip and --activate, --status, '
+                '--prepare-freeze-attestation, or --export-freeze-attestation'
+            )
         if not (latest or export_response is not None):
-            raise ValueError('chip mode hg1-decision supports --activate, --status, --latest, --export-response, or --export-freeze-attestation')
-    elif commit is not None or export_freeze_attestation_path is not None:
-        raise ValueError('--commit and --export-freeze-attestation are only supported with --mode chip')
+            raise ValueError(
+                'chip mode hg1-decision supports --activate, --status, --latest, --export-response, '
+                '--prepare-freeze-attestation, or --export-freeze-attestation'
+            )
+    elif (
+        commit is not None
+        or export_freeze_attestation_path is not None
+        or prepare_freeze_attestation_path is not None
+        or strict_attestation_assertion_path is not None
+    ):
+        raise ValueError('--commit and freeze attestation options are only supported with --mode chip')
     with personal.locked(root, repo_id, mode=mode) as (folder, owner):
         if not (latest or export_response is not None):
             _live(owner)
