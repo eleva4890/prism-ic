@@ -49,6 +49,18 @@ def _compute_ancestors(nodes: tuple[Node, ...]) -> dict[str, set[str]]:
     return ancestors
 
 
+def _compute_bind_ancestors(nodes: tuple[Node, ...]) -> dict[str, set[str]]:
+    """Compute transitive ancestor node IDs across bind edges (matching overlay_write_scope)."""
+    bind_anc: dict[str, set[str]] = {}
+    for node in nodes:
+        parents = {src for src, _ in node.binds}
+        trans = set(parents)
+        for p in parents:
+            trans |= bind_anc.get(p, set())
+        bind_anc[node.id] = trans
+    return bind_anc
+
+
 def _locked_by(node: Node, results: dict[str, dict[str, Any]]) -> list[str]:
     """Return unlock predecessors currently blocking a node."""
     return [
@@ -168,6 +180,7 @@ def evaluate_chip_dag(
     work_ids = [n.id for n in nodes if n.kind == 'Work']
     design_sha_map = {w: hex_digest(design_digests[w], f'{w}.design_sha256') for w in work_ids}
     ancestors = _compute_ancestors(nodes)
+    bind_ancestors = _compute_bind_ancestors(nodes)
     ig_cfg = plan.get('integration_gate') if isinstance(plan.get('integration_gate'), dict) else None
     integ_nodes_list = list((plan.get('dag') or {}).get('integration_nodes') or [])
     top_ig_node = (
@@ -224,6 +237,10 @@ def evaluate_chip_dag(
         elif node.kind == 'Work':
             d_sha = design_sha_map[nid]
             inputs = {f'{src}.{port}': results[src]['ports'][port] for src, port in node.binds}
+            # Bind physical design_sha256 of every bind-upstream Work whose files are mounted
+            # into this Work's sandbox via overlay_write_scope, guaranteeing fresh == resumed == CI.
+            for up_w in sorted(w for w in bind_ancestors[nid] if by_id[w].kind == 'Work'):
+                inputs[f'{up_w}.@design'] = design_sha_map[up_w]
             waiting = sorted({src for src, _ in node.binds if results[src]['status'] != 'Valid'})
             locked = _locked_by(node, results)
             rec_env = receipts_in.get(nid)

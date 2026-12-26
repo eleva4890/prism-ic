@@ -344,8 +344,11 @@ class GraphCompilerAndFrontierTests(unittest.TestCase):
             by_work = {t['work']: t for t in rep['frontier_trace']}
             self.assertLess(by_work['W_dig_integ']['completed_ms'], by_work['W_bandgap']['completed_ms'])
 
-            # Multi-hop 0ms Early-Cutoff cascade: tune W_bandgap internally keeping vbg_out identical ->
-            # BOTH W_afe and W_top skip execution in 0ms!
+            # D2 Option A soundness: tuning W_bandgap (marker 999 -> 777) while keeping vbg_out
+            # identical MUST re-execute bind-downstream W_afe and W_top because W_bandgap/design.json
+            # is mounted into their sandboxes via overlay_write_scope (so W_top observes marker=777,
+            # matching a fresh run!), while unrelated sibling branch W_dig_fast & W_dig_integ still
+            # reuse their valid receipts in 0ms!
             (chip / 'workspace/cells/W_bandgap/design.json').write_text(
                 json.dumps({
                     'area_um2': 11800, 'idd_ua': 10, 'marker': 777, 'sleep_ms': 5,
@@ -363,15 +366,19 @@ class GraphCompilerAndFrontierTests(unittest.TestCase):
                 receipts_out=rec_out,
                 scheduler='frontier',
             )
-            self.assertEqual(rep_ec['executed_works'], ['W_bandgap'])
+            self.assertEqual(rep_ec['executed_works'], ['W_bandgap', 'W_afe', 'W_top'])
             self.assertEqual(
                 rep_ec['reused_works'],
-                ['W_afe', 'W_dig_fast', 'W_dig_integ', 'W_top'],
+                ['W_dig_fast', 'W_dig_integ'],
+            )
+            self.assertEqual(
+                rep_ec['work_results']['W_top']['measurement']['metrics']['W_bandgap_marker'],
+                777,
             )
             ec_trace = {t['work']: t for t in rep_ec['frontier_trace']}
-            self.assertEqual(ec_trace['W_afe']['resolution'], 'early_cutoff')
-            self.assertEqual(ec_trace['W_top']['resolution'], 'early_cutoff')
-            self.assertEqual(ec_trace['W_top']['duration_ms'], 0)
+            self.assertEqual(ec_trace['W_dig_fast']['resolution'], 'early_cutoff')
+            self.assertEqual(ec_trace['W_dig_integ']['resolution'], 'early_cutoff')
+            self.assertEqual(ec_trace['W_dig_integ']['duration_ms'], 0)
 
     def test_selective_quarantine_collects_sibling_meso_slack_in_single_pass(self):
         with TemporaryDirectory() as td:

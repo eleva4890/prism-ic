@@ -242,7 +242,10 @@ class GenericChipDagAndMesoTests(unittest.TestCase):
             self.assertEqual(r2['executed_works'], [])
             self.assertEqual(r2['reused_works'], ['W_analog', 'W_digital', 'W_io', 'W_top_analog'])
 
-            # Internal tuning of W_analog keeping published_ports.analog_out identical -> Early Cutoff on W_top_analog!
+            # Internal tuning of W_analog keeping published_ports.analog_out identical:
+            # W_top_analog mounts W_analog via overlay_write_scope, so D2 Option A binds W_analog.@design
+            # and re-executes W_top_analog (guaranteeing fresh == resumed == CI), while independent
+            # sibling Works W_digital and W_io remain 100% reused!
             (chip / 'workspace/cells/W_analog/design.json').write_text(
                 json.dumps({'area_um2': 17500, 'idd_ua': 19, 'published_ports': {'analog_out': {'vref_mv': 1200}}}),
                 encoding='utf-8',
@@ -252,11 +255,10 @@ class GenericChipDagAndMesoTests(unittest.TestCase):
                 chip, frozen, c_internal, allow_unfrozen_dry_run=True,
                 receipts_in=rec_file, receipts_out=rec_file,
             )
-            self.assertEqual(r3['executed_works'], ['W_analog'])
-            self.assertIn('W_top_analog', r3['reused_works'])
-            self.assertIn('W_digital', r3['reused_works'])
+            self.assertEqual(r3['executed_works'], ['W_analog', 'W_top_analog'])
+            self.assertEqual(sorted(r3['reused_works']), ['W_digital', 'W_io'])
 
-            # Changing published_ports.analog_out invalidates W_top_analog while preserving W_digital and W_io!
+            # Changing published_ports.analog_out also re-verifies W_analog and W_top_analog while preserving W_digital and W_io!
             (chip / 'workspace/cells/W_analog/design.json').write_text(
                 json.dumps({'area_um2': 17500, 'idd_ua': 19, 'published_ports': {'analog_out': {'vref_mv': 1210}}}),
                 encoding='utf-8',
@@ -495,8 +497,9 @@ class GenericChipDagAndMesoTests(unittest.TestCase):
             self.assertEqual(r_same['integration_results']['I_top']['measurement']['artifacts']['final_gds'], gds_a)
 
             # Modify W_analog internally while keeping published_ports.analog_out identical.
-            # W_top_analog (sibling Work) still uses early cutoff, but I_top (physical Integration)
-            # MUST re-execute even though I_top only depends on W_analog transitively!
+            # Both bind-downstream W_top_analog (which mounts W_analog via overlay_write_scope)
+            # and I_top (physical Integration) MUST re-execute, while independent siblings
+            # W_digital and W_io are reused!
             (chip / 'workspace/cells/W_analog/design.json').write_text(
                 json.dumps({'area_um2': 17500, 'idd_ua': 19, 'published_ports': {'analog_out': {'vref_mv': 1200}}}),
                 encoding='utf-8',
@@ -506,8 +509,8 @@ class GenericChipDagAndMesoTests(unittest.TestCase):
                 chip, frozen, cand_b, allow_unfrozen_dry_run=True,
                 receipts_in=rec_file, receipts_out=base / 'receipts_b.json', artifacts_out=art_dir,
             )
-            self.assertEqual(r_b['executed_works'], ['W_analog'])
-            self.assertIn('W_top_analog', r_b['reused_works'])
+            self.assertEqual(r_b['executed_works'], ['W_analog', 'W_top_analog'])
+            self.assertEqual(sorted(r_b['reused_works']), ['W_digital', 'W_io'])
             self.assertFalse(r_b['integration_results']['I_top'].get('reused'))
             gds_b = r_b['integration_results']['I_top']['measurement']['artifacts']['final_gds']
             self.assertNotEqual(gds_b, gds_a)
@@ -737,6 +740,63 @@ class GenericChipDagAndMesoTests(unittest.TestCase):
             self.assertEqual(out2['dag_status']['nodes']['A_gate']['locked_by'], ['I_sub'])
             self.assertFalse(out2['dag_status']['nodes']['W_digital']['unlocked'])
             self.assertEqual(out2['dag_status']['nodes']['W_digital']['next'], 'wait')
+
+    def test_d2_work_reuse_matches_fresh_when_downstream_reads_mounted_upstream_file(self):
+        # PRE-RELEASE-REVIEW §2 (D2 Option A): downstream W_top_analog mounts W_analog via
+        # overlay_write_scope and checks W_analog's physical area; fresh and resumed runs MUST agree
+        # even when W_analog keeps published_ports identical.
+        for publish in (True, False):
+            with self.subTest(published_ports=publish), TemporaryDirectory() as td:
+                base = Path(td)
+                chip = base / 'chip'
+                _build_multi_work_chip(chip)
+                (chip / 'verify/run_work.py').write_text(
+                    'import json, os\n'
+                    'from pathlib import Path\n'
+                    'w = os.environ["PRISM_WORK_ID"]\n'
+                    'read = lambda k: json.loads(Path(f"workspace/cells/{k}/design.json").read_text())\n'
+                    'own = read(w)\n'
+                    'ok = True if w != "W_top_analog" else int(read("W_analog")["area_um2"]) <= 18500\n'
+                    'out = {\n'
+                    '    "schema": "prism.work-measurement/v1", "work": w, "recipe": "generic-l3/v1",\n'
+                    '    "corners": ["tt", "ss", "ff"], "checks": {"drc": "Pass" if ok else "Fail", "lvs": "Pass"},\n'
+                    '    "metrics": {"gain_db": 45},\n'
+                    '    "budget_usage": {"area_um2": int(own["area_um2"]), "idd_ua": int(own["idd_ua"])},\n'
+                    '    "artifacts": {"raw_sha256": "b" * 64},\n'
+                    '}\n'
+                    + ('if w == "W_analog": out["published_ports"] = {"analog_out": {"vref_mv": 1200}}\n' if publish else '')
+                    + 'print(json.dumps(out))\n',
+                    encoding='utf-8',
+                )
+                frozen = _commit(chip, 'oracle-reads-upstream')
+                rec = base / 'receipts.json'
+                r_a = run_chip_dag(chip, frozen, frozen, allow_unfrozen_dry_run=True, receipts_out=rec)
+                self.assertEqual(r_a['failed_works'], {})
+                self.assertEqual(r_a['dag_status']['nodes']['A_budget_check']['verdict'], 'Pass')
+
+                # Grow W_analog from 18000 -> 19500 (still <= 20000 allocation, same published_ports),
+                # which makes W_top_analog fail its upstream physical check!
+                (chip / 'workspace/cells/W_analog/design.json').write_text(
+                    json.dumps({'area_um2': 19500, 'idd_ua': 20, 'published_ports': {'analog_out': {'vref_mv': 1200}}}),
+                    encoding='utf-8',
+                )
+                cand_b = _commit(chip, 'grow-w-analog')
+                r_fresh = run_chip_dag(chip, frozen, cand_b, allow_unfrozen_dry_run=True)
+                r_resumed = run_chip_dag(chip, frozen, cand_b, allow_unfrozen_dry_run=True, receipts_in=rec)
+
+                self.assertIn('W_top_analog', r_fresh['failed_works'])
+                self.assertIn('W_top_analog', r_resumed['failed_works'])
+                self.assertEqual(r_resumed['executed_works'], ['W_analog', 'W_top_analog'])
+                self.assertEqual(sorted(r_resumed['reused_works']), ['W_digital', 'W_io'])
+                self.assertEqual(
+                    r_resumed['dag_status']['nodes']['W_top_analog']['status'],
+                    r_fresh['dag_status']['nodes']['W_top_analog']['status'],
+                )
+                self.assertEqual(
+                    r_resumed['dag_status']['nodes']['A_budget_check']['verdict'],
+                    r_fresh['dag_status']['nodes']['A_budget_check']['verdict'],
+                )
+                self.assertEqual(r_resumed['dag_status']['nodes']['A_budget_check']['verdict'], 'Pending')
 
 
 if __name__ == '__main__':

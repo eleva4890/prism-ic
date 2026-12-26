@@ -75,6 +75,14 @@ def write_receipt_bundle(
     require_external(root_path, out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     dag_nodes = (final_dag.get('nodes') or {}) if isinstance(final_dag, dict) else None
+    valid_work_receipts = (
+        {
+            wid: rec
+            for wid, rec in active_receipts.items()
+            if (dag_nodes.get(wid) or {}).get('status') == 'Valid'
+        }
+        if dag_nodes is not None else dict(active_receipts)
+    )
     valid_integration_receipts = (
         {
             nid: rec
@@ -88,7 +96,7 @@ def write_receipt_bundle(
         'schema': RECEIPT_BUNDLE_SCHEMA,
         'epoch': int(epoch),
         'oracle_tree_sha256': oracle_tree_sha256,
-        'receipts': active_receipts,
+        'receipts': valid_work_receipts,
         **({'integration_receipts': valid_integration_receipts} if valid_integration_receipts else {}),
         **({'archived_artifacts': archived_by_node} if archived_by_node else {}),
     }

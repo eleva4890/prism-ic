@@ -2219,6 +2219,10 @@ class R23AuditTests(unittest.TestCase):
                     self.assertEqual(in_path.read_bytes(), orig_bytes)
                     written = json.loads(out_path.read_text(encoding='utf-8'))
                     self.assertNotIn('I_top', written.get('integration_receipts') or {})
+                    if case_name == 'full_a_bundle':
+                        self.assertNotIn('W_digital', written.get('receipts') or {})
+                    else:
+                        self.assertEqual(written['receipts']['W_digital'], bundle_b['receipts']['W_digital'])
 
             # Control: same candidate B with valid bundle preserves I_top identically in --receipts-out.
             out_ctrl = base / 'out_valid_b.json'
