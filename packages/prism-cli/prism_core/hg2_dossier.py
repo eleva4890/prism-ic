@@ -728,12 +728,7 @@ def build_chip_layer0_signoff(
         labeled_sources.append((f'integration:{iid}', (integ_results[iid].get('measurement') or {}).get('artifacts') or {}))
     for wid in sorted(work_results):
         labeled_sources.append((f'work:{wid}', (work_results[wid].get('measurement') or {}).get('artifacts') or {}))
-    gds_file_shas = {
-        val for _, mapping in labeled_sources if isinstance(mapping, dict)
-        for key, val in mapping.items() if isinstance(val, str) and _classify_artifact_file(key)[0] == 'gds'
-    }
     archived = _archived_files(artifact_manifest)
-    gds_file_shas |= {sha for _, kind, _, sha in archived if kind == 'gds'}
 
     def _class_sources(artifact_class):
         # Without a listed extension only a file named exactly like an explicit key can match.
@@ -753,9 +748,17 @@ def build_chip_layer0_signoff(
     ci_signoff_sha = digest(dag_report)
 
     # P0-01: The same bytes cannot be both GDSII and a netlist, so a shared digest never counts as PEX evidence.
-    # This check spans every node, not only the adopted ones.
-    gds_class_shas = gds_file_shas | {h[2] for h in _collect_artifact_shas(_GDS_KEYS, gds_sources)}
-    if any(h[2] in gds_class_shas for h in _collect_artifact_shas(_NETLIST_KEYS, netlist_sources)):
+    # The check is independent of the adopted source. It reads every measured and archived entry of every node on its
+    # own, so another format of the same name (`extracted_netlist.cdl` beside `.spice`) cannot hide a collision.
+    entries = [
+        (*_classify_artifact_file(key), val) for _, mapping in labeled_sources if isinstance(mapping, dict)
+        for key, val in mapping.items() if isinstance(val, str)
+    ] + [(kind, stem, sha) for _, kind, stem, sha in archived]
+    gds_class_shas = {sha for kind, _, sha in entries if kind == 'gds'} | {
+        h[2] for h in _collect_artifact_shas(_GDS_KEYS, [('', {stem: sha}) for kind, stem, sha in entries if kind is None])
+    }
+    netlist_candidates = [('', {stem: sha}) for kind, stem, sha in entries if kind in (None, 'netlist')]
+    if any(h[2] in gds_class_shas for h in _collect_artifact_shas(_NETLIST_KEYS, netlist_candidates)):
         extracted_netlist_sha = None
         hard_blockers.append(
             'artifact_class_collision:extracted_netlist (netlist evidence reuses a GDS SHA-256)'

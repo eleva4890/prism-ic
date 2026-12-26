@@ -688,6 +688,132 @@ class R23AuditTests(unittest.TestCase):
                 self.assertEqual(layer0['tapeout_artifacts']['final_gds_sha256'], sha[gds])
                 self.assertEqual(layer0['tapeout_artifacts']['extracted_netlist_sha256'], sha[netlist])
 
+    def test_r3_gds_reused_as_any_netlist_file_is_a_class_collision(self):
+        frozen = 'c' * 40
+        sha = {name: sha256(name.encode()).hexdigest() for name in ('gds', 'net', 'net2', 'block.gds', 'block.net')}
+
+        def _layer0(works: list[str], top: str | None, measured: dict, archived: dict) -> dict:
+            """Every check passes, so only the artifacts decide. Values name entries of `sha`."""
+            def _artifacts(nid: str) -> dict:
+                return {key: sha[value] for key, value in measured.get(nid, {}).items()}
+
+            plan: dict = {
+                'epoch': 1,
+                'dag': {'work_nodes': works, 'integration_nodes': [top] if top else []},
+                'atomic_gates': {w: {'required_checks': ['drc_clean'], 'budget_axes': ['area_um2']} for w in works},
+                'subagent_tasks': {w: {'max_attempts': 4} for w in works},
+                'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 120},
+            }
+            if top:
+                plan['integration_gate'] = {'node': top, 'required_checks': ['top_lvs'], 'corners': ['tt']}
+            return build_chip_layer0_signoff(
+                dag_report={
+                    'frozen_commit': frozen, 'candidate_commit': frozen, 'plan_sha256': digest(plan), 'freeze_verified': True,
+                    'dag_status': {'nodes': {n: {'status': 'Valid'} for n in (*works, *([top] if top else []))}},
+                    'executed_works': works,
+                    'work_results': {w: {'measurement': {
+                        'checks': {'drc_clean': 'Pass'}, 'budget_usage': {'area_um2': 100}, 'artifacts': _artifacts(w),
+                    }} for w in works},
+                    'integration_results': {top: {
+                        'gate': {'result': 'Pass'}, 'measurement': {'checks': {'top_lvs': 'Pass'}, 'artifacts': _artifacts(top)},
+                    }} if top else {},
+                },
+                hg1_manifest={'schema': 'prism.hg1-manifest/v1', 'project': 'r3-collision', 'epoch': 1, 'commit_sha': frozen},
+                plan=plan, budget={'allocations': {w: {'area_um2': 300} for w in works}},
+                candidate_id='cand_1', official_ci_run_id='local-r3',
+                artifact_manifest={'nodes': {
+                    nid: {'files': {name: {'sha256': sha[value]} for name, value in files.items()}}
+                    for nid, files in archived.items()
+                }} if archived else None,
+            )
+
+        def _pair(cdl: str, spice: str, *, stem: str = 'extracted_netlist') -> dict:
+            return {'final_gds.gds': 'gds', f'{stem}.cdl': cdl, f'{stem}.spice': spice}
+
+        work, top_measured = ['W_a'], {'I_top': {'final_gds': 'gds', 'extracted_netlist': 'net'}}
+        top_files = {'final_gds.gds': 'gds', 'extracted_netlist.spice': 'net'}
+        block = {'dut_netlist.cdl': 'gds', 'dut_netlist.spice': 'block.net'}
+        # label: (top Integration, measured artifacts, archived files)
+        collisions: dict[str, tuple] = {
+            'top, .cdl holds the GDS': ('I_top', {}, {'I_top': _pair('gds', 'net')}),
+            'top, .spice holds the GDS': ('I_top', {}, {'I_top': _pair('net', 'gds')}),
+            'single Work, .cdl holds the GDS': (None, {}, {'W_a': _pair('gds', 'net')}),
+            'single Work, .spice holds the GDS': (None, {}, {'W_a': _pair('net', 'gds')}),
+            'top archive, GDS in a Work .cdl': ('I_top', {}, {'I_top': top_files, 'W_a': block}),
+            'top measured only, GDS in a Work .cdl': ('I_top', top_measured, {'W_a': block}),
+            'top measured and archived, GDS in a Work .cdl': ('I_top', top_measured, {'I_top': top_files, 'W_a': block}),
+            'measured file name with an extension': (
+                'I_top', {'I_top': {**top_measured['I_top'], 'extracted_netlist.cdl': 'gds'}}, {}),
+            'GDS file without an extension beside another layout': (
+                'I_top', {}, {'I_top': {'final_gds': 'gds', 'final_gds.gds': 'block.gds', 'extracted_netlist.spice': 'gds'}}),
+        }
+        for label, (top, measured, archived) in collisions.items():
+            with self.subTest(collision=label):
+                layer0 = _layer0(work, top, measured, archived)
+                self.assertFalse(layer0['all_can_tapeout'])
+                self.assertEqual(layer0['tapeout_artifacts']['extracted_netlist_sha256'], 'MISSING')
+                self.assertEqual(layer0['missing_artifacts'], ['extracted_netlist'])
+                self.assertEqual(
+                    {b.split(' ')[0] for b in layer0['hard_blockers']},
+                    {'artifact_class_collision:extracted_netlist', 'missing_required_artifact:extracted_netlist'},
+                )
+
+        clean: dict[str, tuple] = {
+            'complete top': ('I_top', {}, {'I_top': top_files}),
+            'complete top with two netlist formats': ('I_top', {}, {'I_top': _pair('net2', 'net')}),
+            'complete top beside Work files': (
+                'I_top', top_measured, {'I_top': top_files, 'W_a': {'gds.gds': 'block.gds', **_pair('net2', 'block.net', stem='dut_netlist')}}),
+            'single Work with two netlist formats': (None, {}, {'W_a': _pair('net2', 'net')}),
+        }
+        for label, (top, measured, archived) in clean.items():
+            with self.subTest(clean=label):
+                layer0 = _layer0(work, top, measured, archived)
+                self.assertTrue(layer0['all_can_tapeout'], layer0['hard_blockers'])
+                self.assertEqual(layer0['tapeout_artifacts']['final_gds_sha256'], sha['gds'])
+                self.assertEqual(layer0['tapeout_artifacts']['extracted_netlist_sha256'], sha['net'])
+
+    def test_r3_cli_blocks_gds_bytes_in_either_netlist_format_of_the_top(self):
+        for label, cdl, spice, expected_rc in (
+            ('.cdl holds the GDS', 'gds_bytes', 'pex_bytes', 1), ('.spice holds the GDS', 'pex_bytes', 'gds_bytes', 1),
+            ('no collision', 'pex_bytes + b"* cdl"', 'pex_bytes', 0),
+        ):
+            with self.subTest(case=label), TemporaryDirectory(prefix='prism-r3-col-', dir='/tmp') as td:
+                base = Path(td)
+                repo = base / 'chip'
+                repo.mkdir()
+                _make_chip_repo(repo, emit_artifacts=True)
+                top_py = repo / 'verify/run_integration.py'
+                source = top_py.read_text(encoding='utf-8')
+                edited = source.replace(
+                    '    (Path(art_dir) / "extracted_netlist.spice").write_bytes(pex_bytes)\n',
+                    f'    (Path(art_dir) / "extracted_netlist.cdl").write_bytes({cdl})\n'
+                    f'    (Path(art_dir) / "extracted_netlist.spice").write_bytes({spice})\n',
+                ).replace('arts = {"final_gds": gds_sha, "extracted_netlist": pex_sha}', 'arts = {}')
+                self.assertIn('extracted_netlist.cdl', edited)
+                self.assertIn('arts = {}', edited)
+                top_py.write_text(edited, encoding='utf-8')
+                _git(repo, 'commit', '-q', '-a', '-m', 'top emits two netlist formats')
+                head = _git(repo, 'rev-parse', 'HEAD')
+
+                art_dir = base / 'artifacts'
+                report = oracle_runner.run_chip_dag(repo, head, head, allow_unfrozen_dry_run=True, artifacts_out=art_dir)
+                self.assertEqual(report['failed_works'], {})
+                report['freeze_verified'] = True  # isolate the artifact class rule
+                dag_p, hg1_p = base / 'dag.json', base / 'hg1.json'
+                dag_p.write_bytes(canonical(report))
+                hg1_p.write_bytes(canonical({
+                    'schema': 'prism.hg1-manifest/v1', 'project': 'r23-audit', 'epoch': 1,
+                    'commit_sha': head, 'plan_sha256': report['plan_sha256'],
+                }))
+                rc, out = _run_cli([
+                    'hg2-layer0', '--root', str(repo), '--dag-report', str(dag_p), '--hg1-manifest', str(hg1_p),
+                    '--artifacts-dir', str(art_dir), '--json',
+                ])
+                self.assertEqual(rc, expected_rc, out)
+                self.assertIs(out['can_tapeout'], False)
+                self.assertIs(out['all_can_tapeout'], expected_rc == 0)
+                self.assertEqual(any('artifact_class_collision' in b for b in out['hard_blockers']), expected_rc == 1)
+
     def test_r3_cli_blocks_when_only_a_work_produced_gds_and_netlist(self):
         for label, top_emits, expected_rc in (('rejected: top emits nothing', False, 1), ('accepted: top emits both', True, 0)):
             with self.subTest(case=label), TemporaryDirectory(prefix='prism-r3-', dir='/tmp') as td:
