@@ -361,6 +361,8 @@ def exercise_p1_01_freeze_attestation(base_dir: Path):
 
     def worker_run():
         os.umask(0o077)
+        # Drop-in system python3 for oracle subprocesses since parent venv lives under root/runner's private HOME.
+        sys.executable = '/usr/bin/python3'
         # Worker must have ZERO access to prism-gate's personal ledger or private signing key
         assert not os.access(gate_home, os.R_OK) and not os.access(gate_home, os.X_OK)
         assert not os.access(att_path, os.W_OK)
