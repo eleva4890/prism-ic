@@ -5,7 +5,7 @@ and delegates final effect evaluation to the Lean-verified `prism_core.decision.
 """
 import re
 
-from . import assurance, decision
+from . import assurance, compute_budget, decision
 from .analysis import text, vendor
 from .canonical import digest, fields, hex_digest
 
@@ -65,31 +65,8 @@ def stage_status(value):
 
 
 def evaluate_compute_budget_compliance(budget_accounting):
-    """Enforce frozen compute budget hard caps deterministically (P1-05)."""
-    if not isinstance(budget_accounting, dict):
-        raise ValueError('budget_accounting must be a mapping')
-    hard_cap_usd = _nonneg_int(budget_accounting['hard_cap_usd_cents'], 'budget.hard_cap_usd_cents')
-    spent_usd = _nonneg_int(budget_accounting['spent_usd_cents'], 'budget.spent_usd_cents')
-    max_cpu = _pos_int(budget_accounting['max_cpu_minutes'], 'budget.max_cpu_minutes')
-    spent_cpu = _nonneg_int(budget_accounting['spent_cpu_minutes'], 'budget.spent_cpu_minutes')
-    attempts_used = _nonneg_int(budget_accounting['attempts_used'], 'budget.attempts_used')
-    max_attempts = _pos_int(budget_accounting['max_attempts'], 'budget.max_attempts')
-
-    violations = []
-    if budget_accounting.get('usage_verified') is False:
-        violations.append('compute_budget_unverified: required usage accounting missing')
-    if spent_cpu > max_cpu:
-        violations.append(f'compute_budget_exceeded:cpu_minutes ({spent_cpu} > {max_cpu})')
-    if spent_usd > hard_cap_usd:
-        violations.append(f'compute_budget_exceeded:usd_cents ({spent_usd} > {hard_cap_usd})')
-    if attempts_used > max_attempts:
-        violations.append(f'compute_budget_exceeded:attempts ({attempts_used} > {max_attempts})')
-    if 'max_tokens' in budget_accounting and 'spent_tokens' in budget_accounting:
-        max_tok = _pos_int(budget_accounting['max_tokens'], 'budget.max_tokens')
-        spent_tok = _nonneg_int(budget_accounting['spent_tokens'], 'budget.spent_tokens')
-        if spent_tok > max_tok:
-            violations.append(f'compute_budget_exceeded:tokens ({spent_tok} > {max_tok})')
-    return violations
+    """Enforce frozen compute budget hard caps deterministically via prism_core.compute_budget (P1-05)."""
+    return compute_budget.evaluate_compute_budget_compliance(budget_accounting)
 
 
 def validate_layer0(layer0):

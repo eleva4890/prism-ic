@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
 from threading import Lock
 import time
 
@@ -19,6 +20,13 @@ from prism_core.chip_dag import (
     evaluate_chip_dag,
     parallel_work_waves,
     propose_chip_meso_transfer,
+)
+from prism_core.compute_budget import (
+    build_accounting_document,
+    evaluate_compute_budget,
+    extract_plan_budget_policy,
+    require_nonneg_int,
+    validate_accounting_document,
 )
 from prism_core.dag import compile_dag
 from prism_core.graph_compiler import (
@@ -51,6 +59,143 @@ ARTIFACT_MANIFEST_SCHEMA = 'prism.artifact-manifest/v1'
 _MAX_ARTIFACT_FILES = 64
 _MAX_ARTIFACT_FILE_BYTES = 64 * 1024 * 1024
 _MAX_ARTIFACT_TOTAL_BYTES = 256 * 1024 * 1024
+
+
+def _resolve_budget_paths(
+    root_path: Path,
+    *,
+    budget_ledger=None,
+    trial_ledger=None,
+    receipts_in=None,
+    receipts_out=None,
+) -> tuple[Path | None, Path | None]:
+    """Resolve external read/write paths for persistent integer compute budget accounting."""
+    if budget_ledger is not None:
+        p = Path(budget_ledger)
+        if p.is_symlink():
+            raise ValueError('compute budget accounting file must not be a symlink')
+        require_external(root_path, p)
+        return p, p
+    if trial_ledger is not None:
+        tl = Path(trial_ledger)
+        require_external(root_path, tl)
+        sidecar = tl.with_name(f'{tl.name}.budget.json')
+        require_external(root_path, sidecar)
+        return sidecar, sidecar
+    read_p: Path | None = None
+    write_p: Path | None = None
+    if receipts_in is not None:
+        ri = Path(receipts_in)
+        require_external(root_path, ri)
+        read_p = ri.with_name(f'{ri.name}.budget.json')
+        require_external(root_path, read_p)
+    if receipts_out is not None:
+        ro = Path(receipts_out)
+        require_external(root_path, ro)
+        write_p = ro.with_name(f'{ro.name}.budget.json')
+        require_external(root_path, write_p)
+    return read_p, write_p
+
+
+def _load_budget_accounting(
+    root_path: Path,
+    read_path: Path | None,
+    *,
+    epoch: int,
+    trial_ledger=None,
+) -> tuple[dict, dict[str, dict]]:
+    """Restore monotonic cumulative compute usage for ``epoch`` from budget ledger and trial ledger."""
+    state: dict = {
+        'spent_cpu_ms': 0,
+        'attempts_used': 0,
+        'attempts_by_work': {},
+        'spent_usd_cents': 0,
+        'spent_tokens': 0,
+    }
+    epochs_map: dict[str, dict] = {}
+    if read_path is not None:
+        require_external(root_path, read_path)
+        if read_path.is_symlink():
+            raise ValueError('compute budget accounting file must not be a symlink')
+        if read_path.exists():
+            doc = load_json(read_path)
+            state, epochs_map = validate_accounting_document(doc, epoch=epoch)
+    if trial_ledger is not None:
+        tl_path = Path(trial_ledger)
+        prior_trials = [
+            r for r in load_trial_ledger(tl_path, chip_root=root_path)
+            if r['epoch'] == epoch
+        ]
+        state['attempts_used'] = max(state['attempts_used'], len(prior_trials))
+        work_counts: dict[str, int] = {}
+        for rec in prior_trials:
+            wid = str(rec['work'])
+            work_counts[wid] = work_counts.get(wid, 0) + 1
+        for wid, cnt in work_counts.items():
+            state['attempts_by_work'][wid] = max(state['attempts_by_work'].get(wid, 0), cnt)
+    return state, epochs_map
+
+
+def _write_budget_accounting(
+    root_path: Path,
+    write_path: Path,
+    *,
+    epoch: int,
+    state: dict,
+    prior_epochs: dict[str, dict],
+) -> dict:
+    """Atomically persist monotonic integer compute usage outside the chip repository."""
+    require_external(root_path, write_path)
+    if write_path.is_symlink():
+        raise ValueError('compute budget accounting file must not be a symlink')
+    doc = build_accounting_document(
+        epoch=epoch,
+        spent_cpu_ms=state['spent_cpu_ms'],
+        attempts_used=state['attempts_used'],
+        attempts_by_work=state['attempts_by_work'],
+        spent_usd_cents=state['spent_usd_cents'],
+        spent_tokens=state['spent_tokens'],
+        prior_epochs=prior_epochs,
+    )
+    write_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = write_path.with_name(f'.{write_path.name}.tmp.{os.getpid()}.{threading.get_ident()}')
+    raw = canonical(doc) + b'\n'
+    fd = os.open(tmp_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, write_path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return doc
+
+
+def _merge_budget_statuses(primary: dict, secondary: dict) -> dict:
+    """Combine work-level and chip-wide budget statuses conservatively (fail-closed)."""
+    violations = list(dict.fromkeys([*primary['violations'], *secondary['violations']]))
+    warnings = list(dict.fromkeys([*primary['warnings'], *secondary['warnings']]))
+    hard_stop = bool(primary['hard_stop'] or secondary['hard_stop'])
+    if not primary['usage_verified'] or not secondary['usage_verified']:
+        status = 'UNVERIFIED'
+    elif hard_stop:
+        status = 'STOP'
+    elif warnings:
+        status = 'WARN'
+    else:
+        status = 'OK'
+    return {
+        **primary,
+        'status': status,
+        'hard_stop': hard_stop,
+        'warnings': warnings,
+        'violations': violations,
+    }
 
 
 def _collect_and_archive_artifacts(
@@ -250,6 +395,10 @@ def run_work_oracle(
     allow_unfrozen_dry_run=False,
     expected_oracle_sha256=None,
     trial_ledger=None,
+    budget_ledger=None,
+    spent_usd_cents=0,
+    spent_tokens=None,
+    usage_verified=True,
     artifacts_out=None,
     timeout=None,
     patch=None,
@@ -306,6 +455,49 @@ def run_work_oracle(
         if hex_digest(expected_oracle_sha256, 'expected_oracle_sha256') != oracle_sha:
             raise ValueError('oracle tree hash mismatch against HG1 freeze')
 
+    root_path = Path(root)
+    work_budget_policy = extract_plan_budget_policy(plan, work_id=work_id)
+    total_budget_policy = extract_plan_budget_policy(plan)
+    caller_usd = require_nonneg_int(spent_usd_cents, 'budget.spent_usd_cents')
+    caller_tok = require_nonneg_int(spent_tokens, 'budget.spent_tokens') if spent_tokens is not None else None
+    if type(usage_verified) is not bool:
+        raise ValueError('expected bool for budget.usage_verified')
+    budget_read_p, budget_write_p = _resolve_budget_paths(
+        root_path, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
+    )
+    acct_state, prior_epochs = _load_budget_accounting(
+        root_path, budget_read_p, epoch=plan['epoch'], trial_ledger=trial_ledger,
+    )
+    eff_usd = max(acct_state['spent_usd_cents'], caller_usd)
+    eff_tok = (
+        max(acct_state['spent_tokens'], caller_tok)
+        if caller_tok is not None
+        else (acct_state['spent_tokens'] if acct_state['spent_tokens'] > 0 else None)
+    )
+    prior_work_attempts = acct_state['attempts_by_work'].get(work_id, 0)
+    prior_total_attempts = acct_state['attempts_used']
+    pre_work_budget = evaluate_compute_budget(
+        work_budget_policy,
+        spent_cpu_ms=acct_state['spent_cpu_ms'],
+        spent_usd_cents=eff_usd,
+        attempts_used=prior_work_attempts + 1,
+        spent_tokens=eff_tok,
+        usage_verified=usage_verified,
+        enforce_stop_pct=True,
+    )
+    pre_total_budget = evaluate_compute_budget(
+        total_budget_policy,
+        spent_cpu_ms=acct_state['spent_cpu_ms'],
+        spent_usd_cents=eff_usd,
+        attempts_used=prior_total_attempts + 1,
+        spent_tokens=eff_tok,
+        usage_verified=usage_verified,
+        enforce_stop_pct=True,
+    )
+    pre_budget = _merge_budget_statuses(pre_work_budget, pre_total_budget)
+    if pre_budget['hard_stop']:
+        raise ValueError('; '.join(pre_budget['violations']))
+
     if patch is not None:
         val = validate_structured_output('work_design_patch', patch, plan=plan, work_id=work_id)
         if not val['valid']:
@@ -339,6 +531,7 @@ def run_work_oracle(
         cand_scope = {k: candidate_files[k] for k in scope if k in candidate_files}
         _write_tree(scratch, {**base_ws, **cand_scope}, readonly=True)
         art_scratch = (scratch / '.prism_artifacts') if art_out_path is not None else None
+        exec_t0_ns = time.monotonic_ns()
         measurement = _exec_oracle(
             scratch,
             oracle_cmd,
@@ -352,6 +545,7 @@ def run_work_oracle(
             toolchain_env=tc_env,
             artifacts_dir=art_scratch,
         )
+        exec_cpu_ms = max(0, (time.monotonic_ns() - exec_t0_ns) // 1_000_000)
         if art_out_path is not None and art_scratch is not None:
             archived_info = _collect_and_archive_artifacts(
                 art_scratch, art_out_path / work_id, measurement, owner_label=work_id,
@@ -360,6 +554,36 @@ def run_work_oracle(
     gate = evaluate_work_gate(plan, budget, measurement)
     if gate['work'] != work_id:
         raise ValueError('oracle returned measurement for a different work_id')
+
+    acct_state['spent_cpu_ms'] += exec_cpu_ms
+    acct_state['attempts_used'] = prior_total_attempts + 1
+    acct_state['attempts_by_work'][work_id] = prior_work_attempts + 1
+    acct_state['spent_usd_cents'] = eff_usd
+    if eff_tok is not None:
+        acct_state['spent_tokens'] = eff_tok
+    if budget_write_p is not None:
+        _write_budget_accounting(
+            root_path, budget_write_p, epoch=plan['epoch'], state=acct_state, prior_epochs=prior_epochs,
+        )
+    post_work_budget = evaluate_compute_budget(
+        work_budget_policy,
+        spent_cpu_ms=acct_state['spent_cpu_ms'],
+        spent_usd_cents=eff_usd,
+        attempts_used=acct_state['attempts_by_work'][work_id],
+        spent_tokens=eff_tok,
+        usage_verified=usage_verified,
+        enforce_stop_pct=True,
+    )
+    post_total_budget = evaluate_compute_budget(
+        total_budget_policy,
+        spent_cpu_ms=acct_state['spent_cpu_ms'],
+        spent_usd_cents=eff_usd,
+        attempts_used=acct_state['attempts_used'],
+        spent_tokens=eff_tok,
+        usage_verified=usage_verified,
+        enforce_stop_pct=True,
+    )
+    compute_budget_status = _merge_budget_statuses(post_work_budget, post_total_budget)
 
     scope_blobs = {k: candidate_files[k] for k in scope if k in candidate_files}
     dut_sha = (
@@ -381,6 +605,7 @@ def run_work_oracle(
         'changed_files': changed,
         'gate': gate,
         'measurement': measurement,
+        'compute_budget_status': compute_budget_status,
     }
     if tc_env is not None:
         out['toolchain_provenance'] = tc_env['provenance']
@@ -481,8 +706,8 @@ def run_work_oracle(
             hard_blocker_count=0 if gate['result'] == 'Pass' else 1,
             pending_check_count=0,
             budget_state={
-                'remaining_usd_cents': int(cb['hard_cap_usd_cents']),
-                'spent_usd_cents': 0,
+                'remaining_usd_cents': max(0, int(cb['hard_cap_usd_cents']) - eff_usd),
+                'spent_usd_cents': eff_usd,
                 'attempts_used': len(history),
                 'attempts_max': max_att,
             },
@@ -643,6 +868,10 @@ def run_chip_dag(
     receipts_in=None,
     receipts_out=None,
     trial_ledger=None,
+    budget_ledger=None,
+    spent_usd_cents=0,
+    spent_tokens=None,
+    usage_verified=True,
     artifacts_out=None,
     meso_propose=True,
     max_workers=4,
@@ -751,9 +980,93 @@ def run_chip_dag(
     work_results: dict[str, dict] = {}
     failed_works: dict[str, dict] = {}
     quarantined_works: dict[str, list[str]] = {}
+    budget_stopped_works: list[str] = []
     frontier_trace: list[dict] = []
     ledger_lock = Lock()
     t0_ns = time.monotonic_ns()
+
+    total_budget_policy = extract_plan_budget_policy(plan)
+    work_budget_policies = {wid: extract_plan_budget_policy(plan, work_id=wid) for wid in work_ids}
+    caller_usd = require_nonneg_int(spent_usd_cents, 'budget.spent_usd_cents')
+    caller_tok = require_nonneg_int(spent_tokens, 'budget.spent_tokens') if spent_tokens is not None else None
+    if type(usage_verified) is not bool:
+        raise ValueError('expected bool for budget.usage_verified')
+    budget_read_p, budget_write_p = _resolve_budget_paths(
+        root_path,
+        budget_ledger=budget_ledger,
+        trial_ledger=trial_ledger,
+        receipts_in=receipts_in,
+        receipts_out=receipts_out,
+    )
+    acct_state, prior_epochs = _load_budget_accounting(
+        root_path, budget_read_p, epoch=plan['epoch'], trial_ledger=trial_ledger,
+    )
+    acct_state['spent_usd_cents'] = max(acct_state['spent_usd_cents'], caller_usd)
+    if caller_tok is not None:
+        acct_state['spent_tokens'] = max(acct_state['spent_tokens'], caller_tok)
+    in_flight_start_ns: dict[str, int] = {}
+    budget_stopped = False
+
+    def _eval_dag_budget_locked(*, pending_work: str | None = None, extra_attempts: int = 0) -> dict:
+        now_ns = time.monotonic_ns()
+        in_flight_ms = sum(max(0, (now_ns - s_ns) // 1_000_000) for s_ns in in_flight_start_ns.values())
+        eff_cpu_ms = acct_state['spent_cpu_ms'] + in_flight_ms
+        eff_attempts = acct_state['attempts_used'] + len(in_flight_start_ns) + extra_attempts
+        eff_tok_val = (
+            acct_state['spent_tokens']
+            if (caller_tok is not None or acct_state['spent_tokens'] > 0)
+            else None
+        )
+        total_st = evaluate_compute_budget(
+            total_budget_policy,
+            spent_cpu_ms=eff_cpu_ms,
+            spent_usd_cents=acct_state['spent_usd_cents'],
+            attempts_used=eff_attempts,
+            spent_tokens=eff_tok_val,
+            usage_verified=usage_verified,
+            enforce_stop_pct=True,
+        )
+        if pending_work is not None and pending_work in work_budget_policies:
+            in_flight_same = 1 if pending_work in in_flight_start_ns else 0
+            work_att = acct_state['attempts_by_work'].get(pending_work, 0) + in_flight_same + extra_attempts
+            work_st = evaluate_compute_budget(
+                work_budget_policies[pending_work],
+                spent_cpu_ms=eff_cpu_ms,
+                spent_usd_cents=acct_state['spent_usd_cents'],
+                attempts_used=work_att,
+                spent_tokens=eff_tok_val,
+                usage_verified=usage_verified,
+                enforce_stop_pct=True,
+            )
+            return _merge_budget_statuses(total_st, work_st)
+        return total_st
+
+    def _record_budget_completion_locked(node_label: str, exec_ms: int, *, is_work: bool) -> None:
+        in_flight_start_ns.pop(node_label, None)
+        acct_state['spent_cpu_ms'] += max(0, exec_ms)
+        if is_work:
+            acct_state['attempts_used'] += 1
+            acct_state['attempts_by_work'][node_label] = acct_state['attempts_by_work'].get(node_label, 0) + 1
+        if budget_write_p is not None and not status_only:
+            _write_budget_accounting(
+                root_path, budget_write_p, epoch=plan['epoch'], state=acct_state, prior_epochs=prior_epochs,
+            )
+
+    def _mark_budget_stopped_work(wid: str) -> None:
+        if wid in budget_stopped_works:
+            return
+        budget_stopped_works.append(wid)
+        b_ms = _elapsed_ms()
+        crit_b = bool(compiled_graph['works'][wid]['on_critical_path']) if wid in compiled_graph['works'] else False
+        frontier_trace.append({
+            'work': wid,
+            'resolution': 'budget_stopped',
+            'admitted_ms': b_ms,
+            'completed_ms': b_ms,
+            'duration_ms': 0,
+            'on_critical_path': crit_b,
+            'quarantined_by': [],
+        })
 
     def _elapsed_ms() -> int:
         return max(0, (time.monotonic_ns() - t0_ns) // 1_000_000)
@@ -786,18 +1099,24 @@ def run_chip_dag(
 
     def _worker(wid: str) -> dict:
         overlay = list(compiled_graph['works'][wid]['overlay_write_scope'])
-        res = _execute_work_in_isolated_scratch(
-            work_id=wid,
-            plan=plan,
-            budget=budget,
-            frozen_commit=frozen_commit,
-            candidate_commit=candidate_commit,
-            frozen_files=frozen_files,
-            candidate_files=candidate_files,
-            overlay_scopes=overlay,
-            timeout=timeout,
-            artifacts_out=art_out_path,
-        )
+        w_t0_ns = time.monotonic_ns()
+        try:
+            res = _execute_work_in_isolated_scratch(
+                work_id=wid,
+                plan=plan,
+                budget=budget,
+                frozen_commit=frozen_commit,
+                candidate_commit=candidate_commit,
+                frozen_files=frozen_files,
+                candidate_files=candidate_files,
+                overlay_scopes=overlay,
+                timeout=timeout,
+                artifacts_out=art_out_path,
+            )
+        finally:
+            w_cpu_ms = max(0, (time.monotonic_ns() - w_t0_ns) // 1_000_000)
+            with ledger_lock:
+                _record_budget_completion_locked(wid, w_cpu_ms, is_work=True)
         if trial_ledger is not None:
             own_changed = [f for f in changed_files if f in set(plan['subagent_tasks'][wid]['write_scope'])]
             with ledger_lock:
@@ -892,12 +1211,29 @@ def run_chip_dag(
                             completed_ms=now_ms, on_critical_path=crit, quarantined_by=q_roots,
                         )
                 for disp_wid in step['dispatch']:
+                    with ledger_lock:
+                        pre_st = _eval_dag_budget_locked(pending_work=disp_wid, extra_attempts=1)
+                        if budget_stopped or pre_st['hard_stop']:
+                            budget_stopped = True
+                            can_submit = False
+                        else:
+                            in_flight_start_ns[disp_wid] = time.monotonic_ns()
+                            can_submit = True
+                    if not can_submit:
+                        f_state['running'].discard(disp_wid)
+                        _mark_budget_stopped_work(disp_wid)
+                        continue
                     disp_ms = _elapsed_ms()
                     admitted_at[disp_wid] = disp_ms
                     recorded_inputs_at_dispatch[disp_wid] = dict(cur_dag['nodes'][disp_wid]['inputs'])
                     if emitter is not None:
                         emitter.mark_work_running(disp_wid, elapsed_ms=disp_ms)
                     in_flight[pool.submit(_worker, disp_wid)] = disp_wid
+
+                if budget_stopped:
+                    for rem_wid in sorted(list(f_state['pending']), key=work_ids.index):
+                        f_state['pending'].remove(rem_wid)
+                        _mark_budget_stopped_work(rem_wid)
 
                 if not in_flight:
                     for rem_wid in list(f_state['pending']):
@@ -1011,11 +1347,23 @@ def run_chip_dag(
                 continue
 
             wave_start_ms = _elapsed_ms()
-            if emitter is not None:
-                for wid in to_run:
-                    emitter.mark_work_running(wid, elapsed_ms=wave_start_ms)
             with ThreadPoolExecutor(max_workers=min(int(max_workers), len(to_run))) as pool:
-                futures = [(wid, pool.submit(_worker, wid)) for wid in to_run]
+                futures: list[tuple[str, Future[dict]]] = []
+                for wid in to_run:
+                    with ledger_lock:
+                        pre_st = _eval_dag_budget_locked(pending_work=wid, extra_attempts=1)
+                        if budget_stopped or pre_st['hard_stop']:
+                            budget_stopped = True
+                            can_submit = False
+                        else:
+                            in_flight_start_ns[wid] = time.monotonic_ns()
+                            can_submit = True
+                    if not can_submit:
+                        _mark_budget_stopped_work(wid)
+                        continue
+                    if emitter is not None:
+                        emitter.mark_work_running(wid, elapsed_ms=wave_start_ms)
+                    futures.append((wid, pool.submit(_worker, wid)))
                 wave_outputs = [(wid, fut.result(), _elapsed_ms()) for wid, fut in futures]
 
             for wid, res, done_ms in wave_outputs:
@@ -1086,9 +1434,22 @@ def run_chip_dag(
                     except ValueError:
                         restored = False
             if not restored:
-                # Receipt lacked usable measurement -> re-execute this Work cleanly!
+                # Receipt lacked usable measurement -> re-execute this Work cleanly (if within budget)!
                 active_receipts.pop(wid, None)
                 reused_set.discard(wid)
+                with ledger_lock:
+                    pre_reexec = _eval_dag_budget_locked(pending_work=wid, extra_attempts=1)
+                    if budget_stopped or pre_reexec['hard_stop']:
+                        budget_stopped = True
+                        can_reexec = False
+                    else:
+                        in_flight_start_ns[wid] = time.monotonic_ns()
+                        can_reexec = True
+                if not can_reexec:
+                    _mark_budget_stopped_work(wid)
+                    executed_works = [w for w in work_ids if w in work_results and w not in reused_set]
+                    reused_works = [w for w in work_ids if w in reused_set]
+                    continue
                 res = _worker(wid)
                 work_results[wid] = res
                 executed_works = [w for w in work_ids if w in work_results and w not in reused_set]
@@ -1156,43 +1517,60 @@ def run_chip_dag(
                     active_integration_receipts.pop(ig_node, None)
 
             if not restored_ig:
-                ig_res = _execute_integration_in_isolated_scratch(
-                    node_id=ig_node,
-                    plan=plan,
-                    frozen_commit=frozen_commit,
-                    candidate_commit=candidate_commit,
-                    frozen_files=frozen_files,
-                    candidate_files=candidate_files,
-                    union_scope=union_scope,
-                    timeout=timeout,
-                    artifacts_out=art_out_path,
-                )
-                integration_results[ig_node] = ig_res
-                if ig_res['gate']['result'] == 'Pass':
-                    active_integration_receipts[ig_node] = build_integration_receipt(
-                        epoch=plan['epoch'],
-                        node_id=ig_node,
-                        oracle_tree_sha256=oracle_sha,
-                        recorded_inputs=dict(ig_state['inputs']),
-                        measurement=ig_res['measurement'],
-                        plan=plan,
-                    )
+                with ledger_lock:
+                    pre_ig = _eval_dag_budget_locked(extra_attempts=0)
+                    if budget_stopped or pre_ig['hard_stop']:
+                        budget_stopped = True
+                        can_run_ig = False
+                    else:
+                        in_flight_start_ns[ig_node] = time.monotonic_ns()
+                        can_run_ig = True
+                if not can_run_ig:
+                    _mark_budget_stopped_work(ig_node)
                 else:
-                    active_integration_receipts.pop(ig_node, None)
-                    integration_failures[ig_node] = list(ig_res['gate']['reasons'])
-                final_dag = evaluate_chip_dag(
-                    nodes=nodes,
-                    plan=plan,
-                    budget_doc=budget,
-                    contract_digests=contract_digests,
-                    design_digests=design_digests,
-                    oracle_tree_sha256=oracle_sha,
-                    skeleton_frozen=g1_effective,
-                    l1_passed=g1_effective,
-                    work_receipts=active_receipts,
-                    integration_receipts=active_integration_receipts,
-                    integration_failures=integration_failures,
-                )
+                    ig_t0_ns = time.monotonic_ns()
+                    try:
+                        ig_res = _execute_integration_in_isolated_scratch(
+                            node_id=ig_node,
+                            plan=plan,
+                            frozen_commit=frozen_commit,
+                            candidate_commit=candidate_commit,
+                            frozen_files=frozen_files,
+                            candidate_files=candidate_files,
+                            union_scope=union_scope,
+                            timeout=timeout,
+                            artifacts_out=art_out_path,
+                        )
+                    finally:
+                        ig_cpu_ms = max(0, (time.monotonic_ns() - ig_t0_ns) // 1_000_000)
+                        with ledger_lock:
+                            _record_budget_completion_locked(ig_node, ig_cpu_ms, is_work=False)
+                    integration_results[ig_node] = ig_res
+                    if ig_res['gate']['result'] == 'Pass':
+                        active_integration_receipts[ig_node] = build_integration_receipt(
+                            epoch=plan['epoch'],
+                            node_id=ig_node,
+                            oracle_tree_sha256=oracle_sha,
+                            recorded_inputs=dict(ig_state['inputs']),
+                            measurement=ig_res['measurement'],
+                            plan=plan,
+                        )
+                    else:
+                        active_integration_receipts.pop(ig_node, None)
+                        integration_failures[ig_node] = list(ig_res['gate']['reasons'])
+                    final_dag = evaluate_chip_dag(
+                        nodes=nodes,
+                        plan=plan,
+                        budget_doc=budget,
+                        contract_digests=contract_digests,
+                        design_digests=design_digests,
+                        oracle_tree_sha256=oracle_sha,
+                        skeleton_frozen=g1_effective,
+                        l1_passed=g1_effective,
+                        work_receipts=active_receipts,
+                        integration_receipts=active_integration_receipts,
+                        integration_failures=integration_failures,
+                    )
 
     artifact_manifest_path: str | None = None
     artifact_manifest_sha256: str | None = None
@@ -1275,6 +1653,13 @@ def run_chip_dag(
         }
         out_path.write_bytes(canonical(bundle_out) + b'\n')
 
+    with ledger_lock:
+        if budget_write_p is not None and not status_only:
+            _write_budget_accounting(
+                root_path, budget_write_p, epoch=plan['epoch'], state=acct_state, prior_epochs=prior_epochs,
+            )
+        final_budget_status = _eval_dag_budget_locked(extra_attempts=0)
+
     if emitter is not None:
         emitter.finish_dag(final_dag=final_dag, meso_count=len(meso_proposals))
 
@@ -1302,7 +1687,10 @@ def run_chip_dag(
         },
         'frontier_trace': frontier_trace,
         'dag_status': final_dag,
+        'compute_budget_status': final_budget_status,
     }
+    if budget_stopped_works:
+        out_report['budget_stopped_works'] = list(budget_stopped_works)
     if artifact_manifest_path is not None:
         out_report['artifact_manifest_path'] = artifact_manifest_path
         out_report['artifact_manifest_sha256'] = artifact_manifest_sha256
