@@ -773,13 +773,30 @@ def run_ralplan_evidence_pass(
     eff_progress = progress_out if progress_out is not None else resolve_default_progress_path(root_path)
     emitter: ProgressEmitter | None = None
     if eff_progress is not None:
-        contract_doc = parse_json(files['governance/contract.json']) if 'governance/contract.json' in files else None
+        contract_doc = None
+        if 'governance/contract.json' in files:
+            try:
+                contract_doc = parse_json(files['governance/contract.json'])
+            except ValueError:
+                contract_doc = None
         p_name = (
             str(contract_doc.get('chip_name') or contract_doc.get('project') or '')[:120]
             if isinstance(contract_doc, dict) else ''
         ) or root_path.name or 'prism-chip'
-        plan_tmp = parse_json(files[PLAN_PATH]) if PLAN_PATH in files else {}
-        bud_tmp = parse_quantities(files['governance/budget.yaml']) if 'governance/budget.yaml' in files else None
+        plan_tmp: dict[str, Any] = {}
+        if PLAN_PATH in files:
+            try:
+                parsed_p = parse_json(files[PLAN_PATH])
+                if isinstance(parsed_p, dict):
+                    plan_tmp = parsed_p
+            except ValueError:
+                plan_tmp = {}
+        bud_tmp = None
+        if 'governance/budget.yaml' in files:
+            try:
+                bud_tmp = parse_quantities(files['governance/budget.yaml'])
+            except ValueError:
+                bud_tmp = None
         w_tmp = list(((plan_tmp.get('dag') or {}).get('work_nodes') or ['W_core']))
         emitter = ProgressEmitter(
             eff_progress,
@@ -799,6 +816,68 @@ def run_ralplan_evidence_pass(
             skeleton_status='Pending',
             hg1_state='pre_hg1',
         )
+
+    # Validate governance/contract.json canonical JSON (exact integers, no floats) BEFORE toolchain checks
+    # so contract formatting errors are never misclassified as PDK/EDA toolchain anomalies.
+    if 'governance/contract.json' in files:
+        try:
+            parse_json(files['governance/contract.json'])
+        except ValueError as exc:
+            err_msg = str(exc)
+            is_float = 'float' in err_msg.lower()
+            next_act = (
+                'governance/contract.json の小数値を整数単位（ms/us/ns/uV/uA 等）へ換算してコミットしてください'
+                if is_float
+                else 'governance/contract.json の JSON 構文とキー制約を修正してコミットしてください'
+            )
+            contract_reasons = [{
+                'code': 'CONTRACT_JSON_INVALID',
+                'target': 'governance/contract.json',
+                'node': 'skeleton',
+                'actual': err_msg[:120],
+                'threshold': '正規 JSON（浮動小数不可・整数単位）' if is_float else '正規 JSON オブジェクト',
+                'next_action': next_act,
+                'owner': 'human',
+            }]
+            if emitter is not None:
+                emitter.update_pre_hg1_stage(
+                    stage_action='Contract Validation',
+                    outcome='BLOCKED',
+                    summary=f'governance/contract.json validation failed: {err_msg[:120]}',
+                    skeleton_status='Fail',
+                    hg1_state='pre_hg1',
+                    blocked_reasons=contract_reasons,
+                )
+            contract_payload = {
+                'schema': RALPLAN_EVIDENCE_SCHEMA,
+                'commit_sha': commit,
+                'snapshot_sha256': snap_sha,
+                'min_reserve_permille': min_reserve_permille or 150,
+                'axis_reserves': [],
+                'status': 'MECHANICAL_BLOCKED',
+                'blocked_reasons': contract_reasons,
+                'feasibility_evidence': {},
+                'walking_skeleton_evidence': {
+                    'snapshot_sha256': snap_sha,
+                    'l1_passed': False,
+                    'l1_measurement_sha256': '',
+                    'l1_blockers': ['contract_json_invalid'],
+                    'dag_dry_run_passed': False,
+                    'executed_works': [],
+                    'failed_works': [],
+                    'write_scope_tamper_rejected': False,
+                    'tamper_probe_detail': 'governance/contract.json の構文または整数規約エラーのため停止',
+                    'oracle_tree_sha256': oracle_sha,
+                    'plan_sha256': '',
+                },
+                'waves': [],
+            }
+            canonical(contract_payload)
+            if output_path is not None:
+                require_external(root_path, output_path)
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_bytes(canonical(contract_payload) + b'\n')
+            return contract_payload
 
     # G-07 / H-09: Verify declared PDK & EDA toolchain BEFORE running Feasibility Study or spending any LLM tokens.
     prism_cfg = parse_json(files['prism.json']) if 'prism.json' in files else None

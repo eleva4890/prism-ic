@@ -2266,6 +2266,7 @@ async function runPreHg1Workflow(
       }),
     });
 
+    const expectedChModel = archAlias || archModel || 'prism-architect';
     const challengeRes = await runStructuredSubagent(ctx, {
       role: 'prism-architect',
       mode: 'pre_hg1_challenge',
@@ -2276,13 +2277,14 @@ async function runPreHg1Workflow(
       wrapUpMs: stepWrapUpMs,
       task:
         'Challenge the planner_blueprint against the deterministic Feasibility Study, Walking Skeleton evidence, ' +
-        'and governance files. Set model to your exact assigned_model and echo the exact snapshot_sha256. ' +
+        `and governance files. Set "model" strictly to the exact literal string ${JSON.stringify(expectedChModel)} ` +
+        'and echo the exact snapshot_sha256. ' +
         'Return REVISE if any assumption or binding is unsupported. ' +
         'Set requires_repo_edit=true ONLY if fixing the issue requires modifying committed governance/* or verify/* files; ' +
         'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
       data: {
         iteration,
-        assigned_model: archAlias || archModel || 'prism-architect',
+        assigned_model: expectedChModel,
         snapshot_sha256: snapshotSha,
         interview_check: interview,
         ...chipContext,
@@ -2291,6 +2293,7 @@ async function runPreHg1Workflow(
         evidence,
         ...(lastConditionDiff ? { condition_diff: lastConditionDiff } : {}),
       },
+      normalizeBeforeValidate: archAlias ? payload => ({ ...payload, model: archAlias }) : undefined,
       async validateSemantic(payload) {
         if (snapshotSha && payload.snapshot_sha256 !== snapshotSha) {
           return { valid: false, errors: ['$.snapshot_sha256 [snapshot_mismatch]: must match evidence snapshot_sha256'] };
@@ -2532,6 +2535,7 @@ async function runPreHg1Workflow(
       }),
     });
 
+    const expectedCrModel = revAlias || revModel || 'prism-reviewer';
     const criticRes = await runStructuredSubagent(ctx, {
       role: 'prism-reviewer',
       mode: 'pre_hg1_critic',
@@ -2542,13 +2546,14 @@ async function runPreHg1Workflow(
       wrapUpMs: stepWrapUpMs,
       task:
         'Independently audit the planner_blueprint, deterministic evidence, governance files, and challenger_review. ' +
-        'Set model to your exact assigned_model and echo the exact snapshot_sha256. ' +
+        `Set "model" strictly to the exact literal string ${JSON.stringify(expectedCrModel)} ` +
+        '(never copy challenger_review.model or prism-architect/prism-builder models) and echo the exact snapshot_sha256. ' +
         'Return REJECT if any P0 loophole, reward-hacking gap, or missing macro guard exists. ' +
         'Set requires_repo_edit=true ONLY if fixing the defect requires modifying committed governance/* or verify/* files; ' +
         'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
       data: {
         iteration,
-        assigned_model: revAlias || revModel || 'prism-reviewer',
+        assigned_model: expectedCrModel,
         snapshot_sha256: snapshotSha,
         interview_check: interview,
         ...chipContext,
@@ -2558,6 +2563,10 @@ async function runPreHg1Workflow(
         challenge,
         ...(lastConditionDiff ? { condition_diff: lastConditionDiff } : {}),
       },
+      // Host-authoritative model attribution: prismGuardHooks locks dispatch to HEAD:prism.json prism-reviewer,
+      // preventing LLMs (e.g. Gemini) from triggering spurious same_vendor_critic retries by echoing challenge.model.
+      // Cross-vendor enforcement stays 100% fail-closed because revAlias comes from committed HEAD:prism.json.
+      normalizeBeforeValidate: revAlias ? payload => ({ ...payload, model: revAlias }) : undefined,
       async validateSemantic(payload) {
         if (snapshotSha && payload.snapshot_sha256 !== snapshotSha) {
           return { valid: false, errors: ['$.snapshot_sha256 [snapshot_mismatch]: must match evidence snapshot_sha256'] };

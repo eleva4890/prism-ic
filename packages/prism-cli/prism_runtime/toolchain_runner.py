@@ -87,6 +87,14 @@ def has_toolchain_declaration(root: Path | str | None = None, *, files: dict[str
     return (Path(root) / TOOLCHAIN_PATH).is_file()
 
 
+def _wrap_json_parse_error(rel_path: str, exc: ValueError) -> ValueError:
+    msg = str(exc)
+    hint = ''
+    if 'float' in msg.lower():
+        hint = ' (PRISM canonical JSON forbids floats; convert fractional values to scaled integer units e.g. ms/us/ns/uV/uA)'
+    return ValueError(f'invalid {rel_path}: {msg}{hint}')
+
+
 def _load_declaration_and_contract(
     root: Path | str | None,
     *,
@@ -96,8 +104,16 @@ def _load_declaration_and_contract(
     if files is not None:
         if TOOLCHAIN_PATH not in files:
             raise ValueError(f'missing {TOOLCHAIN_PATH}')
-        raw_tc = parse_json(files[TOOLCHAIN_PATH])
-        raw_contract = parse_json(files['governance/contract.json']) if 'governance/contract.json' in files else None
+        try:
+            raw_tc = parse_json(files[TOOLCHAIN_PATH])
+        except ValueError as exc:
+            raise _wrap_json_parse_error(TOOLCHAIN_PATH, exc) from exc
+        raw_contract = None
+        if 'governance/contract.json' in files:
+            try:
+                raw_contract = parse_json(files['governance/contract.json'])
+            except ValueError as exc:
+                raise _wrap_json_parse_error('governance/contract.json', exc) from exc
     else:
         if root is None:
             raise ValueError('root or files required to load toolchain declaration')
@@ -105,9 +121,17 @@ def _load_declaration_and_contract(
         tc_path = root_p / TOOLCHAIN_PATH
         if not tc_path.is_file():
             raise ValueError(f'missing {TOOLCHAIN_PATH}')
-        raw_tc = load_json(tc_path)
+        try:
+            raw_tc = load_json(tc_path)
+        except ValueError as exc:
+            raise _wrap_json_parse_error(TOOLCHAIN_PATH, exc) from exc
         c_path = root_p / 'governance' / 'contract.json'
-        raw_contract = load_json(c_path) if c_path.is_file() else None
+        raw_contract = None
+        if c_path.is_file():
+            try:
+                raw_contract = load_json(c_path)
+            except ValueError as exc:
+                raise _wrap_json_parse_error('governance/contract.json', exc) from exc
     contract_dict = raw_contract if isinstance(raw_contract, dict) else None
     return validate_toolchain_declaration(raw_tc, contract=contract_dict, intent_spec=intent_spec)
 

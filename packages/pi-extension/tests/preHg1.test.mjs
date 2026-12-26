@@ -1065,3 +1065,77 @@ test('V-17..V-22 acceptance criteria: total timebox across retries, timeout hand
       rmSync(tmp, { recursive: true, force: true });
     }
   }));
+
+test('r17: host-authoritative critic model prevents Gemini same_vendor_critic retry when echoing challenger model', () =>
+  makeEnv(async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'prism-r17-critic-'));
+    const intentFile = join(tmp, 'intent.json');
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'demo' }));
+    try {
+      const { ctx, calls } = makeCtx({ interviewReady: true });
+      const origShell = ctx.shell;
+      const origAgent = ctx.agent;
+      let criticValidatedModels = [];
+      let criticAgentCalls = 0;
+
+      // Simulate OpenAI Architect/Builder + Google Gemini cross-vendor Reviewer in HEAD:prism.json
+      ctx.shell = async (cmd, opts) => {
+        if (cmd.includes('git show') && opts?.env?.PRISM_HEAD_FILE === 'prism.json') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              schema: 'prism.project/v1',
+              mode: 'chip',
+              models: {
+                'prism-architect': 'openai-codex/gpt-6.3-astra:high',
+                'prism-builder': 'openai-codex/gpt-6.3-astra:medium',
+                'prism-reviewer': 'google-ai-ultra/gemini-4-carbon:high',
+              },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd.includes('schema --validate') && opts?.env?.PRISM_SCHEMA_NAME === 'critic_review') {
+          const payload = JSON.parse(opts?.env?.PRISM_SCHEMA_PAYLOAD ?? '{}');
+          criticValidatedModels.push(payload.model);
+          const sameVendor = String(payload.model || '').startsWith('openai-codex/');
+          return {
+            exitCode: sameVendor ? 1 : 0,
+            stdout: JSON.stringify({
+              valid: !sameVendor,
+              errors: sameVendor ? [{ path: '$.model', code: 'same_vendor_critic', message: 'same vendor' }] : [],
+            }),
+            stderr: '',
+          };
+        }
+        return origShell(cmd, opts);
+      };
+
+      // Gemini Reviewer mistakenly echoes Architect's openai-codex model in raw JSON reply on attempt 1
+      ctx.agent = async (prompt, options) => {
+        if (options.prismMode === 'pre_hg1_critic') {
+          criticAgentCalls += 1;
+          assert.ok(prompt.includes('google-ai-ultra/gemini-4-carbon:high'));
+          return {
+            model: 'openai-codex/gpt-6.3-astra:high',
+            snapshot_sha256: SNAP,
+            verdict: 'APPROVE',
+            requires_repo_edit: false,
+            p0_loopholes: [],
+            p1_findings: [],
+            macro_guards_verified: true,
+            rationale: 'Audited cleanly',
+          };
+        }
+        return origAgent(prompt, options);
+      };
+
+      const res = await prismPreHg1Ralplan.run({ intent_path: intentFile }, ctx);
+      assert.equal(res.report.status, 'READY_FOR_HG1_DOSSIER');
+      assert.equal(criticAgentCalls, 1, 'should pass on attempt 1 with zero same_vendor_critic retry');
+      assert.deepEqual(criticValidatedModels, ['google-ai-ultra/gemini-4-carbon:high']);
+      assert.ok(calls.some(c => c.kind === 'shell'));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }));

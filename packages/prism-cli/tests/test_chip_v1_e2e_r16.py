@@ -786,6 +786,36 @@ class R16FindingsTests(unittest.TestCase):
             self.assertEqual(rep['dag_status']['nodes']['I_top']['status'], 'Unverified')
             self.assertEqual(rep['dag_status']['nodes']['I_top']['reasons'], ['ready_for_top_signoff'])
 
+    def test_r17_contract_float_reported_as_contract_error_not_toolchain_failure(self):
+        with TemporaryDirectory(prefix='prism-r17-float-', dir='/tmp') as td:
+            repo = Path(td) / 'chip'
+            repo.mkdir()
+            _make_full_chip_repo(repo, with_integration_gate=False, with_toolchain=True)
+            # Inject a floating-point value (e.g. 0.5 seconds) into governance/contract.json
+            (repo / 'governance/contract.json').write_text(
+                json.dumps({'schema': 'prism.contract/v1', 'pdk': 'generic-demo', 'startup_sec': 0.5}) + '\n',
+                encoding='utf-8',
+            )
+            _git(repo, 'add', 'governance/contract.json')
+            _git(repo, 'commit', '-m', 'add float to contract')
+            head = _git(repo, 'rev-parse', 'HEAD')
+
+            ev = pre_hg1_runner.run_ralplan_evidence_pass(repo, head)
+            self.assertEqual(ev['status'], 'MECHANICAL_BLOCKED')
+            codes = [r['code'] for r in ev['blocked_reasons']]
+            self.assertEqual(codes, ['CONTRACT_JSON_INVALID'])
+            self.assertNotIn('TOOLCHAIN_MISSING_OR_MISMATCH', codes)
+            self.assertEqual(ev['blocked_reasons'][0]['target'], 'governance/contract.json')
+            self.assertEqual(ev['walking_skeleton_evidence']['l1_blockers'], ['contract_json_invalid'])
+            self.assertNotIn('toolchain_check', ev)
+
+            # Direct toolchain_runner check also attributes error clearly to governance/contract.json
+            with self.assertRaises(ValueError) as ctx:
+                toolchain_runner.check_toolchain(repo)
+            self.assertIn('governance/contract.json', str(ctx.exception))
+            self.assertIn('no floats', str(ctx.exception))
+            self.assertIn('scaled integer units', str(ctx.exception))
+
 
 if __name__ == '__main__':
     unittest.main()

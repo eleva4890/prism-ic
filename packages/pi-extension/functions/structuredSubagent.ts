@@ -35,6 +35,7 @@ export type StructuredSubagentSpec = {
   readonly allowTimeoutHandoff?: boolean;
   readonly clock?: () => number;
   readonly invoke?: (prompt: string, options: AgentOptions, attemptData: JsonValue) => Promise<unknown>;
+  readonly normalizeBeforeValidate?: (payload: Record<string, JsonValue>) => Record<string, JsonValue>;
   readonly validateSemantic?: (
     payload: Record<string, JsonValue>,
   ) => Promise<StructuredValidationResult> | StructuredValidationResult;
@@ -79,7 +80,7 @@ export function validateJsonSchemaSubset(schema: JsonValue, instance: unknown, p
   }
 
   if (Array.isArray(schema.enum) && !schema.enum.includes(instance as JsonValue)) {
-    errors.push(`${path} [enum_mismatch]: value not in allowed enum`);
+    errors.push(`${path} [enum_mismatch]: value not in allowed enum ${JSON.stringify(schema.enum)}`);
     return errors;
   }
 
@@ -357,28 +358,30 @@ export async function runStructuredSubagent(
     }
     const stageAErrors: string[] = [];
     let payloadSha256 = '';
+    let normalizedReply: Record<string, JsonValue> | null = null;
     if (!record(rawReply)) {
       stageAErrors.push('$ [type_error]: expected JSON object from terminating result tool');
     } else {
+      normalizedReply = spec.normalizeBeforeValidate ? spec.normalizeBeforeValidate(rawReply) : rawReply;
       try {
-        payloadSha256 = sha256Hex(canonical(rawReply));
+        payloadSha256 = sha256Hex(canonical(normalizedReply));
       } catch (err) {
         stageAErrors.push(`$ [non_canonical_json]: ${err instanceof Error ? err.message : 'non-canonical value'}`);
       }
-      stageAErrors.push(...validateJsonSchemaSubset(spec.outputSchema, rawReply));
+      stageAErrors.push(...validateJsonSchemaSubset(spec.outputSchema, normalizedReply));
     }
 
     let allErrors = stageAErrors;
     let customRepair: string | undefined;
-    if (allErrors.length === 0 && record(rawReply) && spec.validateSemantic) {
-      const sem = await spec.validateSemantic(rawReply);
+    if (allErrors.length === 0 && normalizedReply !== null && spec.validateSemantic) {
+      const sem = await spec.validateSemantic(normalizedReply);
       if (!sem.valid) {
         allErrors = sem.errors?.length ? [...sem.errors] : ['$ [semantic_invariant]: semantic validation failed'];
         customRepair = sem.repairInstruction;
       }
     }
 
-    const valid = allErrors.length === 0 && record(rawReply);
+    const valid = allErrors.length === 0 && normalizedReply !== null;
     const rec: StructuredAttemptRecord = {
       attempt: attempt + 1,
       schemaName: spec.schemaName,
@@ -402,9 +405,9 @@ export async function runStructuredSubagent(
       });
     }
 
-    if (valid && record(rawReply)) {
+    if (valid && normalizedReply !== null) {
       return {
-        payload: rawReply,
+        payload: normalizedReply,
         payloadSha256,
         factsSha256,
         attemptsUsed: attempt + 1,
