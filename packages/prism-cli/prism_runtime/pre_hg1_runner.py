@@ -33,6 +33,7 @@ from prism_core.work_contract import evaluate_work_gate, validate_l1_measurement
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities, publish
 from .git_snapshot import Revision, git, require_external
 from .progress import ProgressEmitter, emit_hg1_dossier_progress, resolve_default_progress_path
+from .toolchain_runner import check_toolchain, has_toolchain_declaration, resolve_oracle_toolchain_env
 from .oracle_runner import (
     FIXTURES_PREFIX,
     GOVERNANCE_PREFIX,
@@ -134,6 +135,7 @@ def probe_l1_oracle_controls(
                 return {'present': True, 'passed': False, 'detail': f'L1 fixture cannot target protected path: {dst}'}
         overlays[variant] = ov
 
+    tc_env = resolve_oracle_toolchain_env(files)
     for variant, expect_clean in (('good', True), ('bad', False)):
         try:
             with TemporaryDirectory(prefix='prism-l1-oracle-', dir='/tmp') as td:
@@ -146,6 +148,7 @@ def probe_l1_oracle_controls(
                     l1_cmd,
                     {'PRISM_STAGE': 'L1', 'PRISM_COMMIT': commit},
                     timeout=timeout,
+                    toolchain_env=tc_env,
                 )
             validate_l1_measurement(meas)
             clean = len(meas['blockers']) == 0
@@ -343,6 +346,8 @@ def probe_work_oracle_controls(
             jobs.append((wid, None, 'good', oracle_cmd, up_good, good_overlays[wid], 'Pass'))
             jobs.append((wid, None, 'bad', oracle_cmd, up_good, bad_overlays[wid], 'Fail'))
 
+    tc_env = resolve_oracle_toolchain_env(files)
+
     def _run_one(
         job: tuple[str, str | None, str, str, dict[str, bytes], dict[str, bytes], str],
     ) -> tuple[str, str | None, str, str, bool, str]:
@@ -364,6 +369,7 @@ def probe_work_oracle_controls(
                         'PRISM_CANDIDATE_COMMIT': commit,
                     },
                     timeout=timeout,
+                    toolchain_env=tc_env,
                 )
             gate = evaluate_work_gate(plan, budget, meas)
             if gate['work'] != wid:
@@ -440,6 +446,7 @@ def run_feasibility_oracle(
     budget = parse_quantities(files['governance/budget.yaml']) if 'governance/budget.yaml' in files else None
     policy = resolve_reserve_policy(budget, min_reserve_permille)
     eff_timeout = _resolve_oracle_timeout(files, timeout)
+    tc_env = resolve_oracle_toolchain_env(files)
 
     with TemporaryDirectory(prefix='prism-feasibility-', dir='/tmp') as td:
         scratch = Path(td)
@@ -455,6 +462,7 @@ def run_feasibility_oracle(
             oracle_cmd,
             {'PRISM_STAGE': 'FEASIBILITY', 'PRISM_COMMIT': commit},
             timeout=eff_timeout,
+            toolchain_env=tc_env,
         )
     ev = validate_feasibility_study(
         report,
@@ -640,6 +648,94 @@ def run_ralplan_evidence_pass(
             skeleton_status='Pending',
             hg1_state='pre_hg1',
         )
+
+    # G-07: Verify declared PDK & EDA toolchain BEFORE running Feasibility Study or spending any LLM tokens.
+    toolchain_provenance: dict[str, Any] | None = None
+    if has_toolchain_declaration(files=files):
+        tc_err = ''
+        tc_res: dict[str, Any] | None = None
+        try:
+            tc_res = check_toolchain(root_path, files=files, run_smoke=True)
+            if tc_res['ok']:
+                toolchain_provenance = tc_res['provenance']
+            else:
+                tc_err = tc_res['formatted_text']
+        except ValueError as exc:
+            tc_err = str(exc)
+        if tc_res is None or not tc_res['ok']:
+            tc_reasons: list[dict[str, str]] = []
+            if tc_res is not None:
+                if not tc_res['pdk_ok']:
+                    tc_reasons.append({
+                        'code': 'TOOLCHAIN_MISSING_OR_MISMATCH',
+                        'target': f'PDK ({tc_res["pdk"]["id"]})',
+                        'node': 'skeleton',
+                        'actual': tc_res['pdk']['detail'][:120],
+                        'threshold': tc_res['pdk']['required_revision'][:12],
+                        'next_action': tc_res['next_command'],
+                        'owner': 'human',
+                    })
+                for t_row in tc_res['tools']:
+                    if not t_row['ok']:
+                        tc_reasons.append({
+                            'code': 'TOOLCHAIN_MISSING_OR_MISMATCH',
+                            'target': f'EDA ({t_row["id"]})',
+                            'node': 'skeleton',
+                            'actual': t_row['detail'][:120],
+                            'threshold': str(t_row['required'])[:64],
+                            'next_action': tc_res['next_command'],
+                            'owner': 'human',
+                        })
+            if not tc_reasons:
+                tc_reasons.append({
+                    'code': 'TOOLCHAIN_MISSING_OR_MISMATCH',
+                    'target': 'governance/toolchain.json',
+                    'node': 'skeleton',
+                    'actual': tc_err[:120],
+                    'threshold': 'PDK・EDA 宣言と実環境の一致',
+                    'next_action': f'prism toolchain plan --root "{root_path}"',
+                    'owner': 'human',
+                })
+            if emitter is not None:
+                emitter.update_pre_hg1_stage(
+                    stage_action='Toolchain Pre-Check',
+                    outcome='BLOCKED',
+                    summary='Declared PDK/EDA toolchain check failed before Feasibility Study',
+                    skeleton_status='Fail',
+                    hg1_state='pre_hg1',
+                    blocked_reasons=tc_reasons,
+                )
+            tc_payload = {
+                'schema': RALPLAN_EVIDENCE_SCHEMA,
+                'commit_sha': commit,
+                'snapshot_sha256': snap_sha,
+                'min_reserve_permille': min_reserve_permille or 150,
+                'axis_reserves': [],
+                'status': 'MECHANICAL_BLOCKED',
+                'blocked_reasons': tc_reasons,
+                'toolchain_check': {k: v for k, v in tc_res.items() if k != 'pdk_recipe'} if tc_res else {'error': tc_err},
+                'feasibility_evidence': {},
+                'walking_skeleton_evidence': {
+                    'snapshot_sha256': snap_sha,
+                    'l1_passed': False,
+                    'l1_measurement_sha256': '',
+                    'l1_blockers': ['toolchain_check_failed'],
+                    'dag_dry_run_passed': False,
+                    'executed_works': [],
+                    'failed_works': [],
+                    'write_scope_tamper_rejected': False,
+                    'tamper_probe_detail': 'PDK/EDA ツール未導入または版不一致のため停止',
+                    'oracle_tree_sha256': oracle_sha,
+                    'plan_sha256': '',
+                },
+                'waves': [],
+            }
+            canonical(tc_payload)
+            if output_path is not None:
+                require_external(root_path, output_path)
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_bytes(canonical(tc_payload) + b'\n')
+            return tc_payload
 
     feas = run_feasibility_oracle(
         root_path,
@@ -906,6 +1002,8 @@ def run_ralplan_evidence_pass(
         payload['oracle_controls'] = controls
     if l1_ctrl['present']:
         payload['l1_controls'] = l1_ctrl
+    if toolchain_provenance is not None:
+        payload['toolchain_provenance'] = toolchain_provenance
     canonical(payload)
     if emitter is not None:
         work_states_map: dict[str, str] = {}

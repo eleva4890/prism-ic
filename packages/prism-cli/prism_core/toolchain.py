@@ -1,0 +1,467 @@
+"""Pure chip-side EDA/PDK toolchain declaration, version constraints, and lock compilation.
+
+Zero I/O, zero floats, and zero hardcoded PDK names or paths.
+All PDK/tool installation metadata lives strictly in external recipe JSON files.
+"""
+import re
+from typing import Any
+
+from .canonical import digest
+
+TOOLCHAIN_SCHEMA = 'prism.toolchain/v1'
+TOOLCHAIN_LOCK_SCHEMA = 'prism.toolchain-lock/v1'
+RECIPE_SCHEMA = 'prism.toolchain-recipe/v1'
+TOOLCHAIN_PATH = 'governance/toolchain.json'
+
+_ID_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,47}$')
+_PDK_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+_COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+_DIGEST_RE = re.compile(r'^sha256:[0-9a-f]{64}$')
+_WORK_ID_RE = re.compile(r'^W_[A-Za-z0-9_]{1,40}$')
+_VERSION_NUM_RE = re.compile(r'^\d+(?:\.\d+){0,3}$')
+_VERSION_CLAUSE_RE = re.compile(r'^(==|>=|<=|>|<)?(\d+(?:\.\d+){0,3})$')
+_FORBIDDEN_CHARS_RE = re.compile(r'[;|&$`><\n\r\t\x00\\/:]|://|\.\.')
+_BINARY_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$')
+_PY_MOD_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_.]*$')
+_HTTPS_URL_RE = re.compile(r'^https://[A-Za-z0-9._~:/?#\[\]@!$&\'()*+,;=%-]+$')
+_IMAGE_REPO_RE = re.compile(r'^[a-z0-9][a-z0-9._/-]{1,127}$')
+
+
+def _require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise ValueError(msg)
+
+
+def _check_safe_token(value: Any, pattern: re.Pattern[str], field: str) -> str:
+    _require(isinstance(value, str) and bool(value), f'{field} must be a non-empty string')
+    if _FORBIDDEN_CHARS_RE.search(value):
+        raise ValueError(f'{field} contains forbidden path, URL, or shell characters')
+    _require(bool(pattern.fullmatch(value)), f'invalid {field}: {value!r}')
+    return value
+
+
+def _is_placeholder(value: Any) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    return (
+        not stripped
+        or stripped.startswith('<')
+        or stripped.endswith('>')
+        or 'REPLACE_WITH' in stripped.upper()
+        or stripped.upper() in ('TBD', 'TODO', 'UNFILLED', 'NONE')
+    )
+
+
+def parse_version(text: str) -> tuple[int, ...]:
+    """Parse a dot-separated integer version string into an exact tuple."""
+    _require(isinstance(text, str) and bool(_VERSION_NUM_RE.fullmatch(text.strip())),
+             f'invalid version string: {text!r}')
+    return tuple(int(part) for part in text.strip().split('.'))
+
+
+def _cmp_versions(a: tuple[int, ...], b: tuple[int, ...]) -> int:
+    n = max(len(a), len(b))
+    pa = a + (0,) * (n - len(a))
+    pb = b + (0,) * (n - len(b))
+    return -1 if pa < pb else (1 if pa > pb else 0)
+
+
+def validate_version_spec(spec: Any, field: str = 'version') -> str:
+    """Validate an exact version constraint (`*`, `==42`, `>=8.3.657`, `>=0.29.11,<0.32`)."""
+    _require(isinstance(spec, str) and bool(spec.strip()), f'{field} must be a non-empty string')
+    raw = spec.strip()
+    if raw == '*':
+        return '*'
+    _require(not any(ch in raw for ch in (';', '|', '&', '$', '`', '/', '\\', ' ', '\n', '\r', '\t')),
+             f'{field} contains forbidden characters')
+    clauses = raw.split(',')
+    _require(1 <= len(clauses) <= 4, f'{field} has too many version clauses')
+    for clause in clauses:
+        _require(bool(_VERSION_CLAUSE_RE.fullmatch(clause)), f'invalid {field} constraint: {raw!r}')
+    return raw
+
+
+def version_satisfies(actual: str, spec: str) -> bool:
+    """Return True iff `actual` satisfies `spec` using exact integer tuple comparisons."""
+    ver = parse_version(actual)
+    clean_spec = validate_version_spec(spec)
+    if clean_spec == '*':
+        return True
+    for clause in clean_spec.split(','):
+        m = _VERSION_CLAUSE_RE.fullmatch(clause)
+        if m is None:
+            return False
+        op = m.group(1) or '=='
+        target = parse_version(m.group(2))
+        cmp = _cmp_versions(ver, target)
+        if op == '==' and cmp != 0:
+            return False
+        if op == '>=' and cmp < 0:
+            return False
+        if op == '<=' and cmp > 0:
+            return False
+        if op == '>' and cmp <= 0:
+            return False
+        if op == '<' and cmp >= 0:
+            return False
+    return True
+
+
+def _validate_tool_entries(entries: Any, *, field: str, allow_needed_by: bool) -> list[dict[str, Any]]:
+    _require(isinstance(entries, list), f'{field} must be a list')
+    _require(len(entries) <= 32, f'{field} exceeds maximum of 32 entries')
+    allowed_keys = {'id', 'version', 'python_module'} | ({'needed_by'} if allow_needed_by else set())
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(entries):
+        _require(isinstance(item, dict), f'{field}[{idx}] must be an object')
+        extra = set(item) - allowed_keys
+        _require(not extra, f'{field}[{idx}] contains unsupported keys: {", ".join(sorted(extra))}')
+        tid = _check_safe_token(item.get('id'), _ID_RE, f'{field}[{idx}].id')
+        _require(tid not in seen, f'duplicate tool id in {field}: {tid}')
+        seen.add(tid)
+        ver = validate_version_spec(item.get('version'), f'{field}[{idx}].version')
+        entry: dict[str, Any] = {'id': tid, 'version': ver}
+        if 'python_module' in item:
+            _require(type(item['python_module']) is bool, f'{field}[{idx}].python_module must be boolean')
+            entry['python_module'] = item['python_module']
+        if 'needed_by' in item:
+            nb = item['needed_by']
+            _require(isinstance(nb, list) and all(isinstance(w, str) and bool(_WORK_ID_RE.fullmatch(w)) for w in nb),
+                     f'{field}[{idx}].needed_by must be a list of Work IDs (W_...)')
+            entry['needed_by'] = list(nb)
+        out.append(entry)
+    return out
+
+
+def _validate_container_entries(entries: Any) -> list[dict[str, Any]]:
+    _require(isinstance(entries, list), 'containers must be a list')
+    _require(len(entries) <= 16, 'containers exceeds maximum of 16 entries')
+    allowed_keys = {'id', 'recipe', 'digest', 'needed_by'}
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(entries):
+        _require(isinstance(item, dict), f'containers[{idx}] must be an object')
+        extra = set(item) - allowed_keys
+        _require(not extra, f'containers[{idx}] contains unsupported keys: {", ".join(sorted(extra))}')
+        cid = _check_safe_token(item.get('id'), _ID_RE, f'containers[{idx}].id')
+        _require(cid not in seen, f'duplicate container id: {cid}')
+        seen.add(cid)
+        recipe = _check_safe_token(item.get('recipe'), _ID_RE, f'containers[{idx}].recipe')
+        dig = item.get('digest')
+        _require(isinstance(dig, str) and bool(_DIGEST_RE.fullmatch(dig)),
+                 f'containers[{idx}].digest must be a pinned sha256:<64-hex> digest')
+        entry: dict[str, Any] = {'id': cid, 'recipe': recipe, 'digest': dig}
+        if 'needed_by' in item:
+            nb = item['needed_by']
+            _require(isinstance(nb, list) and all(isinstance(w, str) and bool(_WORK_ID_RE.fullmatch(w)) for w in nb),
+                     f'containers[{idx}].needed_by must be a list of Work IDs (W_...)')
+            entry['needed_by'] = list(nb)
+        out.append(entry)
+    return out
+
+
+def _extract_pdk_label(doc: dict[str, Any] | None, keys: tuple[str, ...]) -> str | None:
+    if not isinstance(doc, dict):
+        return None
+    for key in keys:
+        val = doc.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def validate_toolchain_declaration(
+    doc: Any,
+    *,
+    contract: dict[str, Any] | None = None,
+    intent_spec: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate `governance/toolchain.json` (`prism.toolchain/v1`) with strict anti-injection checks."""
+    _require(isinstance(doc, dict), 'toolchain declaration must be a JSON object')
+    _require(doc.get('schema') == TOOLCHAIN_SCHEMA, f'expected schema {TOOLCHAIN_SCHEMA}')
+    allowed_top = {'schema', 'pdk', 'tools', 'optional', 'containers'}
+    extra_top = set(doc) - allowed_top
+    _require(not extra_top, f'unsupported keys in toolchain declaration: {", ".join(sorted(extra_top))}')
+
+    pdk = doc.get('pdk')
+    _require(isinstance(pdk, dict), 'pdk must be an object')
+    extra_pdk = set(pdk) - {'id', 'recipe', 'revision'}
+    _require(not extra_pdk, f'unsupported keys in pdk: {", ".join(sorted(extra_pdk))}')
+    if _is_placeholder(pdk.get('id')) or _is_placeholder(pdk.get('recipe')) or _is_placeholder(pdk.get('revision')):
+        raise ValueError(
+            'unfilled_pdk_declaration: fill governance/toolchain.json pdk.{id,recipe,revision} before running doctor/plan'
+        )
+    pdk_id = _check_safe_token(pdk.get('id'), _PDK_ID_RE, 'pdk.id')
+    pdk_recipe = _check_safe_token(pdk.get('recipe'), _ID_RE, 'pdk.recipe')
+    pdk_rev = pdk.get('revision')
+    _require(isinstance(pdk_rev, str) and bool(_COMMIT_RE.fullmatch(pdk_rev)),
+             'pdk.revision must be a 40-hex lowercase Git commit SHA')
+
+    tools = _validate_tool_entries(doc.get('tools', []), field='tools', allow_needed_by=False)
+    optional = _validate_tool_entries(doc.get('optional', []), field='optional', allow_needed_by=True)
+    overlap = {t['id'] for t in tools} & {t['id'] for t in optional}
+    _require(not overlap, f'tool declared in both tools and optional: {", ".join(sorted(overlap))}')
+    containers = _validate_container_entries(doc.get('containers', []))
+
+    contract_pdk = _extract_pdk_label(contract, ('pdk', 'process_pdk'))
+    if contract_pdk is not None:
+        if _is_placeholder(contract_pdk):
+            raise ValueError('contract.json pdk is unfilled while governance/toolchain.json is populated')
+        if contract_pdk.lower() != pdk_id.lower():
+            raise ValueError(
+                f'pdk mismatch between governance/toolchain.json ({pdk_id}) and governance/contract.json ({contract_pdk})'
+            )
+
+    intent_pdk = _extract_pdk_label(intent_spec, ('process_pdk', 'pdk'))
+    if intent_pdk is not None and not _is_placeholder(intent_pdk):
+        if intent_pdk.lower() != pdk_id.lower():
+            raise ValueError(
+                f'pdk mismatch between governance/toolchain.json ({pdk_id}) and intent_spec.json ({intent_pdk})'
+            )
+
+    normalized: dict[str, Any] = {
+        'schema': TOOLCHAIN_SCHEMA,
+        'pdk': {'id': pdk_id, 'recipe': pdk_recipe, 'revision': pdk_rev},
+        'tools': tools,
+        'optional': optional,
+        'containers': containers,
+    }
+    return {
+        **normalized,
+        'declaration_sha256': digest(normalized),
+    }
+
+
+def validate_recipe(doc: Any) -> dict[str, Any]:
+    """Validate an external trusted PDK, tool, or container recipe (`prism.toolchain-recipe/v1`)."""
+    _require(isinstance(doc, dict), 'recipe must be a JSON object')
+    _require(doc.get('schema') == RECIPE_SCHEMA, f'expected recipe schema {RECIPE_SCHEMA}')
+    kind = doc.get('kind')
+    _require(kind in ('pdk', 'tool', 'container'), 'recipe kind must be pdk, tool, or container')
+    rid = _check_safe_token(doc.get('id'), _ID_RE, 'recipe.id')
+    lic = doc.get('license')
+    _require(isinstance(lic, str) and 1 <= len(lic) <= 120, 'recipe.license must be a non-empty string')
+
+    if kind == 'pdk':
+        sids = doc.get('supported_ids')
+        _require(isinstance(sids, list) and len(sids) >= 1, 'pdk recipe must list supported_ids')
+        clean_sids = [_check_safe_token(s, _PDK_ID_RE, 'recipe.supported_ids') for s in sids]
+        src = doc.get('source')
+        _require(isinstance(src, dict) and src.get('type') == 'git', 'pdk recipe source.type must be git')
+        url = src.get('url')
+        _require(isinstance(url, str) and bool(_HTTPS_URL_RE.fullmatch(url)), 'pdk recipe source.url must be https://')
+        size_mb = src.get('estimated_size_mb', 0)
+        _require(type(size_mb) is int and 0 <= size_mb <= 100000, 'pdk recipe estimated_size_mb must be non-negative int')
+        root_tpl = doc.get('install_root_template')
+        _require(isinstance(root_tpl, str) and root_tpl.startswith('/opt/prism-pdk/') and '..' not in root_tpl,
+                 'pdk recipe install_root_template must start with /opt/prism-pdk/')
+        spiceinit = doc.get('spiceinit_lines', [])
+        _require(isinstance(spiceinit, list) and all(isinstance(ln, str) and len(ln) <= 256 for ln in spiceinit),
+                 'pdk recipe spiceinit_lines must be a list of strings')
+        return {
+            'schema': RECIPE_SCHEMA,
+            'kind': 'pdk',
+            'id': rid,
+            'license': lic,
+            'description': str(doc.get('description') or '')[:240],
+            'supported_ids': clean_sids,
+            'source': {'type': 'git', 'url': url, 'estimated_size_mb': size_mb},
+            'install_root_template': root_tpl,
+            'env_vars': dict(doc.get('env_vars') or {}),
+            'spiceinit_lines': list(spiceinit),
+            'smoke_checks': dict(doc.get('smoke_checks') or {}),
+        }
+
+    if kind == 'tool':
+        binary = _check_safe_token(doc.get('binary'), _BINARY_RE, 'tool recipe binary')
+        v_args = doc.get('version_args')
+        _require(isinstance(v_args, list) and all(isinstance(a, str) and len(a) <= 64 for a in v_args),
+                 'tool recipe version_args must be a list of strings')
+        v_re = doc.get('version_regex')
+        _require(isinstance(v_re, str) and len(v_re) <= 200, 'tool recipe version_regex must be a string')
+        re.compile(v_re)
+        root_tpl = doc.get('install_root_template')
+        _require(isinstance(root_tpl, str) and root_tpl.startswith('/opt/prism-tools/') and '..' not in root_tpl,
+                 'tool recipe install_root_template must start with /opt/prism-tools/')
+        py_mod = doc.get('python_module_name')
+        if py_mod is not None:
+            _require(isinstance(py_mod, str) and bool(_PY_MOD_RE.fullmatch(py_mod)),
+                     'tool recipe python_module_name must be a valid Python module name')
+        releases = doc.get('releases')
+        _require(isinstance(releases, list) and len(releases) >= 1, 'tool recipe must define at least one release')
+        clean_rels: list[dict[str, Any]] = []
+        for idx, rel in enumerate(releases):
+            _require(isinstance(rel, dict), f'releases[{idx}] must be an object')
+            r_ver = rel.get('version')
+            _require(isinstance(r_ver, str), f'releases[{idx}].version must be string')
+            parse_version(r_ver)
+            stype = rel.get('source_type')
+            _require(stype in ('archive', 'source_tarball', 'wheel', 'apt'),
+                     f'releases[{idx}].source_type unsupported')
+            r_url = rel.get('url')
+            _require(isinstance(r_url, str) and bool(_HTTPS_URL_RE.fullmatch(r_url)),
+                     f'releases[{idx}].url must be https://')
+            r_sha = rel.get('sha256')
+            _require(isinstance(r_sha, str) and bool(_SHA256_RE.fullmatch(r_sha)),
+                     f'releases[{idx}].sha256 must be 64-hex SHA-256')
+            r_mb = rel.get('estimated_size_mb', 0)
+            _require(type(r_mb) is int and 0 <= r_mb <= 100000, f'releases[{idx}].estimated_size_mb invalid')
+            entry = {
+                'version': r_ver,
+                'source_type': stype,
+                'url': r_url,
+                'sha256': r_sha,
+                'estimated_size_mb': r_mb,
+                'build_profile': str(rel.get('build_profile') or stype)[:48],
+            }
+            if 'apt_package' in rel and isinstance(rel['apt_package'], str):
+                entry['apt_package'] = _check_safe_token(rel['apt_package'], _ID_RE, f'releases[{idx}].apt_package')
+            clean_rels.append(entry)
+        return {
+            'schema': RECIPE_SCHEMA,
+            'kind': 'tool',
+            'id': rid,
+            'license': lic,
+            'description': str(doc.get('description') or '')[:240],
+            'binary': binary,
+            'version_args': list(v_args),
+            'version_regex': v_re,
+            'python_module_name': py_mod,
+            'install_root_template': root_tpl,
+            'bin_subdir': str(doc.get('bin_subdir') or 'bin')[:32],
+            'releases': clean_rels,
+            'smoke_args': list(doc.get('smoke_args') or []),
+        }
+
+    # kind == 'container'
+    repo = doc.get('image_repo')
+    _require(isinstance(repo, str) and bool(_IMAGE_REPO_RE.fullmatch(repo)),
+             'container recipe image_repo must be a safe registry/repo string')
+    size_mb = doc.get('estimated_size_mb', 0)
+    _require(type(size_mb) is int and 0 <= size_mb <= 200000, 'container estimated_size_mb invalid')
+    return {
+        'schema': RECIPE_SCHEMA,
+        'kind': 'container',
+        'id': rid,
+        'license': lic,
+        'description': str(doc.get('description') or '')[:240],
+        'image_repo': repo,
+        'estimated_size_mb': size_mb,
+        'runtime': str(doc.get('runtime') or 'rootless-docker')[:32],
+        'readonly_flags': list(doc.get('readonly_flags') or ['--network=none', '--read-only']),
+        'smoke_cmd': list(doc.get('smoke_cmd') or []),
+    }
+
+
+def _select_tool_release(recipe: dict[str, Any], version_spec: str) -> dict[str, Any]:
+    candidates = [r for r in recipe['releases'] if version_satisfies(r['version'], version_spec)]
+    if not candidates:
+        available = ', '.join(r['version'] for r in recipe['releases'])
+        raise ValueError(
+            f'no pinned release in recipe {recipe["id"]} satisfies {version_spec} (available: {available})'
+        )
+    # Pick highest version deterministically by exact integer tuple.
+    candidates.sort(key=lambda r: parse_version(r['version']), reverse=True)
+    return candidates[0]
+
+
+def compile_toolchain_lock(
+    declaration: dict[str, Any],
+    recipes: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Resolve a validated toolchain declaration against trusted external recipes into `prism.toolchain-lock/v1`."""
+    decl = validate_toolchain_declaration({
+        k: v for k, v in declaration.items() if k != 'declaration_sha256'
+    })
+    pdk_decl = decl['pdk']
+    pdk_key = f'pdk:{pdk_decl["recipe"]}'
+    pdk_rec = recipes.get(pdk_key)
+    _require(pdk_rec is not None and pdk_rec.get('kind') == 'pdk',
+             f'unknown PDK recipe: {pdk_decl["recipe"]} (add a trusted recipe outside the chip repo)')
+    assert pdk_rec is not None
+    supported_lower = {s.lower() for s in pdk_rec['supported_ids']}
+    _require(pdk_decl['id'].lower() in supported_lower,
+             f'PDK id {pdk_decl["id"]} is not listed in recipe {pdk_decl["recipe"]} supported_ids')
+
+    pdk_target = pdk_rec['install_root_template'].format(
+        pdk_id=pdk_decl['id'],
+        revision=pdk_decl['revision'],
+    )
+    lock_pdk = {
+        'id': pdk_decl['id'],
+        'recipe': pdk_decl['recipe'],
+        'revision': pdk_decl['revision'],
+        'source_type': 'git',
+        'url': pdk_rec['source']['url'],
+        'estimated_size_mb': pdk_rec['source']['estimated_size_mb'],
+        'license': pdk_rec['license'],
+        'target_dir': pdk_target,
+    }
+
+    def _resolve_tools(entries: list[dict[str, Any]], *, optional: bool) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for entry in entries:
+            rec = recipes.get(f'tool:{entry["id"]}')
+            _require(rec is not None and rec.get('kind') == 'tool',
+                     f'unknown tool recipe: {entry["id"]} (add a trusted recipe outside the chip repo)')
+            assert rec is not None
+            rel = _select_tool_release(rec, entry['version'])
+            target_dir = rec['install_root_template'].format(id=entry['id'], version=rel['version'])
+            out.append({
+                'id': entry['id'],
+                'required_spec': entry['version'],
+                'version': rel['version'],
+                'binary': rec['binary'],
+                'bin_subdir': rec['bin_subdir'],
+                'python_module': bool(entry.get('python_module', False)),
+                'python_module_name': rec.get('python_module_name'),
+                'optional': optional,
+                'needed_by': list(entry.get('needed_by') or []),
+                'source_type': rel['source_type'],
+                'url': rel['url'],
+                'sha256': rel['sha256'],
+                'build_profile': rel['build_profile'],
+                'estimated_size_mb': rel['estimated_size_mb'],
+                'license': rec['license'],
+                'target_dir': target_dir,
+            })
+        return out
+
+    lock_tools = _resolve_tools(decl['tools'], optional=False)
+    lock_optional = _resolve_tools(decl['optional'], optional=True)
+
+    lock_containers: list[dict[str, Any]] = []
+    for c_entry in decl['containers']:
+        c_rec = recipes.get(f'container:{c_entry["recipe"]}')
+        _require(c_rec is not None and c_rec.get('kind') == 'container',
+                 f'unknown container recipe: {c_entry["recipe"]}')
+        assert c_rec is not None
+        lock_containers.append({
+            'id': c_entry['id'],
+            'recipe': c_entry['recipe'],
+            'image_ref': f'{c_rec["image_repo"]}@{c_entry["digest"]}',
+            'digest': c_entry['digest'],
+            'runtime': c_rec['runtime'],
+            'readonly_flags': list(c_rec['readonly_flags']),
+            'estimated_size_mb': c_rec['estimated_size_mb'],
+            'license': c_rec['license'],
+            'needed_by': list(c_entry.get('needed_by') or []),
+        })
+
+    body: dict[str, Any] = {
+        'schema': TOOLCHAIN_LOCK_SCHEMA,
+        'declaration_sha256': decl['declaration_sha256'],
+        'pdk': lock_pdk,
+        'tools': lock_tools,
+        'optional': lock_optional,
+        'containers': lock_containers,
+    }
+    return {
+        **body,
+        'lock_sha256': digest(body),
+    }

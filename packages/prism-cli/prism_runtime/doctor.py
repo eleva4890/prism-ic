@@ -239,6 +239,23 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
     elif matching and config['mode'] == 'chip':
         probe('chip', lambda: _chip(root, config), 'generic chip governance, plan and verify oracles validated',
               'check governance/{dag,contract,budget,floorplan,plan.json} and verify/*.py')
+        from .toolchain_runner import check_toolchain, has_toolchain_declaration
+        if has_toolchain_declaration(root):
+            try:
+                tc_res = check_toolchain(root, run_smoke=True)
+                pdk_detail = tc_res['pdk']['detail']
+                if not tc_res['pdk_ok']:
+                    pdk_detail = f'{pdk_detail} | 次の操作： {tc_res["next_command"]}'
+                check('pdk', tc_res['pdk_ok'], pdk_detail, pdk_detail)
+                eda_fails = [t['detail'] for t in tc_res['tools'] if not t['ok']]
+                eda_fails.extend(c['detail'] for c in tc_res['containers'] if not c.get('needed_by') and not c['ok'])
+                eda_ok_detail = ', '.join(f'{t["id"]} {t["detected"]}' for t in tc_res['tools']) or 'no tools declared'
+                eda_fail_detail = '; '.join(eda_fails) + f' | 次の操作： {tc_res["next_command"]}' if eda_fails else ''
+                check('eda', tc_res['eda_ok'], eda_ok_detail, eda_fail_detail or 'EDA check failed')
+            except ERRORS as exc:
+                msg = f'{exc} | 次の操作： prism toolchain plan --root "{root}"'
+                check('pdk', False, '', msg)
+                check('eda', False, '', msg)
     verified = probe('engine', lambda: release.identity(root, engine, engine_sha), 'installed files match engine SHA',
                      'provide a trusted --engine-root and --engine-sha matching the installed CLI',
                      prerequisite=engine_sha is None)

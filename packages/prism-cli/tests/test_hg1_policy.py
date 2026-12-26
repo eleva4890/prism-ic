@@ -73,7 +73,7 @@ class HG1PolicyTests(unittest.TestCase):
             dashboard init sync doctor launch dag-status gate-check work-receipt gate-ci hg1-request
             ci-verify hg1-intake hg1-decision hg1-trustful undine-work tt-stage tt-origin tt-inspect tt-rebuild budget-audit eco prepare try-design select-winner
             work-pr review distill epoch-init oracle-l1 oracle-work oracle-dag hg2-dossier
-            interview-check ralplan-evidence ralplan-check hg1-dossier compile-graph schema""".split())
+            interview-check ralplan-evidence ralplan-check hg1-dossier compile-graph schema toolchain""".split())
 
     def test_aliases_and_dynamic_outputs_are_counted(self):
         for line in ('from .personal import append as save; save()', 'from .personal import append; append()',

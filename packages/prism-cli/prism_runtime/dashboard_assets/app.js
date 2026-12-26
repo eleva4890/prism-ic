@@ -27,6 +27,8 @@ const PROFILE_LABEL = {
   'sensor-dc/v1': 'SG13G2 Sensor DAG · G1 → [W_analog, W_digital] → A_budget_check / I_sensor → HG2',
 };
 const NODE_INFO = {
+  interview: ['Optional', 'Interview', '聞き取り（任意）です。省略時は PDK・タイル境界・必須仕様・支出上限の 4 項目を確認します。クリックすると詳細へ移動します。'],
+  ralplan: ['HG1 必須', 'Ralplan', '計画役・機械検査・反論役・別ベンダー監査役による合意形成（1〜5 周）です。HG1 に必須です。クリックすると周別履歴へ移動します。'],
   skeleton: ['G1', 'Walking Skeleton', 'L1 で仕様、入出力、テストベンチと初期予算を確認します。審査資料の生成だけでは HG1 を通過しません。'],
   hg1: ['Gate', 'HG1', '独立 CI の照合、本人の裁定、手動マージが必要です。チャットの指示は承認になりません。'],
   freeze: ['Lock', 'G1 Freeze', '承認したマージと外部記録を照合し、G1 を凍結して配下の Work ノードを解放（unlock）します。'],
@@ -36,31 +38,58 @@ const NODE_INFO = {
   tapeout: ['Ship', 'can_tapeout', '現行版は提出権限を発行しません。個別の Pass や HG1 から提出可否を推定しません。'],
   edv: ['Branch', 'EDV · 分岐', 'HG2 の NextEpoch 裁定から分岐する次世代知見抽出です。出荷許可は発行せず、次 Epoch の入力になります。'],
 };
+function resolveProfileKey(data) {
+  if (!data) return 'chip';
+  if (data.mode === 'chip' || data.profile === 'prism.chip-dag-status/v1') return 'chip';
+  if (data.profile in WORK_BY_PROFILE) return data.profile;
+  return data.mode === 'mock' ? 'mock' : (data.mode === 'undine' ? 'dac4-tran/v1' : 'chip');
+}
+function hasPreHg1DagNodes(data) {
+  return Boolean(
+    data && (
+      data.mode === 'chip' ||
+      data.pre_hg1_pipeline ||
+      data.pre_hg1_summary ||
+      data.ralplan_iterations ||
+      data.interview_detail ||
+      data.states?.interview ||
+      data.states?.ralplan
+    )
+  );
+}
 function dagSpec(profile) {
   const works = (view && Array.isArray(view.work_nodes) && view.work_nodes.length)
-    ? view.work_nodes : (WORK_BY_PROFILE[profile] || WORK_BY_PROFILE['dac4-tran/v1']);
+    ? view.work_nodes
+    : (WORK_BY_PROFILE[profile] || ['W_core']);
   const waves = (view && Array.isArray(view.work_waves) && view.work_waves.length)
     ? view.work_waves : [works];
   const critSet = new Set((view && Array.isArray(view.critical_path_works)) ? view.critical_path_works : []);
-  const integTitle = (view && view.integration_label) || INTEGRATION_BY_PROFILE[profile] || '統合・物理';
+  const integTitle = (view && view.integration_label) || INTEGRATION_BY_PROFILE[profile] || 'I_top · 統合';
+  const showPre = hasPreHg1DagNodes(view);
+  const colOff = showPre ? 2 : 0;
   const workNodes = [];
   waves.forEach((wave, wIdx) => {
     wave.forEach((name, idx) => {
       const isCrit = critSet.has(name);
       const baseKind = waves.length > 1 ? `Wave ${wIdx + 1}` : 'Work';
       workNodes.push({
-        id: 'work:' + name, workName: name, col: 4 + wIdx, row: idx + 1, isCritical: isCrit,
+        id: 'work:' + name, workName: name, col: 4 + colOff + wIdx, row: idx + 1, isCritical: isCrit,
         kind: isCrit ? `${baseKind} · CP` : baseKind, title: name,
         info: name + ' を契約と全コーナー（L3）で検証します。' + (isCrit ? ' [Critical Path 最長経路ノード] ' : '') +
           'G1 Freeze の unlock が前提で、単一ノードや公称条件の Pass は全体合格を示しません。',
       });
     });
   });
-  const baseCol = 4 + waves.length;
+  const baseCol = 4 + colOff + waves.length;
+  const preNodes = showPre ? [
+    {id: 'interview', col: 1, row: 1, kind: NODE_INFO.interview[0], title: NODE_INFO.interview[1], info: NODE_INFO.interview[2]},
+    {id: 'ralplan', col: 2, row: 1, kind: NODE_INFO.ralplan[0], title: NODE_INFO.ralplan[1], info: NODE_INFO.ralplan[2]},
+  ] : [];
   const nodes = [
-    {id: 'skeleton', col: 1, row: 1, kind: NODE_INFO.skeleton[0], title: NODE_INFO.skeleton[1], info: NODE_INFO.skeleton[2]},
-    {id: 'hg1', col: 2, row: 1, kind: NODE_INFO.hg1[0], title: NODE_INFO.hg1[1], info: NODE_INFO.skeleton[2]},
-    {id: 'freeze', col: 3, row: 1, kind: NODE_INFO.freeze[0], title: NODE_INFO.freeze[1], info: NODE_INFO.freeze[2]},
+    ...preNodes,
+    {id: 'skeleton', col: 1 + colOff, row: 1, kind: NODE_INFO.skeleton[0], title: NODE_INFO.skeleton[1], info: NODE_INFO.skeleton[2]},
+    {id: 'hg1', col: 2 + colOff, row: 1, kind: NODE_INFO.hg1[0], title: NODE_INFO.hg1[1], info: NODE_INFO.hg1[2]},
+    {id: 'freeze', col: 3 + colOff, row: 1, kind: NODE_INFO.freeze[0], title: NODE_INFO.freeze[1], info: NODE_INFO.freeze[2]},
     ...workNodes,
     {id: 'budget', col: baseCol, row: 1, kind: NODE_INFO.budget[0], title: NODE_INFO.budget[1], info: NODE_INFO.budget[2]},
     {id: 'physical', col: baseCol, row: 2, kind: NODE_INFO.physical[0], title: integTitle, info: NODE_INFO.physical[2]},
@@ -68,7 +97,6 @@ function dagSpec(profile) {
     {id: 'tapeout', col: baseCol + 2, row: 1, kind: NODE_INFO.tapeout[0], title: NODE_INFO.tapeout[1], info: NODE_INFO.tapeout[2]},
     {id: 'edv', col: baseCol + 2, row: 2, kind: NODE_INFO.edv[0], title: NODE_INFO.edv[1], info: NODE_INFO.edv[2]},
   ];
-  nodes[1].info = NODE_INFO.hg1[2];
   const waveEdges = [];
   waves[0].forEach(name => waveEdges.push({from: 'freeze', to: 'work:' + name, kind: 'unlock'}));
   for (let wIdx = 1; wIdx < waves.length; wIdx++) {
@@ -79,7 +107,12 @@ function dagSpec(profile) {
     }
   }
   const leafWave = waves[waves.length - 1];
+  const preEdges = showPre ? [
+    {from: 'interview', to: 'ralplan', kind: 'bind'},
+    {from: 'ralplan', to: 'skeleton', kind: 'bind'},
+  ] : [];
   const edges = [
+    ...preEdges,
     {from: 'skeleton', to: 'hg1', kind: 'bind'},
     {from: 'hg1', to: 'freeze', kind: 'unlock'},
     ...waveEdges,
@@ -91,10 +124,12 @@ function dagSpec(profile) {
     {from: 'hg2', to: 'tapeout', kind: 'unlock'},
     {from: 'hg2', to: 'edv', kind: 'branch'},
   ];
-  return {nodes, edges, works, waves};
+  return {nodes, edges, works, waves, showPre};
 }
 const labels = {
-  pre_hg1: '着工準備中', observed: '観測済', ready_for_review: '審査準備済', blocked: '停止', pending_external_ci: 'CI 待ち',
+  pre_hg1: '計画が未完了', plan_incomplete: '計画が未完了',
+  not_run: '未実行', running: '実行中', revised: '差し戻し', stopped: '停止', done: '完了', skipped: '省略（任意）',
+  observed: '観測済', ready_for_review: '審査準備済', blocked: '停止', pending_external_ci: 'CI 待ち',
   vetoed: '差し戻し', ready_for_checkpoint: '本人確認待ち', awaiting_human_signature: '署名待ち',
   approved_pending_merge: 'マージ待ち', rejected: '却下', frozen: '凍結済', work_released: '着手可',
   measured: '公称測定', receipt_matched: '記録照合', external_matched: '外部照合', Unverified: '未検証',
@@ -107,6 +142,18 @@ const labels = {
   BLOCKED_PENDING_CHECKS: '必須検証待ち', READY_TO_FREEZE: '着工凍結可',
   READY_WITH_ASSUMPTIONS: '境界前提確認待ち', EXPLORATION_BLOCKED: '着工停止',
 };
+const WORKER_ROLE_JA = {
+  planner: '計画役', challenger: '反論役', critic: '監査役（Pre-HG1）',
+  architect: 'Architect', builder: 'Builder', reviewer: 'Reviewer',
+  Planner: '計画役', Challenger: '反論役', Critic: '監査役（Pre-HG1）',
+  oracle: 'Oracle', cutoff: 'EarlyCutoff', quarantine: 'Quarantine',
+};
+function fmtMinSec(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return m > 0 ? `${m} 分 ${String(r).padStart(2, '0')} 秒` : `${r} 秒`;
+}
 const metrics = {
   area_um2: ['面積', 'µm²'], power_uw: ['消費電力', 'µW'], noise_uv: ['雑音', 'µV'],
   i_tx_ua: ['送信電流', 'µA'], static_na: ['静止電流', 'nA'], static_nw: ['静的電力', 'nW'],
@@ -130,6 +177,30 @@ const agentLabels = { running: '実行中', waiting_for_child: '子タスク待�
   completed: '完了', retrying: '再試行', paused: '一時停止', cancelled: '中止' };
 function nodeState(node) {
   if (node.id === 'tapeout') return 'false';
+  if (node.id === 'interview') {
+    if (view.states?.interview) return view.states.interview;
+    if (view.interview_detail) return view.interview_detail.skipped ? 'skipped' : (view.interview_detail.ready_for_ralplan ? 'done' : 'stopped');
+    if (view.pre_hg1_summary) return view.pre_hg1_summary.interview_skipped ? 'skipped' : 'done';
+    return 'not_run';
+  }
+  if (node.id === 'ralplan') {
+    if (view.states?.ralplan) return view.states.ralplan;
+    const st = view.pre_hg1_summary?.ralplan_status;
+    if (st === 'CONSENSUS_APPROVED') return 'done';
+    if (st === 'RUNNING') return 'running';
+    if (st === 'REVISE_REQUIRED' || st === 'CRITIC_REJECTED' || st === 'COMMIT_REVISION_REQUIRED') return 'revised';
+    if (st === 'MECHANICAL_BLOCKED' || st === 'ESCALATED_INFEASIBLE') return 'stopped';
+    return 'not_run';
+  }
+  if (node.id === 'hg1') {
+    const raw = view.states?.hg1;
+    const approvedSet = new Set(['frozen', 'READY_TO_FREEZE', 'READY_WITH_ASSUMPTIONS', 'ready_for_review', 'ready_for_checkpoint', 'awaiting_human_signature', 'approved_pending_merge']);
+    if (hasPreHg1DagNodes(view) && (!raw || !approvedSet.has(raw))) {
+      const consensusOk = view.pre_hg1_summary?.ralplan_status === 'CONSENSUS_APPROVED' && view.pre_hg1_summary?.freeze_allowed === true;
+      if (!consensusOk) return raw === 'EXPLORATION_BLOCKED' ? 'EXPLORATION_BLOCKED' : 'plan_incomplete';
+    }
+    return raw;
+  }
   if (node.workName) {
     if (view.work && node.workName in view.work) return view.work[node.workName];
     if (view.basis === 'trial' && view.charts?.length === 1 && view.charts[0].label === node.workName) {
@@ -212,8 +283,9 @@ function drawEdges() {
   }
 }
 function stages() {
-  const profile = view.profile in WORK_BY_PROFILE ? view.profile : (view.mode === 'mock' ? 'mock' : 'dac4-tran/v1');
-  const dagKey = profile + ':' + (view.work_nodes || []).join(',') + ':' + JSON.stringify(view.work_waves || []) + ':' + (view.critical_path_works || []).join(',') + ':' + (view.integration_label || '');
+  const profile = resolveProfileKey(view);
+  const showPre = hasPreHg1DagNodes(view);
+  const dagKey = profile + ':' + String(showPre) + ':' + (view.work_nodes || []).join(',') + ':' + JSON.stringify(view.work_waves || []) + ':' + (view.critical_path_works || []).join(',') + ':' + (view.integration_label || '');
   const container = $('route');
   if (currentProfile !== dagKey) {
     currentProfile = dagKey;
@@ -226,6 +298,7 @@ function stages() {
     svg.setAttribute('aria-hidden', 'true');
     container.append(svg);
     const layers = [
+      ...(showPre ? [['prehg1', ['interview', 'ralplan']]] : []),
       ['phase0', ['skeleton', 'hg1', 'freeze']],
       ...currentDag.waves.map(wv => ['works', wv.map(w => 'work:' + w)]),
       ['checks', ['budget', 'physical']],
@@ -240,33 +313,50 @@ function stages() {
         const button = make('button', null, 'dag-node');
         button.dataset.node = id;
         button.append(make('span', node.kind, 'kind'), make('strong', node.title), make('small'), make('div', null, 'node-workers'));
-        button.onclick = () => { selected = id; stages(); };
+        button.onclick = () => {
+          selected = id;
+          stages();
+          const jumpId = id === 'interview' ? 'interviewPanel' : (id === 'ralplan' ? 'ralplanPanel' : null);
+          const targetEl = jumpId ? $(jumpId) : null;
+          if (targetEl && !targetEl.hidden && targetEl.scrollIntoView) {
+            targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        };
         dagButtons.set(id, button);
         group.append(button);
       }
       container.append(group);
     }
   }
-  $('dagProfile').textContent = (view && view.dag_label) || PROFILE_LABEL[profile] || 'Atomic Gate DAG';
+  const fallbackDagLabel = (profile in PROFILE_LABEL)
+    ? PROFILE_LABEL[profile]
+    : ((view && view.project ? view.project + ' DAG' : 'Chip Atomic Gate DAG') +
+       ' · Interview → Ralplan → G1 → [' + currentDag.works.join(', ') + '] → A_budget_check / ' +
+       ((view && view.integration_label) || 'I_top · 統合') + ' → HG2');
+  $('dagProfile').textContent = (view && view.dag_label) || fallbackDagLabel;
   if (!dagButtons.has(selected)) {
     selected = currentDag.nodes[0].id;
   }
   const byId = Object.fromEntries(currentDag.nodes.map(n => [n.id, n]));
   const nodeWorkers = new Map();
+  // E-04: Never route reviewer unconditionally to hg2; honor explicit w.node!
   for (const w of (view.workers || [])) {
-    const target = w.node && byId[w.node] ? w.node : (w.role === 'architect' ? 'hg1' : w.role === 'reviewer' ? 'hg2' : null);
+    const target = (w.node && byId[w.node])
+      ? w.node
+      : (['planner', 'challenger', 'critic'].includes(w.role) && byId.ralplan ? 'ralplan' : null);
     if (target) {
       if (!nodeWorkers.has(target)) nodeWorkers.set(target, []);
-      nodeWorkers.get(target).push(w.role + ' · ' + w.id);
+      const roleTxt = WORKER_ROLE_JA[w.role] || w.role;
+      nodeWorkers.get(target).push(roleTxt + (w.model ? ' · ' + w.model.split('/').pop() : ' · ' + w.id));
     }
   }
   for (const node of currentDag.nodes) {
     const button = dagButtons.get(node.id);
     const state = nodeState(node);
     let tone = '';
-    if (!state || ['Unverified', 'unfrozen'].includes(state) || state.startsWith('0 /')) tone = '';
-    else if (/Fail|blocked|rejected|vetoed|false/.test(state)) tone = 'bad';
-    else if (['Valid', 'frozen', 'Pass', 'full · Pass'].includes(state)) tone = 'seen';
+    if (!state || ['Unverified', 'unfrozen', 'not_run', 'skipped'].includes(state) || state.startsWith('0 /')) tone = '';
+    else if (/Fail|blocked|rejected|vetoed|false|stopped|revised|EXPLORATION_BLOCKED/.test(state)) tone = 'bad';
+    else if (['Valid', 'frozen', 'Pass', 'full · Pass', 'done', 'READY_TO_FREEZE'].includes(state)) tone = 'seen';
     else tone = 'pending';
     button.className = 'dag-node' + (tone ? ' ' + tone : '') + (tone === 'pending' ? ' live' : '') + (node.isCritical ? ' critical' : '');
     button.setAttribute('aria-pressed', String(selected === node.id));
@@ -346,9 +436,9 @@ function controls() {
 }
 function paint(data) {
   if (!view || view.commit !== data.commit || view.source !== data.source) {
-    const profile = data.profile in WORK_BY_PROFILE ? data.profile : (data.mode === 'mock' ? 'mock' : 'dac4-tran/v1');
-    const works = WORK_BY_PROFILE[profile] || WORK_BY_PROFILE['dac4-tran/v1'];
-    const lastKey = Object.keys(data.states).at(-1) || 'skeleton';
+    const profile = resolveProfileKey(data);
+    const works = (Array.isArray(data.work_nodes) && data.work_nodes.length) ? data.work_nodes : (WORK_BY_PROFILE[profile] || ['W_core']);
+    const lastKey = Object.keys(data.states).at(-1) || (hasPreHg1DagNodes(data) ? 'ralplan' : 'skeleton');
     if (data.screen || data.basis === 'trial' || lastKey === 'work') {
       const targetWork = (data.basis === 'trial' && data.charts?.length === 1) ? data.charts[0].label : works[0];
       selected = 'work:' + targetWork;
@@ -364,7 +454,7 @@ function paint(data) {
   $('alert').hidden = data.source !== 'invalid';
   $('alert').textContent = 'レポートを読めません。形式、モード、対応する測定ファイルを確認してください。';
   if ($('emptyNotice')) {
-    $('emptyNotice').hidden = data.source !== 'empty';
+    $('emptyNotice').hidden = data.source !== 'empty' || Boolean(data.planning_activity && data.planning_activity.active);
   }
   const source = { empty: '記録待ち', waiting: '参考デモ', file: '最新記録', pi: 'Pi から受信', invalid: 'データ無効' };
   const method = data.approval_mode === 'strict' ? '　·　Strict / YubiKey' :
@@ -376,12 +466,16 @@ function paint(data) {
     data.profile === 'dac4-tran/v1' ?
     (data.source === 'waiting' ? '参考　' : '') + 'DAC4　·　analog/tb_dac4' :
     data.profile === 'sensor-dc/v1' ? '温度センサー　·　DC sweep' : '対象ベンチ未接続';
+  renderPlanningActivity(data);
+  renderPreHg1Pipeline(data);
   renderBlocked(data);
   stages();
   renderDagWorkers(data);
   charts();
   renderPerf(data);
   renderPreHg1(data);
+  renderInterviewDetail(data);
+  renderRalplanIterations(data);
   renderEvidence(data);
   $('chatState').textContent = data.chat ? 'Pi 接続中' : 'Pi 未接続';
   $('chatState').className = data.chat ? 'tag active' : 'tag';
@@ -473,7 +567,9 @@ function renderDagWorkers(data) {
   bar.append(make('span', 'DAG 作業ユニット（稼働中 ' + active + '）:', 'dag-workers-label'));
   for (const w of workers.slice(-6)) {
     const chip = make('span', null, 'worker-chip ' + (w.state || ''));
-    chip.append(make('i', null, 'dot'), make('span', w.role), make('em', w.node ? '@' + w.node : w.id),
+    const rLabel = WORKER_ROLE_JA[w.role] || w.role;
+    const subTxt = w.model ? w.model.split('/').pop() : (w.node ? '@' + w.node : w.id);
+    chip.append(make('i', null, 'dot'), make('span', rLabel), make('em', subTxt),
       make('b', workerLabels[w.state] || w.state));
     if (w.node && dagButtons.has(w.node)) {
       chip.style.cursor = 'pointer';
@@ -483,7 +579,8 @@ function renderDagWorkers(data) {
   }
   for (const a of agents.slice(-6)) {
     const chip = make('span', null, 'worker-chip ' + (a.state || ''));
-    chip.append(make('i', null, 'dot'), make('span', a.role + ' #' + a.number),
+    const rLabel = WORKER_ROLE_JA[a.role] || a.role;
+    chip.append(make('i', null, 'dot'), make('span', rLabel + ' #' + a.number),
       make('em', a.node ? '@' + a.node : 'Run ' + a.run), make('b', agentLabels[a.state] || a.state));
     if (a.node && dagButtons.has(a.node)) {
       chip.style.cursor = 'pointer';
@@ -617,6 +714,282 @@ function renderPerf(data) {
     card.append(svg);
     wBox.append(card);
   }
+}
+function renderPlanningActivity(data) {
+  const banner = $('planningActivityBanner');
+  if (!banner) return;
+  const pa = data && typeof data.planning_activity === 'object' ? data.planning_activity : null;
+  const pipeActive = Boolean(data?.pre_hg1_pipeline?.active_role);
+  if (!pa || !pa.active || pipeActive) {
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  if ($('activityLabel')) $('activityLabel').textContent = pa.label || '検査と見本を作成中';
+  const elapsedS = typeof pa.started_at_ms === 'number' ? Math.max(0, (Date.now() - pa.started_at_ms) / 1000) : 0;
+  if ($('activityElapsed')) $('activityElapsed').textContent = fmtMinSec(elapsedS);
+  const parts = [];
+  if (pa.branch) parts.push('ブランチ: ' + pa.branch);
+  parts.push('コミット: ' + (pa.commits || 0) + ' 件');
+  parts.push('変更ファイル: ' + (pa.changed_files || 0) + ' 件');
+  if (pa.last_tool) parts.push('直近: ' + pa.last_tool);
+  if ($('activityGitMeta')) $('activityGitMeta').textContent = parts.join('　·　');
+}
+function renderPreHg1Pipeline(data) {
+  const panel = $('preHg1Pipeline');
+  const box = $('pipelineStages');
+  if (!panel || !box) return;
+  const pipe = data && typeof data.pre_hg1_pipeline === 'object' ? data.pre_hg1_pipeline : null;
+  if (!pipe || !Array.isArray(pipe.stages) || !pipe.stages.length) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  const ar = pipe.active_role || null;
+  const arBadge = $('activeRoleBadge');
+  const retryBadge = $('pipelineRetryBadge');
+  if (arBadge) {
+    if (ar) {
+      arBadge.hidden = false;
+      const elS = typeof ar.started_at_ms === 'number' ? Math.max(0, (Date.now() - ar.started_at_ms) / 1000) : 0;
+      const limTxt = typeof ar.timeout_ms === 'number' ? ' / 上限 ' + Math.round(ar.timeout_ms / 60000) + ' 分' : '';
+      const modTxt = ar.model ? ' (' + ar.model.split('/').pop() + ')' : '';
+      arBadge.textContent = `${ar.role_label || ar.role}${modTxt} · ${fmtMinSec(elS)}${limTxt}`;
+      arBadge.className = 'tag active';
+    } else {
+      arBadge.hidden = true;
+    }
+  }
+  if (retryBadge) {
+    const retries = ar && typeof ar.repair_retries === 'number' ? ar.repair_retries : 0;
+    retryBadge.hidden = retries <= 0;
+    if (retries > 0) retryBadge.textContent = `形式再試行 ${retries} 回`;
+  }
+  box.replaceChildren();
+  const stLabel = { not_run: '未実行', running: '実行中', revised: '差し戻し', stopped: '停止', done: '完了', skipped: '省略' };
+  pipe.stages.forEach((st, idx) => {
+    if (idx > 0) box.append(make('span', '→', 'pipe-arrow'));
+    const card = make('div', null, 'pipe-stage st-' + (st.status || 'not_run'));
+    const titleRow = make('div', null, 'pipe-head');
+    titleRow.append(make('strong', st.label || st.id));
+    if (st.optional) titleRow.append(make('span', '任意', 'pipe-flag opt'));
+    else if (st.required) titleRow.append(make('span', 'HG1 必須', 'pipe-flag req'));
+    card.append(titleRow);
+    const stateTxt = stLabel[st.status] || st.status || '未実行';
+    card.append(make('div', stateTxt, 'pipe-state'));
+    if (st.status === 'running' && typeof st.started_at_ms === 'number') {
+      const elS = Math.max(0, (Date.now() - st.started_at_ms) / 1000);
+      const limTxt = typeof st.timeout_ms === 'number' ? '／上限 ' + Math.round(st.timeout_ms / 60000) + ' 分' : '';
+      card.append(make('div', fmtMinSec(elS) + limTxt, 'pipe-timer'));
+    } else if (typeof st.elapsed_s === 'number' && st.elapsed_s > 0) {
+      card.append(make('div', fmtMinSec(st.elapsed_s), 'pipe-timer'));
+    }
+    if (st.repair_retries > 0) {
+      card.append(make('div', `再試行 ${st.repair_retries} 回`, 'pipe-retry'));
+    }
+    if (st.detail) card.append(make('div', st.detail, 'pipe-detail'));
+    box.append(card);
+  });
+  const rmBox = $('roleModelsBar');
+  if (rmBox) {
+    const rm = data && typeof data.role_models === 'object' ? data.role_models : null;
+    if (rm && Array.isArray(rm.roles) && rm.roles.length) {
+      rmBox.hidden = false;
+      rmBox.replaceChildren();
+      for (const r of rm.roles) {
+        const pill = make('span', null, 'role-model-pill' + (r.configured === false ? ' bad' : ''));
+        const vTxt = r.vendor ? ` [${r.vendor}]` : '';
+        pill.append(make('b', r.label || r.id), make('code', (r.model || '未割当') + vTxt));
+        if (r.warning) pill.append(make('em', ' ⚠ ' + r.warning));
+        rmBox.append(pill);
+      }
+      if (rm.same_planner_challenger_model) {
+        rmBox.append(make('span', '注記: 計画役と反論役は同じモデルを使用（監査役は別ベンダー）', 'role-model-note'));
+      }
+      for (const w of (rm.warnings || [])) {
+        rmBox.append(make('span', '⚠ ' + w, 'role-model-warn'));
+      }
+    } else {
+      rmBox.hidden = true;
+    }
+  }
+}
+function renderInterviewDetail(data) {
+  const panel = $('interviewPanel');
+  const body = $('interviewBody');
+  if (!panel || !body) return;
+  const iv = data && typeof data.interview_detail === 'object' ? data.interview_detail : null;
+  if (!iv) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  body.replaceChildren();
+  const stBadge = $('interviewStatusBadge');
+  if (stBadge) {
+    if (iv.skipped) {
+      stBadge.textContent = '省略（任意）';
+      stBadge.className = 'tag warn';
+    } else if (iv.ready_for_ralplan) {
+      const pct = typeof iv.clarity_permille === 'number' ? ' · ' + (iv.clarity_permille / 10).toFixed(1) + '%' : '';
+      stBadge.textContent = '合格' + pct;
+      stBadge.className = 'tag active';
+    } else {
+      stBadge.textContent = '不足（明確化待ち）';
+      stBadge.className = 'tag bad';
+    }
+  }
+  const scBadge = $('interviewScorerBadge');
+  if (scBadge) {
+    if (!iv.skipped && iv.scored_by) {
+      scBadge.hidden = false;
+      const indepTxt = iv.scored_by.independent ? '独立採点' : '自己採点（要注意）';
+      scBadge.textContent = `採点者: ${iv.scored_by.role}/${iv.scored_by.agent} · ${indepTxt}`;
+      scBadge.className = 'tag ' + (iv.scored_by.independent ? 'active' : 'warn');
+    } else {
+      scBadge.hidden = true;
+    }
+  }
+  if (iv.skipped) {
+    body.append(make('p', '聞き取り（prism-interview）は省略（任意）されました。代わりに計画に必須の 4 項目を確認しています：', 'ev-sub'));
+    const grid = make('div', null, 'iv-dims-grid');
+    for (const e of (iv.essentials || [])) {
+      const card = make('div', null, 'ev-card' + (e.ok ? ' cur' : ' fail'));
+      const head = make('div', null, 'ev-head');
+      head.append(make('strong', e.label || e.field), make('span', e.ok ? '確認済' : '不足', 'ev-pill' + (e.ok ? '' : ' bad')));
+      card.append(head);
+      if (e.detail) card.append(make('div', e.detail, 'ev-sub'));
+      grid.append(card);
+    }
+    body.append(grid);
+    return;
+  }
+  if (Array.isArray(iv.dimensions) && iv.dimensions.length) {
+    const grid = make('div', null, 'iv-dims-grid');
+    for (const d of iv.dimensions) {
+      const pct = (d.clarity_permille / 10).toFixed(1) + '%';
+      const low = d.clarity_permille < 800;
+      const card = make('div', null, 'ev-card' + (low ? ' fail' : ''));
+      const head = make('div', null, 'ev-head');
+      head.append(make('strong', d.label || d.id), make('span', pct, 'ev-pill' + (low ? ' warn' : '')));
+      card.append(head);
+      card.append(make('div', `未回答の質問: ${d.open_questions} 件`, 'ev-sub'));
+      grid.append(card);
+    }
+    body.append(grid);
+  }
+  if (iv.next_question && iv.next_question.question) {
+    const qBox = make('div', null, 'iv-next-q');
+    qBox.append(make('strong', '次に答える質問 [' + (iv.next_question.dimension || '仕様') + ']'), make('p', iv.next_question.question));
+    body.append(qBox);
+  }
+}
+function renderRalplanIterations(data) {
+  const panel = $('ralplanPanel');
+  const box = $('ralplanIterations');
+  if (!panel || !box) return;
+  const iters = Array.isArray(data && data.ralplan_iterations) ? data.ralplan_iterations : [];
+  if (!iters.length) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  if ($('ralplanIterCountBadge')) $('ralplanIterCountBadge').textContent = iters.length + ' 周記録';
+  box.replaceChildren();
+  const statusJa = { CONSENSUS: '合意', REVISED: '差し戻し', REJECTED: '却下・差し戻し', RUNNING: '実行中', STOPPED: '停止' };
+  const sortedIters = [...iters].sort((a, b) => (b.iteration || 0) - (a.iteration || 0));
+  sortedIters.forEach((it, idx) => {
+    const isConsensus = it.status === 'CONSENSUS';
+    const isBad = it.status === 'REVISED' || it.status === 'REJECTED' || it.status === 'STOPPED';
+    const card = make('div', null, 'iter-card' + (isConsensus ? ' cur' : (isBad ? ' fail' : '')));
+    const head = make('div', null, 'iter-head');
+    head.append(
+      make('strong', `${it.iteration} 周目`),
+      make('span', statusJa[it.status] || it.status, 'ev-pill' + (isBad ? ' bad' : (isConsensus ? '' : ' warn')))
+    );
+    card.append(head);
+
+    const rows = make('div', null, 'iter-summary-rows');
+    const pl = it.planner || null;
+    if (pl) {
+      const r = make('div', null, 'iter-role-line');
+      const roIds = (pl.ruled_out || []).map(x => x.id).join(', ');
+      const adoptTxt = pl.adopted_option ? `採用：${pl.adopted_option}${pl.adopted_reason ? '（' + pl.adopted_reason + '）' : ''}` : '案作成済';
+      const rejTxt = roIds ? `　却下：${roIds}` : '';
+      const tmTxt = typeof pl.elapsed_s === 'number' ? ` · ${fmtMinSec(pl.elapsed_s)}` : '';
+      const rtTxt = pl.repair_retries > 0 ? ` · 再試行${pl.repair_retries}` : '';
+      r.append(make('span', '計画', 'iter-rtag pl'), make('code', (pl.model || 'planner') + tmTxt + rtTxt), make('span', adoptTxt + rejTxt));
+      rows.append(r);
+    }
+    const ch = it.challenger || null;
+    if (ch) {
+      const r = make('div', null, 'iter-role-line');
+      const reasonTxt = ch.concerns && ch.concerns.length ? `　理由：${ch.concerns[0]}` : (ch.rationale ? `　${ch.rationale}` : '');
+      const editTxt = ch.requires_repo_edit ? ' [repo修正要]' : '';
+      const tmTxt = typeof ch.elapsed_s === 'number' ? ` · ${fmtMinSec(ch.elapsed_s)}` : '';
+      r.append(make('span', '反論', 'iter-rtag ch'), make('code', (ch.model || 'challenger') + tmTxt), make('b', (ch.verdict || '—') + editTxt), make('span', reasonTxt));
+      rows.append(r);
+    }
+    const cr = it.critic || null;
+    if (cr) {
+      const r = make('div', null, 'iter-role-line');
+      const skipped = /SKIPPED/i.test(cr.verdict || '');
+      const verdictTxt = skipped ? '省略（反論で差し戻し）' : (cr.verdict || '—');
+      const editTxt = cr.requires_repo_edit ? ' [repo修正要]' : '';
+      const p0Txt = cr.p0_loopholes && cr.p0_loopholes.length ? `　P0: ${cr.p0_loopholes[0]}` : '';
+      const tmTxt = typeof cr.elapsed_s === 'number' ? ` · ${fmtMinSec(cr.elapsed_s)}` : '';
+      r.append(make('span', '監査', 'iter-rtag cr'), make('code', skipped ? '—' : ((cr.model || 'critic') + tmTxt)), make('b', verdictTxt + editTxt), make('span', p0Txt));
+      rows.append(r);
+    }
+    card.append(rows);
+
+    const det = make('details', null, 'iter-details');
+    if (idx === 0) det.open = true;
+    det.append(make('summary', '詳細を開く（案比較・計画役の仮定・Pre-Mortem・反論/監査の指摘）'));
+    const body = make('div', null, 'iter-detail-body');
+    body.append(make('div', '※ 以下は AI の意見・計画記述であり、機械検証の証拠ではありません。', 'ai-opinion-note'));
+    if (pl) {
+      if (pl.ruled_out && pl.ruled_out.length) {
+        body.append(make('h4', '比較した案と却下理由'));
+        const ul = make('ul');
+        ul.append(make('li', `採用: ${pl.adopted_option} — ${pl.adopted_reason || '—'}`));
+        for (const ro of pl.ruled_out) ul.append(make('li', `却下: ${ro.id} — ${ro.reason || '—'}`));
+        body.append(ul);
+      }
+      body.append(make('h4', '計画役が置いた仮定の一覧'));
+      if (pl.assumptions && pl.assumptions.length) {
+        const ul = make('ul');
+        for (const a of pl.assumptions) ul.append(make('li', a));
+        body.append(ul);
+      } else {
+        body.append(make('div', '明示された仮定はありません。', 'ev-sub'));
+      }
+      if (pl.pre_mortem && pl.pre_mortem.length) {
+        body.append(make('h4', '事前に想定した失敗（Pre-Mortem）と対応検査'));
+        const ul = make('ul');
+        for (const pm of pl.pre_mortem) ul.append(make('li', `[${pm.id || 'PM'}] ${pm.scenario} → 検査: ${pm.mitigation_ref || '未割当'}`));
+        body.append(ul);
+      }
+    }
+    if (ch && ((ch.concerns && ch.concerns.length) || ch.rationale)) {
+      body.append(make('h4', `反論役の指摘（${ch.verdict} / requires_repo_edit=${String(ch.requires_repo_edit)}）`));
+      const ul = make('ul');
+      for (const c of (ch.concerns || [])) ul.append(make('li', c));
+      if (ch.rationale) ul.append(make('li', '理由: ' + ch.rationale));
+      body.append(ul);
+    }
+    if (cr && !/SKIPPED/i.test(cr.verdict || '')) {
+      body.append(make('h4', `別ベンダー監査役の指摘（${cr.verdict} / requires_repo_edit=${String(cr.requires_repo_edit)}）`));
+      const ul = make('ul');
+      for (const p0 of (cr.p0_loopholes || [])) ul.append(make('li', '[P0 重大] ' + p0));
+      for (const p1 of (cr.p1_findings || [])) ul.append(make('li', '[P1 軽微] ' + p1));
+      if (cr.rationale) ul.append(make('li', '総評: ' + cr.rationale));
+      body.append(ul);
+    }
+    det.append(body);
+    card.append(det);
+    box.append(card);
+  });
 }
 function renderBlocked(data) {
   const panel = $('blockedPanel');
@@ -1192,38 +1565,45 @@ function renderGantt(data) {
   }
   let cursor = 0;
   const spans = items.map(item => {
+    const measured = typeof item.duration_s === 'number' && item.duration_s > 0;
     const start = typeof item.start_s === 'number' ? item.start_s : cursor;
-    const dur = typeof item.duration_s === 'number' && item.duration_s > 0 ? item.duration_s : 12;
-    cursor = Math.max(cursor, start + dur);
-    return { item, start, dur, end: start + dur };
+    const dur = measured ? item.duration_s : 0;
+    if (measured) cursor = Math.max(cursor, start + dur);
+    return { item, start, dur, end: start + dur, measured };
   });
   const total = Math.max(...spans.map(s => s.end), 1);
-  if ($('trajElapsed')) $('trajElapsed').textContent = '合計 ' + Math.round(total) + 's';
+  const anyMeasured = spans.some(s => s.measured);
+  if ($('trajElapsed')) $('trajElapsed').textContent = anyMeasured ? '合計 ' + fmtMinSec(total) : '時刻記録のみ';
   const ruler = make('div', null, 'gantt-ruler');
   ruler.append(make('span', 'ステップ / ロール'));
   const ticks = make('div', null, 'gantt-ticks');
   for (let i = 0; i <= 4; i++) {
-    ticks.append(make('span', Math.round((total * i) / 4) + 's'));
+    ticks.append(make('span', anyMeasured ? Math.round((total * i) / 4) + 's' : '—'));
   }
   ruler.append(ticks);
   box.append(ruler);
   if (selectedTraj < 0 || selectedTraj >= spans.length) selectedTraj = spans.length - 1;
   spans.forEach((span, idx) => {
-    const { item, start, dur } = span;
+    const { item, start, dur, measured } = span;
     const out = item.outcome || '';
-    const tone = /BLOCK|FAIL|REJECT/i.test(out) ? 'bad' : /ESCALATE|WARN|WAIT|PENDING/i.test(out) ? 'warn' : '';
+    const tone = /BLOCK|FAIL|REJECT|REVISE/i.test(out) ? 'bad' : /ESCALATE|WARN|WAIT|PENDING|RUN/i.test(out) ? 'warn' : '';
     const roleCls = 'role-' + (item.role || 'system').toLowerCase().replace(/[^a-z]/g, '');
     const row = make('div', null, 'gantt-row' + (idx === selectedTraj ? ' selected' : ''));
     const label = make('div', null, 'gantt-label');
-    label.append(make('span', item.role || 'System', 'gantt-role ' + roleCls), make('span', item.action || item.summary, 'gantt-action'));
+    label.append(make('span', WORKER_ROLE_JA[item.role] || item.role || 'System', 'gantt-role ' + roleCls), make('span', item.action || item.summary, 'gantt-action'));
     const track = make('div', null, 'gantt-track');
-    const bar = make('div', null, 'gantt-bar' + (tone ? ' ' + tone : ''));
-    const leftPct = (start / total) * 100;
-    const widthPct = Math.max((dur / total) * 100, 8);
-    bar.style.left = Math.min(leftPct, 92).toFixed(2) + '%';
-    bar.style.width = Math.min(widthPct, 100 - Math.min(leftPct, 92)).toFixed(2) + '%';
-    bar.append(make('span', out || 'DONE'), make('span', Math.round(dur) + 's'));
-    track.append(bar);
+    if (measured) {
+      const bar = make('div', null, 'gantt-bar' + (tone ? ' ' + tone : ''));
+      const leftPct = (start / total) * 100;
+      const widthPct = Math.max((dur / total) * 100, 8);
+      bar.style.left = Math.min(leftPct, 92).toFixed(2) + '%';
+      bar.style.width = Math.min(widthPct, 100 - Math.min(leftPct, 92)).toFixed(2) + '%';
+      bar.append(make('span', out || 'DONE'), make('span', Math.round(dur) + 's'));
+      track.append(bar);
+    } else {
+      const mark = make('span', `${item.ts || '時刻記録'} · ${out || '—'}（経過未計測）`, 'gantt-unmeasured');
+      track.append(mark);
+    }
     row.append(label, track);
     row.onclick = () => {
       selectedTraj = idx;
@@ -1235,9 +1615,9 @@ function renderGantt(data) {
   const cur = spans[selectedTraj];
   detail.replaceChildren();
   detail.append(
-    make('strong', cur.item.role + ' · ' + cur.item.action),
+    make('strong', (WORKER_ROLE_JA[cur.item.role] || cur.item.role) + ' · ' + cur.item.action),
     make('code', cur.item.model || 'deterministic'),
-    make('span', (cur.item.ts ? cur.item.ts + ' · ' : '') + Math.round(cur.dur) + 's · ' + (cur.item.outcome || 'DONE')),
+    make('span', (cur.item.ts ? cur.item.ts + ' · ' : '') + (cur.measured ? fmtMinSec(cur.dur) + ' · ' : '') + (cur.item.outcome || 'DONE')),
     make('span', cur.item.summary || '')
   );
 }

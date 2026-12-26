@@ -80,6 +80,7 @@ class Monitor:
         self.workers: dict[str, dict] = {}
         self.receipts: dict[str, str] = {}
         self.usage: dict | None = None
+        self.planning_activity: dict | None = None
 
     def observe(self, event):
         with self.lock:
@@ -90,7 +91,11 @@ class Monitor:
                     self.receipts[key] = state
             elif kind == 'worker':
                 key, role, state = event.get('id'), event.get('role'), event.get('state')
-                if (not isinstance(key, str) or len(key) != 36 or role not in ('prism-architect', 'prism-builder', 'prism-reviewer')
+                allowed_worker_roles = (
+                    'prism-architect', 'prism-builder', 'prism-reviewer',
+                    'prism-planner', 'prism-challenger', 'prism-critic',
+                )
+                if (not isinstance(key, str) or len(key) != 36 or role not in allowed_worker_roles
                         or state not in ('blocked', 'running', 'completed', 'failed')):
                     return
                 try:
@@ -98,17 +103,41 @@ class Monitor:
                         return
                 except ValueError:
                     return
-                self.workers[key] = dict(id=key[:8], role=role.removeprefix('prism-'), state=state)
+                w_row = dict(id=key[:8], role=role.removeprefix('prism-'), state=state)
+                if isinstance(event.get('node'), str) and event['node']:
+                    w_row['node'] = event['node'][:40]
+                if isinstance(event.get('model'), str) and event['model']:
+                    w_row['model'] = event['model'][:64]
+                if isinstance(event.get('vendor'), str) and event['vendor']:
+                    w_row['vendor'] = event['vendor'][:32]
+                self.workers[key] = w_row
                 if len(self.workers) > 32:
                     finished = next((k for k, row in self.workers.items() if row['state'] != 'running'), key)
                     del self.workers[finished]
             elif kind == 'agent':
                 n, role, state = event['number'], event['role'], event['state']
-                if (type(n) is int and n > 0 and type(event['run']) is int and role in ('Architect', 'Builder', 'Reviewer', 'Agent')
+                allowed_agent_roles = ('Architect', 'Builder', 'Reviewer', 'Planner', 'Challenger', 'Critic', 'Agent')
+                if (type(n) is int and n > 0 and type(event['run']) is int and role in allowed_agent_roles
                         and state in AGENT_STATES and type(event['attempt']) is int):
-                    self.agents[n] = dict(number=n, run=event['run'], role=role, state=state, attempt=event['attempt'])
+                    a_row = dict(number=n, run=event['run'], role=role, state=state, attempt=event['attempt'])
+                    if isinstance(event.get('node'), str) and event['node']:
+                        a_row['node'] = event['node'][:40]
+                    self.agents[n] = a_row
                     if len(self.agents) > 32:
                         del self.agents[next(iter(self.agents))]
+            elif kind == 'planning_activity':
+                pa: dict = {
+                    'active': event.get('active') is True,
+                    'label': str(event.get('label') or '検査と見本を作成中')[:80],
+                    'branch': str(event.get('branch') or '')[:64],
+                    'commits': event['commits'] if type(event.get('commits')) is int and event['commits'] >= 0 else 0,
+                    'changed_files': event['changed_files'] if type(event.get('changed_files')) is int and event['changed_files'] >= 0 else 0,
+                }
+                if type(event.get('started_at_ms')) is int and 0 <= event['started_at_ms'] < 2**53:
+                    pa['started_at_ms'] = event['started_at_ms']
+                if isinstance(event.get('last_tool'), str) and event['last_tool']:
+                    pa['last_tool'] = event['last_tool'][:48]
+                self.planning_activity = pa
             elif kind == 'budget' and type(event['run']) is int:
                 rows = [row for row in event['rows'] if set(row) == {'metric', 'value', 'limit', 'kind'}
                         and row['metric'] in ('tokens', 'costUsd', 'durationMs', 'agentLaunches')
@@ -135,11 +164,14 @@ class Monitor:
         else:
             view = self.view
         with self.lock:
-            return {**view,
-                    'agents': list(self.agents.values()) or view.get('agents', []),
-                    'workers': list(self.workers.values()) or view.get('workers', []),
-                    'usage': self.usage, 'chat': self.send is not None,
-                    'receipts': self.receipts.copy()}
+            out = {**view,
+                   'agents': view.get('agents') or list(self.agents.values()),
+                   'workers': view.get('workers') or list(self.workers.values()),
+                   'usage': self.usage, 'chat': self.send is not None,
+                   'receipts': self.receipts.copy()}
+            if self.planning_activity is not None and 'planning_activity' not in out:
+                out['planning_activity'] = self.planning_activity
+            return out
 
     def instruction(self, message):
         text = message.get('text')
@@ -236,11 +268,16 @@ class Handler(BaseHTTPRequestHandler):
 def _receive(server):
     try:
         for line in sys.stdin.buffer:
-            if len(line) > 65536:
+            if len(line) > 131072:
                 break
-            # Only workflow accounting permits fractional numbers (USD and elapsed time).
+            # Workflow accounting and display-only chip-progress telemetry permit bounded floats.
             event = parse_metadata(line)
-            server.monitor.observe(event if event.get('type') == 'budget' else parse_json(line))
+            is_chip_prog = (
+                event.get('type') == 'report'
+                and isinstance(event.get('report'), dict)
+                and event['report'].get('schema') == 'prism.chip-progress/v1'
+            )
+            server.monitor.observe(event if (event.get('type') == 'budget' or is_chip_prog) else parse_json(line))
     except INVALID:
         pass
     finally:

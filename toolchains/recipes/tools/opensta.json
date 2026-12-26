@@ -1,0 +1,23 @@
+{
+  "schema": "prism.toolchain-recipe/v1",
+  "kind": "tool",
+  "id": "opensta",
+  "license": "GPL-3.0-or-later",
+  "description": "Gate-level static timing analyzer",
+  "binary": "sta",
+  "version_args": ["-version"],
+  "version_regex": "([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)",
+  "install_root_template": "/opt/prism-tools/{id}/{version}",
+  "bin_subdir": "bin",
+  "smoke_args": ["-version"],
+  "releases": [
+    {
+      "version": "2.6.0",
+      "source_type": "source_tarball",
+      "url": "https://github.com/The-OpenROAD-Project/OpenSTA/archive/refs/tags/v2.6.0.tar.gz",
+      "sha256": "4b445e3e134565d780381e879238cb084d39b86c57f3d5646f0e589a1f05f29c",
+      "estimated_size_mb": 18,
+      "build_profile": "cmake-opensta"
+    }
+  ]
+}

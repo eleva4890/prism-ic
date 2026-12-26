@@ -12,7 +12,7 @@ The [CLI entry point](prism_runtime/cli.py) is `prism_runtime.cli:main`. Run `--
 
 | Command | `--mode` | `--json` | Purpose & Target | Writes & Caveats |
 |---|---|---|---|---|
-| `dashboard` | mock / undine | — | Launch the [development dashboard](../../docs/dashboard.md) | Optional `--report` selects target; standalone mode is read-only |
+| `dashboard` | mock / undine / chip | — | Launch the [development dashboard](../../docs/dashboard.md) | Optional `--report` selects target; standalone mode is read-only |
 | `init` | mock / undine / chip | optional | Scaffold a Mock, SKY130A / SG13G2, or generic Mixed-Signal chip in an empty directory | Git init only; no passes, commits, or remotes. [Bootstrap](../../BOOTSTRAP.md) only |
 | `sync` | — | optional | Verify or repair managed generated files | `--check` is read-only (exit 1 on diff); without it, repairs known managed files |
 | `doctor` | (mock / undine / chip) | optional | Diagnose Git, dependencies, provenance, and Pi registration | Runs in a temp env; use `--strict` in ops. Omits `--mode` → `mode_source=project`, explicit → `explicit`. Exit 1 on failure; no inference |
@@ -50,6 +50,7 @@ The [CLI entry point](prism_runtime/cli.py) is `prism_runtime.cli:main`. Run `--
 | `hg1-dossier` | — | optional | Compile SSOT-verified `[HG1]` PDR Review HTML, `HG1_REVIEW.md`, `evidence_graph.json`, and `hg1_manifest.json` | Pure Evidence Graph projection (`hg1_pdr`); never grants Freeze authority. Exit 0 when `freeze_allowed: true`, 1 when blocked |
 | `compile-graph` | — | optional | Statically compile `dag.yaml` + `plan.json` + `budget.yaml` into `prism.compiled-graph/v1` (transitive `write_scope` overlays, blast radius, critical path) | Read-only (`--revision` or working tree). Fails closed on overlapping `write_scope` or plan drift |
 | `schema` | — | optional | List (`--list`), export (`--name`), or two-stage validate (`--validate`) canonical JSON Schemas for all 9 PRISM AI deliverables | Dynamically binds `plan.json` `write_scope` / `Work` enums when `--root`/`--work` is given. `--validate` exits 0 if valid, 1 with `repair_instruction` if invalid |
+| `toolchain` | — | optional | Plan (`plan`) pinned `toolchain.lock.json` or verify (`check`) chip-declared PDK and EDA tool versions via external recipes ([Toolchain Guide](../../docs/toolchain.md)) | Read-only on chip repo; `plan` writes external `toolchain.lock.json`; `check` exits 0 when PDK/EDA/smoke checks pass, 1 otherwise |
 
 Undine `review` supports Epoch 1 `hg1_skeleton` only. `--dac-numerics` is DAC-only and requires `--json`. Follow mode-specific guides for extra flags on `hg1-request` and `ci-verify`. Use `undine-work --receipt` for external DAC Work verification.
 

@@ -25,6 +25,25 @@
     <div><h1><span id="chipTitle">Atomic Gate</span> <span class="dag-pill">DAG</span></h1><div id="origin">観測データを確認中</div></div>
     <div class="lock"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3" fill="none" stroke="currentColor" stroke-width="2"/></svg>can_tapeout <b>false</b></div>
   </div>
+  <section id="planningActivityBanner" class="activity-banner" aria-label="ワークフロー外の計画・検査作成中" hidden>
+    <div class="activity-head">
+      <span class="live-dot"></span>
+      <strong id="activityLabel">検査と見本を作成中</strong>
+      <span id="activityElapsed" class="tag active">0 分 00 秒</span>
+      <span id="activityGitMeta" class="activity-meta"></span>
+    </div>
+  </section>
+  <section id="preHg1Pipeline" class="pipeline-panel" aria-label="Pre-HG1 進行パイプライン" hidden>
+    <div class="title">
+      <h2>Pre-HG1 進行状況</h2>
+      <div class="gantt-meta">
+        <span id="activeRoleBadge" class="tag" hidden>待機中</span>
+        <span id="pipelineRetryBadge" class="tag warn" hidden></span>
+      </div>
+    </div>
+    <div id="pipelineStages" class="pipeline-stages"></div>
+    <div id="roleModelsBar" class="role-models-bar" hidden></div>
+  </section>
   <section id="blockedPanel" class="blocked-panel" aria-label="いま止まっている理由と次の行動" hidden>
     <div class="title">
       <h2>いま止まっている理由</h2>
@@ -68,6 +87,28 @@
       </div>
     </div>
     <div id="preHg1Kpis" class="ev-kpis"></div>
+  </section>
+
+  <section id="interviewPanel" class="evidence-panel" aria-label="聞き取り（prism-interview）詳細" hidden>
+    <div class="title">
+      <h2>聞き取り（prism-interview）</h2>
+      <div class="gantt-meta">
+        <span id="interviewStatusBadge" class="tag">任意</span>
+        <span id="interviewScorerBadge" class="tag" hidden></span>
+      </div>
+    </div>
+    <div id="interviewBody" class="interview-body"></div>
+  </section>
+
+  <section id="ralplanPanel" class="evidence-panel" aria-label="計画・反論・監査の周別履歴（prism-ralplan）" hidden>
+    <div class="title">
+      <h2>計画・反論・監査（prism-ralplan 周別履歴）</h2>
+      <div class="gantt-meta">
+        <span class="ai-opinion-badge">AI の意見・証拠ではない</span>
+        <span id="ralplanIterCountBadge" class="tag">0 周</span>
+      </div>
+    </div>
+    <div id="ralplanIterations" class="ralplan-iterations"></div>
   </section>
 
   <section id="evidencePanel" class="evidence-panel" aria-label="Evidence Graph 反証・境界・試行系譜" hidden>

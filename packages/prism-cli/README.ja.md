@@ -12,7 +12,7 @@
 
 | コマンド | `--mode` | `--json` | 用途・対象 | 書き込み・注意点 |
 |---|---|---|---|---|
-| `dashboard` | mock / undine | — | [開発ダッシュボード](../../docs/dashboard.ja.md)を起動 | 任意の `--report` で観測対象を指定。単独起動時は閲覧のみ |
+| `dashboard` | mock / undine / chip | — | [開発ダッシュボード](../../docs/dashboard.ja.md)を起動 | 任意の `--report` で観測対象を指定。単独起動時は閲覧のみ |
 | `init` | mock / undine / chip | 任意 | 空の専用ディレクトリに Mock・SKY130A / SG13G2・汎用 Mixed-Signal チップを生成 | Git 初期化まで。合格・コミット・remote なし。[Bootstrap](../../BOOTSTRAP.ja.md) 専用 |
 | `sync` | — | 任意 | 外部生成物との照合 | `--check` は読み取りのみ、差分は 1。指定なしは既知の管理ファイルを修復 |
 | `doctor` | (mock / undine / chip) | 任意 | Git・依存・導入元・Pi 登録の診断 | 一時環境で試験。運用は `--strict`。`--mode` 省略時は宣言を読み、JSON の `mode_source` は `project`、明示時は `explicit`。診断失敗は 1、推論なし |
@@ -50,6 +50,7 @@
 | `hg1-dossier` | — | 任意 | Evidence Graph SSOT（`hg1_pdr`）から `[HG1]` PDR 着工決裁 HTML・`HG1_REVIEW.md`・`hg1_manifest.json` を生成 | 承認権限を持たない純粋投影。`freeze_allowed: true` は 0、着工不可は 1 |
 | `compile-graph` | — | 任意 | `dag.yaml`・`plan.json`・`budget.yaml` を静的コンパイルし、推移的 `write_scope`・爆発半径・クリティカルパス（`prism.compiled-graph/v1`）を出力 | 読み取りのみ（`--revision` または作業ツリー）。`write_scope` 重複や不整合で即停止 |
 | `schema` | — | 任意 | 全 9 種 AI 出力の構造化 JSON Schema 一覧（`--list`）・出力（`--name`）・二段階検疫（`--validate`） | `--root`/`--work` 指定時は `plan.json` の `write_scope` 等を動的 `enum` 束縛。`--validate` は合格 0、違反時は修復指示付きで 1 |
+| `toolchain` | — | 任意 | チップ宣言の PDK・EDA 版に対する導入計画（`plan`：`toolchain.lock.json` 生成）および実環境・最小動作検証（`check`）（[ツール導入ガイド](../../docs/toolchain.ja.md)） | チップ内は読取専用。`plan` はチップ外へ lock を出力。`check` は全一致で 0、不足・版不一致で 1 |
 
 Undine の `review` は Epoch 1 の `hg1_skeleton` のみ。`--dac-numerics` は DAC 限定で `--json` が必要。`hg1-request` と `ci-verify` の追加引数は各モードの手順に従う。DAC Work の外部照合は `undine-work --receipt` を使う。
 

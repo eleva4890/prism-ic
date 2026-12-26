@@ -242,13 +242,13 @@ def _chip_progress(view, report):
     raw_states = report.get('states')
     _require(isinstance(raw_states, dict))
     for key, val in raw_states.items():
-        if key in ('skeleton', 'hg1', 'freeze', 'work', 'budget', 'physical', 'hg2', 'edv') and isinstance(val, str):
+        if key in ('interview', 'ralplan', 'skeleton', 'hg1', 'freeze', 'work', 'budget', 'physical', 'hg2', 'edv') and isinstance(val, str):
             view['states'][key] = val[:40]
     raw_work = report.get('work')
     if isinstance(raw_work, dict):
         view['work'] = {k: str(v)[:40] for k, v in raw_work.items() if k in work_nodes}
     # Fail closed on impossible HG1 -> Freeze -> Work/HG2 phase combinations.
-    unapproved_hg1 = {'ready_for_review', 'ready_for_checkpoint', 'awaiting_human_signature',
+    unapproved_hg1 = {'pre_hg1', 'plan_incomplete', 'ready_for_review', 'ready_for_checkpoint', 'awaiting_human_signature',
                       'approved_pending_merge', 'rejected', 'blocked', 'vetoed', 'EXPLORATION_BLOCKED'}
     hg1_state = view['states'].get('hg1')
     frozen = view['states'].get('freeze') == 'frozen'
@@ -296,6 +296,10 @@ def _chip_progress(view, report):
             row = {'id': str(w['id'])[:16], 'role': str(w['role'])[:24], 'state': str(w['state'])[:24]}
             if isinstance(w.get('node'), str) and w['node']:
                 row['node'] = w['node'][:40]
+            if isinstance(w.get('model'), str) and w['model']:
+                row['model'] = w['model'][:64]
+            if isinstance(w.get('vendor'), str) and w['vendor']:
+                row['vendor'] = w['vendor'][:32]
             workers.append(row)
         view['workers'] = workers
     raw_dossiers = report.get('dossiers')
@@ -386,6 +390,8 @@ def _chip_progress(view, report):
                 entry['start_s'] = round(float(item['start_s']), 2)
             if type(item.get('duration_s')) in (int, float) and 0 < item['duration_s'] < 1e7:
                 entry['duration_s'] = round(float(item['duration_s']), 2)
+            else:
+                entry['duration_s'] = None
             if isinstance(item.get('node'), str) and item['node']:
                 entry['node'] = item['node'][:40]
             if entry['action'] or entry['summary']:
@@ -547,6 +553,213 @@ def _chip_progress(view, report):
             'required_reserve_permille': 150 if req_pm_raw is None else _number(req_pm_raw),
             'freeze_allowed': raw_pre.get('freeze_allowed') is True,
         }
+    # E-01 / E-02: Top-of-page Pre-HG1 Pipeline Bar & active running role telemetry.
+    raw_pipe = report.get('pre_hg1_pipeline')
+    if isinstance(raw_pipe, dict) and isinstance(raw_pipe.get('stages'), list):
+        valid_statuses = {'not_run', 'running', 'revised', 'stopped', 'done', 'skipped'}
+        stages_out = []
+        for st in raw_pipe['stages'][:10]:
+            if not isinstance(st, dict) or not isinstance(st.get('id'), str):
+                continue
+            status_val = str(st.get('status') or 'not_run')
+            if status_val not in valid_statuses:
+                status_val = 'not_run'
+            s_row: dict[str, object] = {
+                'id': st['id'][:32],
+                'label': str(st.get('label') or st['id'])[:48],
+                'status': status_val,
+                'optional': st.get('optional') is True,
+                'required': st.get('required') is True,
+            }
+            if isinstance(st.get('detail'), str) and st['detail']:
+                s_row['detail'] = st['detail'][:120]
+            if type(st.get('elapsed_s')) in (int, float) and 0 <= st['elapsed_s'] < 1e7:
+                s_row['elapsed_s'] = round(float(st['elapsed_s']), 1)
+            if type(st.get('started_at_ms')) is int and 0 <= st['started_at_ms'] < 2**53:
+                s_row['started_at_ms'] = st['started_at_ms']
+            if type(st.get('timeout_ms')) is int and 0 < st['timeout_ms'] < 2**53:
+                s_row['timeout_ms'] = st['timeout_ms']
+            if type(st.get('repair_retries')) is int and 0 <= st['repair_retries'] < 100:
+                s_row['repair_retries'] = st['repair_retries']
+            stages_out.append(s_row)
+        pipe_out: dict[str, object] = {'stages': stages_out}
+        raw_ar = raw_pipe.get('active_role')
+        if isinstance(raw_ar, dict) and isinstance(raw_ar.get('role'), str):
+            ar_out: dict[str, object] = {
+                'role': raw_ar['role'][:32],
+                'role_label': str(raw_ar.get('role_label') or raw_ar['role'])[:48],
+                'model': str(raw_ar.get('model') or '')[:64],
+                'vendor': str(raw_ar.get('vendor') or '')[:32],
+                'iteration': _number(raw_ar.get('iteration', 0)),
+                'repair_retries': _number(raw_ar.get('repair_retries', 0)),
+            }
+            if type(raw_ar.get('started_at_ms')) is int and 0 <= raw_ar['started_at_ms'] < 2**53:
+                ar_out['started_at_ms'] = raw_ar['started_at_ms']
+            if type(raw_ar.get('timeout_ms')) is int and 0 < raw_ar['timeout_ms'] < 2**53:
+                ar_out['timeout_ms'] = raw_ar['timeout_ms']
+            pipe_out['active_role'] = ar_out
+        if stages_out:
+            view['pre_hg1_pipeline'] = pipe_out
+    # E-03: Per-iteration ralplan history (never erases prior revised/rejected iterations).
+    raw_iters = report.get('ralplan_iterations')
+    if isinstance(raw_iters, list):
+        iters_out = []
+        for it in raw_iters[:10]:
+            if not isinstance(it, dict) or type(it.get('iteration')) is not int:
+                continue
+            it_status = str(it.get('status') or 'RUNNING')[:24]
+            it_row: dict[str, object] = {
+                'iteration': _number(it['iteration']),
+                'status': it_status,
+            }
+            raw_pl = it.get('planner')
+            if isinstance(raw_pl, dict):
+                ruled_out = []
+                for ro in (raw_pl.get('ruled_out') or [])[:8]:
+                    if isinstance(ro, dict) and isinstance(ro.get('id'), str):
+                        ruled_out.append({
+                            'id': ro['id'][:48],
+                            'reason': str(ro.get('reason') or '')[:200],
+                        })
+                pms = []
+                for pm in (raw_pl.get('pre_mortem') or [])[:8]:
+                    if isinstance(pm, dict):
+                        pms.append({
+                            'id': str(pm.get('id') or '')[:32],
+                            'scenario': str(pm.get('scenario') or '')[:200],
+                            'mitigation_ref': str(pm.get('mitigation_ref') or '')[:80],
+                        })
+                pl_out: dict[str, object] = {
+                    'model': str(raw_pl.get('model') or '')[:64],
+                    'vendor': str(raw_pl.get('vendor') or '')[:32],
+                    'adopted_option': str(raw_pl.get('adopted_option') or '')[:48],
+                    'adopted_reason': str(raw_pl.get('adopted_reason') or '')[:220],
+                    'ruled_out': ruled_out,
+                    'assumptions': [str(a)[:220] for a in (raw_pl.get('assumptions') or [])[:12] if isinstance(a, str)],
+                    'pre_mortem': pms,
+                    'repair_retries': _number(raw_pl.get('repair_retries', 0)),
+                }
+                if type(raw_pl.get('elapsed_s')) in (int, float) and 0 <= raw_pl['elapsed_s'] < 1e7:
+                    pl_out['elapsed_s'] = round(float(raw_pl['elapsed_s']), 1)
+                it_row['planner'] = pl_out
+            raw_ch = it.get('challenger')
+            if isinstance(raw_ch, dict):
+                ch_out: dict[str, object] = {
+                    'model': str(raw_ch.get('model') or '')[:64],
+                    'vendor': str(raw_ch.get('vendor') or '')[:32],
+                    'verdict': str(raw_ch.get('verdict') or '')[:32],
+                    'requires_repo_edit': raw_ch.get('requires_repo_edit') is True,
+                    'concerns': [str(c)[:220] for c in (raw_ch.get('concerns') or [])[:12] if isinstance(c, str)],
+                    'rationale': str(raw_ch.get('rationale') or '')[:240],
+                    'repair_retries': _number(raw_ch.get('repair_retries', 0)),
+                }
+                if type(raw_ch.get('elapsed_s')) in (int, float) and 0 <= raw_ch['elapsed_s'] < 1e7:
+                    ch_out['elapsed_s'] = round(float(raw_ch['elapsed_s']), 1)
+                it_row['challenger'] = ch_out
+            raw_cr = it.get('critic')
+            if isinstance(raw_cr, dict):
+                cr_out: dict[str, object] = {
+                    'model': str(raw_cr.get('model') or '')[:64],
+                    'vendor': str(raw_cr.get('vendor') or '')[:32],
+                    'verdict': str(raw_cr.get('verdict') or '')[:32],
+                    'requires_repo_edit': raw_cr.get('requires_repo_edit') is True,
+                    'p0_loopholes': [str(p)[:220] for p in (raw_cr.get('p0_loopholes') or [])[:12] if isinstance(p, str)],
+                    'p1_findings': [str(p)[:220] for p in (raw_cr.get('p1_findings') or [])[:12] if isinstance(p, str)],
+                    'rationale': str(raw_cr.get('rationale') or '')[:240],
+                    'repair_retries': _number(raw_cr.get('repair_retries', 0)),
+                }
+                if type(raw_cr.get('elapsed_s')) in (int, float) and 0 <= raw_cr['elapsed_s'] < 1e7:
+                    cr_out['elapsed_s'] = round(float(raw_cr['elapsed_s']), 1)
+                it_row['critic'] = cr_out
+            iters_out.append(it_row)
+        if iters_out:
+            view['ralplan_iterations'] = iters_out
+    # E-04: Per-role models, vendors, same-model notice, and unassigned/auth warnings.
+    raw_rm = report.get('role_models')
+    if isinstance(raw_rm, dict) and isinstance(raw_rm.get('roles'), list):
+        roles_out = []
+        for r in raw_rm['roles'][:8]:
+            if not isinstance(r, dict) or not isinstance(r.get('id'), str):
+                continue
+            r_row: dict[str, object] = {
+                'id': r['id'][:32],
+                'label': str(r.get('label') or r['id'])[:48],
+                'model': str(r.get('model') or '')[:64],
+                'vendor': str(r.get('vendor') or '')[:32],
+                'configured': r.get('configured') is not False,
+            }
+            if isinstance(r.get('warning'), str) and r['warning']:
+                r_row['warning'] = r['warning'][:160]
+            roles_out.append(r_row)
+        if roles_out:
+            view['role_models'] = {
+                'roles': roles_out,
+                'same_planner_challenger_model': raw_rm.get('same_planner_challenger_model') is True,
+                'warnings': [str(w)[:180] for w in (raw_rm.get('warnings') or [])[:8] if isinstance(w, str)],
+            }
+    # E-05: Detailed prism-interview breakdown (6 dimensions or skipped + 4 essentials).
+    raw_iv = report.get('interview_detail')
+    if isinstance(raw_iv, dict):
+        dims_out = []
+        for d in (raw_iv.get('dimensions') or [])[:8]:
+            if not isinstance(d, dict) or not isinstance(d.get('id'), str):
+                continue
+            dims_out.append({
+                'id': d['id'][:40],
+                'label': str(d.get('label') or d['id'])[:48],
+                'clarity_permille': _number(d.get('clarity_permille', 0)),
+                'open_questions': _number(d.get('open_questions', 0)),
+            })
+        ess_out = []
+        for e in (raw_iv.get('essentials') or [])[:8]:
+            if not isinstance(e, dict) or not isinstance(e.get('field'), str):
+                continue
+            ess_out.append({
+                'field': e['field'][:40],
+                'label': str(e.get('label') or e['field'])[:48],
+                'ok': e.get('ok') is True,
+                'detail': str(e.get('detail') or '')[:120],
+            })
+        raw_sb = raw_iv.get('scored_by')
+        sb_out = None
+        if isinstance(raw_sb, dict):
+            sb_out = {
+                'role': str(raw_sb.get('role') or 'unspecified')[:40],
+                'agent': str(raw_sb.get('agent') or 'unspecified')[:64],
+                'independent': raw_sb.get('independent') is True,
+            }
+        raw_nq = raw_iv.get('next_question')
+        nq_out = None
+        if isinstance(raw_nq, dict) and isinstance(raw_nq.get('question'), str):
+            nq_out = {
+                'dimension': str(raw_nq.get('dimension') or '')[:48],
+                'question': raw_nq['question'][:240],
+            }
+        iv_pm_d = raw_iv.get('clarity_permille')
+        view['interview_detail'] = {
+            'skipped': raw_iv.get('skipped') is True,
+            'ready_for_ralplan': raw_iv.get('ready_for_ralplan') is True,
+            'clarity_permille': None if iv_pm_d is None else _number(iv_pm_d),
+            'scored_by': sb_out,
+            'dimensions': dims_out,
+            'next_question': nq_out,
+            'essentials': ess_out,
+        }
+    # E-06: Out-of-workflow planning authoring activity (branch / commits / dirty files / elapsed).
+    raw_pa = report.get('planning_activity')
+    if isinstance(raw_pa, dict):
+        pa_out: dict[str, object] = {
+            'active': raw_pa.get('active') is True,
+            'label': str(raw_pa.get('label') or '検査と見本を作成中')[:80],
+            'branch': str(raw_pa.get('branch') or '')[:64],
+            'commits': _number(raw_pa.get('commits', 0)),
+            'changed_files': _number(raw_pa.get('changed_files', 0)),
+        }
+        if type(raw_pa.get('started_at_ms')) is int and 0 <= raw_pa['started_at_ms'] < 2**53:
+            pa_out['started_at_ms'] = raw_pa['started_at_ms']
+        if isinstance(raw_pa.get('last_tool'), str) and raw_pa['last_tool']:
+            pa_out['last_tool'] = raw_pa['last_tool'][:48]
+        view['planning_activity'] = pa_out
 
 
 def _chip_dag_report(view, report):

@@ -1,0 +1,18 @@
+{
+  "schema": "prism.toolchain-recipe/v1",
+  "kind": "container",
+  "id": "librelane",
+  "license": "Apache-2.0",
+  "description": "LibreLane RTL-to-GDSII flow executed as a digest-pinned Rootless Docker container",
+  "image_repo": "ghcr.io/librelane/librelane",
+  "estimated_size_mb": 7500,
+  "runtime": "rootless-docker",
+  "readonly_flags": [
+    "--network=none",
+    "--read-only"
+  ],
+  "smoke_cmd": [
+    "librelane",
+    "--version"
+  ]
+}

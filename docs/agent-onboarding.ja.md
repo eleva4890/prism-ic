@@ -2,7 +2,7 @@
 
 # コーディングエージェント起点のチップ開発立ち上げガイド
 
-[概要](../README.ja.md) · [Bootstrap 手順書](../BOOTSTRAP.ja.md) · [CLI リファレンス](../packages/prism-cli/README.ja.md) · [Pi 拡張](../packages/pi-extension/README.ja.md) · [ダッシュボード](dashboard.ja.md)
+[概要](../README.ja.md) · [Bootstrap 手順書](../BOOTSTRAP.ja.md) · [PDK・ツール導入](toolchain.ja.md) · [CLI リファレンス](../packages/prism-cli/README.ja.md) · [Pi 拡張](../packages/pi-extension/README.ja.md) · [ダッシュボード](dashboard.ja.md)
 
 このガイドは、**Claude Code / Codex / Antigravity などのホストエージェント**経由で PRISM リポジトリを開いた利用者と、それを支援するエージェント向けの手順です。**ホストエージェントによる導入支援**と、**Pi ガバナンス下での回路探索**の境界を明確にします。
 
@@ -40,6 +40,19 @@ PRISM 本体は **チップ・PDK 非依存** のガバナンスエンジンで�
 
 2. **新規チッププロジェクトの立ち上げ（ホストエージェントと対話しながら）**
    - PRISM 本体のファイルは変更せず、以下の Step 1〜4 に進む。
+
+## Step 0: PDK とツールの導入
+
+実チップで `doctor --strict` や Pre-HG1 に進む前に、チップ側の `governance/toolchain.json` に対象 PDK（`id`・`recipe`・40 桁 `revision`）と必要な EDA ツールの版を記入し、標準 3 ステップで専用環境へ導入します（詳細：[PDK・ツール導入](toolchain.ja.md)）：
+
+```bash
+"$PRISM_CLI" toolchain plan --root "$CHIP"
+sudo bash "$ENGINE/tools/worker/provision-toolchain.sh" --lock "$LOCK_FILE" --install-boot-mount
+"$PRISM_CLI" toolchain check --root "$CHIP"
+```
+
+- PDK とツールは `/opt/prism-pdk/`・`/opt/prism-tools/` へ版別に root 所有・読取専用で配置されるため、別プロセスの複数チップが共存できます。
+- テンプレートの `governance/toolchain.json` が未記入のままでは `doctor --strict` が停止します。
 
 ## Step 1: 環境と認証済みモデルの確認（推論ゼロ・読取専用）
 

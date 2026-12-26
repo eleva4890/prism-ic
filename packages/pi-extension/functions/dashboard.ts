@@ -1,8 +1,10 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { JsonValue, WorkflowFunctionContext } from 'pi-extensible-workflows/types';
-import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { record } from './analysis.ts';
 import { cliEnvironment } from './cli.ts';
@@ -11,6 +13,72 @@ type Send = (event: object) => void;
 type Instruction = { id: string; text: string; expires: number };
 const observers = new Map<string, Send>();
 const lastSessionEvents = new Map<string, object>();
+const activeWorkflowSessions = new Set<string>();
+
+export function setPreHg1WorkflowActive(ctx: Readonly<WorkflowFunctionContext>, active: boolean) {
+  const sessionId = ctx.run?.sessionId;
+  if (!sessionId) return;
+  if (active) activeWorkflowSessions.add(sessionId);
+  else activeWorkflowSessions.delete(sessionId);
+}
+
+function defaultExternalProgressPath(cwd: string): string | null {
+  try {
+    const root = realpathSync(cwd);
+    const envState = (process.env.PRISM_STATE_DIR || '').trim();
+    let base: string;
+    if (envState && isAbsolute(envState)) {
+      base = envState;
+    } else {
+      const xdg = (process.env.XDG_STATE_HOME || '').trim();
+      base = join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), '.local', 'state'), 'prism');
+    }
+    const baseName = root.split(/[\\/]/).filter(Boolean).pop() || 'chip';
+    const safeName = baseName.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'chip';
+    const hash8 = createHash('sha256').update(root, 'utf8').digest('hex').slice(0, 8);
+    const target = resolve(join(base, 'chips', `${safeName}-${hash8}`, 'progress.json'));
+    const rel = relative(root, target);
+    if (!rel || (!rel.startsWith('..') && !isAbsolute(rel))) return null;
+    return target;
+  } catch {
+    return null;
+  }
+}
+
+function persistExternalProgress(report: Record<string, JsonValue>) {
+  const target = defaultExternalProgressPath(process.cwd());
+  if (!target) return;
+  try {
+    const dir = resolve(target, '..');
+    mkdirSync(dir, { recursive: true });
+    const tmp = join(dir, `.prism-progress-${process.pid}-${Date.now()}.tmp`);
+    const body = JSON.stringify(
+      { ...report, updated_utc: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') },
+      null,
+      2,
+    ) + '\n';
+    writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmp, target);
+  } catch {
+    // Non-fatal: live monitor stream remains primary.
+  }
+}
+
+function readGitPlanningSummary(cwd: string): { branch: string; commits: number; changed_files: number } {
+  const runGit = (args: string[]): string => {
+    try {
+      return execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    } catch {
+      return '';
+    }
+  };
+  const branch = runGit(['rev-parse', '--abbrev-ref', 'HEAD']) || 'HEAD';
+  const countStr = runGit(['rev-list', '--count', 'HEAD']);
+  const commits = /^\d+$/.test(countStr) ? Number(countStr) : 0;
+  const status = runGit(['status', '--porcelain']);
+  const changed_files = status ? status.split('\n').filter(Boolean).length : 0;
+  return { branch, commits, changed_files };
+}
 
 function rememberAndSend(sessionId: string | undefined, event: object) {
   if (!sessionId) return;
@@ -34,8 +102,24 @@ function planWorkNodes(cwd: string): string[] {
   }
 }
 
-export function observeWorker(ctx: Readonly<WorkflowFunctionContext>, id: string, role: string, state: string) {
-  if (ctx.run) observers.get(ctx.run.sessionId)?.({ type: 'worker', id, role, state });
+export function observeWorker(
+  ctx: Readonly<WorkflowFunctionContext>,
+  id: string,
+  role: string,
+  state: string,
+  extra?: { node?: string; model?: string; vendor?: string },
+) {
+  if (ctx.run) {
+    observers.get(ctx.run.sessionId)?.({
+      type: 'worker',
+      id,
+      role,
+      state,
+      ...(extra?.node ? { node: extra.node } : {}),
+      ...(extra?.model ? { model: extra.model } : {}),
+      ...(extra?.vendor ? { vendor: extra.vendor } : {}),
+    });
+  }
 }
 
 // Only the session which opened the monitor may publish to it. No prompts, paths or evidence.
@@ -85,16 +169,19 @@ export function observeReport(ctx: Readonly<WorkflowFunctionContext>, report: Re
 }
 
 export function observePreHg1Progress(ctx: Readonly<WorkflowFunctionContext>, progressReport: Record<string, JsonValue>) {
+  const fullReport: Record<string, JsonValue> = {
+    ...progressReport,
+    schema: 'prism.chip-progress/v1',
+    can_promote: false,
+    can_tapeout: false,
+  };
+  // Always persist externally so `prism dashboard --root "$CHIP"` and post-run views match 100% (E-07).
+  persistExternalProgress(fullReport);
   const sessionId = ctx.run?.sessionId;
   if (!sessionId) return;
   rememberAndSend(sessionId, {
     type: 'report',
-    report: {
-      ...progressReport,
-      schema: 'prism.chip-progress/v1',
-      can_promote: false,
-      can_tapeout: false,
-    },
+    report: fullReport,
   });
 }
 
@@ -148,7 +235,7 @@ function start(session: string, notify: (message: string) => void) {
   const send: Send = event => {
     if (closed || !child.stdin.writable) return;
     const line = JSON.stringify(event) + '\n';
-    if (Buffer.byteLength(line) > 65536 || child.stdin.writableLength > 262144) return stop();
+    if (Buffer.byteLength(line) > 131072 || child.stdin.writableLength > 524288) return stop();
     child.stdin.write(line);
   };
   function stop() {
@@ -236,8 +323,35 @@ function start(session: string, notify: (message: string) => void) {
         if (agents.size >= 256) agents.delete(agents.keys().next().value!);
         agents.set(key, ++serial);
       }
-      const role = /^(Architect|Builder|Reviewer)\b/.exec(event.displayLabel)?.[1] ?? 'Agent';
-      send({ type: 'agent', run: runNumber(event.runId), number: agents.get(key), role, state: event.state, attempt: event.attempt });
+      const lbl = event.displayLabel;
+      let role = /^(Architect|Builder|Reviewer)\b/.exec(lbl)?.[1] ?? 'Agent';
+      let node: string | undefined;
+      if (/Pre-HG1 Planner/i.test(lbl)) { role = 'Planner'; node = 'ralplan'; }
+      else if (/Pre-HG1 Challenger/i.test(lbl)) { role = 'Challenger'; node = 'ralplan'; }
+      else if (/Pre-HG1 Critic/i.test(lbl)) { role = 'Critic'; node = 'ralplan'; }
+      send({
+        type: 'agent',
+        run: runNumber(event.runId),
+        number: agents.get(key),
+        role,
+        state: event.state,
+        attempt: event.attempt,
+        ...(node ? { node } : {}),
+      });
+    },
+    planningActivity(active: boolean, startedAtMs: number, lastTool?: string) {
+      if (!url || closed) return;
+      const gitMeta = readGitPlanningSummary(cwd);
+      send({
+        type: 'planning_activity',
+        active,
+        label: '検査と見本を作成中',
+        started_at_ms: startedAtMs,
+        branch: gitMeta.branch,
+        commits: gitMeta.commits,
+        changed_files: gitMeta.changed_files,
+        ...(lastTool ? { last_tool: lastTool } : {}),
+      });
     },
     take() {
       expire();
@@ -268,15 +382,29 @@ export function registerDashboard(pi: ExtensionAPI) {
       monitor = start(session, message => ctx.ui.notify(message, 'info'));
     },
   });
+  let planningStartMs = 0;
   pi.events.on('workflow:agent-state-changed', event => monitor?.observe(event));
   pi.events.on('workflow:budget-event', event => monitor?.budget(event));
   pi.on('before_agent_start', (_event, ctx) => {
-    if (!monitor || monitor.closed || monitor.session !== ctx.sessionManager.getSessionId()) return;
+    const sid = ctx.sessionManager.getSessionId();
+    if (!monitor || monitor.closed || monitor.session !== sid) return;
+    if (!activeWorkflowSessions.has(sid)) {
+      if (!planningStartMs) planningStartMs = Date.now();
+      monitor.planningActivity(true, planningStartMs);
+    }
     const items = monitor.take();
     if (!items.length) return;
     return { message: { customType: 'prism-guidance', display: true,
       content: 'PRISM ダッシュボードからの追加指示です。署名・承認・権限変更には使えません。\n' +
         items.map((text, i) => (i + 1) + '. ' + text).join('\n') } };
+  });
+  pi.on('agent_end', (_event, ctx) => {
+    const sid = ctx.sessionManager.getSessionId();
+    if (!monitor || monitor.closed || monitor.session !== sid) return;
+    if (!activeWorkflowSessions.has(sid) && planningStartMs) {
+      monitor.planningActivity(false, planningStartMs);
+      planningStartMs = 0;
+    }
   });
   pi.on('session_shutdown', () => { monitor?.stop(); monitor = undefined; });
 }

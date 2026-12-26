@@ -25,7 +25,10 @@ _UNAPPROVED_HG1 = frozenset({
     'ready_for_review', 'ready_for_checkpoint', 'awaiting_human_signature',
     'approved_pending_merge', 'rejected', 'blocked', 'vetoed', 'EXPLORATION_BLOCKED',
 })
-_CONTEXT_KEYS = ('undine_ui', 'xschem', 'schematic', 'signing', 'dossiers', 'interview_meta')
+_CONTEXT_KEYS = (
+    'undine_ui', 'xschem', 'schematic', 'signing', 'dossiers',
+    'interview_meta', 'interview_detail', 'ralplan_iterations', 'role_models',
+)
 
 
 def default_progress_path(chip_root: Path | str) -> Path:
@@ -217,7 +220,41 @@ def emit_interview_progress(
         'independent': bool(sb.get('independent')),
         'ready_for_ralplan': bool(report.get('ready_for_ralplan')),
     }
+    dims_detail = []
+    for d in (report.get('dimensions') or []):
+        if isinstance(d, dict) and isinstance(d.get('dimension'), str):
+            dims_detail.append({
+                'id': d['dimension'][:40],
+                'label': str(d.get('label') or d['dimension'])[:48],
+                'clarity_permille': int(d.get('clarity_permille') or 0),
+                'open_questions': int(d.get('open_questions_count') or 0),
+            })
+    raw_nq_full = report.get('next_question')
+    nq_detail = (
+        {'dimension': str(raw_nq_full.get('dimension') or '')[:48], 'question': str(raw_nq_full.get('question') or '')[:240]}
+        if isinstance(raw_nq_full, dict) and isinstance(raw_nq_full.get('question'), str)
+        else None
+    )
+    interview_detail = {
+        'skipped': bool(report.get('interview_skipped')),
+        'ready_for_ralplan': bool(report.get('ready_for_ralplan')),
+        'clarity_permille': None if report.get('interview_skipped') else clarity_pm,
+        'scored_by': {
+            'role': str(sb.get('role') or 'unspecified')[:40],
+            'agent': str(sb.get('agent') or 'unspecified')[:64],
+            'independent': bool(sb.get('independent')),
+        },
+        'dimensions': dims_detail,
+        'next_question': nq_detail,
+        'essentials': [
+            {'field': 'pdk', 'label': 'PDK', 'ok': True, 'detail': '確認済'},
+            {'field': 'floorplan', 'label': 'タイル・面積境界', 'ok': True, 'detail': '確認済'},
+            {'field': 'hard_specs', 'label': '必須仕様', 'ok': True, 'detail': '確認済'},
+            {'field': 'budget', 'label': '支出上限', 'ok': True, 'detail': '確認済'},
+        ] if report.get('interview_skipped') and report.get('ready_for_ralplan') else [],
+    }
     ctx['interview_meta'] = interview_meta
+    ctx['interview_detail'] = interview_detail
     basis, charts = _safe_budget_charts(budget_doc, None)
     blocked: list[dict[str, Any]] = []
     if not report.get('ready_for_ralplan'):
@@ -242,8 +279,10 @@ def emit_interview_progress(
         'work_nodes': eff_works,
         'work_waves': work_waves or [eff_works],
         'states': {
+            'interview': 'skipped' if report.get('interview_skipped') else ('Pass' if report.get('ready_for_ralplan') else 'Fail'),
+            'ralplan': 'Pending',
             'skeleton': 'Pending',
-            'hg1': 'pre_hg1',
+            'hg1': 'plan_incomplete',
             'freeze': 'unfrozen',
             'work': f'0 / {len(eff_works)} Pending',
             'budget': 'Pending',
@@ -253,6 +292,19 @@ def emit_interview_progress(
         'basis': basis,
         'charts': charts,
         'blocked_reasons': blocked,
+        'interview_detail': interview_detail,
+        'pre_hg1_pipeline': {
+            'stages': [
+                {'id': 'interview', 'label': '聞き取り（任意）', 'optional': True,
+                 'status': 'skipped' if report.get('interview_skipped') else ('done' if report.get('ready_for_ralplan') else 'stopped')},
+                {'id': 'plan', 'label': '計画（HG1 必須）', 'required': True, 'status': 'not_run'},
+                {'id': 'evidence', 'label': '機械検査', 'status': 'not_run'},
+                {'id': 'challenge', 'label': '反論', 'status': 'not_run'},
+                {'id': 'critic', 'label': '監査（別ベンダー）', 'status': 'not_run'},
+                {'id': 'consensus', 'label': '合意', 'status': 'not_run'},
+                {'id': 'hg1_dossier', 'label': 'HG1 の資料', 'status': 'not_run'},
+            ],
+        },
         'pre_hg1_summary': {
             'interview_clarity_pct': clarity_pm // 10,
             'interview_clarity_permille': clarity_pm,
@@ -652,8 +704,10 @@ def emit_hg1_dossier_progress(
         'integration_label': integration_label[:80],
         'dag_label': f'Epoch {manifest.get("epoch", 1)} {manifest["project"]} DAG · G1 → {waves_txt} → {integration_label}'[:160],
         'states': {
+            'interview': 'skipped' if iv_skipped else 'Pass',
+            'ralplan': 'Pass' if ssot.get('freeze_allowed') else 'Pending',
             'skeleton': 'Valid' if ssot.get('freeze_allowed') else 'Unverified',
-            'hg1': str(manifest['overall_status'])[:40],
+            'hg1': str(manifest['overall_status'])[:40] if ssot.get('freeze_allowed') else 'plan_incomplete',
             'freeze': 'unfrozen',
             'work': f'0 / {len(eff_works)} Pending',
             'budget': 'Pending',
@@ -662,6 +716,17 @@ def emit_hg1_dossier_progress(
         'work': {w: 'Unverified' for w in eff_works},
         'basis': basis,
         'charts': charts,
+        'pre_hg1_pipeline': {
+            'stages': [
+                {'id': 'interview', 'label': '聞き取り（任意）', 'optional': True, 'status': 'skipped' if iv_skipped else 'done'},
+                {'id': 'plan', 'label': '計画（HG1 必須）', 'required': True, 'status': 'done'},
+                {'id': 'evidence', 'label': '機械検査', 'status': 'done' if feas_ok else 'stopped'},
+                {'id': 'challenge', 'label': '反論', 'status': 'done' if ssot.get('freeze_allowed') else 'revised'},
+                {'id': 'critic', 'label': '監査（別ベンダー）', 'status': 'done' if ssot.get('freeze_allowed') else 'revised'},
+                {'id': 'consensus', 'label': '合意', 'status': 'done' if ssot.get('freeze_allowed') else 'stopped'},
+                {'id': 'hg1_dossier', 'label': 'HG1 の資料', 'status': 'done'},
+            ],
+        },
         'pre_hg1_summary': {
             'interview_clarity_pct': (iv_pm // 10) if iv_pm is not None else None,
             'interview_clarity_permille': iv_pm,

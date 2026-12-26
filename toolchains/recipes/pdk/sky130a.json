@@ -1,0 +1,52 @@
+{
+  "schema": "prism.toolchain-recipe/v1",
+  "kind": "pdk",
+  "id": "sky130a",
+  "license": "Apache-2.0",
+  "description": "Google/SkyWater SKY130A open PDK (open_pdks / volare snapshot) pinned by Git commit SHA",
+  "supported_ids": [
+    "sky130A",
+    "sky130B"
+  ],
+  "source": {
+    "type": "git",
+    "url": "https://github.com/RTimothyEdwards/open_pdks.git",
+    "estimated_size_mb": 1800
+  },
+  "install_root_template": "/opt/prism-pdk/{pdk_id}/{revision}",
+  "env_vars": {
+    "PDK_ROOT": "{pdk_root}",
+    "PDK": "{pdk_id}"
+  },
+  "spiceinit_lines": [
+    "set ngbehavior=hsa",
+    "set ng_nomodcheck",
+    "set num_threads=1"
+  ],
+  "smoke_checks": {
+    "ngspice": {
+      "description": "Load one PDK transistor model and confirm non-zero drain current",
+      "required_paths": [
+        "libs.tech/ngspice"
+      ]
+    },
+    "magic": {
+      "description": "Locate Magic tech file and confirm batch startup",
+      "required_paths": [
+        "libs.tech/magic"
+      ]
+    },
+    "klayout": {
+      "description": "Locate KLayout tech/DRC files",
+      "required_paths": [
+        "libs.tech/klayout"
+      ]
+    },
+    "yosys": {
+      "description": "Locate standard-cell liberty file for minimal synthesis mapping",
+      "required_paths": [
+        "libs.ref"
+      ]
+    }
+  }
+}

@@ -2,7 +2,7 @@
 
 # Starting a Chip Project with a Coding Agent
 
-[Overview](../README.md) · [Bootstrap Runbook](../BOOTSTRAP.md) · [CLI Reference](../packages/prism-cli/README.md) · [Pi Extension](../packages/pi-extension/README.md) · [Dashboard](dashboard.md)
+[Overview](../README.md) · [Bootstrap Runbook](../BOOTSTRAP.md) · [Toolchain Setup](toolchain.md) · [CLI Reference](../packages/prism-cli/README.md) · [Pi Extension](../packages/pi-extension/README.md) · [Dashboard](dashboard.md)
 
 This guide is for users opening PRISM through a **host coding agent** (such as **Claude Code**, **Codex**, or **Antigravity**) and for the agent assisting them. It separates **host-agent setup** from **Pi-governed IC exploration**.
 
@@ -40,6 +40,19 @@ PRISM Core is **chip- and PDK-agnostic**. Never add chip-specific PDKs or testbe
 
 2. **Initialize a New Chip Project (Guided by Your Coding Agent)**
    - Follow Steps 1–4 below without modifying files inside the PRISM repository itself.
+
+## Step 0: Install Chip-Declared PDK and EDA Tools
+
+Before running `doctor --strict` or Pre-HG1 planning on a real chip, fill `governance/toolchain.json` with your target PDK (`id`, `recipe`, 40-hex `revision`) and required EDA tool versions, then provision them via the standard 3-step flow ([Toolchain Setup](toolchain.md)):
+
+```bash
+"$PRISM_CLI" toolchain plan --root "$CHIP"
+sudo bash "$ENGINE/tools/worker/provision-toolchain.sh" --lock "$LOCK_FILE" --install-boot-mount
+"$PRISM_CLI" toolchain check --root "$CHIP"
+```
+
+- Multiple chips using different PDKs or versions coexist under `/opt/prism-pdk/` and `/opt/prism-tools/` (root-owned, read-only for `prism-worker`).
+- If `governance/toolchain.json` is left unfilled, `doctor --strict` stops before Pi starts.
 
 ## Step 1: Check Environment and Available Models
 

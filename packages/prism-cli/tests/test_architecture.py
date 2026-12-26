@@ -84,7 +84,7 @@ class ArchitectureTests(unittest.TestCase):
             '__init__', '_hg1_table', 'analysis', 'assurance', 'atomic', 'bayesian_loop',
             'budget', 'canonical', 'chip_dag', 'dag', 'decision', 'evidence_graph', 'floorplan', 'gates',
             'graph_compiler', 'hg1', 'hg2_dossier', 'knowledge', 'merkle', 'meso', 'plan', 'pre_hg1',
-            'review', 'schemas', 'search', 'work_contract',
+            'review', 'schemas', 'search', 'toolchain', 'work_contract',
         }
         # Two bridge modules still reference legacy DAC/buffer_bank helpers until external extraction.
         legacy_bridge_core = {'attestation', 'epoch'}
@@ -119,3 +119,27 @@ class ArchitectureTests(unittest.TestCase):
                                 part.startswith(forbidden),
                                 f'{path.name} must stay chip/PDK-agnostic; forbidden import {target!r}',
                             )
+
+    def test_chip_mode_code_contains_zero_hardcoded_pdk_names(self):
+        """G-02: PRISM core & chip-mode code must never hardcode PDK names or paths."""
+        pdk_tokens = ('sky130', 'sg13g2', 'sg13cmos5l', 'gf180mcu', 'ihp-open-pdk', 'ihp_open_pdk')
+        chip_mode_files = [
+            PACKAGE / 'prism_core/toolchain.py',
+            PACKAGE / 'prism_core/pre_hg1.py',
+            PACKAGE / 'prism_core/chip_dag.py',
+            PACKAGE / 'prism_core/graph_compiler.py',
+            PACKAGE / 'prism_core/work_contract.py',
+            PACKAGE / 'prism_runtime/toolchain_runner.py',
+            PACKAGE / 'prism_runtime/oracle_runner.py',
+            PACKAGE / 'prism_runtime/pre_hg1_runner.py',
+            ENGINE / 'packages/pi-extension/functions/prismPreHg1.ts',
+        ]
+        for path in chip_mode_files:
+            with self.subTest(file=path.relative_to(ENGINE)):
+                text = path.read_text(encoding='utf-8').lower()
+                for tok in pdk_tokens:
+                    self.assertNotIn(
+                        tok,
+                        text,
+                        f'{path.relative_to(ENGINE)} must not hardcode PDK token {tok!r}; use external recipes',
+                    )

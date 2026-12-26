@@ -596,3 +596,135 @@ class DashboardTests(unittest.TestCase):
                     os.environ.pop('PRISM_STATE_DIR', None)
                 else:
                     os.environ['PRISM_STATE_DIR'] = old_state
+
+    def test_pre_hg1_pipeline_iterations_interview_detail_and_planning_activity(self):
+        # E-01..E-08 projection checks in dashboard_view and Monitor.
+        prog = {
+            'schema': 'prism.chip-progress/v1',
+            'domain': 'chip',
+            'can_promote': False,
+            'can_tapeout': False,
+            'project': 'ttihp27a-ble-beacon',
+            'profile': 'prism.chip-dag-status/v1',
+            'commit_sha': 'd' * 40,
+            'work_nodes': ['W_rf', 'W_dig'],
+            'work_waves': [['W_rf', 'W_dig']],
+            'dag_label': 'ttihp27a-ble-beacon DAG',
+            'integration_label': 'I_ble · 統合',
+            'states': {
+                'interview': 'skipped',
+                'ralplan': 'done',
+                'skeleton': 'DryRunPass',
+                'hg1': 'READY_TO_FREEZE',
+                'freeze': 'unfrozen',
+                'budget': 'Pending',
+            },
+            'basis': 'allocation',
+            'charts': [{'label': 'Budget Envelope', 'rows': [{'metric': 'area_um2', 'value': 90000, 'limit': 131620}]}],
+            'workers': [
+                {'id': 'cr-2', 'role': 'critic', 'state': 'completed', 'node': 'ralplan', 'model': 'openai-codex/gpt-6.3-astra', 'vendor': 'openai'},
+            ],
+            'pre_hg1_pipeline': {
+                'stages': [
+                    {'id': 'interview', 'label': '聞き取り（任意）', 'optional': True, 'status': 'skipped'},
+                    {'id': 'plan', 'label': '計画（HG1 必須）', 'required': True, 'status': 'done', 'elapsed_s': 14.2, 'repair_retries': 1},
+                    {'id': 'evidence', 'label': '機械検査', 'status': 'done', 'elapsed_s': 3.5},
+                    {'id': 'challenge', 'label': '反論', 'status': 'done', 'elapsed_s': 8.0},
+                    {'id': 'critic', 'label': '監査（別ベンダー）', 'status': 'done', 'elapsed_s': 11.4},
+                    {'id': 'consensus', 'label': '合意', 'status': 'done', 'elapsed_s': 0.5},
+                    {'id': 'hg1_dossier', 'label': 'HG1 の資料', 'status': 'not_run'},
+                ],
+                'active_role': {
+                    'role': 'challenger',
+                    'role_label': '反論役',
+                    'model': 'google-ai-ultra/gemini-4-carbon',
+                    'vendor': 'google',
+                    'iteration': 2,
+                    'started_at_ms': 1700000000000,
+                    'timeout_ms': 600000,
+                    'repair_retries': 1,
+                },
+            },
+            'role_models': {
+                'roles': [
+                    {'id': 'planner', 'label': '計画役', 'model': 'google-ai-ultra/gemini-4-carbon', 'vendor': 'google', 'configured': True},
+                    {'id': 'challenger', 'label': '反論役', 'model': 'google-ai-ultra/gemini-4-carbon', 'vendor': 'google', 'configured': True},
+                    {'id': 'critic', 'label': '監査役（別ベンダー）', 'model': 'openai-codex/gpt-6.3-astra', 'vendor': 'openai', 'configured': True},
+                ],
+                'same_planner_challenger_model': True,
+                'warnings': [],
+            },
+            'interview_detail': {
+                'skipped': True,
+                'ready_for_ralplan': True,
+                'clarity_permille': None,
+                'essentials': [
+                    {'field': 'pdk', 'label': 'PDK', 'ok': True, 'detail': '確認済'},
+                    {'field': 'floorplan', 'label': 'タイル・面積境界', 'ok': True, 'detail': '確認済'},
+                    {'field': 'hard_specs', 'label': '必須仕様', 'ok': True, 'detail': '確認済'},
+                    {'field': 'budget', 'label': '支出上限', 'ok': True, 'detail': '確認済'},
+                ],
+            },
+            'ralplan_iterations': [
+                {
+                    'iteration': 1,
+                    'status': 'REVISED',
+                    'planner': {
+                        'model': 'google-ai-ultra/gemini-4-carbon',
+                        'vendor': 'google',
+                        'adopted_option': 'OPT_B',
+                        'adopted_reason': 'keeps reserve',
+                        'ruled_out': [{'id': 'OPT_A', 'reason': 'too tight'}],
+                        'assumptions': ['[EX-1] Package: No custom ESD'],
+                        'pre_mortem': [{'id': 'PM-1', 'scenario': 'ss drop', 'mitigation_ref': 'work_corner:W_rf:ss'}],
+                    },
+                    'challenger': {
+                        'model': 'google-ai-ultra/gemini-4-carbon',
+                        'vendor': 'google',
+                        'verdict': 'REVISE',
+                        'requires_repo_edit': False,
+                        'concerns': ['gap in assumption source'],
+                    },
+                    'critic': {'verdict': 'SKIPPED_CHALLENGER_REVISE'},
+                },
+                {
+                    'iteration': 2,
+                    'status': 'CONSENSUS',
+                    'planner': {'model': 'google-ai-ultra/gemini-4-carbon', 'adopted_option': 'OPT_B', 'assumptions': ['[EX-1] Verified']},
+                    'challenger': {'model': 'google-ai-ultra/gemini-4-carbon', 'verdict': 'PASS', 'requires_repo_edit': False},
+                    'critic': {'model': 'openai-codex/gpt-6.3-astra', 'verdict': 'APPROVE', 'requires_repo_edit': False, 'p0_loopholes': [], 'p1_findings': ['minor note']},
+                },
+            ],
+            'trajectory': [
+                {'ts': '10:00:00 UTC', 'role': 'Planner', 'action': '開始', 'outcome': 'RUNNING', 'start_s': 0.0, 'duration_s': None, 'node': 'ralplan'},
+                {'ts': '10:00:14 UTC', 'role': 'Planner', 'action': '完了', 'outcome': 'DONE', 'start_s': 0.0, 'duration_s': 14.2, 'node': 'ralplan'},
+            ],
+        }
+        v = project('chip', prog)
+        self.assertEqual(len(v['pre_hg1_pipeline']['stages']), 7)
+        self.assertEqual(v['pre_hg1_pipeline']['active_role']['repair_retries'], 1)
+        self.assertEqual(len(v['ralplan_iterations']), 2)
+        self.assertEqual(v['ralplan_iterations'][0]['challenger']['concerns'][0], 'gap in assumption source')
+        self.assertEqual(v['ralplan_iterations'][0]['planner']['assumptions'][0], '[EX-1] Package: No custom ESD')
+        self.assertEqual(v['workers'][0]['node'], 'ralplan')
+        self.assertTrue(v['role_models']['same_planner_challenger_model'])
+        self.assertTrue(v['interview_detail']['skipped'])
+        self.assertEqual(len(v['interview_detail']['essentials']), 4)
+        self.assertIsNone(v['trajectory'][0]['duration_s'])
+        self.assertEqual(v['trajectory'][1]['duration_s'], 14.2)
+
+        # Live planning_activity event in Monitor (E-06).
+        mon = Monitor('chip')
+        mon.observe({
+            'type': 'planning_activity',
+            'active': True,
+            'label': '検査と見本を作成中',
+            'started_at_ms': 1700000000000,
+            'branch': 'feat/ble-plan',
+            'commits': 3,
+            'changed_files': 2,
+        })
+        st = mon.state()
+        self.assertTrue(st['planning_activity']['active'])
+        self.assertEqual(st['planning_activity']['branch'], 'feat/ble-plan')
+        self.assertEqual(st['planning_activity']['changed_files'], 2)

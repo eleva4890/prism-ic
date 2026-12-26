@@ -36,6 +36,7 @@ from . import approval
 from .documents import file_hashes, load_json, parse_dag, parse_json, parse_quantities
 from .git_snapshot import Revision, commit_parents, require_external
 from .progress import ProgressEmitter
+from .toolchain_runner import resolve_oracle_toolchain_env, verify_measurement_toolchain_provenance
 from .trial_ledger import append_trial_record, load_trial_ledger
 
 ORACLE_PREFIX = 'verify/'
@@ -83,15 +84,24 @@ def _write_tree(scratch, entries, *, readonly=False):
             os.chmod(target, mode)
 
 
-def _exec_oracle(scratch, oracle_rel, extra_env, *, timeout):
+def _exec_oracle(scratch, oracle_rel, extra_env, *, timeout, toolchain_env=None):
     oracle_path = scratch / oracle_rel
     cmd = [sys.executable, str(oracle_path)] if oracle_rel.endswith('.py') else ['/bin/bash', str(oracle_path)]
     fake_home = scratch / '.oracle_home'
     fake_home.mkdir(mode=0o700, exist_ok=True)
+    tc_env = dict(toolchain_env.get('env') or {}) if isinstance(toolchain_env, dict) else {}
+    tc_path = toolchain_env.get('path') if isinstance(toolchain_env, dict) and toolchain_env.get('path') else None
+    spiceinit = toolchain_env.get('spiceinit') if isinstance(toolchain_env, dict) else ''
+    if isinstance(spiceinit, str) and spiceinit.strip():
+        (fake_home / '.spiceinit').write_text(spiceinit, encoding='utf-8')
+        ws_spiceinit = scratch / '.spiceinit'
+        if not ws_spiceinit.exists():
+            ws_spiceinit.write_text(spiceinit, encoding='utf-8')
     env = {
-        'PATH': os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'),
+        'PATH': tc_path or os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'),
         'LC_ALL': 'C',
         'HOME': str(fake_home),
+        **tc_env,
         **extra_env,
     }
     proc = subprocess.run(
@@ -108,7 +118,10 @@ def _exec_oracle(scratch, oracle_rel, extra_env, *, timeout):
         raise ValueError(f'oracle exited non-zero ({proc.returncode}): {detail}')
     if not proc.stdout:
         raise ValueError('oracle produced empty output')
-    return parse_json(proc.stdout)
+    parsed = parse_json(proc.stdout)
+    if isinstance(toolchain_env, dict) and isinstance(parsed, dict):
+        verify_measurement_toolchain_provenance(parsed, toolchain_env.get('provenance'))
+    return parsed
 
 
 def run_l1_oracle(root, revision, *, oracle_cmd='verify/run_l1.py', timeout=120):
@@ -119,6 +132,7 @@ def run_l1_oracle(root, revision, *, oracle_cmd='verify/run_l1.py', timeout=120)
     if oracle_cmd not in files:
         raise ValueError(f'missing L1 oracle in commit: {oracle_cmd}')
     oracle_sha = oracle_tree_digest(files)
+    tc_env = resolve_oracle_toolchain_env(files)
 
     with TemporaryDirectory(prefix='prism-l1-oracle-', dir='/tmp') as td:
         scratch = Path(td)
@@ -131,15 +145,19 @@ def run_l1_oracle(root, revision, *, oracle_cmd='verify/run_l1.py', timeout=120)
             oracle_cmd,
             {'PRISM_STAGE': 'L1', 'PRISM_COMMIT': commit},
             timeout=timeout,
+            toolchain_env=tc_env,
         )
     meas_sha = validate_l1_measurement(measurement)
-    return {
+    out = {
         'commit_sha': commit,
         'oracle_cmd': oracle_cmd,
         'oracle_tree_sha256': oracle_sha,
         'measurement_sha256': meas_sha,
         'measurement': measurement,
     }
+    if tc_env is not None:
+        out['toolchain_provenance'] = tc_env['provenance']
+    return out
 
 
 def run_work_oracle(
@@ -197,6 +215,7 @@ def run_work_oracle(
     scope = plan['subagent_tasks'][work_id]['write_scope']
     changed = verify_write_scope(frozen_files, candidate_files, scope)
     eff_timeout = int((plan.get('timeouts') or {}).get('oracle_sec', 120)) if timeout is None else int(timeout)
+    tc_env = resolve_oracle_toolchain_env(frozen_files)
 
     with TemporaryDirectory(prefix=f'prism-work-{work_id}-', dir='/tmp') as td:
         scratch = Path(td)
@@ -217,6 +236,7 @@ def run_work_oracle(
                 'PRISM_CANDIDATE_COMMIT': candidate_commit,
             },
             timeout=eff_timeout,
+            toolchain_env=tc_env,
         )
 
     gate = evaluate_work_gate(plan, budget, measurement)
@@ -243,6 +263,8 @@ def run_work_oracle(
         'gate': gate,
         'measurement': measurement,
     }
+    if tc_env is not None:
+        out['toolchain_provenance'] = tc_env['provenance']
     if trial_ledger is not None:
         rec = append_trial_record(
             Path(trial_ledger),
@@ -379,6 +401,7 @@ def _execute_work_in_isolated_scratch(
     candidate_files,
     overlay_scopes,
     timeout,
+    toolchain_env=None,
 ):
     oracle_cmd = plan['atomic_gates'][work_id].get('oracle_cmd')
     if not oracle_cmd:
@@ -386,6 +409,7 @@ def _execute_work_in_isolated_scratch(
     validate_oracle_path(oracle_cmd)
     if oracle_cmd not in frozen_files:
         raise ValueError(f'frozen commit missing oracle: {oracle_cmd}')
+    eff_tc = toolchain_env if toolchain_env is not None else resolve_oracle_toolchain_env(frozen_files)
 
     with TemporaryDirectory(prefix=f'prism-work-{work_id}-', dir='/tmp') as td:
         scratch = Path(td)
@@ -404,6 +428,7 @@ def _execute_work_in_isolated_scratch(
                 'PRISM_CANDIDATE_COMMIT': candidate_commit,
             },
             timeout=timeout,
+            toolchain_env=eff_tc,
         )
     gate = evaluate_work_gate(plan, budget, measurement)
     if gate['work'] != work_id:
@@ -415,7 +440,10 @@ def _execute_work_in_isolated_scratch(
         or measurement['artifacts'].get('dut')
         or digest(file_hashes(own_blobs))
     )
-    return {'work': work_id, 'dut_sha256': dut_sha, 'gate': gate, 'measurement': measurement}
+    res_out = {'work': work_id, 'dut_sha256': dut_sha, 'gate': gate, 'measurement': measurement}
+    if eff_tc is not None:
+        res_out['toolchain_provenance'] = eff_tc['provenance']
+    return res_out
 
 
 def run_chip_dag(

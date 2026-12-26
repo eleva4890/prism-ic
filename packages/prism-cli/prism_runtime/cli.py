@@ -21,6 +21,34 @@ from .scaffold import MODELS, initialize, sync
 from .search import search
 
 
+def _toolchain_cmd(args):
+    from .toolchain_runner import check_toolchain, plan_toolchain
+    if args.action == 'plan':
+        report = plan_toolchain(
+            args.root,
+            recipes_dir=args.recipes_dir,
+            lock_out=args.lock_out,
+        )
+        payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
+        if args.json:
+            print(canonical(payload).decode('utf-8'))
+        else:
+            print(report['formatted_text'])
+        return 0
+    report = check_toolchain(
+        args.root,
+        recipes_dir=args.recipes_dir,
+        run_smoke=not args.no_smoke,
+    )
+    clean_report = {k: v for k, v in report.items() if k != 'pdk_recipe'}
+    payload = {**clean_report, 'can_promote': False, 'can_approve_from_file': False}
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    else:
+        print(report['formatted_text'])
+    return 0 if report['ok'] else 1
+
+
 def _dashboard(args):
     from .dashboard import serve
     return serve(args)
@@ -1186,6 +1214,17 @@ def main(argv=None):
     sc_cmd.add_argument('--input', default='-', help='JSON payload path or - for stdin (used with --validate)')
     sc_cmd.add_argument('--json', action='store_true')
     sc_cmd.set_defaults(handler=_schema_cmd)
+    tc_cmd = commands.add_parser(
+        'toolchain',
+        help='plan or verify chip-declared PDK and EDA tool versions via external trusted recipes',
+    )
+    tc_cmd.add_argument('action', choices=['plan', 'check'], help='plan (emit toolchain.lock.json) or check installed versions')
+    tc_cmd.add_argument('--root', type=Path, default=Path.cwd(), help='chip repository root containing governance/toolchain.json')
+    tc_cmd.add_argument('--recipes-dir', type=Path, help='optional external directory of trusted recipe JSON files')
+    tc_cmd.add_argument('--lock-out', type=Path, help='external output path for toolchain.lock.json (plan only)')
+    tc_cmd.add_argument('--no-smoke', action='store_true', help='skip minimal tool/PDK smoke probes (check only)')
+    tc_cmd.add_argument('--json', action='store_true')
+    tc_cmd.set_defaults(handler=_toolchain_cmd)
     args = parser.parse_args(argv)
     try:
         return args.handler(args)
