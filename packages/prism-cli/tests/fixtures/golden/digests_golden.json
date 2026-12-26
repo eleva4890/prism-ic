@@ -1,0 +1,297 @@
+{
+ "base_sha": "7cdfa06d2e0953ff59b70226aa94153570207c67",
+ "case_count": 13,
+ "cases": {
+  "can_tapeout_authority": {
+   "count": 0,
+   "non_false_can_tapeout_literals": []
+  },
+  "evidence_graph": {
+   "flags": {
+    "all_can_tapeout": true,
+    "edge_count": 9,
+    "node_count": 10
+   },
+   "input_sha256": "8935d0fbc275f54a994808b22bfc6b857add5e6c90259ef9d35aedc01acfc1e0",
+   "output_keys": ["candidate_id", "edges", "epoch", "meta", "nodes", "project", "schema", "tables"],
+   "output_sha256": "99e3cab5026e5a960f5ff2851f0309520a99d1f2694209810669fd5e3344bde1"
+  },
+  "freeze_attestation_shape": {
+   "can_tapeout_in_export_summary": true,
+   "envelope_fields": ["payload", "payload_sha256", "proof", "revoked", "schema"],
+   "export_summary_fields": [
+    "approval_mode",
+    "attestation_path",
+    "attestation_sha256",
+    "can_tapeout",
+    "epoch",
+    "expires_at",
+    "merged_sha",
+    "payload_sha256",
+    "repository_id",
+    "status",
+    "work"
+   ],
+   "function": "export_freeze_attestation_locked",
+   "payload_fields": [
+    "approval_mode",
+    "contract_sha256",
+    "decision_sha256",
+    "epoch",
+    "expires_at",
+    "hg1_manifest_sha256",
+    "issued_at",
+    "merged_sha",
+    "oracle_tree_sha256",
+    "owner_public",
+    "plan_sha256",
+    "ralplan_sha256",
+    "repository",
+    "repository_id",
+    "schema",
+    "sequence",
+    "subject_sha256",
+    "work",
+    "work_scopes"
+   ],
+   "source": "packages/prism-cli/prism_runtime/approval.py"
+  },
+  "gds_top_cells": {
+   "flags": {
+    "observed_top_cell": "tt_um_golden",
+    "path_normalized": true,
+    "status": "VERIFIED"
+   },
+   "gds_sha256": "3165fd094097cd3177c5dc5a1d75b3207252ad0ad6f2a2d769680c6473ec4c7a",
+   "input_sha256": "7f12d51eab0c66d7b644a69b1e1ff57c5003fbe8aff106c41b6d63e303c51197",
+   "output_keys": ["defined_cells", "detail", "observed_top_cell", "path", "sha256", "status", "top_cells"],
+   "output_sha256": "7a76b1e60b2e6a355d7bb1abea6f49580ee152ffd965bf94ebd49529ac359691"
+  },
+  "hg2_challenge": {
+   "input_sha256": "bfb0e7d0b2d76dbf882e42320a29125ccf9e5a58f9703379e877c9cb7cbc1b48",
+   "output_keys": null,
+   "output_sha256": "1974774cffa12189086e4ccc4be94b54e40afeb3a07624ec125175cc7c04fbf3"
+  },
+  "hg2_manifest": {
+   "flags": {
+    "escalation_state": "READY_FOR_HUMAN"
+   },
+   "input_sha256": "84ddb93b06b0807bfc23ab1f28e5acf3240cf5c5e9870ac40d0745fd01d3a8ec",
+   "manifest_fields": [
+    "approval_authority",
+    "can_approve_from_file",
+    "candidate_id",
+    "escalation_state",
+    "fallback_archive_refs",
+    "gate",
+    "layer0_ci",
+    "layer1_reviewer",
+    "parent_hg1",
+    "project",
+    "required_waiver_ids",
+    "schema",
+    "tapeout_artifacts",
+    "worktree_ref"
+   ],
+   "output_keys": [
+    "approval_authority",
+    "can_approve_from_file",
+    "candidate_id",
+    "escalation_state",
+    "fallback_archive_refs",
+    "gate",
+    "layer0_ci",
+    "layer1_reviewer",
+    "parent_hg1",
+    "project",
+    "required_waiver_ids",
+    "schema",
+    "tapeout_artifacts",
+    "worktree_ref"
+   ],
+   "output_sha256": "fcd2d835565e22c39898ac6a56fdd91656612a21c731d8f065f7043a8b9193d1"
+  },
+  "layer0_signoff": {
+   "flags": {
+    "all_can_tapeout": true,
+    "can_tapeout_key_present": false,
+    "hg1_freeze_intact": true
+   },
+   "input_sha256": "e19e4e33c00f13a07fedfd32c2b4154218d3581617d1a497b41ef435698af230",
+   "output_keys": [
+    "all_can_tapeout",
+    "budget_accounting",
+    "candidate_id",
+    "fallback_archive_refs",
+    "hard_blockers",
+    "hg1_freeze_intact",
+    "integration_policy",
+    "must_checks",
+    "nodes",
+    "official_ci_run_id",
+    "parent_hg1",
+    "project",
+    "tapeout_artifacts",
+    "visuals",
+    "worktree_ref"
+   ],
+   "output_sha256": "d37b53fb4b0b2547f29be4532995a149f181fd33216795ef6f96c9fda558d293"
+  },
+  "layer0_signoff_missing_artifacts": {
+   "flags": {
+    "all_can_tapeout": false,
+    "can_tapeout_key_present": false,
+    "missing_artifacts": ["final_gds", "extracted_netlist"]
+   },
+   "input_sha256": "a7a7f3bcd285a60ccb1d976e4a019b1bb4a6d6870742fe0a803b007ee878c19c",
+   "output_keys": [
+    "all_can_tapeout",
+    "budget_accounting",
+    "candidate_id",
+    "fallback_archive_refs",
+    "hard_blockers",
+    "hg1_freeze_intact",
+    "integration_policy",
+    "missing_artifacts",
+    "must_checks",
+    "nodes",
+    "official_ci_run_id",
+    "parent_hg1",
+    "project",
+    "tapeout_artifacts",
+    "visuals",
+    "worktree_ref"
+   ],
+   "output_sha256": "09d462c55eb0681cdd7e129e0f8011dc8111c1a345f05bead5564b1ea27542ca"
+  },
+  "oracle_tree_digest": {
+   "documents": [
+    "governance/contract.json",
+    "governance/plan.json",
+    "verify/fixtures/expected.json",
+    "verify/run_l1.py",
+    "verify/run_work.py",
+    "workspace/cells/W_core/design.json"
+   ],
+   "input_sha256": "f8fdff6f6943a8aa088f459645c015fd7f8c84ed99d17eecdc958a9acfa5beb3",
+   "output_keys": null,
+   "output_sha256": "2266ead3fdf2b82f4e42314b4cb8b947f67b5374b25ffde18a4cff340c1ed61c"
+  },
+  "tt_evidence_bundle": {
+   "evidence_sha256": "d0e517340c5f8aa3d989defa5d34f59cdc6d652817746b666805f9dadab2e83d",
+   "flags": {
+    "can_promote": false,
+    "can_tapeout": false,
+    "precheck_sufficient_for_tapeout": false
+   },
+   "input_sha256": "1512b233f0e488fe77f554b51ab62b9170259b9d3fa7512cb208c2ad4626419c",
+   "output_keys": [
+    "action_sha",
+    "artifact_id",
+    "artifact_sha256",
+    "can_promote",
+    "can_tapeout",
+    "design_sha",
+    "evidence_sha256",
+    "flow",
+    "independent_signoff_required",
+    "mask_hashes",
+    "official_actions_verified",
+    "official_precheck",
+    "pdk",
+    "pdk_sha",
+    "precheck_sufficient_for_tapeout",
+    "prism_extra_checks",
+    "run_attempt",
+    "run_id",
+    "schema",
+    "shuttle",
+    "shuttle_record",
+    "state",
+    "submission_sha",
+    "template_sha",
+    "tools_sha",
+    "top_module"
+   ],
+   "output_sha256": "00883ddfaef24dec07c674d2da3e36681815f8a600653d6266790aab59440852"
+  },
+  "tt_precheck_fail": {
+   "flags": {
+    "error_codes": ["missing_precheck_items", "precheck_gds_sha_mismatch", "unexpected_precheck_items"],
+    "ok": false,
+    "status": "FAIL"
+   },
+   "input_sha256": "1ca3640aad5218756eecab6454e08695abc2cb0bf4f19905845caa3d3da8a9f2",
+   "output_keys": [
+    "action_sha",
+    "checks_found",
+    "errored_checks",
+    "errors",
+    "exit_code",
+    "expected_count",
+    "expected_gds_sha256",
+    "failed_checks",
+    "found_count",
+    "gds_binding_verified",
+    "independent_signoff_required",
+    "input_gds_sha256",
+    "missing",
+    "ok",
+    "precheck_label",
+    "precheck_sufficient_for_tapeout",
+    "schema",
+    "shuttle",
+    "skipped_checks",
+    "status",
+    "tools_sha",
+    "unexpected",
+    "xml_sha256"
+   ],
+   "output_sha256": "bd89a812f5dfb97823e5ff1b67759eb55ab3874d1ec98ab2fe69d8ecf4e443a3"
+  },
+  "tt_precheck_pass": {
+   "flags": {
+    "gds_binding_verified": true,
+    "ok": true,
+    "precheck_sufficient_for_tapeout": false,
+    "status": "PASS"
+   },
+   "input_sha256": "c205e2aadefbde627e953a7b4cb6fc2c66c681e4107475eda1c7377bff1afaca",
+   "output_keys": [
+    "action_sha",
+    "checks_found",
+    "errored_checks",
+    "errors",
+    "exit_code",
+    "expected_count",
+    "expected_gds_sha256",
+    "failed_checks",
+    "found_count",
+    "gds_binding_verified",
+    "independent_signoff_required",
+    "input_gds_sha256",
+    "missing",
+    "ok",
+    "precheck_label",
+    "precheck_sufficient_for_tapeout",
+    "schema",
+    "shuttle",
+    "skipped_checks",
+    "status",
+    "tools_sha",
+    "unexpected",
+    "xml_sha256"
+   ],
+   "output_sha256": "aa4481b05e66ffaa45849264677cdc77ddfbbdc0f454d7744d43eca0e21046ca"
+  },
+  "work_receipt": {
+   "input_sha256": "a878e4c6329f61f8ab05cb21c770fe03ed992a1aa79b83a09f39daabd8dc0cba",
+   "output_keys": ["receipt", "receipt_sha256"],
+   "output_sha256": "9ba22b80b83a8bba9c02a0c2f8cb07efad14317c4d4e9d4bbb27a66fa0ecb2c6",
+   "receipt_fields": ["budget_usage", "design_sha256", "epoch", "measurement", "oracle_tree_sha256", "recorded_inputs", "schema", "work"],
+   "receipt_schema": "prism.chip-work-pass/v1",
+   "receipt_sha256": "4534e6e5d76927c1718c3c3061f82dc12b9275c38fbce8d5fbd320ccbef20f0d"
+  }
+ },
+ "schema": "prism.w1-l2-digests-golden/v1"
+}

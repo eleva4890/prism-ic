@@ -1,0 +1,1124 @@
+{
+ "action_columns": ["action", "choices", "const", "default", "dest", "metavar", "nargs", "option_strings", "required", "type"],
+ "base_sha": "7cdfa06d2e0953ff59b70226aa94153570207c67",
+ "command_count": 49,
+ "commands": {
+  "budget-audit": {
+   "allow_abbrev": true,
+   "defaults": {
+    "mode": "mock"
+   },
+   "mutually_exclusive_groups": [
+    {
+     "actions": ["gate", "exhausted"],
+     "required": false
+    }
+   ],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
+    ["_StoreAction", null, null, null, "evidence_sha256", null, null, ["--evidence-sha256"], false, null],
+    ["_StoreAction", null, null, null, "gate", null, null, ["--gate"], false, "Path"],
+    ["_StoreAction", null, null, null, "exhausted", null, null, ["--exhausted"], false, "Path"]
+   ],
+   "positionals": []
+  },
+  "ci-verify": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "repo", null, null, ["--repo"], true, null],
+    ["_StoreAction", null, null, null, "pr", null, null, ["--pr"], true, "int"],
+    ["_StoreAction", null, null, null, "head", null, null, ["--head"], true, null],
+    ["_StoreAction", null, null, null, "merge", null, null, ["--merge"], true, null],
+    ["_StoreAction", null, null, null, "feedback", null, null, ["--feedback"], false, "Path"],
+    ["_StoreAction", null, null, null, "root", null, null, ["--root"], true, "Path"],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", ["mock", "undine"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], true, "Path"],
+    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], true, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], true, "int"],
+    ["_StoreAction", null, null, null, "base", null, null, ["--base"], true, null],
+    ["_StoreAction", null, null, null, "submission", null, null, ["--submission"], false, "Path"],
+    ["_StoreAction", null, null, null, "sha256", null, null, ["--sha256"], false, null],
+    ["_StoreAction", null, null, null, "evidence", null, null, ["--evidence"], false, "Path"],
+    ["_StoreAction", null, null, null, "manifest_sha256", null, null, ["--manifest-sha256"], false, null]
+   ],
+   "positionals": []
+  },
+  "compile-graph": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "dag-status": {
+   "allow_abbrev": true,
+   "defaults": {
+    "mode": "mock"
+   },
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "governance/dag.yaml", "dag", null, null, ["--dag"], false, "Path"],
+    ["_StoreAction", null, null, null, "snapshot", null, null, ["--snapshot"], true, "Path"],
+    ["_StoreAction", null, null, null, "passes", null, null, ["--passes"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "dashboard": {
+   "allow_abbrev": true,
+   "defaults": {
+    "json": false
+   },
+   "mutually_exclusive_groups": [
+    {
+     "actions": ["report", "pi"],
+     "required": false
+    }
+   ],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", ["mock", "undine", "chip"], null, null, "mode", null, null, ["--mode"], false, null],
+    ["_StoreAction", null, null, null, "root", null, null, ["--root"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "demo", null, 0, ["--demo"], false, null],
+    ["_StoreTrueAction", null, true, false, "open", null, 0, ["--open"], false, null],
+    ["_StoreAction", null, null, null, "report", null, null, ["--report"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "pi", null, 0, ["--pi"], false, null],
+    ["_StoreAction", null, null, null, "instruction_queue", null, null, ["--instruction-queue"], false, "Path"]
+   ],
+   "positionals": []
+  },
+  "distill": {
+   "allow_abbrev": true,
+   "defaults": {
+    "gate": "distill_epoch"
+   },
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreTrueAction", null, true, false, "extract", null, 0, ["--extract"], true, null],
+    ["_StoreAction", null, null, null, "epoch", null, null, ["--epoch"], true, "int"],
+    ["_StoreAction", ["mock"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], false, null],
+    ["_StoreTrueAction", null, true, false, "submission", null, 0, ["--submission"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "doctor": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
+    ["_StoreAction", ["mock", "undine", "chip"], null, null, "mode", null, null, ["--mode"], false, null],
+    ["_StoreTrueAction", null, true, false, "strict", null, 0, ["--strict"], false, null],
+    ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], false, "Path"],
+    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], false, null]
+   ],
+   "positionals": []
+  },
+  "eco": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "request", null, null, ["--request"], true, null],
+    ["_StoreAction", ["mock"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "base", null, null, ["--base"], true, null],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "branch", null, 0, ["--branch"], false, null],
+    ["_StoreAction", null, null, null, "sha256", null, null, ["--sha256"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  },
+  "epoch-init": {
+   "allow_abbrev": true,
+   "defaults": {
+    "gate": "hg1_skeleton"
+   },
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "previous", null, null, ["--from"], true, "Path"],
+    ["_StoreAction", null, null, null, "epoch", null, null, ["--epoch"], true, "int"],
+    ["_StoreAction", ["mock"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], false, null],
+    ["_StoreTrueAction", null, true, false, "submission", null, 0, ["--submission"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "gate-check": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", ["mock"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "base", null, null, ["--base"], true, null],
+    ["_StoreAction", null, null, null, "node", null, null, ["--node"], true, null],
+    ["_StoreTrueAction", null, true, false, "fast", null, 0, ["--fast"], false, null],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "gate-ci": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", ["mock", "undine"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], false, null],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
+    ["_StoreAction", null, null, null, "root", null, null, ["--root"], true, "Path"],
+    ["_StoreAction", null, null, null, "base", null, null, ["--base"], true, null],
+    ["_StoreAction", null, null, null, "head", null, null, ["--head"], true, null],
+    ["_StoreAction", null, null, null, "merge", null, null, ["--merge"], true, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
+    ["_StoreTrueAction", null, true, false, "actions_receipt", null, 0, ["--actions-receipt"], false, null]
+   ],
+   "positionals": []
+  },
+  "hg1-decision": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [
+    {
+     "actions": ["serve_card", "request_card", "activate", "status", "latest", "export_response", "export_freeze_attestation"],
+     "required": false
+    }
+   ],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreTrueAction", null, true, false, "serve_card", null, 0, ["--serve-card"], false, null],
+    ["_StoreAction", null, null, null, "request_card", "UID", null, ["--request-card"], false, "int"],
+    ["_StoreTrueAction", null, true, false, "activate", null, 0, ["--activate"], false, null],
+    ["_StoreTrueAction", null, true, false, "status", null, 0, ["--status"], false, null],
+    ["_StoreTrueAction", null, true, false, "latest", null, 0, ["--latest"], false, null],
+    ["_StoreAction", null, null, null, "export_response", null, null, ["--export-response"], false, "Path"],
+    ["_StoreAction", null, null, null, "export_freeze_attestation", null, null, ["--export-freeze-attestation"], false, "Path"],
+    ["_StoreAction", null, null, null, "commit", null, null, ["--commit"], false, null],
+    ["_StoreAction", null, null, null, "freeze_attestation_out", null, null, ["--freeze-attestation-out"], false, "Path"],
+    ["_StoreAction", null, null, null, "root", null, null, ["--root"], true, "Path"],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", ["undine", "chip"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], true, "Path"],
+    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], true, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], true, "int"]
+   ],
+   "positionals": []
+  },
+  "hg1-dossier": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "intent", null, null, ["--intent"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "skip_interview", null, 0, ["--skip-interview"], false, null],
+    ["_StoreAction", null, null, null, "ralplan", null, null, ["--ralplan"], true, "Path"],
+    ["_StoreAction", null, null, null, "models", null, null, ["--models"], false, "Path"],
+    ["_StoreAction", null, null, null, "prior_guards", null, null, ["--prior-guards"], false, "Path"],
+    ["_StoreAction", null, null, null, "bayesian_priors", null, null, ["--bayesian-priors"], false, "Path"],
+    ["_StoreAction", null, null, null, "visuals_dir", null, null, ["--visuals-dir"], false, "Path"],
+    ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
+    ["_StoreAction", null, null, null, "max_ambiguity_permille", null, null, ["--max-ambiguity-permille"], false, "int"],
+    ["_StoreAction", null, null, null, "min_dimension_clarity_permille", null, null, ["--min-dimension-clarity-permille"], false, "int"],
+    ["_StoreAction", null, null, null, "min_reserve_permille", null, null, ["--min-reserve-permille"], false, "int"],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
+    ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "hg1-intake": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "pi_run", null, null, ["--pi-run"], true, "Path"],
+    ["_StoreAction", null, null, null, "pi_manifest_sha256", null, null, ["--pi-manifest-sha256"], true, null],
+    ["_StoreAction", null, null, null, "evidence", null, null, ["--evidence"], true, "Path"],
+    ["_StoreAction", null, null, null, "pr", null, null, ["--pr"], true, "int"],
+    ["_StoreAction", null, null, null, "base", null, null, ["--base"], true, null],
+    ["_StoreAction", null, null, null, "head", null, null, ["--head"], true, null],
+    ["_StoreAction", null, null, null, "merge", null, null, ["--merge"], true, null],
+    ["_StoreAction", null, null, null, "root", null, null, ["--root"], true, "Path"],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", ["undine"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], true, "Path"],
+    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], true, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], true, "int"]
+   ],
+   "positionals": []
+  },
+  "hg1-request": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "epoch", null, null, ["--epoch"], true, "int"],
+    ["_StoreTrueAction", null, true, false, "branch", null, 0, ["--branch"], false, null],
+    ["_StoreAction", null, null, null, "root", null, null, ["--root"], true, "Path"],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", ["mock", "undine"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], false, "Path"],
+    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null],
+    ["_StoreAction", null, null, null, "base", null, null, ["--base"], true, null],
+    ["_StoreAction", null, null, null, "submission", null, null, ["--submission"], true, "Path"],
+    ["_StoreAction", null, null, null, "sha256", null, null, ["--sha256"], true, null],
+    ["_StoreAction", null, null, null, "evidence", null, null, ["--evidence"], false, "Path"],
+    ["_StoreAction", null, null, null, "manifest_sha256", null, null, ["--manifest-sha256"], false, null]
+   ],
+   "positionals": []
+  },
+  "hg1-trustful": {
+   "allow_abbrev": false,
+   "defaults": {},
+   "mutually_exclusive_groups": [
+    {
+     "actions": ["register", "inspect", "checkpoint_run", "decision", "activate", "latest", "revoke"],
+     "required": true
+    }
+   ],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreTrueAction", null, true, false, "register", null, 0, ["--register"], false, null],
+    ["_StoreTrueAction", null, true, false, "inspect", null, 0, ["--inspect"], false, null],
+    ["_StoreAction", null, null, null, "checkpoint_run", null, null, ["--checkpoint-run"], false, "Path"],
+    ["_StoreAction", ["Approve", "Reject"], null, null, "decision", null, null, ["--decision"], false, null],
+    ["_StoreTrueAction", null, true, false, "activate", null, 0, ["--activate"], false, null],
+    ["_StoreTrueAction", null, true, false, "latest", null, 0, ["--latest"], false, null],
+    ["_StoreTrueAction", null, true, false, "revoke", null, 0, ["--revoke"], false, null],
+    ["_StoreAction", null, null, null, "repo", null, null, ["--repo"], false, null],
+    ["_StoreAction", null, null, null, "approver", null, null, ["--approver"], false, null],
+    ["_StoreAction", null, null, null, "commit", null, null, ["--commit"], false, null],
+    ["_StoreAction", null, null, null, "freeze_attestation_out", null, null, ["--freeze-attestation-out"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "confirm_register", null, 0, ["--confirm-register"], false, null],
+    ["_StoreAction", null, null, null, "confirm_subject", null, null, ["--confirm-subject"], false, null],
+    ["_StoreAction", null, null, null, "confirm_repo_id", null, null, ["--confirm-repo-id"], false, "int"],
+    ["_StoreAction", null, null, null, "reason", null, null, ["--reason"], false, null],
+    ["_StoreAction", null, null, null, "constraints", null, null, ["--constraints"], false, null],
+    ["_StoreAction", null, null, null, "hints", null, null, ["--hints"], false, null],
+    ["_StoreAction", null, null, null, "l1_report", null, null, ["--l1-report"], false, "Path"],
+    ["_StoreAction", null, null, null, "ralplan", null, null, ["--ralplan"], false, "Path"],
+    ["_StoreAction", null, null, null, "hg1_manifest", null, null, ["--hg1-manifest"], false, "Path"],
+    ["_StoreAction", null, null, null, "intent", null, null, ["--intent"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "skip_interview", null, 0, ["--skip-interview"], false, null],
+    ["_StoreAction", null, null, null, "root", null, null, ["--root"], true, "Path"],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", ["undine", "chip"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], true, "Path"],
+    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], true, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], true, "int"]
+   ],
+   "positionals": []
+  },
+  "hg2-decision": {
+   "allow_abbrev": false,
+   "defaults": {},
+   "mutually_exclusive_groups": [
+    {
+     "actions": ["inspect", "prepare_challenge", "decision", "verify_preship"],
+     "required": true
+    }
+   ],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreTrueAction", null, true, false, "inspect", null, 0, ["--inspect"], false, null],
+    [
+     "_StoreAction",
+     ["APPROVE_TAPEOUT", "REJECT_TO_ITERATE", "SCRAP_AND_REBUILD", "ECO_ROLLBACK_TO_HG1", "ABORT_PROJECT"],
+     null,
+     null,
+     "prepare_challenge",
+     null,
+     null,
+     ["--prepare-challenge"],
+     false,
+     null
+    ],
+    [
+     "_StoreAction",
+     ["APPROVE_TAPEOUT", "REJECT_TO_ITERATE", "SCRAP_AND_REBUILD", "ECO_ROLLBACK_TO_HG1", "ABORT_PROJECT"],
+     null,
+     null,
+     "decision",
+     null,
+     null,
+     ["--decision"],
+     false,
+     null
+    ],
+    ["_StoreTrueAction", null, true, false, "verify_preship", null, 0, ["--verify-preship"], false, null],
+    ["_StoreAction", ["chip"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "root", null, null, ["--root"], true, "Path"],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], true, "int"],
+    ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], true, "Path"],
+    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], true, null],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", null, null, null, "layer0", null, null, ["--layer0"], true, "Path"],
+    ["_StoreAction", null, null, null, "audit", null, null, ["--audit"], true, "Path"],
+    ["_StoreAction", null, null, null, "models", null, null, ["--models"], true, "Path"],
+    ["_StoreAction", null, null, null, "hg2_manifest", null, null, ["--hg2-manifest"], true, "Path"],
+    ["_StoreAction", null, null, null, "hg1_commit", null, null, ["--hg1-commit"], false, null],
+    ["_StoreAction", null, null, null, "artifacts_dir", null, null, ["--artifacts-dir"], false, "Path"],
+    ["_StoreAction", null, null, null, "confirm_subject", null, null, ["--confirm-subject"], false, null],
+    ["_AppendAction", null, null, null, "accept_waiver", null, null, ["--accept-waiver"], false, null],
+    ["_StoreTrueAction", null, true, false, "override_reviewer_block", null, 0, ["--override-reviewer-block"], false, null],
+    ["_StoreAction", null, null, null, "override_reason", null, null, ["--override-reason"], false, null],
+    ["_StoreTrueAction", null, true, false, "pivot_counterexample", null, 0, ["--pivot-counterexample"], false, null],
+    ["_StoreAction", null, null, null, "webauthn_assertion", null, null, ["--webauthn-assertion"], false, "Path"],
+    ["_StoreAction", null, null, null, "challenge_sha256", null, null, ["--challenge-sha256"], false, null],
+    ["_StoreAction", null, null, 300, "ttl_sec", null, null, ["--ttl-sec"], false, "int"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  },
+  "hg2-dossier": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "layer0", null, null, ["--layer0"], true, "Path"],
+    ["_StoreAction", null, null, null, "audit", null, null, ["--audit"], true, "Path"],
+    ["_StoreAction", null, null, null, "models", null, null, ["--models"], true, "Path"],
+    ["_StoreAction", null, null, null, "trial_ledger", null, null, ["--trial-ledger"], false, "Path"],
+    ["_StoreAction", null, null, null, "bayesian_priors", null, null, ["--bayesian-priors"], false, "Path"],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
+    ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "hg2-layer0": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "dag_report", null, null, ["--dag-report"], true, "Path"],
+    ["_StoreAction", null, null, null, "hg1_manifest", null, null, ["--hg1-manifest"], true, "Path"],
+    ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
+    ["_StoreAction", null, null, null, "candidate_id", null, null, ["--candidate-id"], false, null],
+    ["_StoreAction", null, null, null, "ci_run_id", null, null, ["--ci-run-id"], false, null],
+    ["_StoreAction", null, null, null, "artifacts_dir", null, null, ["--artifacts-dir"], false, "Path"],
+    ["_StoreAction", null, null, null, "trial_ledger", null, null, ["--trial-ledger"], false, "Path"],
+    ["_StoreAction", null, null, 0, "spent_usd_cents", null, null, ["--spent-usd-cents"], false, "int"],
+    ["_StoreAction", null, null, 0, "spent_cpu_minutes", null, null, ["--spent-cpu-minutes"], false, "int"],
+    ["_StoreAction", null, null, null, "spent_tokens", null, null, ["--spent-tokens"], false, "int"],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "init": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "spec", null, null, ["--spec"], false, "Path"],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
+    ["_StoreAction", ["mock", "undine", "chip"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "architect", null, null, ["--architect"], false, null],
+    ["_StoreAction", null, null, null, "builder", null, null, ["--builder"], false, null],
+    ["_StoreAction", null, null, null, "reviewer", null, null, ["--reviewer"], false, null]
+   ],
+   "positionals": []
+  },
+  "interview": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "intent", null, null, ["--intent"], true, "Path"],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", ["start", "status", "answer", "diff", "resume", "export"], null, null, "action", null, null, ["--action"], false, null],
+    ["_StoreTrueAction", null, true, false, "init", null, 0, ["--init"], false, null],
+    ["_StoreAction", null, null, null, "project", null, null, ["--project"], false, null],
+    ["_StoreAction", null, null, null, "pdk", null, null, ["--pdk"], false, null],
+    ["_StoreAction", null, null, null, "answer", null, null, ["--answer"], false, null],
+    ["_StoreAction", null, null, null, "dimension", null, null, ["--dimension"], false, null],
+    ["_StoreAction", null, null, null, "question_id", null, null, ["--question-id"], false, null],
+    ["_StoreAction", null, null, null, "rationale", null, null, ["--rationale"], false, null],
+    ["_StoreAction", null, null, null, "supersedes", null, null, ["--supersedes"], false, null],
+    ["_AppendAction", null, null, null, "affected_spec", null, null, ["--affected-spec"], false, null],
+    ["_AppendAction", null, null, null, "evidence_ref", null, null, ["--evidence-ref"], false, null],
+    ["_StoreAction", null, null, null, "export_out", null, null, ["--export-out"], false, "Path"],
+    ["_StoreAction", ["human", "ai_recommended", "delegated"], null, "human", "decision_source", null, null, ["--decision-source"], false, null],
+    ["_StoreAction", null, null, null, "who", null, null, ["--who"], false, null],
+    ["_StoreAction", null, null, null, "clarity", null, null, ["--clarity"], false, "int"],
+    ["_StoreAction", null, null, null, "evidence_basis", null, null, ["--evidence-basis"], false, null],
+    ["_StoreTrueAction", null, true, false, "keep_question", null, 0, ["--keep-question"], false, null],
+    ["_StoreAction", null, null, null, "log", null, null, ["--log"], false, "Path"],
+    ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
+    ["_StoreAction", null, null, null, "max_ambiguity_permille", null, null, ["--max-ambiguity-permille"], false, "int"],
+    ["_StoreAction", null, null, null, "min_dimension_clarity_permille", null, null, ["--min-dimension-clarity-permille"], false, "int"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "interview-check": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "intent", null, null, ["--intent"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "skip_interview", null, 0, ["--skip-interview"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
+    ["_StoreAction", null, null, null, "max_ambiguity_permille", null, null, ["--max-ambiguity-permille"], false, "int"],
+    ["_StoreAction", null, null, null, "min_dimension_clarity_permille", null, null, ["--min-dimension-clarity-permille"], false, "int"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "launch": {
+   "allow_abbrev": true,
+   "defaults": {
+    "json": false
+   },
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", ["mock", "undine", "chip"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], true, "Path"],
+    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], true, null],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null]
+   ],
+   "positionals": [["_StoreAction", null, null, null, "pi_args", null, "...", [], true, null]]
+  },
+  "oracle-dag": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "frozen", null, null, ["--frozen"], true, null],
+    ["_StoreAction", null, null, null, "candidate", null, null, ["--candidate"], false, null],
+    ["_StoreAction", null, null, null, "pr_merge", null, null, ["--pr-merge"], false, null],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], false, "int"],
+    ["_StoreAction", null, null, null, "freeze_attestation", null, null, ["--freeze-attestation"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "dry_run_unfrozen", null, 0, ["--dry-run-unfrozen"], false, null],
+    ["_StoreTrueAction", null, true, false, "status_only", null, 0, ["--status-only"], false, null],
+    ["_StoreAction", null, null, null, "receipts_in", null, null, ["--receipts-in"], false, "Path"],
+    ["_StoreAction", null, null, null, "receipts_out", null, null, ["--receipts-out"], false, "Path"],
+    ["_StoreAction", null, null, null, "trial_ledger", null, null, ["--trial-ledger"], false, "Path"],
+    ["_StoreAction", null, null, null, "artifacts_out", null, null, ["--artifacts-out"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "no_meso", null, 0, ["--no-meso"], false, null],
+    ["_StoreAction", ["frontier", "wave"], null, "frontier", "scheduler", null, null, ["--scheduler"], false, null],
+    ["_StoreAction", null, null, 4, "workers", null, null, ["--workers"], false, "int"],
+    ["_StoreAction", null, null, null, "timeout", null, null, ["--timeout"], false, "int"],
+    ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "oracle-l1": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
+    ["_StoreAction", null, null, "verify/run_l1.py", "oracle_cmd", null, null, ["--oracle-cmd"], false, null],
+    ["_StoreAction", null, null, 120, "timeout", null, null, ["--timeout"], false, "int"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "oracle-work": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "frozen", null, null, ["--frozen"], true, null],
+    ["_StoreAction", null, null, null, "candidate", null, null, ["--candidate"], false, null],
+    ["_StoreAction", null, null, null, "work", null, null, ["--work"], true, null],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], false, "int"],
+    ["_StoreAction", null, null, null, "freeze_attestation", null, null, ["--freeze-attestation"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "dry_run_unfrozen", null, 0, ["--dry-run-unfrozen"], false, null],
+    ["_StoreAction", null, null, null, "oracle_sha256", null, null, ["--oracle-sha256"], false, null],
+    ["_StoreAction", null, null, null, "trial_ledger", null, null, ["--trial-ledger"], false, "Path"],
+    ["_StoreAction", null, null, null, "artifacts_out", null, null, ["--artifacts-out"], false, "Path"],
+    ["_StoreAction", null, null, null, "patch", null, null, ["--patch"], false, null],
+    ["_StoreAction", null, null, null, "timeout", null, null, ["--timeout"], false, "int"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "pre-hg1-diff": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "base", null, null, ["--base"], true, null],
+    ["_StoreAction", null, null, "HEAD", "head", null, null, ["--head"], false, null],
+    ["_StoreTrueAction", null, true, false, "fail_on_relaxation", null, 0, ["--fail-on-relaxation"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "prepare": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreTrueAction", null, true, false, "charter", null, 0, ["--charter"], false, null],
+    ["_StoreAction", ["mock"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", null, null, null, "node", null, null, ["--node"], true, null],
+    ["_StoreAction", null, null, null, "base", null, null, ["--base"], true, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  },
+  "ralplan-check": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "intent", null, null, ["--intent"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "skip_interview", null, 0, ["--skip-interview"], false, null],
+    ["_StoreAction", null, null, null, "ralplan", null, null, ["--ralplan"], true, "Path"],
+    ["_StoreAction", null, null, null, "models", null, null, ["--models"], false, "Path"],
+    ["_StoreAction", null, null, null, "prior_guards", null, null, ["--prior-guards"], false, "Path"],
+    ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
+    ["_StoreAction", null, null, null, "max_ambiguity_permille", null, null, ["--max-ambiguity-permille"], false, "int"],
+    ["_StoreAction", null, null, null, "min_dimension_clarity_permille", null, null, ["--min-dimension-clarity-permille"], false, "int"],
+    ["_StoreAction", null, null, null, "min_reserve_permille", null, null, ["--min-reserve-permille"], false, "int"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "ralplan-evidence": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
+    ["_StoreAction", null, null, "verify/run_feasibility.py", "feasibility_cmd", null, null, ["--feasibility-cmd"], false, null],
+    ["_StoreAction", null, null, "verify/run_l1.py", "l1_cmd", null, null, ["--l1-cmd"], false, null],
+    ["_StoreAction", null, null, null, "min_reserve_permille", null, null, ["--min-reserve-permille"], false, "int"],
+    ["_StoreAction", null, null, 4, "workers", null, null, ["--workers"], false, "int"],
+    ["_StoreAction", null, null, null, "timeout", null, null, ["--timeout"], false, "int"],
+    ["_StoreAction", ["full", "fast"], null, "full", "check_mode", null, null, ["--check-mode"], false, null],
+    ["_StoreAction", null, null, null, "cache_dir", null, null, ["--cache-dir"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "no_cache", null, 0, ["--no-cache"], false, null],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
+    ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "review": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", ["hg1_skeleton", "hg2_tapeout"], null, null, "gate", null, null, ["--gate"], true, null],
+    ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], false, "Path"],
+    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], false, null],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "dac_numerics", null, 0, ["--dac-numerics"], false, null],
+    ["_StoreAction", null, null, null, "evidence", null, null, ["--evidence"], false, "Path"],
+    ["_StoreAction", null, null, null, "sha256", null, null, ["--sha256"], false, null],
+    ["_StoreAction", null, null, null, "epoch", null, null, ["--epoch"], true, "int"],
+    ["_StoreAction", ["mock", "undine"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], false, null],
+    ["_StoreTrueAction", null, true, false, "submission", null, 0, ["--submission"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "schema": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [
+    {
+     "actions": ["list", "name", "validate"],
+     "required": true
+    }
+   ],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreTrueAction", null, true, false, "list", null, 0, ["--list"], false, null],
+    [
+     "_StoreAction",
+     [
+      "intent_spec",
+      "planner_blueprint",
+      "challenger_review",
+      "critic_review",
+      "pre_hg1_repo_patch",
+      "work_design_patch",
+      "work_audit",
+      "meso_donor_proposal",
+      "hg2_reviewer_audit",
+      "edv_proposal",
+      "edv_ballot"
+     ],
+     null,
+     null,
+     "name",
+     null,
+     null,
+     ["--name"],
+     false,
+     null
+    ],
+    [
+     "_StoreAction",
+     [
+      "intent_spec",
+      "planner_blueprint",
+      "challenger_review",
+      "critic_review",
+      "pre_hg1_repo_patch",
+      "work_design_patch",
+      "work_audit",
+      "meso_donor_proposal",
+      "hg2_reviewer_audit",
+      "edv_proposal",
+      "edv_ballot"
+     ],
+     null,
+     null,
+     "validate",
+     null,
+     null,
+     ["--validate"],
+     false,
+     null
+    ],
+    ["_StoreAction", null, null, null, "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "work", null, null, ["--work"], false, null],
+    ["_StoreAction", null, null, null, "donors", null, null, ["--donors"], false, null],
+    ["_StoreAction", null, null, "-", "input", null, null, ["--input"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
+  "select-winner": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "candidates", null, null, ["--candidates"], true, null],
+    ["_StoreAction", ["mock"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", null, null, null, "node", null, null, ["--node"], true, null],
+    ["_StoreAction", null, null, null, "base", null, null, ["--base"], true, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  },
+  "spice-check": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "subckt", null, null, ["--subckt"], false, null],
+    ["_AppendAction", null, null, null, "allow_prefix", null, null, ["--allow-prefix"], false, null],
+    ["_AppendAction", null, null, null, "allow_model", null, null, ["--allow-model"], false, null],
+    ["_AppendAction", null, null, null, "allow_ideal", null, null, ["--allow-ideal"], false, null],
+    ["_StoreTrueAction", null, true, false, "allow_multiple_subckts", null, 0, ["--allow-multiple-subckts"], false, null],
+    ["_StoreAction", null, null, null, "max_ideal_cap_ff", null, null, ["--max-ideal-cap-ff"], false, "int"],
+    ["_StoreAction", null, null, null, "max_total_ideal_cap_ff", null, null, ["--max-total-ideal-cap-ff"], false, "int"],
+    ["_StoreAction", null, null, null, "max_ideal_count", null, null, ["--max-ideal-count"], false, "int"],
+    ["_StoreTrueAction", null, true, false, "forbid_signal_ideal_cap", null, 0, ["--forbid-signal-ideal-cap"], false, null],
+    ["_StoreTrueAction", null, true, false, "forbid_expr_params", null, 0, ["--forbid-expr-params"], false, null],
+    ["_AppendAction", null, null, null, "allow_param", null, null, ["--allow-param"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": [["_StoreAction", null, null, null, "file", null, null, [], true, "Path"]]
+  },
+  "sync": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
+    ["_StoreTrueAction", null, true, false, "check", null, 0, ["--check"], false, null]
+   ],
+   "positionals": []
+  },
+  "toolchain": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "recipes_dir", null, null, ["--recipes-dir"], false, "Path"],
+    ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], false, "Path"],
+    ["_StoreAction", null, null, null, "lock_out", null, null, ["--lock-out"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "no_smoke", null, 0, ["--no-smoke"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": [["_StoreAction", ["plan", "check"], null, null, "action", null, null, [], true, null]]
+  },
+  "try-design": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "retry_sha256", null, null, ["--retry-sha256"], false, null],
+    ["_StoreAction", ["mock"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", null, null, null, "node", null, null, ["--node"], true, null],
+    ["_StoreAction", null, null, null, "base", null, null, ["--base"], true, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  },
+  "tt-chip-import": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "source", null, null, ["--source"], true, "Path"],
+    ["_StoreAction", null, null, null, "shuttle", null, null, ["--shuttle"], true, null],
+    ["_StoreAction", ["digital", "custom_gds"], null, null, "flow", null, null, ["--flow"], true, null],
+    ["_StoreAction", null, null, null, "tools_sha", null, null, ["--tools-sha"], false, null],
+    ["_StoreAction", null, null, null, "action_sha", null, null, ["--action-sha"], false, null],
+    ["_StoreAction", null, null, null, "def_binding", null, null, ["--def-binding"], false, "Path"],
+    ["_StoreAction", null, null, null, "registry_tops", null, null, ["--registry-tops"], false, "Path"],
+    ["_StoreAction", null, null, null, "gds_top", null, null, ["--gds-top"], false, null],
+    ["_StoreTrueAction", null, true, false, "allow_missing_gds", null, 0, ["--allow-missing-gds"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  },
+  "tt-chip-stage": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "source", null, null, ["--source"], true, "Path"],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], true, "Path"],
+    ["_StoreAction", null, null, null, "shuttle", null, null, ["--shuttle"], true, null],
+    ["_StoreAction", ["digital", "custom_gds"], null, null, "flow", null, null, ["--flow"], true, null],
+    ["_StoreAction", null, null, null, "design_sha", null, null, ["--design-sha"], false, null],
+    ["_StoreAction", null, null, null, "tools_sha", null, null, ["--tools-sha"], false, null],
+    ["_StoreAction", null, null, null, "action_sha", null, null, ["--action-sha"], false, null],
+    ["_StoreAction", null, null, null, "def_binding", null, null, ["--def-binding"], false, "Path"],
+    ["_StoreAction", null, null, null, "gds_top", null, null, ["--gds-top"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  },
+  "tt-chip-verify": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "submission", null, null, ["--submission"], true, "Path"],
+    ["_StoreAction", null, null, null, "shuttle", null, null, ["--shuttle"], true, null],
+    ["_StoreAction", ["digital", "custom_gds"], null, null, "flow", null, null, ["--flow"], true, null],
+    ["_StoreAction", null, null, null, "repo", null, null, ["--repo"], true, null],
+    ["_StoreAction", null, null, null, "design_sha", null, null, ["--design-sha"], true, null],
+    ["_StoreAction", null, null, null, "submission_sha", null, null, ["--submission-sha"], true, null],
+    ["_StoreAction", null, null, null, "run_id", null, null, ["--run-id"], true, "int"],
+    ["_StoreAction", null, null, 1, "run_attempt", null, null, ["--run-attempt"], false, "int"],
+    ["_StoreAction", null, null, null, "artifact_id", null, null, ["--artifact-id"], false, "int"],
+    ["_StoreAction", null, null, null, "artifact_sha256", null, null, ["--artifact-sha256"], false, null],
+    ["_StoreAction", null, null, null, "top", null, null, ["--top"], false, null],
+    ["_StoreAction", null, null, null, "tools_sha", null, null, ["--tools-sha"], false, null],
+    ["_StoreAction", null, null, null, "action_sha", null, null, ["--action-sha"], false, null],
+    ["_StoreAction", null, null, null, "def_sha256", null, null, ["--def-sha256"], false, null],
+    ["_StoreAction", null, null, null, "pr_merge_sha", null, null, ["--pr-merge-sha"], false, null],
+    ["_StoreAction", null, null, null, "precheck_xml", null, null, ["--precheck-xml"], false, "Path"],
+    ["_StoreAction", null, null, null, "precheck_md", null, null, ["--precheck-md"], false, "Path"],
+    ["_StoreAction", null, null, 0, "precheck_exit_code", null, null, ["--precheck-exit-code"], false, "int"],
+    ["_StoreAction", null, null, null, "precheck_gds_sha256", null, null, ["--precheck-gds-sha256"], false, null],
+    ["_StoreAction", null, null, null, "shuttle_record", null, null, ["--shuttle-record"], false, "Path"],
+    ["_StoreAction", null, null, null, "project_id", null, null, ["--project-id"], false, "int"],
+    ["_StoreAction", null, null, null, "shuttle_commit_sha", null, null, ["--shuttle-commit-sha"], false, null],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  },
+  "tt-inspect": {
+   "allow_abbrev": true,
+   "defaults": {
+    "mode": "undine"
+   },
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], true, "Path"],
+    ["_StoreAction", null, null, null, "reference", null, null, ["--reference"], true, "Path"],
+    ["_StoreAction", null, null, null, "reference_sha256", null, null, ["--reference-sha256"], true, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null],
+    ["_StoreAction", null, null, null, "tools", null, null, ["--tools"], true, "Path"],
+    ["_StoreAction", null, null, null, "klayout_deb", null, null, ["--klayout-deb"], true, "Path"],
+    ["_StoreAction", null, null, null, "python", null, null, ["--python"], true, "Path"],
+    ["_StoreAction", null, null, null, "magic", null, null, ["--magic"], true, "Path"],
+    ["_StoreAction", null, null, null, "pdk_root", null, null, ["--pdk-root"], true, "Path"],
+    ["_StoreAction", null, null, null, "submission", null, null, ["--submission"], false, "Path"],
+    ["_StoreAction", null, null, null, "pins", null, null, ["--pins"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "preview_27a", null, 0, ["--preview-27a"], false, null],
+    ["_StoreAction", null, null, null, "lvs_zip", null, null, ["--lvs-zip"], false, "Path"],
+    ["_StoreAction", null, null, null, "lvs_sha256", null, null, ["--lvs-sha256"], false, null]
+   ],
+   "positionals": []
+  },
+  "tt-origin": {
+   "allow_abbrev": false,
+   "defaults": {
+    "mode": "undine"
+   },
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "submission", null, null, ["--submission"], true, "Path"],
+    ["_StoreAction", null, null, null, "repo", null, null, ["--repo"], true, null],
+    ["_StoreAction", null, null, null, "head", null, null, ["--head"], true, null],
+    ["_StoreAction", null, null, null, "license_sha256", null, null, ["--license-sha256"], true, null],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], true, "int"],
+    ["_StoreAction", null, null, null, "run", null, null, ["--run"], true, "int"],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], true, "Path"],
+    ["_StoreAction", null, null, null, "reference", null, null, ["--reference"], true, "Path"],
+    ["_StoreAction", null, null, null, "reference_sha256", null, null, ["--reference-sha256"], true, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  },
+  "tt-rebuild": {
+   "allow_abbrev": true,
+   "defaults": {
+    "mode": "undine"
+   },
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "design", null, null, ["--design"], true, "Path"],
+    ["_StoreAction", null, null, null, "design_sha256", null, null, ["--design-sha256"], true, null],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], true, "Path"],
+    ["_StoreAction", null, null, null, "reference", null, null, ["--reference"], false, "Path"],
+    ["_StoreAction", null, null, null, "reference_sha256", null, null, ["--reference-sha256"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null],
+    ["_StoreAction", null, null, null, "tools", null, null, ["--tools"], true, "Path"],
+    ["_StoreAction", null, null, null, "klayout_deb", null, null, ["--klayout-deb"], true, "Path"],
+    ["_StoreAction", null, null, null, "python", null, null, ["--python"], true, "Path"],
+    ["_StoreAction", null, null, null, "magic", null, null, ["--magic"], true, "Path"],
+    ["_StoreAction", null, null, null, "pdk_root", null, null, ["--pdk-root"], true, "Path"],
+    ["_StoreAction", null, null, null, "submission", null, null, ["--submission"], false, "Path"],
+    ["_StoreAction", null, null, null, "pins", null, null, ["--pins"], false, "Path"]
+   ],
+   "positionals": []
+  },
+  "tt-rename-check": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", ["chip", "undine"], null, "chip", "mode", null, null, ["--mode"], false, null],
+    ["_StoreAction", null, null, null, "old_repo", null, null, ["--old-repo"], true, null],
+    ["_StoreAction", null, null, null, "new_repo", null, null, ["--new-repo"], true, null],
+    ["_StoreAction", null, null, null, "old_origin", null, null, ["--old-origin"], false, null],
+    ["_StoreAction", null, null, null, "new_origin", null, null, ["--new-origin"], false, null],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], true, "int"],
+    ["_StoreAction", null, null, null, "owner_id", null, null, ["--owner-id"], true, "int"],
+    ["_StoreAction", null, null, null, "sha", null, null, ["--sha"], true, null],
+    ["_StoreAction", null, null, null, "branch_sha", null, null, ["--branch-sha"], false, null],
+    ["_StoreAction", null, null, null, "meta", null, null, ["--meta"], true, "Path"],
+    ["_StoreTrueAction", null, true, false, "submission_renamed", null, 0, ["--submission-renamed"], false, null],
+    ["_AppendAction", null, null, null, "allow_owner", null, null, ["--allow-owner"], false, null],
+    ["_StoreTrueAction", null, true, false, "apply_alias", null, 0, ["--apply-alias"], false, null],
+    ["_StoreTrueAction", null, true, false, "confirm_alias", null, 0, ["--confirm-alias"], false, null],
+    ["_StoreAction", null, null, null, "confirmed_by", null, null, ["--confirmed-by"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  },
+  "tt-repo-check": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", ["chip", "undine", "mock"], null, "chip", "mode", null, null, ["--mode"], false, null],
+    ["_StoreAction", ["chip_dev", "tt_submission", "tt_read_import", "mock_dev", "undine_dev"], null, "chip_dev", "role", null, null, ["--role"], false, null],
+    ["_StoreAction", null, null, null, "repo", null, null, ["--repo"], false, null],
+    ["_AppendAction", null, null, null, "allow_owner", null, null, ["--allow-owner"], false, null],
+    ["_StoreTrueAction", null, true, false, "online", null, 0, ["--online"], false, null],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], false, "int"],
+    ["_StoreAction", null, null, null, "owner_id", null, null, ["--owner-id"], false, "int"],
+    ["_StoreAction", null, null, null, "branch", null, null, ["--branch"], false, null],
+    ["_StoreAction", null, null, null, "sha", null, null, ["--sha"], false, null],
+    ["_StoreTrueAction", null, true, false, "require_private", null, 0, ["--require-private"], false, null],
+    ["_StoreTrueAction", null, true, false, "allow_fork", null, 0, ["--allow-fork"], false, null],
+    ["_StoreTrueAction", null, true, false, "allow_archived", null, 0, ["--allow-archived"], false, null],
+    ["_StoreAction", null, null, null, "dev_repo_id", null, null, ["--dev-repo-id"], false, "int"],
+    ["_StoreAction", null, null, null, "dev_repo", null, null, ["--dev-repo"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  },
+  "tt-stage": {
+   "allow_abbrev": false,
+   "defaults": {
+    "mode": "undine"
+   },
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "license", null, null, ["--license"], false, "Path"],
+    ["_StoreAction", null, null, null, "license_sha256", null, null, ["--license-sha256"], false, null],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], true, "Path"],
+    ["_StoreAction", null, null, null, "reference", null, null, ["--reference"], true, "Path"],
+    ["_StoreAction", null, null, null, "reference_sha256", null, null, ["--reference-sha256"], true, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  },
+  "undine-work": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [
+    {
+     "actions": ["status", "output", "receipt"],
+     "required": true
+    }
+   ],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreTrueAction", null, true, false, "status", null, 0, ["--status"], false, null],
+    ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
+    ["_StoreAction", null, null, null, "receipt", null, null, ["--receipt"], false, "Path"],
+    ["_StoreAction", null, null, null, "receipt_sha256", null, null, ["--receipt-sha256"], false, null],
+    ["_StoreAction", null, null, null, "previous", null, null, ["--previous"], false, null],
+    ["_StoreAction", null, null, null, "pr", null, null, ["--pr"], false, "int"],
+    ["_StoreAction", null, null, null, "base", null, null, ["--base"], false, null],
+    ["_StoreAction", null, null, null, "head", null, null, ["--head"], false, null],
+    ["_StoreAction", null, null, null, "merge", null, null, ["--merge"], false, null],
+    ["_StoreAction", null, null, null, "root", null, null, ["--root"], true, "Path"],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", ["undine"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], true, "Path"],
+    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], true, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], true, "int"]
+   ],
+   "positionals": []
+  },
+  "work-pr": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [
+    {
+     "actions": ["branch", "publish"],
+     "required": false
+    }
+   ],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "candidates", null, null, ["--candidates"], true, "Path"],
+    ["_StoreAction", null, null, null, "sha256", null, null, ["--sha256"], true, null],
+    ["_StoreTrueAction", null, true, false, "branch", null, 0, ["--branch"], false, null],
+    ["_StoreAction", null, null, null, "publish", "OWNER/REPO", null, ["--publish"], false, null],
+    ["_StoreAction", null, null, null, "head", null, null, ["--head"], false, null],
+    ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], false, "Path"],
+    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], false, null],
+    ["_StoreAction", ["mock"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", null, null, null, "node", null, null, ["--node"], true, null],
+    ["_StoreAction", null, null, null, "base", null, null, ["--base"], true, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  },
+  "work-receipt": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", ["mock"], null, null, "mode", null, null, ["--mode"], true, null],
+    ["_StoreAction", null, null, null, "root", null, null, ["--root"], true, "Path"],
+    ["_StoreAction", null, null, null, "base", null, null, ["--base"], true, null],
+    ["_StoreAction", null, null, null, "node", null, null, ["--node"], true, null],
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreTrueAction", null, true, false, "branch", null, 0, ["--branch"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null]
+   ],
+   "positionals": []
+  }
+ },
+ "prog": "prism",
+ "schema": "prism.w1-l2-cli-surface/v1",
+ "subparsers": {
+  "dest": "command",
+  "required": true
+ }
+}
