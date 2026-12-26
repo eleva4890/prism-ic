@@ -60,8 +60,12 @@ def _checked_accounting_path(root_path: Path, path: Path, seen: set[str], dest: 
 def _resolve_budget_paths(
     root_path: Path, *, budget_ledger: Path | str | None = None, trial_ledger: Path | str | None = None,
     receipts_in: Path | str | None = None, receipts_out: Path | str | None = None,
-) -> tuple[list[Path], list[Path], Path | None]:
-    """Resolve all external read sources and write targets for monotonic integer compute budget accounting."""
+) -> tuple[list[Path], list[Path], dict[Path, Path]]:
+    """Resolve external read sources, write targets and read-only fallbacks for monotonic compute budget accounting.
+
+    Every source named by the caller is also a write target. A later run may name only one of them, for example
+    the same ``receipts_in`` without the trial ledger, and must still find the latest cumulative usage there.
+    """
     read_paths: list[Path] = []
     write_paths: list[Path] = []
     seen_r: set[str] = set()
@@ -74,17 +78,11 @@ def _resolve_budget_paths(
     for cand in (budget_p, trial_sc, ri_sc, ri_fb, ro_sc):
         if cand is not None:
             _checked_accounting_path(root_path, cand, seen_r, read_paths)
-    fallback_write: Path | None = None
-    if budget_p is not None:
-        _checked_accounting_path(root_path, budget_p, seen_w, write_paths)
-    else:
-        for cand in (trial_sc, ro_sc):
-            if cand is not None:
-                _checked_accounting_path(root_path, cand, seen_w, write_paths)
-        if not write_paths and ri_sc is not None:
-            _checked_accounting_path(root_path, ri_sc, seen_w, write_paths)
-            fallback_write = ri_fb
-    return read_paths, write_paths, fallback_write
+    for cand in (ri_sc, budget_p, trial_sc, ro_sc):
+        if cand is not None:
+            _checked_accounting_path(root_path, cand, seen_w, write_paths)
+    fallbacks = {ri_sc: ri_fb} if ri_sc is not None and ri_fb is not None else {}
+    return read_paths, write_paths, fallbacks
 
 
 def _merge_epoch_monotonic(target: dict[str, Any], source: dict[str, Any]) -> None:
@@ -160,15 +158,15 @@ def _write_budget_accounting(
 
 
 def _persist_budget_accounting(
-    root_path: Path, write_paths: list[Path], fallback_write_path: Path | None,
+    root_path: Path, write_paths: list[Path], fallbacks: dict[Path, Path],
     *, epoch: int, state: dict[str, Any], prior_epochs: dict[str, dict[str, Any]],
 ) -> None:
-    for idx, wp in enumerate(write_paths):
+    for wp in write_paths:
         try:
             _write_budget_accounting(root_path, wp, epoch=epoch, state=state, prior_epochs=prior_epochs)
         except OSError as exc:
-            if fallback_write_path is not None and idx == 0 and exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
-                _write_budget_accounting(root_path, fallback_write_path, epoch=epoch, state=state, prior_epochs=prior_epochs)
+            if wp in fallbacks and exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                _write_budget_accounting(root_path, fallbacks[wp], epoch=epoch, state=state, prior_epochs=prior_epochs)
             else:
                 raise
 
@@ -210,7 +208,7 @@ class BudgetAccountant:
         if type(usage_verified) is not bool:
             raise ValueError('expected bool for budget.usage_verified')
         self.usage_verified = usage_verified
-        read_paths, self.write_paths, self.fallback_write = _resolve_budget_paths(
+        read_paths, self.write_paths, self.fallbacks = _resolve_budget_paths(
             root_path, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
             receipts_in=receipts_in, receipts_out=receipts_out,
         )
@@ -231,7 +229,7 @@ class BudgetAccountant:
     def _persist_locked(self) -> None:
         if self.write_paths and not self.status_only:
             _persist_budget_accounting(
-                self.root_path, self.write_paths, self.fallback_write,
+                self.root_path, self.write_paths, self.fallbacks,
                 epoch=self.epoch, state=self.state, prior_epochs=self.prior_epochs,
             )
 

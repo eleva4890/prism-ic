@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -662,6 +664,130 @@ class F3VerificationRegressionTests(unittest.TestCase):
             self.assertIs(rep3['compute_budget_status']['hard_stop'], True)
             self.assertEqual(rep3['compute_budget_status']['usage']['attempts_used'], 2)
             self.assertEqual(rec_p.read_bytes(), rec_bytes_before)
+
+    def _resume_chain(self, base: Path, *, max_attempts: int) -> SimpleNamespace:
+        """First run writes receipts R at H. Later runs resume the edited candidate C from the same unchanged R."""
+        repo, rec_dir = base / 'chip', base / 'receipts'
+        head, _plan, _bud = _make_multi_work_budget_repo(
+            repo, works=('W_a',), max_cpu_minutes=10, stop_pct=85, max_attempts=max_attempts, sleep_ms=20,
+        )
+        rec_dir.mkdir()
+        rec_p = rec_dir / 'receipts.json'
+        first = oracle_runner.run_chip_dag(repo, head, head, allow_unfrozen_dry_run=True, receipts_out=rec_p)
+        self.assertEqual(first['executed_works'], ['W_a'])
+        rec_bytes = rec_p.read_bytes()
+        (repo / 'workspace/cells/W_a/design.json').write_text(
+            json.dumps({'area_um2': 5200, 'idd_ua': 2, 'gain_db': 70}), encoding='utf-8',
+        )
+        cand = _commit(repo, 'edit W_a')
+
+        def resume(attempts: int, *, revision: str = cand, executes: bool = True, **sources: Path) -> dict:
+            report = oracle_runner.run_chip_dag(
+                repo, head, revision, allow_unfrozen_dry_run=True, receipts_in=rec_p, **sources,
+            )
+            self.assertEqual(report['executed_works'], ['W_a'] if executes else [])
+            self.assertEqual(report['compute_budget_status']['usage']['attempts_used'], attempts)
+            self.assertEqual(rec_p.read_bytes(), rec_bytes)
+            return report
+
+        def assert_stopped(attempts: int, **sources: Path) -> None:
+            with patch.object(oracle_runner, '_execute_work_in_isolated_scratch', side_effect=AssertionError('oracle must not run')):
+                report = resume(attempts, executes=False, **sources)
+            self.assertEqual(report['budget_stopped_works'], ['W_a'])
+            self.assertEqual(report['compute_budget_status']['status'], 'STOP')
+            self.assertIs(report['compute_budget_status']['hard_stop'], True)
+
+        return SimpleNamespace(
+            base=base, repo=repo, head=head, cand=cand, rec_p=rec_p, first=first, resume=resume, assert_stopped=assert_stopped,
+        )
+
+    def test_f3_reverify_finding_2_omitting_the_trial_ledger_keeps_the_receipt_accounting(self):
+        with TemporaryDirectory(prefix='prism-f3-r2a-') as td:
+            chain = self._resume_chain(Path(td), max_attempts=4)
+            chain.resume(2)
+            chain.resume(3)
+            chain.resume(4, trial_ledger=chain.base / 'trials.jsonl')
+            chain.assert_stopped(4)
+
+            # The fifth run as its own CLI call exits 2 and names the exhausted axis.
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main([
+                    'oracle-dag', '--dry-run-unfrozen', '--root', str(chain.repo), '--frozen', chain.head,
+                    '--candidate', chain.cand, '--receipts-in', str(chain.rec_p),
+                    '--progress-out', str(chain.base / 'progress.json'), '--json',
+                ])
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(rc, 2, payload)
+            self.assertEqual(payload['executed_works'], [])
+            self.assertEqual(payload['compute_budget_status']['usage']['attempts_used'], 4)
+            self.assertIn('compute_budget_exceeded:attempts (5 > 4)', ' '.join(payload['compute_budget_status']['violations']))
+
+    def test_f3_reverify_finding_2_switching_the_second_source_never_resets_usage(self):
+        # Each second run names another source beside R. The third run then names R alone or R with a new one.
+        second_sources = {
+            'trial_ledger': {'trial_ledger': 'trials.jsonl'},
+            'receipts_out': {'receipts_out': 'other_receipts.json'},
+            'budget_ledger': {'budget_ledger': 'budget.json'},
+            'budget_ledger beside trial_ledger': {'budget_ledger': 'budget.json', 'trial_ledger': 'trials.jsonl'},
+        }
+        third_sources = {
+            'R only': {}, 'new trial_ledger': {'trial_ledger': 'trials2.jsonl'},
+            'new receipts_out': {'receipts_out': 'third_receipts.json'}, 'new budget_ledger': {'budget_ledger': 'budget2.json'},
+        }
+        for label, sources in second_sources.items():
+            with self.subTest(second_run=label), TemporaryDirectory(prefix='prism-f3-r2b-') as td:
+                chain = self._resume_chain(Path(td), max_attempts=2)
+                cpu_first = chain.first['compute_budget_status']['usage']['spent_cpu_ms']
+                second = chain.resume(2, **{k: chain.base / v for k, v in sources.items()})
+                cpu_second = second['compute_budget_status']['usage']['spent_cpu_ms']
+                self.assertGreater(cpu_second, cpu_first)
+                # Every source of the second run now holds the same total, so a later run may resume from any of them.
+                files = [v if k == 'budget_ledger' else f'{v}.budget.json' for k, v in sources.items()]
+                for name in ('receipts/receipts.json.budget.json', *files):
+                    usage, _ = compute_budget.validate_accounting_document(json.loads((chain.base / name).read_text()), epoch=1)
+                    self.assertEqual((usage['attempts_used'], usage['spent_cpu_ms']), (2, cpu_second), name)
+
+                # Reusing the original H from R costs nothing and forgets nothing.
+                reused = chain.resume(2, revision=chain.head, executes=False)
+                self.assertEqual(reused['reused_works'], ['W_a'])
+                self.assertEqual(reused['compute_budget_status']['usage']['spent_cpu_ms'], cpu_second)
+                self.assertIs(reused['compute_budget_status']['hard_stop'], False)
+
+                for third, new_sources in third_sources.items():
+                    with self.subTest(third_run=third):
+                        chain.assert_stopped(2, **{k: chain.base / v for k, v in new_sources.items()})
+
+    @unittest.skipIf(os.geteuid() == 0, 'root ignores directory permissions')
+    def test_f3_reverify_finding_2_readonly_receipts_mirror_to_the_fallback(self):
+        for label, sources in (
+            ('trial_ledger', {'trial_ledger': 'trials.jsonl'}), ('receipts_out', {'receipts_out': 'other_receipts.json'}),
+        ):
+            with self.subTest(second_run=label), TemporaryDirectory(prefix='prism-f3-r2c-') as td:
+                base = Path(td)
+                (base / 'tmp').mkdir()
+                with patch.object(tempfile, 'tempdir', str(base / 'tmp')):  # keep the fallback inside this test
+                    chain = self._resume_chain(base, max_attempts=2)
+                    sidecar = chain.rec_p.with_name('receipts.json.budget.json')
+                    before = sidecar.read_bytes()
+                    chain.rec_p.parent.chmod(0o555)
+                    try:
+                        second = chain.resume(2, **{k: base / v for k, v in sources.items()})
+                        self.assertEqual(sidecar.read_bytes(), before)
+                        fallbacks = list((base / 'tmp/prism-budget-accounting').glob('*.budget.json'))
+                        self.assertEqual(len(fallbacks), 1)
+                        mirrored, _ = compute_budget.validate_accounting_document(json.loads(fallbacks[0].read_text()), epoch=1)
+                        self.assertEqual(mirrored['attempts_used'], 2)
+
+                        reused = chain.resume(2, revision=chain.head, executes=False)
+                        self.assertEqual(
+                            reused['compute_budget_status']['usage']['spent_cpu_ms'],
+                            second['compute_budget_status']['usage']['spent_cpu_ms'],
+                        )
+                        chain.assert_stopped(2)
+                        chain.assert_stopped(2, trial_ledger=base / 'trials2.jsonl')
+                    finally:
+                        chain.rec_p.parent.chmod(0o755)
 
     def test_f3_finding_3_accounting_requires_sha256_and_epoch_consistency(self):
         valid_doc = compute_budget.build_accounting_document(
