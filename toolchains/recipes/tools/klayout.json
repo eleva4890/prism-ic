@@ -8,16 +8,44 @@
   "version_args": ["-v"],
   "version_regex": "KLayout\\s+([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)",
   "python_module_name": "klayout.db",
+  "python_module_subdirs": [
+    "lib/klayout/pymod",
+    "lib/python3/dist-packages",
+    "lib/python",
+    "lib/python3",
+    "python"
+  ],
+  "lib_subdirs": [
+    "lib/klayout",
+    "lib"
+  ],
   "install_root_template": "/opt/prism-tools/{id}/{version}",
   "bin_subdir": "bin",
+  "launcher_candidates": ["bin/klayout"],
   "smoke_args": ["-v"],
+  "build_deps_apt": [
+    "libqt5core5t64",
+    "libqt5gui5t64",
+    "libqt5widgets5t64",
+    "libqt5xml5t64",
+    "libqt5xmlpatterns5",
+    "libqt5network5t64",
+    "libqt5svg5",
+    "libqt5sql5t64",
+    "libqt5printsupport5t64",
+    "libqt5multimedia5",
+    "libqt5multimediawidgets5",
+    "libqt5designer5",
+    "libruby3.2",
+    "libpython3.12t64"
+  ],
   "releases": [
     {
       "version": "0.30.5",
       "source_type": "archive",
       "url": "https://www.klayout.org/downloads/Ubuntu-24/klayout_0.30.5-1_amd64.deb",
-      "sha256": "3b1a6e989c6f0d1b9b49093b47d106d38f7c0cb809fd25cf95a3335a68e2e897",
-      "estimated_size_mb": 72,
+      "sha256": "9f88fe45d1992fc9bd0ce986bbbe150ad198c6a59a86fc13343db822a5790e49",
+      "estimated_size_mb": 65,
       "build_profile": "deb-extract-klayout"
     }
   ]

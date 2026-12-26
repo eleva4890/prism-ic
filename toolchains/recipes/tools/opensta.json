@@ -9,14 +9,33 @@
   "version_regex": "([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)",
   "install_root_template": "/opt/prism-tools/{id}/{version}",
   "bin_subdir": "bin",
+  "launcher_candidates": ["bin/sta"],
   "smoke_args": ["-version"],
+  "build_deps_apt": [
+    "build-essential",
+    "cmake",
+    "swig",
+    "bison",
+    "flex",
+    "tcl-dev",
+    "libeigen3-dev",
+    "zlib1g-dev"
+  ],
   "releases": [
+    {
+      "version": "2.2.0",
+      "source_type": "source_tarball",
+      "url": "https://github.com/The-OpenROAD-Project/OpenSTA/archive/refs/tags/v2.2.0.tar.gz",
+      "sha256": "1613d87ecc947469a7d7cab65da9dd8c392cc94fc8019153c9d125c1591217b9",
+      "estimated_size_mb": 5,
+      "build_profile": "cmake-opensta"
+    },
     {
       "version": "2.6.0",
       "source_type": "source_tarball",
-      "url": "https://github.com/The-OpenROAD-Project/OpenSTA/archive/refs/tags/v2.6.0.tar.gz",
-      "sha256": "4b445e3e134565d780381e879238cb084d39b86c57f3d5646f0e589a1f05f29c",
-      "estimated_size_mb": 18,
+      "url": "https://github.com/The-OpenROAD-Project/OpenSTA/archive/ff625de5abdf33e1e771495e7a44aadcb1c8ba68.tar.gz",
+      "sha256": "2ccbc436cc254dec64fd6e2bbe11d9ea3cf40bc76f9ec512b927ad1f2f388684",
+      "estimated_size_mb": 96,
       "build_profile": "cmake-opensta"
     }
   ]

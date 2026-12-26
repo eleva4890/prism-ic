@@ -3,8 +3,9 @@
 # Consumes ONLY a verified `prism.toolchain-lock/v1` JSON produced by `prism toolchain plan`
 # from trusted PRISM recipes. Never executes arbitrary commands from a chip repository and
 # never uses `curl | sh`. Every downloaded archive is verified against its pinned SHA-256
-# before extraction, installed atomically into versioned root-owned read-only directories
-# (`/opt/prism-tools/<id>/<ver>/`, `/opt/prism-pdk/<id>/<rev>/`), and optionally registered
+# before extraction, built with final `--prefix` + `DESTDIR` staging, installed atomically
+# into versioned root-owned read-only directories (`/opt/prism-tools/<id>/<ver>/`,
+# `/opt/prism-pdk/<id>/<rev>/`), smoke-verified as `prism-worker`, and optionally registered
 # in `/etc/prism-mounts.conf` for automatic remount across WSL restarts.
 set -euo pipefail
 
@@ -16,6 +17,7 @@ Usage: sudo bash tools/worker/provision-toolchain.sh \
   [--offline-cache <dir>] \
   [--tools-base /opt/prism-tools] \
   [--pdk-base /opt/prism-pdk] \
+  [--install-deps] \
   [--install-boot-mount]
 EOF
   exit 2
@@ -26,6 +28,7 @@ WORKER_USER="prism-worker"
 OFFLINE_CACHE=""
 TOOLS_BASE="/opt/prism-tools"
 PDK_BASE="/opt/prism-pdk"
+INSTALL_DEPS=0
 INSTALL_BOOT_MOUNT=0
 
 while [[ $# -gt 0 ]]; do
@@ -35,6 +38,7 @@ while [[ $# -gt 0 ]]; do
     --offline-cache) OFFLINE_CACHE="$2"; shift 2 ;;
     --tools-base) TOOLS_BASE="$2"; shift 2 ;;
     --pdk-base) PDK_BASE="$2"; shift 2 ;;
+    --install-deps) INSTALL_DEPS=1; shift ;;
     --install-boot-mount) INSTALL_BOOT_MOUNT=1; shift ;;
     -h|--help) usage ;;
     *) echo "Unknown option: $1" >&2; usage ;;
@@ -52,7 +56,7 @@ fi
 WORK_TMP=$(mktemp -d /tmp/prism-tc-prov.XXXXXX)
 trap 'rm -rf "$WORK_TMP"' EXIT
 
-# Step 1: Strictly validate lock schema, lock_sha256, safe identifiers, and emit TSV manifests.
+# Step 1: Strictly validate lock schema, lock_sha256, safe identifiers, and emit manifest files.
 python3 - "$LOCK_FILE" "$WORK_TMP" <<'PYEOF'
 import hashlib, json, re, sys
 from pathlib import Path
@@ -76,16 +80,43 @@ safe_ver = re.compile(r'^[0-9]+(?:\.[0-9]+){0,3}$')
 safe_sha40 = re.compile(r'^[0-9a-f]{40}$')
 safe_sha64 = re.compile(r'^[0-9a-f]{64}$')
 safe_url = re.compile(r'^https://[A-Za-z0-9._~:/?#\[\]@!$&\'()*+,;=%-]+$')
+safe_apt = re.compile(r'^[a-z0-9][a-z0-9.+-]{0,63}$')
 
 pdk = doc['pdk']
+pdk_src_type = pdk.get('source_type') or 'git'
 if not (safe_id.fullmatch(pdk['id']) and safe_sha40.fullmatch(pdk['revision']) and safe_url.fullmatch(pdk['url'])):
     raise SystemExit('Invalid PDK entry in lockfile')
+if pdk_src_type not in ('git', 'volare_tar_zst'):
+    raise SystemExit(f'Unsupported PDK source_type: {pdk_src_type}')
+post_prof = pdk.get('post_install_profile') or ''
+if post_prof and not safe_id.fullmatch(post_prof):
+    raise SystemExit(f'Invalid post_install_profile: {post_prof}')
 (out_dir / 'pdk.tsv').write_text(
-    f"{pdk['id']}\t{pdk['revision']}\t{pdk['url']}\t{pdk['target_dir']}\n",
+    f"{pdk['id']}\t{pdk['revision']}\t{pdk_src_type}\t{pdk['url']}\t{post_prof}\n",
     encoding='utf-8',
 )
 
+pdk_assets = []
+for a in pdk.get('assets', []):
+    if not (safe_id.fullmatch(a['name']) and safe_url.fullmatch(a['url']) and safe_sha64.fullmatch(a['sha256'])):
+        raise SystemExit(f"Invalid PDK asset: {a.get('name')}")
+    pdk_assets.append(f"{a['name']}\t{a['url']}\t{a['sha256']}\n")
+(out_dir / 'pdk_assets.tsv').write_text(''.join(pdk_assets), encoding='utf-8')
+
+pdk_helpers = []
+for a in pdk.get('helper_archives', []):
+    if not (safe_id.fullmatch(a['name']) and safe_url.fullmatch(a['url']) and safe_sha64.fullmatch(a['sha256'])):
+        raise SystemExit(f"Invalid PDK helper archive: {a.get('name')}")
+    pdk_helpers.append(f"{a['name']}\t{a['url']}\t{a['sha256']}\n")
+(out_dir / 'pdk_helpers.tsv').write_text(''.join(pdk_helpers), encoding='utf-8')
+
+apt_deps = []
+for pkg in pdk.get('build_deps_apt') or []:
+    if safe_apt.fullmatch(pkg) and pkg not in apt_deps:
+        apt_deps.append(pkg)
+
 tool_lines = []
+extra_lines = []
 for t in doc.get('tools', []) + doc.get('optional', []):
     if not (
         safe_id.fullmatch(t['id'])
@@ -94,10 +125,28 @@ for t in doc.get('tools', []) + doc.get('optional', []):
         and safe_sha64.fullmatch(t['sha256'])
     ):
         raise SystemExit(f"Invalid tool entry in lockfile: {t.get('id')}")
+    binary = t.get('binary') or t['id']
+    if not safe_id.fullmatch(binary):
+        raise SystemExit(f"Invalid tool binary: {binary}")
+    py_mod = t.get('python_module_name') or ''
+    if not t.get('python_module'):
+        py_mod = ''
+    smoke_args = ' '.join(t.get('smoke_args') or [])
     tool_lines.append(
-        f"{t['id']}\t{t['version']}\t{t['source_type']}\t{t['build_profile']}\t{t['url']}\t{t['sha256']}\t{t['target_dir']}\t{int(bool(t.get('optional')))}\n"
+        f"{t['id']}\t{t['version']}\t{t['source_type']}\t{t['build_profile']}\t{t['url']}\t{t['sha256']}\t"
+        f"{binary}\t{py_mod}\t{smoke_args}\n"
     )
+    for ex in t.get('extra_archives') or []:
+        if not (safe_id.fullmatch(ex['name']) and safe_url.fullmatch(ex['url']) and safe_sha64.fullmatch(ex['sha256'])):
+            raise SystemExit(f"Invalid extra archive for {t['id']}")
+        extra_lines.append(f"{t['id']}\t{t['version']}\t{ex['name']}\t{ex['url']}\t{ex['sha256']}\n")
+    for pkg in t.get('build_deps_apt') or []:
+        if safe_apt.fullmatch(pkg) and pkg not in apt_deps:
+            apt_deps.append(pkg)
+
 (out_dir / 'tools.tsv').write_text(''.join(tool_lines), encoding='utf-8')
+(out_dir / 'tool_extras.tsv').write_text(''.join(extra_lines), encoding='utf-8')
+(out_dir / 'apt_deps.txt').write_text('\n'.join(apt_deps) + ('\n' if apt_deps else ''), encoding='utf-8')
 
 cont_lines = []
 for c in doc.get('containers', []):
@@ -106,6 +155,29 @@ for c in doc.get('containers', []):
     cont_lines.append(f"{c['id']}\t{c['image_ref']}\n")
 (out_dir / 'containers.tsv').write_text(''.join(cont_lines), encoding='utf-8')
 PYEOF
+
+# Preflight system package check (H-03: fail early with exact apt-get command instead of failing mid-build).
+if command -v dpkg-query >/dev/null 2>&1 && [[ -s "${WORK_TMP}/apt_deps.txt" ]]; then
+  MISSING_PKGS=()
+  while IFS= read -r pkg; do
+    [[ -z "$pkg" ]] && continue
+    if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -qx 'install ok installed'; then
+      MISSING_PKGS+=("$pkg")
+    fi
+  done < "${WORK_TMP}/apt_deps.txt"
+  if [[ ${#MISSING_PKGS[@]} -gt 0 ]]; then
+    if [[ "$INSTALL_DEPS" -eq 1 ]]; then
+      echo "[DEPS] Installing required packages: ${MISSING_PKGS[*]}"
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}"
+    else
+      echo "Missing required build/runtime system packages: ${MISSING_PKGS[*]}" >&2
+      echo "Install them first or re-run with --install-deps:" >&2
+      echo "  sudo apt-get update && sudo apt-get install -y --no-install-recommends ${MISSING_PKGS[*]}" >&2
+      exit 2
+    fi
+  fi
+fi
 
 fetch_verified_archive() {
   local id="$1"
@@ -144,6 +216,25 @@ fetch_verified_archive() {
   fi
 }
 
+run_as_worker() {
+  if id -u "$WORKER_USER" >/dev/null 2>&1; then
+    su -s /bin/bash "$WORKER_USER" -c "$1"
+  else
+    bash -c "$1"
+  fi
+}
+
+assert_worker_readonly() {
+  local target_dir="$1"
+  if id -u "$WORKER_USER" >/dev/null 2>&1; then
+    if su -s /bin/bash "$WORKER_USER" -c "touch '${target_dir}/.prism-ro-probe' 2>/dev/null"; then
+      rm -f "${target_dir}/.prism-ro-probe"
+      echo "SECURITY ERROR: ${WORKER_USER} could write to ${target_dir}" >&2
+      exit 1
+    fi
+  fi
+}
+
 register_ro_mount() {
   local src_dir="$1"
   local dst_dir="$2"
@@ -162,7 +253,7 @@ register_ro_mount() {
 }
 
 # Step 2: Provision PDK into versioned directory (atomic swap; never modifies existing revision on error).
-IFS=$'\t' read -r PDK_ID PDK_REV PDK_URL _ < "${WORK_TMP}/pdk.tsv"
+IFS=$'\t' read -r PDK_ID PDK_REV PDK_SRC_TYPE PDK_URL PDK_POST_PROFILE < "${WORK_TMP}/pdk.tsv"
 PDK_TARGET="${PDK_BASE}/${PDK_ID}/${PDK_REV}"
 PDK_STAGE="${PDK_BASE}/${PDK_ID}/.${PDK_REV}.staging.$$"
 mkdir -p "${PDK_BASE}/${PDK_ID}"
@@ -172,30 +263,75 @@ if [[ -f "${PDK_TARGET}/.prism-pdk-revision" ]] && grep -qxF "$PDK_REV" "${PDK_T
   echo "[PDK] Already provisioned: ${PDK_TARGET}"
 else
   rm -rf "$PDK_STAGE"
-  if [[ -n "$OFFLINE_CACHE" && -d "${OFFLINE_CACHE}/pdk-${PDK_ID}-${PDK_REV}" ]]; then
-    cp -a "${OFFLINE_CACHE}/pdk-${PDK_ID}-${PDK_REV}" "$PDK_STAGE"
-  elif [[ -n "$OFFLINE_CACHE" && -f "${OFFLINE_CACHE}/${PDK_ID}-${PDK_REV}.bundle" ]]; then
-    git clone --no-checkout "${OFFLINE_CACHE}/${PDK_ID}-${PDK_REV}.bundle" "$PDK_STAGE"
-    git -C "$PDK_STAGE" checkout --force --detach "$PDK_REV"
+  mkdir -p "$PDK_STAGE"
+  if [[ "$PDK_SRC_TYPE" == "volare_tar_zst" ]]; then
+    # H-06: Prebuilt SHA-256-verified Volare tar.zst archives extract directly to <pdk_id>/libs.{tech,ref}.
+    while IFS=$'\t' read -r ANAME AURL ASHA; do
+      [[ -z "${ANAME:-}" ]] && continue
+      AFILE="${WORK_TMP}/${ANAME}"
+      fetch_verified_archive "$PDK_ID" "$ANAME" "$AURL" "$ASHA" "$AFILE"
+      tar --zstd -xf "$AFILE" -C "$PDK_STAGE"
+    done < "${WORK_TMP}/pdk_assets.tsv"
   else
-    git clone --no-checkout "$PDK_URL" "$PDK_STAGE"
-    git -C "$PDK_STAGE" fetch --depth 1 origin "$PDK_REV" || git -C "$PDK_STAGE" fetch origin
-    [[ "$(git -C "$PDK_STAGE" cat-file -t "$PDK_REV")" == "commit" ]]
-    git -C "$PDK_STAGE" checkout --force --detach "$PDK_REV"
+    if [[ -n "$OFFLINE_CACHE" && -d "${OFFLINE_CACHE}/pdk-${PDK_ID}-${PDK_REV}" ]]; then
+      rm -rf "$PDK_STAGE"
+      cp -a "${OFFLINE_CACHE}/pdk-${PDK_ID}-${PDK_REV}" "$PDK_STAGE"
+    elif [[ -n "$OFFLINE_CACHE" && -f "${OFFLINE_CACHE}/${PDK_ID}-${PDK_REV}.bundle" ]]; then
+      rm -rf "$PDK_STAGE"
+      git clone --no-checkout "${OFFLINE_CACHE}/${PDK_ID}-${PDK_REV}.bundle" "$PDK_STAGE"
+      git -C "$PDK_STAGE" checkout --force --detach "$PDK_REV"
+    else
+      rm -rf "$PDK_STAGE"
+      git clone --no-checkout "$PDK_URL" "$PDK_STAGE"
+      git -C "$PDK_STAGE" fetch --depth 1 origin "$PDK_REV" || git -C "$PDK_STAGE" fetch origin
+      [[ "$(git -C "$PDK_STAGE" cat-file -t "$PDK_REV")" == "commit" ]]
+      git -C "$PDK_STAGE" checkout --force --detach "$PDK_REV"
+    fi
   fi
+
+  # H-05: Compile Verilog-A models to OSDI using SHA-256-pinned openvaf-r helper when declared by recipe.
+  if [[ "$PDK_POST_PROFILE" == "ihp-osdi-compile" ]]; then
+    HELPER_BIN_DIR="${WORK_TMP}/pdk-helper-bin"
+    mkdir -p "$HELPER_BIN_DIR"
+    while IFS=$'\t' read -r HNAME HURL HSHA; do
+      [[ -z "${HNAME:-}" ]] && continue
+      HFILE="${WORK_TMP}/${HNAME}"
+      fetch_verified_archive "${PDK_ID}-helper" "$HNAME" "$HURL" "$HSHA" "$HFILE"
+      tar -xzf "$HFILE" -C "$HELPER_BIN_DIR" --strip-components=1
+    done < "${WORK_TMP}/pdk_helpers.tsv"
+    VA_DIR="${PDK_STAGE}/${PDK_ID}/libs.tech/verilog-a"
+    if [[ ! -f "${VA_DIR}/openvaf-compile-va.sh" ]]; then
+      echo "Missing openvaf-compile-va.sh in ${VA_DIR}" >&2
+      exit 1
+    fi
+    (
+      cd "$VA_DIR"
+      PATH="${HELPER_BIN_DIR}/bin:${PATH}" bash ./openvaf-compile-va.sh
+    )
+    if [[ ! -s "${PDK_STAGE}/${PDK_ID}/libs.tech/ngspice/osdi/psp103.osdi" ]]; then
+      echo "OSDI compilation did not produce psp103.osdi" >&2
+      exit 1
+    fi
+  fi
+
   printf '%s\n' "$PDK_REV" > "${PDK_STAGE}/.prism-pdk-revision"
   chown -R root:root "$PDK_STAGE"
   chmod -R a+rX,go-w "$PDK_STAGE"
+  if [[ -e "$PDK_TARGET" ]] && mountpoint -q "$PDK_TARGET"; then
+    umount "$PDK_TARGET"
+  fi
   rm -rf "$PDK_TARGET"
   mv "$PDK_STAGE" "$PDK_TARGET"
+  assert_worker_readonly "$PDK_TARGET"
   echo "[PDK] Provisioned: ${PDK_TARGET}"
 fi
 
-# Step 3: Provision each EDA tool into /opt/prism-tools/<id>/<ver>/ with SHA-256 verification & atomic swap.
-while IFS=$'\t' read -r TID TVER _ TPROF TURL TSHA _ _; do
+# Step 3: Provision each EDA tool into /opt/prism-tools/<id>/<ver>/ with final --prefix + DESTDIR staging.
+while IFS=$'\t' read -r TID TVER _ TPROF TURL TSHA TBIN TPYMOD TSMOKE; do
   [[ -z "${TID:-}" ]] && continue
   TOOL_TARGET="${TOOLS_BASE}/${TID}/${TVER}"
   TOOL_STAGE="${TOOLS_BASE}/${TID}/.${TVER}.staging.$$"
+  STAGE_DESTDIR="${WORK_TMP}/destdir-${TID}-${TVER}"
   mkdir -p "${TOOLS_BASE}/${TID}"
   chmod 0755 "$TOOLS_BASE" "${TOOLS_BASE}/${TID}"
 
@@ -207,8 +343,8 @@ while IFS=$'\t' read -r TID TVER _ TPROF TURL TSHA _ _; do
   ARCH_FILE="${WORK_TMP}/${TID}-${TVER}.pkg"
   fetch_verified_archive "$TID" "$TVER" "$TURL" "$TSHA" "$ARCH_FILE"
 
-  rm -rf "$TOOL_STAGE"
-  mkdir -p "${TOOL_STAGE}/bin"
+  rm -rf "$TOOL_STAGE" "$STAGE_DESTDIR"
+  mkdir -p "$TOOL_STAGE" "$STAGE_DESTDIR"
   BUILD_DIR="${WORK_TMP}/build-${TID}-${TVER}"
   rm -rf "$BUILD_DIR"
   mkdir -p "$BUILD_DIR"
@@ -221,24 +357,85 @@ while IFS=$'\t' read -r TID TVER _ TPROF TURL TSHA _ _; do
       else
         cp -a "${BUILD_DIR}/." "$TOOL_STAGE/"
       fi
+      # H-03: Wrap klayout binary with LD_LIBRARY_PATH pointing to final $TOOL_TARGET/lib/klayout.
+      if [[ -f "${TOOL_STAGE}/bin/klayout" ]]; then
+        mv "${TOOL_STAGE}/bin/klayout" "${TOOL_STAGE}/bin/.klayout.real"
+        cat > "${TOOL_STAGE}/bin/klayout" <<KLAYOUT_WRAP
+#!/usr/bin/env bash
+export LD_LIBRARY_PATH="${TOOL_TARGET}/lib/klayout:${TOOL_TARGET}/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+exec "${TOOL_TARGET}/bin/.klayout.real" "\$@"
+KLAYOUT_WRAP
+        chmod 0755 "${TOOL_STAGE}/bin/klayout"
+      fi
       ;;
     autotools-ngspice)
       tar -xzf "$ARCH_FILE" -C "$BUILD_DIR" --strip-components=1
-      (cd "$BUILD_DIR" && ./configure --prefix="$TOOL_STAGE" --disable-debug --enable-xspice --enable-osdi --enable-openmp && make -j"$(nproc)" && make install)
+      (
+        cd "$BUILD_DIR"
+        ./configure --prefix="$TOOL_TARGET" --disable-debug --enable-xspice --enable-osdi --enable-openmp
+        make -j"$(nproc)"
+        make DESTDIR="$STAGE_DESTDIR" install
+      )
+      cp -a "${STAGE_DESTDIR}${TOOL_TARGET}/." "$TOOL_STAGE/"
       ;;
     autotools-magic)
       tar -xzf "$ARCH_FILE" -C "$BUILD_DIR" --strip-components=1
-      (cd "$BUILD_DIR" && ./configure --prefix="$TOOL_STAGE" --without-x && make -j"$(nproc)" && make install)
+      (
+        cd "$BUILD_DIR"
+        ./configure --prefix="$TOOL_TARGET" --without-x
+        make -j"$(nproc)"
+        make DESTDIR="$STAGE_DESTDIR" install
+      )
+      cp -a "${STAGE_DESTDIR}${TOOL_TARGET}/." "$TOOL_STAGE/"
+      ;;
+    autotools-iverilog)
+      tar -xzf "$ARCH_FILE" -C "$BUILD_DIR" --strip-components=1
+      (
+        cd "$BUILD_DIR"
+        if [[ ! -x ./configure && -f ./autoconf.sh ]]; then
+          sh ./autoconf.sh
+        fi
+        ./configure --prefix="$TOOL_TARGET"
+        make -j"$(nproc)"
+        make DESTDIR="$STAGE_DESTDIR" install
+      )
+      cp -a "${STAGE_DESTDIR}${TOOL_TARGET}/." "$TOOL_STAGE/"
+      ;;
+    make-yosys-release)
+      # Official Yosys release tarballs unpack Makefile, abc/, and libs/cxxopts/ at root.
+      tar -xzf "$ARCH_FILE" -C "$BUILD_DIR"
+      (
+        cd "$BUILD_DIR"
+        make -j"$(nproc)" PREFIX="$TOOL_TARGET" DESTDIR="$STAGE_DESTDIR" install
+      )
+      cp -a "${STAGE_DESTDIR}${TOOL_TARGET}/." "$TOOL_STAGE/"
       ;;
     make-yosys)
       tar -xzf "$ARCH_FILE" -C "$BUILD_DIR" --strip-components=1
-      (cd "$BUILD_DIR" && make -j"$(nproc)" PREFIX="$TOOL_STAGE" install)
+      while IFS=$'\t' read -r ETID EVER ENAME EURL ESHA; do
+        [[ "${ETID:-}" == "$TID" && "${EVER:-}" == "$TVER" ]] || continue
+        EFILE="${WORK_TMP}/${TID}-${TVER}-${ENAME}"
+        fetch_verified_archive "${TID}-extra" "$ENAME" "$EURL" "$ESHA" "$EFILE"
+        if [[ "$ENAME" == "abc.tar.gz" ]]; then
+          mkdir -p "${BUILD_DIR}/abc"
+          tar -xzf "$EFILE" -C "${BUILD_DIR}/abc" --strip-components=1
+        fi
+      done < "${WORK_TMP}/tool_extras.tsv"
+      (
+        cd "$BUILD_DIR"
+        make -j"$(nproc)" PREFIX="$TOOL_TARGET" DESTDIR="$STAGE_DESTDIR" install
+      )
+      cp -a "${STAGE_DESTDIR}${TOOL_TARGET}/." "$TOOL_STAGE/"
       ;;
     cmake-opensta)
       tar -xzf "$ARCH_FILE" -C "$BUILD_DIR" --strip-components=1
-      cmake -S "$BUILD_DIR" -B "${BUILD_DIR}/build" -DCMAKE_INSTALL_PREFIX="$TOOL_STAGE"
+      cmake -S "$BUILD_DIR" -B "${BUILD_DIR}/build" -DCMAKE_INSTALL_PREFIX="$TOOL_TARGET"
       cmake --build "${BUILD_DIR}/build" -j"$(nproc)"
-      cmake --install "${BUILD_DIR}/build"
+      DESTDIR="$STAGE_DESTDIR" cmake --install "${BUILD_DIR}/build"
+      cp -a "${STAGE_DESTDIR}${TOOL_TARGET}/." "$TOOL_STAGE/"
+      ;;
+    prebuilt-strip1)
+      tar -xzf "$ARCH_FILE" -C "$TOOL_STAGE" --strip-components=1
       ;;
     prebuilt-archive|archive)
       tar -xzf "$ARCH_FILE" -C "$TOOL_STAGE"
@@ -254,7 +451,25 @@ while IFS=$'\t' read -r TID TVER _ TPROF TURL TSHA _ _; do
   chmod -R a+rX,go-w "$TOOL_STAGE"
   rm -rf "$TOOL_TARGET"
   mv "$TOOL_STAGE" "$TOOL_TARGET"
-  echo "[TOOL] Provisioned: ${TOOL_TARGET}"
+
+  # H-03: Verify the installed tool actually runs as $WORKER_USER before reporting success.
+  assert_worker_readonly "$TOOL_TARGET"
+  if [[ -n "$TSMOKE" ]]; then
+    if ! run_as_worker "PATH='${TOOL_TARGET}/bin:/usr/bin:/bin' '${TOOL_TARGET}/bin/${TBIN}' ${TSMOKE} >/dev/null"; then
+      echo "POST-INSTALL SMOKE FAILED for ${TID} ${TVER} at ${TOOL_TARGET}/bin/${TBIN}" >&2
+      rm -rf "$TOOL_TARGET"
+      exit 1
+    fi
+  fi
+  if [[ -n "$TPYMOD" ]]; then
+    PY_CHECK_CMD="PYTHONPATH='${TOOL_TARGET}/lib/klayout/pymod:${TOOL_TARGET}/lib/python3/dist-packages:${TOOL_TARGET}/lib/python' LD_LIBRARY_PATH='${TOOL_TARGET}/lib/klayout:${TOOL_TARGET}/lib' python3 -c 'import importlib; importlib.import_module(\"${TPYMOD}\")'"
+    if ! run_as_worker "$PY_CHECK_CMD"; then
+      echo "POST-INSTALL PYTHON MODULE SMOKE FAILED for ${TID} (${TPYMOD})" >&2
+      rm -rf "$TOOL_TARGET"
+      exit 1
+    fi
+  fi
+  echo "[TOOL] Provisioned & verified: ${TOOL_TARGET}"
 done < "${WORK_TMP}/tools.tsv"
 
 # Step 4: Digest-pinned containers (Rootless Docker verification, G-08).

@@ -121,8 +121,24 @@ class ArchitectureTests(unittest.TestCase):
                             )
 
     def test_chip_mode_code_contains_zero_hardcoded_pdk_names(self):
-        """G-02: PRISM core & chip-mode code must never hardcode PDK names or paths."""
-        pdk_tokens = ('sky130', 'sg13g2', 'sg13cmos5l', 'gf180mcu', 'ihp-open-pdk', 'ihp_open_pdk')
+        """G-02 / H-07: PRISM core & chip-mode code must never hardcode PDK names, IDs, or prefixes."""
+        import json
+        pdk_tokens: set[str] = {'sky130', 'sg13g2', 'sg13cmos5l', 'gf180mcu', 'ihp-', 'ihp_'}
+        pdk_recipes_dir = ENGINE / 'toolchains/recipes/pdk'
+        for rec_path in sorted(pdk_recipes_dir.glob('*.json')):
+            rec = json.loads(rec_path.read_text(encoding='utf-8'))
+            rid = str(rec.get('id') or '').lower()
+            if rid:
+                pdk_tokens.add(rid)
+                pdk_tokens.add(rid.replace('-', '_'))
+                if '-' in rid:
+                    pdk_tokens.add(rid.split('-', 1)[0] + '-')
+            for sid in (rec.get('supported_ids') or []):
+                s = str(sid).lower()
+                if s:
+                    pdk_tokens.add(s)
+                    if '-' in s:
+                        pdk_tokens.add(s.split('-', 1)[0] + '-')
         chip_mode_files = [
             PACKAGE / 'prism_core/toolchain.py',
             PACKAGE / 'prism_core/pre_hg1.py',
@@ -137,7 +153,7 @@ class ArchitectureTests(unittest.TestCase):
         for path in chip_mode_files:
             with self.subTest(file=path.relative_to(ENGINE)):
                 text = path.read_text(encoding='utf-8').lower()
-                for tok in pdk_tokens:
+                for tok in sorted(pdk_tokens):
                     self.assertNotIn(
                         tok,
                         text,

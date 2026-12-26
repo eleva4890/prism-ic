@@ -1,5 +1,6 @@
 """End-to-end tests for `prism.json` SSOT, generic `chip` mode, strict prism-ic origin, and fail-closed checks."""
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -64,6 +65,44 @@ CONNECTED_WORK_PY = (
 )
 
 
+def _install_stub_sky130_toolchain(root: Path, base: Path) -> tuple[Path, Path]:
+    rev = '0fe599b2afb6708d281543108caf8310912f54af'
+    tools_base = base / 'tools'
+    pdk_base = base / 'pdk'
+    pdir = pdk_base / 'sky130A' / rev
+    for sub in ('libs.tech/ngspice', 'libs.tech/magic', 'libs.tech/klayout', 'libs.ref/sky130_fd_sc_hd/lib'):
+        (pdir / sub).mkdir(parents=True, exist_ok=True)
+    (pdir / '.prism-pdk-revision').write_text(rev + '\n', encoding='utf-8')
+    for rel in (
+        'libs.tech/ngspice/sky130.lib.spice',
+        'libs.tech/magic/sky130A.tech',
+        'libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib',
+    ):
+        (pdir / rel).write_text(f'* stub {rel}\n', encoding='utf-8')
+    ng = tools_base / 'ngspice/42/bin/ngspice'
+    ng.parent.mkdir(parents=True, exist_ok=True)
+    ng.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "$*" == *"--version"* ]]; then echo "ngspice-42"; exit 0; fi\n'
+        'echo "id_abs = 1.250000e-04"\nexit 0\n',
+        encoding='utf-8',
+    )
+    ng.chmod(0o755)
+    contract_p = root / 'governance/contract.json'
+    contract = json.loads(contract_p.read_text(encoding='utf-8'))
+    contract['pdk'] = 'sky130A'
+    contract_p.write_text(json.dumps(contract, indent=2) + '\n', encoding='utf-8')
+    (root / 'governance/toolchain.json').write_text(
+        json.dumps({
+            'schema': 'prism.toolchain/v1',
+            'pdk': {'id': 'sky130A', 'recipe': 'sky130a', 'revision': rev},
+            'tools': [{'id': 'ngspice', 'version': '==42'}],
+        }, indent=2) + '\n',
+        encoding='utf-8',
+    )
+    return tools_base, pdk_base
+
+
 class ChipModeTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='prism-chip-mode-')
@@ -112,25 +151,36 @@ class ChipModeTests(unittest.TestCase):
         initialize(self.root, 'chip', PIN, CROSS_MODELS)
         (self.root / 'verify/run_l1.py').write_text(CONNECTED_L1_PY, encoding='utf-8')
         (self.root / 'verify/run_work.py').write_text(CONNECTED_WORK_PY, encoding='utf-8')
-        base1 = commit(self.root, 'connect test oracles')
-        ev1 = run_ralplan_evidence_pass(self.root, base1)
-        self.assertEqual(ev1['status'], 'EVIDENCE_READY')
-        self.assertTrue(ev1['walking_skeleton_evidence']['l1_passed'])
-        self.assertTrue(ev1['walking_skeleton_evidence']['dag_dry_run_passed'])
-        self.assertTrue(ev1['walking_skeleton_evidence']['write_scope_tamper_rejected'])
 
-        # F-07: Changing workspace design.json MUST change snapshot_sha256 so stale evidence is rejected.
-        analog_path = self.root / 'workspace/cells/W_analog/design.json'
-        analog = json.loads(analog_path.read_text(encoding='utf-8'))
-        analog['area_um2'] = int(analog['area_um2']) + 1900
-        analog_path.write_text(json.dumps(analog), encoding='utf-8')
-        base2 = commit(self.root, 'update analog area estimate')
-        ev2 = run_ralplan_evidence_pass(self.root, base2)
-        self.assertNotEqual(ev1['snapshot_sha256'], ev2['snapshot_sha256'])
-        self.assertNotEqual(
-            ev1['feasibility_evidence']['report_sha256'],
-            ev2['feasibility_evidence']['report_sha256'],
-        )
+        # H-09: Missing governance/toolchain.json in chip mode MUST block ralplan-evidence!
+        (self.root / 'governance/toolchain.json').unlink()
+        base0 = commit(self.root, 'missing toolchain declaration')
+        ev0 = run_ralplan_evidence_pass(self.root, base0)
+        self.assertEqual(ev0['status'], 'MECHANICAL_BLOCKED')
+        self.assertEqual(ev0['blocked_reasons'][0]['code'], 'TOOLCHAIN_DECLARATION_MISSING')
+
+        # Now install valid toolchain declaration + stub PDK/tool -> EVIDENCE_READY.
+        tools_base, pdk_base = _install_stub_sky130_toolchain(self.root, self.folder)
+        base1 = commit(self.root, 'connect test oracles and toolchain')
+        with patch.dict(os.environ, {'PRISM_TOOLS_BASE': str(tools_base), 'PRISM_PDK_BASE': str(pdk_base)}):
+            ev1 = run_ralplan_evidence_pass(self.root, base1)
+            self.assertEqual(ev1['status'], 'EVIDENCE_READY', ev1)
+            self.assertTrue(ev1['walking_skeleton_evidence']['l1_passed'])
+            self.assertTrue(ev1['walking_skeleton_evidence']['dag_dry_run_passed'])
+            self.assertTrue(ev1['walking_skeleton_evidence']['write_scope_tamper_rejected'])
+
+            # F-07: Changing workspace design.json MUST change snapshot_sha256 so stale evidence is rejected.
+            analog_path = self.root / 'workspace/cells/W_analog/design.json'
+            analog = json.loads(analog_path.read_text(encoding='utf-8'))
+            analog['area_um2'] = int(analog['area_um2']) + 1900
+            analog_path.write_text(json.dumps(analog), encoding='utf-8')
+            base2 = commit(self.root, 'update analog area estimate')
+            ev2 = run_ralplan_evidence_pass(self.root, base2)
+            self.assertNotEqual(ev1['snapshot_sha256'], ev2['snapshot_sha256'])
+            self.assertNotEqual(
+                ev1['feasibility_evidence']['report_sha256'],
+                ev2['feasibility_evidence']['report_sha256'],
+            )
 
     def test_strict_doctor_accepts_public_prism_ic_origin_and_executable_start_sh(self):
         engine = self.folder / 'prism-ic'
@@ -157,10 +207,25 @@ class ChipModeTests(unittest.TestCase):
         ci_sha = commit(engine, 'ci commit')
 
         initialize(self.root, 'chip', ci_sha, CROSS_MODELS)
-        commit(self.root, 'chip baseline')
+        commit(self.root, 'chip baseline unfilled toolchain')
         identity(self.root, engine, engine_sha)
         verify_workflow(engine, engine_sha, ci_sha)
+
+        # H-09: Fresh chip with unfilled governance/toolchain.json MUST fail pdk & eda in doctor --strict.
         with patch('prism_runtime.doctor._toolchain'), \
+             patch('prism_runtime.release.extensions', return_value=[engine / EXT]), \
+             patch('prism_runtime.doctor._pi_rpc', return_value=AVAILABLE):
+            diag_unfilled = doctor(self.root, mode='chip', strict=True, expected_ci=ci_sha, engine=engine, engine_sha=engine_sha)
+        unfilled_by = {c['name']: c['status'] for c in diag_unfilled['checks']}
+        self.assertFalse(diag_unfilled['ok'])
+        self.assertEqual(unfilled_by['pdk'], 'FAIL')
+        self.assertEqual(unfilled_by['eda'], 'FAIL')
+
+        # Now populate valid governance/toolchain.json + stub PDK/tool -> all checks PASS.
+        tools_base, pdk_base = _install_stub_sky130_toolchain(self.root, self.folder)
+        commit(self.root, 'populate toolchain')
+        with patch.dict(os.environ, {'PRISM_TOOLS_BASE': str(tools_base), 'PRISM_PDK_BASE': str(pdk_base)}), \
+             patch('prism_runtime.doctor._toolchain'), \
              patch('prism_runtime.release.extensions', return_value=[engine / EXT]), \
              patch('prism_runtime.doctor._pi_rpc', return_value=AVAILABLE):
             diag = doctor(self.root, mode='chip', strict=True, expected_ci=ci_sha, engine=engine, engine_sha=engine_sha)
@@ -169,6 +234,8 @@ class ChipModeTests(unittest.TestCase):
         self.assertEqual(by_name['engine'], 'PASS')
         self.assertEqual(by_name['workflow'], 'PASS')
         self.assertEqual(by_name['chip'], 'PASS')
+        self.assertEqual(by_name['pdk'], 'PASS')
+        self.assertEqual(by_name['eda'], 'PASS')
         self.assertEqual(by_name['entrypoints'], 'PASS')
 
     def test_prism_json_ssot_and_legacy_conflict_fails_closed(self):

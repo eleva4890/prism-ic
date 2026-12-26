@@ -29,9 +29,15 @@ def _int_range(value, label, low, high):
 
 def _validate_compute_and_abort(plan):
     cb = plan['compute_budget']
-    fields(cb, {'hard_cap_usd_cents', 'max_tokens', 'max_cpu_minutes', 'reserve_pct', 'warn_pct', 'stop_pct'},
-           'compute_budget')
-    _int_range(cb['hard_cap_usd_cents'], 'compute_budget.hard_cap_usd_cents', 1, 100_000_000)
+    allowed_cb = {'hard_cap_usd_cents', 'max_tokens', 'max_cpu_minutes', 'reserve_pct', 'warn_pct', 'stop_pct'}
+    if isinstance(cb, dict) and 'billing_mode' in cb:
+        allowed_cb.add('billing_mode')
+    fields(cb, allowed_cb, 'compute_budget')
+    billing_mode = cb.get('billing_mode', 'metered')
+    if billing_mode not in ('metered', 'subscription', 'included'):
+        raise ValueError('compute_budget.billing_mode must be metered, subscription, or included')
+    min_usd = 0 if billing_mode in ('subscription', 'included') else 1
+    _int_range(cb['hard_cap_usd_cents'], 'compute_budget.hard_cap_usd_cents', min_usd, 100_000_000)
     _int_range(cb['max_tokens'], 'compute_budget.max_tokens', 1000, 10_000_000_000)
     _int_range(cb['max_cpu_minutes'], 'compute_budget.max_cpu_minutes', 1, 1_000_000)
     _int_range(cb['reserve_pct'], 'compute_budget.reserve_pct', 5, 40)

@@ -1,16 +1,17 @@
 """Chip-agnostic EDA & PDK toolchain planning, verification, and Oracle handoff.
 
 Zero hardcoded PDK names, layers, or versions. All PDK/tool metadata is loaded
-from trusted external recipe files (`toolchains/recipes/` or `--recipes-dir`).
+from trusted external recipe files (`toolchains/recipes/`, `--engine-root`,
+`--recipes-dir`, or bundled `prism_runtime/toolchain_recipes/`).
 """
 from __future__ import annotations
 
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from prism_core.canonical import canonical
@@ -29,19 +30,42 @@ from .progress import default_progress_path
 _SYSTEM_FALLBACK_BIN = '/usr/local/bin:/usr/bin:/bin'
 
 
-def default_recipes_dir(explicit: Path | str | None = None) -> Path:
-    """Locate trusted external recipes directory (outside any chip repo)."""
+def default_recipes_dir(
+    explicit: Path | str | None = None,
+    *,
+    engine_root: Path | str | None = None,
+) -> Path:
+    """Locate trusted external recipes directory (supports editable, non-editable wheel, and pinned engine)."""
     if explicit is not None:
         return Path(explicit).resolve()
     env_dir = os.environ.get('PRISM_TOOLCHAIN_RECIPES', '').strip()
     if env_dir:
         return Path(env_dir).resolve()
-    return (Path(__file__).resolve().parents[3] / 'toolchains' / 'recipes').resolve()
+    candidates: list[Path] = []
+    if engine_root is not None:
+        candidates.append(Path(engine_root).resolve() / 'toolchains' / 'recipes')
+    env_engine = os.environ.get('PRISM_ENGINE_ROOT', '').strip()
+    if env_engine:
+        candidates.append(Path(env_engine).resolve() / 'toolchains' / 'recipes')
+    # Editable checkout root (<repo>/packages/prism-cli/prism_runtime/toolchain_runner.py -> <repo>/toolchains/recipes)
+    repo_cand = Path(__file__).resolve().parents[3] / 'toolchains' / 'recipes'
+    candidates.append(repo_cand)
+    # Non-editable wheel bundled recipes (<site-packages>/prism_runtime/toolchain_recipes)
+    bundled_cand = Path(__file__).resolve().parent / 'toolchain_recipes'
+    candidates.append(bundled_cand)
+    for cand in candidates:
+        if cand.is_dir():
+            return cand.resolve()
+    return repo_cand.resolve()
 
 
-def load_recipes(recipes_dir: Path | str | None = None) -> dict[str, dict[str, Any]]:
+def load_recipes(
+    recipes_dir: Path | str | None = None,
+    *,
+    engine_root: Path | str | None = None,
+) -> dict[str, dict[str, Any]]:
     """Load and validate all `prism.toolchain-recipe/v1` JSON recipes."""
-    base = default_recipes_dir(recipes_dir)
+    base = default_recipes_dir(recipes_dir, engine_root=engine_root)
     if not base.is_dir():
         raise ValueError(f'toolchain recipes directory not found: {base}')
     recipes: dict[str, dict[str, Any]] = {}
@@ -102,6 +126,33 @@ def _effective_pdk_base(pdk_base: Path | str | None) -> Path:
     return Path(env_val) if env_val else Path('/opt/prism-pdk')
 
 
+def _pdk_template_vars(pdk_recipe: dict[str, Any], pdk_id: str, pdk_root: str) -> dict[str, str]:
+    """Compute format variables purely from the external PDK recipe (zero hardcoded PDK names)."""
+    id_vars = (pdk_recipe.get('id_vars') or {}).get(pdk_id) or {}
+    pdk_subdir = str(id_vars.get('pdk_subdir') or pdk_id)
+    out = {
+        'pdk_root': pdk_root,
+        'pdk_id': pdk_id,
+        'pdk_subdir': pdk_subdir,
+        'pdk_variant': pdk_subdir,
+    }
+    for k, v in id_vars.items():
+        if isinstance(k, str) and isinstance(v, str):
+            out[k] = v
+    return out
+
+
+def _find_nonempty_files(base_dir: Path, pattern: str) -> list[Path]:
+    """Return sorted non-empty regular files matching `pattern` (never accepts empty directories)."""
+    direct = base_dir / pattern
+    if not any(ch in pattern for ch in '*?['):
+        if direct.is_file() and direct.stat().st_size > 0:
+            return [direct]
+        return []
+    hits = [p for p in sorted(base_dir.glob(pattern)) if p.is_file() and p.stat().st_size > 0]
+    return hits
+
+
 def _read_pdk_revision(pdk_dir: Path) -> str | None:
     marker = pdk_dir / '.prism-pdk-revision'
     if marker.is_file():
@@ -130,6 +181,7 @@ def _probe_pdk(
     pdk_recipe: dict[str, Any],
     *,
     pdk_base: Path,
+    run_smoke: bool,
 ) -> dict[str, Any]:
     pdk_id = pdk_decl['id']
     expected_rev = pdk_decl['revision']
@@ -164,33 +216,82 @@ def _probe_pdk(
             'expected_path': str(candidates[0]),
             'detail': f'{pdk_id}  必要 {expected_rev[:12]} ／ なし',
         }
+
     rev_ok = found_rev == expected_rev
+    files_ok = True
+    missing_file = ''
+    if rev_ok and run_smoke:
+        tvars = _pdk_template_vars(pdk_recipe, pdk_id, str(found_dir))
+        req_patterns = [p.format(**tvars) for p in (pdk_recipe.get('required_files') or [])]
+        for pat in req_patterns:
+            if not _find_nonempty_files(found_dir, pat):
+                # Also accept flat layout without pdk_subdir prefix if PDK_ROOT already points inside variant dir.
+                prefix = tvars['pdk_subdir'] + '/'
+                alt = pat[len(prefix):] if pat.startswith(prefix) else ''
+                if not (alt and _find_nonempty_files(found_dir, alt)):
+                    files_ok = False
+                    missing_file = pat
+                    break
+        if files_ok and not req_patterns:
+            # At minimum, reject empty directories containing only .prism-pdk-revision.
+            has_real_file = any(
+                p.is_file() and p.name != '.prism-pdk-revision' and p.stat().st_size > 0
+                for p in found_dir.rglob('*')
+            )
+            if not has_real_file:
+                files_ok = False
+                missing_file = '(empty PDK directory)'
+
+    ok = rev_ok and files_ok
+    if not rev_ok:
+        detail = f'{pdk_id}  必要 {expected_rev[:12]} ／ いま {(found_rev or "unknown")[:12]}（{found_dir}）'
+    elif not files_ok:
+        detail = f'{pdk_id}  実体ファイル欠落: {missing_file}（{found_dir}）'
+    else:
+        detail = f'{pdk_id} {expected_rev[:12]} OK ({found_dir})'
     return {
-        'ok': rev_ok,
+        'ok': ok,
         'id': pdk_id,
         'recipe': pdk_decl['recipe'],
         'required_revision': expected_rev,
         'detected_revision': found_rev,
         'path': str(found_dir),
         'expected_path': str(candidates[0]),
-        'detail': (
-            f'{pdk_id} {expected_rev[:12]} OK ({found_dir})'
-            if rev_ok
-            else f'{pdk_id}  必要 {expected_rev[:12]} ／ いま {(found_rev or "unknown")[:12]}（{found_dir}）'
-        ),
+        'detail': detail,
     }
 
 
-def _run_version_probe(binary_path: Path, version_args: list[str], version_regex: str) -> str | None:
+def _tool_env(binary_path: Path, lib_dirs: list[str], extra: dict[str, str] | None = None) -> dict[str, str]:
+    env: dict[str, str] = {
+        'PATH': f'{binary_path.parent}:{_SYSTEM_FALLBACK_BIN}',
+        'LC_ALL': 'C',
+    }
+    if lib_dirs:
+        existing_ld = os.environ.get('LD_LIBRARY_PATH', '')
+        parts = [*lib_dirs, *([existing_ld] if existing_ld else [])]
+        env['LD_LIBRARY_PATH'] = os.pathsep.join(parts)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _run_version_probe(
+    binary_path: Path,
+    version_args: list[str],
+    version_regex: str,
+    lib_dirs: list[str],
+) -> str | None:
     try:
         proc = subprocess.run(
             [str(binary_path), *version_args],
             capture_output=True,
             text=True,
             timeout=15,
-            env={'PATH': f'{binary_path.parent}:{_SYSTEM_FALLBACK_BIN}', 'LC_ALL': 'C'},
+            env=_tool_env(binary_path, lib_dirs),
         )
     except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode == 127:
         return None
     combined = (proc.stdout or '') + '\n' + (proc.stderr or '')
     m = re.search(version_regex, combined, re.IGNORECASE)
@@ -204,23 +305,232 @@ def _run_version_probe(binary_path: Path, version_args: list[str], version_regex
     return ver
 
 
-def _probe_python_module(mod_name: str, extra_python_paths: list[str]) -> bool:
-    env = {'PATH': _SYSTEM_FALLBACK_BIN, 'LC_ALL': 'C'}
-    if extra_python_paths:
-        existing = os.environ.get('PYTHONPATH', '')
-        parts = [*extra_python_paths, *([existing] if existing else [])]
-        env['PYTHONPATH'] = os.pathsep.join(parts)
-    try:
-        proc = subprocess.run(
-            [sys.executable, '-c', 'import importlib, sys; importlib.import_module(sys.argv[1])', mod_name],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            env=env,
-        )
-        return proc.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+def _collect_python_search_paths(
+    chosen_root: Path | None,
+    recipe: dict[str, Any],
+    tools_base: Path,
+) -> list[str]:
+    paths: list[str] = []
+    subdirs = list(recipe.get('python_module_subdirs') or [])
+    for fallback in ('lib/python', 'lib/python3', 'python'):
+        if fallback not in subdirs:
+            subdirs.append(fallback)
+    if chosen_root is not None:
+        for sub in subdirs:
+            p = chosen_root / sub
+            if p.is_dir() and str(p) not in paths:
+                paths.append(str(p))
+    # Support shared tool pyenv (e.g. /opt/prism-tools/pyenv/lib/python3.*/site-packages)
+    pyenv_lib = tools_base / 'pyenv' / 'lib'
+    if pyenv_lib.is_dir():
+        for sp in sorted(pyenv_lib.glob('python*/site-packages')):
+            if sp.is_dir() and str(sp) not in paths:
+                paths.append(str(sp))
+    for sys_dist in ('/usr/lib/python3/dist-packages', '/usr/local/lib/python3/dist-packages'):
+        if Path(sys_dist).is_dir() and sys_dist not in paths:
+            paths.append(sys_dist)
+    return paths
+
+
+def _collect_lib_dirs(chosen_root: Path | None, recipe: dict[str, Any]) -> list[str]:
+    dirs: list[str] = []
+    if chosen_root is not None:
+        for sub in (recipe.get('lib_subdirs') or []):
+            p = chosen_root / sub
+            if p.is_dir() and str(p) not in dirs:
+                dirs.append(str(p))
+    return dirs
+
+
+def _probe_python_module(
+    mod_name: str,
+    extra_python_paths: list[str],
+    extra_lib_dirs: list[str],
+) -> tuple[bool, str]:
+    py_bins: list[str] = [sys.executable]
+    for cand in ('/usr/bin/python3', '/usr/local/bin/python3'):
+        if Path(cand).is_file() and cand not in py_bins:
+            py_bins.append(cand)
+    existing_pp = os.environ.get('PYTHONPATH', '')
+    pp_parts = [*extra_python_paths, *([existing_pp] if existing_pp else [])]
+    env: dict[str, str] = {'PATH': _SYSTEM_FALLBACK_BIN, 'LC_ALL': 'C'}
+    if pp_parts:
+        env['PYTHONPATH'] = os.pathsep.join(pp_parts)
+    if extra_lib_dirs:
+        existing_ld = os.environ.get('LD_LIBRARY_PATH', '')
+        env['LD_LIBRARY_PATH'] = os.pathsep.join([*extra_lib_dirs, *([existing_ld] if existing_ld else [])])
+
+    last_err = ''
+    for py_bin in py_bins:
+        try:
+            proc = subprocess.run(
+                [py_bin, '-c', 'import importlib, sys; importlib.import_module(sys.argv[1])', mod_name],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=env,
+            )
+            if proc.returncode == 0:
+                return True, ''
+            err_lines = [ln.strip() for ln in (proc.stderr or '').splitlines() if ln.strip()]
+            last_err = err_lines[-1][:140] if err_lines else f'exit {proc.returncode}'
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            last_err = type(exc).__name__
+    searched = ', '.join(extra_python_paths[:4]) or '(default sys.path)'
+    return False, f'{last_err} [searched: {searched}]'
+
+
+def _run_tool_and_pdk_smoke(
+    tid: str,
+    chosen_bin: Path,
+    recipe: dict[str, Any],
+    lib_dirs: list[str],
+    *,
+    pdk_root: Path | None,
+    pdk_id: str | None,
+    pdk_recipe: dict[str, Any] | None,
+) -> tuple[bool, str]:
+    smoke_args = recipe.get('smoke_args') or []
+    if smoke_args:
+        try:
+            sp = subprocess.run(
+                [str(chosen_bin), *smoke_args],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                env=_tool_env(chosen_bin, lib_dirs),
+            )
+            if sp.returncode != 0:
+                return False, f'smoke exit {sp.returncode}'
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f'smoke error ({type(exc).__name__})'
+
+    if pdk_root is None or pdk_recipe is None or not pdk_id:
+        return True, ''
+
+    pdk_smokes = (pdk_recipe.get('smoke_checks') or {}).get(tid)
+    if not isinstance(pdk_smokes, dict):
+        return True, ''
+
+    tvars = _pdk_template_vars(pdk_recipe, pdk_id, str(pdk_root))
+    first_match_path: Path | None = None
+
+    req_files = pdk_smokes.get('required_files') or []
+    for raw_pat in req_files:
+        pat = str(raw_pat).format(**tvars)
+        hits = _find_nonempty_files(pdk_root, pat)
+        if not hits:
+            prefix = tvars['pdk_subdir'] + '/'
+            alt = pat[len(prefix):] if pat.startswith(prefix) else ''
+            if alt:
+                hits = _find_nonempty_files(pdk_root, alt)
+        if not hits:
+            return False, f'PDK missing non-empty file matching {pat}'
+        if first_match_path is None:
+            first_match_path = hits[0]
+
+    # Backward compatibility with any custom recipe still specifying `required_paths`.
+    for raw_rp in (pdk_smokes.get('required_paths') or []):
+        rp = str(raw_rp).format(**tvars)
+        target = pdk_root / rp
+        if target.is_file() and target.stat().st_size > 0:
+            if first_match_path is None:
+                first_match_path = target
+            continue
+        if target.is_dir():
+            nonempty = [p for p in target.rglob('*') if p.is_file() and p.stat().st_size > 0]
+            if nonempty:
+                if first_match_path is None:
+                    first_match_path = nonempty[0]
+                continue
+        matches = [p for p in pdk_root.glob(f'**/{rp}') if (p.is_file() and p.stat().st_size > 0) or (p.is_dir() and any(c.is_file() and c.stat().st_size > 0 for c in p.rglob('*')))]
+        if not matches:
+            return False, f'PDK missing non-empty {rp}'
+
+    # Functional SPICE deck smoke check (e.g. 1-transistor DC .op confirming non-zero drain current).
+    spice_tpl = pdk_smokes.get('spice_deck_template')
+    if isinstance(spice_tpl, str) and spice_tpl.strip():
+        with TemporaryDirectory(prefix=f'prism-smoke-{tid}-', dir='/tmp') as td:
+            scratch = Path(td)
+            si_text = render_spiceinit(pdk_recipe, pdk_id, str(pdk_root))
+            if si_text:
+                (scratch / '.spiceinit').write_text(si_text, encoding='utf-8')
+            deck_vars = {**tvars, 'first_match': str(first_match_path or '')}
+            deck_path = scratch / 'smoke.cir'
+            deck_path.write_text(spice_tpl.format(**deck_vars), encoding='utf-8')
+            extra_env = {
+                'HOME': str(scratch),
+                'PDK_ROOT': str(pdk_root),
+                'PDK': pdk_id,
+                'PRISM_PDK_ROOT': str(pdk_root),
+                'PRISM_PDK_ID': pdk_id,
+            }
+            try:
+                sp = subprocess.run(
+                    [str(chosen_bin), '-b', str(deck_path)],
+                    cwd=scratch,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env=_tool_env(chosen_bin, lib_dirs, extra_env),
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return False, f'PDK smoke error ({type(exc).__name__})'
+            if sp.returncode != 0:
+                err_tail = ((sp.stderr or sp.stdout or '').strip().splitlines() or [''])[-1][:120]
+                return False, f'PDK spice smoke exit {sp.returncode}: {err_tail}'
+            expect_re = pdk_smokes.get('expect_regex')
+            if isinstance(expect_re, str) and expect_re:
+                combined = (sp.stdout or '') + '\n' + (sp.stderr or '')
+                m = re.search(expect_re, combined)
+                if not m:
+                    return False, 'PDK spice smoke output did not match expected measurement'
+                nz_grp = pdk_smokes.get('expect_nonzero_group')
+                if isinstance(nz_grp, int) and nz_grp > 0:
+                    try:
+                        val = float(m.group(nz_grp))
+                    except (ValueError, IndexError):
+                        return False, 'PDK spice smoke returned non-numeric current'
+                    if val == 0.0:
+                        return False, 'PDK spice smoke measured zero current'
+
+    # Functional CLI command smoke check (Magic tech load, Yosys read_liberty, KLayout batch).
+    cmd_tpl = pdk_smokes.get('command_args_template')
+    if isinstance(cmd_tpl, list) and cmd_tpl:
+        cmd_vars = {**tvars, 'first_match': str(first_match_path or '')}
+        rendered_args = [str(arg).format(**cmd_vars) for arg in cmd_tpl]
+        stdin_text = pdk_smokes.get('stdin_text')
+        with TemporaryDirectory(prefix=f'prism-smoke-{tid}-', dir='/tmp') as td:
+            scratch = Path(td)
+            extra_env = {
+                'HOME': str(scratch),
+                'PDK_ROOT': str(pdk_root),
+                'PDK': pdk_id,
+                'PRISM_PDK_ROOT': str(pdk_root),
+                'PRISM_PDK_ID': pdk_id,
+            }
+            try:
+                sp = subprocess.run(
+                    [str(chosen_bin), *rendered_args],
+                    cwd=scratch,
+                    input=stdin_text if isinstance(stdin_text, str) else None,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env=_tool_env(chosen_bin, lib_dirs, extra_env),
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return False, f'PDK smoke error ({type(exc).__name__})'
+            if sp.returncode != 0:
+                err_tail = ((sp.stderr or sp.stdout or '').strip().splitlines() or [''])[-1][:120]
+                return False, f'PDK tool smoke exit {sp.returncode}: {err_tail}'
+            expect_re = pdk_smokes.get('expect_regex')
+            if isinstance(expect_re, str) and expect_re:
+                combined = (sp.stdout or '') + '\n' + (sp.stderr or '')
+                if not re.search(expect_re, combined):
+                    return False, 'PDK tool smoke output did not match expected pattern'
+
+    return True, ''
 
 
 def _probe_tool(
@@ -230,6 +540,7 @@ def _probe_tool(
     tools_base: Path,
     search_path: str | None,
     pdk_root: Path | None,
+    pdk_id: str | None,
     pdk_recipe: dict[str, Any] | None,
     run_smoke: bool,
 ) -> dict[str, Any]:
@@ -237,131 +548,164 @@ def _probe_tool(
     req_spec = tool_entry['version']
     binary_name = recipe['binary']
     bin_subdir = recipe.get('bin_subdir') or 'bin'
+    launcher_rels = list(recipe.get('launcher_candidates') or [])
+    default_rel = f'{bin_subdir}/{binary_name}' if bin_subdir else binary_name
+    if default_rel not in launcher_rels:
+        launcher_rels.insert(0, default_rel)
 
-    # 1. Inspect versioned directories under <tools_base>/<id>/<ver>/bin/<binary>
-    versioned_hits: list[tuple[tuple[int, ...], str, Path, Path]] = []
+    # Collect ALL executable candidates (versioned installs first, then every PATH entry) so a working
+    # launcher (e.g. Magic wrapper or AppRun) is preferred over a broken internal binary (PHY-002).
+    # Tuple: (version_tuple, version_str, is_versioned, -rank, bin_path, tool_root_or_None, lib_dirs)
+    all_hits: list[tuple[tuple[int, ...], str, int, int, Path, Path | None, list[str]]] = []
+    seen_bins: set[Path] = set()
+
     tool_parent = tools_base / tid
     if tool_parent.is_dir():
         for child in sorted(tool_parent.iterdir()):
-            if not child.is_dir():
+            if not child.is_dir() or child.name.startswith('.'):
                 continue
-            cand_bin = child / bin_subdir / binary_name if bin_subdir else child / binary_name
-            if not (cand_bin.is_file() and os.access(cand_bin, os.X_OK)):
+            lib_dirs = _collect_lib_dirs(child, recipe)
+            for rank, rel in enumerate(launcher_rels):
+                cand_bin = child / rel
+                if not (cand_bin.is_file() and os.access(cand_bin, os.X_OK)):
+                    continue
+                resolved = cand_bin.resolve()
+                if resolved in seen_bins:
+                    continue
+                seen_bins.add(resolved)
+                ver = _run_version_probe(cand_bin, recipe['version_args'], recipe['version_regex'], lib_dirs)
+                if ver is not None:
+                    all_hits.append((parse_version(ver), ver, 1, -rank, cand_bin, child, lib_dirs))
+
+    eff_path = search_path if search_path is not None else os.environ.get('PATH', _SYSTEM_FALLBACK_BIN)
+    for rank, folder in enumerate(eff_path.split(os.pathsep)):
+        if not folder:
+            continue
+        cand_bin = Path(folder) / binary_name
+        if not (cand_bin.is_file() and os.access(cand_bin, os.X_OK)):
+            continue
+        resolved = cand_bin.resolve()
+        if resolved in seen_bins:
+            continue
+        seen_bins.add(resolved)
+        ver = _run_version_probe(cand_bin, recipe['version_args'], recipe['version_regex'], [])
+        if ver is not None:
+            all_hits.append((parse_version(ver), ver, 0, -rank, cand_bin, None, []))
+
+    if not all_hits:
+        # Check if any executable exists on PATH even if version probe failed.
+        fallback_bin: Path | None = None
+        for folder in eff_path.split(os.pathsep):
+            if not folder:
                 continue
-            ver = _run_version_probe(cand_bin, recipe['version_args'], recipe['version_regex'])
-            if ver is not None:
-                versioned_hits.append((parse_version(ver), ver, cand_bin, child))
-
-    # Prefer the highest versioned install that satisfies req_spec.
-    matching_hits = [h for h in versioned_hits if version_satisfies(h[1], req_spec)]
-    matching_hits.sort(key=lambda h: h[0], reverse=True)
-
-    chosen_ver: str | None = None
-    chosen_bin: Path | None = None
-    chosen_root: Path | None = None
-    if matching_hits:
-        _, chosen_ver, chosen_bin, chosen_root = matching_hits[0]
-    elif versioned_hits:
-        versioned_hits.sort(key=lambda h: h[0], reverse=True)
-        _, chosen_ver, chosen_bin, chosen_root = versioned_hits[0]
-    else:
-        # 2. Fall back to PATH so system installs (e.g. old Ubuntu 24.04 packages) are diagnosed accurately.
-        eff_path = search_path if search_path is not None else os.environ.get('PATH', _SYSTEM_FALLBACK_BIN)
-        which_hit = shutil.which(binary_name, path=eff_path)
-        if which_hit:
-            cand_bin = Path(which_hit)
-            chosen_bin = cand_bin
-            chosen_ver = _run_version_probe(cand_bin, recipe['version_args'], recipe['version_regex'])
-
-    if chosen_bin is None:
+            cand = Path(folder) / binary_name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                fallback_bin = cand
+                break
+        if fallback_bin is None:
+            return {
+                'id': tid,
+                'required': req_spec,
+                'detected': None,
+                'path': None,
+                'bin_dir': None,
+                'extra_python_paths': [],
+                'extra_lib_dirs': [],
+                'version_ok': False,
+                'python_module_required': bool(tool_entry.get('python_module')),
+                'python_module_ok': not bool(tool_entry.get('python_module')),
+                'smoke_ok': False,
+                'ok': False,
+                'detail': f'{tid:10s} 必要 {req_spec} ／ なし',
+            }
         return {
             'id': tid,
             'required': req_spec,
             'detected': None,
-            'path': None,
-            'bin_dir': None,
+            'path': str(fallback_bin),
+            'bin_dir': str(fallback_bin.parent),
+            'extra_python_paths': [],
+            'extra_lib_dirs': [],
             'version_ok': False,
             'python_module_required': bool(tool_entry.get('python_module')),
             'python_module_ok': not bool(tool_entry.get('python_module')),
             'smoke_ok': False,
             'ok': False,
-            'detail': f'{tid:10s} 必要 {req_spec} ／ なし',
+            'detail': f'{tid:10s} 必要 {req_spec} ／ 版取得失敗（{fallback_bin}）',
         }
 
-    ver_ok = chosen_ver is not None and version_satisfies(chosen_ver, req_spec)
+    matching = [h for h in all_hits if version_satisfies(h[1], req_spec)]
+    matching.sort(key=lambda h: (h[0], h[2], h[3]), reverse=True)
+    non_matching = [h for h in all_hits if not version_satisfies(h[1], req_spec)]
+    non_matching.sort(key=lambda h: (h[0], h[2], h[3]), reverse=True)
+
     py_req = bool(tool_entry.get('python_module'))
     py_mod_name = recipe.get('python_module_name')
-    py_ok = True
-    extra_py_paths: list[str] = []
-    if chosen_root is not None:
-        for sub in ('lib/python', 'lib/python3', 'python'):
-            p = chosen_root / sub
-            if p.is_dir():
-                extra_py_paths.append(str(p))
-    if py_req:
-        if not py_mod_name:
-            py_ok = False
+
+    def _evaluate_candidate(hit: tuple[tuple[int, ...], str, int, int, Path, Path | None, list[str]]) -> dict[str, Any]:
+        _, ver, _, _, cbin, croot, lib_dirs = hit
+        ver_ok = version_satisfies(ver, req_spec)
+        extra_py_paths = _collect_python_search_paths(croot, recipe, tools_base)
+        py_ok = True
+        py_err = ''
+        if py_req:
+            if not py_mod_name:
+                py_ok, py_err = False, 'recipe missing python_module_name'
+            else:
+                py_ok, py_err = _probe_python_module(py_mod_name, extra_py_paths, lib_dirs)
+        smoke_ok = True
+        smoke_detail = ''
+        if run_smoke and ver_ok and py_ok:
+            smoke_ok, smoke_detail = _run_tool_and_pdk_smoke(
+                tid, cbin, recipe, lib_dirs,
+                pdk_root=pdk_root, pdk_id=pdk_id, pdk_recipe=pdk_recipe,
+            )
+        ok = ver_ok and py_ok and smoke_ok
+        if not ver_ok:
+            detail = f'{tid:10s} 必要 {req_spec} ／ いま {ver}（{cbin}）'
+        elif not py_ok:
+            detail = f'{tid:10s} Python モジュール {py_mod_name or tid} が見つかりません: {py_err}（{cbin}）'
+        elif not smoke_ok:
+            detail = f'{tid:10s} 最小動作確認失敗: {smoke_detail}（{cbin}）'
         else:
-            py_ok = _probe_python_module(py_mod_name, extra_py_paths)
+            detail = f'{tid:10s} {ver} OK（{cbin}）'
+        return {
+            'id': tid,
+            'required': req_spec,
+            'detected': ver,
+            'path': str(cbin),
+            'bin_dir': str(cbin.parent),
+            'extra_python_paths': extra_py_paths,
+            'extra_lib_dirs': lib_dirs,
+            'version_ok': ver_ok,
+            'python_module_required': py_req,
+            'python_module_ok': py_ok,
+            'smoke_ok': smoke_ok,
+            'ok': ok,
+            'detail': detail,
+        }
 
-    smoke_ok = True
-    smoke_detail = ''
-    if run_smoke and ver_ok and py_ok:
-        smoke_args = recipe.get('smoke_args') or []
-        if smoke_args:
-            try:
-                sp = subprocess.run(
-                    [str(chosen_bin), *smoke_args],
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                    env={'PATH': f'{chosen_bin.parent}:{_SYSTEM_FALLBACK_BIN}', 'LC_ALL': 'C'},
-                )
-                if sp.returncode != 0:
-                    smoke_ok = False
-                    smoke_detail = f'smoke exit {sp.returncode}'
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                smoke_ok = False
-                smoke_detail = f'smoke error ({type(exc).__name__})'
-        if smoke_ok and pdk_root is not None and pdk_recipe is not None:
-            pdk_smokes = (pdk_recipe.get('smoke_checks') or {}).get(tid)
-            if isinstance(pdk_smokes, dict):
-                req_paths = pdk_smokes.get('required_paths') or []
-                for rp in req_paths:
-                    if not any(pdk_root.glob(f'**/{rp}')) and not (pdk_root / rp).exists():
-                        smoke_ok = False
-                        smoke_detail = f'PDK missing {rp}'
-                        break
-
-    ok = ver_ok and py_ok and smoke_ok
-    if not ver_ok:
-        detail = f'{tid:10s} 必要 {req_spec} ／ いま {chosen_ver or "不明"}（{chosen_bin}）'
-    elif not py_ok:
-        detail = f'{tid:10s} Python モジュール {py_mod_name or tid} が見つかりません（{chosen_bin}）'
-    elif not smoke_ok:
-        detail = f'{tid:10s} 最小動作確認失敗: {smoke_detail}（{chosen_bin}）'
-    else:
-        detail = f'{tid:10s} {chosen_ver} OK（{chosen_bin}）'
-
-    return {
-        'id': tid,
-        'required': req_spec,
-        'detected': chosen_ver,
-        'path': str(chosen_bin),
-        'bin_dir': str(chosen_bin.parent),
-        'extra_python_paths': extra_py_paths,
-        'version_ok': ver_ok,
-        'python_module_required': py_req,
-        'python_module_ok': py_ok,
-        'smoke_ok': smoke_ok,
-        'ok': ok,
-        'detail': detail,
-    }
+    # Try every version-satisfying launcher in priority order and pick the first one that passes all checks.
+    best_result: dict[str, Any] | None = None
+    for cand in matching:
+        res = _evaluate_candidate(cand)
+        if res['ok']:
+            return res
+        if best_result is None:
+            best_result = res
+    if best_result is not None:
+        return best_result
+    return _evaluate_candidate(non_matching[0])
 
 
 def _probe_container(c_entry: dict[str, Any], recipe: dict[str, Any]) -> dict[str, Any]:
     image_ref = f'{recipe["image_repo"]}@{c_entry["digest"]}'
-    docker_bin = shutil.which('docker')
+    docker_bin = None
+    for d in _SYSTEM_FALLBACK_BIN.split(':'):
+        cand = Path(d) / 'docker'
+        if cand.is_file() and os.access(cand, os.X_OK):
+            docker_bin = str(cand)
+            break
     if not docker_bin:
         return {
             'id': c_entry['id'],
@@ -394,11 +738,8 @@ def _probe_container(c_entry: dict[str, Any], recipe: dict[str, Any]) -> dict[st
 def render_spiceinit(pdk_recipe: dict[str, Any], pdk_id: str, pdk_root: str) -> str:
     """Render `.spiceinit` lines from the external PDK recipe without hardcoding any PDK paths in core."""
     lines = pdk_recipe.get('spiceinit_lines') or []
-    variant = pdk_id.removeprefix('ihp-') if pdk_id.startswith('ihp-') else pdk_id
-    rendered = [
-        ln.format(pdk_root=pdk_root, pdk_id=pdk_id, pdk_variant=variant)
-        for ln in lines
-    ]
+    tvars = _pdk_template_vars(pdk_recipe, pdk_id, pdk_root)
+    rendered = [ln.format(**tvars) for ln in lines]
     return ('\n'.join(rendered) + '\n') if rendered else ''
 
 
@@ -408,6 +749,7 @@ def check_toolchain(
     files: dict[str, bytes] | None = None,
     intent_spec: dict[str, Any] | None = None,
     recipes_dir: Path | str | None = None,
+    engine_root: Path | str | None = None,
     run_smoke: bool = True,
     tools_base: Path | str | None = None,
     pdk_base: Path | str | None = None,
@@ -415,7 +757,7 @@ def check_toolchain(
 ) -> dict[str, Any]:
     """Verify declared PDK, tools, optional tools, and containers against the current environment."""
     decl = _load_declaration_and_contract(root, files=files, intent_spec=intent_spec)
-    recipes = load_recipes(recipes_dir)
+    recipes = load_recipes(recipes_dir, engine_root=engine_root)
     t_base = _effective_tools_base(tools_base)
     p_base = _effective_pdk_base(pdk_base)
 
@@ -423,7 +765,7 @@ def check_toolchain(
     pdk_rec = recipes.get(f'pdk:{pdk_decl["recipe"]}')
     if pdk_rec is None:
         raise ValueError(f'unknown PDK recipe: {pdk_decl["recipe"]}')
-    pdk_res = _probe_pdk(pdk_decl, pdk_rec, pdk_base=p_base)
+    pdk_res = _probe_pdk(pdk_decl, pdk_rec, pdk_base=p_base, run_smoke=run_smoke)
     pdk_root_path = Path(pdk_res['path']) if pdk_res['path'] else None
 
     tool_results: list[dict[str, Any]] = []
@@ -434,7 +776,7 @@ def check_toolchain(
         tool_results.append(_probe_tool(
             t_entry, t_rec,
             tools_base=t_base, search_path=search_path,
-            pdk_root=pdk_root_path, pdk_recipe=pdk_rec, run_smoke=run_smoke,
+            pdk_root=pdk_root_path, pdk_id=pdk_decl['id'], pdk_recipe=pdk_rec, run_smoke=run_smoke,
         ))
 
     optional_results: list[dict[str, Any]] = []
@@ -445,7 +787,7 @@ def check_toolchain(
         res = _probe_tool(
             o_entry, o_rec,
             tools_base=t_base, search_path=search_path,
-            pdk_root=pdk_root_path, pdk_recipe=pdk_rec, run_smoke=False,
+            pdk_root=pdk_root_path, pdk_id=pdk_decl['id'], pdk_recipe=pdk_rec, run_smoke=False,
         )
         res['optional'] = True
         res['needed_by'] = list(o_entry.get('needed_by') or [])
@@ -462,7 +804,6 @@ def check_toolchain(
 
     pdk_ok = bool(pdk_res['ok'])
     eda_ok = all(t['ok'] for t in tool_results)
-    # Containers without needed_by are required; those scoped to needed_by are advisory until those Works run.
     req_containers_ok = all(c['ok'] for c in container_results if not c.get('needed_by'))
     all_ok = pdk_ok and eda_ok and req_containers_ok
 
@@ -525,6 +866,7 @@ def plan_toolchain(
     root: Path | str,
     *,
     recipes_dir: Path | str | None = None,
+    engine_root: Path | str | None = None,
     lock_out: Path | str | None = None,
     tools_base: Path | str | None = None,
     pdk_base: Path | str | None = None,
@@ -532,11 +874,12 @@ def plan_toolchain(
     """Compute a pinned `toolchain.lock.json` and human-readable install plan without mutating the system."""
     root_path = Path(root).resolve()
     decl = _load_declaration_and_contract(root_path)
-    recipes = load_recipes(recipes_dir)
+    recipes = load_recipes(recipes_dir, engine_root=engine_root)
     lock = compile_toolchain_lock(decl, recipes)
     chk = check_toolchain(
         root_path,
         recipes_dir=recipes_dir,
+        engine_root=engine_root,
         run_smoke=False,
         tools_base=tools_base,
         pdk_base=pdk_base,
@@ -555,6 +898,14 @@ def plan_toolchain(
 
     tool_status_by_id = {t['id']: t for t in [*chk['tools'], *chk['optional']]}
     cont_status_by_id = {c['id']: c for c in chk['containers']}
+    apt_deps: list[str] = []
+    for pkg in (lock['pdk'].get('build_deps_apt') or []):
+        if pkg not in apt_deps:
+            apt_deps.append(pkg)
+    for item in [*lock['tools'], *lock['optional']]:
+        for pkg in (item.get('build_deps_apt') or []):
+            if pkg not in apt_deps:
+                apt_deps.append(pkg)
 
     lines = [
         f'PRISM TOOLCHAIN PLAN · {root_path.name}',
@@ -589,6 +940,10 @@ def plan_toolchain(
                 f'  - {item["id"]} | {state_txt} | ~{item["estimated_size_mb"]} MB | {item["license"]}'
             )
             lines.append(f'    イメージ: {item["image_ref"]} ({", ".join(item["readonly_flags"])})')
+    if apt_deps:
+        lines.append('')
+        lines.append('[Required Build / Runtime System Packages (Ubuntu 24.04)]')
+        lines.append(f'  sudo apt-get install -y --no-install-recommends {" ".join(apt_deps)}')
     lines.append('')
     lines.append(f'次の操作（管理者）: sudo bash tools/worker/provision-toolchain.sh --lock "{lock_path}" --install-boot-mount')
     lines.append(f'導入後の確認（prism-worker）: prism toolchain check --root "{root_path}"')
@@ -598,6 +953,7 @@ def plan_toolchain(
         'lock_path': str(lock_path),
         'lock_sha256': lock['lock_sha256'],
         'already_satisfied': chk['ok'],
+        'build_deps_apt': apt_deps,
         'lock': lock,
         'check': {k: v for k, v in chk.items() if k != 'pdk_recipe'},
         'formatted_text': '\n'.join(lines),
@@ -608,6 +964,7 @@ def resolve_oracle_toolchain_env(
     files: dict[str, bytes],
     *,
     recipes_dir: Path | str | None = None,
+    engine_root: Path | str | None = None,
     tools_base: Path | str | None = None,
     pdk_base: Path | str | None = None,
 ) -> dict[str, Any] | None:
@@ -618,6 +975,7 @@ def resolve_oracle_toolchain_env(
         None,
         files=files,
         recipes_dir=recipes_dir,
+        engine_root=engine_root,
         run_smoke=False,
         tools_base=tools_base,
         pdk_base=pdk_base,
@@ -631,9 +989,9 @@ def resolve_oracle_toolchain_env(
     pdk_id = str(pdk_res['id'])
     pdk_rev = str(pdk_res['detected_revision'] or pdk_res['required_revision'])
 
-    # Build clean PATH containing ONLY directories of declared tools + minimal system POSIX bins.
     seen_dirs: list[str] = []
     py_paths: list[str] = []
+    lib_dirs: list[str] = []
     for t in chk['tools']:
         bd = t.get('bin_dir')
         if isinstance(bd, str) and bd and bd not in seen_dirs:
@@ -641,6 +999,9 @@ def resolve_oracle_toolchain_env(
         for pp in (t.get('extra_python_paths') or []):
             if pp not in py_paths:
                 py_paths.append(pp)
+        for ld in (t.get('extra_lib_dirs') or []):
+            if ld not in lib_dirs:
+                lib_dirs.append(ld)
     for o in chk['optional']:
         if o.get('ok'):
             bd = o.get('bin_dir')
@@ -655,11 +1016,15 @@ def resolve_oracle_toolchain_env(
         'PRISM_PDK_ID': pdk_id,
         'PRISM_PDK_REVISION': pdk_rev,
     }
+    tvars = _pdk_template_vars(pdk_rec, pdk_id, pdk_root)
+    tvars['pdk_revision'] = pdk_rev
     for k, v_tpl in (pdk_rec.get('env_vars') or {}).items():
         if isinstance(k, str) and isinstance(v_tpl, str):
-            extra_env[k] = v_tpl.format(pdk_root=pdk_root, pdk_id=pdk_id, pdk_revision=pdk_rev)
+            extra_env[k] = v_tpl.format(**tvars)
     if py_paths:
         extra_env['PYTHONPATH'] = os.pathsep.join(py_paths)
+    if lib_dirs:
+        extra_env['LD_LIBRARY_PATH'] = os.pathsep.join(lib_dirs)
 
     return {
         'env': extra_env,

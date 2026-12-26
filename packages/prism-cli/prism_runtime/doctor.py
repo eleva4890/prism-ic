@@ -242,7 +242,7 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
         from .toolchain_runner import check_toolchain, has_toolchain_declaration
         if has_toolchain_declaration(root):
             try:
-                tc_res = check_toolchain(root, run_smoke=True)
+                tc_res = check_toolchain(root, engine_root=engine, run_smoke=True)
                 pdk_detail = tc_res['pdk']['detail']
                 if not tc_res['pdk_ok']:
                     pdk_detail = f'{pdk_detail} | 次の操作： {tc_res["next_command"]}'
@@ -256,6 +256,10 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
                 msg = f'{exc} | 次の操作： prism toolchain plan --root "{root}"'
                 check('pdk', False, '', msg)
                 check('eda', False, '', msg)
+        else:
+            msg = 'missing governance/toolchain.json | 次の操作： governance/toolchain.json に PDK とツールを宣言してください'
+            check('pdk', False, '', msg)
+            check('eda', False, '', msg)
     verified = probe('engine', lambda: release.identity(root, engine, engine_sha), 'installed files match engine SHA',
                      'provide a trusted --engine-root and --engine-sha matching the installed CLI',
                      prerequisite=engine_sha is None)

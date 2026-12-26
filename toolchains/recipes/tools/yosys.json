@@ -9,23 +9,43 @@
   "version_regex": "Yosys\\s+([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)",
   "install_root_template": "/opt/prism-tools/{id}/{version}",
   "bin_subdir": "bin",
+  "launcher_candidates": ["bin/yosys"],
   "smoke_args": ["-q", "-p", "help"],
+  "build_deps_apt": [
+    "build-essential",
+    "bison",
+    "flex",
+    "libreadline-dev",
+    "gawk",
+    "tcl-dev",
+    "libffi-dev",
+    "pkg-config",
+    "python3",
+    "zlib1g-dev"
+  ],
   "releases": [
     {
       "version": "0.33",
       "source_type": "source_tarball",
       "url": "https://github.com/YosysHQ/yosys/archive/refs/tags/yosys-0.33.tar.gz",
-      "sha256": "06578f824e879504e5e466a35e9a3426d9566e22e72a4f59f9d9e892a998d661",
-      "estimated_size_mb": 26,
-      "build_profile": "make-yosys"
+      "sha256": "c240fa4fcc71c73b8989ab500f7bfa3109436fa1d7ba8d7e1028af4c42688f29",
+      "estimated_size_mb": 9,
+      "build_profile": "make-yosys",
+      "extra_archives": [
+        {
+          "name": "abc.tar.gz",
+          "url": "https://github.com/YosysHQ/yosys/releases/download/yosys-0.33/abc.tar.gz",
+          "sha256": "de98237d4d9329b0b0b8b3dca5f741ac8541974cf88aaa8775138ba9d6f29545"
+        }
+      ]
     },
     {
       "version": "0.48",
       "source_type": "source_tarball",
-      "url": "https://github.com/YosysHQ/yosys/archive/refs/tags/v0.48.tar.gz",
-      "sha256": "548ef304f7b194127670a60c9933a8b8d0e5b9a2bb09dc5219eb9c6007f53b73",
-      "estimated_size_mb": 28,
-      "build_profile": "make-yosys"
+      "url": "https://github.com/YosysHQ/yosys/releases/download/v0.48/yosys.tar.gz",
+      "sha256": "6218549aaadbfa79d43b29dbd01caf4e6ddc37bbeadf148d91c3b79526fd6ba1",
+      "estimated_size_mb": 10,
+      "build_profile": "make-yosys-release"
     }
   ]
 }

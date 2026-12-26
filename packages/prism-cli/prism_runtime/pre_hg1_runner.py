@@ -649,8 +649,61 @@ def run_ralplan_evidence_pass(
             hg1_state='pre_hg1',
         )
 
-    # G-07: Verify declared PDK & EDA toolchain BEFORE running Feasibility Study or spending any LLM tokens.
+    # G-07 / H-09: Verify declared PDK & EDA toolchain BEFORE running Feasibility Study or spending any LLM tokens.
+    prism_cfg = parse_json(files['prism.json']) if 'prism.json' in files else None
+    is_chip_mode = isinstance(prism_cfg, dict) and prism_cfg.get('mode') == 'chip'
     toolchain_provenance: dict[str, Any] | None = None
+    if is_chip_mode and not has_toolchain_declaration(files=files):
+        missing_tc_reasons = [{
+            'code': 'TOOLCHAIN_DECLARATION_MISSING',
+            'target': 'governance/toolchain.json',
+            'node': 'skeleton',
+            'actual': '未作成',
+            'threshold': 'chip モード必須の PDK・EDA ツール宣言',
+            'next_action': 'governance/toolchain.json を作成してコミットし、prism toolchain check --root . を通してください',
+            'owner': 'human',
+        }]
+        if emitter is not None:
+            emitter.update_pre_hg1_stage(
+                stage_action='Toolchain Pre-Check',
+                outcome='BLOCKED',
+                summary='governance/toolchain.json is required in chip mode before Feasibility Study',
+                skeleton_status='Fail',
+                hg1_state='pre_hg1',
+                blocked_reasons=missing_tc_reasons,
+            )
+        missing_tc_payload = {
+            'schema': RALPLAN_EVIDENCE_SCHEMA,
+            'commit_sha': commit,
+            'snapshot_sha256': snap_sha,
+            'min_reserve_permille': min_reserve_permille or 150,
+            'axis_reserves': [],
+            'status': 'MECHANICAL_BLOCKED',
+            'blocked_reasons': missing_tc_reasons,
+            'toolchain_check': {'error': 'missing governance/toolchain.json in chip mode'},
+            'feasibility_evidence': {},
+            'walking_skeleton_evidence': {
+                'snapshot_sha256': snap_sha,
+                'l1_passed': False,
+                'l1_measurement_sha256': '',
+                'l1_blockers': ['toolchain_declaration_missing'],
+                'dag_dry_run_passed': False,
+                'executed_works': [],
+                'failed_works': [],
+                'write_scope_tamper_rejected': False,
+                'tamper_probe_detail': 'governance/toolchain.json が未作成のため停止',
+                'oracle_tree_sha256': oracle_sha,
+                'plan_sha256': '',
+            },
+            'waves': [],
+        }
+        canonical(missing_tc_payload)
+        if output_path is not None:
+            require_external(root_path, output_path)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(canonical(missing_tc_payload) + b'\n')
+        return missing_tc_payload
+
     if has_toolchain_declaration(files=files):
         tc_err = ''
         tc_res: dict[str, Any] | None = None

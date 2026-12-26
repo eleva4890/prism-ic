@@ -255,6 +255,7 @@ test('E-09: simulated-model pre-hg1 connected to real chip dashboard across all 
       phase() {},
       async evidence(body) { return { sha256: '1'.repeat(64), bytes: body.length }; },
       async shell(cmd, opts = {}) {
+        if (cmd.startsWith('git rev-parse HEAD')) return { exitCode: 0, stdout: COMMIT + '\n', stderr: '' };
         if (cmd.startsWith('git status --porcelain')) return { exitCode: 0, stdout: '', stderr: '' };
         if (cmd.includes('git show "HEAD:$PRISM_HEAD_FILE"')) {
           const rel = opts.env?.PRISM_HEAD_FILE;

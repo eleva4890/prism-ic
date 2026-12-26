@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Root-run provisioning script for a dedicated PRISM host/WSL distro.
 # Installs a pinned eleva4890/prism-ic release with worker-owned Git metadata
-# (avoiding Git dubious ownership) read-only bind-mounted at <prefix>/release,
-# prepares pinned Python venv + offline npm cache, verifies Worker image, and
-# optionally installs boot-time remount automation for WSL restarts.
+# inside a root-only 0700 private directory (`<prefix>/private/src`), then
+# exposes it read-only via bind mount at `<prefix>/release` so Git dubious-
+# ownership checks pass while `prism-worker` cannot traverse or mutate `src`.
+# Prepares pinned Python venv + offline npm cache, verifies read-only isolation
+# and Worker image, and optionally installs boot-time remount automation.
 set -euo pipefail
 
 usage() {
@@ -66,15 +68,30 @@ UV_VER=$("$UV_BIN" --no-config --version)
 [[ "$UV_VER" =~ ^uv\ 0\.10\.(1[2-9]|[2-9][0-9]) ]] || { echo "Unsupported uv version: $UV_VER" >&2; exit 2; }
 
 BASE="/opt/prism-${TAG}"
-SRC="${BASE}/src"
+PRIVATE_DIR="${BASE}/private"
+SRC="${PRIVATE_DIR}/src"
+LEGACY_SRC="${BASE}/src"
 REL="${BASE}/release"
 VENV="${BASE}/venv"
 NPM_CACHE="${BASE}/npm-cache"
-mkdir -p "$BASE" "$REL" "$NPM_CACHE"
-chmod 0755 "$BASE" "$REL" "$NPM_CACHE"
 
-if mountpoint -q "$REL"; then
+# H-11: Unmount any existing read-only bind mount BEFORE touching permissions on $REL.
+if [[ -e "$REL" ]] && mountpoint -q "$REL"; then
   umount "$REL"
+fi
+
+mkdir -p "$BASE" "$PRIVATE_DIR" "$REL" "$NPM_CACHE"
+chown root:root "$BASE" "$PRIVATE_DIR" "$REL"
+chmod 0755 "$BASE" "$REL" "$NPM_CACHE"
+# H-04: Keep worker-owned Git source inside a root-only 0700 parent so prism-worker
+# can never traverse or write to $SRC directly, only read via the RO bind mount $REL.
+chmod 0700 "$PRIVATE_DIR"
+
+# Migrate any legacy exposed ${BASE}/src safely into ${PRIVATE_DIR}/src.
+if [[ -d "${LEGACY_SRC}/.git" && ! -d "${SRC}/.git" ]]; then
+  mv "$LEGACY_SRC" "$SRC"
+elif [[ -e "$LEGACY_SRC" ]]; then
+  rm -rf "$LEGACY_SRC"
 fi
 
 if [[ ! -d "${SRC}/.git" ]]; then
@@ -91,11 +108,26 @@ git -C "$SRC" merge-base --is-ancestor "$ENGINE_SHA" "$CI_SHA"
 git -C "$SRC" checkout --force --detach "$ENGINE_SHA"
 chmod 0755 "${SRC}/packages/pi-extension/start.sh"
 
-# Own source checkout by worker so Git dubious-ownership checks pass without safe.directory hacks,
-# then expose it read-only via bind mount at $REL so the worker cannot mutate any file.
+# Own source checkout by worker so Git dubious-ownership checks pass through $REL,
+# while $PRIVATE_DIR (0700 root:root) blocks direct access to $SRC.
 chown -R "${WORKER_USER}:${WORKER_USER}" "$SRC"
+chmod -R a+rX "$SRC"
 mount --bind "$SRC" "$REL"
 mount -o remount,ro,bind "$REL"
+
+# H-04: Fail closed if $WORKER_USER can write to either $REL or $SRC.
+if su -s /bin/bash "$WORKER_USER" -c "touch '${REL}/.prism-ro-probe' 2>/dev/null"; then
+  rm -f "${REL}/.prism-ro-probe"
+  echo "SECURITY ERROR: ${WORKER_USER} could write to read-only release mount ${REL}" >&2
+  exit 1
+fi
+if su -s /bin/bash "$WORKER_USER" -c "touch '${SRC}/.prism-ro-probe' 2>/dev/null"; then
+  rm -f "${SRC}/.prism-ro-probe"
+  echo "SECURITY ERROR: ${WORKER_USER} could bypass isolation and write to ${SRC}" >&2
+  exit 1
+fi
+# Confirm $WORKER_USER can still inspect Git metadata cleanly via $REL.
+su -s /bin/bash "$WORKER_USER" -c "git -C '${REL}' rev-parse --verify HEAD >/dev/null"
 
 # Build pinned Python CLI venv (root-owned, world-readable, worker-executable).
 rm -rf "$VENV"
@@ -122,8 +154,8 @@ for spec in "${EXTRA_RO_MOUNTS[@]}"; do
   [[ -d "$src_dir" && "$dst_dir" = /* && "$src_dir" != "$dst_dir" ]] || {
     echo "Invalid --eda-ro/--pdk-ro mount spec (expected /src:/dst): $spec" >&2; exit 2;
   }
+  if [[ -e "$dst_dir" ]] && mountpoint -q "$dst_dir"; then umount "$dst_dir"; fi
   mkdir -p "$dst_dir"
-  if mountpoint -q "$dst_dir"; then umount "$dst_dir"; fi
   mount --bind "$src_dir" "$dst_dir"
   mount -o remount,ro,bind "$dst_dir"
 done
@@ -132,6 +164,10 @@ done
 if [[ "$INSTALL_BOOT_MOUNT" -eq 1 ]]; then
   CONF="/etc/prism-mounts.conf"
   touch "$CONF"
+  chmod 0644 "$CONF"
+  # Remove any legacy ${LEGACY_SRC} entry for this $REL before recording ${SRC}.
+  grep -vxF "${LEGACY_SRC} ${REL}" "$CONF" > "${CONF}.tmp" || true
+  mv "${CONF}.tmp" "$CONF"
   chmod 0644 "$CONF"
   grep -qxF "${SRC} ${REL}" "$CONF" || echo "${SRC} ${REL}" >> "$CONF"
   for spec in "${EXTRA_RO_MOUNTS[@]}"; do

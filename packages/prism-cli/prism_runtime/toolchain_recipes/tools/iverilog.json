@@ -1,0 +1,31 @@
+{
+  "schema": "prism.toolchain-recipe/v1",
+  "kind": "tool",
+  "id": "iverilog",
+  "license": "GPL-2.0-or-later",
+  "description": "Icarus Verilog RTL simulator and compiler (iverilog / vvp)",
+  "binary": "iverilog",
+  "version_args": ["-V"],
+  "version_regex": "Icarus Verilog version\\s+([0-9]+(?:\\.[0-9]+)*)",
+  "install_root_template": "/opt/prism-tools/{id}/{version}",
+  "bin_subdir": "bin",
+  "launcher_candidates": ["bin/iverilog"],
+  "smoke_args": ["-V"],
+  "build_deps_apt": [
+    "build-essential",
+    "autoconf",
+    "gperf",
+    "bison",
+    "flex"
+  ],
+  "releases": [
+    {
+      "version": "12.0",
+      "source_type": "source_tarball",
+      "url": "https://github.com/steveicarus/iverilog/archive/refs/tags/v12_0.tar.gz",
+      "sha256": "a68cb1ef7c017ef090ebedb2bc3e39ef90ecc70a3400afb4aa94303bc3beaa7d",
+      "estimated_size_mb": 3,
+      "build_profile": "autotools-iverilog"
+    }
+  ]
+}

@@ -24,8 +24,10 @@ _VERSION_CLAUSE_RE = re.compile(r'^(==|>=|<=|>|<)?(\d+(?:\.\d+){0,3})$')
 _FORBIDDEN_CHARS_RE = re.compile(r'[;|&$`><\n\r\t\x00\\/:]|://|\.\.')
 _BINARY_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$')
 _PY_MOD_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_.]*$')
-_HTTPS_URL_RE = re.compile(r'^https://[A-Za-z0-9._~:/?#\[\]@!$&\'()*+,;=%-]+$')
+_HTTPS_URL_RE = re.compile(r'^https://[A-Za-z0-9._~:/?#\[\]@!$&\'()*+,;=%{}-]+$')
 _IMAGE_REPO_RE = re.compile(r'^[a-z0-9][a-z0-9._/-]{1,127}$')
+_APT_PKG_RE = re.compile(r'^[a-z0-9][a-z0-9.+-]{0,63}$')
+_REL_PATH_RE = re.compile(r'^[A-Za-z0-9._/@*+-]+$')
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -39,6 +41,32 @@ def _check_safe_token(value: Any, pattern: re.Pattern[str], field: str) -> str:
         raise ValueError(f'{field} contains forbidden path, URL, or shell characters')
     _require(bool(pattern.fullmatch(value)), f'invalid {field}: {value!r}')
     return value
+
+
+def _check_rel_path(value: Any, field: str) -> str:
+    _require(isinstance(value, str) and bool(value) and len(value) <= 160, f'{field} must be a relative path')
+    _require(not value.startswith('/') and '..' not in value.split('/'), f'{field} must stay relative without ..')
+    _require(bool(_REL_PATH_RE.fullmatch(value)), f'invalid relative path in {field}: {value!r}')
+    return value
+
+
+def _check_archive_list(items: Any, field: str, *, require_url: bool = True) -> list[dict[str, str]]:
+    if items is None:
+        return []
+    _require(isinstance(items, list) and len(items) <= 16, f'{field} must be a list of at most 16 archives')
+    out: list[dict[str, str]] = []
+    for idx, item in enumerate(items):
+        _require(isinstance(item, dict), f'{field}[{idx}] must be an object')
+        name = _check_safe_token(item.get('name'), _PDK_ID_RE, f'{field}[{idx}].name')
+        sha = item.get('sha256')
+        _require(isinstance(sha, str) and bool(_SHA256_RE.fullmatch(sha)), f'{field}[{idx}].sha256 must be 64-hex')
+        entry: dict[str, str] = {'name': name, 'sha256': sha}
+        if require_url or 'url' in item:
+            url = item.get('url')
+            _require(isinstance(url, str) and bool(_HTTPS_URL_RE.fullmatch(url)), f'{field}[{idx}].url must be https://')
+            entry['url'] = url
+        out.append(entry)
+    return out
 
 
 def _is_placeholder(value: Any) -> bool:
@@ -175,6 +203,15 @@ def _extract_pdk_label(doc: dict[str, Any] | None, keys: tuple[str, ...]) -> str
     return None
 
 
+def _pdk_label_matches(label: str, pdk_id: str, pdk_rev: str) -> bool:
+    """Match `<pdk_id>` or `<pdk_id>@<rev_or_prefix>` fail-closed against declared pdk.id and pdk.revision."""
+    if '@' in label:
+        base_id, pin = label.split('@', 1)
+        pin_clean = pin.strip().lower()
+        return base_id.strip().lower() == pdk_id.lower() and len(pin_clean) >= 7 and pdk_rev.startswith(pin_clean)
+    return label.lower() == pdk_id.lower()
+
+
 def validate_toolchain_declaration(
     doc: Any,
     *,
@@ -212,16 +249,16 @@ def validate_toolchain_declaration(
     if contract_pdk is not None:
         if _is_placeholder(contract_pdk):
             raise ValueError('contract.json pdk is unfilled while governance/toolchain.json is populated')
-        if contract_pdk.lower() != pdk_id.lower():
+        if not _pdk_label_matches(contract_pdk, pdk_id, pdk_rev):
             raise ValueError(
-                f'pdk mismatch between governance/toolchain.json ({pdk_id}) and governance/contract.json ({contract_pdk})'
+                f'pdk mismatch between governance/toolchain.json ({pdk_id}@{pdk_rev[:12]}) and governance/contract.json ({contract_pdk})'
             )
 
     intent_pdk = _extract_pdk_label(intent_spec, ('process_pdk', 'pdk'))
     if intent_pdk is not None and not _is_placeholder(intent_pdk):
-        if intent_pdk.lower() != pdk_id.lower():
+        if not _pdk_label_matches(intent_pdk, pdk_id, pdk_rev):
             raise ValueError(
-                f'pdk mismatch between governance/toolchain.json ({pdk_id}) and intent_spec.json ({intent_pdk})'
+                f'pdk mismatch between governance/toolchain.json ({pdk_id}@{pdk_rev[:12]}) and intent_spec.json ({intent_pdk})'
             )
 
     normalized: dict[str, Any] = {
@@ -235,6 +272,13 @@ def validate_toolchain_declaration(
         **normalized,
         'declaration_sha256': digest(normalized),
     }
+
+
+def _check_apt_list(items: Any, field: str) -> list[str]:
+    if items is None:
+        return []
+    _require(isinstance(items, list) and len(items) <= 48, f'{field} must be a list of package names')
+    return [_check_safe_token(pkg, _APT_PKG_RE, field) for pkg in items]
 
 
 def validate_recipe(doc: Any) -> dict[str, Any]:
@@ -252,17 +296,52 @@ def validate_recipe(doc: Any) -> dict[str, Any]:
         _require(isinstance(sids, list) and len(sids) >= 1, 'pdk recipe must list supported_ids')
         clean_sids = [_check_safe_token(s, _PDK_ID_RE, 'recipe.supported_ids') for s in sids]
         src = doc.get('source')
-        _require(isinstance(src, dict) and src.get('type') == 'git', 'pdk recipe source.type must be git')
+        _require(isinstance(src, dict) and src.get('type') in ('git', 'volare_tar_zst'),
+                 'pdk recipe source.type must be git or volare_tar_zst')
         url = src.get('url')
         _require(isinstance(url, str) and bool(_HTTPS_URL_RE.fullmatch(url)), 'pdk recipe source.url must be https://')
         size_mb = src.get('estimated_size_mb', 0)
         _require(type(size_mb) is int and 0 <= size_mb <= 100000, 'pdk recipe estimated_size_mb must be non-negative int')
+        clean_src: dict[str, Any] = {
+            'type': src['type'],
+            'url': url,
+            'estimated_size_mb': size_mb,
+        }
+        if src.get('post_install_profile'):
+            clean_src['post_install_profile'] = _check_safe_token(
+                src['post_install_profile'], _ID_RE, 'pdk.source.post_install_profile',
+            )
+        if 'helper_archives' in src:
+            clean_src['helper_archives'] = _check_archive_list(src['helper_archives'], 'pdk.source.helper_archives')
+        if src['type'] == 'volare_tar_zst':
+            raw_pinned = src.get('pinned_revisions')
+            _require(isinstance(raw_pinned, dict) and len(raw_pinned) >= 1,
+                     'volare_tar_zst pdk recipe must define pinned_revisions')
+            clean_pinned: dict[str, list[dict[str, str]]] = {}
+            for rev, assets in raw_pinned.items():
+                _require(isinstance(rev, str) and bool(_COMMIT_RE.fullmatch(rev)),
+                         f'invalid pinned revision in pdk recipe: {rev!r}')
+                clean_pinned[rev] = _check_archive_list(assets, f'pdk.source.pinned_revisions[{rev}]', require_url=False)
+            clean_src['pinned_revisions'] = clean_pinned
+
         root_tpl = doc.get('install_root_template')
         _require(isinstance(root_tpl, str) and root_tpl.startswith('/opt/prism-pdk/') and '..' not in root_tpl,
                  'pdk recipe install_root_template must start with /opt/prism-pdk/')
         spiceinit = doc.get('spiceinit_lines', [])
-        _require(isinstance(spiceinit, list) and all(isinstance(ln, str) and len(ln) <= 256 for ln in spiceinit),
+        _require(isinstance(spiceinit, list) and all(isinstance(ln, str) and len(ln) <= 320 for ln in spiceinit),
                  'pdk recipe spiceinit_lines must be a list of strings')
+        raw_id_vars = doc.get('id_vars') or {}
+        _require(isinstance(raw_id_vars, dict), 'pdk recipe id_vars must be an object')
+        clean_id_vars: dict[str, dict[str, str]] = {}
+        for k, vmap in raw_id_vars.items():
+            _require(isinstance(k, str) and isinstance(vmap, dict), 'pdk recipe id_vars entries must be objects')
+            clean_id_vars[k] = {
+                _check_safe_token(vk, _PY_MOD_RE, 'id_vars.key'): _check_safe_token(vv, _PDK_ID_RE, 'id_vars.val')
+                for vk, vv in vmap.items()
+            }
+        req_files = doc.get('required_files') or []
+        _require(isinstance(req_files, list) and all(isinstance(x, str) and len(x) <= 200 and '..' not in x for x in req_files),
+                 'pdk recipe required_files must be a list of relative patterns')
         return {
             'schema': RECIPE_SCHEMA,
             'kind': 'pdk',
@@ -270,10 +349,13 @@ def validate_recipe(doc: Any) -> dict[str, Any]:
             'license': lic,
             'description': str(doc.get('description') or '')[:240],
             'supported_ids': clean_sids,
-            'source': {'type': 'git', 'url': url, 'estimated_size_mb': size_mb},
+            'id_vars': clean_id_vars,
+            'source': clean_src,
+            'build_deps_apt': _check_apt_list(doc.get('build_deps_apt'), 'pdk.build_deps_apt'),
             'install_root_template': root_tpl,
             'env_vars': dict(doc.get('env_vars') or {}),
             'spiceinit_lines': list(spiceinit),
+            'required_files': list(req_files),
             'smoke_checks': dict(doc.get('smoke_checks') or {}),
         }
 
@@ -292,6 +374,9 @@ def validate_recipe(doc: Any) -> dict[str, Any]:
         if py_mod is not None:
             _require(isinstance(py_mod, str) and bool(_PY_MOD_RE.fullmatch(py_mod)),
                      'tool recipe python_module_name must be a valid Python module name')
+        py_subdirs = [_check_rel_path(s, 'tool.python_module_subdirs') for s in (doc.get('python_module_subdirs') or [])]
+        lib_subdirs = [_check_rel_path(s, 'tool.lib_subdirs') for s in (doc.get('lib_subdirs') or [])]
+        launchers = [_check_rel_path(s, 'tool.launcher_candidates') for s in (doc.get('launcher_candidates') or [])]
         releases = doc.get('releases')
         _require(isinstance(releases, list) and len(releases) >= 1, 'tool recipe must define at least one release')
         clean_rels: list[dict[str, Any]] = []
@@ -311,7 +396,7 @@ def validate_recipe(doc: Any) -> dict[str, Any]:
                      f'releases[{idx}].sha256 must be 64-hex SHA-256')
             r_mb = rel.get('estimated_size_mb', 0)
             _require(type(r_mb) is int and 0 <= r_mb <= 100000, f'releases[{idx}].estimated_size_mb invalid')
-            entry = {
+            entry: dict[str, Any] = {
                 'version': r_ver,
                 'source_type': stype,
                 'url': r_url,
@@ -319,6 +404,8 @@ def validate_recipe(doc: Any) -> dict[str, Any]:
                 'estimated_size_mb': r_mb,
                 'build_profile': str(rel.get('build_profile') or stype)[:48],
             }
+            if 'extra_archives' in rel:
+                entry['extra_archives'] = _check_archive_list(rel['extra_archives'], f'releases[{idx}].extra_archives')
             if 'apt_package' in rel and isinstance(rel['apt_package'], str):
                 entry['apt_package'] = _check_safe_token(rel['apt_package'], _ID_RE, f'releases[{idx}].apt_package')
             clean_rels.append(entry)
@@ -332,8 +419,12 @@ def validate_recipe(doc: Any) -> dict[str, Any]:
             'version_args': list(v_args),
             'version_regex': v_re,
             'python_module_name': py_mod,
+            'python_module_subdirs': py_subdirs,
+            'lib_subdirs': lib_subdirs,
+            'launcher_candidates': launchers,
             'install_root_template': root_tpl,
             'bin_subdir': str(doc.get('bin_subdir') or 'bin')[:32],
+            'build_deps_apt': _check_apt_list(doc.get('build_deps_apt'), 'tool.build_deps_apt'),
             'releases': clean_rels,
             'smoke_args': list(doc.get('smoke_args') or []),
         }
@@ -392,16 +483,41 @@ def compile_toolchain_lock(
         pdk_id=pdk_decl['id'],
         revision=pdk_decl['revision'],
     )
-    lock_pdk = {
+    pdk_src = pdk_rec['source']
+    pdk_src_type = pdk_src['type']
+    pdk_url = pdk_src['url'].format(pdk_id=pdk_decl['id'], revision=pdk_decl['revision'])
+    lock_pdk: dict[str, Any] = {
         'id': pdk_decl['id'],
         'recipe': pdk_decl['recipe'],
         'revision': pdk_decl['revision'],
-        'source_type': 'git',
-        'url': pdk_rec['source']['url'],
-        'estimated_size_mb': pdk_rec['source']['estimated_size_mb'],
+        'source_type': pdk_src_type,
+        'url': pdk_url,
+        'estimated_size_mb': pdk_src['estimated_size_mb'],
         'license': pdk_rec['license'],
         'target_dir': pdk_target,
+        'build_deps_apt': list(pdk_rec.get('build_deps_apt') or []),
     }
+    if pdk_src.get('post_install_profile'):
+        lock_pdk['post_install_profile'] = pdk_src['post_install_profile']
+    if pdk_src.get('helper_archives'):
+        lock_pdk['helper_archives'] = list(pdk_src['helper_archives'])
+    if pdk_src_type == 'volare_tar_zst':
+        pinned = pdk_src.get('pinned_revisions') or {}
+        rev_assets = pinned.get(pdk_decl['revision'])
+        if not rev_assets:
+            avail = ', '.join(sorted(pinned.keys()))
+            raise ValueError(
+                f'PDK recipe {pdk_decl["recipe"]} has no pinned prebuilt archive hashes for revision '
+                f'{pdk_decl["revision"]} (pinned: {avail})'
+            )
+        lock_pdk['assets'] = [
+            {
+                'name': a['name'],
+                'url': f'{pdk_url.rstrip("/")}/{a["name"]}',
+                'sha256': a['sha256'],
+            }
+            for a in rev_assets
+        ]
 
     def _resolve_tools(entries: list[dict[str, Any]], *, optional: bool) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -412,7 +528,7 @@ def compile_toolchain_lock(
             assert rec is not None
             rel = _select_tool_release(rec, entry['version'])
             target_dir = rec['install_root_template'].format(id=entry['id'], version=rel['version'])
-            out.append({
+            row: dict[str, Any] = {
                 'id': entry['id'],
                 'required_spec': entry['version'],
                 'version': rel['version'],
@@ -429,7 +545,12 @@ def compile_toolchain_lock(
                 'estimated_size_mb': rel['estimated_size_mb'],
                 'license': rec['license'],
                 'target_dir': target_dir,
-            })
+                'build_deps_apt': list(rec.get('build_deps_apt') or []),
+                'smoke_args': list(rec.get('smoke_args') or []),
+            }
+            if rel.get('extra_archives'):
+                row['extra_archives'] = list(rel['extra_archives'])
+            out.append(row)
         return out
 
     lock_tools = _resolve_tools(decl['tools'], optional=False)

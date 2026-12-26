@@ -161,6 +161,36 @@ def resolve_reserve_policy(
     return policy
 
 
+_BILLING_MODES = ('metered', 'subscription', 'included')
+
+
+def _is_placeholder_text(value: object) -> bool:
+    if value is None or not isinstance(value, str):
+        return True
+    s = value.strip()
+    return (
+        not s
+        or s.startswith('<')
+        or s.endswith('>')
+        or 'REPLACE_WITH' in s.upper()
+        or s.upper() in ('TBD', 'TODO', 'UNFILLED', 'NONE')
+    )
+
+
+def _spend_cap_satisfied(spend_cap: dict[str, Any]) -> bool:
+    """Distinguish flat-rate/subscription ($0 extra API spend) from metered API budgets (PHY-004)."""
+    usd = spend_cap.get('hard_cap_usd_cents')
+    cpu = spend_cap.get('max_cpu_minutes')
+    if type(usd) is not int or type(cpu) is not int or cpu <= 0 or usd < 0:
+        return False
+    mode = spend_cap.get('billing_mode', 'metered')
+    if mode not in _BILLING_MODES:
+        return False
+    if mode in ('subscription', 'included'):
+        return True
+    return usd > 0
+
+
 def _clean_line(val: object, label: str, max_len: int = 240) -> str:
     s = ' '.join(str(val or '').split())
     if not s:
@@ -248,7 +278,9 @@ def validate_intent_spec(intent_spec: dict[str, Any]) -> str:
 
     _clean_line(intent_spec['project'], 'intent_spec.project', 120)
     _safe_int(intent_spec['epoch'], 'intent_spec.epoch', 1, 10_000)
-    _clean_line(intent_spec['process_pdk'], 'intent_spec.process_pdk', 160)
+    pdk_val = _clean_line(intent_spec['process_pdk'], 'intent_spec.process_pdk', 160)
+    if _is_placeholder_text(pdk_val):
+        raise ValueError('intent_spec.process_pdk cannot be an unfilled template placeholder')
     _clean_line(intent_spec['summary'], 'intent_spec.summary', 300)
 
     dims = intent_spec['dimensions']
@@ -310,9 +342,14 @@ def validate_intent_spec(intent_spec: dict[str, Any]) -> str:
         _string_list(th[k], f'tradeoff_hierarchy.{k}', allow_empty=True, max_items=24)
 
     sc = intent_spec['spend_cap']
-    fields(sc, {'hard_cap_usd_cents', 'max_cpu_minutes'}, 'intent_spec.spend_cap')
+    sc_allowed = {'hard_cap_usd_cents', 'max_cpu_minutes'}
+    if isinstance(sc, dict) and 'billing_mode' in sc:
+        sc_allowed.add('billing_mode')
+    fields(sc, sc_allowed, 'intent_spec.spend_cap')
     _safe_int(sc['hard_cap_usd_cents'], 'spend_cap.hard_cap_usd_cents', 0, 100_000_000)
     _safe_int(sc['max_cpu_minutes'], 'spend_cap.max_cpu_minutes', 0, 1_000_000)
+    if 'billing_mode' in sc and sc['billing_mode'] not in _BILLING_MODES:
+        raise ValueError(f'spend_cap.billing_mode must be one of {", ".join(_BILLING_MODES)}')
 
     if 'exclusions' in intent_spec:
         if not isinstance(intent_spec['exclusions'], list):
@@ -360,7 +397,7 @@ def evaluate_interview_ambiguity(
     if not intent_spec['tradeoff_hierarchy']['non_negotiable']:
         missing_requirements.append('tradeoff_non_negotiable_required')
     sc = intent_spec['spend_cap']
-    if sc['hard_cap_usd_cents'] <= 0 or sc['max_cpu_minutes'] <= 0:
+    if not _spend_cap_satisfied(sc):
         missing_requirements.append('positive_spend_cap_required')
 
     structural_penalties: dict[str, str] = {}
@@ -372,9 +409,9 @@ def evaluate_interview_ambiguity(
         structural_penalties['tradeoff_hierarchy'] = (
             '最優先で死守する制約（面積・電力・安定性など）の優先順位を指定してください。'
         )
-    if sc['hard_cap_usd_cents'] <= 0 or sc['max_cpu_minutes'] <= 0:
+    if not _spend_cap_satisfied(sc):
         structural_penalties['resource_abort_policy'] = (
-            '自律探索に投入を許可する最大予算上限（LLM USD / 計算時間）を指定してください。'
+            '自律探索に投入を許可する最大予算上限（従量課金は正の hard_cap_usd_cents、定額契約で追加課金 $0 の場合は billing_mode: "subscription" と正の max_cpu_minutes）を指定してください。'
         )
 
     weighted_sum = 0
@@ -486,7 +523,7 @@ def check_planning_essentials(
     if isinstance(contract, dict):
         for k in ('process_pdk', 'pdk', 'process', 'technology'):
             v = contract.get(k)
-            if isinstance(v, str) and v.strip():
+            if isinstance(v, str) and not _is_placeholder_text(v):
                 pdk = v.strip()[:160]
                 break
     if not pdk and isinstance(floorplan_text, str):
@@ -494,14 +531,14 @@ def check_planning_essentials(
             low = line.strip().lower()
             if low.startswith(('pdk:', 'process:', 'process_pdk:', 'technology:', 'shuttle:')):
                 val = line.split(':', 1)[1].strip().strip('"\'')
-                if val:
+                if not _is_placeholder_text(val):
                     pdk = val[:160]
                     break
     if not pdk:
         missing.append({
             'field': 'pdk',
             'label': '対象 PDK / プロセス',
-            'next_action': 'governance/contract.json に "process_pdk"（または governance/floorplan.yaml に pdk:）を記入してください',
+            'next_action': 'governance/contract.json の "pdk"（未記入ひな形不可）と governance/toolchain.json を記入してください',
         })
 
     has_tile = False
@@ -532,13 +569,11 @@ def check_planning_essentials(
         })
 
     cb = plan.get('compute_budget') if isinstance(plan, dict) else None
-    usd = cb.get('hard_cap_usd_cents') if isinstance(cb, dict) else None
-    cpu = cb.get('max_cpu_minutes') if isinstance(cb, dict) else None
-    if not (type(usd) is int and usd > 0 and type(cpu) is int and cpu > 0):
+    if not (isinstance(cb, dict) and _spend_cap_satisfied(cb)):
         missing.append({
             'field': 'spend_cap',
             'label': '支出・計算資源の上限',
-            'next_action': 'governance/plan.json の compute_budget に正の hard_cap_usd_cents と max_cpu_minutes を記入してください',
+            'next_action': 'governance/plan.json の compute_budget に正の hard_cap_usd_cents（定額契約で $0 の場合は billing_mode: "subscription"）と正の max_cpu_minutes を記入してください',
         })
 
     out = {'ok': len(missing) == 0, 'pdk': pdk, 'missing': missing}
@@ -641,6 +676,7 @@ def synthesize_skipped_intent(
         'spend_cap': {
             'hard_cap_usd_cents': int(cb['hard_cap_usd_cents']),
             'max_cpu_minutes': int(cb['max_cpu_minutes']),
+            **({'billing_mode': str(cb['billing_mode'])} if 'billing_mode' in cb else {}),
         },
     }
     validate_intent_spec(doc)

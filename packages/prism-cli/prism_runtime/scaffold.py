@@ -271,12 +271,29 @@ def chip_inputs():
         '    print(json.dumps({"schema": "prism.feasibility-study/v1", "recipe": "chip-feasibility/v1", "verdict": "FEASIBLE" if ok else "INFEASIBLE", "selected_option_id": "OPT_SPLIT" if ok else "", "options_evaluated": [{"option_id": "OPT_MONO", "title": "Monolithic Single-Work Block", "status": "RULED_OUT", "dag_wave_summary": "1 monolithic Work (no parallel waves)", "key_metrics": f"Area={est_area + 6000}/60000 um2, Re-verify=100%", "verdict_reason": "No analog/digital Early Cutoff isolation"}, {"option_id": "OPT_SPLIT", "title": "Split Analog + Digital", "status": "SELECTED" if ok else "RULED_OUT", "dag_wave_summary": "Wave 1 [W_analog, W_digital] -> I_top", "key_metrics": f"Area={est_area}/60000 um2, Idd={est_idd}/80 uA", "verdict_reason": "Meets physical reserve"}], "analytical_bounds": [{"id": "FB-AREA", "block": "Top", "parameter": "Area", "direction": "max", "hard_limit_scaled": 60000, "predicted_worst_scaled": est_area, "scale": 1, "hard_limit_text": "60000", "predicted_worst_text": str(est_area), "unit": "um2", "worst_condition": "floorplan", "margin_ppm": ((60000 - est_area) * 1000000) // 60000, "margin_text": f"{60000 - est_area:+d} um2", "passed": est_area <= 60000}], "pdk_probes": [{"probe_id": "PROBE_MIN", "tool": "chip-template", "corners": ["tt", "ss", "ff"], "passed": ok, "summary": f"headroom={headroom} uV", "raw_sha256": raw_sha}], "budget_envelope": {"area_um2": {"total_cap": 60000, "estimated_used": est_area, "reserve_amount": max(0, 60000 - est_area), "reserve_permille": ((60000 - est_area) * 1000) // 60000, "unit": "um2"}, "idd_ua": {"total_cap": 80, "estimated_used": est_idd, "reserve_amount": max(0, 80 - est_idd), "reserve_permille": ((80 - est_idd) * 1000) // 80, "unit": "uA"}}, "bottlenecks": ["Verify PDK models before HG1 freeze"], "raw_sha256": raw_sha}, sort_keys=True))\n\n'
         'if __name__ == "__main__":\n    main()\n'
     ).encode('utf-8')
+    toolchain = {
+        'schema': 'prism.toolchain/v1',
+        'pdk': {
+            'id': 'REPLACE_WITH_TARGET_PDK',
+            'recipe': 'REPLACE_WITH_PDK_RECIPE',
+            'revision': 'REPLACE_WITH_40_HEX_PDK_COMMIT',
+        },
+        'tools': [
+            {'id': 'ngspice', 'version': '>=42'},
+            {'id': 'magic', 'version': '>=8.3.657'},
+            {'id': 'klayout', 'version': '>=0.29.11', 'python_module': True},
+            {'id': 'yosys', 'version': '>=0.33'},
+        ],
+        'optional': [{'id': 'opensta', 'version': '*', 'needed_by': ['W_digital']}],
+        'containers': [],
+    }
     return {
         'governance/dag.yaml': dag.encode('utf-8'),
         'governance/contract.json': canonical(contract) + b'\n',
         'governance/budget.yaml': budget.encode('utf-8'),
         'governance/floorplan.yaml': b'slot: generic_mixed_signal_chip\n',
         'governance/plan.json': canonical(plan) + b'\n',
+        'governance/toolchain.json': canonical(toolchain) + b'\n',
         'verify/run_feasibility.py': feas_py,
         'verify/run_l1.py': l1_py,
         'verify/run_work.py': work_py,

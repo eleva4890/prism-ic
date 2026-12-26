@@ -1,0 +1,25 @@
+{
+  "schema": "prism.toolchain-recipe/v1",
+  "kind": "tool",
+  "id": "openvaf",
+  "license": "GPL-3.0-only",
+  "description": "OpenVAF-Reloaded Verilog-A to OSDI compiler for ngspice compact models",
+  "binary": "openvaf-r",
+  "version_args": ["--version"],
+  "version_regex": "([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)",
+  "install_root_template": "/opt/prism-tools/{id}/{version}",
+  "bin_subdir": "bin",
+  "launcher_candidates": ["bin/openvaf-r", "bin/openvaf"],
+  "smoke_args": ["--version"],
+  "build_deps_apt": [],
+  "releases": [
+    {
+      "version": "24.0.3",
+      "source_type": "archive",
+      "url": "https://github.com/OpenVAF/OpenVAF-Reloaded/releases/download/v24.0.3mob/openvaf-r-v24.0.3mob-linux-x86_64.tar.gz",
+      "sha256": "4567e391cbfb5b133a88106f412cb8c296074ed3d68e9a2e29469e064a91ac8f",
+      "estimated_size_mb": 28,
+      "build_profile": "prebuilt-strip1"
+    }
+  ]
+}

@@ -220,16 +220,34 @@ function buildInterviewDetail(interview: Record<string, JsonValue>, skipped: boo
         independent: rawSb.independent === true,
       }
     : null;
-  const dimsRaw = Array.isArray(interview.dimensions) ? interview.dimensions : [];
   const dimensions: JsonValue[] = [];
-  for (const d of dimsRaw.slice(0, 8)) {
-    if (!record(d) || typeof d.dimension !== 'string') continue;
-    dimensions.push({
-      id: d.dimension.slice(0, 40),
-      label: typeof d.label === 'string' ? d.label.slice(0, 48) : d.dimension.slice(0, 48),
-      clarity_permille: typeof d.clarity_permille === 'number' ? d.clarity_permille : 0,
-      open_questions: typeof d.open_questions_count === 'number' ? d.open_questions_count : 0,
-    });
+  if (record(interview.dimension_scores)) {
+    for (const [dimId, raw] of Object.entries(interview.dimension_scores).slice(0, 8)) {
+      if (!record(raw)) continue;
+      const effPm = typeof raw.effective_clarity_permille === 'number'
+        ? raw.effective_clarity_permille
+        : (typeof raw.clarity_permille === 'number' ? raw.clarity_permille : 0);
+      const openQ = typeof raw.open_question_count === 'number'
+        ? raw.open_question_count
+        : (typeof raw.open_questions_count === 'number' ? raw.open_questions_count : 0);
+      dimensions.push({
+        id: dimId.slice(0, 40),
+        label: typeof raw.label === 'string' ? raw.label.slice(0, 48) : dimId.slice(0, 48),
+        clarity_permille: effPm,
+        open_questions: openQ,
+      });
+    }
+  } else {
+    const dimsRaw = Array.isArray(interview.dimensions) ? interview.dimensions : [];
+    for (const d of dimsRaw.slice(0, 8)) {
+      if (!record(d) || typeof d.dimension !== 'string') continue;
+      dimensions.push({
+        id: d.dimension.slice(0, 40),
+        label: typeof d.label === 'string' ? d.label.slice(0, 48) : d.dimension.slice(0, 48),
+        clarity_permille: typeof d.clarity_permille === 'number' ? d.clarity_permille : 0,
+        open_questions: typeof d.open_questions_count === 'number' ? d.open_questions_count : 0,
+      });
+    }
   }
   const nqRaw = record(interview.next_question) ? interview.next_question : null;
   const nextQuestion = nqRaw && typeof nqRaw.question === 'string'
@@ -451,6 +469,17 @@ function readBoundedUtf8(filePath: string): string | null {
     const buf = readFileSync(filePath);
     if (buf.byteLength > MAX_READ_BYTES) return null;
     return buf.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+async function resolveHeadCommitSha(ctx: Context): Promise<string | null> {
+  try {
+    const res = await ctx.shell('git rev-parse HEAD', { timeoutMs: 15_000 });
+    if (res.exitCode !== 0) return null;
+    const sha = res.stdout.trim();
+    return /^[a-f0-9]{40}$/.test(sha) ? sha : null;
   } catch {
     return null;
   }
@@ -779,7 +808,25 @@ async function runPreHg1Workflow(
         duration_s: params.durationS === undefined ? null : params.durationS,
         node: (params.node ?? (params.hg1 && params.hg1 !== 'plan_incomplete' && params.hg1 !== 'pre_hg1' ? 'hg1' : 'ralplan')).slice(0, 40),
       };
-      trajLog.push(entry);
+      let replacedRunning = false;
+      if (entry.outcome !== 'RUNNING') {
+        for (let idx = trajLog.length - 1; idx >= 0; idx--) {
+          const prev = trajLog[idx];
+          if (
+            record(prev) &&
+            prev.outcome === 'RUNNING' &&
+            prev.role === entry.role &&
+            (prev.node === entry.node || prev.start_s === entry.start_s)
+          ) {
+            trajLog[idx] = entry;
+            replacedRunning = true;
+            break;
+          }
+        }
+      }
+      if (!replacedRunning) {
+        trajLog.push(entry);
+      }
     }
     const ivStage = pipelineStages.find(s => s.id === 'interview');
     const consStage = pipelineStages.find(s => s.id === 'consensus');
@@ -830,6 +877,10 @@ async function runPreHg1Workflow(
       trajectory: trajLog.slice(-24),
     });
   };
+
+  // PHY-006: Resolve real HEAD commit SHA before any early-stop checks (worktree or interview).
+  const initialHeadSha = await resolveHeadCommitSha(ctx);
+  if (initialHeadSha) commitSha = initialHeadSha;
 
   // Clean worktree guard: uncommitted edits would drift from HEAD measured by ralplan-evidence.
   const dirtyFiles = await checkCleanWorktree(ctx);
@@ -891,21 +942,32 @@ async function runPreHg1Workflow(
           next_action: String(m.next_action ?? 'governance/ に必須項目を記入してください').slice(0, 220),
           owner: 'human' as const,
         }))
-      : [{
-          code: 'INTERVIEW_INCOMPLETE',
-          target: record(interview.next_question) && typeof interview.next_question.dimension === 'string'
-            ? interview.next_question.dimension
-            : 'Specification',
-          node: 'interview',
-          actual: typeof interview.weighted_clarity_permille === 'number'
-            ? `明確度 ${(interview.weighted_clarity_permille / 10).toFixed(1)}%`
-            : '曖昧度超過',
-          threshold: '曖昧度 <= 15%',
-          next_action: record(interview.next_question) && typeof interview.next_question.question === 'string'
-            ? interview.next_question.question
-            : '未確定の仕様項目を補完するか、skip_interview: true で再実行してください',
-          owner: 'human' as const,
-        }];
+      : (() => {
+          const clarPmVal = typeof interview.weighted_clarity_permille === 'number'
+            ? interview.weighted_clarity_permille
+            : null;
+          const ambPmVal = typeof interview.ambiguity_permille === 'number'
+            ? interview.ambiguity_permille
+            : (clarPmVal !== null ? Math.max(0, 1000 - clarPmVal) : null);
+          const maxAmbPmVal = typeof interview.max_ambiguity_permille === 'number'
+            ? interview.max_ambiguity_permille
+            : 150;
+          return [{
+            code: 'INTERVIEW_INCOMPLETE',
+            target: record(interview.next_question) && typeof interview.next_question.dimension === 'string'
+              ? interview.next_question.dimension
+              : 'Specification',
+            node: 'interview',
+            actual: ambPmVal !== null && clarPmVal !== null
+              ? `曖昧度 ${(ambPmVal / 10).toFixed(1)}%（明確度 ${(clarPmVal / 10).toFixed(1)}%）`
+              : '曖昧度超過',
+            threshold: `曖昧度 <= ${(maxAmbPmVal / 10).toFixed(1)}%`,
+            next_action: record(interview.next_question) && typeof interview.next_question.question === 'string'
+              ? interview.next_question.question
+              : '未確定の仕様項目を補完するか、skip_interview: true で再実行してください',
+            owner: 'human' as const,
+          }];
+        })();
     const statusCode = interviewSkipped ? 'INTERVIEW_ESSENTIALS_MISSING' : 'INTERVIEW_INCOMPLETE';
     const summaryText = formatBlockedSummary(
       interviewSkipped

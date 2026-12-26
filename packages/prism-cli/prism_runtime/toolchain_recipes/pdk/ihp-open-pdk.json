@@ -1,0 +1,94 @@
+{
+  "schema": "prism.toolchain-recipe/v1",
+  "kind": "pdk",
+  "id": "ihp-open-pdk",
+  "license": "Apache-2.0",
+  "description": "IHP Open PDK (SG13G2 and SG13CMOS5L) pinned by Git commit SHA with OpenVAF OSDI compilation",
+  "supported_ids": [
+    "ihp-sg13cmos5l",
+    "ihp-sg13g2"
+  ],
+  "id_vars": {
+    "ihp-sg13cmos5l": {
+      "pdk_subdir": "ihp-sg13cmos5l",
+      "stdcell_lib": "sg13cmos5l_stdcell",
+      "io_lib": "sg13cmos5l_io"
+    },
+    "ihp-sg13g2": {
+      "pdk_subdir": "ihp-sg13g2",
+      "stdcell_lib": "sg13g2_stdcell",
+      "io_lib": "sg13g2_io"
+    }
+  },
+  "source": {
+    "type": "git",
+    "url": "https://github.com/IHP-GmbH/IHP-Open-PDK.git",
+    "estimated_size_mb": 420,
+    "post_install_profile": "ihp-osdi-compile",
+    "helper_archives": [
+      {
+        "name": "openvaf-r-v24.0.3mob-linux-x86_64.tar.gz",
+        "url": "https://github.com/OpenVAF/OpenVAF-Reloaded/releases/download/v24.0.3mob/openvaf-r-v24.0.3mob-linux-x86_64.tar.gz",
+        "sha256": "4567e391cbfb5b133a88106f412cb8c296074ed3d68e9a2e29469e064a91ac8f"
+      }
+    ]
+  },
+  "build_deps_apt": [
+    "git"
+  ],
+  "install_root_template": "/opt/prism-pdk/{pdk_id}/{revision}",
+  "env_vars": {
+    "PDK_ROOT": "{pdk_root}",
+    "PDK": "{pdk_id}"
+  },
+  "spiceinit_lines": [
+    "setcs sourcepath = ( $sourcepath {pdk_root}/{pdk_subdir}/libs.tech/ngspice/models {pdk_root}/{pdk_subdir}/libs.ref/{stdcell_lib}/spice {pdk_root}/{pdk_subdir}/libs.ref/{io_lib}/spice )",
+    "set ngbehavior=hsa",
+    "set ng_nomodcheck",
+    "set num_threads=1",
+    "osdi '{pdk_root}/{pdk_subdir}/libs.tech/ngspice/osdi/psp103.osdi'",
+    "osdi '{pdk_root}/{pdk_subdir}/libs.tech/ngspice/osdi/psp103_nqs.osdi'",
+    "osdi '{pdk_root}/{pdk_subdir}/libs.tech/ngspice/osdi/r3_cmc.osdi'",
+    "osdi '{pdk_root}/{pdk_subdir}/libs.tech/ngspice/osdi/mosvar.osdi'",
+    "osdi '{pdk_root}/{pdk_subdir}/libs.tech/ngspice/osdi/cap_cmomi.osdi'",
+    "osdi '{pdk_root}/{pdk_subdir}/libs.tech/ngspice/osdi/cap_cmomf.osdi'"
+  ],
+  "required_files": [
+    "{pdk_subdir}/libs.tech/ngspice/models/cornerMOSlv.lib",
+    "{pdk_subdir}/libs.tech/ngspice/osdi/psp103.osdi"
+  ],
+  "smoke_checks": {
+    "ngspice": {
+      "description": "Load one PDK LV NMOS transistor model with OSDI and confirm non-zero drain current",
+      "required_files": [
+        "{pdk_subdir}/libs.tech/ngspice/models/cornerMOSlv.lib",
+        "{pdk_subdir}/libs.tech/ngspice/osdi/psp103.osdi"
+      ],
+      "spice_deck_template": "* PRISM PDK ngspice smoke\n.lib '{pdk_root}/{pdk_subdir}/libs.tech/ngspice/models/cornerMOSlv.lib' mos_tt\nVdd d 0 1.2\nVg g 0 1.2\nX1 d g 0 0 sg13_lv_nmos w=1u l=0.13u ng=1\n.op\n.control\nrun\nlet id_abs = abs(i(Vdd))\nprint id_abs\nquit\n.endc\n.end\n",
+      "expect_regex": "id_abs\\s*=\\s*([0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)",
+      "expect_nonzero_group": 1
+    },
+    "klayout": {
+      "description": "Locate KLayout DRC deck and confirm batch launch",
+      "required_files": [
+        "{pdk_subdir}/libs.tech/klayout/tech/**/*.lydrc"
+      ],
+      "command_args_template": ["-b", "-v"]
+    },
+    "magic": {
+      "description": "Locate Magic tech file and confirm batch load",
+      "required_files": [
+        "{pdk_subdir}/libs.tech/magic/*.tech"
+      ],
+      "command_args_template": ["-dnull", "-noconsole", "-T", "{first_match}"],
+      "stdin_text": "quit -noprompt\n"
+    },
+    "yosys": {
+      "description": "Read one PDK standard-cell liberty file cleanly",
+      "required_files": [
+        "{pdk_subdir}/libs.ref/{stdcell_lib}/lib/*.lib"
+      ],
+      "command_args_template": ["-q", "-p", "read_liberty -lib {first_match}"]
+    }
+  }
+}

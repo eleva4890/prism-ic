@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, chmodSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -158,6 +158,9 @@ function makeCtx({
     },
     async shell(cmd, opts) {
       calls.push({ kind: 'shell', cmd, env: opts?.env });
+      if (cmd.includes('git rev-parse HEAD')) {
+        return { exitCode: 0, stdout: 'e'.repeat(40) + '\n', stderr: '' };
+      }
       if (cmd.includes('git status --porcelain')) {
         return { exitCode: 0, stdout: dirtyOutput, stderr: '' };
       }
@@ -177,7 +180,17 @@ function makeCtx({
             project: 'Test Chip',
             epoch: 1,
             ready_for_ralplan: interviewReady,
-            ambiguity_permille: interviewReady ? 100 : 400,
+            weighted_clarity_permille: interviewReady ? 900 : 623,
+            ambiguity_permille: interviewReady ? 100 : 377,
+            max_ambiguity_permille: 150,
+            dimension_scores: {
+              process_shuttle_boundary: { label: 'PDK / 枠', effective_clarity_permille: interviewReady ? 900 : 600, open_question_count: interviewReady ? 0 : 1 },
+              power_clock_interface: { label: '電源・I/F', effective_clarity_permille: interviewReady ? 900 : 620, open_question_count: 0 },
+              hard_must_vs_target_specs: { label: '必須仕様', effective_clarity_permille: interviewReady ? 900 : 630, open_question_count: 0 },
+              pvt_mc_verification_scope: { label: 'PVT/MC', effective_clarity_permille: interviewReady ? 900 : 640, open_question_count: 0 },
+              tradeoff_hierarchy: { label: 'トレードオフ', effective_clarity_permille: interviewReady ? 900 : 620, open_question_count: 0 },
+              resource_abort_policy: { label: '予算・停止条件', effective_clarity_permille: interviewReady ? 900 : 630, open_question_count: 0 },
+            },
           }),
           stderr: '',
         };
@@ -497,6 +510,27 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
         mkdirSync(join(full, '..'), { recursive: true });
         writeFileSync(full, content);
       };
+      const skyRev = '0fe599b2afb6708d281543108caf8310912f54af';
+      const stubToolsBase = join(baseTmp, 'tools');
+      const stubPdkBase = join(baseTmp, 'pdk');
+      const stubPdkDir = join(stubPdkBase, 'sky130A', skyRev);
+      for (const sub of ['libs.tech/ngspice', 'libs.tech/magic', 'libs.tech/klayout', 'libs.ref/sky130_fd_sc_hd/lib']) {
+        mkdirSync(join(stubPdkDir, sub), { recursive: true });
+      }
+      writeFileSync(join(stubPdkDir, '.prism-pdk-revision'), skyRev + '\n');
+      for (const rel of [
+        'libs.tech/ngspice/sky130.lib.spice',
+        'libs.tech/magic/sky130A.tech',
+        'libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib',
+      ]) {
+        writeFileSync(join(stubPdkDir, rel), `* stub ${rel}\n`);
+      }
+      const ngDir = join(stubToolsBase, 'ngspice/42/bin');
+      mkdirSync(ngDir, { recursive: true });
+      const ngExe = join(ngDir, 'ngspice');
+      writeFileSync(ngExe, '#!/usr/bin/env bash\nif [[ "$*" == *"--version"* ]]; then echo "ngspice-42"; exit 0; fi\necho "id_abs = 1.250000e-04"\nexit 0\n');
+      chmodSync(ngExe, 0o755);
+
       write('prism.json', JSON.stringify({
         schema: 'prism.project/v1',
         mode: 'chip',
@@ -507,7 +541,12 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
           'prism-reviewer': 'openai-codex/gpt-6.3-astra:high',
         },
       }, null, 2) + '\n');
-      write('governance/contract.json', JSON.stringify({ chip_name: 'PreDesign BLE Test', epoch: 1 }, null, 2) + '\n');
+      write('governance/contract.json', JSON.stringify({ chip_name: 'PreDesign BLE Test', pdk: 'sky130A', epoch: 1 }, null, 2) + '\n');
+      write('governance/toolchain.json', JSON.stringify({
+        schema: 'prism.toolchain/v1',
+        pdk: { id: 'sky130A', recipe: 'sky130a', revision: skyRev },
+        tools: [{ id: 'ngspice', version: '==42' }],
+      }, null, 2) + '\n');
       write('governance/floorplan.yaml', 'tile_um: [200, 200]\n');
       write('governance/dag.yaml', [
         'schema: prism.dag/v1',
@@ -666,7 +705,7 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
         schema: 'prism.intent-spec/v1',
         project: 'PreDesign BLE Test',
         epoch: 1,
-        process_pdk: 'IHP SG13G2',
+        process_pdk: 'sky130A',
         summary: 'Pre-design chip with frozen positive/negative oracle controls.',
         dimensions: {
           process_shuttle_boundary: { clarity_permille: 950, summary: 'IHP SG13G2 2x2 shuttle tile', open_questions: [] },
@@ -707,7 +746,12 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
         async shell(cmd, opts) {
           const res = spawnSync('/bin/bash', ['-c', cmd], {
             cwd: repoDir,
-            env: { ...process.env, ...(opts?.env ?? {}) },
+            env: {
+              ...process.env,
+              PRISM_TOOLS_BASE: stubToolsBase,
+              PRISM_PDK_BASE: stubPdkBase,
+              ...(opts?.env ?? {}),
+            },
             encoding: 'utf8',
             timeout: opts?.timeoutMs ?? 60_000,
           });
@@ -761,7 +805,14 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
 
       // Post-HG1 Atomic Gate still strictly FAILS unimplemented Works!
       const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
-      const postRes = spawnSync(realCli, ['oracle-work', '--root', repoDir, '--frozen', headSha, '--work', 'W_analog', '--dry-run-unfrozen', '--json'], { encoding: 'utf8' });
+      const postRes = spawnSync(
+        realCli,
+        ['oracle-work', '--root', repoDir, '--frozen', headSha, '--work', 'W_analog', '--dry-run-unfrozen', '--json'],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, PRISM_TOOLS_BASE: stubToolsBase, PRISM_PDK_BASE: stubPdkBase },
+        },
+      );
       assert.equal(postRes.status, 1);
       assert.equal(JSON.parse(postRes.stdout).gate.result, 'Fail');
 
@@ -790,4 +841,43 @@ test('V-11 & D-03: prismPreHg1Ralplan supports optional interview (skip_intervie
     assert.match(String(report.summary_text), /詳しく見る： \/prism-dashboard/);
     const ivCall = calls.find(c => c.kind === 'shell' && c.cmd.includes('interview-check'));
     assert.ok(ivCall && ivCall.cmd.includes('--skip-interview'));
+  }));
+
+test('H-10, H-12a, PHY-005, PHY-006: interview stop uses real HEAD SHA, compares ambiguity vs limit, renders 6 dims, and closes RUNNING rows', () =>
+  makeEnv(async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'prism-phy-ts-'));
+    const savedState = process.env.PRISM_STATE_DIR;
+    process.env.PRISM_STATE_DIR = join(tmp, 'state');
+    const intentFile = join(tmp, 'intent.json');
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Test Chip' }));
+    try {
+      // 1. Interview incomplete -> real HEAD SHA (not 0000...), ambiguity comparison, 6 dimensions
+      const { ctx: stopCtx } = makeCtx({ interviewReady: false });
+      const stopRes = await prismPreHg1Ralplan.run({ intent_path: intentFile }, stopCtx);
+      assert.equal(stopRes.report.status, 'INTERVIEW_INCOMPLETE');
+      const blk = stopRes.report.blocked_reasons[0];
+      assert.match(String(blk.actual), /曖昧度 37\.7%.*明確度 62\.3%/);
+      assert.match(String(blk.threshold), /曖昧度 <= 15\.0%/);
+
+      // Verify progress.json written to PRISM_STATE_DIR
+      const { readdirSync } = await import('node:fs');
+      const chipsDir = join(tmp, 'state', 'chips');
+      const slug = readdirSync(chipsDir)[0];
+      const progStop = JSON.parse(readFileSync(join(chipsDir, slug, 'progress.json'), 'utf8'));
+      assert.equal(progStop.commit_sha, 'e'.repeat(40));
+      assert.equal(progStop.interview_detail.dimensions.length, 6);
+
+      // 2. Successful full run -> zero leftover RUNNING rows in trajectory (H-12a)
+      const { ctx: okCtx } = makeCtx({ interviewReady: true });
+      const okRes = await prismPreHg1Ralplan.run({ intent_path: intentFile }, okCtx);
+      assert.equal(okRes.report.status, 'READY_FOR_HG1_DOSSIER');
+      const progOk = JSON.parse(readFileSync(join(chipsDir, slug, 'progress.json'), 'utf8'));
+      assert.ok(Array.isArray(progOk.trajectory) && progOk.trajectory.length >= 4);
+      const leftoverRunning = progOk.trajectory.filter(row => row.outcome === 'RUNNING');
+      assert.deepEqual(leftoverRunning, []);
+    } finally {
+      if (savedState === undefined) delete process.env.PRISM_STATE_DIR;
+      else process.env.PRISM_STATE_DIR = savedState;
+      rmSync(tmp, { recursive: true, force: true });
+    }
   }));

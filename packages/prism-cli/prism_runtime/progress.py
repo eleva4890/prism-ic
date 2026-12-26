@@ -220,21 +220,56 @@ def emit_interview_progress(
         'independent': bool(sb.get('independent')),
         'ready_for_ralplan': bool(report.get('ready_for_ralplan')),
     }
-    dims_detail = []
-    for d in (report.get('dimensions') or []):
-        if isinstance(d, dict) and isinstance(d.get('dimension'), str):
-            dims_detail.append({
-                'id': d['dimension'][:40],
-                'label': str(d.get('label') or d['dimension'])[:48],
-                'clarity_permille': int(d.get('clarity_permille') or 0),
-                'open_questions': int(d.get('open_questions_count') or 0),
-            })
+    dims_detail: list[dict[str, Any]] = []
+    raw_dim_scores = report.get('dimension_scores')
+    if isinstance(raw_dim_scores, dict):
+        for dim_key, d in raw_dim_scores.items():
+            if isinstance(dim_key, str) and isinstance(d, dict):
+                dims_detail.append({
+                    'id': dim_key[:40],
+                    'label': str(d.get('label') or dim_key)[:48],
+                    'clarity_permille': int(
+                        d.get('effective_clarity_permille', d.get('clarity_permille', 0)) or 0
+                    ),
+                    'open_questions': int(
+                        d.get('open_question_count', d.get('open_questions_count', 0)) or 0
+                    ),
+                })
+    else:
+        for d in (report.get('dimensions') or []):
+            if isinstance(d, dict) and isinstance(d.get('dimension'), str):
+                dims_detail.append({
+                    'id': d['dimension'][:40],
+                    'label': str(d.get('label') or d['dimension'])[:48],
+                    'clarity_permille': int(d.get('clarity_permille') or 0),
+                    'open_questions': int(d.get('open_questions_count') or 0),
+                })
     raw_nq_full = report.get('next_question')
     nq_detail = (
         {'dimension': str(raw_nq_full.get('dimension') or '')[:48], 'question': str(raw_nq_full.get('question') or '')[:240]}
         if isinstance(raw_nq_full, dict) and isinstance(raw_nq_full.get('question'), str)
         else None
     )
+    missing_ess = [m for m in (report.get('missing_essentials') or []) if isinstance(m, dict)]
+    missing_by_field = {str(m.get('field') or ''): m for m in missing_ess}
+    essential_defs = [
+        ('pdk', 'PDK'),
+        ('floorplan', 'タイル・面積境界'),
+        ('hard_specs', '必須仕様'),
+        ('budget', '支出上限'),
+    ]
+    essentials_detail = [
+        {
+            'field': fld,
+            'label': lbl,
+            'ok': fld not in missing_by_field,
+            'detail': (
+                str(missing_by_field[fld].get('next_action') or '未設定')[:120]
+                if fld in missing_by_field else '確認済'
+            ),
+        }
+        for fld, lbl in essential_defs
+    ] if report.get('interview_skipped') else []
     interview_detail = {
         'skipped': bool(report.get('interview_skipped')),
         'ready_for_ralplan': bool(report.get('ready_for_ralplan')),
@@ -246,29 +281,38 @@ def emit_interview_progress(
         },
         'dimensions': dims_detail,
         'next_question': nq_detail,
-        'essentials': [
-            {'field': 'pdk', 'label': 'PDK', 'ok': True, 'detail': '確認済'},
-            {'field': 'floorplan', 'label': 'タイル・面積境界', 'ok': True, 'detail': '確認済'},
-            {'field': 'hard_specs', 'label': '必須仕様', 'ok': True, 'detail': '確認済'},
-            {'field': 'budget', 'label': '支出上限', 'ok': True, 'detail': '確認済'},
-        ] if report.get('interview_skipped') and report.get('ready_for_ralplan') else [],
+        'essentials': essentials_detail,
     }
     ctx['interview_meta'] = interview_meta
     ctx['interview_detail'] = interview_detail
     basis, charts = _safe_budget_charts(budget_doc, None)
     blocked: list[dict[str, Any]] = []
     if not report.get('ready_for_ralplan'):
-        raw_nq = report.get('next_question')
-        nq = raw_nq if isinstance(raw_nq, dict) else {}
-        blocked.append({
-            'code': 'INTERVIEW_INCOMPLETE',
-            'target': str(nq.get('dimension') or 'Specification')[:48],
-            'node': 'skeleton',
-            'actual': f'明確度 {clarity_pm // 10}.{clarity_pm % 10}%',
-            'threshold': f'>= {(1000 - int(report.get("max_ambiguity_permille", 150))) // 10}%',
-            'next_action': str(nq.get('question') or '未確定の要求仕様を明確化してください')[:200],
-            'owner': 'human',
-        })
+        if report.get('interview_skipped') and missing_ess:
+            for m in missing_ess:
+                blocked.append({
+                    'code': 'INTERVIEW_ESSENTIALS_MISSING',
+                    'target': str(m.get('label') or m.get('field') or 'Specification')[:48],
+                    'node': 'interview',
+                    'actual': '未設定',
+                    'threshold': '計画必須項目',
+                    'next_action': str(m.get('next_action') or 'governance/ に必須項目を記入してください')[:200],
+                    'owner': 'human',
+                })
+        else:
+            raw_nq = report.get('next_question')
+            nq = raw_nq if isinstance(raw_nq, dict) else {}
+            amb_pm = int(report.get('ambiguity_permille', max(0, 1000 - clarity_pm)))
+            max_amb_pm = int(report.get('max_ambiguity_permille', 150))
+            blocked.append({
+                'code': 'INTERVIEW_INCOMPLETE',
+                'target': str(nq.get('dimension') or 'Specification')[:48],
+                'node': 'interview',
+                'actual': f'曖昧度 {amb_pm // 10}.{amb_pm % 10}%（明確度 {clarity_pm // 10}.{clarity_pm % 10}%）',
+                'threshold': f'曖昧度 <= {max_amb_pm // 10}.{max_amb_pm % 10}%',
+                'next_action': str(nq.get('question') or '未確定の要求仕様を明確化してください')[:200],
+                'owner': 'human',
+            })
     eff_works = work_nodes or ['W_core']
     doc: dict[str, Any] = {
         **ctx,
@@ -440,7 +484,16 @@ class ProgressEmitter:
         }
         if start_s is not None:
             item['start_s'] = max(0, int(start_s))
-        self._trajectory.append(item)
+        replaced = False
+        if item['outcome'] != 'RUNNING':
+            for idx in range(len(self._trajectory) - 1, -1, -1):
+                prev = self._trajectory[idx]
+                if prev.get('outcome') == 'RUNNING' and prev.get('node') == item['node']:
+                    self._trajectory[idx] = item
+                    replaced = True
+                    break
+        if not replaced:
+            self._trajectory.append(item)
         if len(self._trajectory) > 24:
             self._trajectory = self._trajectory[-24:]
 

@@ -140,9 +140,10 @@ def export_json_schema(
                     24,
                 ),
                 'spend_cap': _obj({
-                    'hard_cap_usd_cents': _int(1, 100_000_000),
+                    'hard_cap_usd_cents': _int(0, 100_000_000),
                     'max_cpu_minutes': _int(1, 1_000_000),
-                }),
+                    'billing_mode': {'type': 'string', 'enum': ['metered', 'subscription', 'included']},
+                }, required=['hard_cap_usd_cents', 'max_cpu_minutes']),
                 'interview_skipped': {'type': 'boolean'},
                 'scored_by': _obj({
                     'role': _str(1, 48),

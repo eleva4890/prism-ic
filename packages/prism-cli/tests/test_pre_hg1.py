@@ -1424,6 +1424,59 @@ class PreHg1Tests(unittest.TestCase):
                         ralplan_path=rp_path, hg1_manifest_path=bad_hm, intent_path=iv_path,
                     )
 
+    def test_h09_h10_phy004_phy005_phy006_subscription_placeholder_dimensions_ambiguity_and_head_sha(self):
+        from prism_core.pre_hg1 import check_planning_essentials
+        from prism_runtime.progress import emit_interview_progress
+
+        # PHY-004: Subscription billing allows $0 extra spend with positive CPU cap; metered $0 fails closed.
+        iv_sub = _sample_intent()
+        iv_sub['spend_cap'] = {'hard_cap_usd_cents': 0, 'max_cpu_minutes': 120, 'billing_mode': 'subscription'}
+        res_sub = evaluate_interview_ambiguity(iv_sub)
+        self.assertTrue(res_sub['ready_for_ralplan'], res_sub)
+
+        iv_metered = _sample_intent()
+        iv_metered['spend_cap'] = {'hard_cap_usd_cents': 0, 'max_cpu_minutes': 120}
+        res_met = evaluate_interview_ambiguity(iv_metered)
+        self.assertFalse(res_met['ready_for_ralplan'])
+        self.assertIn('positive_spend_cap_required', res_met['missing_requirements'])
+
+        # H-09: Placeholder PDK text fails check_planning_essentials even when non-empty.
+        ess_bad = check_planning_essentials(
+            contract={'pdk': 'REPLACE_WITH_TARGET_PDK', 'must': {'W_a': {'min': 1}}},
+            budget={'total': {'area_um2': 10000}},
+            floorplan_text='tile: 100x100\n',
+            plan={'compute_budget': {'hard_cap_usd_cents': 0, 'max_cpu_minutes': 60, 'billing_mode': 'subscription'}},
+        )
+        self.assertFalse(ess_bad['ok'])
+        self.assertEqual(ess_bad['missing'][0]['field'], 'pdk')
+
+        # H-10 + PHY-005 + PHY-006: emit_interview_progress populates all 6 dimensions from dimension_scores,
+        # compares ambiguity against ambiguity limit, and records real HEAD SHA.
+        iv_low = _sample_intent()
+        for k in DIMENSION_WEIGHTS:
+            iv_low['dimensions'][k]['clarity_permille'] = 623
+        rep_low = evaluate_interview_ambiguity(iv_low)
+        self.assertFalse(rep_low['ready_for_ralplan'])
+        with TemporaryDirectory(prefix='prism-phy-prog-', dir='/tmp') as td:
+            base = Path(td)
+            chip = base / 'chip'
+            head = _init_chip_repo(chip)
+            prog = base / 'progress.json'
+            doc = emit_interview_progress(
+                prog,
+                chip_root=chip,
+                report=rep_low,
+                commit_sha=head,
+                work_nodes=['W_analog', 'W_digital'],
+            )
+            self.assertEqual(doc['commit_sha'], head)
+            self.assertEqual(len(doc['interview_detail']['dimensions']), 6)
+            blk = doc['blocked_reasons'][0]
+            self.assertEqual(blk['code'], 'INTERVIEW_INCOMPLETE')
+            self.assertIn('曖昧度 37.7%', blk['actual'])
+            self.assertIn('明確度 62.3%', blk['actual'])
+            self.assertIn('曖昧度 <= 15.0%', blk['threshold'])
+
 
 if __name__ == '__main__':
     unittest.main()

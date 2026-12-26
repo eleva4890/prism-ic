@@ -5,18 +5,30 @@
   "license": "MIT-like (Magic Open Source License)",
   "description": "VLSI layout editor, DRC, and parasitic extraction tool",
   "binary": "magic",
-  "version_args": ["--version"],
+  "version_args": ["-dnull", "-noconsole", "--version"],
   "version_regex": "([0-9]+\\.[0-9]+\\.[0-9]+)",
   "install_root_template": "/opt/prism-tools/{id}/{version}",
   "bin_subdir": "bin",
+  "launcher_candidates": ["bin/magic", "AppRun", "usr/bin/magic"],
   "smoke_args": ["-dnull", "-noconsole", "--version"],
+  "build_deps_apt": [
+    "build-essential",
+    "m4",
+    "tcsh",
+    "csh",
+    "tcl-dev",
+    "tk-dev",
+    "libcairo2-dev",
+    "libx11-dev",
+    "python3"
+  ],
   "releases": [
     {
       "version": "8.3.684",
       "source_type": "source_tarball",
       "url": "https://github.com/RTimothyEdwards/magic/archive/refs/tags/8.3.684.tar.gz",
-      "sha256": "6e2f90e84d2c7041c0a3a18df2f59d7a8f2f53a4cb396608c2ec8f4405593065",
-      "estimated_size_mb": 6,
+      "sha256": "e20cc61ec6c38a257045fe1dad4f0fc1ed01a4368e6a08393ddc86c9e4397f3a",
+      "estimated_size_mb": 4,
       "build_profile": "autotools-magic"
     }
   ]

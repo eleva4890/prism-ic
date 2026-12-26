@@ -27,6 +27,7 @@ def _toolchain_cmd(args):
         report = plan_toolchain(
             args.root,
             recipes_dir=args.recipes_dir,
+            engine_root=args.engine_root,
             lock_out=args.lock_out,
         )
         payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
@@ -38,6 +39,7 @@ def _toolchain_cmd(args):
     report = check_toolchain(
         args.root,
         recipes_dir=args.recipes_dir,
+        engine_root=args.engine_root,
         run_smoke=not args.no_smoke,
     )
     clean_report = {k: v for k, v in report.items() if k != 'pdk_recipe'}
@@ -150,6 +152,34 @@ def _interview_check(args):
         plan = load_json(root_path / PLAN_PATH) if (root_path / PLAN_PATH).is_file() else None
         ess = check_planning_essentials(contract=contract, budget=budget, floorplan_text=fp_text, plan=plan)
         if not ess['ok']:
+            missing_report = {
+                'schema': 'prism.interview-gate/v1',
+                'project': (
+                    str(contract.get('chip_name') or contract.get('project') or '')[:120]
+                    if isinstance(contract, dict) else ''
+                ) or root_path.name or 'prism-chip',
+                'epoch': plan.get('epoch') if isinstance(plan, dict) and isinstance(plan.get('epoch'), int) else 1,
+                'interview_skipped': True,
+                'ready_for_ralplan': False,
+                'missing_essentials': ess['missing'],
+            }
+            eff_progress = args.progress_out if getattr(args, 'progress_out', None) is not None else (
+                resolve_default_progress_path(root_path)
+            )
+            if eff_progress is not None:
+                try:
+                    rev = git(root_path, 'rev-parse', 'HEAD').decode().strip()
+                    w_nodes = list(((plan or {}).get('dag') or {}).get('work_nodes') or ['W_core'])
+                    emit_interview_progress(
+                        eff_progress,
+                        chip_root=root_path,
+                        report=missing_report,
+                        commit_sha=rev,
+                        work_nodes=w_nodes,
+                        budget_doc=budget,
+                    )
+                except (OSError, ValueError):
+                    pass
             payload = {
                 'schema': 'prism.interview-gate/v1',
                 'interview_skipped': True,
@@ -1221,6 +1251,7 @@ def main(argv=None):
     tc_cmd.add_argument('action', choices=['plan', 'check'], help='plan (emit toolchain.lock.json) or check installed versions')
     tc_cmd.add_argument('--root', type=Path, default=Path.cwd(), help='chip repository root containing governance/toolchain.json')
     tc_cmd.add_argument('--recipes-dir', type=Path, help='optional external directory of trusted recipe JSON files')
+    tc_cmd.add_argument('--engine-root', type=Path, help='pinned PRISM engine root to resolve toolchains/recipes')
     tc_cmd.add_argument('--lock-out', type=Path, help='external output path for toolchain.lock.json (plan only)')
     tc_cmd.add_argument('--no-smoke', action='store_true', help='skip minimal tool/PDK smoke probes (check only)')
     tc_cmd.add_argument('--json', action='store_true')

@@ -36,23 +36,26 @@ Run the exact same 3 steps for any PDK (IHP, SKY130, GF180MCU, etc.):
 # 1. Inspect versions, licenses, sizes, and emit pinned toolchain.lock.json (non-root, read-only)
 prism toolchain plan --root "$CHIP"
 
-# 2. Provision verified archives/PDK into versioned root-owned directories (admin)
-sudo bash tools/worker/provision-toolchain.sh --lock <toolchain.lock.json> --install-boot-mount
+# 2. Provision verified archives/PDK into versioned root-owned directories (admin; pass --install-deps for build deps)
+sudo bash tools/worker/provision-toolchain.sh --lock <toolchain.lock.json> --install-deps --install-boot-mount
 
-# 3. Verify versions, Python modules, and minimal smoke checks as prism-worker
+# 3. Verify versions, Python modules, and minimal functional smoke checks as prism-worker
 prism toolchain check --root "$CHIP"
 ```
 
 - Tools are installed under `/opt/prism-tools/<id>/<version>/` and PDKs under `/opt/prism-pdk/<id>/<revision>/`, so multiple chips using different PDKs or versions coexist without interfering.
-- `provision-toolchain.sh` checks `lock_sha256` and every archive SHA-256 before extraction (never uses `curl | sh`), swaps atomically so failures never corrupt existing installs, and registers `/etc/prism-mounts.conf` remount entries for WSL restarts.
+- Recipes are also bundled in `prism_runtime/toolchain_recipes/` so non-editable installs (`uv sync --no-editable`) resolve recipes automatically (or pass `--engine-root` to pin an external checkout).
+- `provision-toolchain.sh` verifies `lock_sha256` and every archive SHA-256 before extraction (never uses `curl | sh`), builds with final `--prefix` + `DESTDIR` staging for atomic swaps, verifies read-only permissions + functional smoke as `prism-worker`, and registers `/etc/prism-mounts.conf` remount entries for WSL restarts.
+- Bundled tool recipes: `ngspice`, `magic`, `klayout`, `yosys`, `opensta`, `iverilog`, `openvaf`. Bundled PDK recipes: `ihp-open-pdk` (with pinned OpenVAF OSDI compilation) and `sky130a` (pinned Volare prebuilt `.tar.zst` archives).
 - **Offline hosts**: pass `--offline-cache <dir>` containing pre-fetched archives or PDK Git bundles.
 - **Large PnR containers (LibreLane)**: declared via `containers` with an immutable `sha256:` digest and verified in Rootless Docker with `--network=none --read-only`.
 
 ## 3. Oracle Handoff and Provenance
 
-When `governance/toolchain.json` is present:
-- `prism doctor --strict` checks `pdk` and `eda` (showing required vs detected version and the next command).
+In `chip` mode, `governance/toolchain.json` is mandatory:
+- `prism doctor --strict` checks `pdk` and `eda` (failing closed on missing declaration, empty PDK directory, version mismatch, or failed functional smoke).
 - `prism ralplan-evidence` runs `toolchain check` before Feasibility Study and halts with 0 LLM tokens if anything is missing or mismatched.
+- `governance/contract.json` `pdk` accepts both `<pdk_id>` and `<pdk_id>@<revision>` and cross-checks against `toolchain.json`.
 - `_exec_oracle` injects `PRISM_PDK_ROOT`, `PRISM_PDK_ID`, `PRISM_PDK_REVISION`, a clean `PATH` containing only declared tool versions, and auto-generates `.spiceinit` from the PDK recipe inside the oracle's temporary `HOME`. Measurements record `toolchain_provenance` and reject mismatched tool versions.
 
 ## 4. Adding a New PDK or Tool Recipe (1-Page Guide)

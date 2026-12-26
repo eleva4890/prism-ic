@@ -1,0 +1,99 @@
+name: PRISM verify toolchain recipes
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 1'
+permissions:
+  contents: read
+jobs:
+  verify-recipes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Verify bundled recipe parity and upstream URL + SHA-256 integrity
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          import urllib.request
+
+          repo_recipes = Path("toolchains/recipes")
+          pkg_recipes = Path("packages/prism-cli/prism_runtime/toolchain_recipes")
+
+          repo_files = {p.relative_to(repo_recipes).as_posix(): p.read_bytes() for p in sorted(repo_recipes.rglob("*.json"))}
+          pkg_files = {p.relative_to(pkg_recipes).as_posix(): p.read_bytes() for p in sorted(pkg_recipes.rglob("*.json"))}
+          if repo_files != pkg_files:
+              print("ERROR: toolchains/recipes differs from packages/prism-cli/prism_runtime/toolchain_recipes", file=sys.stderr)
+              sys.exit(1)
+
+          urls: list[tuple[str, str, str]] = []
+          git_urls: list[tuple[str, str]] = []
+
+          for rel, raw in sorted(repo_files.items()):
+              doc = json.loads(raw.decode("utf-8"))
+              kind = doc.get("kind")
+              if kind == "tool":
+                  for ver, rinfo in sorted((doc.get("releases") or {}).items()):
+                      urls.append((f"{rel}@{ver}", rinfo["url"], rinfo["sha256"]))
+                      for idx, extra in enumerate(rinfo.get("extra_archives") or ()):
+                          urls.append((f"{rel}@{ver}:extra[{idx}]", extra["url"], extra["sha256"]))
+              elif kind == "pdk":
+                  src = doc.get("source") or {}
+                  if src.get("type") == "git":
+                      git_urls.append((rel, src["url"]))
+                  elif src.get("type") == "volare_tar_zst":
+                      base_url = src["url"].rstrip("/")
+                      for rev, assets in sorted((src.get("pinned_revisions") or {}).items()):
+                          rev_base = base_url.replace("{revision}", rev)
+                          for idx, asset in enumerate(assets or ()):
+                              asset_url = asset.get("url") or f"{rev_base}/{asset['name']}"
+                              urls.append((f"{rel}@{rev[:8]}:asset[{idx}]", asset_url, asset["sha256"]))
+                  for idx, helper in enumerate(src.get("helper_archives") or ()):
+                      urls.append((f"{rel}:helper[{idx}]", helper["url"], helper["sha256"]))
+
+          failures: list[str] = []
+          with tempfile.TemporaryDirectory(prefix="prism-verify-recipes-") as td:
+              for label, url, expected_sha in urls:
+                  print(f"Checking {label}: {url}", flush=True)
+                  dst = Path(td) / "archive.bin"
+                  rc = subprocess.run(
+                      ["curl", "-fsSL", "--retry", "3", "--max-time", "300", "-o", str(dst), url],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if rc.returncode != 0:
+                      failures.append(f"{label}: download failed (rc={rc.returncode}): {rc.stderr.strip()}")
+                      continue
+                  h = hashlib.sha256()
+                  with dst.open("rb") as fh:
+                      for chunk in iter(lambda: fh.read(1 << 20), b""):
+                          h.update(chunk)
+                  actual_sha = h.hexdigest()
+                  if actual_sha != expected_sha:
+                      failures.append(f"{label}: SHA-256 mismatch expected={expected_sha} actual={actual_sha}")
+                  else:
+                      print(f"  OK {actual_sha[:16]}... ({dst.stat().st_size} bytes)", flush=True)
+                  dst.unlink(missing_ok=True)
+
+          for label, gurl in git_urls:
+              print(f"Checking git remote {label}: {gurl}", flush=True)
+              rc = subprocess.run(["git", "ls-remote", "--heads", gurl], capture_output=True, text=True, timeout=60)
+              if rc.returncode != 0 or not rc.stdout.strip():
+                  failures.append(f"{label}: git ls-remote failed ({rc.returncode}): {rc.stderr.strip()}")
+              else:
+                  print("  OK git remote reachable", flush=True)
+
+          if failures:
+              print("\nFAILURES:", file=sys.stderr)
+              for f in failures:
+                  print(f"  - {f}", file=sys.stderr)
+              sys.exit(1)
+          print(f"\nALL {len(urls)} archives and {len(git_urls)} git remotes verified cleanly.")
+          PY
