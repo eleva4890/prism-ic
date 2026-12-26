@@ -21,11 +21,11 @@ from prism_core.canonical import digest
 from prism_core.dag import G1, compile_dag
 from prism_core.plan import validate_plan
 from prism_core.repo_identity import parse_origin_url, validate_repo_name
-from prism_core.tt_evidence import validate_precheck_xml
 from prism_fixtures import commit, git
 from prism_runtime import approval, cli, confirmation, doctor, hg2_chip, oracle_runner
 from prism_runtime import personal, review_sheet, trials, trustful, webauthn
 from prism_runtime.documents import parse_quantities
+from prism_runtime.tt_xml import validate_precheck_xml
 from tests.test_chip_v1_e2e_r16 import _make_full_chip_repo  # Input generator only.
 
 

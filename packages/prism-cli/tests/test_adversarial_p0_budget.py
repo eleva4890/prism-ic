@@ -30,13 +30,14 @@ from prism_core.hg2_dossier import (
     evaluate_compute_budget_compliance,
 )
 from prism_core.plan import PLAN_PATH, validate_plan
-from prism_core.tt_evidence import build_tt_evidence_bundle, validate_precheck_xml
+from prism_core.tt_evidence import build_tt_evidence_bundle
 from prism_core.tt_shuttle import resolve_precheck_revision
 from prism_runtime import cli, hg2_chip, oracle_runner
 from prism_runtime.documents import parse_dag, parse_json, parse_quantities
 from prism_runtime.git_snapshot import Revision
 from prism_runtime.tt_archive import pack
 from prism_runtime.tt_chip import inspect_gds_top_cells
+from prism_runtime.tt_xml import validate_precheck_xml
 
 
 def _git(cwd: Path, *args: str) -> str:

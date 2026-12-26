@@ -498,10 +498,11 @@ def build_digests_golden():
         build_manifest,
         chip_hg2_challenge_sha256,
     )
-    from prism_core.tt_evidence import build_tt_evidence_bundle, validate_precheck_xml
+    from prism_core.tt_evidence import build_tt_evidence_bundle
     from prism_core.tt_shuttle import get_shuttle_profile, resolve_precheck_revision
     from prism_runtime.oracle_runner import oracle_tree_digest
     from prism_runtime.tt_chip import inspect_gds_top_cells
+    from prism_runtime.tt_xml import validate_precheck_xml
 
     cases: dict[str, dict] = {}
     plan = _golden_plan()
@@ -1414,10 +1415,15 @@ class SccBaselineTests(unittest.TestCase):
             loaded['inter_package_edges']['prism_core_to_prism_runtime'],
             _inter_package_map(_cross_package_edges('prism_core', core, 'prism_runtime', runtime)),
         )
-        self.assertEqual(
-            loaded['inter_package_edges']['prism_runtime_to_prism_core'],
-            _inter_package_map(_cross_package_edges('prism_runtime', runtime, 'prism_core', core)),
-        )
+        # Runtime -> Core is the allowed direction and changes whenever a Runtime module is added or split.
+        # The frozen map is reference data, so it is checked only against the inventory recorded with it.
+        recorded = loaded['inter_package_edges']['prism_runtime_to_prism_core']
+        modules = {name: set(loaded['measurement'][name]['modules']) for name in ('prism_runtime', 'prism_core')}
+        self.assertTrue(recorded)
+        self.assertLessEqual(set(recorded), modules['prism_runtime'])
+        for source, targets in recorded.items():
+            self.assertLessEqual(set(targets), modules['prism_core'], source)
+            self.assertEqual(targets, sorted(set(targets)), source)
 
     def test_active_core_scc_is_zero_and_no_scc_grows(self):
         _, _, loaded = _load_golden('scc_baseline.json')

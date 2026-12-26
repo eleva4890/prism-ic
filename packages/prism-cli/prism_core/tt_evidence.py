@@ -3,17 +3,17 @@
 Pure deterministic policy (`prism_core`):
 - Separates `preview_zip`, `official_actions_artifact`, and `shuttle_recorded` states.
 - Validates both `custom_gds` and `digital` `tt_submission` archive layouts.
-- Strictly validates JUnit `results.xml` (no errors/failures/skips/duplicates/missing/empty)
+- Strictly validates parsed precheck testcases (no errors/failures/skips/duplicates/missing/empty)
   against shuttle-pinned `tools_sha` check lists; rejects unknown revisions and cross-shuttle reuse.
 - Separates `custom_gds` `commit_id.json` from shuttle-recorded `project_id` records.
 - Never substitutes PR merge SHA for design SHA and never treats official precheck alone as tapeout signoff.
 """
 import re
 from typing import Any
-from xml.etree import ElementTree as ET
 
 from .attestation import positive_id
 from .canonical import commit_sha, digest, hex_digest
+from .evidence_types import ParsedPrecheckXml
 from .tt_shuttle import get_shuttle_profile, resolve_precheck_revision
 
 ARTIFACT_STATES = frozenset({
@@ -207,63 +207,8 @@ def validate_shuttle_recorded_commit_id(
     }
 
 
-def _parse_junit_testcases(xml_text: str) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Strict JUnit XML parser using stdlib ElementTree (P0-04: rejects malformed/mismatched/truncated XML)."""
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as exc:
-        raise ValueError(f'malformed XML: {exc}') from exc
-
-    if root.tag not in ('testsuites', 'testsuite'):
-        raise ValueError(f'results.xml root must be <testsuites> or <testsuite>, got <{root.tag}>')
-
-    suites: list[ET.Element] = []
-    suite_errors: list[dict[str, str]] = []
-    if root.tag == 'testsuite':
-        suites = [root]
-    else:
-        for child in list(root):
-            if child.tag != 'testsuite':
-                raise ValueError(f'unexpected child <{child.tag}> under <testsuites>')
-            suites.append(child)
-        if not suites:
-            raise ValueError('<testsuites> contains zero <testsuite> elements')
-
-    out: list[dict[str, Any]] = []
-    for suite in suites:
-        for attr in ('failures', 'errors', 'skipped'):
-            raw_count = suite.attrib.get(attr)
-            if raw_count is not None:
-                try:
-                    n = int(raw_count)
-                except ValueError as exc:
-                    raise ValueError(f'non-integer testsuite {attr} attribute: {raw_count!r}') from exc
-                if n < 0:
-                    raise ValueError(f'negative testsuite {attr} attribute: {n}')
-                if n > 0:
-                    suite_errors.append({
-                        'code': f'testsuite_{attr}_nonzero',
-                        'detail': f'<testsuite> declares {attr}={n} (> 0)',
-                    })
-        for child in list(suite):
-            if child.tag in ('properties', 'system-out', 'system-err'):
-                continue
-            if child.tag != 'testcase':
-                raise ValueError(f'unexpected element <{child.tag}> inside <testsuite>')
-            raw_name = (child.attrib.get('name') or '').strip()
-            status_attr = (child.attrib.get('status') or '').strip().lower()
-            child_tags = {sub.tag for sub in list(child)}
-            out.append({
-                'name': raw_name,
-                'failed': ('failure' in child_tags) or (status_attr in ('fail', 'failed', 'failure')),
-                'errored': ('error' in child_tags) or (status_attr in ('error', 'errored')),
-                'skipped': ('skipped' in child_tags) or (status_attr in ('skip', 'skipped')),
-            })
-    return out, suite_errors
-
-
-def validate_precheck_xml(
-    xml_text: str,
+def validate_parsed_precheck(
+    parsed: ParsedPrecheckXml,
     *,
     shuttle: str,
     tools_sha: str,
@@ -274,7 +219,12 @@ def validate_precheck_xml(
     require_gds_binding: bool = False,
     results_md_text: str | None = None,
 ) -> dict[str, Any]:
-    """Strictly parse and validate Tiny Tapeout official precheck JUnit `results.xml` against shuttle profile (P0-03/P0-04)."""
+    """Strictly validate parsed Tiny Tapeout official precheck testcases against the shuttle profile (P0-03/P0-04).
+
+    XML parsing belongs to `prism_runtime.tt_xml`; raw text is refused here.
+    """
+    if not isinstance(parsed, ParsedPrecheckXml):
+        raise ValueError('expected a ParsedPrecheckXml')
     rev = resolve_precheck_revision(shuttle, tools_sha, action_sha=action_sha)
     expected_checks: tuple[str, ...] = rev['checks']
     errors: list[dict[str, str]] = []
@@ -353,23 +303,12 @@ def validate_precheck_xml(
             'independent_signoff_required': list(INDEPENDENT_SIGNOFF_REQUIRED),
         }
 
-    if not isinstance(xml_text, str) or not xml_text.strip():
-        errors.append({'code': 'empty_precheck_xml', 'detail': 'precheck results.xml is empty'})
+    if parsed.parse_error_code is not None:
+        errors.append({'code': parsed.parse_error_code, 'detail': str(parsed.parse_error_detail)})
         return _result(checks_found=[])
 
-    # Refuse DOCTYPE / ENTITY XML bombs
-    if '<!DOCTYPE' in xml_text.upper() or '<!ENTITY' in xml_text.upper():
-        errors.append({'code': 'unsafe_xml_entity', 'detail': 'DOCTYPE/ENTITY declarations are forbidden in results.xml'})
-        return _result(checks_found=[])
-
-    try:
-        testcases, suite_errors = _parse_junit_testcases(xml_text)
-    except ValueError as exc:
-        errors.append({'code': 'malformed_precheck_xml', 'detail': f'results.xml parse error: {exc}'})
-        return _result(checks_found=[])
-
-    errors.extend(suite_errors)
-    if not testcases:
+    errors.extend(item.as_dict() for item in parsed.suite_errors)
+    if not parsed.testcases:
         errors.append({'code': 'empty_testcases', 'detail': 'results.xml contains zero <testcase> entries'})
 
     names: list[str] = []
@@ -378,8 +317,8 @@ def validate_precheck_xml(
     errored_checks: list[str] = []
     skipped_checks: list[str] = []
 
-    for tc in testcases:
-        cname = str(tc['name'])
+    for tc in parsed.testcases:
+        cname = tc.name
         if not cname:
             errors.append({'code': 'unnamed_testcase', 'detail': 'testcase missing name attribute'})
             continue
@@ -387,11 +326,11 @@ def validate_precheck_xml(
             errors.append({'code': 'duplicate_check', 'detail': f'duplicate precheck testcase: {cname}'})
         seen_names.add(cname)
         names.append(cname)
-        if tc['failed']:
+        if tc.failed:
             failed_checks.append(cname)
-        if tc['errored']:
+        if tc.errored:
             errored_checks.append(cname)
-        if tc['skipped']:
+        if tc.skipped:
             skipped_checks.append(cname)
 
     if failed_checks:
@@ -423,7 +362,7 @@ def validate_precheck_xml(
         failed_checks=failed_checks,
         errored_checks=errored_checks,
         skipped_checks=skipped_checks,
-        xml_sha=digest({'xml': xml_text}),
+        xml_sha=parsed.xml_sha256,
     )
 
 

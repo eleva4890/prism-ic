@@ -8,6 +8,40 @@ PACKAGE = Path(__file__).parents[1]
 ENGINE = PACKAGE.parents[1]
 
 
+def _core_import_graph():
+    """Map each prism_core module to the prism_core modules it imports, including function-local imports."""
+    modules = {path.stem: path for path in (PACKAGE / 'prism_core').glob('*.py')}
+    graph = {}
+    for name, path in modules.items():
+        targets = set()
+        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+            if isinstance(node, ast.ImportFrom):
+                parts = (node.module or '').split('.')
+                if node.level:
+                    parts = ['prism_core', *filter(None, parts)]
+                if parts[0] == 'prism_core':
+                    targets.update([parts[1]] if len(parts) > 1 else [alias.name for alias in node.names])
+            elif isinstance(node, ast.Import):
+                targets.update(a.name.split('.')[1] for a in node.names if a.name.startswith('prism_core.'))
+        graph[name] = targets & set(modules)
+    return graph
+
+
+def _modules_in_cycles(graph):
+    """Return every module that can reach itself."""
+    cyclic = set()
+    for start in graph:
+        seen, stack = set(), list(graph[start])
+        while stack:
+            name = stack.pop()
+            if name not in seen:
+                seen.add(name)
+                stack.extend(graph.get(name, ()))
+        if start in seen:
+            cyclic.add(start)
+    return cyclic
+
+
 class ArchitectureTests(unittest.TestCase):
     def test_kernel_is_pure_and_the_cli_belongs_to_runtime(self):
         scripts = tomllib.loads((PACKAGE / 'pyproject.toml').read_text())['project']['scripts']
@@ -16,12 +50,21 @@ class ArchitectureTests(unittest.TestCase):
             with self.subTest(module=path.name):
                 for node in ast.walk(ast.parse(path.read_text())):
                     if isinstance(node, ast.ImportFrom) and not node.level:
-                        self.assertIn(node.module, {'collections', 'dataclasses', 'math', 'typing', 'xml.etree'})
+                        self.assertIn(node.module, {'collections', 'dataclasses', 'math', 'typing'})
                     elif isinstance(node, ast.Import):
                         for alias in node.names:
                             self.assertIn(alias.name, {'ast', 'hashlib', 'json', 'heapq', 're'})
                     elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                         self.assertNotIn(node.func.id, {'open', 'exec', 'eval', '__import__'})
+
+    def test_active_core_has_no_import_cycle(self):
+        graph = _core_import_graph()
+        self.assertIn('canonical', graph['evidence_types'])
+        # Frozen legacy cycle (attestation -> dac_work). It may shrink, but no other module may join it.
+        legacy = {'attestation', 'dac', 'dac_release', 'dac_work', 'tt_origin'}
+        self.assertLessEqual(_modules_in_cycles(graph), legacy | {'assurance'})
+        active = {name: targets - legacy for name, targets in graph.items() if name not in legacy}
+        self.assertEqual(_modules_in_cycles(active), set())
 
     def test_adapters_cannot_import_decision_policy_or_the_runtime(self):
         for path in (PACKAGE / 'adapters').rglob('*.py'):
@@ -82,7 +125,7 @@ class ArchitectureTests(unittest.TestCase):
     def test_generic_core_and_oracle_runner_are_chip_and_pdk_agnostic(self):
         generic_core = {
             '__init__', '_hg1_table', 'analysis', 'assurance', 'atomic', 'bayesian_loop',
-            'budget', 'canonical', 'chip_dag', 'dag', 'decision', 'evidence_graph', 'floorplan', 'gates',
+            'budget', 'canonical', 'chip_dag', 'dag', 'decision', 'evidence_graph', 'evidence_types', 'floorplan', 'gates',
             'graph_compiler', 'hg1', 'hg2_dossier', 'knowledge', 'merkle', 'meso', 'plan', 'pre_hg1',
             'pre_hg1_coverage', 'pre_hg1_diff', 'pre_hg1_interview', 'repo_identity', 'review', 'schemas',
             'search', 'spice_guard', 'toolchain', 'work_contract',

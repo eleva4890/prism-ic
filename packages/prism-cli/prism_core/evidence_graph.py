@@ -17,35 +17,18 @@ from typing import Any
 
 from .analysis import text
 from .bayesian_loop import evaluate_loop_regret
-from .canonical import canonical, digest, fields, hex_digest
+from .canonical import canonical, hex_digest
+from .evidence_types import (
+    EDGE_KINDS,
+    GRAPH_SCHEMA,
+    NODE_KINDS,
+    ORIGINS,
+    RISK_CLASSES as RISK_CLASSES,
+    verify_graph,
+)
 from .pre_hg1 import evaluate_pre_hg1_gate, scaled_margin_ppm
 
-GRAPH_SCHEMA = 'prism.evidence-graph/v1'
 VIEW_SCHEMA = 'prism.cognitive-view/v1'
-
-NODE_KINDS = (
-    'Requirement',
-    'Assumption',
-    'Decision',
-    'Claim',
-    'Evidence',
-    'Verification',
-    'Risk',
-    'Artifact',
-)
-EDGE_KINDS = (
-    'requires',
-    'assumes',
-    'decides',
-    'supports',
-    'verifies',
-    'falsifies',
-    'exposes_risk',
-    'supersedes',
-    'produces',
-)
-ORIGINS = ('mechanical', 'ai_unverified', 'human_signed')
-RISK_CLASSES = ('HARD_BLOCKER', 'PENDING_CHECK', 'WAIVABLE_RISK', 'ADVISORY')
 QUERIES = ('hg1_pdr', 'work_gate', 'hg2_trr', 'macro_edv')
 
 
@@ -1338,67 +1321,6 @@ def compile_hg1_evidence_graph(
     }
     verify_graph(graph)
     return graph
-
-
-def verify_graph(graph: dict[str, Any]) -> str:
-    """Enforce structural, provenance, DUT equivalence, and Merkle stale invariants on G."""
-    if not isinstance(graph, dict) or graph.get('schema') != GRAPH_SCHEMA:
-        raise ValueError('unsupported evidence graph schema')
-    canonical(graph)  # Strictly reject floats, NaNs, or non-canonical types.
-
-    by_id: dict[str, dict[str, Any]] = {}
-    for n in graph.get('nodes') or []:
-        fields(n, {'id', 'kind', 'origin', 'scope', 'status', 'summary', 'attrs'}, 'graph.node')
-        if n['kind'] not in NODE_KINDS or n['origin'] not in ORIGINS:
-            raise ValueError(f'invalid node kind or origin: {n["id"]}')
-        if n['id'] in by_id:
-            raise ValueError(f'duplicate node id: {n["id"]}')
-        if n['kind'] == 'Risk':
-            rc = n['attrs'].get('risk_class')
-            if rc not in RISK_CLASSES:
-                raise ValueError(f'invalid risk_class on {n["id"]}: {rc!r}')
-        by_id[n['id']] = n
-
-    verified_claims: set[str] = set()
-    for e in graph.get('edges') or []:
-        fields(e, {'from', 'to', 'kind'}, 'graph.edge')
-        if e['kind'] not in EDGE_KINDS:
-            raise ValueError(f'invalid edge kind: {e["kind"]}')
-        if e['from'] not in by_id or e['to'] not in by_id:
-            raise ValueError(f'dangling edge: {e["from"]} -> {e["to"]}')
-        src = by_id[e['from']]
-        dst = by_id[e['to']]
-        # Invariant 1: No AI self-certification!
-        if e['kind'] == 'verifies':
-            if src['origin'] == 'ai_unverified':
-                raise ValueError(f'ai_unverified node cannot emit verifies edge: {src["id"]}')
-            if dst['kind'] == 'Claim':
-                verified_claims.add(dst['id'])
-
-    stale_scopes = set((graph.get('meta') or {}).get('stale_scopes') or [])
-    for nid, n in by_id.items():
-        if n['kind'] == 'Claim' and n['status'] == 'Verified':
-            if nid not in verified_claims:
-                raise ValueError(f'Verified Claim lacks mechanical verifies edge: {nid}')
-            # Invariant 3: Merkle Stale Propagation!
-            if n['scope'] in stale_scopes:
-                raise ValueError(f'Claim in stale DAG scope cannot be Verified: {nid}')
-
-    # Invariant 2: Mechanical DUT Equivalence Check!
-    duts_per_scope: dict[str, set[str]] = defaultdict(set)
-    for b in ((graph.get('tables') or {}).get('bindings') or []):
-        if b.get('dut_sha256'):
-            duts_per_scope[b['scope']].add(b['dut_sha256'])
-    blocker_scopes = {
-        n['scope'] for n in by_id.values()
-        if n['kind'] == 'Risk' and n['attrs'].get('risk_class') == 'HARD_BLOCKER'
-        and n['attrs'].get('category') == 'DUT Equivalence Mismatch'
-    }
-    for scope, shas in duts_per_scope.items():
-        if len(shas) > 1 and scope not in blocker_scopes:
-            raise ValueError(f'unrecorded DUT equivalence mismatch for scope {scope}')
-
-    return digest(graph)
 
 
 def project_view(
