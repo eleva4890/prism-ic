@@ -39,12 +39,12 @@ from prism_core.work_contract import (
 from . import approval
 from .documents import file_hashes, load_json, parse_dag, parse_json, parse_quantities
 from .git_snapshot import Revision, commit_parents, require_external
+from .oracle_tree import ORACLE_PREFIX, oracle_tree_digest
 from .progress import ProgressEmitter
 from .toolchain_runner import resolve_oracle_toolchain_env, verify_measurement_toolchain_provenance
 from .trial_ledger import append_trial_record, load_trial_ledger
 from .trials import materialize_patch_commit
 
-ORACLE_PREFIX = 'verify/'
 FIXTURES_PREFIX = 'verify/fixtures/'
 GOVERNANCE_PREFIX = 'governance/'
 ARTIFACT_MANIFEST_SCHEMA = 'prism.artifact-manifest/v1'
@@ -133,14 +133,6 @@ def _oracle_runtime_files(files):
         for k, v in files.items()
         if k.startswith(ORACLE_PREFIX) and not k.startswith(FIXTURES_PREFIX)
     }
-
-
-def oracle_tree_digest(files):
-    """Deterministic SHA-256 over all verify/* files in a Git commit."""
-    selected = {k: v for k, v in files.items() if k.startswith(ORACLE_PREFIX)}
-    if not selected:
-        raise ValueError('repository has no verify/ oracle files')
-    return digest(file_hashes(selected))
 
 
 def verify_write_scope(frozen_files, candidate_files, write_scope):

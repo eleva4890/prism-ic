@@ -22,6 +22,7 @@ from prism_runtime import intake, personal, release
 from prism_runtime.documents import load_json, parse_dag, parse_json, parse_quantities, read_file, safe_path
 from prism_runtime.git_snapshot import Revision, Source, commit_parents, git, require_external
 from .observe import verify_external
+from .oracle_tree import oracle_tree_digest
 
 FREEZE_ATTESTATION_SCHEMA = 'prism.hg1-freeze-attestation/v1'
 FREEZE_ATTESTATION_NAMESPACE = 'prism-hg1-freeze-attestation-v1'
@@ -252,7 +253,6 @@ def export_freeze_attestation_locked(
         raise ValueError('frozen commit contract_sha256 disagrees with active HG1 Freeze')
     if 'plan_sha256' in hg1_part and hg1_part['plan_sha256'] != plan_sha:
         raise ValueError('frozen commit plan_sha256 disagrees with active HG1 Freeze')
-    from .oracle_runner import oracle_tree_digest
     oracle_sha = oracle_tree_digest(files)
     if 'oracle_tree_sha256' in hg1_part and hg1_part['oracle_tree_sha256'] != oracle_sha:
         raise ValueError('frozen commit oracle_tree_sha256 disagrees with active HG1 Freeze')
@@ -466,7 +466,6 @@ def verify_freeze_attestation(
     plan = parse_json(files[PLAN_PATH])
     plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
     contract_sha = digest(parse_json(files['governance/contract.json']))
-    from .oracle_runner import oracle_tree_digest
     oracle_sha = oracle_tree_digest(files)
 
     if int(payload['epoch']) != int(plan['epoch']):
