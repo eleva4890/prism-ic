@@ -31,7 +31,10 @@ from .trial_ledger import load_trial_ledger
 CHIP_HG2_SUBJECT_SCHEMA = 'prism.chip-hg2-subject/v1'
 CHIP_HG2_BALLOT_SCHEMA = 'prism.chip-hg2-decision/v1'
 CHIP_HG2_RECORD_SCHEMA = 'prism.chip-hg2-ledger-record/v1'
+CHIP_HG2_CHALLENGE_SCHEMA = 'prism.chip-hg2-pending-challenge/v1'
 TRUSTFUL_HG2_NAMESPACE = 'prism-trustful-hg2-v1'
+STRICT_HG2_CHALLENGE_DEFAULT_TTL_SEC = 300
+STRICT_HG2_CHALLENGE_MAX_TTL_SEC = 900
 
 
 def verify_archived_artifacts(
@@ -41,8 +44,12 @@ def verify_archived_artifacts(
     expected_frozen_commit: str | None = None,
     expected_candidate_commit: str | None = None,
     expected_plan_sha256: str | None = None,
+    expected_manifest_sha256: str | None = None,
+    expected_oracle_tree_sha256: str | None = None,
+    expected_node_artifacts: dict[str, dict[str, str]] | None = None,
+    expected_required_shas: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Independently re-hash every file recorded in `artifact_manifest.json` on disk (F-23/F-24)."""
+    """Independently re-hash every file in `artifact_manifest.json` and bind to DAG/measurement evidence (P0-02)."""
     art_dir = artifacts_dir.resolve(strict=True)
     if chip_root is not None:
         require_external(chip_root, art_dir)
@@ -57,6 +64,16 @@ def verify_archived_artifacts(
     )
     if manifest['schema'] != ARTIFACT_MANIFEST_SCHEMA:
         raise ValueError('unsupported artifact_manifest schema')
+    actual_manifest_sha = digest(manifest)
+    if expected_manifest_sha256:
+        if actual_manifest_sha != hex_digest(expected_manifest_sha256, 'expected_manifest_sha256'):
+            raise ValueError(
+                'artifact_manifest_sha256 mismatch against dag_report '
+                f'(expected {expected_manifest_sha256[:12]}, got {actual_manifest_sha[:12]}; archive swapped or regenerated)'
+            )
+    if expected_oracle_tree_sha256:
+        if manifest['oracle_tree_sha256'] != hex_digest(expected_oracle_tree_sha256, 'expected_oracle_tree_sha256'):
+            raise ValueError('artifact_manifest oracle_tree_sha256 mismatch')
     if expected_frozen_commit and manifest['frozen_commit'] != expected_frozen_commit:
         raise ValueError('artifact_manifest frozen_commit mismatch')
     if expected_candidate_commit and manifest['candidate_commit'] != expected_candidate_commit:
@@ -65,6 +82,8 @@ def verify_archived_artifacts(
         raise ValueError('artifact_manifest plan_sha256 mismatch')
 
     verified_count = 0
+    verified_shas: set[str] = set()
+    verified_by_node: dict[str, dict[str, str]] = {}
     nodes = manifest['nodes']
     if not isinstance(nodes, dict):
         raise ValueError('artifact_manifest.nodes must be a mapping')
@@ -72,6 +91,7 @@ def verify_archived_artifacts(
         files_map = entry.get('files') if isinstance(entry, dict) else None
         if not isinstance(files_map, dict):
             raise ValueError(f'artifact_manifest.nodes.{nid}.files must be a mapping')
+        node_map: dict[str, str] = {}
         for rel, meta in sorted(files_map.items()):
             relpath = str(meta.get('relpath') or f'{nid}/{rel}')
             expected_sha = hex_digest(meta.get('sha256'), f'artifact.{relpath}')
@@ -86,10 +106,36 @@ def verify_archived_artifacts(
                     f'(expected {expected_sha[:12]}, got {actual_sha[:12]})'
                 )
             verified_count += 1
+            verified_shas.add(actual_sha)
+            node_map[rel] = actual_sha
+            if '.' in rel:
+                node_map[rel.rsplit('.', 1)[0]] = actual_sha
+        verified_by_node[nid] = node_map
+
+    if expected_node_artifacts:
+        for nid, meas_arts in sorted(expected_node_artifacts.items()):
+            if not isinstance(meas_arts, dict) or not meas_arts:
+                continue
+            arch_node = verified_by_node.get(nid)
+            if arch_node is None:
+                continue
+            for akey, expected_h in sorted(meas_arts.items()):
+                if akey in arch_node and arch_node[akey] != expected_h:
+                    raise ValueError(
+                        f'archived artifact {nid}/{akey} SHA-256 disagrees with oracle measurement '
+                        f'(measured {expected_h[:12]}, archived {arch_node[akey][:12]})'
+                    )
+
+    if expected_required_shas:
+        for label, want_sha in sorted(expected_required_shas.items()):
+            if want_sha and want_sha != 'MISSING' and verified_shas and want_sha not in verified_shas:
+                raise ValueError(
+                    f'layer0 tapeout artifact {label} ({want_sha[:12]}) not found among verified archived files'
+                )
 
     return {
         'manifest': manifest,
-        'manifest_sha256': digest(manifest),
+        'manifest_sha256': actual_manifest_sha,
         'verified_files': verified_count,
     }
 
@@ -104,11 +150,12 @@ def build_layer0_from_dag(
     ci_run_id: str | None = None,
     artifacts_dir: Path | None = None,
     trial_ledger: Path | None = None,
-    spent_usd_cents: int = 0,
-    spent_cpu_minutes: int = 0,
+    spent_usd_cents: int | None = 0,
+    spent_cpu_minutes: int | None = 0,
+    spent_tokens: int | None = None,
     output_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Runtime entry for `prism hg2-layer0` converting `oracle-dag` JSON into validated Layer-0 JSON (F-19)."""
+    """Runtime entry for `prism hg2-layer0` converting `oracle-dag` JSON into validated Layer-0 JSON (F-19/P0-01/P0-02/P1-05)."""
     root_path = root.resolve(strict=True)
     require_external(root_path, dag_report_path)
     require_external(root_path, hg1_manifest_path)
@@ -121,12 +168,26 @@ def build_layer0_from_dag(
     nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
     budget = parse_quantities(files['governance/budget.yaml'])
     plan = parse_json(files[PLAN_PATH])
+    contract = parse_json(files['governance/contract.json']) if 'governance/contract.json' in files else None
     plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
     if dag_report.get('plan_sha256') != plan_sha:
         raise ValueError('dag_report plan_sha256 does not match frozen commit governance/plan.json')
 
+    expected_node_arts: dict[str, dict[str, str]] = {}
+    for wid, wres in sorted((dag_report.get('work_results') or {}).items()):
+        arts = (wres.get('measurement') or {}).get('artifacts') if isinstance(wres, dict) else None
+        if isinstance(arts, dict):
+            expected_node_arts[wid] = {str(k): str(v) for k, v in arts.items()}
+    for iid, ires in sorted((dag_report.get('integration_results') or {}).items()):
+        arts = (ires.get('measurement') or {}).get('artifacts') if isinstance(ires, dict) else None
+        if isinstance(arts, dict):
+            expected_node_arts[iid] = {str(k): str(v) for k, v in arts.items()}
+
+    dag_art_manifest_sha = dag_report.get('artifact_manifest_sha256')
     art_manifest = None
+    art_manifest_sha = None
     art_verified = None
+    archive_err = None
     if artifacts_dir is not None:
         art_info = verify_archived_artifacts(
             artifacts_dir,
@@ -134,9 +195,19 @@ def build_layer0_from_dag(
             expected_frozen_commit=frozen_commit,
             expected_candidate_commit=cand_commit,
             expected_plan_sha256=plan_sha,
+            expected_manifest_sha256=str(dag_art_manifest_sha) if dag_art_manifest_sha else None,
+            expected_oracle_tree_sha256=str(dag_report.get('oracle_tree_sha256') or '') or None,
+            expected_node_artifacts=expected_node_arts,
         )
         art_manifest = art_info['manifest']
+        art_manifest_sha = art_info['manifest_sha256']
         art_verified = art_info['verified_files']
+    elif dag_art_manifest_sha:
+        # P0-02: Formal signoff cannot skip archive verification when dag_report recorded an artifact manifest!
+        archive_err = (
+            'unverified_archived_artifacts: dag_report binds artifact_manifest_sha256 '
+            'but --artifacts-dir was not provided for independent re-hashing'
+        )
 
     eff_attempts: int | None = None
     if trial_ledger is not None:
@@ -155,8 +226,13 @@ def build_layer0_from_dag(
         candidate_id=eff_cand_id,
         official_ci_run_id=eff_run_id,
         artifact_manifest=art_manifest,
+        artifact_manifest_sha256=art_manifest_sha or (str(dag_art_manifest_sha) if dag_art_manifest_sha else None),
+        archive_verification_error=archive_err,
+        contract=contract,
+        dag_nodes_def=nodes,
         spent_usd_cents=spent_usd_cents,
         spent_cpu_minutes=spent_cpu_minutes,
+        spent_tokens=spent_tokens,
         attempts_used=eff_attempts,
     )
     if output_path is not None:
@@ -277,6 +353,7 @@ def _rebuild_and_bind(
 
     art_manifest_sha: str | None = None
     verified_artifacts = 0
+    expected_art_sha = layer0.get('artifact_manifest_sha256')
     if artifacts_dir is not None:
         art_info = verify_archived_artifacts(
             artifacts_dir,
@@ -284,9 +361,14 @@ def _rebuild_and_bind(
             expected_frozen_commit=eff_hg1_commit,
             expected_candidate_commit=str(layer0['worktree_ref']),
             expected_plan_sha256=str(layer0['parent_hg1']['plan_sha256']),
+            expected_manifest_sha256=str(expected_art_sha) if expected_art_sha else None,
         )
         art_manifest_sha = art_info['manifest_sha256']
         verified_artifacts = art_info['verified_files']
+    elif expected_art_sha:
+        raise ValueError(
+            'layer0 binds artifact_manifest_sha256; pass --artifacts-dir so archived files are independently re-hashed'
+        )
 
     subject = {
         'schema': CHIP_HG2_SUBJECT_SCHEMA,
@@ -416,6 +498,108 @@ def inspect_hg2(
         }
 
 
+def prepare_strict_challenge(
+    root: Path,
+    repo_id: int,
+    engine_root: Path,
+    engine_sha: str,
+    ci_sha: str,
+    *,
+    layer0_path: Path,
+    audit_path: Path,
+    models_path: Path,
+    hg2_manifest_path: Path,
+    human_decision: str,
+    confirm_subject: str,
+    accepted_waivers: tuple[str, ...] = (),
+    override_reviewer_block: bool = False,
+    override_reason: str = '',
+    pivot_counterexample: bool = False,
+    hg1_commit: str | None = None,
+    artifacts_dir: Path | None = None,
+    ttl_sec: int = STRICT_HG2_CHALLENGE_DEFAULT_TTL_SEC,
+    now_override: int | None = None,
+) -> dict[str, Any]:
+    """Phase 1 of Strict YubiKey HG2 ceremony: freeze exact ballot & persist single-use challenge (P1-04)."""
+    _operator()
+    if type(ttl_sec) is not int or not (30 <= ttl_sec <= STRICT_HG2_CHALLENGE_MAX_TTL_SEC):
+        raise ValueError(f'ttl_sec must be integer in [30, {STRICT_HG2_CHALLENGE_MAX_TTL_SEC}]')
+    root_path = root.resolve(strict=True)
+    expected_sub = hex_digest(confirm_subject, 'confirm_subject')
+
+    with personal.locked(root_path, repo_id, mode='chip') as (folder, owner):
+        if owner['schema'] != personal.YUBIKEY:
+            raise ValueError('--prepare-challenge is only for Strict YubiKey registrations')
+        bound = _rebuild_and_bind(
+            root=root_path, folder=folder, owner=owner, repo_id=repo_id,
+            engine_root=engine_root, engine_sha=engine_sha, ci_sha=ci_sha,
+            layer0_path=layer0_path, audit_path=audit_path,
+            models_path=models_path, hg2_manifest_path=hg2_manifest_path,
+            hg1_commit=hg1_commit, artifacts_dir=artifacts_dir,
+        )
+        if bound['subject_sha256'] != expected_sub:
+            raise ValueError('HG2 subject_sha256 mismatch; run --inspect to verify current subject')
+
+        eval_res = evaluate_human_decision(
+            bound['hg2_manifest'],
+            human_decision,
+            accepted_waiver_ids=accepted_waivers,
+            override_reviewer_block=override_reviewer_block,
+            override_reason=override_reason,
+            pivot_counterexample=pivot_counterexample,
+            verified_hardware_signature=True,
+        )
+        if not eval_res['allowed']:
+            raise ValueError(
+                f'HG2 decision {human_decision!r} rejected by Layer-2 kernel '
+                f'(escalation={bound["hg2_manifest"]["escalation_state"]}, '
+                f'required_waivers={bound["subject"]["required_waiver_ids"]}, '
+                f'accepted={sorted(set(accepted_waivers))})'
+            )
+
+        prior_records = _hg2_records(folder, owner)
+        seq = len(prior_records) + 1
+        previous = digest(prior_records[-1]['ballot']) if prior_records else None
+        now = int(time()) if now_override is None else int(now_override)
+        ballot = {
+            'schema': CHIP_HG2_BALLOT_SCHEMA,
+            'sequence': seq,
+            'previous': previous,
+            'issued_at': now,
+            'decision': human_decision,
+            'lean_choice': eval_res['lean_choice'],
+            'effect': eval_res['effect'],
+            'accepted_waiver_ids': eval_res['accepted_waiver_ids'],
+            'override_recorded': eval_res['override_recorded'],
+            'override_sha256': eval_res['override_sha256'],
+            'subject_sha256': bound['subject_sha256'],
+            'subject': bound['subject'],
+        }
+        challenge_hex = chip_hg2_challenge_sha256(owner, ballot)
+        pending = {
+            'schema': CHIP_HG2_CHALLENGE_SCHEMA,
+            'challenge_sha256': challenge_hex,
+            'issued_at': now,
+            'expires_at': now + ttl_sec,
+            'ballot': ballot,
+        }
+        c_file = safe_path(folder, f'hg2-challenge-{challenge_hex[:16]}.json')
+        personal.store(c_file, pending)
+        return {
+            'status': 'hg2_challenge_prepared',
+            'approval_mode': 'strict',
+            'challenge_sha256': challenge_hex,
+            'sequence': seq,
+            'issued_at': now,
+            'expires_at': now + ttl_sec,
+            'decision': human_decision,
+            'subject_sha256': bound['subject_sha256'],
+            'ballot_sha256': digest(ballot),
+            'can_ship': False,
+            'can_tapeout': False,
+        }
+
+
 def record(
     root: Path,
     repo_id: int,
@@ -436,8 +620,10 @@ def record(
     hg1_commit: str | None = None,
     artifacts_dir: Path | None = None,
     webauthn_assertion_path: Path | None = None,
+    challenge_sha256: str | None = None,
+    now_override: int | None = None,
 ) -> dict[str, Any]:
-    """Sign and immutably record a chip/v1 HG2 decision in the external Personal ledger (F-24)."""
+    """Sign and immutably record a chip/v1 HG2 decision in the external Personal ledger (F-24/P1-04)."""
     _operator()
     root_path = root.resolve(strict=True)
     expected_sub = hex_digest(confirm_subject, 'confirm_subject')
@@ -478,32 +664,72 @@ def record(
         prior_records = _hg2_records(folder, owner)
         seq = len(prior_records) + 1
         previous = digest(prior_records[-1]['ballot']) if prior_records else None
-        now = int(time())
-        ballot = {
-            'schema': CHIP_HG2_BALLOT_SCHEMA,
-            'sequence': seq,
-            'previous': previous,
-            'issued_at': now,
-            'decision': human_decision,
-            'lean_choice': eval_res['lean_choice'],
-            'effect': eval_res['effect'],
-            'accepted_waiver_ids': eval_res['accepted_waiver_ids'],
-            'override_recorded': eval_res['override_recorded'],
-            'override_sha256': eval_res['override_sha256'],
-            'subject_sha256': bound['subject_sha256'],
-            'subject': bound['subject'],
-        }
-        challenge_hex = chip_hg2_challenge_sha256(owner, ballot)
+        now = int(time()) if now_override is None else int(now_override)
+
         if amode == 'strict':
+            if challenge_sha256 is None:
+                raise ValueError(
+                    'Strict YubiKey HG2 signing requires two-phase ceremony: '
+                    'run --prepare-challenge first, then submit --challenge-sha256 <hex> with --webauthn-assertion <path>'
+                )
+            want_ch = hex_digest(challenge_sha256, 'challenge_sha256')
             if webauthn_assertion_path is None:
                 raise ValueError(
                     f'Strict YubiKey HG2 signing requires --webauthn-assertion <path> '
-                    f'for challenge_sha256={challenge_hex}'
+                    f'for challenge_sha256={want_ch}'
                 )
+            c_file = safe_path(folder, f'hg2-challenge-{want_ch[:16]}.json')
+            consumed_file = safe_path(folder, f'hg2-challenge-{want_ch[:16]}.consumed.json')
+            if not c_file.is_file():
+                raise ValueError(f'unknown Strict HG2 challenge_sha256={want_ch[:16]}; run --prepare-challenge first')
+            if consumed_file.exists():
+                raise ValueError('Strict HG2 challenge has already been consumed (replay rejected)')
+            pending = load_json(c_file)
+            fields(pending, {'schema', 'challenge_sha256', 'issued_at', 'expires_at', 'ballot'}, 'HG2 pending challenge')
+            if pending['schema'] != CHIP_HG2_CHALLENGE_SCHEMA or pending['challenge_sha256'] != want_ch:
+                raise ValueError('corrupted or mismatched Strict HG2 pending challenge')
+            if now > int(pending['expires_at']):
+                raise ValueError('Strict HG2 challenge has expired; run --prepare-challenge again')
+            ballot = pending['ballot']
+            if (ballot.get('sequence') != seq or ballot.get('previous') != previous
+                    or ballot.get('decision') != human_decision
+                    or ballot.get('accepted_waiver_ids') != eval_res['accepted_waiver_ids']
+                    or ballot.get('override_recorded') != eval_res['override_recorded']
+                    or ballot.get('override_sha256') != eval_res['override_sha256']
+                    or canonical(ballot.get('subject')) != canonical(bound['subject'])):
+                raise ValueError(
+                    'HG2 subject, freeze, candidate, ledger sequence, or decision changed since --prepare-challenge; '
+                    're-prepare a fresh challenge'
+                )
+            challenge_hex = chip_hg2_challenge_sha256(owner, ballot)
+            if challenge_hex != want_ch:
+                raise ValueError('recomputed Strict HG2 challenge_sha256 mismatch')
             assertion = load_json(webauthn_assertion_path)
             webauthn.verify_chip_hg2(owner, bytes.fromhex(challenge_hex), assertion)
             proof: Any = assertion
+            # Atomically mark single-use challenge consumed before recording decision
+            personal.store(consumed_file, {
+                'schema': 'prism.chip-hg2-challenge-consumed/v1',
+                'challenge_sha256': want_ch,
+                'consumed_at': now,
+                'sequence': seq,
+            })
         else:
+            ballot = {
+                'schema': CHIP_HG2_BALLOT_SCHEMA,
+                'sequence': seq,
+                'previous': previous,
+                'issued_at': now,
+                'decision': human_decision,
+                'lean_choice': eval_res['lean_choice'],
+                'effect': eval_res['effect'],
+                'accepted_waiver_ids': eval_res['accepted_waiver_ids'],
+                'override_recorded': eval_res['override_recorded'],
+                'override_sha256': eval_res['override_sha256'],
+                'subject_sha256': bound['subject_sha256'],
+                'subject': bound['subject'],
+            }
+            challenge_hex = chip_hg2_challenge_sha256(owner, ballot)
             proof = _sign_trustful_hg2(root_path, owner, challenge_hex.encode('ascii'))
 
         rec = {

@@ -12,6 +12,7 @@ Pure functional core module (zero I/O, zero floats, 100% chip/PDK-agnostic):
    zero omission of HARD_BLOCKER, PENDING_CHECK, WAIVABLE_RISK, or unverified Assumptions.
 """
 from collections import defaultdict
+import re
 from typing import Any
 
 from .analysis import text
@@ -542,61 +543,116 @@ def compile_evidence_graph(
     l1 = layer1_reviewer or {}
     aud = audit or {}
 
-    # Round 2 #10: When both analog and digital blocks exist, top-level mixed-signal integration
-    # (W_top / I_top / Integration node) MUST be executed and passing; missing/unverified integration
-    # is a non-waivable Pending Check (PND-TOP-MIXED-SIGNAL), never waivable.
+    # P0-06: Mandatory final top-level integration check driven by frozen DAG/contract/multi-block topology,
+    # NOT fragile node-name substrings! Partial integrations (e.g. I_sub), Stale top nodes, missing measurement
+    # evidence, and Waiver attempts are ALL blocked as non-waivable Pending Checks (PND-TOP-MIXED-SIGNAL).
     l0_nodes = [n for n in (l0.get('nodes') or []) if isinstance(n, dict)]
     if l0_nodes:
-        _analog_hints = ('analog', 'vco', 'afe', 'ldo', 'pll', 'adc', 'dac', 'bias', 'comp', 'ota', 'bandgap')
-        _digital_hints = ('digital', 'rtl', 'counter', 'fsm', 'ctrl', 'decim', 'spi', 'i2c')
+        raw_ipol = l0.get('integration_policy')
+        ipol: dict[str, Any] = raw_ipol if isinstance(raw_ipol, dict) else {}
+        design_kind = str(ipol.get('design_kind') or l0.get('design_kind') or '').strip().lower()
+        explicit_top_id = str(ipol.get('top_integration_node') or l0.get('top_integration_node') or '').strip()
+        required_work_ids = [str(w) for w in (ipol.get('required_work_ids') or []) if str(w)]
+        top_covered_policy = [str(w) for w in (ipol.get('top_integration_covered_works') or []) if str(w)]
+
+        _analog_hints = ('analog', 'vco', 'afe', 'ldo', 'pll', 'adc', 'dac', 'bias', 'comp', 'ota', 'bandgap', 'rx', 'tx', 'rf', 'pa', 'lna')
+        _digital_hints = ('digital', 'rtl', 'counter', 'fsm', 'ctrl', 'decim', 'spi', 'i2c', 'mac', 'dsp', 'cpu', 'alu')
+        _partial_re = re.compile(r'(?:^|_)sub(?:_|$)|partial', re.IGNORECASE)
+
         has_analog = False
         has_digital = False
-        top_nodes: list[dict[str, Any]] = []
+        work_node_ids: list[str] = []
+        integration_nodes: list[dict[str, Any]] = []
         for nd in l0_nodes:
-            nid_low = str(nd.get('id') or '').strip().lower()
+            nid = str(nd.get('id') or '').strip()
+            nid_low = nid.lower()
             ntype_low = str(nd.get('node_type') or '').strip().lower()
-            is_top = (
-                ntype_low == 'integration'
+            dom_low = str(nd.get('domain') or '').strip().lower()
+            is_integ = (
+                (explicit_top_id and nid == explicit_top_id)
+                or ntype_low == 'integration'
                 or nid_low.startswith('i_')
                 or nid_low in ('w_top', 'top', 'w_top_mixed', 'top_mixed')
             )
-            if is_top:
-                top_nodes.append(nd)
+            if is_integ:
+                integration_nodes.append(nd)
                 continue
-            if 'analog' in ntype_low or any(h in nid_low for h in _analog_hints):
+            work_node_ids.append(nid)
+            if dom_low in ('analog', 'mixed') or 'analog' in ntype_low or any(h in nid_low for h in _analog_hints):
                 has_analog = True
-            if 'digital' in ntype_low or any(h in nid_low for h in _digital_hints):
+            if dom_low in ('digital', 'mixed') or 'digital' in ntype_low or any(h in nid_low for h in _digital_hints):
                 has_digital = True
 
-        if has_analog and has_digital:
-            def _top_node_verified(tn: dict[str, Any]) -> bool:
+        eff_req_works = sorted(set(required_work_ids or work_node_ids))
+        multi_block = len(eff_req_works) >= 2
+        require_top_integration = (
+            design_kind == 'mixed_signal'
+            or l0.get('require_top_integration') is True
+            or bool(explicit_top_id)
+            or (has_analog and has_digital)
+            or (multi_block and design_kind not in ('single_domain', 'single_block', 'analog_only', 'digital_only'))
+        )
+
+        if require_top_integration:
+            def _is_final_top_candidate(tn: dict[str, Any]) -> tuple[bool, str]:
+                tid = str(tn.get('id') or '').strip()
+                if explicit_top_id and tid != explicit_top_id:
+                    return False, f'{tid} は宣言された最終トップ統合ノード {explicit_top_id} ではありません'
+                if not explicit_top_id and _partial_re.search(tid):
+                    return False, f'{tid} は部分統合ノードであり最終トップ統合を代替できません'
+                covered_raw = tn.get('covered_works')
+                covered = (
+                    [str(x) for x in covered_raw if str(x)]
+                    if isinstance(covered_raw, list) and covered_raw
+                    else (top_covered_policy if (explicit_top_id and tid == explicit_top_id and top_covered_policy) else [])
+                )
+                if covered and eff_req_works:
+                    missing_cov = sorted(set(eff_req_works) - set(covered))
+                    if missing_cov:
+                        return False, f'{tid} の依存範囲に必須ブロック {missing_cov} が含まれていません（部分統合）'
                 if tn.get('can_tapeout') is not True:
-                    return False
-                tid = str(tn.get('id') or '')
+                    return False, f'{tid} の can_tapeout が True ではありません'
                 if isinstance(dag_states, dict) and tid in dag_states:
                     dst = str((dag_states[tid] or {}).get('status') or '')
                     if dst not in ('Pass', 'Valid'):
-                        return False
-                for fld in ('sim', 'pre_sim', 'pex_post_sim', 'drc', 'lvs', 'status'):
+                        return False, f'{tid} の DAG 状態が {dst or "Unverified"} です'
+                has_concrete_pass = False
+                for fld in ('formal', 'sim', 'pre_sim', 'pex_post_sim', 'drc', 'lvs', 'status'):
                     val = str(tn.get(fld) or '').strip().upper()
-                    if val and any(bad in val for bad in ('UNVERIFIED', 'PENDING', 'FAIL', 'STALE', 'SKIPPED')):
-                        return False
-                return True
+                    if not val:
+                        continue
+                    if any(bad in val for bad in ('UNVERIFIED', 'PENDING', 'FAIL', 'STALE', 'SKIPPED', 'MISSING')):
+                        return False, f'{tid}.{fld}={tn.get(fld)} が未完了または不合格です'
+                    if val.startswith(('PASS', 'CLEAN', 'MATCH', 'OK')):
+                        has_concrete_pass = True
+                if not has_concrete_pass:
+                    return False, f'{tid} に有効な検証合格証跡（drc/lvs/sim 等）がありません'
+                return True, ''
 
-            if not top_nodes or not any(_top_node_verified(tn) for tn in top_nodes):
-                top_desc = ', '.join(str(tn.get('id') or '?') for tn in top_nodes) if top_nodes else '未定義'
+            final_ok = False
+            fail_reasons: list[str] = []
+            for tn in integration_nodes:
+                ok_tn, rsn = _is_final_top_candidate(tn)
+                if ok_tn:
+                    final_ok = True
+                    break
+                if rsn:
+                    fail_reasons.append(rsn)
+
+            if not final_ok:
+                detail_msg = '; '.join(fail_reasons[:3]) if fail_reasons else '最終トップ統合ノードが未定義'
                 add_node(
                     'RSK:mixed:top',
                     'Risk',
                     'mechanical',
                     'Top',
                     'Open',
-                    f'アナログ・デジタル混信号構成ですが、トップレベル統合（W_top / I_top: {top_desc}）の実行可能証跡が未完了または未合格です（Waiver 不可）。',
+                    f'多ブロック／混載構成の最終トップ統合検証が未成立です（{detail_msg}；Waiver 不可）。',
                     {
                         'risk_class': 'PENDING_CHECK',
                         'code': 'PND-TOP-MIXED-SIGNAL',
                         'category': 'Mixed-Signal Top Integration Unverified',
-                        'resolution': 'W_top / I_top の混信号統合オラクル（出力幅・静的スイープ・ENOB FFT・サンプルレート・合算電流等）を実行し Pass させてください。',
+                        'resolution': '全必須ブロックを依存に含む最終トップ統合ゲート（I_top / integration_gate）を実行して Valid/Pass 証跡を取得してください（Waiver 解除不可）。',
                     },
                 )
 

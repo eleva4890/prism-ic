@@ -514,4 +514,5 @@ def revoke(root: Path, repo_id, *, prompt, authenticate, method=hg1.YUBIKEY, mod
         now = personal.receipt_time(vote['issued_at'], time)
         validate_revocation(vote, prior, now)
         personal.append(folder, current, bundle, now, None)
+        approval.invalidate_freeze_attestations(folder)
     return _result('revoked', prior['subject'], vote['sequence'], method)

@@ -108,6 +108,23 @@ Gatekeeper serves one verified unapproved card over a peer-UID-checked UNIX sock
 
 Controller exports `PRISM_GATE_UID` and `PRISM_HG1_REPO_ID` before running foreground `checkpoint()` in Pi.
 
+## Post-HG1 Freeze Attestation for Isolated `chip` Workers
+
+When `prism-gate` and `prism-worker` run under separate OS accounts, `prism-worker` never receives access to `prism-gate`'s `~/.prism/personal-v1` ledger or private signing keys. Instead, `prism-gate` exports a signed, read-only (`0644`, owned by `prism-gate`) HG1 Freeze Attestation (`prism.hg1-freeze-attestation/v1`) bound to `repository_id`, `merged_sha`, `contract_sha256`, `plan_sha256`, `oracle_tree_sha256`, `hg1_manifest_sha256`, `ralplan_sha256`, `work_scopes`, and TTL:
+
+```bash
+# As prism-gate (during --activate or afterwards):
+"$PRISM_CLI" hg1-decision --mode chip --root "$GATE_CHIP" --repo-id "$REPO_ID" \
+  --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" \
+  --export-freeze-attestation /var/lib/prism-hg1/attestations/chip-hg1.json --json
+
+# As prism-worker (Pi / prismRefineBlock / oracle-work / oracle-dag):
+export PRISM_FREEZE_ATTESTATION=/var/lib/prism-hg1/attestations/chip-hg1.json
+"$PRISM_CLI" oracle-work --root "$WORKER_CHIP" --frozen "$FROZEN_SHA" --work W_core --repo-id "$REPO_ID" --json
+```
+
+`prism-worker`-owned files, group/world-writable files, tampered digests, expired attestations, and Gate-revoked attestations are rejected fail-closed (verified with real OS UIDs in [ci/uid_handoff.py](../ci/uid_handoff.py)).
+
 ## Local Docker Integration Tests
 
 ```bash

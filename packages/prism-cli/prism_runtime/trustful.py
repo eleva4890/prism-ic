@@ -122,7 +122,10 @@ def run(args):
         if mode != 'chip':
             raise ValueError('--activate on hg1-trustful is only supported with --mode chip (use hg1-decision for undine)')
         target = getattr(args, 'commit', None) or Source.current(root).head
-        return approval.activate_v1_freeze(root, args.repo_id, target)
+        return approval.activate_v1_freeze(
+            root, args.repo_id, target,
+            freeze_attestation_out=getattr(args, 'freeze_attestation_out', None),
+        )
 
     if getattr(args, 'latest', False):
         return approval.decide(

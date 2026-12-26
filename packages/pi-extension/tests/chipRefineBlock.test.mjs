@@ -369,10 +369,70 @@ test('chip mode prismRefineBlock: guardrails, Stage 1 Pass, Fail->Builder->Revie
   assert.equal(fixOut.report.audit.reviewer_model, 'openai-codex/gpt-6.3-astra:high');
   assert.match(String(fixOut.report.candidate_commit), /^[a-f0-9]{40}$/);
   assert.notEqual(fixOut.report.candidate_commit, fixHead);
-  assert.equal(fixOut.report.apply_hint, `git cherry-pick ${fixOut.report.candidate_commit}`);
+  // P1-02: Multi-trial cumulative edits MUST produce commit_range + winning_tree_sha + range cherry-pick hint!
+  assert.equal(fixOut.report.start_commit, fixHead);
+  assert.equal(fixOut.report.commit_range, `${fixHead}..${fixOut.report.candidate_commit}`);
+  assert.equal(fixOut.report.trial_commits.length, 2);
+  assert.equal(fixOut.report.trial_commits[1], fixOut.report.candidate_commit);
+  assert.match(String(fixOut.report.winning_tree_sha), /^[a-f0-9]{40}$/);
+  assert.equal(fixOut.report.apply_hint, `git cherry-pick ${fixHead}..${fixOut.report.candidate_commit}`);
   // Main repository HEAD and working tree remain completely clean and untouched!
   assert.equal(runGit(fixRepo, ['rev-parse', 'HEAD']), fixHead);
   assert.equal(runGit(fixRepo, ['status', '--porcelain']), '');
+
+  // P1-02 end-to-end verification: applying apply_hint on a fresh branch reproduces winning_tree_sha AND passes oracle!
+  runGit(fixRepo, ['checkout', '-b', 'apply-range-check', fixHead]);
+  runGit(fixRepo, ['cherry-pick', `${fixHead}..${fixOut.report.candidate_commit}`]);
+  assert.equal(runGit(fixRepo, ['rev-parse', 'HEAD^{tree}']), fixOut.report.winning_tree_sha);
+  const appliedHead = runGit(fixRepo, ['rev-parse', 'HEAD']);
+  const verifyApplied = JSON.parse(execFileSync(realCli, [
+    'oracle-work', '--root', fixRepo, '--frozen', fixHead, '--candidate', appliedHead,
+    '--work', 'W_digital', '--dry-run-unfrozen', '--json',
+  ], { encoding: 'utf8' }));
+  assert.equal(verifyApplied.gate.result, 'Pass');
+  runGit(fixRepo, ['checkout', 'main']);
+  runGit(fixRepo, ['branch', '-D', 'apply-range-check']);
+
+  // P1-02 single-trial check: 1 commit uses single-commit cherry-pick + exact winning_tree_sha
+  const singleOut = await prismRefineBlock.run(
+    { node: 'W_digital', base: fixHead, dry_run_unfrozen: true, max_attempts: 2 },
+    makeShellCtx(fixRepo, (prompt, options) => {
+      if (options.role === 'prism-builder') {
+        return {
+          work: 'W_digital',
+          files: [
+            { path: 'workspace/cells/W_digital/rtl/sar_ctrl.v', content: 'module sar_ctrl(); endmodule\n' },
+            { path: 'workspace/cells/W_digital/design.json', content: JSON.stringify({ ok: true, area_um2: 12000, idd_ua: 80 }) + '\n' },
+          ],
+          rationale: 'Single-shot complete fix',
+        };
+      }
+      const m = /candidate commit "([a-f0-9]{40})"/.exec(prompt);
+      return {
+        schema: 'prism.work-audit/v1',
+        work: 'W_digital',
+        candidate_commit: m[1],
+        reviewer_model: 'openai-codex/gpt-6.3-astra:high',
+        verdict: 'PASS',
+        failure_scenarios: ['Edge case'],
+        blind_spot: 'Single corner',
+        assertion: 'Passes',
+        rationale: 'Clean single-trial patch',
+      };
+    }).ctx,
+  );
+  assert.equal(singleOut.report.status, 'chip_recommendation');
+  assert.equal(singleOut.report.trial_commits.length, 1);
+  assert.equal(singleOut.report.apply_hint, `git cherry-pick ${singleOut.report.candidate_commit}`);
+
+  // P1-01 guardrail: freeze_attestation must live outside the chip repository
+  await assert.rejects(
+    prismRefineBlock.run({
+      node: 'W_digital', base: fixHead, repo_id: 1,
+      freeze_attestation: join(fixRepo, 'att.json'),
+    }, passCtx),
+    /outside the chip repository/,
+  );
 
   // 3. Reviewer VETO halts with status=vetoed and no apply_hint
   const { ctx: vetoCtx } = makeShellCtx(fixRepo, (prompt, options) => {

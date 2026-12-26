@@ -10,12 +10,18 @@ Pure deterministic policy (`prism_core`):
 """
 import re
 from typing import Any
+from xml.etree import ElementTree as ET
 
 from .attestation import positive_id
 from .canonical import commit_sha, digest, hex_digest
 from .tt_shuttle import get_shuttle_profile, resolve_precheck_revision
 
-ARTIFACT_STATES = frozenset({'preview_zip', 'official_actions_artifact', 'shuttle_recorded'})
+ARTIFACT_STATES = frozenset({
+    'preview_zip',
+    'unverified_local_archive',
+    'official_actions_artifact',
+    'shuttle_recorded',
+})
 INDEPENDENT_SIGNOFF_REQUIRED = ('lvs', 'pex', 'analog_perf', 'em_ir', 'timing')
 
 _REPO_URL_RE = re.compile(r'^https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100})$')
@@ -201,42 +207,59 @@ def validate_shuttle_recorded_commit_id(
     }
 
 
-def _unescape_xml_attr(val: str) -> str:
-    return (
-        val.replace('&amp;', '&')
-        .replace('&lt;', '<')
-        .replace('&gt;', '>')
-        .replace('&quot;', '"')
-        .replace('&apos;', "'")
-    )
+def _parse_junit_testcases(xml_text: str) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Strict JUnit XML parser using stdlib ElementTree (P0-04: rejects malformed/mismatched/truncated XML)."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise ValueError(f'malformed XML: {exc}') from exc
 
+    if root.tag not in ('testsuites', 'testsuite'):
+        raise ValueError(f'results.xml root must be <testsuites> or <testsuite>, got <{root.tag}>')
 
-def _parse_junit_testcases(xml_text: str) -> list[dict[str, Any]]:
-    """Pure, dependency-free JUnit `<testcase>` parser (immune to XXE / entity expansion)."""
-    stripped = re.sub(r'<!--.*?-->', '', xml_text, flags=re.DOTALL).strip()
-    if stripped.startswith('<?xml'):
-        decl_end = stripped.find('?>')
-        if decl_end < 0:
-            raise ValueError('unterminated XML declaration')
-        stripped = stripped[decl_end + 2:].strip()
-    if not re.match(r'^<(testsuites|testsuite)\b', stripped) or not re.search(r'</(testsuites|testsuite)>\s*$', stripped):
-        raise ValueError('results.xml root must be <testsuites> or <testsuite>')
+    suites: list[ET.Element] = []
+    suite_errors: list[dict[str, str]] = []
+    if root.tag == 'testsuite':
+        suites = [root]
+    else:
+        for child in list(root):
+            if child.tag != 'testsuite':
+                raise ValueError(f'unexpected child <{child.tag}> under <testsuites>')
+            suites.append(child)
+        if not suites:
+            raise ValueError('<testsuites> contains zero <testsuite> elements')
 
-    # Match both self-closing `<testcase .../>` and `<testcase ...>...</testcase>`
-    tc_re = re.compile(r'<testcase\b([^>]*?)(?:/>|>(.*?)</testcase>)', flags=re.DOTALL)
-    attr_re = re.compile(r'\bname\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
     out: list[dict[str, Any]] = []
-    for m in tc_re.finditer(stripped):
-        attrs, inner = m.group(1), m.group(2) or ''
-        nm = attr_re.search(attrs)
-        raw_name = (nm.group(1) if nm and nm.group(1) is not None else (nm.group(2) if nm else '')) or ''
-        out.append({
-            'name': _unescape_xml_attr(raw_name).strip(),
-            'failed': bool(re.search(r'<failure\b', inner)),
-            'errored': bool(re.search(r'<error\b', inner)),
-            'skipped': bool(re.search(r'<skipped\b', inner)),
-        })
-    return out
+    for suite in suites:
+        for attr in ('failures', 'errors', 'skipped'):
+            raw_count = suite.attrib.get(attr)
+            if raw_count is not None:
+                try:
+                    n = int(raw_count)
+                except ValueError as exc:
+                    raise ValueError(f'non-integer testsuite {attr} attribute: {raw_count!r}') from exc
+                if n < 0:
+                    raise ValueError(f'negative testsuite {attr} attribute: {n}')
+                if n > 0:
+                    suite_errors.append({
+                        'code': f'testsuite_{attr}_nonzero',
+                        'detail': f'<testsuite> declares {attr}={n} (> 0)',
+                    })
+        for child in list(suite):
+            if child.tag in ('properties', 'system-out', 'system-err'):
+                continue
+            if child.tag != 'testcase':
+                raise ValueError(f'unexpected element <{child.tag}> inside <testsuite>')
+            raw_name = (child.attrib.get('name') or '').strip()
+            status_attr = (child.attrib.get('status') or '').strip().lower()
+            child_tags = {sub.tag for sub in list(child)}
+            out.append({
+                'name': raw_name,
+                'failed': ('failure' in child_tags) or (status_attr in ('fail', 'failed', 'failure')),
+                'errored': ('error' in child_tags) or (status_attr in ('error', 'errored')),
+                'skipped': ('skipped' in child_tags) or (status_attr in ('skip', 'skipped')),
+            })
+    return out, suite_errors
 
 
 def validate_precheck_xml(
@@ -248,71 +271,104 @@ def validate_precheck_xml(
     exit_code: int = 0,
     input_gds_sha256: str | None = None,
     expected_gds_sha256: str | None = None,
+    require_gds_binding: bool = False,
     results_md_text: str | None = None,
 ) -> dict[str, Any]:
-    """Strictly parse and validate Tiny Tapeout official precheck JUnit `results.xml` against shuttle profile."""
+    """Strictly parse and validate Tiny Tapeout official precheck JUnit `results.xml` against shuttle profile (P0-03/P0-04)."""
     rev = resolve_precheck_revision(shuttle, tools_sha, action_sha=action_sha)
     expected_checks: tuple[str, ...] = rev['checks']
     errors: list[dict[str, str]] = []
+    unverified_reasons: list[dict[str, str]] = []
 
     if type(exit_code) is not int or exit_code != 0:
         errors.append({'code': 'precheck_nonzero_exit', 'detail': f'official precheck exited with {exit_code!r} (expected 0)'})
 
-    if input_gds_sha256 is not None and expected_gds_sha256 is not None:
-        if hex_digest(input_gds_sha256, 'input_gds_sha256') != hex_digest(expected_gds_sha256, 'expected_gds_sha256'):
+    gds_binding_verified = False
+    norm_input_gds: str | None = None
+    norm_expected_gds: str | None = None
+    if expected_gds_sha256 is not None:
+        norm_expected_gds = hex_digest(expected_gds_sha256, 'expected_gds_sha256')
+    if input_gds_sha256 is not None:
+        norm_input_gds = hex_digest(input_gds_sha256, 'input_gds_sha256')
+
+    if norm_expected_gds is not None or require_gds_binding:
+        if norm_input_gds is None:
+            unverified_reasons.append({
+                'code': 'missing_precheck_gds_sha256',
+                'detail': 'independent precheck input GDS SHA-256 is missing; cannot verify XML matches submission GDS',
+            })
+        elif norm_expected_gds is None:
+            unverified_reasons.append({
+                'code': 'missing_expected_gds_sha256',
+                'detail': 'expected submission GDS SHA-256 is missing',
+            })
+        elif norm_input_gds != norm_expected_gds:
             errors.append({
                 'code': 'precheck_gds_sha_mismatch',
                 'detail': 'precheck input GDS SHA-256 differs from verified submission GDS SHA-256 (stale or mismatched XML)',
             })
+        else:
+            gds_binding_verified = True
 
-    if not isinstance(xml_text, str) or not xml_text.strip():
-        errors.append({'code': 'empty_precheck_xml', 'detail': 'precheck results.xml is empty'})
+    def _result(
+        *,
+        checks_found: list[str],
+        missing: list[str] = [],
+        unexpected: list[str] = [],
+        failed_checks: list[str] = [],
+        errored_checks: list[str] = [],
+        skipped_checks: list[str] = [],
+        xml_sha: str | None = None,
+    ) -> dict[str, Any]:
+        all_issues = [*errors, *unverified_reasons]
+        if errors:
+            status = 'FAIL'
+        elif unverified_reasons:
+            status = 'UNVERIFIED'
+        else:
+            status = 'PASS'
         return {
             'schema': 'prism.tt-precheck-verification/v1',
-            'ok': False,
+            'status': status,
+            'ok': status == 'PASS',
             'shuttle': shuttle,
             'tools_sha': rev['tools_sha'],
             'action_sha': rev['action_sha'],
             'precheck_label': rev['label'],
-            'checks_found': [],
-            'errors': errors,
+            'exit_code': exit_code if type(exit_code) is int else -1,
+            'gds_binding_verified': gds_binding_verified,
+            **({'input_gds_sha256': norm_input_gds} if norm_input_gds else {}),
+            **({'expected_gds_sha256': norm_expected_gds} if norm_expected_gds else {}),
+            'expected_count': len(expected_checks),
+            'found_count': len(checks_found),
+            'checks_found': checks_found,
+            'missing': list(missing),
+            'unexpected': list(unexpected),
+            'failed_checks': list(failed_checks),
+            'errored_checks': list(errored_checks),
+            'skipped_checks': list(skipped_checks),
+            **({'xml_sha256': xml_sha} if xml_sha else {}),
+            'errors': all_issues,
             'precheck_sufficient_for_tapeout': False,
             'independent_signoff_required': list(INDEPENDENT_SIGNOFF_REQUIRED),
         }
+
+    if not isinstance(xml_text, str) or not xml_text.strip():
+        errors.append({'code': 'empty_precheck_xml', 'detail': 'precheck results.xml is empty'})
+        return _result(checks_found=[])
 
     # Refuse DOCTYPE / ENTITY XML bombs
     if '<!DOCTYPE' in xml_text.upper() or '<!ENTITY' in xml_text.upper():
         errors.append({'code': 'unsafe_xml_entity', 'detail': 'DOCTYPE/ENTITY declarations are forbidden in results.xml'})
-        return {
-            'schema': 'prism.tt-precheck-verification/v1',
-            'ok': False,
-            'shuttle': shuttle,
-            'tools_sha': rev['tools_sha'],
-            'action_sha': rev['action_sha'],
-            'precheck_label': rev['label'],
-            'checks_found': [],
-            'errors': errors,
-            'precheck_sufficient_for_tapeout': False,
-            'independent_signoff_required': list(INDEPENDENT_SIGNOFF_REQUIRED),
-        }
+        return _result(checks_found=[])
 
     try:
-        testcases = _parse_junit_testcases(xml_text)
+        testcases, suite_errors = _parse_junit_testcases(xml_text)
     except ValueError as exc:
         errors.append({'code': 'malformed_precheck_xml', 'detail': f'results.xml parse error: {exc}'})
-        return {
-            'schema': 'prism.tt-precheck-verification/v1',
-            'ok': False,
-            'shuttle': shuttle,
-            'tools_sha': rev['tools_sha'],
-            'action_sha': rev['action_sha'],
-            'precheck_label': rev['label'],
-            'checks_found': [],
-            'errors': errors,
-            'precheck_sufficient_for_tapeout': False,
-            'independent_signoff_required': list(INDEPENDENT_SIGNOFF_REQUIRED),
-        }
+        return _result(checks_found=[])
 
+    errors.extend(suite_errors)
     if not testcases:
         errors.append({'code': 'empty_testcases', 'detail': 'results.xml contains zero <testcase> entries'})
 
@@ -360,26 +416,15 @@ def validate_precheck_xml(
     if results_md_text is not None and not results_md_text.strip():
         errors.append({'code': 'empty_results_md', 'detail': 'precheck reports/results.md is empty'})
 
-    return {
-        'schema': 'prism.tt-precheck-verification/v1',
-        'ok': len(errors) == 0,
-        'shuttle': shuttle,
-        'tools_sha': rev['tools_sha'],
-        'action_sha': rev['action_sha'],
-        'precheck_label': rev['label'],
-        'expected_count': len(expected_checks),
-        'found_count': len(names),
-        'checks_found': names,
-        'missing': missing,
-        'unexpected': unexpected,
-        'failed_checks': failed_checks,
-        'errored_checks': errored_checks,
-        'skipped_checks': skipped_checks,
-        'xml_sha256': digest({'xml': xml_text}),
-        'errors': errors,
-        'precheck_sufficient_for_tapeout': False,
-        'independent_signoff_required': list(INDEPENDENT_SIGNOFF_REQUIRED),
-    }
+    return _result(
+        checks_found=names,
+        missing=missing,
+        unexpected=unexpected,
+        failed_checks=failed_checks,
+        errored_checks=errored_checks,
+        skipped_checks=skipped_checks,
+        xml_sha=digest({'xml': xml_text}),
+    )
 
 
 def build_tt_evidence_bundle(
@@ -405,16 +450,27 @@ def build_tt_evidence_bundle(
     """Assemble canonical Tiny Tapeout traceability bundle separating official precheck and PRISM extras."""
     if state not in ARTIFACT_STATES:
         raise ValueError(f'invalid artifact state {state!r}; expected one of {sorted(ARTIFACT_STATES)}')
+    if state == 'official_actions_artifact' and (artifact_id is None or not artifact_sha256 or run_id is None):
+        raise ValueError(
+            'state=official_actions_artifact requires verified GitHub Actions run_id, artifact_id, and artifact_sha256'
+        )
     prof = get_shuttle_profile(shuttle, flow=flow)
     rev = resolve_precheck_revision(shuttle, tools_sha, action_sha=action_sha)
 
     d_sha = commit_sha(design_sha)
     s_sha = commit_sha(submission_sha)
+    actions_verified = bool(
+        state in ('official_actions_artifact', 'shuttle_recorded')
+        and run_id is not None
+        and artifact_id is not None
+        and bool(artifact_sha256)
+    )
 
     norm_masks = {k: hex_digest(v, f'mask.{k}') for k, v in sorted((mask_hashes or {}).items())}
     bundle: dict[str, Any] = {
         'schema': 'prism.tt-chip-evidence/v1',
         'state': state,
+        'official_actions_verified': actions_verified,
         'shuttle': shuttle,
         'pdk': prof['pdk'],
         'pdk_sha': prof['pdk_sha'],

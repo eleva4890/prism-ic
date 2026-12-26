@@ -134,6 +134,23 @@ ACL は選択したパスの通過権と対象ファイルの読取権だけを�
 
 Controller 側は Pi の起動前に `PRISM_GATE_UID` に運用者の Linux UID、`PRISM_HG1_REPO_ID` に対象 ID を設定し、両方を `export` する。[待受開始から 180 秒以内](../packages/prism-cli/prism_runtime/gate_card.py)に対象マージで前景 checkpoint を実行し、Controller がソケットに接続する。`card_delivered` はカードを送信したことだけを示す。運用者専用のディレクトリに UNIX ソケットを作成し、双方の UID をカーネルから照合する。異なる UID の接続を捨てても締切は延長しない。要求は空、応答は検証済みの未承認カード 1 件だけ。署名や更新の RPC は提供しない。票は署名時に運用者側で原本・台帳・CI と再照合する。再実行には新しい待受が必要。異常終了で同名のソケットが残ったら、運用者が待受終了と所有者を確認するまで再起動しない。
 
+## 隔離 `chip` Worker 向け HG1 Freeze 証明書（Gate → Worker）
+
+`prism-gate` と `prism-worker` を別 UID で分離している場合、`prism-worker` には `prism-gate` の `~/.prism/personal-v1` 台帳や秘密鍵の読取権限を与えません。代わりに `prism-gate` が読み取り専用（`0644`、`prism-gate` 所有）の署名付き HG1 Freeze 証明書（`prism.hg1-freeze-attestation/v1`）をチップ外へ出力し、`prism-worker` はその署名と凍結コミット内の `contract` / `plan` / `verify/` ハッシュを独立検証して正式なブロック開発（`prismRefineBlock` / `oracle-work` / `oracle-dag`）を継続します。
+
+```bash
+# prism-gate 側（--activate 時の --freeze-attestation-out または単独出力）
+"$PRISM_CLI" hg1-decision --mode chip --root "$GATE_CHIP" --repo-id "$REPO_ID" \
+  --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" \
+  --export-freeze-attestation /var/lib/prism-hg1/attestations/chip-hg1.json --json
+
+# prism-worker 側（Pi 起動前の環境変数または --freeze-attestation）
+export PRISM_FREEZE_ATTESTATION=/var/lib/prism-hg1/attestations/chip-hg1.json
+"$PRISM_CLI" oracle-work --root "$WORKER_CHIP" --frozen "$FROZEN_SHA" --work W_core --repo-id "$REPO_ID" --json
+```
+
+`prism-worker` 所有ファイル・他者書込可能ファイル・改ざん・期限切れ・`hg1-trustful --revoke` 後の失効済み証明書はすべて fail-closed で拒否されます（[ci/uid_handoff.py](../ci/uid_handoff.py) で実 OS UID により回帰試験済み）。
+
 ## 検査と実機受入
 
 [通常の Pi 試験](../CONTRIBUTING.ja.md#pi)は試験専用の子プロセスと模擬推論を使用する。Docker を使う開発試験は同じ環境で本体ルートから行う。通常の Docker ソケットはこの試験専用。実運用の検査や受入記録の代替にしない。

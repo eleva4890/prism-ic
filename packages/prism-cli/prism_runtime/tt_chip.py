@@ -46,6 +46,193 @@ _MAX_ZIP_ENTRY_BYTES = 16 * 1024 * 1024
 _MAX_ZIP_TOTAL_BYTES = 64 * 1024 * 1024
 
 
+def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
+    """Inspect a real GDSII binary stream file to extract its actual top-level cell name(s) (P0-05).
+
+    Pure-Python GDSII record parser: validates HEADER/BGNLIB/BGNSTR/STRNAME/SNAME/ENDSTR/ENDLIB
+    framing and never falls back to a declared or CLI-supplied name.
+    """
+    if not gds_path.is_file():
+        return {
+            'status': 'MISSING',
+            'path': str(gds_path),
+            'top_cells': [],
+            'defined_cells': [],
+            'observed_top_cell': None,
+            'detail': f'GDS file does not exist: {gds_path.name}',
+        }
+    try:
+        data = read_file(gds_path)
+    except (OSError, ValueError) as exc:
+        return {
+            'status': 'INVALID',
+            'path': str(gds_path),
+            'top_cells': [],
+            'defined_cells': [],
+            'observed_top_cell': None,
+            'detail': f'cannot read GDS file: {exc}',
+        }
+    if len(data) < 12:
+        return {
+            'status': 'INVALID',
+            'path': str(gds_path),
+            'top_cells': [],
+            'defined_cells': [],
+            'observed_top_cell': None,
+            'detail': 'GDS file is empty or shorter than minimum GDSII header',
+        }
+
+    offset = 0
+    saw_header = False
+    saw_endlib = False
+    in_struct = False
+    defined: list[str] = []
+    defined_set: set[str] = set()
+    referenced: set[str] = set()
+
+    while offset < len(data):
+        if offset + 4 > len(data):
+            return {
+                'status': 'INVALID',
+                'path': str(gds_path),
+                'top_cells': [],
+                'defined_cells': [],
+                'observed_top_cell': None,
+                'detail': f'truncated GDSII record header at byte {offset}',
+            }
+        rec_len, rec_type, data_type = struct.unpack('>HBB', data[offset:offset + 4])
+        if rec_len < 4 or offset + rec_len > len(data):
+            return {
+                'status': 'INVALID',
+                'path': str(gds_path),
+                'top_cells': [],
+                'defined_cells': [],
+                'observed_top_cell': None,
+                'detail': f'invalid GDSII record length {rec_len} at byte {offset}',
+            }
+        payload = data[offset + 4:offset + rec_len]
+        tag = (rec_type << 8) | data_type
+        if offset == 0:
+            if tag != 0x0002 or rec_len != 6:
+                return {
+                    'status': 'INVALID',
+                    'path': str(gds_path),
+                    'top_cells': [],
+                    'defined_cells': [],
+                    'observed_top_cell': None,
+                    'detail': 'file does not begin with valid GDSII HEADER (0x0002) record',
+                }
+            saw_header = True
+        elif tag == 0x0502:  # BGNSTR
+            if in_struct:
+                return {
+                    'status': 'INVALID',
+                    'path': str(gds_path),
+                    'top_cells': [],
+                    'defined_cells': [],
+                    'observed_top_cell': None,
+                    'detail': 'nested BGNSTR without ENDSTR',
+                }
+            in_struct = True
+        elif tag == 0x0606:  # STRNAME
+            if not in_struct:
+                return {
+                    'status': 'INVALID',
+                    'path': str(gds_path),
+                    'top_cells': [],
+                    'defined_cells': [],
+                    'observed_top_cell': None,
+                    'detail': 'STRNAME outside structure',
+                }
+            try:
+                name = payload.rstrip(b'\x00').decode('ascii')
+            except UnicodeDecodeError:
+                return {
+                    'status': 'INVALID',
+                    'path': str(gds_path),
+                    'top_cells': [],
+                    'defined_cells': [],
+                    'observed_top_cell': None,
+                    'detail': 'non-ASCII STRNAME in GDSII stream',
+                }
+            if not name:
+                return {
+                    'status': 'INVALID',
+                    'path': str(gds_path),
+                    'top_cells': [],
+                    'defined_cells': [],
+                    'observed_top_cell': None,
+                    'detail': 'empty STRNAME in GDSII stream',
+                }
+            if name not in defined_set:
+                defined_set.add(name)
+                defined.append(name)
+        elif tag == 0x1206:  # SNAME (SREF / AREF target)
+            try:
+                ref_name = payload.rstrip(b'\x00').decode('ascii')
+            except UnicodeDecodeError:
+                ref_name = ''
+            if ref_name:
+                referenced.add(ref_name)
+        elif tag == 0x0700:  # ENDSTR
+            if not in_struct:
+                return {
+                    'status': 'INVALID',
+                    'path': str(gds_path),
+                    'top_cells': [],
+                    'defined_cells': [],
+                    'observed_top_cell': None,
+                    'detail': 'ENDSTR without BGNSTR',
+                }
+            in_struct = False
+        elif tag == 0x0400:  # ENDLIB
+            saw_endlib = True
+            offset += rec_len
+            # Allow zero-padding tail (GDSII 2048-byte tape blocks) only if all remaining bytes are NUL.
+            if any(b != 0 for b in data[offset:]):
+                return {
+                    'status': 'INVALID',
+                    'path': str(gds_path),
+                    'top_cells': [],
+                    'defined_cells': [],
+                    'observed_top_cell': None,
+                    'detail': 'unexpected non-zero trailing bytes after GDSII ENDLIB',
+                }
+            break
+        offset += rec_len
+
+    if not saw_header or not saw_endlib or in_struct or not defined:
+        return {
+            'status': 'INVALID',
+            'path': str(gds_path),
+            'top_cells': [],
+            'defined_cells': defined,
+            'observed_top_cell': None,
+            'detail': 'incomplete GDSII library (missing HEADER, ENDLIB, balanced ENDSTR, or structures)',
+        }
+
+    top_cells = [c for c in defined if c not in referenced]
+    if len(top_cells) == 1:
+        return {
+            'status': 'VERIFIED',
+            'path': str(gds_path),
+            'sha256': sha256(data).hexdigest(),
+            'top_cells': top_cells,
+            'defined_cells': defined,
+            'observed_top_cell': top_cells[0],
+            'detail': f'verified GDSII top cell: {top_cells[0]}',
+        }
+    return {
+        'status': 'AMBIGUOUS',
+        'path': str(gds_path),
+        'sha256': sha256(data).hexdigest(),
+        'top_cells': top_cells,
+        'defined_cells': defined,
+        'observed_top_cell': None,
+        'detail': f'ambiguous GDSII top cells: {top_cells}',
+    }
+
+
 def _load_yaml_file(path: Path) -> dict[str, Any]:
     raw = read_file(path)
     doc = yaml.safe_load(raw.decode('utf-8'))
@@ -196,6 +383,8 @@ def chip_import(args) -> dict[str, Any]:
     )
     top = info_res['top_module']
     iface_res: dict[str, Any] = {'ok': False, 'errors': []}
+    gds_inspection: dict[str, Any] | None = None
+    extra_warnings: list[str] = []
     if args.flow == 'digital':
         src_files = (info_doc.get('project') or {}).get('source_files') or []
         combined_v = '\n'.join(
@@ -204,12 +393,15 @@ def chip_import(args) -> dict[str, Any]:
             if isinstance(rel, str) and (src_root / 'src' / rel).is_file()
         )
         iface_res = validate_digital_verilog(combined_v, expected_top=top)
+        ready_for_submission = bool(info_res['ok'] and iface_res['ok'])
+        overall_ok = ready_for_submission
     else:
         v_path = src_root / 'src/project.v'
         lef_path = src_root / f'lef/{top}.lef' if top else src_root / 'lef/missing.lef'
+        gds_path = src_root / f'gds/{top}.gds' if top else src_root / 'gds/missing.gds'
         v_txt = v_path.read_text(encoding='utf-8') if v_path.is_file() else ''
         lef_txt = lef_path.read_text(encoding='utf-8') if lef_path.is_file() else ''
-        gds_top = args.gds_top or top
+        gds_inspection = inspect_gds_top_cells(gds_path)
         iface_res = validate_analog_interface(
             shuttle=args.shuttle,
             expected_top=top,
@@ -217,8 +409,19 @@ def chip_import(args) -> dict[str, Any]:
             declared_analog_pins=int(info_res['declared_analog_pins']),
             verilog_stub=v_txt,
             lef_text=lef_txt,
-            gds_top_cell=gds_top,
+            observed_gds_top_cell=gds_inspection['observed_top_cell'],
+            gds_verification_status=gds_inspection['status'],
+            declared_gds_top_arg=args.gds_top,
         )
+        ready_for_submission = bool(info_res['ok'] and iface_res['ok'] and iface_res.get('gds_verified') is True)
+        if getattr(args, 'allow_missing_gds', False) and gds_inspection['status'] == 'MISSING':
+            non_gds_errors = [e for e in iface_res['errors'] if e.get('code') != 'missing_gds_file']
+            extra_warnings.append(
+                'GDS file is missing (--allow-missing-gds pre-layout intake only; gds_verified=false, ready_for_submission=false)'
+            )
+            overall_ok = bool(info_res['ok'] and not non_gds_errors)
+        else:
+            overall_ok = ready_for_submission
 
     origin_res = github.diagnose_origin(src_root, mode='chip', role='tt_read_import')
     pins = shuttle_pin_summary(
@@ -230,13 +433,16 @@ def chip_import(args) -> dict[str, Any]:
     )
     return {
         'schema': 'prism.tt-chip-import/v1',
-        'ok': bool(info_res['ok'] and iface_res['ok']),
+        'ok': overall_ok,
+        'ready_for_submission': ready_for_submission,
         'read_only': True,
         'source_renamed': False,
         'origin': origin_res,
         'shuttle_pins': pins,
         'info_check': info_res,
         'interface_check': iface_res,
+        **({'gds_inspection': gds_inspection} if gds_inspection is not None else {}),
+        **({'warnings': extra_warnings} if extra_warnings else {}),
         'pre_push_warnings': list(PRE_PUSH_SIDE_EFFECT_WARNINGS),
         'can_promote': False,
         'can_publish': False,
@@ -297,7 +503,8 @@ def chip_stage(args) -> dict[str, Any]:
     else:
         v_bytes = read_file(src_root / 'src/project.v')
         lef_bytes = read_file(src_root / f'lef/{top}.lef')
-        gds_bytes = read_file(src_root / f'gds/{top}.gds')
+        gds_path = src_root / f'gds/{top}.gds'
+        gds_inspection = inspect_gds_top_cells(gds_path)
         iface = validate_analog_interface(
             shuttle=args.shuttle,
             expected_top=top,
@@ -305,10 +512,13 @@ def chip_stage(args) -> dict[str, Any]:
             declared_analog_pins=int(info_res['declared_analog_pins']),
             verilog_stub=v_bytes.decode('utf-8', errors='replace'),
             lef_text=lef_bytes.decode('utf-8', errors='replace'),
-            gds_top_cell=args.gds_top or top,
+            observed_gds_top_cell=gds_inspection['observed_top_cell'],
+            gds_verification_status=gds_inspection['status'],
+            declared_gds_top_arg=args.gds_top,
         )
         if not iface['ok']:
             raise ValueError(f'analog interface check failed: {iface["errors"][0]["detail"]}')
+        gds_bytes = read_file(gds_path)
         tree['src/project.v'] = v_bytes
         tree[f'lef/{top}.lef'] = lef_bytes
         tree[f'gds/{top}.gds'] = gds_bytes
@@ -396,21 +606,24 @@ def chip_verify(args) -> dict[str, Any]:
     if args.precheck_xml is not None:
         xml_text = read_file(args.precheck_xml).decode('utf-8')
         md_text = read_file(args.precheck_md).decode('utf-8') if args.precheck_md is not None else None
+        # P0-03: NEVER backfill input_gds_sha256 from mask_hashes['gds']! Require independent precheck GDS hash.
         precheck_res = validate_precheck_xml(
             xml_text,
             shuttle=args.shuttle,
             tools_sha=args.tools_sha or prof['default_tools_sha'],
             action_sha=args.action_sha,
             exit_code=args.precheck_exit_code,
-            input_gds_sha256=args.precheck_gds_sha256 or mask_hashes['gds'],
+            input_gds_sha256=args.precheck_gds_sha256,
             expected_gds_sha256=mask_hashes['gds'],
+            require_gds_binding=True,
             results_md_text=md_text,
         )
         if not precheck_res['ok']:
-            raise ValueError(f'official precheck XML verification failed: {precheck_res["errors"][0]["detail"]}')
+            raise ValueError(
+                f'official precheck XML verification {precheck_res["status"]}: {precheck_res["errors"][0]["detail"]}'
+            )
 
     shuttle_rec_res = None
-    state = 'official_actions_artifact'
     if args.shuttle_record is not None:
         if args.project_id is None or not args.shuttle_commit_sha:
             raise ValueError('--shuttle-record requires --project-id and --shuttle-commit-sha')
@@ -426,6 +639,11 @@ def chip_verify(args) -> dict[str, Any]:
         if not shuttle_rec_res['ok']:
             raise ValueError(f'shuttle record verification failed: {shuttle_rec_res["errors"][0]["detail"]}')
         state = 'shuttle_recorded'
+    elif args.artifact_id is not None and args.artifact_sha256 is not None:
+        state = 'official_actions_artifact'
+    else:
+        # P0-03: Never claim official_actions_artifact without verified Actions artifact_id + artifact_sha256.
+        state = 'unverified_local_archive'
 
     bundle = build_tt_evidence_bundle(
         shuttle=args.shuttle,

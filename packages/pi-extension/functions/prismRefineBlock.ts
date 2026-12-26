@@ -13,7 +13,7 @@ const sha = (v: JsonValue) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
 const commitHex = (v: JsonValue): v is string => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
 const NODE_RE = /^[A-Za-z][A-Za-z0-9_]{0,95}$/;
 const CHIP_ALLOWED_KEYS = new Set([
-  'node', 'base', 'candidate', 'repo_id', 'dry_run_unfrozen',
+  'node', 'base', 'candidate', 'repo_id', 'dry_run_unfrozen', 'freeze_attestation',
   'max_attempts', 'trial_ledger', 'artifacts_out', 'timeout_sec', 'step_timeout_ms',
 ]);
 const operations = { verify: 'gate-check', prepare: 'prepare', validate: 'prepare --charter',
@@ -261,6 +261,7 @@ type ChipOracleOpts = {
   candidate: string;
   node: string;
   repoId?: number;
+  freezeAttestation?: string;
   dryRunUnfrozen: boolean;
   trialLedger?: string;
   artifactsOut?: string;
@@ -284,6 +285,11 @@ async function runChipOracleWork(ctx: Context, opts: ChipOracleOpts): Promise<Ch
   if (opts.repoId !== undefined) {
     shellEnv.PRISM_REPO_ID = String(opts.repoId);
     cmd += ' --repo-id "$PRISM_REPO_ID"';
+    const effAtt = opts.freezeAttestation || env.PRISM_FREEZE_ATTESTATION;
+    if (effAtt) {
+      shellEnv.PRISM_FREEZE_ATTESTATION = effAtt;
+      cmd += ' --freeze-attestation "$PRISM_FREEZE_ATTESTATION"';
+    }
   } else if (opts.dryRunUnfrozen) {
     cmd += ' --dry-run-unfrozen';
   }
@@ -425,6 +431,12 @@ async function runChipRefineBlock(args: Data, ctx: Context): Promise<{ report: D
   if (args.artifacts_out !== undefined && typeof args.artifacts_out !== 'string') {
     throw new Error('Invalid artifacts_out');
   }
+  const freezeAttestation = typeof args.freeze_attestation === 'string'
+    ? assertExternalPath(args.freeze_attestation, 'freeze_attestation')
+    : undefined;
+  if (args.freeze_attestation !== undefined && typeof args.freeze_attestation !== 'string') {
+    throw new Error('Invalid freeze_attestation');
+  }
 
   // Clean worktree guard: refuse uncommitted changes so measured Git commits match the workspace.
   const statusRes = await ctx.shell('git status --porcelain', { timeoutMs: 15_000 });
@@ -509,6 +521,7 @@ async function runChipRefineBlock(args: Data, ctx: Context): Promise<{ report: D
     candidate: startCandidate,
     node,
     repoId,
+    freezeAttestation,
     dryRunUnfrozen,
     trialLedger,
     artifactsOut,
@@ -608,6 +621,7 @@ async function runChipRefineBlock(args: Data, ctx: Context): Promise<{ report: D
       candidate: currentCandidate,
       node,
       repoId,
+      freezeAttestation,
       dryRunUnfrozen,
       trialLedger,
       artifactsOut,
@@ -704,6 +718,31 @@ async function runChipRefineBlock(args: Data, ctx: Context): Promise<{ report: D
       const auditRef = await ctx.evidence(auditPayload);
       const verdict = String(auditPayload.verdict);
       const finalStatus = verdict === 'VETO' ? 'vetoed' : 'chip_recommendation';
+      // P1-02: Compute full cumulative commit range & target tree SHA so multi-trial patches never drop earlier attempts!
+      const trialCommits = history.map(h => String(h.candidate_commit));
+      let winningTreeSha = '';
+      if (finalStatus === 'chip_recommendation') {
+        const ancRes = await ctx.shell('git merge-base --is-ancestor "$PRISM_START_COMMIT" "$PRISM_WIN_COMMIT"', {
+          timeoutMs: 15_000,
+          env: { PRISM_START_COMMIT: startCandidate, PRISM_WIN_COMMIT: nextCand },
+        });
+        if (ancRes.exitCode !== 0) {
+          throw new Error(
+            `Winning candidate ${nextCand.slice(0, 12)} is not a clean descendant of start commit ${startCandidate.slice(0, 12)}; re-verify required`,
+          );
+        }
+        const treeRes = await ctx.shell('git rev-parse "${PRISM_WIN_COMMIT}^{tree}"', {
+          timeoutMs: 15_000,
+          env: { PRISM_WIN_COMMIT: nextCand },
+        });
+        if (treeRes.exitCode === 0) winningTreeSha = (treeRes.stdout || '').trim();
+      }
+      const applyHint = trialCommits.length > 1
+        ? `git cherry-pick ${startCandidate}..${nextCand}`
+        : `git cherry-pick ${nextCand}`;
+      const verifyTreeCmd = winningTreeSha
+        ? `test "$(git rev-parse HEAD^{tree})" = "${winningTreeSha}"`
+        : '';
       emitChipProgress(
         verdict === 'VETO' ? 'VETOED' : 'PASS',
         verdict === 'VETO'
@@ -719,8 +758,12 @@ async function runChipRefineBlock(args: Data, ctx: Context): Promise<{ report: D
           mode: 'chip',
           node,
           frozen_commit: base,
+          start_commit: startCandidate,
           parent_commit: trialReport.parent_commit ?? startCandidate,
           candidate_commit: nextCand,
+          trial_commits: trialCommits,
+          commit_range: `${startCandidate}..${nextCand}`,
+          ...(winningTreeSha ? { winning_tree_sha: winningTreeSha } : {}),
           patch_sha256: trialReport.patch_sha256 ?? '',
           status: finalStatus,
           attempts: attempt,
@@ -733,7 +776,9 @@ async function runChipRefineBlock(args: Data, ctx: Context): Promise<{ report: D
           audit: auditPayload,
           oracle_report: trialReport,
           history,
-          ...(finalStatus === 'chip_recommendation' ? { apply_hint: `git cherry-pick ${nextCand}` } : {}),
+          ...(finalStatus === 'chip_recommendation'
+            ? { apply_hint: applyHint, ...(verifyTreeCmd ? { verify_tree_cmd: verifyTreeCmd } : {}) }
+            : {}),
         },
         archive: {
           stage1: { ...stage1Ref },
@@ -803,6 +848,7 @@ export const prismRefineBlock: WorkflowFunction = {
       base: { type: 'string', pattern: '^[a-f0-9]{40}$' },
       candidate: { type: 'string', pattern: '^[a-f0-9]{40}$' },
       repo_id: { type: 'integer', minimum: 1 },
+      freeze_attestation: { type: 'string', minLength: 1, maxLength: 512 },
       dry_run_unfrozen: { type: 'boolean' },
       max_attempts: { type: 'integer', minimum: 1, maximum: 12 },
       trial_ledger: { type: 'string', minLength: 1, maxLength: 512 },

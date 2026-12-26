@@ -473,11 +473,14 @@ def validate_analog_interface(
     declared_analog_pins: int,
     verilog_stub: str,
     lef_text: str,
-    gds_top_cell: str,
+    gds_top_cell: str | None = None,
+    observed_gds_top_cell: str | None = None,
+    gds_verification_status: str | None = None,
+    declared_gds_top_arg: str | None = None,
     wired_ua_indices: list[int] | tuple[int, ...] | None = None,
     reserved_analog_pins: int | None = None,
 ) -> dict[str, Any]:
-    """Cross-verify analog/custom_gds YAML top, Verilog stub, LEF MACRO, GDS top cell, power pins, and ua[0..5]."""
+    """Cross-verify analog/custom_gds YAML top, Verilog stub, LEF MACRO, observed GDS top cell, power pins, and ua[0..5]."""
     prof = get_shuttle_profile(shuttle, flow='custom_gds')
     errors: list[dict[str, str]] = []
 
@@ -488,8 +491,44 @@ def validate_analog_interface(
         errors.append({'code': 'verilog_top_mismatch', 'detail': f'src/project.v module {mod_name!r} != {expected_top!r}'})
     if lef_macro != expected_top:
         errors.append({'code': 'lef_macro_mismatch', 'detail': f'LEF MACRO {lef_macro!r} != {expected_top!r}'})
-    if gds_top_cell != expected_top:
-        errors.append({'code': 'gds_top_mismatch', 'detail': f'GDS top cell {gds_top_cell!r} != {expected_top!r}'})
+
+    # P0-05: Separate declared top module from actually observed GDS top cell; never synthesize GDS verification!
+    if gds_verification_status is not None:
+        eff_gds_status = gds_verification_status
+        eff_observed = observed_gds_top_cell
+        if eff_gds_status == 'MISSING':
+            errors.append({'code': 'missing_gds_file', 'detail': f'required GDS file gds/{expected_top}.gds is missing'})
+        elif eff_gds_status == 'INVALID':
+            errors.append({'code': 'invalid_gds_file', 'detail': f'GDS file gds/{expected_top}.gds is empty or invalid GDSII binary'})
+        elif eff_gds_status == 'AMBIGUOUS':
+            errors.append({'code': 'ambiguous_gds_top_cell', 'detail': f'GDS file has multiple top cells; expected single top cell {expected_top!r}'})
+        elif eff_observed != expected_top:
+            eff_gds_status = 'MISMATCH'
+            errors.append({'code': 'gds_top_mismatch', 'detail': f'observed GDS top cell {eff_observed!r} != {expected_top!r}'})
+        if declared_gds_top_arg is not None and eff_observed is not None and declared_gds_top_arg != eff_observed:
+            errors.append({
+                'code': 'declared_gds_top_mismatch',
+                'detail': f'--gds-top {declared_gds_top_arg!r} disagrees with observed GDS top cell {eff_observed!r}',
+            })
+        gds_verified = (eff_gds_status == 'VERIFIED' and eff_observed == expected_top and not any(
+            e['code'] in ('missing_gds_file', 'invalid_gds_file', 'ambiguous_gds_top_cell', 'gds_top_mismatch', 'declared_gds_top_mismatch')
+            for e in errors
+        ))
+    else:
+        if not gds_top_cell:
+            eff_gds_status = 'MISSING'
+            eff_observed = None
+            gds_verified = False
+            errors.append({'code': 'missing_gds_file', 'detail': f'required GDS top cell missing for {expected_top!r}'})
+        elif gds_top_cell != expected_top:
+            eff_gds_status = 'MISMATCH'
+            eff_observed = gds_top_cell
+            gds_verified = False
+            errors.append({'code': 'gds_top_mismatch', 'detail': f'GDS top cell {gds_top_cell!r} != {expected_top!r}'})
+        else:
+            eff_gds_status = 'VERIFIED'
+            eff_observed = gds_top_cell
+            gds_verified = True
 
     # Digital control ports must still exist on the TT analog wrapper stub
     for pname, (want_dir, want_w) in _DIGITAL_PORTS.items():
@@ -551,9 +590,13 @@ def validate_analog_interface(
         'ok': len(errors) == 0,
         'shuttle': shuttle,
         'top_module': expected_top,
+        'declared_top_module': expected_top,
         'verilog_module': mod_name or '',
         'lef_macro': lef_macro or '',
-        'gds_top_cell': gds_top_cell,
+        'gds_top_cell': eff_observed or '',
+        'observed_gds_top_cell': eff_observed,
+        'gds_verification_status': eff_gds_status,
+        'gds_verified': gds_verified,
         'uses_vapwr': uses_vapwr,
         'analog_pins': {
             'declared': declared_analog_pins,

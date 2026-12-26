@@ -120,6 +120,40 @@ def materialize_patch_commit(root, parent, file_updates: dict[str, bytes], work_
     return new_sha
 
 
+def verify_trial_chain(root, base_commit: str, candidate_commit: str) -> dict:
+    """Verify cumulative multi-trial commit ancestry and compute exact apply range + target tree SHA (P1-02)."""
+    base_sha = commit_sha(base_commit)
+    cand_sha = commit_sha(candidate_commit)
+    if base_sha == cand_sha:
+        raise ValueError('candidate_commit equals base_commit (no trial commits to apply)')
+    mb = git(root, 'merge-base', base_sha, cand_sha).decode('ascii').strip()
+    if mb != base_sha:
+        raise ValueError(
+            f'candidate_commit {cand_sha[:12]} is not a clean descendant of base_commit {base_sha[:12]} '
+            '(base drifted or diverged; re-verify candidate against current base)'
+        )
+    raw_list = git(root, 'rev-list', '--reverse', f'{base_sha}..{cand_sha}').decode('ascii').strip()
+    commits = [c.strip() for c in raw_list.splitlines() if c.strip()]
+    if not commits:
+        raise ValueError('empty trial commit chain')
+    tree_sha = git(root, 'rev-parse', f'{cand_sha}^{{tree}}').decode('ascii').strip()
+    apply_cmd = (
+        f'git cherry-pick {cand_sha}'
+        if len(commits) == 1
+        else f'git cherry-pick {base_sha}..{cand_sha}'
+    )
+    return {
+        'base_commit': base_sha,
+        'candidate_commit': cand_sha,
+        'commit_count': len(commits),
+        'trial_commits': commits,
+        'commit_range': f'{base_sha}..{cand_sha}',
+        'winning_tree_sha': tree_sha,
+        'apply_hint': apply_cmd,
+        'verify_tree_cmd': f'test "$(git rev-parse HEAD^{{tree}})" = "{tree_sha}"',
+    }
+
+
 @dataclass(frozen=True)
 class Trial:
     source: Source

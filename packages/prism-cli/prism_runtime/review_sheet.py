@@ -611,6 +611,13 @@ def hg2_review_md(
         '',
     ]
 
+    missing_arts = list(l0.get('missing_artifacts') or [])
+    if missing_arts:
+        lines.extend([
+            f'> 🔴 **Missing Required Tapeout Artifacts（必須成果物欠落）**: `{", ".join(missing_arts)}` — 実ファイル／測定証跡から検証済みハッシュが取得できないため Tapeout 承認不可。',
+            '',
+        ])
+
     if ev['hard_blockers'] or ev['pending_checks']:
         lines.extend([
             '### 解決が必要な Blocker / Pending Check 一覧（Waiver 不可）',

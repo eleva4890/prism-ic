@@ -64,28 +64,56 @@ def stage_status(value):
     return 'PENDING'
 
 
+def evaluate_compute_budget_compliance(budget_accounting):
+    """Enforce frozen compute budget hard caps deterministically (P1-05)."""
+    if not isinstance(budget_accounting, dict):
+        raise ValueError('budget_accounting must be a mapping')
+    hard_cap_usd = _nonneg_int(budget_accounting['hard_cap_usd_cents'], 'budget.hard_cap_usd_cents')
+    spent_usd = _nonneg_int(budget_accounting['spent_usd_cents'], 'budget.spent_usd_cents')
+    max_cpu = _pos_int(budget_accounting['max_cpu_minutes'], 'budget.max_cpu_minutes')
+    spent_cpu = _nonneg_int(budget_accounting['spent_cpu_minutes'], 'budget.spent_cpu_minutes')
+    attempts_used = _nonneg_int(budget_accounting['attempts_used'], 'budget.attempts_used')
+    max_attempts = _pos_int(budget_accounting['max_attempts'], 'budget.max_attempts')
+
+    violations = []
+    if budget_accounting.get('usage_verified') is False:
+        violations.append('compute_budget_unverified: required usage accounting missing')
+    if spent_cpu > max_cpu:
+        violations.append(f'compute_budget_exceeded:cpu_minutes ({spent_cpu} > {max_cpu})')
+    if spent_usd > hard_cap_usd:
+        violations.append(f'compute_budget_exceeded:usd_cents ({spent_usd} > {hard_cap_usd})')
+    if attempts_used > max_attempts:
+        violations.append(f'compute_budget_exceeded:attempts ({attempts_used} > {max_attempts})')
+    if 'max_tokens' in budget_accounting and 'spent_tokens' in budget_accounting:
+        max_tok = _pos_int(budget_accounting['max_tokens'], 'budget.max_tokens')
+        spent_tok = _nonneg_int(budget_accounting['spent_tokens'], 'budget.spent_tokens')
+        if spent_tok > max_tok:
+            violations.append(f'compute_budget_exceeded:tokens ({spent_tok} > {max_tok})')
+    return violations
+
+
 def validate_layer0(layer0):
     """Verify Layer-0 deterministic CI facts and recompute fail-closed all_can_tapeout."""
-    fields(
-        layer0,
-        {
-            'project',
-            'parent_hg1',
-            'candidate_id',
-            'worktree_ref',
-            'fallback_archive_refs',
-            'tapeout_artifacts',
-            'all_can_tapeout',
-            'hg1_freeze_intact',
-            'official_ci_run_id',
-            'nodes',
-            'must_checks',
-            'budget_accounting',
-            'visuals',
-            'hard_blockers',
-        },
-        'hg2 layer0',
-    )
+    allowed_top = {
+        'project',
+        'parent_hg1',
+        'candidate_id',
+        'worktree_ref',
+        'fallback_archive_refs',
+        'tapeout_artifacts',
+        'all_can_tapeout',
+        'hg1_freeze_intact',
+        'official_ci_run_id',
+        'nodes',
+        'must_checks',
+        'budget_accounting',
+        'visuals',
+        'hard_blockers',
+    }
+    for opt_key in ('missing_artifacts', 'artifact_manifest_sha256', 'integration_policy'):
+        if isinstance(layer0, dict) and opt_key in layer0:
+            allowed_top.add(opt_key)
+    fields(layer0, allowed_top, 'hg2 layer0')
     text(layer0['project'], 'layer0.project')
     _check_id(layer0['candidate_id'], 'layer0.candidate_id')
     text(layer0['worktree_ref'], 'layer0.worktree_ref')
@@ -103,15 +131,31 @@ def validate_layer0(layer0):
 
     arts = layer0['tapeout_artifacts']
     fields(arts, {'final_gds_sha256', 'extracted_netlist_sha256', 'ci_signoff_sha256'}, 'layer0.tapeout_artifacts')
+    artifacts_complete = True
     for key, val in arts.items():
-        hex_digest(val, f'tapeout_artifacts.{key}')
+        if val == 'MISSING' and key in ('final_gds_sha256', 'extracted_netlist_sha256'):
+            artifacts_complete = False
+        else:
+            hex_digest(val, f'tapeout_artifacts.{key}')
+    if 'artifact_manifest_sha256' in layer0 and layer0['artifact_manifest_sha256'] is not None:
+        hex_digest(layer0['artifact_manifest_sha256'], 'layer0.artifact_manifest_sha256')
+    if 'missing_artifacts' in layer0:
+        ma = layer0['missing_artifacts']
+        if not isinstance(ma, list) or not all(isinstance(x, str) and text(x, 'missing_artifact') == x for x in ma):
+            raise ValueError('invalid layer0.missing_artifacts')
+        if ma:
+            artifacts_complete = False
 
     nodes = layer0['nodes']
     if not isinstance(nodes, list) or not nodes:
         raise ValueError('layer0.nodes must be a non-empty list')
     seen_nodes = set()
     for row in nodes:
-        fields(row, {'id', 'node_type', 'formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim', 'can_tapeout'}, 'layer0.node')
+        allowed_node = {'id', 'node_type', 'formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim', 'can_tapeout'}
+        for opt_n in ('domain', 'covered_works'):
+            if isinstance(row, dict) and opt_n in row:
+                allowed_node.add(opt_n)
+        fields(row, allowed_node, 'layer0.node')
         nid = _check_id(row['id'], 'layer0.node.id')
         if nid in seen_nodes:
             raise ValueError(f'duplicate node in layer0: {nid}')
@@ -146,17 +190,12 @@ def validate_layer0(layer0):
             raise ValueError('layer0.must_check.passed must be bool')
 
     budget = layer0['budget_accounting']
-    fields(
-        budget,
-        {'hard_cap_usd_cents', 'spent_usd_cents', 'max_cpu_minutes', 'spent_cpu_minutes', 'attempts_used', 'max_attempts'},
-        'layer0.budget_accounting',
-    )
-    _nonneg_int(budget['hard_cap_usd_cents'], 'budget.hard_cap_usd_cents')
-    _nonneg_int(budget['spent_usd_cents'], 'budget.spent_usd_cents')
-    _pos_int(budget['max_cpu_minutes'], 'budget.max_cpu_minutes')
-    _nonneg_int(budget['spent_cpu_minutes'], 'budget.spent_cpu_minutes')
-    _nonneg_int(budget['attempts_used'], 'budget.attempts_used')
-    _pos_int(budget['max_attempts'], 'budget.max_attempts')
+    allowed_bud = {'hard_cap_usd_cents', 'spent_usd_cents', 'max_cpu_minutes', 'spent_cpu_minutes', 'attempts_used', 'max_attempts'}
+    for opt_b in ('usage_verified', 'max_tokens', 'spent_tokens'):
+        if isinstance(budget, dict) and opt_b in budget:
+            allowed_bud.add(opt_b)
+    fields(budget, allowed_bud, 'layer0.budget_accounting')
+    budget_violations = evaluate_compute_budget_compliance(budget)
 
     visuals = layer0['visuals']
     if not isinstance(visuals, list) or not all(isinstance(v, str) and text(v, 'visual') == v for v in visuals):
@@ -171,12 +210,14 @@ def validate_layer0(layer0):
 
     computed = (
         layer0['hg1_freeze_intact']
+        and artifacts_complete
+        and not budget_violations
         and not blockers
         and all(n['can_tapeout'] for n in nodes)
         and all(c['passed'] for c in checks)
     )
     if layer0['all_can_tapeout'] != computed:
-        raise ValueError('layer0.all_can_tapeout disagrees with node/must/blocker facts')
+        raise ValueError('layer0.all_can_tapeout disagrees with node/must/artifact/budget/blocker facts')
     return computed
 
 
@@ -319,6 +360,9 @@ def build_manifest(layer0, audit, models):
             'must_checks': [dict(c) for c in layer0['must_checks']],
             'budget_accounting': dict(layer0['budget_accounting']),
             'visuals': list(layer0['visuals']),
+            **({'missing_artifacts': list(layer0['missing_artifacts'])} if layer0.get('missing_artifacts') else {}),
+            **({'artifact_manifest_sha256': layer0['artifact_manifest_sha256']} if layer0.get('artifact_manifest_sha256') else {}),
+            **({'integration_policy': dict(layer0['integration_policy'])} if 'integration_policy' in layer0 else {}),
         },
         'layer1_reviewer': {
             'model_id': audit['reviewer_model'],
@@ -432,7 +476,11 @@ def _summarize_stage_buckets(required_checks, measured_checks):
     return out
 
 
-def _resolve_artifact_sha(preferred_keys, sources, fallback_payload):
+def _resolve_artifact_sha(preferred_keys, sources):
+    """Resolve a verified 64-hex SHA-256 strictly from real measured/archived artifact sources (P0-01).
+
+    Never synthesizes a fallback digest from Work IDs or metadata.
+    """
     for mapping in sources:
         if not isinstance(mapping, dict):
             continue
@@ -443,7 +491,22 @@ def _resolve_artifact_sha(preferred_keys, sources, fallback_payload):
                     return hex_digest(val, f'artifact.{key}')
                 except ValueError:
                     pass
-    return digest(fallback_payload)
+    return None
+
+
+def _collect_artifact_shas(preferred_keys, sources):
+    found = []
+    for label, mapping in sources:
+        if not isinstance(mapping, dict):
+            continue
+        for key in preferred_keys:
+            val = mapping.get(key)
+            if isinstance(val, str) and len(val) == 64:
+                try:
+                    found.append((label, key, hex_digest(val, f'artifact.{key}')))
+                except ValueError:
+                    pass
+    return found
 
 
 def build_chip_layer0_signoff(
@@ -455,21 +518,29 @@ def build_chip_layer0_signoff(
     candidate_id,
     official_ci_run_id,
     artifact_manifest=None,
+    artifact_manifest_sha256=None,
+    archive_verification_error=None,
+    contract=None,
+    dag_nodes_def=None,
     spent_usd_cents=0,
     spent_cpu_minutes=0,
+    spent_tokens=None,
     attempts_used=None,
     fallback_archive_refs=(),
     visuals=(),
 ):
-    """Deterministically convert verified `oracle-dag` output into a Layer-0 HG2 signoff JSON (F-19)."""
+    """Deterministically convert verified `oracle-dag` output into a Layer-0 HG2 signoff JSON (F-19/P0-01/P0-06/P1-05)."""
     if not isinstance(dag_report, dict) or not isinstance(hg1_manifest, dict):
         raise ValueError('expected dag_report and hg1_manifest objects')
     if hg1_manifest.get('schema') != 'prism.hg1-manifest/v1':
         raise ValueError('expected prism.hg1-manifest/v1 for hg1_manifest')
     _check_id(candidate_id, 'candidate_id')
     text(official_ci_run_id, 'official_ci_run_id')
-    _nonneg_int(spent_usd_cents, 'spent_usd_cents')
-    _nonneg_int(spent_cpu_minutes, 'spent_cpu_minutes')
+    usage_verified = (spent_usd_cents is not None) and (spent_cpu_minutes is not None)
+    eff_spent_usd = 0 if spent_usd_cents is None else _nonneg_int(spent_usd_cents, 'spent_usd_cents')
+    eff_spent_cpu = 0 if spent_cpu_minutes is None else _nonneg_int(spent_cpu_minutes, 'spent_cpu_minutes')
+    if spent_tokens is not None:
+        _nonneg_int(spent_tokens, 'spent_tokens')
 
     frozen_commit = str(dag_report.get('frozen_commit') or '')
     cand_commit = str(dag_report.get('candidate_commit') or '')
@@ -629,34 +700,85 @@ def build_chip_layer0_signoff(
                 'can_tapeout': False,
             })
 
-    # Collect artifact SHA-256 digests deterministically from integration -> work -> artifact_manifest
-    art_sources = []
+    # P0-01: Collect artifact SHA-256 digests strictly from verified measurements and archived manifest (no fallback!).
+    labeled_sources = []
     for iid in sorted(integ_results):
-        art_sources.append((integ_results[iid].get('measurement') or {}).get('artifacts') or {})
+        labeled_sources.append((f'integration:{iid}', (integ_results[iid].get('measurement') or {}).get('artifacts') or {}))
     for wid in sorted(work_results):
-        art_sources.append((work_results[wid].get('measurement') or {}).get('artifacts') or {})
+        labeled_sources.append((f'work:{wid}', (work_results[wid].get('measurement') or {}).get('artifacts') or {}))
+    flat_manifest = {}
     if isinstance(artifact_manifest, dict) and isinstance(artifact_manifest.get('nodes'), dict):
-        flat_manifest = {}
-        for nid, n_entry in sorted(artifact_manifest['nodes'].items()):
+        for _nid, n_entry in sorted(artifact_manifest['nodes'].items()):
             for rel, meta in sorted((n_entry.get('files') or {}).items()):
                 if isinstance(meta, dict) and isinstance(meta.get('sha256'), str):
                     flat_manifest[rel] = meta['sha256']
                     if '.' in rel:
                         flat_manifest[rel.rsplit('.', 1)[0]] = meta['sha256']
-        art_sources.append(flat_manifest)
+        labeled_sources.append(('artifact_manifest', flat_manifest))
 
-    work_dut_map = {wid: str((work_results.get(wid) or {}).get('dut_sha256') or '') for wid in sorted(plan['atomic_gates'])}
-    final_gds_sha = _resolve_artifact_sha(
-        ('final_gds', 'top_gds', 'gds', 'layout_gds'),
-        art_sources,
-        {'schema': 'prism.composite-gds/v1', 'works': work_dut_map},
-    )
-    extracted_netlist_sha = _resolve_artifact_sha(
-        ('extracted_netlist', 'pex_netlist', 'top_pex', 'dut_netlist', 'netlist', 'dut'),
-        art_sources,
-        {'schema': 'prism.composite-netlist/v1', 'works': work_dut_map},
-    )
+    art_sources = [m for _, m in labeled_sources]
+    gds_keys = ('final_gds', 'top_gds', 'gds', 'layout_gds')
+    netlist_keys = ('extracted_netlist', 'pex_netlist', 'top_pex', 'dut_netlist', 'netlist', 'dut')
+
+    final_gds_sha = _resolve_artifact_sha(gds_keys, art_sources)
+    extracted_netlist_sha = _resolve_artifact_sha(netlist_keys, art_sources)
     ci_signoff_sha = digest(dag_report)
+
+    # Cross-check measurement vs archive consistency when both supply a digest for the same artifact class
+    for label_kind, keys in (('final_gds', gds_keys), ('extracted_netlist', netlist_keys)):
+        hits = _collect_artifact_shas(keys, labeled_sources)
+        meas_shas = {h[2] for h in hits if h[0] != 'artifact_manifest'}
+        arch_shas = {h[2] for h in hits if h[0] == 'artifact_manifest'}
+        if meas_shas and arch_shas and not (meas_shas & arch_shas):
+            hard_blockers.append(
+                f'artifact_hash_mismatch:{label_kind} (oracle measurement disagrees with archived file SHA-256)'
+            )
+
+    if archive_verification_error:
+        hard_blockers.append(str(archive_verification_error))
+
+    design_kind_cfg = str((contract or {}).get('design_kind') or plan.get('design_kind') or '').strip().lower()
+    require_gds = design_kind_cfg != 'schematic_only'
+    require_netlist = design_kind_cfg != 'rtl_only'
+    missing_artifacts = []
+    if require_gds and final_gds_sha is None:
+        missing_artifacts.append('final_gds')
+        hard_blockers.append(
+            'missing_required_artifact:final_gds (no verified GDS SHA-256 in oracle measurements or artifact_manifest)'
+        )
+    if require_netlist and extracted_netlist_sha is None:
+        missing_artifacts.append('extracted_netlist')
+        hard_blockers.append(
+            'missing_required_artifact:extracted_netlist (no verified PEX/netlist SHA-256 in oracle measurements or artifact_manifest)'
+        )
+
+    # P0-06: Record structural integration coverage from frozen DAG + plan (not node-name substrings!)
+    all_work_ids = sorted(plan['atomic_gates'].keys())
+    integ_nodes_declared = list((plan.get('dag') or {}).get('integration_nodes') or [])
+    top_integ_node = (
+        str(ig_cfg.get('node'))
+        if isinstance(ig_cfg, dict) and ig_cfg.get('node')
+        else (integ_nodes_declared[-1] if integ_nodes_declared else '')
+    )
+    covered_by_top: list[str] = []
+    if dag_nodes_def and top_integ_node:
+        trans_anc: dict[str, set[str]] = {}
+        for dn in dag_nodes_def:
+            ps = {src for src, _ in (*dn.binds, *dn.unlocks)}
+            anc = set(ps)
+            for p in ps:
+                anc |= trans_anc.get(p, set())
+            trans_anc[dn.id] = anc
+        covered_by_top = sorted(w for w in all_work_ids if w in trans_anc.get(top_integ_node, set()))
+        for ln in layer0_nodes:
+            if ln['id'] == top_integ_node:
+                ln['covered_works'] = covered_by_top
+    integration_policy = {
+        'design_kind': design_kind_cfg or ('mixed_signal' if len(all_work_ids) >= 2 else 'single_block'),
+        'top_integration_node': top_integ_node,
+        'required_work_ids': all_work_ids,
+        'top_integration_covered_works': covered_by_top,
+    }
 
     cb = plan['compute_budget']
     eff_attempts = int(
@@ -666,11 +788,31 @@ def build_chip_layer0_signoff(
     )
     max_attempts = max(1, sum(int(t['max_attempts']) for t in plan['subagent_tasks'].values()))
 
+    budget_accounting = {
+        'hard_cap_usd_cents': int(cb['hard_cap_usd_cents']),
+        'spent_usd_cents': eff_spent_usd,
+        'max_cpu_minutes': int(cb['max_cpu_minutes']),
+        'spent_cpu_minutes': eff_spent_cpu,
+        'attempts_used': eff_attempts,
+        'max_attempts': max_attempts,
+        **({'usage_verified': False} if not usage_verified else {}),
+        **({'max_tokens': int(cb['max_tokens']), 'spent_tokens': int(spent_tokens)} if spent_tokens is not None and 'max_tokens' in cb else {}),
+    }
+    # P1-05: Enforce frozen compute budget hard caps!
+    hard_blockers.extend(evaluate_compute_budget_compliance(budget_accounting))
+
     all_can_tapeout = (
         hg1_freeze_intact
+        and not missing_artifacts
         and not hard_blockers
         and all(n['can_tapeout'] for n in layer0_nodes)
         and all(c['passed'] for c in must_checks)
+    )
+    eff_art_manifest_sha = (
+        hex_digest(artifact_manifest_sha256, 'artifact_manifest_sha256')
+        if artifact_manifest_sha256
+        else (hex_digest(dag_report['artifact_manifest_sha256'], 'dag_report.artifact_manifest_sha256')
+              if dag_report.get('artifact_manifest_sha256') else None)
     )
     layer0 = {
         'project': project,
@@ -683,23 +825,19 @@ def build_chip_layer0_signoff(
         'worktree_ref': cand_commit,
         'fallback_archive_refs': list(fallback_archive_refs),
         'tapeout_artifacts': {
-            'final_gds_sha256': final_gds_sha,
-            'extracted_netlist_sha256': extracted_netlist_sha,
+            'final_gds_sha256': final_gds_sha or 'MISSING',
+            'extracted_netlist_sha256': extracted_netlist_sha or 'MISSING',
             'ci_signoff_sha256': ci_signoff_sha,
         },
+        **({'missing_artifacts': missing_artifacts} if missing_artifacts else {}),
+        **({'artifact_manifest_sha256': eff_art_manifest_sha} if eff_art_manifest_sha else {}),
+        'integration_policy': integration_policy,
         'all_can_tapeout': all_can_tapeout,
         'hg1_freeze_intact': hg1_freeze_intact,
         'official_ci_run_id': official_ci_run_id,
         'nodes': layer0_nodes,
         'must_checks': must_checks,
-        'budget_accounting': {
-            'hard_cap_usd_cents': int(cb['hard_cap_usd_cents']),
-            'spent_usd_cents': int(spent_usd_cents),
-            'max_cpu_minutes': int(cb['max_cpu_minutes']),
-            'spent_cpu_minutes': int(spent_cpu_minutes),
-            'attempts_used': eff_attempts,
-            'max_attempts': max_attempts,
-        },
+        'budget_accounting': budget_accounting,
         'visuals': list(visuals),
         'hard_blockers': hard_blockers,
     }

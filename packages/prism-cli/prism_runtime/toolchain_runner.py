@@ -100,6 +100,7 @@ def _load_declaration_and_contract(
     *,
     files: dict[str, bytes] | None = None,
     intent_spec: dict[str, Any] | None = None,
+    skip_contract_crosscheck: bool = False,
 ) -> dict[str, Any]:
     if files is not None:
         if TOOLCHAIN_PATH not in files:
@@ -109,7 +110,7 @@ def _load_declaration_and_contract(
         except ValueError as exc:
             raise _wrap_json_parse_error(TOOLCHAIN_PATH, exc) from exc
         raw_contract = None
-        if 'governance/contract.json' in files:
+        if not skip_contract_crosscheck and 'governance/contract.json' in files:
             try:
                 raw_contract = parse_json(files['governance/contract.json'])
             except ValueError as exc:
@@ -127,7 +128,7 @@ def _load_declaration_and_contract(
             raise _wrap_json_parse_error(TOOLCHAIN_PATH, exc) from exc
         c_path = root_p / 'governance' / 'contract.json'
         raw_contract = None
-        if c_path.is_file():
+        if not skip_contract_crosscheck and c_path.is_file():
             try:
                 raw_contract = load_json(c_path)
             except ValueError as exc:
@@ -826,9 +827,15 @@ def check_toolchain(
     tools_base: Path | str | None = None,
     pdk_base: Path | str | None = None,
     search_path: str | None = None,
+    skip_contract_crosscheck: bool = False,
 ) -> dict[str, Any]:
     """Verify declared PDK, tools, optional tools, and containers against the current environment."""
-    decl = _load_declaration_and_contract(root, files=files, intent_spec=intent_spec)
+    decl = _load_declaration_and_contract(
+        root,
+        files=files,
+        intent_spec=intent_spec,
+        skip_contract_crosscheck=skip_contract_crosscheck,
+    )
     recipes = load_recipes(recipes_dir, engine_root=engine_root)
     t_base = _effective_tools_base(tools_base)
     p_base = _effective_pdk_base(pdk_base)

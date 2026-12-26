@@ -254,6 +254,7 @@ def run_work_oracle(
     work_id,
     *,
     repo_id=None,
+    freeze_attestation=None,
     allow_unfrozen_dry_run=False,
     expected_oracle_sha256=None,
     trial_ledger=None,
@@ -267,19 +268,30 @@ def run_work_oracle(
     candidate_commit = parent_commit
     patch_sha = None
 
+    frozen_files = Revision.at(root, frozen_commit).read_head()
+
     freeze_verified = False
+    eff_attestation = freeze_attestation
+    if eff_attestation is None and repo_id is not None:
+        env_att = os.environ.get('PRISM_FREEZE_ATTESTATION', '').strip()
+        if env_att:
+            eff_attestation = env_att
     if repo_id is not None:
         if allow_unfrozen_dry_run:
             raise ValueError('cannot combine --repo-id with --dry-run-unfrozen')
-        approval.verify_oracle_freeze(root, repo_id, frozen_commit, work_id)
+        if eff_attestation is not None:
+            approval.verify_freeze_attestation(
+                root, eff_attestation, repo_id=repo_id, merged=frozen_commit,
+                work_id=work_id, frozen_files=frozen_files,
+            )
+        else:
+            approval.verify_oracle_freeze(root, repo_id, frozen_commit, work_id)
         freeze_verified = True
     elif not allow_unfrozen_dry_run:
         raise ValueError(
-            'HG1 Freeze required before Work execution: pass --repo-id for verified Personal HG1 Freeze '
-            '(or --dry-run-unfrozen for non-authoritative local diagnostics)'
+            'HG1 Freeze required before Work execution: pass --repo-id (and --freeze-attestation when running as prism-worker) '
+            'or --dry-run-unfrozen for non-authoritative local diagnostics'
         )
-
-    frozen_files = Revision.at(root, frozen_commit).read_head()
 
     nodes = compile_dag(parse_dag(frozen_files['governance/dag.yaml']))
     budget = parse_quantities(frozen_files['governance/budget.yaml'])
@@ -647,6 +659,7 @@ def run_chip_dag(
     duration_hints_ms=None,
     progress_out=None,
     progress_emitter=None,
+    freeze_attestation=None,
 ):
     """Evaluate generic chip Merkle DAG, dispatch Works via Dependency-Frontier or Wave scheduler, and propose Meso Level-1 transfers."""
     root_path = Path(root)
@@ -681,16 +694,27 @@ def run_chip_dag(
 
     work_ids = [n.id for n in nodes if n.kind == 'Work']
     freeze_verified = False
+    eff_attestation = freeze_attestation
+    if eff_attestation is None and repo_id is not None:
+        env_att = os.environ.get('PRISM_FREEZE_ATTESTATION', '').strip()
+        if env_att:
+            eff_attestation = env_att
     if repo_id is not None:
         if allow_unfrozen_dry_run:
             raise ValueError('cannot combine --repo-id with --dry-run-unfrozen')
         for wid in work_ids:
-            approval.verify_oracle_freeze(root_path, repo_id, frozen_commit, wid)
+            if eff_attestation is not None:
+                approval.verify_freeze_attestation(
+                    root_path, eff_attestation, repo_id=repo_id, merged=frozen_commit,
+                    work_id=wid, frozen_files=frozen_files,
+                )
+            else:
+                approval.verify_oracle_freeze(root_path, repo_id, frozen_commit, wid)
         freeze_verified = True
     elif not allow_unfrozen_dry_run and not status_only:
         raise ValueError(
-            'HG1 Freeze required before DAG Work execution: pass --repo-id for verified Personal HG1 Freeze '
-            '(or --dry-run-unfrozen for non-authoritative local diagnostics)'
+            'HG1 Freeze required before DAG Work execution: pass --repo-id (and --freeze-attestation when running as prism-worker) '
+            'or --dry-run-unfrozen for non-authoritative local diagnostics'
         )
 
     union_scope = sorted({p for wid in work_ids for p in plan['subagent_tasks'][wid]['write_scope']})
@@ -703,6 +727,7 @@ def run_chip_dag(
 
     active_receipts: dict[str, dict] = {}
     active_integration_receipts: dict[str, dict] = {}
+    receipt_archived_artifacts: dict[str, dict] = {}
     if receipts_in is not None:
         in_path = Path(receipts_in)
         require_external(root_path, in_path)
@@ -712,6 +737,8 @@ def run_chip_dag(
                 raise ValueError('unsupported Work receipts bundle schema')
             active_receipts = dict(bundle.get('receipts') or {})
             active_integration_receipts = dict(bundle.get('integration_receipts') or {})
+            if isinstance(bundle.get('archived_artifacts'), dict):
+                receipt_archived_artifacts = dict(bundle['archived_artifacts'])
 
     g1_effective = freeze_verified or allow_unfrozen_dry_run
     initial_dag = evaluate_chip_dag(
@@ -1037,6 +1064,57 @@ def run_chip_dag(
     executed_works: list[str] = [w for w in work_ids if w in work_results]
     reused_works: list[str] = [w for w in work_ids if w in reused_set]
 
+    # P1-03: Reconstruct validated work_results from reused receipts so hg2-layer0 always has full measurements!
+    if not status_only:
+        for wid in list(reused_works):
+            if wid in work_results:
+                continue
+            rec_env = active_receipts.get(wid)
+            restored = False
+            if isinstance(rec_env, dict) and isinstance(rec_env.get('receipt'), dict):
+                rec_body = rec_env['receipt']
+                meas = rec_body.get('measurement')
+                if isinstance(meas, dict):
+                    try:
+                        gate_eval = evaluate_work_gate(plan, budget, meas)
+                        if gate_eval['result'] == 'Pass':
+                            w_entry: dict = {
+                                'work': wid,
+                                'measurement': meas,
+                                'measurement_sha256': gate_eval['measurement_sha256'],
+                                'gate': gate_eval,
+                                'dut_sha256': str(rec_body.get('design_sha256') or design_digests[wid]),
+                                'reused': True,
+                                'receipt_sha256': str(rec_env.get('receipt_sha256') or ''),
+                            }
+                            if wid in receipt_archived_artifacts:
+                                w_entry['archived_artifacts'] = receipt_archived_artifacts[wid]
+                            work_results[wid] = w_entry
+                            restored = True
+                    except ValueError:
+                        restored = False
+            if not restored:
+                # Receipt lacked usable measurement -> re-execute this Work cleanly!
+                active_receipts.pop(wid, None)
+                reused_set.discard(wid)
+                res = _worker(wid)
+                work_results[wid] = res
+                executed_works = [w for w in work_ids if w in work_results and w not in reused_set]
+                reused_works = [w for w in work_ids if w in reused_set]
+                if res['gate']['result'] == 'Pass':
+                    active_receipts[wid] = build_work_receipt(
+                        epoch=plan['epoch'],
+                        work_id=wid,
+                        oracle_tree_sha256=oracle_sha,
+                        design_sha256=design_digests[wid],
+                        recorded_inputs=initial_dag['nodes'][wid]['inputs'],
+                        measurement=res['measurement'],
+                        plan=plan,
+                        budget_doc=budget,
+                    )
+                else:
+                    failed_works[wid] = res
+
     final_dag = initial_dag if status_only else evaluate_chip_dag(
         nodes=nodes,
         plan=plan,
@@ -1050,7 +1128,7 @@ def run_chip_dag(
         integration_receipts=active_integration_receipts,
     )
 
-    # F-21: Execute optional top-level Integration Gate (e.g. I_top) once all upstream Works & A_budget_check pass.
+    # F-21 / P1-03: Execute or faithfully restore top-level Integration Gate (e.g. I_top) once all upstream Works pass.
     integration_results: dict[str, dict] = {}
     integration_failures: dict[str, list[str]] = {}
     if not status_only and isinstance(plan.get('integration_gate'), dict):
@@ -1058,44 +1136,71 @@ def run_chip_dag(
         integ_nodes_list = list((plan.get('dag') or {}).get('integration_nodes') or [])
         ig_node = str(ig.get('node') or (integ_nodes_list[0] if integ_nodes_list else 'I_top'))
         ig_state = (final_dag.get('nodes') or {}).get(ig_node)
-        if isinstance(ig_state, dict) and ig_state.get('unlocked') and ig_state.get('status') != 'Valid':
-            ig_res = _execute_integration_in_isolated_scratch(
-                node_id=ig_node,
-                plan=plan,
-                frozen_commit=frozen_commit,
-                candidate_commit=candidate_commit,
-                frozen_files=frozen_files,
-                candidate_files=candidate_files,
-                union_scope=union_scope,
-                timeout=timeout,
-                artifacts_out=art_out_path,
-            )
-            integration_results[ig_node] = ig_res
-            if ig_res['gate']['result'] == 'Pass':
-                active_integration_receipts[ig_node] = build_integration_receipt(
-                    epoch=plan['epoch'],
+        if isinstance(ig_state, dict) and ig_state.get('unlocked'):
+            restored_ig = False
+            if ig_state.get('status') == 'Valid' and ig_node in active_integration_receipts:
+                ig_env = active_integration_receipts.get(ig_node)
+                if isinstance(ig_env, dict) and isinstance(ig_env.get('receipt'), dict):
+                    ig_meas = ig_env['receipt'].get('measurement')
+                    if isinstance(ig_meas, dict):
+                        try:
+                            ig_gate = evaluate_integration_gate(plan, ig_meas)
+                            if ig_gate['result'] == 'Pass':
+                                ig_entry: dict = {
+                                    'node': ig_node,
+                                    'measurement': ig_meas,
+                                    'measurement_sha256': ig_gate['measurement_sha256'],
+                                    'gate': ig_gate,
+                                    'reused': True,
+                                    'receipt_sha256': str(ig_env.get('receipt_sha256') or ''),
+                                }
+                                if ig_node in receipt_archived_artifacts:
+                                    ig_entry['archived_artifacts'] = receipt_archived_artifacts[ig_node]
+                                integration_results[ig_node] = ig_entry
+                                restored_ig = True
+                        except ValueError:
+                            restored_ig = False
+                if not restored_ig:
+                    active_integration_receipts.pop(ig_node, None)
+
+            if not restored_ig:
+                ig_res = _execute_integration_in_isolated_scratch(
                     node_id=ig_node,
-                    oracle_tree_sha256=oracle_sha,
-                    recorded_inputs=dict(ig_state['inputs']),
-                    measurement=ig_res['measurement'],
                     plan=plan,
+                    frozen_commit=frozen_commit,
+                    candidate_commit=candidate_commit,
+                    frozen_files=frozen_files,
+                    candidate_files=candidate_files,
+                    union_scope=union_scope,
+                    timeout=timeout,
+                    artifacts_out=art_out_path,
                 )
-            else:
-                active_integration_receipts.pop(ig_node, None)
-                integration_failures[ig_node] = list(ig_res['gate']['reasons'])
-            final_dag = evaluate_chip_dag(
-                nodes=nodes,
-                plan=plan,
-                budget_doc=budget,
-                contract_digests=contract_digests,
-                design_digests=design_digests,
-                oracle_tree_sha256=oracle_sha,
-                skeleton_frozen=g1_effective,
-                l1_passed=g1_effective,
-                work_receipts=active_receipts,
-                integration_receipts=active_integration_receipts,
-                integration_failures=integration_failures,
-            )
+                integration_results[ig_node] = ig_res
+                if ig_res['gate']['result'] == 'Pass':
+                    active_integration_receipts[ig_node] = build_integration_receipt(
+                        epoch=plan['epoch'],
+                        node_id=ig_node,
+                        oracle_tree_sha256=oracle_sha,
+                        recorded_inputs=dict(ig_state['inputs']),
+                        measurement=ig_res['measurement'],
+                        plan=plan,
+                    )
+                else:
+                    active_integration_receipts.pop(ig_node, None)
+                    integration_failures[ig_node] = list(ig_res['gate']['reasons'])
+                final_dag = evaluate_chip_dag(
+                    nodes=nodes,
+                    plan=plan,
+                    budget_doc=budget,
+                    contract_digests=contract_digests,
+                    design_digests=design_digests,
+                    oracle_tree_sha256=oracle_sha,
+                    skeleton_frozen=g1_effective,
+                    l1_passed=g1_effective,
+                    work_receipts=active_receipts,
+                    integration_receipts=active_integration_receipts,
+                    integration_failures=integration_failures,
+                )
 
     artifact_manifest_path: str | None = None
     artifact_manifest_sha256: str | None = None
@@ -1161,12 +1266,20 @@ def run_chip_dag(
         out_path = Path(receipts_out)
         require_external(root_path, out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        archived_by_node: dict[str, dict] = {}
+        for wid, wres in sorted(work_results.items()):
+            if isinstance(wres.get('archived_artifacts'), dict):
+                archived_by_node[wid] = wres['archived_artifacts']
+        for nid, ires in sorted(integration_results.items()):
+            if isinstance(ires.get('archived_artifacts'), dict):
+                archived_by_node[nid] = ires['archived_artifacts']
         bundle_out = {
             'schema': RECEIPT_BUNDLE_SCHEMA,
             'epoch': int(plan['epoch']),
             'oracle_tree_sha256': oracle_sha,
             'receipts': active_receipts,
             **({'integration_receipts': active_integration_receipts} if active_integration_receipts else {}),
+            **({'archived_artifacts': archived_by_node} if archived_by_node else {}),
         }
         out_path.write_bytes(canonical(bundle_out) + b'\n')
 

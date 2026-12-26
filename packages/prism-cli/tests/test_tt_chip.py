@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -140,6 +141,33 @@ def _make_tt_digital_repo(root: Path, *, top: str = 'tt_um_demo_digital') -> str
     return _git(root, 'rev-parse', 'HEAD')
 
 
+def _minimal_gds_bytes(top_cell: str, *, subcells: tuple[str, ...] = ()) -> bytes:
+    """Build a valid minimal GDSII binary stream containing `top_cell` (referencing optional `subcells`)."""
+    def _rec(tag: int, payload: bytes = b'') -> bytes:
+        return struct.pack('>HH', 4 + len(payload), tag) + payload
+
+    def _str(tag: int, text: str) -> bytes:
+        raw = text.encode('ascii')
+        if len(raw) % 2:
+            raw += b'\x00'
+        return _rec(tag, raw)
+
+    ts = b'\x00' * 24
+    parts = [
+        _rec(0x0002, struct.pack('>H', 600)),  # HEADER v6
+        _rec(0x0102, ts),                      # BGNLIB
+        _str(0x0206, 'PRISMLIB'),              # LIBNAME
+        _rec(0x0305, b'\x00' * 16),            # UNITS
+    ]
+    for sub in subcells:
+        parts.extend([_rec(0x0502, ts), _str(0x0606, sub), _rec(0x0700)])
+    parts.extend([_rec(0x0502, ts), _str(0x0606, top_cell)])
+    for sub in subcells:
+        parts.extend([_rec(0x0A00), _str(0x1206, sub), _rec(0x1003, b'\x00' * 8), _rec(0x1100)])
+    parts.extend([_rec(0x0700), _rec(0x0400)])  # ENDSTR, ENDLIB
+    return b''.join(parts)
+
+
 def _make_tt_analog_repo(root: Path, *, top: str = 'tt_um_eleva_ccro_adc', uses_vapwr: bool = True, analog_pins: int = 4) -> str:
     _git(root, 'init', '-b', 'main')
     _git(root, 'remote', 'add', 'origin', 'https://github.com/eleva4890/tt-sky26e-ccro-adc.git')
@@ -168,7 +196,7 @@ def _make_tt_analog_repo(root: Path, *, top: str = 'tt_um_eleva_ccro_adc', uses_
         _analog_lef(top, uses_vapwr=uses_vapwr, ua_indices=list(range(analog_pins))),
         encoding='utf-8',
     )
-    (root / f'gds/{top}.gds').write_bytes(b'GDS-SYNTHETIC-' + top.encode('ascii'))
+    (root / f'gds/{top}.gds').write_bytes(_minimal_gds_bytes(top))
     _git(root, 'add', '.')
     _git(root, 'commit', '-m', 'init analog TT repo')
     return _git(root, 'rev-parse', 'HEAD')
@@ -439,11 +467,14 @@ class TinyTapeoutChipTests(unittest.TestCase):
             rc_dv, dv_doc = _run_cli([
                 'tt-chip-verify', '--submission', str(dig_zip_path), '--shuttle', 'ttsky27a', '--flow', 'digital',
                 '--repo', 'eleva4890/tt-sky27a-demo-digital', '--design-sha', dig_sha, '--submission-sha', dig_sub_sha,
-                '--run-id', '5001', '--tools-sha', policy.PREVIEW_TOOLS, '--precheck-xml', str(dig_xml_path),
+                '--run-id', '5001', '--artifact-id', '9001', '--artifact-sha256', sha256(dig_zip_bytes).hexdigest(),
+                '--tools-sha', policy.PREVIEW_TOOLS, '--precheck-xml', str(dig_xml_path),
+                '--precheck-gds-sha256', sha256(dig_gds).hexdigest(),
                 '--precheck-md', str(dig_md_path), '--json',
             ])
             self.assertEqual(rc_dv, 0, dv_doc)
             self.assertEqual(dv_doc['state'], 'official_actions_artifact')
+            self.assertTrue(dv_doc['official_actions_verified'])
             self.assertFalse(dv_doc['can_tapeout'])
             self.assertFalse(dv_doc['precheck_sufficient_for_tapeout'])
             self.assertIn('tt_submission/resolved.json', dv_doc['archive_layout']['digital_extra_artifacts'])
@@ -504,8 +535,10 @@ class TinyTapeoutChipTests(unittest.TestCase):
             rc_av, av_doc = _run_cli([
                 'tt-chip-verify', '--submission', str(ana_zip_path), '--shuttle', 'ttsky26e', '--flow', 'custom_gds',
                 '--repo', 'eleva4890/tt-sky26e-ccro-adc', '--design-sha', ana_sha, '--submission-sha', ana_sub_sha,
-                '--run-id', '45494197290', '--tools-sha', policy.TOOLS, '--def-sha256', def_sha,
-                '--precheck-xml', str(ana_xml_path), '--shuttle-record', str(shuttle_rec_path),
+                '--run-id', '45494197290', '--artifact-id', '9002', '--artifact-sha256', sha256(ana_zip_bytes).hexdigest(),
+                '--tools-sha', policy.TOOLS, '--def-sha256', def_sha,
+                '--precheck-xml', str(ana_xml_path), '--precheck-gds-sha256', sha256(ana_gds).hexdigest(),
+                '--shuttle-record', str(shuttle_rec_path),
                 '--project-id', '6627', '--shuttle-commit-sha', '1816fd0156413e1be7092f6015c6816a485aa2a0', '--json',
             ])
             self.assertEqual(rc_av, 0, av_doc)

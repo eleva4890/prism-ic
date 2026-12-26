@@ -87,6 +87,7 @@ def _oracle_work(args):
     report = run_work_oracle(
         args.root, args.frozen, cand, args.work,
         repo_id=args.repo_id, allow_unfrozen_dry_run=args.dry_run_unfrozen,
+        freeze_attestation=args.freeze_attestation,
         expected_oracle_sha256=args.oracle_sha256, trial_ledger=args.trial_ledger,
         artifacts_out=args.artifacts_out,
         timeout=args.timeout,
@@ -125,6 +126,7 @@ def _oracle_dag(args):
         cand,
         repo_id=args.repo_id,
         allow_unfrozen_dry_run=args.dry_run_unfrozen,
+        freeze_attestation=args.freeze_attestation,
         status_only=args.status_only,
         receipts_in=args.receipts_in,
         receipts_out=args.receipts_out,
@@ -669,6 +671,7 @@ def _hg2_layer0(args):
         trial_ledger=args.trial_ledger,
         spent_usd_cents=args.spent_usd_cents,
         spent_cpu_minutes=args.spent_cpu_minutes,
+        spent_tokens=args.spent_tokens,
         output_path=args.output,
     )
     if args.json:
@@ -697,6 +700,21 @@ def _hg2_decision(args):
             models_path=args.models, hg2_manifest_path=args.hg2_manifest,
             hg1_commit=args.hg1_commit, artifacts_dir=args.artifacts_dir,
         )
+    if args.prepare_challenge:
+        if not args.confirm_subject:
+            raise ValueError('--prepare-challenge requires --confirm-subject <subject_sha256>')
+        return hg2_chip.prepare_strict_challenge(
+            args.root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha,
+            layer0_path=args.layer0, audit_path=args.audit,
+            models_path=args.models, hg2_manifest_path=args.hg2_manifest,
+            human_decision=args.prepare_challenge, confirm_subject=args.confirm_subject,
+            accepted_waivers=tuple(args.accept_waiver or ()),
+            override_reviewer_block=bool(args.override_reviewer_block),
+            override_reason=args.override_reason or '',
+            pivot_counterexample=bool(args.pivot_counterexample),
+            hg1_commit=args.hg1_commit, artifacts_dir=args.artifacts_dir,
+            ttl_sec=args.ttl_sec,
+        )
     if not args.confirm_subject:
         raise ValueError('--decision requires --confirm-subject <subject_sha256>')
     return hg2_chip.record(
@@ -710,6 +728,7 @@ def _hg2_decision(args):
         pivot_counterexample=bool(args.pivot_counterexample),
         hg1_commit=args.hg1_commit, artifacts_dir=args.artifacts_dir,
         webauthn_assertion_path=args.webauthn_assertion,
+        challenge_sha256=args.challenge_sha256,
     )
 
 
@@ -918,7 +937,9 @@ def _decision(args):
     return decide(args.root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha,
                   activate=args.activate, status=args.status,
                   export_response=args.export_response, latest=args.latest, mode=args.mode,
-                  commit=getattr(args, 'commit', None))
+                  commit=getattr(args, 'commit', None),
+                  export_freeze_attestation_path=getattr(args, 'export_freeze_attestation', None),
+                  freeze_attestation_out=getattr(args, 'freeze_attestation_out', None))
 
 
 def _hg1_request(args):
@@ -1183,7 +1204,11 @@ def main(argv=None):
     action.add_argument('--status', action='store_true', help='revalidate an existing G1 binding')
     action.add_argument('--latest', action='store_true', help='verify history and show the last ruling without activating it')
     action.add_argument('--export-response', type=Path, help='write latest verified response to a new external file')
+    action.add_argument('--export-freeze-attestation', type=Path,
+                        help='chip mode (Gate): export a signed read-only HG1 Freeze attestation for Worker verification')
     decision.add_argument('--commit', help='chip mode --activate/--status: target frozen Git commit SHA (default: HEAD)')
+    decision.add_argument('--freeze-attestation-out', type=Path,
+                          help='chip mode --activate: also export a signed read-only HG1 Freeze attestation to this external path')
     trustful = commands.add_parser('hg1-trustful', allow_abbrev=False,
                                    help='trustful mode: register or sign with a local key (interactive TTY or chat flags)')
     signing = trustful.add_mutually_exclusive_group(required=True)
@@ -1201,6 +1226,8 @@ def main(argv=None):
     for option in ('repo', 'approver'):
         trustful.add_argument('--'+option, help='required only with --register')
     trustful.add_argument('--commit', help='chip mode --activate: target frozen Git commit SHA (default: HEAD)')
+    trustful.add_argument('--freeze-attestation-out', type=Path,
+                          help='chip mode --activate: export a signed read-only HG1 Freeze attestation for Worker verification')
     trustful.add_argument('--confirm-register', action='store_true',
                           help='non-interactive confirmation for --register in trustful mode')
     trustful.add_argument('--confirm-subject',
@@ -1351,6 +1378,8 @@ def main(argv=None):
     o_work.add_argument('--candidate', help='Work candidate Git commit SHA (default: HEAD)')
     o_work.add_argument('--work', required=True, help='Work node ID (e.g. W_analog)')
     o_work.add_argument('--repo-id', type=int, help='Personal ledger repository ID for verified HG1 Freeze')
+    o_work.add_argument('--freeze-attestation', type=Path,
+                        help='Gate-signed read-only HG1 Freeze attestation JSON for isolated Worker verification')
     o_work.add_argument('--dry-run-unfrozen', action='store_true',
                         help='diagnostic-only local run without HG1 Freeze (sets work_released=false)')
     o_work.add_argument('--oracle-sha256', help='expected HG1-frozen verify/ tree SHA-256')
@@ -1370,6 +1399,8 @@ def main(argv=None):
     o_dag.add_argument('--candidate', help='Work candidate Git commit SHA (default: HEAD)')
     o_dag.add_argument('--pr-merge', help='PR test-merge commit SHA for Reusable CI verification')
     o_dag.add_argument('--repo-id', type=int, help='Personal ledger repository ID for verified HG1 Freeze')
+    o_dag.add_argument('--freeze-attestation', type=Path,
+                       help='Gate-signed read-only HG1 Freeze attestation JSON for isolated Worker verification')
     o_dag.add_argument('--dry-run-unfrozen', action='store_true',
                        help='diagnostic-only local run without HG1 Freeze (sets work_released=false)')
     o_dag.add_argument('--status-only', action='store_true', help='inspect Merkle DAG validity without running oracles')
@@ -1401,6 +1432,7 @@ def main(argv=None):
     h2_l0.add_argument('--trial-ledger', type=Path, help='optional external JSONL Trial Ledger for attempt count')
     h2_l0.add_argument('--spent-usd-cents', type=int, default=0)
     h2_l0.add_argument('--spent-cpu-minutes', type=int, default=0)
+    h2_l0.add_argument('--spent-tokens', type=int, default=None, help='optional LLM token usage checked against plan.compute_budget.max_tokens')
     h2_l0.add_argument('--output', type=Path, help='optional external output path for Layer-0 JSON')
     h2_l0.add_argument('--json', action='store_true')
     h2_l0.set_defaults(handler=_hg2_layer0)
@@ -1412,6 +1444,11 @@ def main(argv=None):
     h2_dec.set_defaults(handler=_json_command, operation=_hg2_decision)
     h2_act = h2_dec.add_mutually_exclusive_group(required=True)
     h2_act.add_argument('--inspect', action='store_true', help='read-only preflight, manifest rebuild, and subject_sha256')
+    h2_act.add_argument(
+        '--prepare-challenge',
+        choices=('APPROVE_TAPEOUT', 'REJECT_TO_ITERATE', 'SCRAP_AND_REBUILD', 'ECO_ROLLBACK_TO_HG1', 'ABORT_PROJECT'),
+        help='Strict YubiKey Phase 1: persist a single-use challenge for the given decision and emit challenge_sha256',
+    )
     h2_act.add_argument(
         '--decision',
         choices=('APPROVE_TAPEOUT', 'REJECT_TO_ITERATE', 'SCRAP_AND_REBUILD', 'ECO_ROLLBACK_TO_HG1', 'ABORT_PROJECT'),
@@ -1436,6 +1473,8 @@ def main(argv=None):
     h2_dec.add_argument('--override-reason', help='explicit human rationale required with --override-reviewer-block')
     h2_dec.add_argument('--pivot-counterexample', action='store_true', help='declare counterexample for ECO_ROLLBACK_TO_HG1')
     h2_dec.add_argument('--webauthn-assertion', type=Path, help='external Strict YubiKey WebAuthn assertion JSON')
+    h2_dec.add_argument('--challenge-sha256', help='Strict YubiKey Phase 2: challenge_sha256 returned by --prepare-challenge')
+    h2_dec.add_argument('--ttl-sec', type=int, default=300, help='Strict YubiKey challenge TTL in seconds (30..900, default 300)')
     h2_dec.add_argument('--json', action='store_true', required=True)
     h2_doc = commands.add_parser('hg2-dossier', help='build 3-layer HG2 manifest, Reviewer Audit, and Dossier')
     h2_doc.add_argument('--layer0', type=Path, required=True, help='Layer-0 CI signoff JSON')
@@ -1678,7 +1717,9 @@ def main(argv=None):
     tt_imp.add_argument('--action-sha')
     tt_imp.add_argument('--def-binding', type=Path, help='optional JSON binding {tiles, def_sha256, supports_3v3, power_rails}')
     tt_imp.add_argument('--registry-tops', type=Path, help='optional JSON list of existing top_module names in the shuttle')
-    tt_imp.add_argument('--gds-top', help='verified GDS top cell name for custom_gds cross-check')
+    tt_imp.add_argument('--gds-top', help='optional declared GDS top cell name cross-checked against observed GDSII top cell')
+    tt_imp.add_argument('--allow-missing-gds', action='store_true',
+                        help='pre-layout intake only: allow missing GDS while keeping gds_verified=false and ready_for_submission=false')
     tt_imp.add_argument('--json', action='store_true', required=True)
 
     tt_stg = commands.add_parser('tt-chip-stage', help='stage shuttle-pinned Tiny Tapeout preview ZIP and canonical workflow outside chip repo (no push)')

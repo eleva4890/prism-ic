@@ -868,6 +868,29 @@ def project(mode, report, *, build=None, live=False):
     if schema == 'prism.chip-progress/v1':
         _chip_progress(view, report)
         return view
+    if report.get('operation') == 'doctor' and isinstance(report.get('checks'), list):
+        valid_doctor_states = {'PASS', 'WARN', 'SKIPPED', 'FAIL'}
+        norm_checks = []
+        counts = {'PASS': 0, 'WARN': 0, 'SKIPPED': 0, 'FAIL': 0}
+        for item in report['checks']:
+            _require(isinstance(item, dict) and isinstance(item.get('name'), str) and isinstance(item.get('status'), str))
+            st = item['status']
+            _require(st in valid_doctor_states)
+            counts[st] += 1
+            norm_checks.append({
+                'name': item['name'],
+                'status': st,
+                'detail': str(item.get('detail') or '')[:320],
+            })
+        view['doctor'] = {
+            'ok': bool(report.get('ok')),
+            'strict': bool(report.get('strict')),
+            'counts': counts,
+            'checks': norm_checks,
+        }
+        view['blockers'] = [f'{c["name"]}: {c["detail"]}' for c in norm_checks if c['status'] == 'FAIL']
+        view['notes'] = [f'{c["name"]} ({c["status"]}): {c["detail"]}' for c in norm_checks if c['status'] in ('SKIPPED', 'WARN')]
+        return view
     if schema == 'prism.workflow/v1':
         _review(view, report, live=live)
     elif mode == 'undine' and schema == 'prism.personal-hg1-state/v1':

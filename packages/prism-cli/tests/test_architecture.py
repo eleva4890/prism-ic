@@ -16,7 +16,7 @@ class ArchitectureTests(unittest.TestCase):
             with self.subTest(module=path.name):
                 for node in ast.walk(ast.parse(path.read_text())):
                     if isinstance(node, ast.ImportFrom) and not node.level:
-                        self.assertIn(node.module, {'collections', 'dataclasses', 'math', 'typing'})
+                        self.assertIn(node.module, {'collections', 'dataclasses', 'math', 'typing', 'xml.etree'})
                     elif isinstance(node, ast.Import):
                         for alias in node.names:
                             self.assertIn(alias.name, {'ast', 'hashlib', 'json', 'heapq', 're'})

@@ -237,6 +237,49 @@ def _mock(root, config):
             mock.validate_design(parse_json(inputs[node.write_scope[0]]))
 
 
+class _ContractValidationError(ValueError):
+    """Structured governance/contract.json validation failure separated from PDK/EDA checks (P2-01)."""
+
+
+def _find_first_float_path(raw_text: str) -> str | None:
+    """Locate the JSON key path of the first floating-point literal without echoing values."""
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError:
+        return None
+
+    def _walk(obj, prefix: str) -> str | None:
+        if isinstance(obj, float):
+            return prefix or '<root>'
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                sub = f'{prefix}.{k}' if prefix else str(k)
+                hit = _walk(v, sub)
+                if hit is not None:
+                    return hit
+        elif isinstance(obj, list):
+            for idx, v in enumerate(obj):
+                sub = f'{prefix}[{idx}]'
+                hit = _walk(v, sub)
+                if hit is not None:
+                    return hit
+        return None
+
+    return _walk(parsed, '')
+
+
+def _format_json_diagnostic(rel_path: str, raw_bytes: bytes, exc: ValueError) -> str:
+    msg = str(exc)
+    if 'float' in msg.lower():
+        fpath = _find_first_float_path(raw_bytes.decode('utf-8', errors='replace'))
+        loc = f' field `{fpath}`' if fpath else ''
+        return (
+            f'Invalid numeric type in {rel_path}{loc}: expected integer, got float '
+            '(convert fractional values to scaled integer units e.g. ms/us/ns/uV/uA/permille)'
+        )
+    return f'Invalid {rel_path}: {msg}'
+
+
 def _chip(root, config):
     required = ('governance/dag.yaml', 'governance/contract.json', 'governance/budget.yaml',
                 'governance/floorplan.yaml', PLAN_PATH,
@@ -246,8 +289,20 @@ def _chip(root, config):
             raise ValueError(f'missing generic chip file: {rel}')
     nodes = compile_dag(parse_dag(read_file(safe_path(root, 'governance/dag.yaml'))))
     budget = parse_quantities(read_file(safe_path(root, 'governance/budget.yaml')))
-    plan = parse_json(read_file(safe_path(root, PLAN_PATH)))
-    parse_json(read_file(safe_path(root, 'governance/contract.json')))
+    plan_raw = read_file(safe_path(root, PLAN_PATH))
+    try:
+        plan = parse_json(plan_raw)
+    except ValueError as exc:
+        raise ValueError(_format_json_diagnostic(PLAN_PATH, plan_raw, exc)) from exc
+    contract_raw = read_file(safe_path(root, 'governance/contract.json'))
+    try:
+        contract = parse_json(contract_raw)
+    except ValueError as exc:
+        raise _ContractValidationError(_format_json_diagnostic('governance/contract.json', contract_raw, exc)) from exc
+    if not isinstance(contract, dict):
+        raise _ContractValidationError(
+            'Invalid governance/contract.json: expected JSON object at root'
+        )
     validate_plan(plan, nodes, budget, epoch=plan['epoch'])
 
 
@@ -361,25 +416,80 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
     elif matching and config['mode'] == 'mock':
         probe('mock', lambda: _mock(root, config), 'lock, TB, DAG, floorplan, budgets and data parsed', 'invalid mock inputs')
     elif matching and config['mode'] == 'chip':
-        probe('chip', lambda: _chip(root, config), 'generic chip governance, plan and verify oracles validated',
-              'check governance/{dag,contract,budget,floorplan,plan.json} and verify/*.py')
+        contract_failed_msg: str | None = None
+        try:
+            _chip(root, config)
+        except _ContractValidationError as exc:
+            contract_failed_msg = str(exc)
+            check('chip', False, '', contract_failed_msg)
+        except ERRORS as exc:
+            msg = str(exc)
+            if 'dubious ownership' in msg:
+                detail = (
+                    'check governance/{dag,contract,budget,floorplan,plan.json} and verify/*.py: '
+                    'Git dubious ownership (provision with tools/worker/provision-release.sh read-only bind-mount)'
+                )
+            elif msg.startswith(('Invalid ', 'missing generic chip file:')):
+                detail = msg
+            else:
+                detail = f'check governance/{{dag,contract,budget,floorplan,plan.json}} and verify/*.py ({type(exc).__name__}: {msg[:160]})'
+            check('chip', False, '', detail)
+        else:
+            check('chip', True, 'generic chip governance, plan and verify oracles validated', '')
+
         from .toolchain_runner import check_toolchain, has_toolchain_declaration
         if has_toolchain_declaration(root):
-            try:
-                tc_res = check_toolchain(root, engine_root=engine, run_smoke=True)
-                pdk_detail = tc_res['pdk']['detail']
-                if not tc_res['pdk_ok']:
-                    pdk_detail = f'{pdk_detail} | 次の操作： {tc_res["next_command"]}'
-                check('pdk', tc_res['pdk_ok'], pdk_detail, pdk_detail)
-                eda_fails = [t['detail'] for t in tc_res['tools'] if not t['ok']]
-                eda_fails.extend(c['detail'] for c in tc_res['containers'] if not c.get('needed_by') and not c['ok'])
-                eda_ok_detail = ', '.join(f'{t["id"]} {t["detected"]}' for t in tc_res['tools']) or 'no tools declared'
-                eda_fail_detail = '; '.join(eda_fails) + f' | 次の操作： {tc_res["next_command"]}' if eda_fails else ''
-                check('eda', tc_res['eda_ok'], eda_ok_detail, eda_fail_detail or 'EDA check failed')
-            except ERRORS as exc:
-                msg = f'{exc} | 次の操作： prism toolchain plan --root "{root}"'
-                check('pdk', False, '', msg)
-                check('eda', False, '', msg)
+            if contract_failed_msg is not None:
+                # P2-01: Run PDK/EDA checks independently without contract cross-check; never misreport contract errors as PDK/EDA FAIL!
+                try:
+                    tc_res = check_toolchain(
+                        root,
+                        engine_root=engine,
+                        run_smoke=True,
+                        skip_contract_crosscheck=True,
+                    )
+                    pdk_note = ' [contract cross-check skipped: governance/contract.json invalid]'
+                    if tc_res['pdk_ok']:
+                        check('pdk', True, tc_res['pdk']['detail'] + pdk_note, '')
+                    else:
+                        checks.append({
+                            'name': 'pdk',
+                            'status': 'SKIPPED',
+                            'detail': f'Contract validation failed; independent PDK probe inconclusive ({tc_res["pdk"]["detail"]})',
+                        })
+                    eda_ok_detail = ', '.join(f'{t["id"]} {t["detected"]}' for t in tc_res['tools']) or 'no tools declared'
+                    if tc_res['eda_ok']:
+                        check('eda', True, eda_ok_detail + pdk_note, '')
+                    else:
+                        eda_fails = [t['detail'] for t in tc_res['tools'] if not t['ok']]
+                        eda_fails.extend(c['detail'] for c in tc_res['containers'] if not c.get('needed_by') and not c['ok'])
+                        checks.append({
+                            'name': 'eda',
+                            'status': 'SKIPPED',
+                            'detail': f'Contract validation failed; independent EDA probe inconclusive ({"; ".join(eda_fails) or "unavailable"})',
+                        })
+                except ERRORS:
+                    checks.append({'name': 'pdk', 'status': 'SKIPPED', 'detail': 'Contract validation failed'})
+                    checks.append({'name': 'eda', 'status': 'SKIPPED', 'detail': 'Contract validation failed'})
+            else:
+                try:
+                    tc_res = check_toolchain(root, engine_root=engine, run_smoke=True)
+                    pdk_detail = tc_res['pdk']['detail']
+                    if not tc_res['pdk_ok']:
+                        pdk_detail = f'{pdk_detail} | 次の操作： {tc_res["next_command"]}'
+                    check('pdk', tc_res['pdk_ok'], pdk_detail, pdk_detail)
+                    eda_fails = [t['detail'] for t in tc_res['tools'] if not t['ok']]
+                    eda_fails.extend(c['detail'] for c in tc_res['containers'] if not c.get('needed_by') and not c['ok'])
+                    eda_ok_detail = ', '.join(f'{t["id"]} {t["detected"]}' for t in tc_res['tools']) or 'no tools declared'
+                    eda_fail_detail = '; '.join(eda_fails) + f' | 次の操作： {tc_res["next_command"]}' if eda_fails else ''
+                    check('eda', tc_res['eda_ok'], eda_ok_detail, eda_fail_detail or 'EDA check failed')
+                except ERRORS as exc:
+                    msg = f'{exc} | 次の操作： prism toolchain plan --root "{root}"'
+                    check('pdk', False, '', msg)
+                    check('eda', False, '', msg)
+        elif contract_failed_msg is not None:
+            checks.append({'name': 'pdk', 'status': 'SKIPPED', 'detail': 'Contract validation failed'})
+            checks.append({'name': 'eda', 'status': 'SKIPPED', 'detail': 'Contract validation failed'})
         else:
             msg = 'missing governance/toolchain.json | 次の操作： governance/toolchain.json に PDK とツールを宣言してください'
             check('pdk', False, '', msg)
