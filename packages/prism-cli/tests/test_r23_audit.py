@@ -2147,6 +2147,95 @@ class R23AuditTests(unittest.TestCase):
                         if label == 'rtl_body_changed':
                             self.assertNotEqual(out['layer0']['tapeout_artifacts']['final_gds_sha256'], old_gds)
 
+    def test_w5_p0_dag_fix_status_only_prunes_stale_integration_receipts_and_keeps_valid(self):
+        with TemporaryDirectory(prefix='prism-s6-status-', dir='/tmp') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            repo.mkdir()
+            head_a = _make_chip_repo(repo, emit_artifacts=True, with_integration=True)['head']
+            rec_a = base / 'receipts_a.json'
+            oracle_runner.run_chip_dag(
+                repo, head_a, head_a, allow_unfrozen_dry_run=True,
+                receipts_out=rec_a, artifacts_out=base / 'art_a',
+            )
+            raw_a = rec_a.read_bytes()
+            bundle_a = json.loads(raw_a.decode('utf-8'))
+
+            # Commit B changes RTL body (published_ports unchanged).
+            (repo / 'workspace/cells/W_digital/rtl/core.v').write_text(
+                'module core();wire f3;endmodule\n', encoding='utf-8',
+            )
+            _git(repo, 'add', '.')
+            _git(repo, 'commit', '-m', 'candidate-b-status-only')
+            cand_b = _git(repo, 'rev-parse', 'HEAD')
+
+            rec_b = base / 'receipts_b.json'
+            oracle_runner.run_chip_dag(
+                repo, head_a, cand_b, allow_unfrozen_dry_run=True,
+                receipts_out=rec_b, artifacts_out=base / 'art_b',
+            )
+            raw_b = rec_b.read_bytes()
+            bundle_b = json.loads(raw_b.decode('utf-8'))
+
+            # Build mixed bundle (B's Work + A's I_top) and legacy bundle (B's I_top without W_digital.@design).
+            rec_mixed = base / 'receipts_mixed.json'
+            mixed_bundle = {
+                **bundle_b,
+                'integration_receipts': {'I_top': bundle_a['integration_receipts']['I_top']},
+            }
+            rec_mixed.write_bytes(canonical(mixed_bundle) + b'\n')
+            raw_mixed = rec_mixed.read_bytes()
+
+            rec_legacy = base / 'receipts_legacy.json'
+            legacy_body = dict(bundle_b['integration_receipts']['I_top']['receipt'])
+            legacy_body['recorded_inputs'] = {
+                k: v for k, v in legacy_body['recorded_inputs'].items() if k != 'W_digital.@design'
+            }
+            legacy_bundle = {
+                **bundle_b,
+                'integration_receipts': {'I_top': {'receipt': legacy_body, 'receipt_sha256': digest(legacy_body)}},
+            }
+            rec_legacy.write_bytes(canonical(legacy_bundle) + b'\n')
+            raw_legacy = rec_legacy.read_bytes()
+
+            # All 3 stale cases via CLI `--status-only --receipts-out`:
+            # exit 0, zero oracles executed, input bundle untouched, and stale I_top omitted from output bundle.
+            for case_name, in_path, orig_bytes in (
+                ('full_a_bundle', rec_a, raw_a),
+                ('mixed_b_work_a_top', rec_mixed, raw_mixed),
+                ('legacy_top_without_design_key', rec_legacy, raw_legacy),
+            ):
+                with self.subTest(case=case_name):
+                    out_path = base / f'out_{case_name}.json'
+                    rc, out = _run_cli([
+                        'oracle-dag', '--root', str(repo), '--frozen', head_a, '--candidate', cand_b,
+                        '--receipts-in', str(in_path), '--receipts-out', str(out_path), '--status-only', '--json',
+                    ])
+                    self.assertEqual(rc, 0, out)
+                    self.assertEqual(out['executed_works'], [])
+                    self.assertFalse(out['dag_status']['can_tapeout'])
+                    self.assertEqual(out['dag_status']['nodes']['I_top']['status'], 'Stale')
+                    self.assertIn('bind_changed:W_digital.@design', out['dag_status']['nodes']['I_top']['reasons'])
+                    self.assertEqual(in_path.read_bytes(), orig_bytes)
+                    written = json.loads(out_path.read_text(encoding='utf-8'))
+                    self.assertNotIn('I_top', written.get('integration_receipts') or {})
+
+            # Control: same candidate B with valid bundle preserves I_top identically in --receipts-out.
+            out_ctrl = base / 'out_valid_b.json'
+            rc_c, out_c = _run_cli([
+                'oracle-dag', '--root', str(repo), '--frozen', head_a, '--candidate', cand_b,
+                '--receipts-in', str(rec_b), '--receipts-out', str(out_ctrl), '--status-only', '--json',
+            ])
+            self.assertEqual(rc_c, 0, out_c)
+            self.assertEqual(out_c['executed_works'], [])
+            self.assertEqual(out_c['dag_status']['nodes']['I_top']['status'], 'Valid')
+            self.assertEqual(rec_b.read_bytes(), raw_b)
+            written_ctrl = json.loads(out_ctrl.read_text(encoding='utf-8'))
+            self.assertEqual(
+                written_ctrl['integration_receipts']['I_top'],
+                bundle_b['integration_receipts']['I_top'],
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

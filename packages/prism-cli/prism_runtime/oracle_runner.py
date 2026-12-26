@@ -447,7 +447,7 @@ def run_chip_dag(
     write_receipt_bundle(
         root_path, receipts_out, epoch=plan['epoch'], oracle_tree_sha256=oracle_sha,
         active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
-        work_results=ctx.work_results, integration_results=integration_results,
+        work_results=ctx.work_results, integration_results=integration_results, final_dag=final_dag,
     )
     final_budget_status = accountant.finalize_dag(has_stopped_works=bool(ctx.budget_stopped_works))
     if emitter is not None:

@@ -66,6 +66,7 @@ def write_receipt_bundle(
     root_path: Path, receipts_out: Path | str | None, *, epoch: int, oracle_tree_sha256: str,
     active_receipts: dict[str, dict[str, Any]], active_integration_receipts: dict[str, dict[str, Any]],
     work_results: dict[str, dict[str, Any]], integration_results: dict[str, dict[str, Any]],
+    final_dag: dict[str, Any] | None = None,
 ) -> None:
     """Persist canonical Work/Integration receipts and archived artifact metadata outside the chip repo."""
     if receipts_out is None:
@@ -73,13 +74,22 @@ def write_receipt_bundle(
     out_path = Path(receipts_out)
     require_external(root_path, out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    dag_nodes = (final_dag.get('nodes') or {}) if isinstance(final_dag, dict) else None
+    valid_integration_receipts = (
+        {
+            nid: rec
+            for nid, rec in active_integration_receipts.items()
+            if (dag_nodes.get(nid) or {}).get('status') == 'Valid'
+        }
+        if dag_nodes is not None else dict(active_integration_receipts)
+    )
     archived_by_node = collect_archived_artifacts_by_node(work_results, integration_results, require_dict=True)
     bundle_out = {
         'schema': RECEIPT_BUNDLE_SCHEMA,
         'epoch': int(epoch),
         'oracle_tree_sha256': oracle_tree_sha256,
         'receipts': active_receipts,
-        **({'integration_receipts': active_integration_receipts} if active_integration_receipts else {}),
+        **({'integration_receipts': valid_integration_receipts} if valid_integration_receipts else {}),
         **({'archived_artifacts': archived_by_node} if archived_by_node else {}),
     }
     out_path.write_bytes(canonical(bundle_out) + b'\n')
