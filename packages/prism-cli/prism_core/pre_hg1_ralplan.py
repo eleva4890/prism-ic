@@ -1,0 +1,614 @@
+"""Ralplan consensus record (`prism.ralplan/v1`): structure, reviewer independence and risk classification.
+
+Pure: no I/O, no floats, chip/PDK-agnostic. Mechanical evidence rules live in `pre_hg1_feasibility.py`.
+"""
+from typing import Any
+
+from .assurance import independent_reviewer
+from .canonical import canonical, digest, fields, hex_digest
+from .pre_hg1_feasibility import (
+    RiskTiers,
+    classify_mechanical_risks,
+    resolve_reserve_policy,
+    validate_iteration_evidence,
+)
+from .pre_hg1_interview import _clean_line, _opt_line, _resolve_vendor, _safe_int, _string_list
+
+RALPLAN_SCHEMA = 'prism.ralplan/v1'
+RALPLAN_STATUSES = ('CONSENSUS_APPROVED', 'ITERATING', 'ESCALATED_INFEASIBLE', 'BLOCKED')
+PRE_MORTEM_CATEGORIES = ('physics_cliff', 'reward_hacking', 'integration_drift')
+MITIGATION_REF_KINDS = ('work_check', 'work_corner', 'plot_plan', 'dut_equivalence', 'write_scope_lock')
+
+
+def verify_pre_mortem_binding(
+    pm_item: dict[str, Any],
+    *,
+    plan: dict[str, Any] | None,
+    plot_plan: list[dict[str, Any]],
+    planned_coverage: list[dict[str, Any]],
+    skeleton_evidence: dict[str, Any],
+) -> tuple[bool, str]:
+    """Check that a Pre-Mortem mitigation_ref resolves to a real executable check in frozen governance."""
+    ref = pm_item.get('mitigation_ref')
+    if not isinstance(ref, dict):
+        return False, 'missing mitigation_ref'
+    kind = str(ref.get('kind') or '')
+    work = _opt_line(ref.get('work') or 'Top', 64)
+    target = _opt_line(ref.get('target'), 96)
+    if kind not in MITIGATION_REF_KINDS or not target:
+        return False, f'invalid mitigation_ref ({kind}:{target})'
+
+    gates = (plan or {}).get('atomic_gates') if isinstance(plan, dict) else None
+    if kind == 'work_check':
+        if not isinstance(gates, dict) or work not in gates:
+            return False, f'work {work} not found in plan.atomic_gates'
+        req_checks = set(gates[work].get('required_checks') or [])
+        if target not in req_checks:
+            return False, f'check {target!r} missing from plan.atomic_gates.{work}.required_checks'
+        return True, f'{work}.required_checks[{target}]'
+
+    if kind == 'work_corner':
+        if not isinstance(gates, dict) or work not in gates:
+            return False, f'work {work} not found in plan.atomic_gates'
+        corners = set(gates[work].get('corners') or [])
+        if target not in corners:
+            return False, f'corner {target!r} missing from plan.atomic_gates.{work}.corners'
+        return True, f'{work}.corners[{target}]'
+
+    if kind == 'plot_plan':
+        plot_ids = {str(p.get('plot_id') or '') for p in plot_plan}
+        if target not in plot_ids:
+            return False, f'plot_id {target!r} missing from frozen plot_plan'
+        return True, f'plot_plan[{target}]'
+
+    if kind == 'dut_equivalence':
+        matched = [
+            c for c in planned_coverage
+            if bool(c.get('require_dut_sha256'))
+            and (target in ('require_dut_sha256', str(c.get('test_id') or '')))
+            and (work in ('Top', str(c.get('work') or 'Top')))
+        ]
+        if not matched:
+            return False, f'no planned_coverage entry enforces require_dut_sha256 for {work}/{target}'
+        return True, f'dut_equivalence[{work}:{target}]'
+
+    if kind == 'write_scope_lock':
+        if not bool(skeleton_evidence.get('write_scope_tamper_rejected')):
+            return False, 'walking skeleton write_scope_tamper_rejected is not True'
+        return True, 'verify_write_scope[1-byte tamper rejected]'
+
+    return False, f'unhandled mitigation_ref kind: {kind}'
+
+
+def _validate_planner_blueprint(bp: dict[str, Any], iter_idx: int) -> None:
+    allowed = {
+        'principles', 'decision_drivers', 'options', 'adr', 'meso_slack_plan', 'plot_plan', 'planned_coverage',
+        'pre_mortem', 'assumptions_and_exclusions',
+    }
+    if 'single_option_physical_rationale' in bp:
+        allowed.add('single_option_physical_rationale')
+    fields(bp, allowed, f'iterations[{iter_idx}].planner_blueprint')
+
+    principles = _string_list(bp['principles'], f'iterations[{iter_idx}].principles', max_items=5)
+    if not (3 <= len(principles) <= 5):
+        raise ValueError(f'iterations[{iter_idx}].principles must contain 3..5 items')
+    drivers = _string_list(bp['decision_drivers'], f'iterations[{iter_idx}].decision_drivers', max_items=3)
+    if len(drivers) != 3:
+        raise ValueError(f'iterations[{iter_idx}].decision_drivers must contain exactly 3 top drivers')
+
+    opts = bp['options']
+    if not isinstance(opts, list) or not opts:
+        raise ValueError(f'iterations[{iter_idx}].options must be non-empty')
+    single_rat = _opt_line(bp.get('single_option_physical_rationale'), 240)
+    if len(opts) < 2 and not single_rat:
+        raise ValueError(f'iterations[{iter_idx}].options must compare >= 2 options (or give physical rationale)')
+    for o_idx, opt in enumerate(opts, 1):
+        fields(
+            opt,
+            {'option_id', 'title', 'pros', 'cons', 'status', 'rationale'},
+            f'iterations[{iter_idx}].options[{o_idx}]',
+        )
+        _clean_line(opt['option_id'], 'option.option_id', 64)
+        _clean_line(opt['title'], 'option.title', 140)
+        _string_list(opt['pros'], 'option.pros', max_items=12)
+        _string_list(opt['cons'], 'option.cons', max_items=12)
+        if opt['status'] not in ('SELECTED', 'RULED_OUT'):
+            raise ValueError(f'invalid option status in iteration {iter_idx}')
+        _clean_line(opt['rationale'], 'option.rationale', 240)
+
+    adr = bp['adr']
+    fields(
+        adr,
+        {'decision', 'drivers', 'alternatives_considered', 'why_chosen', 'consequences', 'follow_ups'},
+        f'iterations[{iter_idx}].adr',
+    )
+    _clean_line(adr['decision'], 'adr.decision', 240)
+    _string_list(adr['drivers'], 'adr.drivers', max_items=8)
+    _string_list(adr['alternatives_considered'], 'adr.alternatives_considered', max_items=12)
+    _clean_line(adr['why_chosen'], 'adr.why_chosen', 300)
+    _string_list(adr['consequences'], 'adr.consequences', max_items=12)
+    _string_list(adr['follow_ups'], 'adr.follow_ups', allow_empty=True, max_items=12)
+
+    if not isinstance(bp['meso_slack_plan'], list):
+        raise ValueError('planner_blueprint.meso_slack_plan must be a list')
+    for m_idx, mp in enumerate(bp['meso_slack_plan'], 1):
+        fields(mp, {'pair', 'axes', 'rationale'}, f'meso_slack_plan[{m_idx}]')
+        pair = _string_list(mp['pair'], 'meso_slack_plan.pair', max_items=2)
+        if len(pair) != 2 or pair[0] == pair[1]:
+            raise ValueError('meso_slack_plan.pair must list 2 distinct Work IDs')
+        _string_list(mp['axes'], 'meso_slack_plan.axes', max_items=8)
+        _clean_line(mp['rationale'], 'meso_slack_plan.rationale', 240)
+
+    if not isinstance(bp['plot_plan'], list):
+        raise ValueError('planner_blueprint.plot_plan must be a list')
+    seen_plots: set[str] = set()
+    for p_idx, pl in enumerate(bp['plot_plan'], 1):
+        fields(
+            pl,
+            {'plot_id', 'title', 'kind', 'x_axis', 'y_axis', 'sweeps_planned', 'spec_limit_overlay'},
+            f'plot_plan[{p_idx}]',
+        )
+        pid = _clean_line(pl['plot_id'], 'plot_plan.plot_id', 64)
+        if pid in seen_plots:
+            raise ValueError(f'duplicate plot_id in plot_plan: {pid}')
+        seen_plots.add(pid)
+        _clean_line(pl['title'], 'plot_plan.title', 140)
+        _clean_line(pl['kind'], 'plot_plan.kind', 48)
+        _clean_line(pl['x_axis'], 'plot_plan.x_axis', 80)
+        _clean_line(pl['y_axis'], 'plot_plan.y_axis', 80)
+        _safe_int(pl['sweeps_planned'], 'plot_plan.sweeps_planned', 1, 1_000_000)
+        _clean_line(pl['spec_limit_overlay'], 'plot_plan.spec_limit_overlay', 160)
+
+    if not isinstance(bp['planned_coverage'], list) or not bp['planned_coverage']:
+        raise ValueError('planner_blueprint.planned_coverage must be a non-empty list')
+    for c_idx, cv in enumerate(bp['planned_coverage'], 1):
+        fields(
+            cv,
+            {'test_id', 'test', 'work', 'planned', 'require_dut_sha256', 'note'},
+            f'planned_coverage[{c_idx}]',
+        )
+        _clean_line(cv['test_id'], 'planned_coverage.test_id', 64)
+        _clean_line(cv['test'], 'planned_coverage.test', 120)
+        _clean_line(cv['work'], 'planned_coverage.work', 64)
+        _safe_int(cv['planned'], 'planned_coverage.planned', 1, 10_000_000)
+        if type(cv['require_dut_sha256']) is not bool:
+            raise ValueError('planned_coverage.require_dut_sha256 must be bool')
+        if not isinstance(cv['note'], str):
+            raise ValueError('planned_coverage.note must be str')
+
+    if not isinstance(bp['pre_mortem'], list):
+        raise ValueError('planner_blueprint.pre_mortem must be a list')
+    for pm_idx, pm in enumerate(bp['pre_mortem'], 1):
+        pm_allowed = {'id', 'category', 'scenario', 'impact', 'mitigation_summary', 'mitigation_ref'}
+        if isinstance(pm, dict) and 'promoted_from_guard_id' in pm:
+            pm_allowed.add('promoted_from_guard_id')
+        fields(pm, pm_allowed, f'pre_mortem[{pm_idx}]')
+        _clean_line(pm['id'], 'pre_mortem.id', 48)
+        if pm['category'] not in PRE_MORTEM_CATEGORIES:
+            raise ValueError(f'invalid pre_mortem category: {pm["category"]!r}')
+        _clean_line(pm['scenario'], 'pre_mortem.scenario', 240)
+        _clean_line(pm['impact'], 'pre_mortem.impact', 200)
+        _clean_line(pm['mitigation_summary'], 'pre_mortem.mitigation_summary', 240)
+        if not isinstance(pm['mitigation_ref'], dict):
+            raise ValueError('pre_mortem.mitigation_ref must be a dict')
+
+    if not isinstance(bp['assumptions_and_exclusions'], list):
+        raise ValueError('planner_blueprint.assumptions_and_exclusions must be a list')
+    for a_idx, asm in enumerate(bp['assumptions_and_exclusions'], 1):
+        fields(
+            asm,
+            {'id', 'scope', 'summary', 'accepted_at_hg1', 'must_verify_in_work'},
+            f'assumptions_and_exclusions[{a_idx}]',
+        )
+        _clean_line(asm['id'], 'assumption.id', 48)
+        _clean_line(asm['scope'], 'assumption.scope', 64)
+        _clean_line(asm['summary'], 'assumption.summary', 240)
+        if type(asm['accepted_at_hg1']) is not bool or type(asm['must_verify_in_work']) is not bool:
+            raise ValueError('assumption flags must be bool')
+
+
+def _validate_header(ralplan: dict[str, Any]) -> None:
+    if not isinstance(ralplan, dict) or ralplan.get('schema') != RALPLAN_SCHEMA:
+        raise ValueError('unsupported ralplan schema')
+    allowed_rp_keys = {'schema', 'project', 'epoch', 'intent_sha256', 'max_iterations', 'status', 'iterations'}
+    for opt_rp in (
+        'min_reserve_permille',
+        'reserve_policy',
+        'interview_skipped',
+        'interview_scored_by',
+        'interview_policy_sha256',
+    ):
+        if opt_rp in ralplan:
+            allowed_rp_keys.add(opt_rp)
+    fields(ralplan, allowed_rp_keys, 'ralplan')
+    canonical(ralplan)
+    if 'interview_skipped' in ralplan and type(ralplan['interview_skipped']) is not bool:
+        raise ValueError('ralplan.interview_skipped must be bool')
+    if 'interview_policy_sha256' in ralplan:
+        hex_digest(ralplan['interview_policy_sha256'], 'ralplan.interview_policy_sha256')
+    if 'interview_scored_by' in ralplan:
+        sb = ralplan['interview_scored_by']
+        fields(sb, {'role', 'agent', 'independent'}, 'ralplan.interview_scored_by')
+        _clean_line(sb['role'], 'ralplan.interview_scored_by.role', 48)
+        _clean_line(sb['agent'], 'ralplan.interview_scored_by.agent', 120)
+        if type(sb['independent']) is not bool:
+            raise ValueError('ralplan.interview_scored_by.independent must be bool')
+
+
+def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
+    """Both reviews must bind to the iteration snapshot, and an approval cannot carry a P0 loophole."""
+    ch = it['challenger_review']
+    ch_allowed = {'model', 'snapshot_sha256', 'verdict', 'steelman_summary', 'work_convergence_ok', 'concerns'}
+    if isinstance(ch, dict) and 'requires_repo_edit' in ch:
+        ch_allowed.add('requires_repo_edit')
+    fields(ch, ch_allowed, f'iterations[{idx}].challenger_review')
+    if 'requires_repo_edit' in ch and type(ch['requires_repo_edit']) is not bool:
+        raise ValueError('challenger.requires_repo_edit must be bool')
+    _clean_line(ch['model'], 'challenger.model', 120)
+    if hex_digest(ch['snapshot_sha256'], 'challenger.snapshot_sha256') != snap:
+        raise ValueError(f'iterations[{idx}].challenger_review snapshot_sha256 mismatch')
+    if ch['verdict'] not in ('PASS', 'REVISE', 'SKIPPED_INFEASIBLE'):
+        raise ValueError(f'invalid challenger verdict: {ch["verdict"]!r}')
+    _clean_line(ch['steelman_summary'], 'challenger.steelman_summary', 300)
+    if type(ch['work_convergence_ok']) is not bool:
+        raise ValueError('challenger.work_convergence_ok must be bool')
+    _string_list(ch['concerns'], 'challenger.concerns', allow_empty=True, max_items=16)
+
+    cr = it['critic_review']
+    cr_allowed = {
+        'model', 'snapshot_sha256', 'verdict', 'p0_loopholes', 'p1_findings', 'macro_guards_verified',
+        'rationale',
+    }
+    if isinstance(cr, dict) and 'requires_repo_edit' in cr:
+        cr_allowed.add('requires_repo_edit')
+    fields(cr, cr_allowed, f'iterations[{idx}].critic_review')
+    if 'requires_repo_edit' in cr and type(cr['requires_repo_edit']) is not bool:
+        raise ValueError('critic.requires_repo_edit must be bool')
+    _clean_line(cr['model'], 'critic.model', 120)
+    if hex_digest(cr['snapshot_sha256'], 'critic.snapshot_sha256') != snap:
+        raise ValueError(f'iterations[{idx}].critic_review snapshot_sha256 mismatch')
+    if cr['verdict'] not in ('APPROVE', 'REJECT', 'SKIPPED_INFEASIBLE', 'SKIPPED_CHALLENGER_REVISE'):
+        raise ValueError(f'invalid critic verdict: {cr["verdict"]!r}')
+    if cr['verdict'] == 'SKIPPED_CHALLENGER_REVISE':
+        if ch['verdict'] != 'REVISE':
+            raise ValueError('critic SKIPPED_CHALLENGER_REVISE requires challenger verdict REVISE')
+        if cr['p0_loopholes']:
+            raise ValueError('critic SKIPPED_CHALLENGER_REVISE cannot carry p0_loopholes')
+    if not isinstance(cr['p0_loopholes'], list) or not isinstance(cr['p1_findings'], list):
+        raise ValueError('critic p0_loopholes and p1_findings must be lists')
+    for f_list, f_lbl in ((cr['p0_loopholes'], 'p0_loophole'), (cr['p1_findings'], 'p1_finding')):
+        for f_item in f_list:
+            fields(f_item, {'id', 'scope', 'summary'}, f_lbl)
+            _clean_line(f_item['id'], f'{f_lbl}.id', 48)
+            _clean_line(f_item['scope'], f'{f_lbl}.scope', 64)
+            _clean_line(f_item['summary'], f'{f_lbl}.summary', 240)
+    if cr['verdict'] == 'APPROVE' and cr['p0_loopholes']:
+        raise ValueError('critic_review cannot APPROVE while p0_loopholes is non-empty')
+    if type(cr['macro_guards_verified']) is not bool:
+        raise ValueError('critic.macro_guards_verified must be bool')
+    _clean_line(cr['rationale'], 'critic.rationale', 300)
+
+
+def _validate_iteration(it: dict[str, Any], idx: int, policy: dict[str, Any]) -> dict[str, Any]:
+    fields(
+        it,
+        {
+            'iteration', 'snapshot_sha256', 'planner_blueprint', 'feasibility_evidence',
+            'walking_skeleton_evidence', 'challenger_review', 'critic_review',
+        },
+        f'iterations[{idx}]',
+    )
+    if it['iteration'] != idx:
+        raise ValueError(f'iterations[{idx}].iteration must equal {idx}')
+    snap = hex_digest(it['snapshot_sha256'], f'iterations[{idx}].snapshot_sha256')
+    _validate_planner_blueprint(it['planner_blueprint'], idx)
+    fe_eval = validate_iteration_evidence(it, idx, snap, policy)
+    _validate_reviews(it, idx, snap)
+    return fe_eval
+
+
+def _classify_drift(
+    risks: RiskTiers,
+    ralplan: dict[str, Any],
+    expected_intent_sha256: str | None,
+    expected_interview_policy_sha256: str | None,
+    expected_snapshot_sha256: str | None,
+) -> None:
+    """The record must describe the current intent, interview policy and committed governance/verify files."""
+    hard_blockers = risks['hard_blockers']
+    intent_sha, last_snap = ralplan['intent_sha256'], ralplan['iterations'][-1]['snapshot_sha256']
+    if expected_intent_sha256 is not None:
+        if hex_digest(expected_intent_sha256, 'expected_intent_sha256') != intent_sha:
+            hard_blockers.append({
+                'code': 'BLK-INTENT-DRIFT',
+                'scope': 'Top',
+                'category': 'Intent Spec Drift',
+                'summary': 'Ralplan が参照する IntentSpec ハッシュと現在の要求仕様書が不一致です。',
+                'resolution': '最新の要求仕様書に対して Ralplan 合意・検証を再実行してください（免除不可）。',
+            })
+
+    if expected_interview_policy_sha256 is not None and 'interview_policy_sha256' in ralplan:
+        if ralplan['interview_policy_sha256'] != expected_interview_policy_sha256:
+            hard_blockers.append({
+                'code': 'BLK-INTERVIEW-POLICY-DRIFT',
+                'scope': 'Top',
+                'category': 'Interview Policy Drift',
+                'summary': 'Ralplan の interview_policy_sha256 と現在の IntentSpec インタビュー閾値ポリシーが不一致です。',
+                'resolution': '同一の interview_policy のもとで Ralplan を再検証してください（免除不可）。',
+            })
+
+    if expected_snapshot_sha256 is not None:
+        if hex_digest(expected_snapshot_sha256, 'expected_snapshot_sha256') != last_snap:
+            hard_blockers.append({
+                'code': 'BLK-SNAP-DRIFT',
+                'scope': 'Top',
+                'category': 'Governance / Testbench Drift',
+                'summary': 'Ralplan 完了後に governance/* または verify/* が変更されており証跡と一致しません。',
+                'resolution': '現在のコミットスナップショットに対して Feasibility・Walking Skeleton・独立監査を再実行してください。',
+            })
+
+
+def _classify_pre_mortem(
+    risks: RiskTiers,
+    bp: dict[str, Any],
+    ws: dict[str, Any],
+    plan: dict[str, Any] | None,
+    prior_guards: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Plots, pre-mortem mitigations and prior-epoch guards must resolve to executable checks."""
+    hard_blockers, pending_checks = risks['hard_blockers'], risks['pending_checks']
+    if not bp['plot_plan']:
+        pending_checks.append({
+            'code': 'PND-PLOT-PLAN',
+            'scope': 'Verification',
+            'category': 'Missing Signoff Plot Plan',
+            'summary': 'HG2 で提出を義務付ける決定論的グラフ定義（Signoff Plot Plan）が空です。',
+            'resolution': '主要特性（周波数応答・過渡応答・ばらつき等）のプロット定義を凍結計画に含めてください。',
+        })
+
+    pms = bp['pre_mortem']
+    phys_cnt = sum(1 for p in pms if p['category'] == 'physics_cliff')
+    hack_cnt = sum(1 for p in pms if p['category'] == 'reward_hacking')
+    if len(pms) < 3 or phys_cnt < 1 or hack_cnt < 2:
+        pending_checks.append({
+            'code': 'PND-PM-COVERAGE',
+            'scope': 'Verification',
+            'category': 'Insufficient Pre-Mortem Analysis',
+            'summary': f'Pre-Mortem 分析が不足しています（合計 {len(pms)}/3 件、物理崖 {phys_cnt}/1 件、抜け穴想定 {hack_cnt}/2 件）。',
+            'resolution': '最低 1 件の物理・寄生崖と 2 件以上のテスト抜け穴シナリオを洗い出しテストベンチへ束縛してください。',
+        })
+
+    pre_mortem_bindings: list[dict[str, Any]] = []
+    for pm in pms:
+        ok, detail = verify_pre_mortem_binding(
+            pm,
+            plan=plan,
+            plot_plan=bp['plot_plan'],
+            planned_coverage=bp['planned_coverage'],
+            skeleton_evidence=ws,
+        )
+        pre_mortem_bindings.append({
+            'id': pm['id'],
+            'category': pm['category'],
+            'scenario': pm['scenario'],
+            'impact': pm['impact'],
+            'mitigation_summary': pm['mitigation_summary'],
+            'bound': ok,
+            'binding_target': detail,
+            'promoted_from_guard_id': _opt_line(pm.get('promoted_from_guard_id'), 64),
+        })
+        if not ok:
+            pending_checks.append({
+                'code': f'PND-PM-{pm["id"]}',
+                'scope': 'Verification',
+                'category': 'Unbound Pre-Mortem Mitigation',
+                'summary': f'Pre-Mortem {pm["id"]} ({pm["scenario"][:80]}) の対策が凍結テストベンチへ機械束縛されていません ({detail})。',
+                'resolution': '作文のみの対策を禁止します。plan.json の required_checks / corners / plot_plan / dut_equivalence へ紐付けてください。',
+            })
+
+    # 4. Macro Loop Prior Guards Continuity (Epoch N -> Epoch N+1)
+    if isinstance(prior_guards, dict):
+        promoted = prior_guards.get('promoted_assertions') or []
+        bound_guard_ids = {
+            row['promoted_from_guard_id']
+            for row in pre_mortem_bindings
+            if row['bound'] and row['promoted_from_guard_id']
+        }
+        for idx_g, pa in enumerate(promoted, 1):
+            gid = _opt_line(pa.get('id') or f'GUARD-{idx_g}', 64)
+            if gid and gid not in bound_guard_ids:
+                hard_blockers.append({
+                    'code': f'BLK-MACRO-{gid[:16]}',
+                    'scope': _opt_line(pa.get('scope') or 'Top', 48),
+                    'category': 'Dropped Prior-Epoch Guard',
+                    'summary': f'前 Epoch で抽出された失敗防止ガード ({gid}: {_opt_line(pa.get("assertion"), 100)}) が新テスト計画に束縛されていません。',
+                    'resolution': '前 Epoch の失敗条件を新テストベンチに組み込み pre_mortem.promoted_from_guard_id で束縛してください。',
+                })
+    return pre_mortem_bindings
+
+
+def _classify_reviews(
+    risks: RiskTiers,
+    last: dict[str, Any],
+    ep: int,
+    models: dict[str, str] | None,
+    prior_guards: dict[str, Any] | None,
+) -> None:
+    """Challenger convergence and an approving critic from a vendor other than the designers."""
+    hard_blockers, pending_checks, advisories = risks['hard_blockers'], risks['pending_checks'], risks['advisories']
+    ch, cr = last['challenger_review'], last['critic_review']
+    if ch['verdict'] != 'PASS' or not ch['work_convergence_ok']:
+        pending_checks.append({
+            'code': 'PND-CHALLENGER',
+            'scope': 'Architecture',
+            'category': 'Architecture Challenger Revision Needed',
+            'summary': f'アーキテクチャ対案検証（Challenger）が未収束です ({ch["verdict"]})。',
+            'resolution': '対案トレードオフまたは Work 分割の収束性を修正し Challenger PASS を得てください。',
+        })
+
+    critic_vendor = _resolve_vendor(cr['model'])
+    if models is not None:
+        if all(':' in str(v) for v in models.values()):
+            try:
+                independent_reviewer(models)
+            except ValueError as exc:
+                hard_blockers.append({
+                    'code': 'BLK-MODEL-ROLES',
+                    'scope': 'Governance',
+                    'category': 'Cross-Vendor Role Violation',
+                    'summary': f'ロール別モデル設定が異種ベンダー独立監査規約を満たしていません ({exc})。',
+                    'resolution': 'Architect / Builder とは異なるモデルベンダーを Reviewer / Critic に割り当ててください。',
+                })
+        arch_v = _resolve_vendor(str(models.get('prism-architect') or ''))
+        bld_v = _resolve_vendor(str(models.get('prism-builder') or ''))
+        if not critic_vendor or critic_vendor in (arch_v, bld_v):
+            hard_blockers.append({
+                'code': 'BLK-CRITIC-VENDOR',
+                'scope': 'PeerReview',
+                'category': 'Same-Vendor Critic Blocked',
+                'summary': f'独立監査（Critic: {cr["model"]}）が設計担当と同一または不明ベンダーです。',
+                'resolution': 'Architect / Builder と異なるベンダーのモデルで敵対的仕様・テスト監査を実行してください（免除不可）。',
+            })
+    elif critic_vendor is None:
+        hard_blockers.append({
+            'code': 'BLK-CRITIC-VENDOR',
+            'scope': 'PeerReview',
+            'category': 'Unrecognized Critic Vendor',
+            'summary': f'独立監査モデル ({cr["model"]}) のベンダーを特定できません。',
+            'resolution': '検証可能な既知プロバイダ／モデルファミリを指定してください。',
+        })
+
+    if cr['verdict'] != 'APPROVE' or cr['p0_loopholes']:
+        p0_summary = '; '.join(x['summary'] for x in cr['p0_loopholes'][:2]) or cr['rationale'][:140]
+        hard_blockers.append({
+            'code': 'BLK-CRITIC-REJECT',
+            'scope': 'PeerReview',
+            'category': 'Independent Peer Review Block',
+            'summary': f'異種ベンダー独立監査が仕様・テスト抜け穴を検出し差し戻しました ({p0_summary})。',
+            'resolution': '指摘されたテストベンチ抜け穴・物理崖を塞いで次の Ralplan イテレーションを実行してください。',
+        })
+    if ep > 1 and isinstance(prior_guards, dict) and (prior_guards.get('promoted_assertions')) and not cr['macro_guards_verified']:
+        pending_checks.append({
+            'code': 'PND-MACRO-CRITIC',
+            'scope': 'PeerReview',
+            'category': 'Prior-Epoch Guard Audit Pending',
+            'summary': '独立監査による前 Epoch 失敗ガードの組込み確認が未完了です。',
+            'resolution': 'Critic に macro_compiled_guards の反映有無を監査させてください。',
+        })
+    for p1 in cr['p1_findings']:
+        advisories.append({
+            'code': p1['id'],
+            'scope': p1['scope'],
+            'category': 'Peer Review Advisory',
+            'summary': p1['summary'],
+        })
+
+
+def _classify_assumptions(risks: RiskTiers, bp: dict[str, Any]) -> None:
+    pending_checks, waivable_risks = risks['pending_checks'], risks['waivable_risks']
+    for asm in bp['assumptions_and_exclusions']:
+        if asm['accepted_at_hg1']:
+            waivable_risks.append({
+                'code': asm['id'],
+                'scope': asm['scope'],
+                'category': 'Accepted Boundary / Exclusion',
+                'summary': asm['summary'],
+                'impact': (
+                    '個別ブロック検証で再確認予定'
+                    if asm['must_verify_in_work']
+                    else '本テープアウトのモデル化対象外（人間が境界前提として受容）'
+                ),
+            })
+        elif not asm['must_verify_in_work']:
+            pending_checks.append({
+                'code': f'PND-ASM-{asm["id"]}',
+                'scope': asm['scope'],
+                'category': 'Unresolved Assumption',
+                'summary': f'前提条件 {asm["id"]} ({asm["summary"]}) が受容も検証計画化もされていません。',
+                'resolution': 'テストベンチの検証項目へ追加するか、着工時の明示的な境界前提として定義してください。',
+            })
+
+
+def validate_ralplan_record(
+    ralplan: dict[str, Any],
+    *,
+    plan: dict[str, Any] | None = None,
+    budget: dict[str, Any] | None = None,
+    models: dict[str, str] | None = None,
+    expected_intent_sha256: str | None = None,
+    expected_snapshot_sha256: str | None = None,
+    prior_guards: dict[str, Any] | None = None,
+    min_reserve_permille: int | None = None,
+    expected_interview_policy_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Validate Stage-2 Ralplan consensus record (`prism.ralplan/v1`) and classify 4-tier risks."""
+    _validate_header(ralplan)
+    policy = resolve_reserve_policy(budget, min_reserve_permille)
+    if 'min_reserve_permille' in ralplan:
+        rec_res = _safe_int(ralplan['min_reserve_permille'], 'ralplan.min_reserve_permille', 0, 500)
+        if rec_res < policy['min_reserve_permille']:
+            raise ValueError(
+                f'ralplan.min_reserve_permille ({rec_res}) is lower than enforced reserve policy '
+                f'({policy["min_reserve_permille"]})'
+            )
+    if 'reserve_policy' in ralplan:
+        if ralplan['reserve_policy'] != policy:
+            raise ValueError('ralplan.reserve_policy does not match enforced frozen governance/budget.yaml policy')
+
+    _clean_line(ralplan['project'], 'ralplan.project', 120)
+    ep = _safe_int(ralplan['epoch'], 'ralplan.epoch', 1, 10_000)
+    hex_digest(ralplan['intent_sha256'], 'ralplan.intent_sha256')
+    max_iters = _safe_int(ralplan['max_iterations'], 'ralplan.max_iterations', 1, 50)
+    status = ralplan['status']
+    if status not in RALPLAN_STATUSES:
+        raise ValueError(f'invalid ralplan.status: {status!r}')
+
+    iters = ralplan['iterations']
+    if not isinstance(iters, list) or not (1 <= len(iters) <= max_iters):
+        raise ValueError(f'ralplan.iterations must have 1..{max_iters} entries')
+
+    fe_eval: dict[str, Any] = {}
+    for idx, it in enumerate(iters, 1):
+        fe_eval = _validate_iteration(it, idx, policy)
+
+    last = iters[-1]
+    bp, ws = last['planner_blueprint'], last['walking_skeleton_evidence']
+    risks: RiskTiers = {'hard_blockers': [], 'pending_checks': [], 'waivable_risks': [], 'advisories': []}
+    _classify_drift(
+        risks, ralplan, expected_intent_sha256, expected_interview_policy_sha256, expected_snapshot_sha256,
+    )
+    classify_mechanical_risks(
+        risks, fe_report=last['feasibility_evidence']['report'], fe_eval=fe_eval, ws=ws, policy=policy, budget=budget,
+    )
+    pre_mortem_bindings = _classify_pre_mortem(risks, bp, ws, plan, prior_guards)
+    if fe_eval['feasible']:
+        _classify_reviews(risks, last, ep, models, prior_guards)
+    _classify_assumptions(risks, bp)
+
+    hard_blockers, pending_checks = risks['hard_blockers'], risks['pending_checks']
+    if status != 'CONSENSUS_APPROVED' and not hard_blockers and not pending_checks:
+        pending_checks.append({
+            'code': 'PND-RALPLAN-STATUS',
+            'scope': 'Governance',
+            'category': 'Consensus Incomplete',
+            'summary': f'Ralplan ステータスが CONSENSUS_APPROVED に到達していません ({status})。',
+            'resolution': '合意ループを完了させステータスを CONSENSUS_APPROVED に確定してください。',
+        })
+
+    out = {
+        'ralplan_sha256': digest(ralplan),
+        'epoch': ep,
+        'status': status,
+        'iterations_run': len(iters),
+        'max_iterations': max_iters,
+        'snapshot_sha256': last['snapshot_sha256'],
+        'min_reserve_permille': policy['min_reserve_permille'],
+        'reserve_policy': policy,
+        'interview_skipped': bool(ralplan.get('interview_skipped')),
+        'feasibility': fe_eval,
+        'pre_mortem_bindings': pre_mortem_bindings,
+        **risks,
+        'consensus_ready': not hard_blockers and not pending_checks,
+    }
+    canonical(out)
+    return out
