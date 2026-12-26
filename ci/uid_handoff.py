@@ -253,17 +253,18 @@ def _make_p101_chip_repo(path: Path) -> str:
     return card.head_sha(path)
 
 
-def exercise_p1_01_freeze_attestation(root: Path):
+def exercise_p1_01_freeze_attestation(base_dir: Path):
     """Real multi-UID proof for P1-01: Gate exports signed read-only freeze attestation; Worker verifies formally without touching Gate ledger or private key."""
     gate, worker = [pwd.getpwnam(n) for n in ('prism-gate', 'prism-worker')]
-    p101 = root / 'p101'
+    base_dir.chmod(0o711)
+    p101 = base_dir / 'p101'
     p101.mkdir()
     p101.chmod(0o711)
     gate_home = p101 / 'gate_home'
     worker_home = p101 / 'worker_home'
     att_dir = p101 / 'attestations'
-    gate_chip = p101 / 'gate_chip'
-    worker_chip = p101 / 'worker_chip'
+    gate_chip = gate_home / 'chip'
+    worker_chip = worker_home / 'chip'
     for d, owner, mode in (
         (gate_home, gate, 0o700),
         (worker_home, worker, 0o700),
@@ -435,8 +436,12 @@ if __name__ == '__main__':
     if not __debug__ or os.geteuid() != 0:
         raise SystemExit('Run in an isolated test environment as root, without -O')
     os.umask(0o077)
-    with TemporaryDirectory(dir='/tmp') as root, TemporaryDirectory(prefix='prism-pi.', dir='/var/tmp') as home:
+    with (
+        TemporaryDirectory(dir='/tmp') as root,
+        TemporaryDirectory(prefix='prism-pi.', dir='/var/tmp') as home,
+        TemporaryDirectory(prefix='prism-p101.', dir='/var/tmp') as p101_root,
+    ):
         os.chdir('/')
         exercise(Path(root), Path(home))
-        exercise_p1_01_freeze_attestation(Path(root))
+        exercise_p1_01_freeze_attestation(Path(p101_root))
     print('PASS separate Git owners, trustful Worker denied, selective ACL including Work audit, P1-01 Gate->Worker freeze attestation & revocation, unrelated UID rejected, one card delivered, cleanup')
