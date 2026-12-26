@@ -594,6 +594,7 @@ def evaluate_hg1_ssot(
         'interview_clarity_permille': meta['interview_clarity_permille'],
         'interview_skipped': bool(meta.get('interview_skipped')),
         'interview_scored_by': meta.get('interview_scored_by') or {'role': 'unspecified', 'agent': 'unspecified', 'independent': False},
+        'decision_provenance': list(meta.get('decision_provenance') or []),
         'ralplan_iterations': meta['ralplan_iterations'],
         'alternatives': view['compare']['alternatives'],
         'target_specs': view['match']['target_specs'],
@@ -953,6 +954,25 @@ def hg1_pdr_review_md(
         lines.append('')
     else:
         lines.extend(['* 🟢 特段の検証除外前提はありません（全仕様項目を凍結テストベンチで評価）。', ''])
+
+    prov_rows = list(ssot.get('decision_provenance') or [])
+    if prov_rows:
+        lines.extend([
+            '### 4.1.1 Specification Decision Provenance（人間決定 vs AI 推奨・おまかせ）',
+            '| ID | Dimension | 決定主体 | 決定内容 |',
+            '|---|---|---|---|',
+        ])
+        src_labels = {
+            'human': '👤 人間決定 (`human`)',
+            'ai_recommended': '🤖 AI 推奨 (`ai_recommended`)',
+            'delegated': '🤖 おまかせ・AI 委任 (`delegated`)',
+        }
+        for pr in prov_rows:
+            s_lbl = src_labels.get(str(pr.get('source') or ''), str(pr.get('source') or ''))
+            lines.append(
+                f'| **`{_cell_safe(pr.get("id"))}`** | `{_cell_safe(pr.get("dimension"))}` | {s_lbl} | {_cell_safe(pr.get("answer"))} |'
+            )
+        lines.append('')
 
     lines.extend([
         '### 4.2 Exploration Resource Cap & Automatic Stop / Escalation Rules（予算上限と自動停止ブレーキ）',

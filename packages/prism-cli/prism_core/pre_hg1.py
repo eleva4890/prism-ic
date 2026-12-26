@@ -262,13 +262,36 @@ def validate_intent_spec(intent_spec: dict[str, Any]) -> str:
         'tradeoff_hierarchy',
         'spend_cap',
     }
-    for opt in ('exclusions', 'eco_context', 'scored_by', 'interview_skipped'):
+    for opt in ('exclusions', 'eco_context', 'scored_by', 'interview_skipped', 'decision_provenance'):
         if opt in intent_spec:
             allowed.add(opt)
     fields(intent_spec, allowed, 'intent_spec')
     canonical(intent_spec)
     if 'interview_skipped' in intent_spec and type(intent_spec['interview_skipped']) is not bool:
         raise ValueError('intent_spec.interview_skipped must be bool')
+    if 'decision_provenance' in intent_spec:
+        prov = intent_spec['decision_provenance']
+        if not isinstance(prov, list) or len(prov) > 128:
+            raise ValueError('intent_spec.decision_provenance must be a list of at most 128 items')
+        for idx_p, item in enumerate(prov, 1):
+            p_allowed = {'id', 'dimension', 'source', 'answer'}
+            if isinstance(item, dict):
+                for p_opt in ('question', 'ts'):
+                    if p_opt in item:
+                        p_allowed.add(p_opt)
+            fields(item, p_allowed, f'decision_provenance[{idx_p}]')
+            _clean_line(item['id'], f'decision_provenance[{idx_p}].id', 48)
+            if item['dimension'] not in DIMENSION_WEIGHTS and item['dimension'] != 'general':
+                raise ValueError(f'invalid decision_provenance[{idx_p}].dimension: {item["dimension"]!r}')
+            if item['source'] not in ('human', 'ai_recommended', 'delegated'):
+                raise ValueError(
+                    f'decision_provenance[{idx_p}].source must be human, ai_recommended, or delegated'
+                )
+            _clean_line(item['answer'], f'decision_provenance[{idx_p}].answer', 300)
+            if 'question' in item and str(item['question']).strip():
+                _clean_line(item['question'], f'decision_provenance[{idx_p}].question', 240)
+            if 'ts' in item and str(item['ts']).strip():
+                _clean_line(item['ts'], f'decision_provenance[{idx_p}].ts', 64)
     if 'scored_by' in intent_spec:
         sb = intent_spec['scored_by']
         fields(sb, {'role', 'agent', 'independent'}, 'intent_spec.scored_by')
@@ -288,12 +311,20 @@ def validate_intent_spec(intent_spec: dict[str, Any]) -> str:
     fields(dims, set(DIMENSION_WEIGHTS.keys()), 'intent_spec.dimensions')
     for dim_key in DIMENSION_WEIGHTS:
         entry = dims[dim_key]
-        fields(entry, {'clarity_permille', 'summary', 'open_questions'}, f'dimensions.{dim_key}')
+        dim_allowed = {'clarity_permille', 'summary', 'open_questions'}
+        if isinstance(entry, dict) and 'evidence_basis' in entry:
+            dim_allowed.add('evidence_basis')
+        fields(entry, dim_allowed, f'dimensions.{dim_key}')
         _safe_int(entry['clarity_permille'], f'dimensions.{dim_key}.clarity_permille', 0, 1000)
         if not isinstance(entry['summary'], str):
             raise ValueError(f'dimensions.{dim_key}.summary must be str')
         if entry['summary'].strip():
             _clean_line(entry['summary'], f'dimensions.{dim_key}.summary', 300)
+        if 'evidence_basis' in entry:
+            if not isinstance(entry['evidence_basis'], str):
+                raise ValueError(f'dimensions.{dim_key}.evidence_basis must be str')
+            if entry['evidence_basis'].strip():
+                _clean_line(entry['evidence_basis'], f'dimensions.{dim_key}.evidence_basis', 240)
         _string_list(entry['open_questions'], f'dimensions.{dim_key}.open_questions', allow_empty=True, max_items=16)
 
     specs = intent_spec['specifications']
@@ -423,44 +454,103 @@ def evaluate_interview_ambiguity(
 
     weighted_sum = 0
     dimension_scores: dict[str, dict[str, Any]] = {}
-    candidates: list[tuple[int, int, str, str]] = []
+    candidates: list[tuple[int, int, str, str, str, str]] = []
     blocking_dimensions: list[str] = []
+    total_open_questions = 0
+
+    spec_conds_joined = ' '.join(str(s.get('conditions') or '') for s in intent_spec['specifications']).lower()
+    spec_params_joined = ' '.join(
+        f'{s.get("parameter") or ""} {s.get("unit") or ""} {s.get("block") or ""}'
+        for s in intent_spec['specifications']
+    ).lower()
+    th_doc = intent_spec['tradeoff_hierarchy']
+    has_tradeoff_detail = bool(
+        th_doc.get('acceptable_compromises') or th_doc.get('delegated_to_ai') or th_doc.get('frozen_at_hg1')
+    )
+    _dim_evidence_tokens: dict[str, tuple[str, ...]] = {
+        'process_shuttle_boundary': ('pdk', 'process', 'shuttle', 'tile', 'die', 'area', 'um', 'mm', 'nm', 'package', 'slot', 'boundary', 'wafer', '面積', 'タイル', 'パッケージ'),
+        'power_clock_interface': ('vdd', 'vss', 'vin', 'vout', 'volt', 'mv', 'ua', 'ma', 'power', 'clock', 'clk', 'hz', 'pin', 'pad', 'io', 'i/o', 'spi', 'i2c', 'kelvin', 'interface', 'domain', '電源', 'クロック', 'ピン', '端子', '電流', '電圧'),
+        'pvt_mc_verification_scope': ('pvt', 'corner', 'tt', 'ss', 'ff', 'sf', 'fs', 'typical', 'mc', 'monte', 'carlo', 'pex', 'drc', 'lvs', 'temp', 'sigma', 'verify', 'verification', 'sim', 'コーナー', 'モンテカルロ', '温度', '検証'),
+    }
 
     for dim_key, weight in DIMENSION_WEIGHTS.items():
         entry = dims[dim_key]
         raw_clarity = int(entry['clarity_permille'])
         summary = entry['summary'].strip()
-        # Prevent artificially high self-scored clarity when summary or structural evidence is absent.
+        evidence_basis = str(entry.get('evidence_basis') or '').strip()
+        raw_open_qs = list(entry['open_questions'])
+        total_open_questions += len(raw_open_qs)
+        clamp_reasons: list[str] = []
+
+        # Prevent artificially high self-scored clarity when summary, answers, or structural evidence is absent.
         effective_clarity = raw_clarity
         if not summary:
             effective_clarity = min(effective_clarity, min_clar - 100)
+            clamp_reasons.append('empty_summary')
+        if raw_open_qs:
+            # Unanswered open_questions mathematically prove the dimension is not yet clear!
+            effective_clarity = min(effective_clarity, min_clar - 1)
+            clamp_reasons.append('unanswered_open_questions')
         if dim_key in structural_penalties:
             effective_clarity = min(effective_clarity, 200)
+            clamp_reasons.append('missing_structural_requirement')
+        elif not (allow_skipped and intent_spec.get('interview_skipped') is True):
+            # Evidence-based check for dimensions without dedicated hard-blocker structures
+            combined_txt = f'{summary} {evidence_basis}'.lower()
+            has_num = bool(re.search(r'\d', combined_txt))
+            if dim_key in _dim_evidence_tokens:
+                toks = _dim_evidence_tokens[dim_key]
+                extra_txt = spec_conds_joined if dim_key == 'pvt_mc_verification_scope' else spec_params_joined
+                if not has_num and not any(t in combined_txt for t in toks) and not any(t in extra_txt for t in toks):
+                    effective_clarity = min(effective_clarity, min_clar - 50)
+                    clamp_reasons.append('missing_concrete_evidence')
+            elif dim_key == 'tradeoff_hierarchy' and not has_tradeoff_detail and len(summary) < 12:
+                effective_clarity = min(effective_clarity, min_clar - 50)
+                clamp_reasons.append('missing_tradeoff_boundaries')
+
         effective_clarity = max(0, min(1000, effective_clarity))
         weighted_sum += effective_clarity * weight
 
-        open_qs = list(entry['open_questions'])
-        if dim_key in structural_penalties and structural_penalties[dim_key] not in open_qs:
-            open_qs.insert(0, structural_penalties[dim_key])
-        if effective_clarity < min_clar or open_qs:
-            if effective_clarity < min_clar:
-                blocking_dimensions.append(dim_key)
-            q_text = open_qs[0] if open_qs else f'{DIMENSION_LABELS[dim_key]} の未確定条件を明確化してください。'
+        struct_reason = structural_penalties.get(dim_key, '')
+        agent_q = raw_open_qs[0] if raw_open_qs else ''
+        if struct_reason and agent_q and struct_reason != agent_q:
+            q_text = f'{agent_q} 【構造不足: {struct_reason}】'
+        elif agent_q:
+            q_text = agent_q
+        elif struct_reason:
+            q_text = struct_reason
+        else:
+            q_text = f'{DIMENSION_LABELS[dim_key]} の未確定条件を明確化してください。'
+
+        dim_blocked = (effective_clarity < min_clar) or bool(raw_open_qs) or (dim_key in structural_penalties)
+        if dim_blocked:
+            blocking_dimensions.append(dim_key)
             deficit_score = weight * (1000 - effective_clarity)
-            candidates.append((deficit_score, weight, dim_key, q_text))
+            candidates.append((deficit_score, weight, dim_key, q_text, agent_q, struct_reason))
 
         dimension_scores[dim_key] = {
             'label': DIMENSION_LABELS[dim_key],
             'weight_permille': weight,
             'raw_clarity_permille': raw_clarity,
             'effective_clarity_permille': effective_clarity,
-            'passing': effective_clarity >= min_clar,
-            'open_question_count': len(open_qs),
+            'passing': not dim_blocked,
+            'open_question_count': len(raw_open_qs),
+            'open_questions': raw_open_qs,
+            'clamp_reasons': clamp_reasons,
+            **({'evidence_basis': evidence_basis} if evidence_basis else {}),
         }
+
+    if total_open_questions > 0:
+        missing_requirements.append(f'unanswered_open_questions:{total_open_questions}')
 
     weighted_clarity = weighted_sum // 1000
     ambiguity = 1000 - weighted_clarity
-    ready = (ambiguity <= max_amb) and (not blocking_dimensions) and (not missing_requirements)
+    ready = (
+        (ambiguity <= max_amb)
+        and (not blocking_dimensions)
+        and (not missing_requirements)
+        and (total_open_questions == 0)
+    )
 
     next_question = None
     if not ready:
@@ -470,17 +560,20 @@ def evaluate_interview_ambiguity(
                 eff = dimension_scores[dim_key]['effective_clarity_permille']
                 if eff < 1000:
                     qs = dims[dim_key]['open_questions']
-                    q_txt = qs[0] if qs else f'{DIMENSION_LABELS[dim_key]} の詳細条件を補足してください。'
-                    candidates.append((weight * (1000 - eff), weight, dim_key, q_txt))
+                    a_q = qs[0] if qs else ''
+                    q_txt = a_q or f'{DIMENSION_LABELS[dim_key]} の詳細条件を補足してください。'
+                    candidates.append((weight * (1000 - eff), weight, dim_key, q_txt, a_q, ''))
         candidates.sort(key=lambda item: (-item[0], -item[1], item[2]))
         if candidates:
-            _, w_pm, d_key, q_txt = candidates[0]
+            _, w_pm, d_key, q_txt, a_q, s_r = candidates[0]
             next_question = {
                 'dimension': d_key,
                 'label': DIMENSION_LABELS[d_key],
                 'weight_permille': w_pm,
                 'clarity_permille': dimension_scores[d_key]['effective_clarity_permille'],
                 'question': q_txt,
+                **({'agent_question': a_q} if a_q else {}),
+                **({'structural_reason': s_r} if s_r else {}),
             }
 
     sb_raw = intent_spec.get('scored_by')
@@ -493,6 +586,13 @@ def evaluate_interview_ambiguity(
     else:
         scored_by = {'role': 'unspecified', 'agent': 'unspecified', 'independent': False}
     interview_skipped = bool(allow_skipped and intent_spec.get('interview_skipped'))
+    self_scored_warn = (not interview_skipped) and (not scored_by['independent'])
+    self_scored_notice = (
+        '⚠️ 自己採点警告: clarity_permille は独立監査者ではなく自己申告（scored_by.independent=false）です。'
+        '各次元の数値・根拠・未回答質問を人間が確認してください。'
+        if self_scored_warn
+        else ''
+    )
 
     out = {
         'schema': INTERVIEW_GATE_SCHEMA,
@@ -503,6 +603,7 @@ def evaluate_interview_ambiguity(
         'ambiguity_permille': ambiguity,
         'max_ambiguity_permille': max_amb,
         'min_dimension_clarity_permille': min_clar,
+        'total_open_questions': total_open_questions,
         'dimension_scores': dimension_scores,
         'blocking_dimensions': blocking_dimensions,
         'missing_requirements': missing_requirements,
@@ -510,7 +611,8 @@ def evaluate_interview_ambiguity(
         'ready_for_ralplan': ready,
         'interview_skipped': interview_skipped,
         'scored_by': scored_by,
-        'self_scored_warning': (not interview_skipped) and (not scored_by['independent']),
+        'self_scored_warning': self_scored_warn,
+        'self_scored_notice': self_scored_notice,
     }
     canonical(out)
     return out

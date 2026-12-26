@@ -44,7 +44,8 @@
 | `oracle-work` | — | 任意 | HG1 凍結済みの `verify/` Work オラクル（`prism.work-measurement/v1`）を実行 | `write_scope` と凍結 `verify/` ハッシュを強制。Pass は 0、Fail は 1、違反・異常は 2 |
 | `oracle-dag` | — | 任意 | 汎用チップ Merkle DAG 評価・Dependency-Frontier（`--scheduler frontier` 既定）または Wave 並列実行・0ms Early Cutoff・Meso Level-1 移譲提案 | 外部 `--receipts-in`/`--receipts-out` および `--pr-merge` CI 検証対応。全通過は 0、Fail は 1、違反は 2 |
 | `hg2-dossier` | — | 任意 | 3 層 HG2 マニフェスト・`REVIEWER_AUDIT.md`・`HG2_DOSSIER.md` を生成 | 承認状態を持たない純粋投影。上程可能は 0、BLOCK は 1 |
-| `interview-check` | — | 任意 | Stage 1 要求仕様書（`prism.intent-spec/v1`）の 6 次元曖昧度を整数採点 | 読み取りのみ。曖昧度 `<= 15%` かつ全次元 `>= 70%` で 0、不足時は最優先質問を返して 1 |
+| `interview` | — | 任意 | Stage 1 仕様ヒアリングを 1 ターン実行（`--init` / `--answer` / `--decision-source human\|ai_recommended\|delegated`）し、`intent_spec.json` 更新と外部 `interview_log.jsonl` 追記を行う | チップ外へ対話ログを保存。6 次元内訳・自己採点警告・残質問を表示。準備完了で 0、継続中で 1 |
+| `interview-check` | — | 任意 | Stage 1 要求仕様書（`prism.intent-spec/v1`）の 6 次元曖昧度を整数採点 | 読み取りのみ。未回答の `open_questions` がある次元は必ずブロック。6 次元表と自己採点警告を表示。曖昧度 `<= 15%` かつ全次元通過で 0、不足時は最優先質問を返して 1 |
 | `ralplan-evidence` | — | 任意 | `verify/run_feasibility.py`・L1 Walking Skeleton・Work DAG 疎通・1 バイト改ざん拒否テストを隔離実行 | 任意の `--output` はチップ外限定。物理不成立時は即停止。全通過は 0、阻害ありは 1 |
 | `ralplan-check` | — | 任意 | Stage 2 `prism.ralplan/v1` の合意記録・Pre-Mortem 機械束縛・異ベンダー Critic・前世代ガード引継ぎを検証 | コミットスナップショットと照合。`freeze_allowed: true` は 0、阻害ありは 1 |
 | `hg1-dossier` | — | 任意 | Evidence Graph SSOT（`hg1_pdr`）から `[HG1]` PDR 着工決裁 HTML・`HG1_REVIEW.md`・`hg1_manifest.json` を生成 | 承認権限を持たない純粋投影。`freeze_allowed: true` は 0、着工不可は 1 |

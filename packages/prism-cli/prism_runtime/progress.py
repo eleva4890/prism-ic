@@ -276,6 +276,8 @@ def emit_interview_progress(
         'skipped': bool(report.get('interview_skipped')),
         'ready_for_ralplan': bool(report.get('ready_for_ralplan')),
         'clarity_permille': None if report.get('interview_skipped') else clarity_pm,
+        'self_scored_warning': bool(report.get('self_scored_warning')),
+        'self_scored_notice': str(report.get('self_scored_notice') or '')[:220],
         'scored_by': {
             'role': str(sb.get('role') or 'unspecified')[:40],
             'agent': str(sb.get('agent') or 'unspecified')[:64],

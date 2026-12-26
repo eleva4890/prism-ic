@@ -178,8 +178,8 @@ def _interview_check(args):
                         work_nodes=w_nodes,
                         budget_doc=budget,
                     )
-                except (OSError, ValueError):
-                    pass
+                except (OSError, ValueError) as exc:
+                    print(f'WARNING: failed to write dashboard progress to {eff_progress}: {exc}', file=sys.stderr)
             payload = {
                 'schema': 'prism.interview-gate/v1',
                 'interview_skipped': True,
@@ -239,22 +239,78 @@ def _interview_check(args):
                 work_nodes=w_nodes,
                 budget_doc=bud_doc,
             )
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            print(f'WARNING: failed to write dashboard progress to {eff_progress}: {exc}', file=sys.stderr)
 
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
         print(canonical(payload).decode('utf-8'))
     else:
-        if report.get('interview_skipped'):
-            print(f'INTERVIEW SKIPPED · {report["project"]} · READY_FOR_RALPLAN (essentials verified)')
-        else:
-            clar_pct = report['weighted_clarity_permille'] / 10.0
-            amb_pct = report['ambiguity_permille'] / 10.0
-            st = 'READY_FOR_RALPLAN' if report['ready_for_ralplan'] else 'NEEDS_CLARIFICATION'
-            print(f'INTERVIEW CHECK · {report["project"]} · {st} · clarity={clar_pct:.1f}% (ambiguity={amb_pct:.1f}%)')
-            if report['next_question']:
-                print(f'NEXT QUESTION [{report["next_question"]["dimension"]}]: {report["next_question"]["question"]}')
+        from .pre_hg1_runner import format_interview_report_text
+        print(format_interview_report_text(report))
+    return 0 if report['ready_for_ralplan'] else 1
+
+
+def _interview_cmd(args):
+    import json
+    from prism_core.plan import PLAN_PATH
+    from .documents import parse_quantities
+    from .git_snapshot import git
+    from .pre_hg1_runner import build_starter_intent_spec, format_interview_report_text, run_interview_turn
+    from .progress import emit_interview_progress, resolve_default_progress_path
+
+    intent_path = args.intent
+    if args.init and not intent_path.exists():
+        intent_path.parent.mkdir(parents=True, exist_ok=True)
+        starter = build_starter_intent_spec(
+            project=args.project or args.root.name or 'prism-chip',
+            process_pdk=args.pdk or 'generic-pdk',
+        )
+        intent_path.write_text(json.dumps(starter, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    if not intent_path.is_file():
+        raise ValueError(f'intent file does not exist (pass --init to create a starter): {intent_path}')
+
+    report = run_interview_turn(
+        intent_path,
+        chip_root=args.root,
+        answer=args.answer,
+        dimension=args.dimension,
+        decision_source=args.decision_source,
+        who=args.who or args.decision_source,
+        clarity_permille=args.clarity,
+        evidence_basis=args.evidence_basis,
+        keep_question=bool(args.keep_question),
+        log_path=args.log,
+        max_ambiguity_permille=args.max_ambiguity_permille,
+        min_dimension_clarity_permille=args.min_dimension_clarity_permille,
+    )
+    eff_progress = args.progress_out if args.progress_out is not None else resolve_default_progress_path(args.root)
+    if eff_progress is not None:
+        try:
+            rev = git(args.root, 'rev-parse', 'HEAD').decode().strip()
+            p_file = args.root / PLAN_PATH
+            plan_doc = load_json(p_file) if p_file.is_file() else {}
+            w_nodes = list(((plan_doc.get('dag') or {}).get('work_nodes') or ['W_core']))
+            b_file = args.root / 'governance/budget.yaml'
+            bud_doc = parse_quantities(read_file(b_file)) if b_file.is_file() else None
+            emit_interview_progress(
+                eff_progress,
+                chip_root=args.root,
+                report=report,
+                commit_sha=rev,
+                work_nodes=w_nodes,
+                budget_doc=bud_doc,
+            )
+        except (OSError, ValueError) as exc:
+            print(f'WARNING: failed to write dashboard progress to {eff_progress}: {exc}', file=sys.stderr)
+
+    payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    else:
+        print(format_interview_report_text(report))
+        if report.get('turn_logged'):
+            print(f'TURN LOGGED -> {report["log_path"]}')
     return 0 if report['ready_for_ralplan'] else 1
 
 
@@ -1214,6 +1270,29 @@ def main(argv=None):
     iv_chk.add_argument('--min-dimension-clarity-permille', type=int, default=700)
     iv_chk.add_argument('--json', action='store_true')
     iv_chk.set_defaults(handler=_interview_check)
+    iv_cmd = commands.add_parser(
+        'interview',
+        help='run a Stage-1 specification interview turn, update intent_spec.json, and append external interview_log.jsonl',
+    )
+    iv_cmd.add_argument('--intent', type=Path, required=True, help='external IntentSpec JSON path')
+    iv_cmd.add_argument('--root', type=Path, default=Path.cwd(), help='chip repository root')
+    iv_cmd.add_argument('--init', action='store_true', help='create a starter IntentSpec JSON if --intent does not exist')
+    iv_cmd.add_argument('--project', help='project name used with --init')
+    iv_cmd.add_argument('--pdk', help='process_pdk string (must include toolchain pdk.id) used with --init')
+    iv_cmd.add_argument('--answer', help='answer text for the active or --dimension question')
+    iv_cmd.add_argument('--dimension', help='target dimension key (defaults to next_question.dimension)')
+    iv_cmd.add_argument('--decision-source', choices=('human', 'ai_recommended', 'delegated'), default='human',
+                        help='record whether this decision came from human, ai_recommended, or delegated ("omakase")')
+    iv_cmd.add_argument('--who', help='responder label recorded in external interview_log.jsonl')
+    iv_cmd.add_argument('--clarity', type=int, help='optional explicit clarity_permille (0..1000) for the answered dimension')
+    iv_cmd.add_argument('--evidence-basis', help='concrete evidence citation backing the dimension clarity score')
+    iv_cmd.add_argument('--keep-question', action='store_true', help='keep open_questions[0] instead of popping it')
+    iv_cmd.add_argument('--log', type=Path, help='external interview_log.jsonl path outside chip repo')
+    iv_cmd.add_argument('--progress-out', type=Path, help='optional external progress JSON path')
+    iv_cmd.add_argument('--max-ambiguity-permille', type=int, default=150)
+    iv_cmd.add_argument('--min-dimension-clarity-permille', type=int, default=700)
+    iv_cmd.add_argument('--json', action='store_true')
+    iv_cmd.set_defaults(handler=_interview_cmd)
     rp_ev = commands.add_parser(
         'ralplan-evidence',
         help='run Feasibility Study, Walking Skeleton, and write_scope tamper probe in read-only sandbox',

@@ -757,6 +757,8 @@ def _chip_progress(view, report):
             'skipped': raw_iv.get('skipped') is True,
             'ready_for_ralplan': raw_iv.get('ready_for_ralplan') is True,
             'clarity_permille': None if iv_pm_d is None else _number(iv_pm_d),
+            'self_scored_warning': raw_iv.get('self_scored_warning') is True,
+            'self_scored_notice': str(raw_iv.get('self_scored_notice') or '')[:220],
             'scored_by': sb_out,
             'dimensions': dims_out,
             'next_question': nq_out,

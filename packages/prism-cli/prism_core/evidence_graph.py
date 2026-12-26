@@ -1192,6 +1192,7 @@ def compile_hg1_evidence_graph(
             'interview_clarity_permille': gate['interview']['weighted_clarity_permille'],
             'interview_skipped': bool(gate.get('interview_skipped')),
             'interview_scored_by': gate.get('interview_scored_by') or {'role': 'unspecified', 'agent': 'unspecified', 'independent': False},
+            'decision_provenance': list(intent_spec.get('decision_provenance') or []),
             'ralplan_iterations': gate['ralplan']['iterations_run'],
             'snapshot_sha256': snap_sha,
             'intent_sha256': gate['interview']['intent_sha256'],

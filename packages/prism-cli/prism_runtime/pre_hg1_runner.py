@@ -13,6 +13,7 @@ Executes inside read-only `/tmp` sandboxes against pinned Git commits:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -26,6 +27,10 @@ from prism_core.dag import compile_dag
 from prism_core.graph_compiler import compile_execution_graph
 from prism_core.plan import PLAN_PATH
 from prism_core.pre_hg1 import (
+    DIMENSION_LABELS,
+    DIMENSION_WEIGHTS,
+    INTENT_SCHEMA,
+    evaluate_interview_ambiguity,
     resolve_reserve_policy,
     synthesize_skipped_intent,
     validate_feasibility_study,
@@ -1540,3 +1545,217 @@ def compile_hg1_pdr_bundle(
         'review_html': review_html,
         'visuals': svg_map,
     }
+
+
+def resolve_default_interview_log_path(chip_root: Path | str) -> Path:
+    """Resolve an external `interview_log.jsonl` path outside the chip worktree."""
+    prog = resolve_default_progress_path(chip_root)
+    if prog is not None:
+        return prog.parent / 'interview_log.jsonl'
+    slug = Path(chip_root).resolve().name or 'prism-chip'
+    return Path('/tmp/prism-interview') / slug / 'interview_log.jsonl'
+
+
+def build_starter_intent_spec(
+    *,
+    project: str,
+    process_pdk: str,
+    summary: str = '',
+    epoch: int = 1,
+) -> dict[str, Any]:
+    """Build an initial starter `prism.intent-spec/v1` ready for turn-by-turn `prism interview`."""
+    starter_qs = {
+        'process_shuttle_boundary': ['対象シャトル・ダイ/タイル面積枠・パッケージ境界は何ですか？'],
+        'power_clock_interface': ['電源ドメイン・入力電圧・クロック・外部ピン／ケルビン接続の条件は？'],
+        'hard_must_vs_target_specs': ['絶対に割ってはいけない Hard Spec と最適化目標（Target）の境界は？'],
+        'pvt_mc_verification_scope': ['PVT コーナー・温度範囲・Monte Carlo 試行数・Post-PEX 検証範囲は？'],
+        'tradeoff_hierarchy': ['面積・電力・性能・マージンの優先順位と AI へ委任する範囲は？'],
+        'resource_abort_policy': ['探索予算上限（金額または定額契約＋CPU 時間）と自動停止条件は？'],
+    }
+    doc: dict[str, Any] = {
+        'schema': INTENT_SCHEMA,
+        'project': project.strip() or 'prism-chip',
+        'epoch': epoch,
+        'process_pdk': process_pdk.strip() or 'generic-pdk',
+        'summary': summary.strip() or f'{project.strip() or "prism-chip"} mixed-signal IC specification interview',
+        'dimensions': {
+            k: {
+                'clarity_permille': 0,
+                'summary': '',
+                'open_questions': list(starter_qs[k]),
+            }
+            for k in DIMENSION_WEIGHTS
+        },
+        'specifications': [],
+        'tradeoff_hierarchy': {
+            'non_negotiable': [],
+            'acceptable_compromises': [],
+            'delegated_to_ai': [],
+            'frozen_at_hg1': [],
+        },
+        'exclusions': [],
+        'spend_cap': {'hard_cap_usd_cents': 0, 'max_cpu_minutes': 60, 'billing_mode': 'metered'},
+        'decision_provenance': [],
+    }
+    canonical(doc)
+    return doc
+
+
+def run_interview_turn(
+    intent_path: Path,
+    *,
+    chip_root: Path,
+    answer: str | None = None,
+    dimension: str | None = None,
+    decision_source: str = 'human',
+    who: str = 'human',
+    clarity_permille: int | None = None,
+    evidence_basis: str | None = None,
+    keep_question: bool = False,
+    log_path: Path | None = None,
+    max_ambiguity_permille: int = 150,
+    min_dimension_clarity_permille: int = 700,
+) -> dict[str, Any]:
+    """Execute one deterministic `prism interview` inspection or Q&A update turn with external JSONL logging."""
+    if decision_source not in ('human', 'ai_recommended', 'delegated'):
+        raise ValueError('decision_source must be human, ai_recommended, or delegated')
+    intent = json.loads(intent_path.read_text(encoding='utf-8'))
+    before_report = evaluate_interview_ambiguity(
+        intent,
+        max_ambiguity_permille=max_ambiguity_permille,
+        min_dimension_clarity_permille=min_dimension_clarity_permille,
+        allow_skipped=False,
+    )
+    eff_log = log_path if log_path is not None else resolve_default_interview_log_path(chip_root)
+    if answer is None:
+        return {
+            **before_report,
+            'turn_logged': False,
+            'log_path': str(eff_log),
+            'decision_provenance_count': len(intent.get('decision_provenance') or []),
+        }
+
+    ans_clean = ' '.join(answer.split()).strip()[:300]
+    if not ans_clean:
+        raise ValueError('interview --answer must be non-empty')
+
+    target_dim = dimension
+    if not target_dim:
+        nq = before_report.get('next_question')
+        target_dim = str(nq['dimension']) if isinstance(nq, dict) and nq.get('dimension') else 'hard_must_vs_target_specs'
+    if target_dim not in DIMENSION_WEIGHTS:
+        raise ValueError(f'unknown interview dimension: {target_dim!r}')
+
+    dim_entry = intent['dimensions'][target_dim]
+    prev_qs = list(dim_entry.get('open_questions') or [])
+    answered_q = prev_qs[0] if prev_qs else (
+        str((before_report.get('next_question') or {}).get('question') or DIMENSION_LABELS[target_dim])
+    )
+    prev_summary = str(dim_entry.get('summary') or '').strip()
+    merged_summary = f'{prev_summary} / {ans_clean}'.strip(' /') if prev_summary else ans_clean
+    dim_entry['summary'] = merged_summary[:300]
+    if evidence_basis is not None and evidence_basis.strip():
+        dim_entry['evidence_basis'] = ' '.join(evidence_basis.split()).strip()[:240]
+    if not keep_question and prev_qs:
+        dim_entry['open_questions'] = prev_qs[1:]
+
+    if clarity_permille is not None:
+        if type(clarity_permille) is not int or not (0 <= clarity_permille <= 1000):
+            raise ValueError('clarity_permille must be an integer in [0, 1000]')
+        dim_entry['clarity_permille'] = clarity_permille
+    elif not dim_entry['open_questions']:
+        dim_entry['clarity_permille'] = max(int(dim_entry.get('clarity_permille') or 0), 850)
+
+    prov_list = list(intent.get('decision_provenance') or [])
+    ts_utc = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    prov_list.append({
+        'id': f'DEC-{len(prov_list) + 1:02d}',
+        'dimension': target_dim,
+        'source': decision_source,
+        'question': answered_q[:240],
+        'answer': ans_clean,
+        'ts': ts_utc,
+    })
+    intent['decision_provenance'] = prov_list
+
+    after_report = evaluate_interview_ambiguity(
+        intent,
+        max_ambiguity_permille=max_ambiguity_permille,
+        min_dimension_clarity_permille=min_dimension_clarity_permille,
+        allow_skipped=False,
+    )
+    tmp_intent = intent_path.with_suffix(intent_path.suffix + '.tmp')
+    tmp_intent.write_text(json.dumps(intent, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    tmp_intent.replace(intent_path)
+
+    require_external(chip_root, eff_log)
+    eff_log.parent.mkdir(parents=True, exist_ok=True)
+    log_row = {
+        'schema': 'prism.interview-turn/v1',
+        'ts': ts_utc,
+        'project': after_report['project'],
+        'dimension': target_dim,
+        'question': answered_q[:240],
+        'answer': ans_clean,
+        'who': ' '.join(who.split()).strip()[:64] or decision_source,
+        'decision_source': decision_source,
+        'clarity_before': before_report['dimension_scores'][target_dim]['effective_clarity_permille'],
+        'clarity_after': after_report['dimension_scores'][target_dim]['effective_clarity_permille'],
+        'ambiguity_before': before_report['ambiguity_permille'],
+        'ambiguity_after': after_report['ambiguity_permille'],
+        'ready_after': after_report['ready_for_ralplan'],
+        'intent_sha256_after': after_report['intent_sha256'],
+    }
+    with eff_log.open('a', encoding='utf-8') as fh:
+        fh.write(canonical(log_row).decode('utf-8') + '\n')
+
+    return {
+        **after_report,
+        'turn_logged': True,
+        'log_path': str(eff_log),
+        'decision_provenance_count': len(prov_list),
+    }
+
+
+def format_interview_report_text(report: dict[str, Any]) -> str:
+    """Format a human-readable multi-line interview table with self-scored warnings and remaining open questions."""
+    if report.get('interview_skipped'):
+        return f'INTERVIEW SKIPPED · {report["project"]} · READY_FOR_RALPLAN (essentials verified)'
+    clar_pct = report['weighted_clarity_permille'] / 10.0
+    amb_pct = report['ambiguity_permille'] / 10.0
+    max_amb_pct = report['max_ambiguity_permille'] / 10.0
+    st = 'READY_FOR_RALPLAN' if report['ready_for_ralplan'] else 'NEEDS_CLARIFICATION'
+    lines = [
+        f'INTERVIEW CHECK · {report["project"]} · {st} · ambiguity={amb_pct:.1f}% (limit <= {max_amb_pct:.1f}%, clarity={clar_pct:.1f}%)',
+    ]
+    if report.get('self_scored_warning'):
+        lines.append(
+            report.get('self_scored_notice')
+            or 'WARNING [SELF-SCORED]: clarity_permille is self-scored (scored_by.independent=false); verify each dimension.'
+        )
+    dim_scores = report.get('dimension_scores') or {}
+    if isinstance(dim_scores, dict) and dim_scores:
+        lines.append('  Dimension                    | Wt  | Raw   | Eff   | OpenQ | Status')
+        lines.append('  -----------------------------+-----+-------+-------+-------+------------------')
+        for dk, row in dim_scores.items():
+            raw_p = f'{row["raw_clarity_permille"] / 10.0:5.1f}%'
+            eff_p = f'{row["effective_clarity_permille"] / 10.0:5.1f}%'
+            wt_p = f'{row["weight_permille"] // 10:2d}%'
+            oq_cnt = int(row.get('open_question_count', 0))
+            st_d = 'PASS' if row.get('passing') else ('BLOCK:' + ','.join(row.get('clamp_reasons') or ['low_clarity']))
+            lines.append(f'  {dk:<28} | {wt_p} | {raw_p} | {eff_p} | {oq_cnt:5d} | {st_d}')
+    remaining_qs: list[tuple[str, str]] = []
+    for dk, row in (dim_scores.items() if isinstance(dim_scores, dict) else ()):
+        for q in (row.get('open_questions') or []):
+            remaining_qs.append((dk, str(q)))
+    if remaining_qs:
+        lines.append(f'REMAINING OPEN QUESTIONS ({len(remaining_qs)}):')
+        for dk, q in remaining_qs[:12]:
+            lines.append(f'  - [{dk}] {q}')
+    nq = report.get('next_question')
+    if isinstance(nq, dict):
+        lines.append(f'NEXT QUESTION [{nq["dimension"]}]: {nq["question"]}')
+        if nq.get('agent_question') and nq.get('structural_reason'):
+            lines.append(f'  - Agent question    : {nq["agent_question"]}')
+            lines.append(f'  - Structural reason : {nq["structural_reason"]}')
+    return '\n'.join(lines)

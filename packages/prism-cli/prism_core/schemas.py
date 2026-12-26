@@ -111,11 +111,15 @@ def export_json_schema(
     work_or_top_enum = sorted(set(work_ids) | {'Top'}) if work_ids else None
 
     if schema_name == 'intent_spec':
-        dim_entry = _obj({
-            'clarity_permille': _int(0, 1000),
-            'summary': _str(0, 300),
-            'open_questions': _arr(_str(1, 240), 0, 16),
-        })
+        dim_entry = _obj(
+            {
+                'clarity_permille': _int(0, 1000),
+                'summary': _str(0, 300),
+                'open_questions': _arr(_str(1, 240), 0, 16),
+                'evidence_basis': _str(0, 240),
+            },
+            required=['clarity_permille', 'summary', 'open_questions'],
+        )
         spec_item = _obj(
             {
                 'id': _str(1, 48),
@@ -166,6 +170,21 @@ def export_json_schema(
                     'agent': _str(1, 120),
                     'independent': {'type': 'boolean'},
                 }),
+                'decision_provenance': _arr(
+                    _obj(
+                        {
+                            'id': _str(1, 48),
+                            'dimension': {'type': 'string', 'enum': [*DIMENSION_WEIGHTS.keys(), 'general']},
+                            'source': {'type': 'string', 'enum': ['human', 'ai_recommended', 'delegated']},
+                            'answer': _str(1, 300),
+                            'question': _str(0, 240),
+                            'ts': _str(0, 64),
+                        },
+                        required=['id', 'dimension', 'source', 'answer'],
+                    ),
+                    0,
+                    128,
+                ),
                 'eco_context': _obj({
                     'previous_epoch': _int(1, 10_000),
                     'trigger_reason': _str(1, 240),

@@ -371,6 +371,115 @@ class PreHg1V14ToV22Tests(unittest.TestCase):
             self.assertEqual(tb['remaining_findings_count'], 4)
             self.assertEqual(tb['check_mode'], 'fast')
 
+    def test_interview_open_questions_clamping_both_questions_cli_turn_log_and_hg1_provenance(self):
+        from contextlib import redirect_stderr
+        from prism_core.pre_hg1 import evaluate_interview_ambiguity
+
+        # 1. Unanswered open_questions MUST block ready_for_ralplan even when raw clarity_permille is 950!
+        iv_open = _sample_intent()
+        iv_open['dimensions']['power_clock_interface']['clarity_permille'] = 950
+        iv_open['dimensions']['power_clock_interface']['open_questions'] = ['VDD tolerance (+/-5% or +/-10%)?']
+        res_open = evaluate_interview_ambiguity(iv_open)
+        self.assertFalse(res_open['ready_for_ralplan'])
+        self.assertIn('power_clock_interface', res_open['blocking_dimensions'])
+        self.assertEqual(res_open['total_open_questions'], 1)
+        self.assertLess(res_open['dimension_scores']['power_clock_interface']['effective_clarity_permille'], 700)
+        self.assertIn('unanswered_open_questions', res_open['dimension_scores']['power_clock_interface']['clamp_reasons'])
+        self.assertTrue(res_open['self_scored_warning'])
+        self.assertIn('自己採点警告', res_open['self_scored_notice'])
+
+        # 2. Unbacked vague summary on a dimension gets evidence-clamped below passing clarity!
+        iv_vague = _sample_intent()
+        iv_vague['specifications'] = [
+            {
+                'id': 'SPEC-1', 'block': 'Top', 'parameter': 'Gain', 'tier': 'hard', 'direction': 'min',
+                'limit_scaled': 40, 'scale': 1, 'limit_text': '40', 'unit': 'dB', 'conditions': 'nominal',
+            }
+        ]
+        iv_vague['dimensions']['power_clock_interface']['summary'] = 'looks good'
+        iv_vague['dimensions']['power_clock_interface']['clarity_permille'] = 950
+        res_vague = evaluate_interview_ambiguity(iv_vague)
+        self.assertFalse(res_vague['ready_for_ralplan'])
+        self.assertIn('missing_concrete_evidence', res_vague['dimension_scores']['power_clock_interface']['clamp_reasons'])
+
+        # 3. next_question preserves BOTH agent's open_questions[0] AND structural_reason (never overwrites!)
+        iv_both = _sample_intent()
+        iv_both['specifications'] = []
+        iv_both['dimensions']['hard_must_vs_target_specs']['open_questions'] = ['何を作りたいか＋Hard Spec を教えてください']
+        res_both = evaluate_interview_ambiguity(iv_both)
+        nq = res_both['next_question']
+        self.assertEqual(nq['dimension'], 'hard_must_vs_target_specs')
+        self.assertIn('何を作りたいか＋Hard Spec を教えてください', nq['question'])
+        self.assertIn('構造不足:', nq['question'])
+        self.assertEqual(nq['agent_question'], '何を作りたいか＋Hard Spec を教えてください')
+        self.assertIn('Hard Spec', nq['structural_reason'])
+
+        # 4. `prism interview` CLI (--init, --answer, external interview_log.jsonl, 6-dim table, stderr warning, HG1 provenance)
+        with TemporaryDirectory(prefix='prism-iv-cli-', dir='/tmp') as td:
+            root = Path(td)
+            chip = root / 'chip'
+            _init_chip_repo(chip)
+            ext_intent = root / 'intent_spec.json'
+            ext_log = root / 'interview_log.jsonl'
+
+            out_init = StringIO()
+            with redirect_stdout(out_init):
+                rc_init = main([
+                    'interview', '--init', '--intent', str(ext_intent), '--root', str(chip),
+                    '--project', 'demo-ic', '--pdk', 'GF180MCU gf180mcuD', '--log', str(ext_log),
+                ])
+            self.assertEqual(rc_init, 1)
+            txt_init = out_init.getvalue()
+            self.assertIn('Dimension', txt_init)
+            self.assertIn('REMAINING OPEN QUESTIONS', txt_init)
+            self.assertIn('自己採点警告', txt_init)
+            self.assertTrue(ext_intent.is_file())
+
+            out_ans = StringIO()
+            with redirect_stdout(out_ans):
+                main([
+                    'interview', '--intent', str(ext_intent), '--root', str(chip),
+                    '--dimension', 'pvt_mc_verification_scope',
+                    '--answer', 'PVT 9 corners + Monte Carlo N=30 (AI recommended)',
+                    '--decision-source', 'delegated',
+                    '--who', 'human+ai',
+                    '--log', str(ext_log),
+                    '--json',
+                ])
+            ans_doc = json.loads(out_ans.getvalue())
+            self.assertTrue(ans_doc['turn_logged'])
+            self.assertEqual(ans_doc['decision_provenance_count'], 1)
+            log_lines = ext_log.read_text(encoding='utf-8').strip().splitlines()
+            self.assertEqual(len(log_lines), 1)
+            turn_rec = json.loads(log_lines[0])
+            self.assertEqual(turn_rec['decision_source'], 'delegated')
+            self.assertEqual(turn_rec['dimension'], 'pvt_mc_verification_scope')
+
+            # Progress write failure warns to stderr instead of failing silently
+            bad_prog = root / 'dir_as_file'
+            bad_prog.mkdir()
+            out_chk = StringIO()
+            err_chk = StringIO()
+            with redirect_stdout(out_chk), redirect_stderr(err_chk):
+                main(['interview-check', '--intent', str(ext_intent), '--root', str(chip), '--progress-out', str(bad_prog), '--json'])
+            self.assertIn('WARNING: failed to write dashboard progress', err_chk.getvalue())
+            self.assertIn('dimension_scores', json.loads(out_chk.getvalue()))
+
+            # HG1 Dossier renders Human vs AI ("おまかせ") decision provenance distinctly!
+            ev = run_ralplan_evidence_pass(chip)
+            iv_prov = _sample_intent()
+            iv_prov['decision_provenance'] = [
+                {'id': 'DEC-01', 'dimension': 'hard_must_vs_target_specs', 'source': 'human', 'answer': 'Iq <= 80 uA hard limit'},
+                {'id': 'DEC-02', 'dimension': 'pvt_mc_verification_scope', 'source': 'delegated', 'answer': 'MC N=30 (AI recommended)'},
+            ]
+            rp = _build_ralplan_from_evidence(iv_prov, ev)
+            out_dir = root / 'hg1_dossier'
+            bundle = compile_hg1_pdr_bundle(root=chip, intent_spec=iv_prov, ralplan=rp, output_dir=out_dir)
+            md_txt = bundle['review_md']
+            self.assertIn('Specification Decision Provenance', md_txt)
+            self.assertIn('人間決定', md_txt)
+            self.assertIn('おまかせ・AI 委任', md_txt)
+
 
 if __name__ == '__main__':
     unittest.main()
