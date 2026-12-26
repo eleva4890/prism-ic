@@ -349,11 +349,15 @@ def _write_tree(scratch: Path, entries: dict[str, bytes], *, readonly: bool = Fa
 
 def populate_readonly_sandbox(
     scratch: Path, frozen_files: dict[str, bytes], overlay_files: dict[str, bytes] | None = None,
+    *, overlay_scope: set[str] | None = None,
 ) -> None:
-    """Populate a read-only ``/tmp`` sandbox strictly from HG1-frozen governance/verify plus allowed overlays."""
+    """Populate a read-only ``/tmp`` sandbox from HG1-frozen governance/verify plus allowed overlays (RA-03)."""
     _write_tree(scratch, {k: v for k, v in frozen_files.items() if k.startswith(GOVERNANCE_PREFIX)}, readonly=True)
     _write_tree(scratch, _oracle_runtime_files(frozen_files), readonly=True)
-    base_ws = {k: v for k, v in frozen_files.items() if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))}
+    base_ws = {
+        k: v for k, v in frozen_files.items()
+        if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX)) and (overlay_scope is None or k not in overlay_scope)
+    }
     _write_tree(scratch, {**base_ws, **overlay_files} if overlay_files else base_ws, readonly=True)
 
 
@@ -399,13 +403,14 @@ def _run_sandbox_exec(
     overlay_files: dict[str, bytes] | None, extra_env: dict[str, str], timeout: int,
     toolchain_env: dict[str, Any] | None, art_out_path: Path | None,
     exec_fn: Callable[..., Any] | None = None, launched_t0: list[int] | None = None,
+    overlay_scope: set[str] | None = None,
 ) -> tuple[Any, int, dict[str, Any] | None]:
     """Run an oracle inside an isolated read-only ``/tmp`` sandbox, measuring CPU time and archiving artifacts."""
     archived_info: dict[str, Any] | None = None
     runner = _exec_oracle if exec_fn is None else exec_fn
     with TemporaryDirectory(prefix=prefix, dir='/tmp') as td:
         scratch = Path(td)
-        populate_readonly_sandbox(scratch, frozen_files, overlay_files)
+        populate_readonly_sandbox(scratch, frozen_files, overlay_files, overlay_scope=overlay_scope)
         art_scratch = (scratch / '.prism_artifacts') if art_out_path is not None else None
         exec_t0_ns = time.monotonic_ns()
         if launched_t0 is not None:
@@ -468,7 +473,7 @@ def run_work_sandbox_once(
     cand_overlay = {k: candidate_files[k] for k in scope if k in candidate_files}
     return _run_sandbox_exec(
         prefix=f'prism-work-{work_id}-', owner_label=work_id, oracle_cmd=oracle_cmd,
-        frozen_files=frozen_files, overlay_files=cand_overlay,
+        frozen_files=frozen_files, overlay_files=cand_overlay, overlay_scope=set(scope),
         extra_env={
             'PRISM_STAGE': 'WORK', 'PRISM_WORK_ID': work_id,
             'PRISM_FROZEN_COMMIT': frozen_commit, 'PRISM_CANDIDATE_COMMIT': candidate_commit,
@@ -524,7 +529,7 @@ def _execute_integration_in_isolated_scratch(
     cand_overlay = {k: candidate_files[k] for k in union_scope if k in candidate_files}
     measurement, _ms, archived_info = _run_sandbox_exec(
         prefix=f'prism-integ-{node_id}-', owner_label=node_id, oracle_cmd=oracle_cmd,
-        frozen_files=frozen_files, overlay_files=cand_overlay,
+        frozen_files=frozen_files, overlay_files=cand_overlay, overlay_scope=set(union_scope),
         extra_env={
             'PRISM_STAGE': 'INTEGRATION', 'PRISM_NODE_ID': node_id,
             'PRISM_FROZEN_COMMIT': frozen_commit, 'PRISM_CANDIDATE_COMMIT': candidate_commit,

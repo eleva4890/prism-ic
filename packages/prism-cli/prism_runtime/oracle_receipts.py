@@ -12,13 +12,15 @@ from prism_core.chip_dag import (
     RECEIPT_BUNDLE_SCHEMA,
     build_integration_receipt,
     build_work_receipt,
+    evaluate_dag_completion,
     propose_chip_meso_transfer,
 )
 from prism_core.dag import Node
-from prism_core.work_contract import evaluate_integration_gate, evaluate_work_gate
+from prism_core.work_contract import evaluate_integration_gate, evaluate_work_gate, resolve_top_integration_node
 from .documents import file_hashes, load_json
 from .git_snapshot import require_external
 from .oracle_artifacts import collect_archived_artifacts_by_node, record_frontier_trace_event
+from .toolchain_runner import verify_measurement_toolchain_provenance
 from .trial_ledger import append_trial_record, load_trial_ledger
 
 
@@ -67,6 +69,7 @@ def write_receipt_bundle(
     active_receipts: dict[str, dict[str, Any]], active_integration_receipts: dict[str, dict[str, Any]],
     work_results: dict[str, dict[str, Any]], integration_results: dict[str, dict[str, Any]],
     final_dag: dict[str, Any] | None = None,
+    receipt_archived_artifacts: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     """Persist canonical Work/Integration receipts and archived artifact metadata outside the chip repo."""
     if receipts_out is None:
@@ -76,22 +79,21 @@ def write_receipt_bundle(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     dag_nodes = (final_dag.get('nodes') or {}) if isinstance(final_dag, dict) else None
     valid_work_receipts = (
-        {
-            wid: rec
-            for wid, rec in active_receipts.items()
-            if (dag_nodes.get(wid) or {}).get('status') == 'Valid'
-        }
+        {wid: rec for wid, rec in active_receipts.items() if (dag_nodes.get(wid) or {}).get('status') == 'Valid'}
         if dag_nodes is not None else dict(active_receipts)
     )
     valid_integration_receipts = (
-        {
-            nid: rec
-            for nid, rec in active_integration_receipts.items()
-            if (dag_nodes.get(nid) or {}).get('status') == 'Valid'
-        }
+        {nid: rec for nid, rec in active_integration_receipts.items() if (dag_nodes.get(nid) or {}).get('status') == 'Valid'}
         if dag_nodes is not None else dict(active_integration_receipts)
     )
     archived_by_node = collect_archived_artifacts_by_node(work_results, integration_results, require_dict=True)
+    # RB-06: Preserve archived_artifacts metadata for Valid nodes on --status-only / resumed writes.
+    for nid, meta in (receipt_archived_artifacts or {}).items():
+        if nid not in archived_by_node and isinstance(meta, dict):
+            if dag_nodes is None or (dag_nodes.get(nid) or {}).get('status') == 'Valid':
+                archived_by_node[nid] = meta
+    if dag_nodes is not None:
+        archived_by_node = {k: v for k, v in archived_by_node.items() if (dag_nodes.get(k) or {}).get('status') == 'Valid'}
     bundle_out = {
         'schema': RECEIPT_BUNDLE_SCHEMA,
         'epoch': int(epoch),
@@ -139,6 +141,7 @@ def record_work_receipt_or_failure(
 def _try_restore_single_work(
     *, work_id: str, active_receipts: dict[str, dict[str, Any]], receipt_archived_artifacts: dict[str, dict[str, Any]],
     plan: dict[str, Any], budget: dict[str, Any], design_digests: dict[str, str],
+    toolchain_env: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     rec_env = active_receipts.get(work_id)
     if not (isinstance(rec_env, dict) and isinstance(rec_env.get('receipt'), dict)):
@@ -149,6 +152,9 @@ def _try_restore_single_work(
         return None
     try:
         gate_eval = evaluate_work_gate(plan, budget, meas)
+        if toolchain_env is not None:
+            expected_prov = toolchain_env.get('provenance') if 'provenance' in toolchain_env else toolchain_env
+            verify_measurement_toolchain_provenance(meas, expected_prov)
     except ValueError:
         return None
     if gate_eval['result'] != 'Pass':
@@ -169,15 +175,15 @@ def restore_reused_works(
     receipt_archived_artifacts: dict[str, dict[str, Any]], initial_dag: dict[str, Any],
     plan: dict[str, Any], budget: dict[str, Any], oracle_sha: str, design_digests: dict[str, str],
     admit_work: Callable[[str], bool], execute_work: Callable[[str], dict[str, Any]],
-    mark_budget_stopped: Callable[[str], None],
+    mark_budget_stopped: Callable[[str], None], toolchain_env: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """P1-03: Reconstruct validated ``work_results`` from reused receipts or fall back to re-execution."""
+    """P1-03 / RC-05: Reconstruct validated ``work_results`` from reused receipts or fall back to re-execution."""
     for wid in [w for w in work_ids if w in reused_set]:
         if wid in work_results:
             continue
         restored = _try_restore_single_work(
             work_id=wid, active_receipts=active_receipts, receipt_archived_artifacts=receipt_archived_artifacts,
-            plan=plan, budget=budget, design_digests=design_digests,
+            plan=plan, budget=budget, design_digests=design_digests, toolchain_env=toolchain_env,
         )
         if restored is not None:
             work_results[wid] = restored
@@ -205,6 +211,7 @@ def restore_reused_works(
 def _try_restore_integration(
     *, ig_node: str, ig_state: dict[str, Any], active_integration_receipts: dict[str, dict[str, Any]],
     receipt_archived_artifacts: dict[str, dict[str, Any]], plan: dict[str, Any],
+    toolchain_env: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if not (ig_state.get('status') == 'Valid' and ig_node in active_integration_receipts):
         return None
@@ -214,6 +221,9 @@ def _try_restore_integration(
         if isinstance(ig_meas, dict):
             try:
                 ig_gate = evaluate_integration_gate(plan, ig_meas)
+                if toolchain_env is not None:
+                    expected_prov = toolchain_env.get('provenance') if 'provenance' in toolchain_env else toolchain_env
+                    verify_measurement_toolchain_provenance(ig_meas, expected_prov)
             except ValueError:
                 ig_gate = None
             if ig_gate is not None and ig_gate['result'] == 'Pass':
@@ -233,15 +243,14 @@ def resolve_integration_gate(
     active_integration_receipts: dict[str, dict[str, Any]], receipt_archived_artifacts: dict[str, dict[str, Any]],
     admit_integration: Callable[[str], bool], execute_integration: Callable[[str], dict[str, Any]],
     mark_budget_stopped: Callable[[str], None], reevaluate_dag: Callable[[dict[str, list[str]]], dict[str, Any]],
+    toolchain_env: dict[str, Any] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-    """F-21 / P1-03: Restore a valid Integration receipt or execute the top-level Integration Gate."""
+    """F-21 / P1-03 / RB-02 / RC-05: Restore a valid Integration receipt or execute the top Integration Gate."""
     integration_results: dict[str, dict[str, Any]] = {}
     integration_failures: dict[str, list[str]] = {}
     if not isinstance(plan.get('integration_gate'), dict):
         return integration_results, final_dag
-    ig = plan['integration_gate']
-    integ_nodes_list = list((plan.get('dag') or {}).get('integration_nodes') or [])
-    ig_node = str(ig.get('node') or (integ_nodes_list[0] if integ_nodes_list else 'I_top'))
+    ig_node = str(resolve_top_integration_node(plan, require_unambiguous=True))
     ig_state = (final_dag.get('nodes') or {}).get(ig_node)
     if not (isinstance(ig_state, dict) and ig_state.get('unlocked')):
         if isinstance(ig_state, dict) and ig_state.get('status') == 'Stale':
@@ -250,7 +259,7 @@ def resolve_integration_gate(
 
     restored = _try_restore_integration(
         ig_node=ig_node, ig_state=ig_state, active_integration_receipts=active_integration_receipts,
-        receipt_archived_artifacts=receipt_archived_artifacts, plan=plan,
+        receipt_archived_artifacts=receipt_archived_artifacts, plan=plan, toolchain_env=toolchain_env,
     )
     if restored is not None:
         integration_results[ig_node] = restored
@@ -426,40 +435,19 @@ class DagRunState:
 
 
 def evaluate_pr_ci_work_verdict(dag_run: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-    """Fail-closed PR CI verdict over a post-HG1 DAG run, preserving budget-stop and unverified reasons."""
-    b_node = dag_run['dag_status']['nodes'].get('A_budget_check') or {}
-    budget_ok = b_node.get('verdict') in (None, 'Pass', 'Pending') and not any(
-        str(r).endswith('_over') or '_over:' in str(r) for r in (b_node.get('reasons') or [])
-    )
-    cbs = dag_run.get('compute_budget_status') or {}
-    budget_stopped_works = list(dag_run.get('budget_stopped_works') or [])
-    compute_budget_stopped = (
-        bool(budget_stopped_works) or bool(cbs.get('hard_stop')) or cbs.get('status') in ('STOP', 'UNVERIFIED')
-    )
-    unverified_works = [
-        nid
-        for nid, info in sorted(((dag_run.get('dag_status') or {}).get('nodes') or {}).items())
-        if isinstance(info, dict) and info.get('kind') == 'Work' and info.get('status') != 'Valid'
-    ]
-    integ_failed = any(
-        (res.get('gate') or {}).get('result') != 'Pass'
-        for res in (dag_run.get('integration_results') or {}).values()
-    )
-    passed = (
-        (len(dag_run['failed_works']) == 0)
-        and budget_ok
-        and not compute_budget_stopped
-        and not unverified_works
-        and not integ_failed
-    )
+    """Fail-closed PR CI verdict delegated to Core `evaluate_dag_completion` (RA-04/RB-03)."""
+    comp = evaluate_dag_completion(dag_run)
+    cbs = comp['compute_budget_status']
     extra: dict[str, Any] = {'compute_budget_status': cbs}
-    if budget_stopped_works:
-        extra['budget_stopped_works'] = budget_stopped_works
-    if unverified_works:
-        extra['unverified_works'] = unverified_works
-    if compute_budget_stopped:
+    if comp['budget_stopped_works']:
+        extra['budget_stopped_works'] = comp['budget_stopped_works']
+    if comp['unverified_works']:
+        extra['unverified_works'] = comp['unverified_works']
+    if comp['unverified_integrations']:
+        extra['unverified_integrations'] = comp['unverified_integrations']
+    if comp['compute_budget_stopped']:
         extra['stop_reasons'] = list(dict.fromkeys(['budget_stopped', *(cbs.get('violations') or [])]))
-    return passed, extra
+    return comp['passed'], extra
 
 
 def execute_timed_dag_work(

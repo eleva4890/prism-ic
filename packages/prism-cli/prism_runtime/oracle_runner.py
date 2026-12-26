@@ -353,6 +353,7 @@ def run_chip_dag(
     changed_files = verify_write_scope(frozen_files, candidate_files, union_scope)
     contract_digests, design_digests = _contract_and_design_digests(nodes, frozen_files, candidate_files, plan)
     art_out_path = validate_artifacts_out_dir(root_path, artifacts_out)
+    tc_env = resolve_oracle_toolchain_env(frozen_files)
     active_receipts, active_integration_receipts, receipt_archived_artifacts = load_receipt_bundle(root_path, receipts_in)
     g1_effective = freeze_verified or allow_unfrozen_dry_run
 
@@ -414,7 +415,7 @@ def run_chip_dag(
             receipt_archived_artifacts=receipt_archived_artifacts, initial_dag=initial_dag,
             plan=plan, budget=budget, oracle_sha=oracle_sha, design_digests=design_digests,
             admit_work=lambda w: accountant.try_admit(w, is_work=True),
-            execute_work=_worker, mark_budget_stopped=ctx.mark_budget_stopped,
+            execute_work=_worker, mark_budget_stopped=ctx.mark_budget_stopped, toolchain_env=tc_env,
         )
         final_dag = _eval_dag(include_integration=True)
         integration_results, final_dag = resolve_integration_gate(
@@ -424,6 +425,7 @@ def run_chip_dag(
             admit_integration=lambda n: accountant.try_admit(n, is_work=False),
             execute_integration=_execute_integration, mark_budget_stopped=ctx.mark_budget_stopped,
             reevaluate_dag=lambda failures: _eval_dag(include_integration=True, integration_failures=failures),
+            toolchain_env=tc_env,
         )
     else:
         executed_works, reused_works = [], [w for w in work_ids if w in ctx.reused_set]
@@ -448,6 +450,7 @@ def run_chip_dag(
         root_path, receipts_out, epoch=plan['epoch'], oracle_tree_sha256=oracle_sha,
         active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
         work_results=ctx.work_results, integration_results=integration_results, final_dag=final_dag,
+        receipt_archived_artifacts=receipt_archived_artifacts,
     )
     final_budget_status = accountant.finalize_dag(has_stopped_works=bool(ctx.budget_stopped_works))
     if emitter is not None:
