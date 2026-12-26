@@ -61,7 +61,8 @@ sudo bash "$ENGINE/tools/worker/provision-toolchain.sh" --lock "$LOCK_FILE" --in
 ```bash
 uname -s
 git --version
-uv --version
+git config user.name && git config user.email
+uv --version   # 未導入の場合: pip install uv==0.10.12
 python3 --version
 node --version
 pi --version

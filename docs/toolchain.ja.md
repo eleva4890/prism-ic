@@ -46,7 +46,12 @@ prism toolchain check --root "$CHIP"
 - 配置先は `/opt/prism-tools/<id>/<version>/` と `/opt/prism-pdk/<id>/<revision>/` に版別分離されるため、別々の PDK や版を使う複数チップが同時共存できます。
 - ツールレシピはパッケージ同梱の `prism_runtime/toolchain_recipes/` からも自動解決されるため、非編集インストール（`uv sync --no-editable`）後も追加指定なしで動作します（外部固定エンジンを明示する場合は `--engine-root`）。
 - `provision-toolchain.sh` は展開前に `lock_sha256` と全アーカイブの SHA-256 を検証し（`curl | sh` 不使用）、最終配置先 `--prefix` と `DESTDIR` でビルドして原子的に入替え、導入後に `prism-worker` 権限でスモークと読取専用検証を実行します。`--install-boot-mount` により WSL 再起動後も `/etc/prism-mounts.conf` から自動再マウントされます。
-- 対応ツールレシピ：`ngspice`、`magic`、`klayout`、`yosys`、`opensta`、`iverilog`、`openvaf`。対応 PDK レシピ：`ihp-open-pdk`（OSDI 自動コンパイル含む）、`sky130a`（Volare 事前ビルド `.tar.zst`）。
+- 対応ツールレシピ：`ngspice`、`magic`、`klayout`、`yosys`、`opensta`、`iverilog`、`netgen`、`openvaf`。対応 PDK レシピ：`ihp-open-pdk`（OSDI 自動コンパイル含む）、`sky130a`（Volare 事前ビルド `.tar.zst`）、`gf180mcu`（Ciel 事前ビルド `.tar.zst`、TT GF26g 固定版 `1689ac3f2dc763876eaf967227c7dfe831b031ae` 含む）。
+- **非 root / `sudo` 不可環境**：`/opt/prism-tools`・`/opt/prism-pdk` に加え、`~/.local/bin`・`~/.ciel/ciel/<family>/versions/<rev>`（`ciel enable --pdk-family gf180mcu 1689ac3f2dc763876eaf967227c7dfe831b031ae` 等）・`~/.volare/`・`PRISM_PDK_BASE`・`PRISM_TOOLS_BASE`・`PRISM_PDK_ROOT` も自動検出します。`PDK_ROOT` には Magic / ngspice / LibreLane が期待する `$PDK_ROOT/<pdk_id>/libs.tech` 構成の親ディレクトリが自動設定されます。
+- **GF180MCU の実運用メモ**：
+  - ngspice の典型コーナー名は `tt` ではなく `typical`（`sm141064.ngspice typical`）です。
+  - Magic バッチ実行時の `gf180mcu::ruleset` 名前空間問題はレシピの `magic_batch_prelude`（環境変数 `PRISM_MAGIC_PRELUDE`）で補完できます。
+  - LibreLane 3.0.14 のオフライン・非 root 実行時は `--network=none --read-only --user $(id -u):$(id -g) -e HOME=/tmp` と `--manual-pdk --pdk-root /pdk --pdk gf180mcuD` を併用し、PDK の旧 `CELL_LIBS` との非互換を避けるためデザイン `config.yaml` で `LIB` / `STA_CORNERS` / `DEFAULT_CORNER` を明示上書きしてください。
 - **オフライン環境**：取得済みアーカイブまたは PDK バンドルを置いたディレクトリを `--offline-cache <dir>` で渡します。
 - **大型配置配線ツール（LibreLane 等）**：`containers` に `sha256:` ダイジェスト固定で宣言し、専用環境の Rootless Docker（`--network=none --read-only`）で検証します。
 
@@ -55,8 +60,8 @@ prism toolchain check --root "$CHIP"
 `chip` モードでは `governance/toolchain.json` の宣言と検証が必須です：
 - `prism doctor --strict` が `pdk` と `eda` を検査し、不足・版不一致・空 PDK・最小動作失敗時は必要な版・現在の版・次のコマンドを表示します。
 - `prism ralplan-evidence` は Feasibility Study の前にツール検査を実行し、不足があれば LLM トークン 0 で停止します。
-- `governance/contract.json` の `pdk` は `<pdk_id>` と `<pdk_id>@<revision>` の両表記に対応し、`toolchain.json` と照合されます。
-- `_exec_oracle` は `PRISM_PDK_ROOT`・`PRISM_PDK_ID`・`PRISM_PDK_REVISION`・宣言版のみの `PATH` を渡し、レシピ由来の `.spiceinit` を一時 `HOME` に自動配置します。測定結果には `toolchain_provenance` が記録され、異なる版で測った結果は拒否されます。
+- `governance/contract.json` の `pdk` は `<pdk_id>` と `<pdk_id>@<revision>` の両表記に対応し、`intent_spec.json` の `process_pdk` は `<pdk_id>` を独立トークンとして含めば（例：`GF180MCU gf180mcuD / wafer.space Run 3`）照合されます。
+- `_exec_oracle` は `PRISM_PDK_ROOT`・`PDK_ROOT`（`$PDK_ROOT/$PDK/libs.tech` 互換）・`PRISM_PDK_ID`・`PRISM_PDK_REVISION`・`PRISM_MAGIC_PRELUDE`・宣言版のみの `PATH`（および `PYTHONPATH` / `LD_LIBRARY_PATH`）を渡し、レシピ由来の `.spiceinit` を一時 `HOME` に自動配置します。オラクル出力の `toolchain_provenance` は L1・Work 契約スキーマで受理され、異なる版で測った結果は拒否されます。
 
 ## 4. 新しい PDK・ツールレシピの追加方法（1 ページ手順）
 

@@ -30,9 +30,41 @@ def _unique_strings(value, label, *, allow_empty=False):
     return seen
 
 
+def _validate_toolchain_provenance(prov, label):
+    """Validate optional oracle `toolchain_provenance` object so oracles can emit it natively."""
+    if not isinstance(prov, dict):
+        raise ValueError(f'{label}.toolchain_provenance must be an object')
+    allowed = {'declaration_sha256', 'pdk_id', 'pdk_recipe', 'pdk_revision', 'pdk_root', 'tools', 'containers'}
+    extra = set(prov) - allowed
+    if extra:
+        raise ValueError(f'{label}.toolchain_provenance has unsupported keys: {", ".join(sorted(extra))}')
+    if 'declaration_sha256' in prov and prov['declaration_sha256'] is not None:
+        hex_digest(prov['declaration_sha256'], f'{label}.toolchain_provenance.declaration_sha256')
+    for k in ('pdk_id', 'pdk_recipe', 'pdk_revision', 'pdk_root'):
+        if k in prov and prov[k] is not None:
+            text(prov[k], f'{label}.toolchain_provenance.{k}')
+    if 'tools' in prov and prov['tools'] is not None:
+        tools = prov['tools']
+        if not isinstance(tools, dict) or not all(isinstance(tk, str) for tk in tools):
+            raise ValueError(f'{label}.toolchain_provenance.tools must be a string-keyed map')
+        for tk, tv in tools.items():
+            text(tk, f'{label}.toolchain_provenance.tools')
+            if isinstance(tv, str):
+                text(tv, f'{label}.toolchain_provenance.tools.{tk}')
+            elif isinstance(tv, dict):
+                if 'version' in tv and tv['version'] is not None:
+                    text(tv['version'], f'{label}.toolchain_provenance.tools.{tk}.version')
+            else:
+                raise ValueError(f'{label}.toolchain_provenance.tools.{tk} must be string or object')
+    canonical(prov)
+
+
 def validate_l1_measurement(data):
     """Validate chip-agnostic L1 Walking Skeleton output (prism.l1-measurement/v1)."""
-    fields(data, {'schema', 'recipe', 'corners', 'metrics', 'blockers', 'raw_sha256', 'visuals'}, 'l1 measurement')
+    allowed = {'schema', 'recipe', 'corners', 'metrics', 'blockers', 'raw_sha256', 'visuals'}
+    if isinstance(data, dict) and 'toolchain_provenance' in data:
+        allowed.add('toolchain_provenance')
+    fields(data, allowed, 'l1 measurement')
     if data['schema'] != L1_SCHEMA:
         raise ValueError('unsupported l1 measurement schema')
     text(data['recipe'], 'l1.recipe')
@@ -48,13 +80,15 @@ def validate_l1_measurement(data):
         text(key, 'l1.metric')
         if type(val) is not int:
             raise ValueError(f'l1.metrics.{key} must be an integer')
+    if 'toolchain_provenance' in data:
+        _validate_toolchain_provenance(data['toolchain_provenance'], 'l1')
     return digest(data)
 
 
 def validate_work_measurement(data):
     """Validate chip-agnostic Work Atomic Gate output (prism.work-measurement/v1)."""
     allowed = {'schema', 'work', 'recipe', 'corners', 'checks', 'metrics', 'budget_usage', 'artifacts'}
-    for opt in ('check_bindings', 'assumptions', 'published_ports'):
+    for opt in ('check_bindings', 'assumptions', 'published_ports', 'toolchain_provenance'):
         if isinstance(data, dict) and opt in data:
             allowed.add(opt)
     fields(data, allowed, 'work measurement')
@@ -130,6 +164,9 @@ def validate_work_measurement(data):
         if not isinstance(pub, dict) or not all(isinstance(k, str) for k in pub):
             raise ValueError('work.published_ports must be a string-keyed map')
         canonical(pub)
+
+    if 'toolchain_provenance' in data:
+        _validate_toolchain_provenance(data['toolchain_provenance'], 'work')
 
     return digest(data)
 

@@ -153,7 +153,16 @@ def _find_nonempty_files(base_dir: Path, pattern: str) -> list[Path]:
     return hits
 
 
-def _read_pdk_revision(pdk_dir: Path) -> str | None:
+def _effective_pdk_root_for_env(pdk_dir: Path, pdk_subdir: str) -> Path:
+    """Ensure `PDK_ROOT` points to the parent directory containing `<pdk_subdir>/libs.tech` when applicable (#2)."""
+    if (pdk_dir / pdk_subdir / 'libs.tech').is_dir():
+        return pdk_dir
+    if (pdk_dir / 'libs.tech').is_dir() and pdk_dir.name == pdk_subdir:
+        return pdk_dir.parent
+    return pdk_dir
+
+
+def _read_pdk_revision(pdk_dir: Path, pdk_id: str | None = None) -> str | None:
     marker = pdk_dir / '.prism-pdk-revision'
     if marker.is_file():
         rev = marker.read_text(encoding='utf-8', errors='replace').strip()
@@ -173,6 +182,10 @@ def _read_pdk_revision(pdk_dir: Path) -> str | None:
                     return rev
         except (OSError, subprocess.TimeoutExpired):
             pass
+    if re.fullmatch(r'[0-9a-f]{40}', pdk_dir.name):
+        return pdk_dir.name
+    if pdk_id and pdk_dir.name == pdk_id and re.fullmatch(r'[0-9a-f]{40}', pdk_dir.parent.name):
+        return pdk_dir.parent.name
     return None
 
 
@@ -185,25 +198,50 @@ def _probe_pdk(
 ) -> dict[str, Any]:
     pdk_id = pdk_decl['id']
     expected_rev = pdk_decl['revision']
+    tvars_init = _pdk_template_vars(pdk_recipe, pdk_id, '')
+    pdk_subdir = tvars_init['pdk_subdir']
+
     candidates: list[Path] = [pdk_base / pdk_id / expected_rev]
     tpl_dir = Path(pdk_recipe['install_root_template'].format(pdk_id=pdk_id, revision=expected_rev))
     if tpl_dir not in candidates:
         candidates.append(tpl_dir)
     env_pdk_root = os.environ.get('PRISM_PDK_ROOT', '').strip()
-    if env_pdk_root:
-        ep = Path(env_pdk_root)
-        if ep not in candidates:
-            candidates.append(ep)
+    env_pdk_path = Path(env_pdk_root).expanduser() if env_pdk_root else None
+    if env_pdk_path is not None:
+        if env_pdk_path not in candidates:
+            candidates.append(env_pdk_path)
+        if env_pdk_path.name == pdk_subdir and env_pdk_path.parent not in candidates:
+            candidates.append(env_pdk_path.parent)
+    # Auto-discover standard Ciel / Volare read-only versioned layouts when recipe declares `ciel_family`.
+    ciel_family = pdk_recipe.get('ciel_family')
+    if isinstance(ciel_family, str) and ciel_family:
+        ciel_home = Path(os.environ.get('CIEL_HOME', '').strip() or (Path.home() / '.ciel')).expanduser()
+        volare_home = Path(os.environ.get('VOLARE_HOME', '').strip() or (Path.home() / '.volare')).expanduser()
+        for std_cand in (
+            ciel_home / 'ciel' / ciel_family / 'versions' / expected_rev,
+            volare_home / 'volare' / ciel_family / 'versions' / expected_rev,
+        ):
+            if std_cand not in candidates:
+                candidates.append(std_cand)
 
     found_dir: Path | None = None
     found_rev: str | None = None
+    mismatch_hint = ''
     for cand in candidates:
-        if cand.is_dir():
-            rev = _read_pdk_revision(cand)
-            if rev == expected_rev or cand == candidates[0] or cand == tpl_dir:
-                found_dir = cand
-                found_rev = rev or (expected_rev if cand.name == expected_rev else None)
-                break
+        if not cand.is_dir():
+            continue
+        rev = _read_pdk_revision(cand, pdk_id)
+        if rev == expected_rev or cand == candidates[0] or cand == tpl_dir:
+            eff_dir = _effective_pdk_root_for_env(cand, pdk_subdir) if rev == expected_rev else cand
+            found_dir = eff_dir
+            found_rev = rev or (expected_rev if cand.name == expected_rev else None)
+            break
+        if env_pdk_path is not None and cand == env_pdk_path:
+            mismatch_hint = (
+                f'（PRISM_PDK_ROOT={cand} の版不一致: 検出 {(rev or "不明")[:12]}、'
+                f'必要 {expected_rev[:12]}。ciel/volare の versions/{expected_rev[:12]}... または '
+                f'PRISM_PDK_BASE/{pdk_id}/{expected_rev[:12]}... を指定してください）'
+            )
 
     if found_dir is None:
         return {
@@ -214,7 +252,7 @@ def _probe_pdk(
             'detected_revision': None,
             'path': None,
             'expected_path': str(candidates[0]),
-            'detail': f'{pdk_id}  必要 {expected_rev[:12]} ／ なし',
+            'detail': f'{pdk_id}  必要 {expected_rev[:12]} ／ なし{mismatch_hint}',
         }
 
     rev_ok = found_rev == expected_rev
@@ -413,6 +451,8 @@ def _run_tool_and_pdk_smoke(
         return True, ''
 
     tvars = _pdk_template_vars(pdk_recipe, pdk_id, str(pdk_root))
+    env_pdk_root = _effective_pdk_root_for_env(pdk_root, tvars['pdk_subdir'])
+    tvars = _pdk_template_vars(pdk_recipe, pdk_id, str(env_pdk_root))
     first_match_path: Path | None = None
 
     req_files = pdk_smokes.get('required_files') or []
@@ -460,9 +500,9 @@ def _run_tool_and_pdk_smoke(
             deck_path.write_text(spice_tpl.format(**deck_vars), encoding='utf-8')
             extra_env = {
                 'HOME': str(scratch),
-                'PDK_ROOT': str(pdk_root),
+                'PDK_ROOT': str(env_pdk_root),
                 'PDK': pdk_id,
-                'PRISM_PDK_ROOT': str(pdk_root),
+                'PRISM_PDK_ROOT': str(env_pdk_root),
                 'PRISM_PDK_ID': pdk_id,
             }
             try:
@@ -500,13 +540,16 @@ def _run_tool_and_pdk_smoke(
         cmd_vars = {**tvars, 'first_match': str(first_match_path or '')}
         rendered_args = [str(arg).format(**cmd_vars) for arg in cmd_tpl]
         stdin_text = pdk_smokes.get('stdin_text')
+        magic_prelude = pdk_recipe.get('magic_batch_prelude')
+        if tid == 'magic' and isinstance(magic_prelude, str) and magic_prelude.strip() and isinstance(stdin_text, str):
+            stdin_text = f'{magic_prelude.strip()}\n{stdin_text}'
         with TemporaryDirectory(prefix=f'prism-smoke-{tid}-', dir='/tmp') as td:
             scratch = Path(td)
             extra_env = {
                 'HOME': str(scratch),
-                'PDK_ROOT': str(pdk_root),
+                'PDK_ROOT': str(env_pdk_root),
                 'PDK': pdk_id,
-                'PRISM_PDK_ROOT': str(pdk_root),
+                'PRISM_PDK_ROOT': str(env_pdk_root),
                 'PRISM_PDK_ID': pdk_id,
             }
             try:
@@ -578,9 +621,12 @@ def _probe_tool(
                     all_hits.append((parse_version(ver), ver, 1, -rank, cand_bin, child, lib_dirs))
 
     eff_path = search_path if search_path is not None else os.environ.get('PATH', _SYSTEM_FALLBACK_BIN)
-    for rank, folder in enumerate(eff_path.split(os.pathsep)):
-        if not folder:
-            continue
+    path_folders = [f for f in eff_path.split(os.pathsep) if f]
+    if search_path is None:
+        local_bin = str((Path.home() / '.local' / 'bin').expanduser())
+        if Path(local_bin).is_dir() and local_bin not in path_folders:
+            path_folders.append(local_bin)
+    for rank, folder in enumerate(path_folders):
         cand_bin = Path(folder) / binary_name
         if not (cand_bin.is_file() and os.access(cand_bin, os.X_OK)):
             continue
@@ -588,9 +634,11 @@ def _probe_tool(
         if resolved in seen_bins:
             continue
         seen_bins.add(resolved)
-        ver = _run_version_probe(cand_bin, recipe['version_args'], recipe['version_regex'], [])
+        prefix_root = cand_bin.parent.parent if cand_bin.parent.name == 'bin' else None
+        path_lib_dirs = _collect_lib_dirs(prefix_root, recipe)
+        ver = _run_version_probe(cand_bin, recipe['version_args'], recipe['version_regex'], path_lib_dirs)
         if ver is not None:
-            all_hits.append((parse_version(ver), ver, 0, -rank, cand_bin, None, []))
+            all_hits.append((parse_version(ver), ver, 0, -rank, cand_bin, prefix_root, path_lib_dirs))
 
     if not all_hits:
         # Check if any executable exists on PATH even if version probe failed.
@@ -870,6 +918,7 @@ def plan_toolchain(
     lock_out: Path | str | None = None,
     tools_base: Path | str | None = None,
     pdk_base: Path | str | None = None,
+    search_path: str | None = None,
 ) -> dict[str, Any]:
     """Compute a pinned `toolchain.lock.json` and human-readable install plan without mutating the system."""
     root_path = Path(root).resolve()
@@ -883,6 +932,7 @@ def plan_toolchain(
         run_smoke=False,
         tools_base=tools_base,
         pdk_base=pdk_base,
+        search_path=search_path,
     )
 
     if lock_out is None:
@@ -936,16 +986,20 @@ def plan_toolchain(
         for item in lock['containers']:
             st = cont_status_by_id.get(item['id'], {})
             state_txt = '取得済' if st.get('ok') else '要取得'
+            all_flags = [*(item.get('readonly_flags') or []), *(item.get('docker_user_flags') or []), *(item.get('offline_flags') or [])]
             lines.append(
                 f'  - {item["id"]} | {state_txt} | ~{item["estimated_size_mb"]} MB | {item["license"]}'
             )
-            lines.append(f'    イメージ: {item["image_ref"]} ({", ".join(item["readonly_flags"])})')
+            lines.append(f'    イメージ: {item["image_ref"]} ({", ".join(all_flags)})')
+            for note in (item.get('compat_notes') or []):
+                lines.append(f'    注記: {note}')
     if apt_deps:
         lines.append('')
         lines.append('[Required Build / Runtime System Packages (Ubuntu 24.04)]')
         lines.append(f'  sudo apt-get install -y --no-install-recommends {" ".join(apt_deps)}')
     lines.append('')
-    lines.append(f'次の操作（管理者）: sudo bash tools/worker/provision-toolchain.sh --lock "{lock_path}" --install-boot-mount')
+    lines.append(f'次の操作（管理者）: sudo bash tools/worker/provision-toolchain.sh --lock "{lock_path}" --install-deps --install-boot-mount')
+    lines.append('sudo なし環境: ~/.local/bin・~/.ciel（ciel enable）・PRISM_PDK_BASE / PRISM_TOOLS_BASE の既存導入も自動検出します')
     lines.append(f'導入後の確認（prism-worker）: prism toolchain check --root "{root_path}"')
 
     return {
@@ -985,9 +1039,12 @@ def resolve_oracle_toolchain_env(
 
     pdk_res = chk['pdk']
     pdk_rec = chk['pdk_recipe']
-    pdk_root = str(pdk_res['path'])
     pdk_id = str(pdk_res['id'])
     pdk_rev = str(pdk_res['detected_revision'] or pdk_res['required_revision'])
+    raw_pdk_root = Path(str(pdk_res['path']))
+    tvars_pre = _pdk_template_vars(pdk_rec, pdk_id, str(raw_pdk_root))
+    env_pdk_root = _effective_pdk_root_for_env(raw_pdk_root, tvars_pre['pdk_subdir'])
+    pdk_root = str(env_pdk_root)
 
     seen_dirs: list[str] = []
     py_paths: list[str] = []
@@ -1021,6 +1078,9 @@ def resolve_oracle_toolchain_env(
     for k, v_tpl in (pdk_rec.get('env_vars') or {}).items():
         if isinstance(k, str) and isinstance(v_tpl, str):
             extra_env[k] = v_tpl.format(**tvars)
+    magic_prelude = pdk_rec.get('magic_batch_prelude')
+    if isinstance(magic_prelude, str) and magic_prelude.strip():
+        extra_env['PRISM_MAGIC_PRELUDE'] = magic_prelude.strip()
     if py_paths:
         extra_env['PYTHONPATH'] = os.pathsep.join(py_paths)
     if lib_dirs:

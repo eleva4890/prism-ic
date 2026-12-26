@@ -857,7 +857,7 @@ def main(argv=None):
     sources.add_argument('--pi', action='store_true', help=argparse.SUPPRESS)
     dashboard.add_argument('--instruction-queue', type=Path,
                            help='optional JSONL queue file to persist user instructions when running without --pi')
-    init = commands.add_parser('init', help='initialize a local Mock or pinned Undine Phase 0 chip')
+    init = commands.add_parser('init', help='initialize a local chip, Mock, or pinned Undine Phase 0 repository')
     init.add_argument('--spec', type=Path, help='Undine only: absolute path to the pinned Stage 0 or Stage 1 specification')
     sync = commands.add_parser('sync', help='regenerate managed files or compare their exact bytes')
     doctor = commands.add_parser('doctor', help='inspect the project, Pi runtime and external release pins')

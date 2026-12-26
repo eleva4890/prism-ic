@@ -341,7 +341,7 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
         synced = False
     check('sync', synced, 'managed files match', 'managed files changed or missing')
     probe('toolchain', _toolchain, 'Python 3.11+, uv >=0.10.12,<0.11 and installed prism-eda',
-          'use the pinned uv and installed CLI environment', prerequisite=True)
+          'install pinned uv (e.g. pip install uv==0.10.12) and installed prism-eda CLI', prerequisite=True)
     probe('worktree', lambda: _worktree(root), 'Git root and isolated add/remove OK', 'Git worktree unavailable')
     if matching and config['mode'] == 'undine' and not measuring:
         from .undine_phase0 import diagnose

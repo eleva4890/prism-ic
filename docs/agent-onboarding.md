@@ -61,7 +61,8 @@ The host agent checks tools and lists authenticated Pi models (zero inference, r
 ```bash
 uname -s
 git --version
-uv --version
+git config user.name && git config user.email
+uv --version   # if missing: pip install uv==0.10.12
 python3 --version
 node --version
 pi --version

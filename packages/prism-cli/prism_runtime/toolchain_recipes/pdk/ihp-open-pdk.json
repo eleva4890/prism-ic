@@ -4,6 +4,7 @@
   "id": "ihp-open-pdk",
   "license": "Apache-2.0",
   "description": "IHP Open PDK (SG13G2 and SG13CMOS5L) pinned by Git commit SHA with OpenVAF OSDI compilation",
+  "ciel_family": "ihp-sg13g2",
   "supported_ids": [
     "ihp-sg13cmos5l",
     "ihp-sg13g2"

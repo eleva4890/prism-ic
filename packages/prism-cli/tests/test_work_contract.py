@@ -98,3 +98,31 @@ class WorkContractTests(unittest.TestCase):
         bad_meas['budget_usage']['area_um2'] = -5
         with self.assertRaisesRegex(ValueError, 'nonnegative'):
             validate_work_measurement(bad_meas)
+
+    def test_l1_and_work_measurements_accept_valid_toolchain_provenance(self):
+        prov = {
+            'declaration_sha256': 'c' * 64,
+            'pdk_id': 'gf180mcuD',
+            'pdk_recipe': 'gf180mcu',
+            'pdk_revision': '1689ac3f2dc763876eaf967227c7dfe831b031ae',
+            'pdk_root': '/opt/prism-pdk/gf180mcuD/1689ac3f2dc763876eaf967227c7dfe831b031ae',
+            'tools': {'ngspice': {'version': '42'}, 'netgen': '1.5.337'},
+        }
+        l1 = {
+            'schema': L1_SCHEMA,
+            'recipe': 'generic-l1/v1',
+            'corners': ['typical'],
+            'metrics': {'margin_uv': 6900},
+            'blockers': [],
+            'raw_sha256': 'b' * 64,
+            'visuals': [],
+            'toolchain_provenance': prov,
+        }
+        self.assertEqual(len(validate_l1_measurement(l1)), 64)
+
+        work_meas = {**_measurement(), 'toolchain_provenance': prov}
+        self.assertEqual(len(validate_work_measurement(work_meas)), 64)
+
+        bad_prov = {**work_meas, 'toolchain_provenance': {'unexpected_key': 'x'}}
+        with self.assertRaisesRegex(ValueError, 'unsupported keys'):
+            validate_work_measurement(bad_prov)

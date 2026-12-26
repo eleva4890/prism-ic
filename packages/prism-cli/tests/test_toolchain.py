@@ -363,7 +363,7 @@ class ToolchainTests(unittest.TestCase):
 
             # G-03 plan writes external lockfile cleanly.
             lock_out = base / 'out' / 'toolchain.lock.json'
-            plan_res = plan_toolchain(chip, lock_out=lock_out, tools_base=tools_base, pdk_base=pdk_base)
+            plan_res = plan_toolchain(chip, lock_out=lock_out, tools_base=tools_base, pdk_base=pdk_base, search_path='')
             self.assertTrue(lock_out.is_file())
             self.assertFalse(plan_res['already_satisfied'])
 
@@ -379,11 +379,15 @@ class ToolchainTests(unittest.TestCase):
             (chip / 'verify/run_feasibility.py').write_text('raise SystemExit(99)\n', encoding='utf-8')
             (chip / 'verify/run_l1.py').write_text('import json, os\nprint(json.dumps({"schema":"prism.l1-measurement/v1","blockers":[],"metrics":{"pdk_ok":1}}))\n', encoding='utf-8')
             commit1 = _init_git(chip)
-            old_tb = os.environ.get('PRISM_TOOLS_BASE')
-            old_pb = os.environ.get('PRISM_PDK_BASE')
-            os.environ['PRISM_TOOLS_BASE'] = str(tools_base)
-            os.environ['PRISM_PDK_BASE'] = str(pdk_base)
-            try:
+            from unittest.mock import patch
+            iso_home = base / 'iso_home'
+            iso_home.mkdir()
+            with patch.dict(os.environ, {
+                'PRISM_TOOLS_BASE': str(tools_base),
+                'PRISM_PDK_BASE': str(pdk_base),
+                'HOME': str(iso_home),
+                'PATH': '/usr/bin:/bin',
+            }):
                 ev_blocked = run_ralplan_evidence_pass(chip, commit1)
                 self.assertEqual(ev_blocked['status'], 'MECHANICAL_BLOCKED')
                 self.assertEqual(ev_blocked['blocked_reasons'][0]['code'], 'TOOLCHAIN_MISSING_OR_MISMATCH')
@@ -430,15 +434,133 @@ class ToolchainTests(unittest.TestCase):
                 cli_doc = json.loads(buf.getvalue())
                 self.assertTrue(cli_doc['ok'])
                 self.assertEqual(cli_doc['provenance']['pdk_id'], 'sky130A')
-            finally:
-                if old_tb is None:
-                    os.environ.pop('PRISM_TOOLS_BASE', None)
-                else:
-                    os.environ['PRISM_TOOLS_BASE'] = old_tb
-                if old_pb is None:
-                    os.environ.pop('PRISM_PDK_BASE', None)
-                else:
-                    os.environ['PRISM_PDK_BASE'] = old_pb
+
+    def test_gf180mcu_netgen_ciel_layout_pdk_root_normalization_librelane_and_intent_matching(self):
+        from unittest.mock import patch
+        from prism_runtime.toolchain_runner import resolve_oracle_toolchain_env
+
+        gf_rev = '1689ac3f2dc763876eaf967227c7dfe831b031ae'
+        recipes = load_recipes(BUNDLED_RECIPES)
+        self.assertIn('pdk:gf180mcu', recipes)
+        self.assertIn('tool:netgen', recipes)
+        self.assertIn('tool:iverilog', recipes)
+
+        gf_decl = {
+            'schema': TOOLCHAIN_SCHEMA,
+            'pdk': {'id': 'gf180mcuD', 'recipe': 'gf180mcu', 'revision': gf_rev},
+            'tools': [
+                {'id': 'ngspice', 'version': '>=42'},
+                {'id': 'magic', 'version': '>=8.3.657'},
+                {'id': 'netgen', 'version': '>=1.5.200'},
+                {'id': 'iverilog', 'version': '>=12.0'},
+                {'id': 'klayout', 'version': '>=0.29.11', 'python_module': True},
+            ],
+            'containers': [
+                {'id': 'librelane', 'recipe': 'librelane', 'digest': 'sha256:' + 'd' * 64, 'needed_by': ['W_digital']},
+            ],
+        }
+
+        # #8: Free-text intent_spec.process_pdk containing pdk.id matches; conflicting PDK fails clearly.
+        validate_toolchain_declaration(
+            gf_decl,
+            contract={'pdk': f'gf180mcuD@{gf_rev[:12]}'},
+            intent_spec={'process_pdk': 'GF180MCU gf180mcuD / wafer.space Run 3'},
+        )
+        with self.assertRaisesRegex(ValueError, 'must match or include "gf180mcuD"'):
+            validate_toolchain_declaration(gf_decl, intent_spec={'process_pdk': 'SkyWater sky130A shuttle'})
+
+        # #1, #5, #6: Lock compilation resolves GF180MCU TT GF26g assets, netgen 1.5.337, and LibreLane offline/user flags.
+        lock = compile_toolchain_lock(gf_decl, recipes)
+        self.assertEqual(lock['pdk']['source_type'], 'volare_tar_zst')
+        self.assertEqual(len(lock['pdk']['assets']), 4)
+        self.assertTrue(any(t['id'] == 'netgen' and t['version'] == '1.5.337' for t in lock['tools']))
+        ll = lock['containers'][0]
+        self.assertIn('--manual-pdk', ll['offline_flags'])
+        self.assertIn('gf180mcuD', ll['offline_flags'])
+        self.assertIn('--user', ll['docker_user_flags'])
+        self.assertTrue(any('CELL_LIBS' in n for n in ll['compat_notes']))
+
+        # #2, #3, #4, #7: Ciel layout auto-discovery + PRISM_PDK_ROOT parent normalization + ~/.local prefix klayout pymod + magic prelude.
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            ciel_home = base / 'ciel_home'
+            ver_dir = ciel_home / 'ciel' / 'gf180mcu' / 'versions' / gf_rev
+            pdk_var = ver_dir / 'gf180mcuD'
+            for rel in (
+                'libs.tech/ngspice/design.ngspice',
+                'libs.tech/ngspice/sm141064.ngspice',
+                'libs.tech/magic/gf180mcuD.tech',
+                'libs.tech/klayout/tech/gf180mcuD.lyt',
+                'libs.tech/netgen/gf180mcuD_setup.tcl',
+            ):
+                fp = pdk_var / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(f'* stub {rel}\n', encoding='utf-8')
+
+            # Simulate user-local prefix (~/.local/bin + ~/.local/lib/klayout/pymod) without /opt/prism-tools!
+            local_prefix = base / 'user_local'
+            local_bin = local_prefix / 'bin'
+            local_bin.mkdir(parents=True)
+            for name, script in (
+                ('ngspice', '#!/usr/bin/env bash\nif [[ "$*" == *"--version"* ]]; then echo "ngspice-42"; exit 0; fi\necho "id_abs = 2.1e-4"\nexit 0\n'),
+                ('magic', '#!/usr/bin/env bash\necho "8.3.684"\nexit 0\n'),
+                ('netgen', '#!/usr/bin/env bash\necho "Netgen 1.5.337"\nexit 0\n'),
+                ('iverilog', '#!/usr/bin/env bash\necho "Icarus Verilog version 12.0"\nexit 0\n'),
+                ('klayout', '#!/usr/bin/env bash\necho "KLayout 0.30.5"\nexit 0\n'),
+            ):
+                exe = local_bin / name
+                exe.write_text(script, encoding='utf-8')
+                os.chmod(exe, 0o755)
+            pymod = local_prefix / 'lib/klayout/pymod/klayout'
+            pymod.mkdir(parents=True)
+            (pymod / '__init__.py').write_text('', encoding='utf-8')
+            (pymod / 'db.py').write_text('class Layout:\n    pass\n', encoding='utf-8')
+
+            chip = base / 'gf-chip'
+            (chip / 'governance').mkdir(parents=True)
+            (chip / 'governance/contract.json').write_text(json.dumps({'pdk': 'gf180mcuD'}), encoding='utf-8')
+            (chip / 'governance/toolchain.json').write_text(json.dumps(gf_decl), encoding='utf-8')
+
+            # 1. Auto-discover via CIEL_HOME without PRISM_PDK_ROOT or symlinks!
+            with patch.dict(os.environ, {'CIEL_HOME': str(ciel_home), 'PRISM_PDK_ROOT': ''}):
+                chk = check_toolchain(
+                    chip,
+                    tools_base=base / 'empty_tools',
+                    pdk_base=base / 'empty_pdk',
+                    search_path=str(local_bin),
+                )
+            self.assertTrue(chk['ok'], chk['formatted_text'])
+            self.assertEqual(Path(chk['pdk']['path']), ver_dir)
+
+            # 2. Pointing PRISM_PDK_ROOT directly at .../versions/<rev>/gf180mcuD normalizes PDK_ROOT to parent ver_dir!
+            files = {
+                'governance/contract.json': (chip / 'governance/contract.json').read_bytes(),
+                'governance/toolchain.json': (chip / 'governance/toolchain.json').read_bytes(),
+            }
+            with patch.dict(os.environ, {'CIEL_HOME': str(base / 'no_ciel'), 'PRISM_PDK_ROOT': str(pdk_var), 'PATH': str(local_bin)}):
+                ora_env = resolve_oracle_toolchain_env(
+                    files,
+                    tools_base=base / 'empty_tools',
+                    pdk_base=base / 'empty_pdk',
+                )
+            assert ora_env is not None
+            self.assertEqual(Path(ora_env['env']['PDK_ROOT']), ver_dir)
+            self.assertEqual(ora_env['env']['PDK'], 'gf180mcuD')
+            self.assertIn('gf180mcu::ruleset', ora_env['env']['PRISM_MAGIC_PRELUDE'])
+
+            # 3. Wrong PRISM_PDK_ROOT emits actionable mismatch hint!
+            wrong_dir = base / 'wrong_pdk'
+            wrong_dir.mkdir()
+            with patch.dict(os.environ, {'CIEL_HOME': str(base / 'no_ciel'), 'PRISM_PDK_ROOT': str(wrong_dir)}):
+                bad_pdk = check_toolchain(
+                    chip,
+                    tools_base=base / 'empty_tools',
+                    pdk_base=base / 'empty_pdk',
+                    search_path=str(local_bin),
+                )
+            self.assertFalse(bad_pdk['pdk_ok'])
+            self.assertIn('PRISM_PDK_ROOT=', bad_pdk['pdk']['detail'])
+            self.assertIn('版不一致', bad_pdk['pdk']['detail'])
 
 
 if __name__ == '__main__':

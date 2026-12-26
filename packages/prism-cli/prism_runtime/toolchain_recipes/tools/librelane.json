@@ -11,6 +11,24 @@
     "--network=none",
     "--read-only"
   ],
+  "offline_flags": [
+    "--manual-pdk",
+    "--pdk-root",
+    "/pdk",
+    "--pdk",
+    "{pdk_id}"
+  ],
+  "docker_user_flags": [
+    "--user",
+    "{uid}:{gid}",
+    "-e",
+    "HOME=/tmp"
+  ],
+  "compat_notes": [
+    "Offline container runs must pass --manual-pdk --pdk-root /pdk --pdk <pdk_id> to prevent Ciel/Volare network manifest lookups.",
+    "Pass --user $(id -u):$(id -g) -e HOME=/tmp (with writable /tmp tmpfs) so runs/ outputs remain owned by the invoking user.",
+    "With LibreLane 3.0.14 on GF180MCU PDKs whose config.tcl sets legacy CELL_LIBS, override LIB, STA_CORNERS, and DEFAULT_CORNER explicitly in the design config.yaml."
+  ],
   "smoke_cmd": [
     "librelane",
     "--version"

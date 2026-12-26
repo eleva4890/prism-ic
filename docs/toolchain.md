@@ -46,7 +46,12 @@ prism toolchain check --root "$CHIP"
 - Tools are installed under `/opt/prism-tools/<id>/<version>/` and PDKs under `/opt/prism-pdk/<id>/<revision>/`, so multiple chips using different PDKs or versions coexist without interfering.
 - Recipes are also bundled in `prism_runtime/toolchain_recipes/` so non-editable installs (`uv sync --no-editable`) resolve recipes automatically (or pass `--engine-root` to pin an external checkout).
 - `provision-toolchain.sh` verifies `lock_sha256` and every archive SHA-256 before extraction (never uses `curl | sh`), builds with final `--prefix` + `DESTDIR` staging for atomic swaps, verifies read-only permissions + functional smoke as `prism-worker`, and registers `/etc/prism-mounts.conf` remount entries for WSL restarts.
-- Bundled tool recipes: `ngspice`, `magic`, `klayout`, `yosys`, `opensta`, `iverilog`, `openvaf`. Bundled PDK recipes: `ihp-open-pdk` (with pinned OpenVAF OSDI compilation) and `sky130a` (pinned Volare prebuilt `.tar.zst` archives).
+- Bundled tool recipes: `ngspice`, `magic`, `klayout`, `yosys`, `opensta`, `iverilog`, `netgen`, `openvaf`. Bundled PDK recipes: `ihp-open-pdk` (with pinned OpenVAF OSDI compilation), `sky130a` (pinned Volare prebuilt `.tar.zst`), and `gf180mcu` (pinned Ciel prebuilt `.tar.zst`, including TT GF26g `1689ac3f2dc763876eaf967227c7dfe831b031ae`).
+- **Non-root / `sudo`-less hosts**: In addition to `/opt/prism-tools` and `/opt/prism-pdk`, PRISM automatically discovers `~/.local/bin`, standard Ciel/Volare layouts (`~/.ciel/ciel/<family>/versions/<rev>`, `~/.volare/`), `PRISM_PDK_BASE`, `PRISM_TOOLS_BASE`, and `PRISM_PDK_ROOT`. `PDK_ROOT` is normalized to the parent directory containing `<pdk_id>/libs.tech/` so Magic, ngspice, and LibreLane resolve `$PDK_ROOT/$PDK/libs.tech` directly.
+- **GF180MCU notes**:
+  - ngspice typical corner section is `typical` (not `tt`).
+  - Batch Magic runs receive `PRISM_MAGIC_PRELUDE` from the recipe to alias `::gf180mcu::ruleset` in batch device generation.
+  - Offline non-root LibreLane 3.0.14 container runs should pass `--network=none --read-only --user $(id -u):$(id -g) -e HOME=/tmp` plus `--manual-pdk --pdk-root /pdk --pdk gf180mcuD`, and explicitly set `LIB`, `STA_CORNERS`, and `DEFAULT_CORNER` in the design `config.yaml` when PDK `config.tcl` only sets legacy `CELL_LIBS`.
 - **Offline hosts**: pass `--offline-cache <dir>` containing pre-fetched archives or PDK Git bundles.
 - **Large PnR containers (LibreLane)**: declared via `containers` with an immutable `sha256:` digest and verified in Rootless Docker with `--network=none --read-only`.
 
@@ -55,8 +60,8 @@ prism toolchain check --root "$CHIP"
 In `chip` mode, `governance/toolchain.json` is mandatory:
 - `prism doctor --strict` checks `pdk` and `eda` (failing closed on missing declaration, empty PDK directory, version mismatch, or failed functional smoke).
 - `prism ralplan-evidence` runs `toolchain check` before Feasibility Study and halts with 0 LLM tokens if anything is missing or mismatched.
-- `governance/contract.json` `pdk` accepts both `<pdk_id>` and `<pdk_id>@<revision>` and cross-checks against `toolchain.json`.
-- `_exec_oracle` injects `PRISM_PDK_ROOT`, `PRISM_PDK_ID`, `PRISM_PDK_REVISION`, a clean `PATH` containing only declared tool versions, and auto-generates `.spiceinit` from the PDK recipe inside the oracle's temporary `HOME`. Measurements record `toolchain_provenance` and reject mismatched tool versions.
+- `governance/contract.json` `pdk` accepts `<pdk_id>` or `<pdk_id>@<revision>`, and `intent_spec.json` `process_pdk` matches when it equals or includes `<pdk_id>` as a whole token (e.g. `GF180MCU gf180mcuD / wafer.space Run 3`).
+- `_exec_oracle` injects `PRISM_PDK_ROOT`, normalized `PDK_ROOT` (`$PDK_ROOT/$PDK/libs.tech`), `PRISM_PDK_ID`, `PRISM_PDK_REVISION`, `PRISM_MAGIC_PRELUDE`, a clean `PATH` containing only declared tool versions (plus `PYTHONPATH` / `LD_LIBRARY_PATH`), and auto-generates `.spiceinit` from the PDK recipe inside the oracle's temporary `HOME`. Both L1 and Work measurement schemas accept `toolchain_provenance` and reject mismatched tool versions.
 
 ## 4. Adding a New PDK or Tool Recipe (1-Page Guide)
 

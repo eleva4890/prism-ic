@@ -1,0 +1,38 @@
+{
+  "schema": "prism.toolchain-recipe/v1",
+  "kind": "tool",
+  "id": "netgen",
+  "license": "MIT",
+  "description": "Netgen LVS (Layout Versus Schematic) comparison tool",
+  "binary": "netgen",
+  "version_args": [
+    "-batch",
+    "quit"
+  ],
+  "version_regex": "Netgen\\s+([0-9]+\\.[0-9]+\\.[0-9]+)",
+  "install_root_template": "/opt/prism-tools/{id}/{version}",
+  "bin_subdir": "bin",
+  "launcher_candidates": [
+    "bin/netgen"
+  ],
+  "build_deps_apt": [
+    "build-essential",
+    "tcl-dev",
+    "tk-dev",
+    "python3"
+  ],
+  "smoke_args": [
+    "-batch",
+    "quit"
+  ],
+  "releases": [
+    {
+      "version": "1.5.337",
+      "source_type": "source_tarball",
+      "build_profile": "autotools-netgen",
+      "url": "https://github.com/RTimothyEdwards/netgen/archive/refs/tags/1.5.337.tar.gz",
+      "sha256": "977a44490d29ad5153bc44729e90b3d81a8728099ffef907ce407e3f826a4f82",
+      "estimated_size_mb": 1
+    }
+  ]
+}

@@ -212,6 +212,15 @@ def _pdk_label_matches(label: str, pdk_id: str, pdk_rev: str) -> bool:
     return label.lower() == pdk_id.lower()
 
 
+def _intent_pdk_matches(label: str, pdk_id: str, pdk_rev: str) -> bool:
+    """Match exact `<pdk_id>` / `<pdk_id>@<rev>` or free-text `process_pdk` containing `<pdk_id>` as a whole token."""
+    if _pdk_label_matches(label, pdk_id, pdk_rev):
+        return True
+    if '@' in label:
+        return False
+    return bool(re.search(rf'(?<![a-z0-9_-]){re.escape(pdk_id.lower())}(?![a-z0-9_-])', label.lower()))
+
+
 def validate_toolchain_declaration(
     doc: Any,
     *,
@@ -256,9 +265,10 @@ def validate_toolchain_declaration(
 
     intent_pdk = _extract_pdk_label(intent_spec, ('process_pdk', 'pdk'))
     if intent_pdk is not None and not _is_placeholder(intent_pdk):
-        if not _pdk_label_matches(intent_pdk, pdk_id, pdk_rev):
+        if not _intent_pdk_matches(intent_pdk, pdk_id, pdk_rev):
             raise ValueError(
-                f'pdk mismatch between governance/toolchain.json ({pdk_id}@{pdk_rev[:12]}) and intent_spec.json ({intent_pdk})'
+                f'pdk mismatch between governance/toolchain.json ({pdk_id}@{pdk_rev[:12]}) and '
+                f'intent_spec.json ({intent_pdk}); intent_spec.process_pdk must match or include "{pdk_id}"'
             )
 
     normalized: dict[str, Any] = {
@@ -342,19 +352,38 @@ def validate_recipe(doc: Any) -> dict[str, Any]:
         req_files = doc.get('required_files') or []
         _require(isinstance(req_files, list) and all(isinstance(x, str) and len(x) <= 200 and '..' not in x for x in req_files),
                  'pdk recipe required_files must be a list of relative patterns')
+        ciel_family = doc.get('ciel_family')
+        if ciel_family is not None:
+            ciel_family = _check_safe_token(ciel_family, _PDK_ID_RE, 'pdk.ciel_family')
+        magic_prelude = doc.get('magic_batch_prelude')
+        if magic_prelude is not None:
+            _require(isinstance(magic_prelude, str) and len(magic_prelude) <= 512,
+                     'pdk recipe magic_batch_prelude must be a string <= 512 chars')
+        raw_pins = doc.get('shuttle_pins') or {}
+        _require(isinstance(raw_pins, dict), 'pdk recipe shuttle_pins must be an object')
+        clean_pins = {
+            _check_safe_token(sk, _PY_MOD_RE, 'pdk.shuttle_pins.key'): (
+                sv if isinstance(sv, str) and bool(_COMMIT_RE.fullmatch(sv))
+                else (_ for _ in ()).throw(ValueError(f'invalid shuttle_pins commit SHA for {sk}'))
+            )
+            for sk, sv in raw_pins.items()
+        }
         return {
             'schema': RECIPE_SCHEMA,
             'kind': 'pdk',
             'id': rid,
             'license': lic,
             'description': str(doc.get('description') or '')[:240],
+            'ciel_family': ciel_family,
             'supported_ids': clean_sids,
             'id_vars': clean_id_vars,
+            'shuttle_pins': clean_pins,
             'source': clean_src,
             'build_deps_apt': _check_apt_list(doc.get('build_deps_apt'), 'pdk.build_deps_apt'),
             'install_root_template': root_tpl,
             'env_vars': dict(doc.get('env_vars') or {}),
             'spiceinit_lines': list(spiceinit),
+            'magic_batch_prelude': magic_prelude,
             'required_files': list(req_files),
             'smoke_checks': dict(doc.get('smoke_checks') or {}),
         }
@@ -445,6 +474,9 @@ def validate_recipe(doc: Any) -> dict[str, Any]:
         'estimated_size_mb': size_mb,
         'runtime': str(doc.get('runtime') or 'rootless-docker')[:32],
         'readonly_flags': list(doc.get('readonly_flags') or ['--network=none', '--read-only']),
+        'offline_flags': [str(x)[:64] for x in (doc.get('offline_flags') or [])],
+        'docker_user_flags': [str(x)[:64] for x in (doc.get('docker_user_flags') or [])],
+        'compat_notes': [str(x)[:320] for x in (doc.get('compat_notes') or [])],
         'smoke_cmd': list(doc.get('smoke_cmd') or []),
     }
 
@@ -569,6 +601,9 @@ def compile_toolchain_lock(
             'digest': c_entry['digest'],
             'runtime': c_rec['runtime'],
             'readonly_flags': list(c_rec['readonly_flags']),
+            'offline_flags': [f.format(pdk_id=pdk_decl['id']) for f in (c_rec.get('offline_flags') or [])],
+            'docker_user_flags': list(c_rec.get('docker_user_flags') or []),
+            'compat_notes': list(c_rec.get('compat_notes') or []),
             'estimated_size_mb': c_rec['estimated_size_mb'],
             'license': c_rec['license'],
             'needed_by': list(c_entry.get('needed_by') or []),

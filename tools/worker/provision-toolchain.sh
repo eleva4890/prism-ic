@@ -388,6 +388,16 @@ KLAYOUT_WRAP
       )
       cp -a "${STAGE_DESTDIR}${TOOL_TARGET}/." "$TOOL_STAGE/"
       ;;
+    autotools-netgen)
+      tar -xzf "$ARCH_FILE" -C "$BUILD_DIR" --strip-components=1
+      (
+        cd "$BUILD_DIR"
+        ./configure --prefix="$TOOL_TARGET"
+        make -j"$(nproc)"
+        make DESTDIR="$STAGE_DESTDIR" install
+      )
+      cp -a "${STAGE_DESTDIR}${TOOL_TARGET}/." "$TOOL_STAGE/"
+      ;;
     autotools-iverilog)
       tar -xzf "$ARCH_FILE" -C "$BUILD_DIR" --strip-components=1
       (

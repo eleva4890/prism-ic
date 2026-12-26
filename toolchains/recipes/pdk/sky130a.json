@@ -4,6 +4,7 @@
   "id": "sky130a",
   "license": "Apache-2.0",
   "description": "Google/SkyWater SKY130A prebuilt PDK (Volare tar.zst snapshot) pinned by open_pdks commit SHA and SHA-256",
+  "ciel_family": "sky130",
   "supported_ids": [
     "sky130A",
     "sky130B"
