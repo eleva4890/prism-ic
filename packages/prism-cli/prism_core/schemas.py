@@ -453,6 +453,15 @@ def export_json_schema(
                     0,
                     16,
                 ),
+                'edits': _arr(
+                    _obj({
+                        'path': _str(1, 220, pattern=r'^(governance|verify)/[A-Za-z0-9_./-]+$'),
+                        'target': _str(1, 32768),
+                        'replacement': _str(0, 32768),
+                    }),
+                    0,
+                    32,
+                ),
                 'commit_message': _str(1, 160),
                 'handoff': _obj({
                     'done': _arr(_str(1, 240), 0, 12),
@@ -462,7 +471,8 @@ def export_json_schema(
                 }),
                 'rationale': _str(1, 300),
             },
-            title='PRISM Pre-HG1 Scoped Governance/Verify Repair Patch (V-17)',
+            required=['finding_id', 'commit_message', 'handoff', 'rationale'],
+            title='PRISM Pre-HG1 Scoped Governance/Verify Repair Patch (V-17/J-07)',
         )
 
     elif schema_name == 'work_design_patch':
@@ -805,6 +815,7 @@ def validate_structured_output(
 
         elif schema_name == 'pre_hg1_repo_patch':
             files = payload.get('files') or []
+            edits = payload.get('edits') or []
             seen_paths: set[str] = set()
             for idx, f_item in enumerate(files):
                 p_str = str(f_item.get('path') or '')
@@ -828,6 +839,27 @@ def validate_structured_output(
                         'message': f'duplicate file path in patch: {p_str}',
                     })
                 seen_paths.add(p_str)
+            for idx, e_item in enumerate(edits):
+                p_str = str(e_item.get('path') or '')
+                parts = p_str.split('/')
+                if (
+                    not p_str.startswith(('governance/', 'verify/'))
+                    or '..' in parts
+                    or '.' in parts
+                    or '//' in p_str
+                    or '\x00' in p_str
+                ):
+                    errors.append({
+                        'path': f'$.edits[{idx}].path',
+                        'code': 'out_of_pre_hg1_scope',
+                        'message': f'edit path must stay strictly inside governance/ or verify/ without traversal: {p_str!r}',
+                    })
+                elif p_str in seen_paths:
+                    errors.append({
+                        'path': f'$.edits[{idx}].path',
+                        'code': 'conflicting_file_and_edit_path',
+                        'message': f'cannot mix full-file replacement and partial edit for the same path: {p_str}',
+                    })
 
         elif schema_name == 'work_design_patch':
             files = payload.get('files') or []

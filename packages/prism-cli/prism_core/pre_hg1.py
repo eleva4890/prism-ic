@@ -10,7 +10,11 @@ from typing import Any
 
 from .assurance import independent_reviewer
 from .canonical import canonical, digest, fields, hex_digest
-from .pre_hg1_coverage import SPEC_COVERAGE_SCHEMA, evaluate_spec_coverage
+from .pre_hg1_coverage import (
+    SPEC_COVERAGE_SCHEMA,
+    evaluate_spec_coverage,
+    evaluate_spec_traceability,
+)
 from .pre_hg1_interview import (
     DEFAULT_MAX_AMBIGUITY_PERMILLE,
     DEFAULT_MIN_DIMENSION_CLARITY_PERMILLE,
@@ -712,7 +716,7 @@ def validate_ralplan_record(
     _clean_line(ralplan['project'], 'ralplan.project', 120)
     ep = _safe_int(ralplan['epoch'], 'ralplan.epoch', 1, 10_000)
     intent_sha = hex_digest(ralplan['intent_sha256'], 'ralplan.intent_sha256')
-    max_iters = _safe_int(ralplan['max_iterations'], 'ralplan.max_iterations', 1, 5)
+    max_iters = _safe_int(ralplan['max_iterations'], 'ralplan.max_iterations', 1, 50)
     status = ralplan['status']
     if status not in RALPLAN_STATUSES:
         raise ValueError(f'invalid ralplan.status: {status!r}')
@@ -1226,6 +1230,7 @@ def evaluate_pre_hg1_gate(
     models: dict[str, str] | None = None,
     expected_snapshot_sha256: str | None = None,
     prior_guards: dict[str, Any] | None = None,
+    spec_traceability: dict[str, Any] | None = None,
     max_ambiguity_permille: int | None = None,
     min_dimension_clarity_permille: int | None = None,
     min_reserve_permille: int | None = None,
@@ -1268,6 +1273,18 @@ def evaluate_pre_hg1_gate(
     # Round 2 P0 #1: unbound Hard Specs fail closed with PND-SPEC-COVERAGE.
     pending_checks.extend(spec_cov['pending_checks'])
     advisories.extend(spec_cov['advisories'])
+
+    # V-30: Optional source-spec / P0-item traceability manifest (governance/spec_traceability.json).
+    spec_trace = None
+    if spec_traceability is not None:
+        spec_trace = evaluate_spec_traceability(
+            spec_traceability,
+            contract=contract,
+            feasibility_report=fe_report,
+            plan=plan,
+        )
+        pending_checks.extend(spec_trace['pending_checks'])
+        advisories.extend(spec_trace['advisories'])
 
     if skipped:
         waivable_risks.append({
@@ -1335,6 +1352,7 @@ def evaluate_pre_hg1_gate(
         'interview_policy': iv['interview_policy'],
         'interview_policy_sha256': iv['interview_policy_sha256'],
         'spec_coverage': spec_cov,
+        **({'spec_traceability': spec_trace} if spec_trace is not None else {}),
         'interview': iv,
         'ralplan': rp,
         'hard_blockers': hard_blockers,

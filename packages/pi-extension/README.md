@@ -37,13 +37,37 @@ Pass `scriptPath` (chip-root relative) and `args` to the `workflow` tool. Wrappe
 
 | scriptPath | Registered Function | Example args | Start Conditions & Purpose |
 |---|---|---|---|
-| `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{"intent_path":"/tmp/pre-hg1/intent.json"}` | Mandatory `interview-check` → baseline `compile-graph` & `ralplan-evidence` → CLI-schema Planner/Challenger/Critic (1–5 iter) → `prism.ralplan/v1` & `ralplan-check` |
+| `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{"intent_path":"/tmp/pre-hg1/intent.json","step_sec":600,"max_iterations":10,"total_sec":6000}` | Mandatory `interview-check` (or explicit `skip_interview:true`) → baseline `compile-graph` & `ralplan-evidence` → optional scoped 1-finding-per-step repair & fail-closed relaxation diff guard → CLI-schema Planner/Challenger/Critic (1–50 steps) → `prism.ralplan/v1` & `ralplan-check` |
 | `workflows/phase0-skeleton.js` | `prismSkeletonGate` | `{"epoch":1}` | Post-init entry. Reviews L1 connectivity, floorplan, budget estimates, and Watchlist before G1 Freeze |
 | `workflows/refine-block.js` | `prismRefineBlock` | Mock: `{"node":"W_frontend","base":"<SHA>"}`<br>Chip: `{"node":"W_digital","base":"<HG1-frozen SHA>","repo_id":1}` | Re-verifies an unlocked Work; on Fail, runs bounded refinement (`work_design_patch` materialized via `oracle-work --patch -` in `chip` mode, or parallel Type A search in `mock`) and independent cross-vendor Reviewer audit (`work_audit`). Never auto-merges or moves `HEAD` |
 | `workflows/distill-epoch.js` | `prismDistillEpoch` | `{"epoch":1}` | Drafts knowledge deltas when at least one Work has valid full-corner measurements |
 | `workflows/tapeout-gate.js` | `prismTapeoutGate` | `{"epoch":1}` | Requires Frozen G1, all nodes Valid & unlocked, all Work L3 measured, budget Pass with no warnings; reviews HG2 after EDV |
 
 **New Mock chips stop at HG1 briefs and verification requests.** If HG1 audit is not Veto, `archive["HG1Submission.json"]` stores the submission and SHA-256. External CLI [verification request and Actions check](../../docs/phase0-ci.md) are separate steps. On `blocked`, inspect `report.facts.blockers` (no inference occurs). `pending_external_ci` indicates external CI is needed—not CI launch or approval. `vetoed` halts on audit; `mock_draft` is a knowledge draft. No Mock entry point executes `checkpoint()`, merges designs, ships, or transitions epochs.
+
+### Pre-HG1 Timeboxed Steps & Repair Options (`workflows/pre-hg1.js`)
+
+`prismPreHg1Ralplan` supports `1–50` bounded steps (`max_iterations`) with wall-time caps (`step_sec`, `total_sec`, `wrap_up_sec`, `stall_steps`), 1-finding-per-step scoped `governance/`/`verify/` repair patches (`edits` search/replace hunks or `files`), cached/fast intermediate checks (`cache_dir`, `fast_check_steps`), and fail-closed relaxation diff guards (`base_revision`, `approved_relaxations`, `allow_relaxation`). When `auto_repair_steps: true` (or `findings` is non-empty) and initial `ralplan-evidence` reports AI-fixable `MECHANICAL_BLOCKED`, the workflow enters the repair loop directly instead of short-circuiting. Any unapproved relaxation commit is quarantined under `refs/prism-rejected-relaxation/<sha>` and `HEAD` is reset to the previous commit.
+
+Example 10-step × 10-minute invocation:
+
+```json
+{
+  "intent_path": "/tmp/pre-hg1/intent.json",
+  "step_sec": 600,
+  "max_iterations": 10,
+  "total_sec": 6000,
+  "wrap_up_sec": 90,
+  "stall_steps": 3,
+  "auto_repair_steps": true,
+  "fast_check_steps": true,
+  "cache_dir": "/tmp/pre-hg1/cache",
+  "base_revision": "<40-hex-owner-baseline-sha>",
+  "findings": [
+    {"id": "P0-1", "order": 1, "file": "verify/run_work.py", "line_hint": "L420", "summary": "Add missing worst-case corner check"}
+  ]
+}
+```
 
 ### Independent Work Audit
 

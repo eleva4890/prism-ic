@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import type { JsonSchema, JsonValue, WorkflowFunctionContext } from 'pi-extensible-workflows/types';
 import { canonical, record } from './analysis.ts';
@@ -225,23 +226,145 @@ export async function runPreHg1Diff(
   baseRev: string,
   headRev: string,
 ): Promise<Record<string, JsonValue> | null> {
-  if (!baseRev || !headRev || baseRev === headRev) return null;
+  if (!baseRev || !headRev) {
+    throw new Error('pre-hg1-diff requires both base and head revisions');
+  }
+  if (baseRev === headRev) return null;
   const env: Record<string, string> = {
     ...cliEnvironment(),
     PRISM_DIFF_BASE: baseRev,
     PRISM_DIFF_HEAD: headRev,
   };
-  try {
-    const res = await ctx.shell(
-      '"$PRISM_CLI" pre-hg1-diff --root . --base "$PRISM_DIFF_BASE" --head "$PRISM_DIFF_HEAD" --json',
-      { timeoutMs: 60_000, env },
+  const res = await ctx.shell(
+    '"$PRISM_CLI" pre-hg1-diff --root . --base "$PRISM_DIFF_BASE" --head "$PRISM_DIFF_HEAD" --json',
+    { timeoutMs: 60_000, env },
+  );
+  if (res.exitCode !== 0) {
+    const detail = (res.stderr || res.stdout || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    throw new Error(
+      `pre-hg1-diff failed for ${baseRev.slice(0, 12)}..${headRev.slice(0, 12)} (exit ${res.exitCode})${detail ? `: ${detail}` : ''}`,
     );
-    if (res.exitCode !== 0) return null;
-    const parsed: unknown = JSON.parse(res.stdout);
-    if (record(parsed) && parsed.schema === 'prism.pre-hg1-diff/v1') return parsed;
-    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch (err) {
+    throw new Error(`pre-hg1-diff returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!record(parsed) || parsed.schema !== 'prism.pre-hg1-diff/v1') {
+    throw new Error('Malformed prism.pre-hg1-diff/v1 report');
+  }
+  return parsed;
+}
+
+export type ApprovedRelaxation = {
+  file: string;
+  target: string;
+  before?: string;
+  after?: string;
+  reason?: string;
+};
+
+export function filterUnapprovedRelaxations(
+  relaxations: readonly Record<string, JsonValue>[],
+  approved: readonly ApprovedRelaxation[],
+  allowAll: boolean,
+): { unapproved: Record<string, JsonValue>[]; matched: Record<string, JsonValue>[] } {
+  if (allowAll) {
+    return { unapproved: [], matched: [...relaxations] };
+  }
+  const unapproved: Record<string, JsonValue>[] = [];
+  const matched: Record<string, JsonValue>[] = [];
+  for (const r of relaxations) {
+    const rFile = String(r.file ?? '');
+    const rTarget = String(r.target ?? '');
+    const rBefore = String(r.before ?? '');
+    const rAfter = String(r.after ?? '');
+    const ok = approved.some(a =>
+      a.file === rFile &&
+      a.target === rTarget &&
+      (a.before === undefined || a.before === rBefore) &&
+      (a.after === undefined || a.after === rAfter),
+    );
+    if (ok) matched.push(r);
+    else unapproved.push(r);
+  }
+  return { unapproved, matched };
+}
+
+export async function quarantineAndResetCommit(
+  ctx: Context,
+  prevHead: string,
+  badHead: string,
+): Promise<{ revertedTo: string; quarantinedRef: string }> {
+  const shortBad = badHead.slice(0, 12);
+  const quarantinedRef = `refs/prism-rejected-relaxation/${shortBad}`;
+  await ctx.shell('git update-ref "$PRISM_QUAR_REF" "$PRISM_BAD_HEAD"', {
+    timeoutMs: 30_000,
+    env: { PRISM_QUAR_REF: quarantinedRef, PRISM_BAD_HEAD: badHead },
+  });
+  const resetRes = await ctx.shell('git reset --hard "$PRISM_PREV_HEAD"', {
+    timeoutMs: 30_000,
+    env: { PRISM_PREV_HEAD: prevHead },
+  });
+  if (resetRes.exitCode !== 0) {
+    throw new Error(`Failed to reset HEAD to ${prevHead.slice(0, 12)} after relaxation guard (exit ${resetRes.exitCode})`);
+  }
+  return { revertedTo: prevHead, quarantinedRef };
+}
+
+export function resolveOwnerBaseStateFile(cacheDir: string | null): string {
+  const repoAbs = resolve('.');
+  const repoHash = createHash('sha256').update(repoAbs).digest('hex').slice(0, 16);
+  if (cacheDir) {
+    return resolve(cacheDir, `pre-hg1-owner-base-${repoHash}.json`);
+  }
+  const prog = process.env.PRISM_PROGRESS_FILE;
+  if (prog && isAbsolute(prog)) {
+    return resolve(dirname(prog), `pre-hg1-owner-base-${repoHash}.json`);
+  }
+  return resolve('/tmp', `prism-pre-hg1-owner-base-${repoHash}.json`);
+}
+
+export async function readPersistedOwnerBase(
+  ctx: Context,
+  stateFile: string,
+  currentHead: string,
+): Promise<string | null> {
+  if (!existsSync(stateFile)) return null;
+  try {
+    const raw = readFileSync(stateFile, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!record(parsed) || parsed.schema !== 'prism.pre-hg1-owner-base/v1') return null;
+    const sha = typeof parsed.base_sha === 'string' ? parsed.base_sha : '';
+    if (!/^[a-f0-9]{40}$/.test(sha)) return null;
+    if (sha === currentHead) return sha;
+    // Verify sha is actually an ancestor of currentHead in this repo before using it
+    const anc = await ctx.shell('git merge-base --is-ancestor "$PRISM_BASE_SHA" "$PRISM_HEAD_SHA"', {
+      timeoutMs: 15_000,
+      env: { PRISM_BASE_SHA: sha, PRISM_HEAD_SHA: currentHead },
+    });
+    return anc.exitCode === 0 ? sha : null;
   } catch {
     return null;
+  }
+}
+
+export function writePersistedOwnerBase(stateFile: string, baseSha: string): void {
+  if (!/^[a-f0-9]{40}$/.test(baseSha)) return;
+  try {
+    mkdirSync(dirname(stateFile), { recursive: true });
+    writeFileSync(
+      stateFile,
+      canonical({
+        schema: 'prism.pre-hg1-owner-base/v1',
+        repo_root: resolve('.'),
+        base_sha: baseSha,
+      }),
+      'utf8',
+    );
+  } catch {
+    // Non-fatal if external temp dir is read-only in restricted tests
   }
 }
 
@@ -249,6 +372,8 @@ export type FindingItem = {
   id: string;
   summary: string;
   priority: number;
+  order?: number;
+  line_hint?: string;
   files: string[];
 };
 
@@ -271,10 +396,14 @@ export async function applyScopedPreHg1Patch(
   ctx: Context,
   files: unknown,
   commitMessage: string,
-): Promise<{ applied: string[]; committed: boolean; newHead: string | null }> {
+  edits?: unknown,
+): Promise<{ applied: string[]; editsApplied: number; committed: boolean; newHead: string | null }> {
   const arr = Array.isArray(files) ? files : [];
-  const applied: string[] = [];
+  const editArr = Array.isArray(edits) ? edits : [];
+  const appliedSet = new Set<string>();
+  let editsApplied = 0;
   const rootAbs = resolve('.');
+
   for (const item of arr) {
     if (!record(item) || typeof item.path !== 'string' || typeof item.content !== 'string') {
       throw new Error('Malformed file entry in pre_hg1_repo_patch');
@@ -286,10 +415,44 @@ export async function applyScopedPreHg1Patch(
     }
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, item.content, 'utf8');
-    applied.push(item.path);
+    appliedSet.add(item.path);
   }
+
+  for (const item of editArr) {
+    if (
+      !record(item) ||
+      typeof item.path !== 'string' ||
+      typeof item.target !== 'string' ||
+      typeof item.replacement !== 'string' ||
+      !item.target
+    ) {
+      throw new Error('Malformed edit hunk in pre_hg1_repo_patch');
+    }
+    validateScopedPreHg1Path(item.path);
+    const abs = resolve(rootAbs, item.path);
+    if (!abs.startsWith(rootAbs)) {
+      throw new Error(`Resolved edit path escaped chip root: ${item.path}`);
+    }
+    if (!existsSync(abs)) {
+      throw new Error(`Partial edit target file does not exist: ${item.path}`);
+    }
+    const existing = readFileSync(abs, 'utf8');
+    const firstIdx = existing.indexOf(item.target);
+    if (firstIdx < 0) {
+      throw new Error(`Partial edit target text not found in ${item.path}`);
+    }
+    if (existing.indexOf(item.target, firstIdx + 1) >= 0) {
+      throw new Error(`Partial edit target text is ambiguous (multiple matches) in ${item.path}`);
+    }
+    const updated = existing.slice(0, firstIdx) + item.replacement + existing.slice(firstIdx + item.target.length);
+    writeFileSync(abs, updated, 'utf8');
+    appliedSet.add(item.path);
+    editsApplied += 1;
+  }
+
+  const applied = [...appliedSet].sort();
   if (applied.length === 0) {
-    return { applied, committed: false, newHead: await resolveHeadCommitSha(ctx) };
+    return { applied, editsApplied, committed: false, newHead: await resolveHeadCommitSha(ctx) };
   }
   const addRes = await ctx.shell('git add -- governance verify', { timeoutMs: 30_000 });
   if (addRes.exitCode !== 0) {
@@ -306,9 +469,9 @@ export async function applyScopedPreHg1Patch(
     if (dirty.length > 0) {
       throw new Error(`git commit failed after pre_hg1_repair patch (exit ${cmRes.exitCode})`);
     }
-    return { applied, committed: false, newHead: await resolveHeadCommitSha(ctx) };
+    return { applied, editsApplied, committed: false, newHead: await resolveHeadCommitSha(ctx) };
   }
-  return { applied, committed: true, newHead: await resolveHeadCommitSha(ctx) };
+  return { applied, editsApplied, committed: true, newHead: await resolveHeadCommitSha(ctx) };
 }
 
 export async function runRalplanCheck(

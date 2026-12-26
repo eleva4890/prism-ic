@@ -122,6 +122,12 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
             allowed_gate_keys.add('pre_hg1_negative_only_reason')
         if 'fast_check_supported' in gate:
             allowed_gate_keys.add('fast_check_supported')
+        if 'require_area_estimate' in gate:
+            allowed_gate_keys.add('require_area_estimate')
+        if 'expected_fail_checks' in gate:
+            allowed_gate_keys.add('expected_fail_checks')
+        if 'reads_allocations_of' in gate:
+            allowed_gate_keys.add('reads_allocations_of')
         fields(gate, allowed_gate_keys, f'atomic_gates.{work_id}')
         ctrl_mode = gate.get('pre_hg1_control_mode', 'full')
         if ctrl_mode not in ('full', 'negative_only'):
@@ -141,6 +147,27 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
             text(gate['pre_hg1_negative_only_reason'], f'atomic_gates.{work_id}.pre_hg1_negative_only_reason')
         if 'fast_check_supported' in gate and type(gate['fast_check_supported']) is not bool:
             raise ValueError(f'atomic_gates.{work_id}.fast_check_supported must be bool')
+        if 'require_area_estimate' in gate and type(gate['require_area_estimate']) is not bool:
+            raise ValueError(f'atomic_gates.{work_id}.require_area_estimate must be bool')
+        if 'expected_fail_checks' in gate:
+            efc = gate['expected_fail_checks']
+            if isinstance(efc, list):
+                _unique_strings(efc, f'atomic_gates.{work_id}.expected_fail_checks')
+            elif isinstance(efc, dict):
+                for ek, ev in efc.items():
+                    text(ek, f'atomic_gates.{work_id}.expected_fail_checks')
+                    _unique_strings(ev, f'atomic_gates.{work_id}.expected_fail_checks.{ek}')
+            else:
+                raise ValueError(f'atomic_gates.{work_id}.expected_fail_checks must be list or dict')
+        if 'reads_allocations_of' in gate:
+            rao = _unique_strings(gate['reads_allocations_of'], f'atomic_gates.{work_id}.reads_allocations_of', allow_empty=True)
+            unknown_rao = rao - work_id_set
+            if unknown_rao:
+                raise ValueError(
+                    f'atomic_gates.{work_id}.reads_allocations_of references unknown Work(s): {sorted(unknown_rao)}'
+                )
+            if work_id in rao:
+                raise ValueError(f'atomic_gates.{work_id}.reads_allocations_of cannot reference itself')
         text(gate['recipe'], f'atomic_gates.{work_id}.recipe')
         text(gate['testbench'], f'atomic_gates.{work_id}.testbench')
         _unique_strings(gate['corners'], f'atomic_gates.{work_id}.corners')

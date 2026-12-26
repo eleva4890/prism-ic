@@ -128,8 +128,36 @@ pi --offline --list-models
 - **統一 Pre-HG1 入口（仕様が曖昧なら `prism-interview` は必須、`skip_interview: true` は明示的な人間判断、`prism-ralplan` は HG1 必須）**：
   1. 仕様に曖昧さがある場合は `prism-interview` でチップ外の `intent.json` を作成し、`prism interview-check --intent <path> --root . --json` で確認する（`intent_path` も `skip_interview: true` も未指定の場合は自動スキップせず `INTERVIEW_REQUIRED` で停止）。仕様に曖昧さが無いことを人間が確認した上で明示的に省略する場合のみ `governance/` の必須 6 項目（PDK・数値フロアプラン境界・数値 `must` 仕様・計算予算上限・PVT/検証条件・I/F・トレードオフ方針）を揃えてコミットし、`{"skip_interview":true}` を指定する。
   2. 初期の `governance/*` と `verify/*`（未実装 Work 用の対照フィクスチャ `verify/fixtures/<Work>/{good,bad}/` またはチェック別 `verify/fixtures/<Work>/checks/<check>/{good,bad}/` を含む）をコミットする。
-  3. Pi で `workflows/pre-hg1.js` を実行する（`intent.json` あり: `{"intent_path":"/abs/path/outside-chip/intent.json"}`、明示省略: `{"skip_interview":true}`）。`MECHANICAL_BLOCKED` で止まった場合は表示される `blocked_reasons`（および `/prism-dashboard` 最上部パネル）の指示どおりに `governance/` や `verify/` を修正・コミットして再実行する。
+  3. Pi で `workflows/pre-hg1.js` を実行する（`intent.json` あり: `{"intent_path":"/abs/path/outside-chip/intent.json"}`、明示省略: `{"skip_interview":true}`）。`MECHANICAL_BLOCKED` で止まった場合は表示される `blocked_reasons`（および `/prism-dashboard` 最上部パネル）の指示どおりに修正・コミットするか、`auto_repair_steps: true` / `findings` を指定してタイムボックス付き修正ステップ（1〜50 ステップ）を実行する。
   4. 合意完了（`READY_FOR_HG1_DOSSIER`）後、`prism hg1-dossier` で `hg1_manifest.json` とレビュー資料を生成し、**承認モード**（ローカル端末鍵 [trustful モード](trustful-hg1.ja.md) またはハードウェア [Strict（YubiKey）](yubikey-hg1.ja.md)）で **`ralplan.json` と `hg1_manifest.json` を束縛して** HG1 を署名・凍結する（インタビューを省略した場合は承認側にも `--skip-interview` の明示指定が必須となり、署名対象 subject に記録される）。
+
+### Pre-HG1 計画・タイムボックス設定（`governance/plan.json` と `workflows/pre-hg1.js`）
+
+`governance/plan.json` でタイムボックス・対照フィクスチャ・面積見積・割当依存を宣言できます：
+
+```json
+{
+  "ralplan": {"step_sec": 600, "max_steps": 10, "total_sec": 6000, "stall_steps": 3, "wrap_up_sec": 90},
+  "atomic_gates": {
+    "W_analog": {
+      "oracle_cmd": "verify/run_work.py",
+      "fast_check_supported": true,
+      "require_area_estimate": true,
+      "expected_fail_checks": {"gain": ["gain", "ugbw"]}
+    },
+    "W_top": {
+      "pre_hg1_control_mode": "negative_only",
+      "pre_hg1_negative_only_reason": "上流 W_analog のレイアウト確定前は正例を構成できないため",
+      "reads_allocations_of": ["W_analog"]
+    }
+  }
+}
+```
+
+- **途中ステップの高速化**：`workflows/pre-hg1.js` に `fast_check_steps: true` と `cache_dir`（または CLI に `--check-mode fast --cache-dir <dir>`）を渡すと、途中ステップのオラクルに `PRISM_CHECK_MODE=fast` が渡ります。合意直前にはキャッシュ無しの `full` 全件再検証が必ず走ります。
+- **負例フィクスチャの厳格化**：空 JSON `{}` や構文破壊による疑似 Fail は fail-closed 拒否されます。物理的に連動して複数チェックが落ちる場合は `verify/fixtures/<Work>/checks/<check>/expected-fail.json`（`{"expected_fail_checks": ["A", "B"]}`）または `atomic_gates.<Work>.expected_fail_checks` に宣言してください。
+- **原仕様トレーサビリティ（`governance/spec_traceability.json`）**：任意の `prism.spec-traceability/v1` に原仕様の P0 項目（`id`・`source_ref`・`parameter`・`bound_check` または `exclusion_rationale`）を列挙すると、未紐付け項目がある限り `PND-SPEC-TRACEABILITY` で HG1 凍結をブロックします。
+- **条件緩和の個別承認**：`base_revision`（実行間で自動記憶）に対し正当な緩和のみ許可する場合は、`allow_relaxation: true` ではなく項目単位の `approved_relaxations: [{"file": "...", "target": "...", "before": "...", "after": "..."}]` を指定してください。
 
 ## モデル変更・旧テンプレートからの移行
 

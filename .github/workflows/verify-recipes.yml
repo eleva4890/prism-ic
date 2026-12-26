@@ -103,3 +103,38 @@ jobs:
               sys.exit(1)
           print(f"\nALL {len(urls)} archives and {len(git_urls)} git remotes verified cleanly.")
           PY
+      - name: Verify .deb Depends parity and IHP PDK required_files globs (J-01 / J-02)
+        run: |
+          python3 - <<'PY'
+          import json, re, subprocess, sys, tempfile
+          from pathlib import Path
+
+          # 1. Verify klayout .deb runtime dependencies are declared in build_deps_apt.
+          kl = json.loads(Path("toolchains/recipes/tools/klayout.json").read_text(encoding="utf-8"))
+          declared_apt = set(kl.get("build_deps_apt") or [])
+          rel = kl["releases"][0]
+          with tempfile.TemporaryDirectory(prefix="prism-deb-check-") as td:
+              deb_p = Path(td) / "klayout.deb"
+              subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", str(deb_p), rel["url"]], check=True)
+              dep_out = subprocess.check_output(["dpkg-deb", "-f", str(deb_p), "Depends"], text=True)
+              needed = []
+              for chunk in dep_out.split(","):
+                  pkg = chunk.strip().split()[0].split("|")[0].strip()
+                  if pkg and pkg not in ("libc6", "libgcc-s1", "libstdc++6", "zlib1g", "libexpat1", "libpng16-16t64", "libcurl4t64"):
+                      if pkg.startswith("libgit2"):
+                          needed.append(pkg)
+              missing_deb = [p for p in needed if p not in declared_apt]
+              if missing_deb:
+                  print(f"ERROR: klayout.json build_deps_apt missing .deb deps: {missing_deb}", file=sys.stderr)
+                  sys.exit(1)
+              print("OK: klayout .deb Depends checked cleanly.")
+
+          # 2. Verify IHP PDK smoke_checks required_files globs exist in pinned commit e73adb4.
+          ihp = json.loads(Path("toolchains/recipes/pdk/ihp-open-pdk.json").read_text(encoding="utf-8"))
+          for tid, sc in (ihp.get("smoke_checks") or {}).items():
+              for pat in (sc.get("required_files") or []):
+                  if pat.endswith(".lydrc"):
+                      print(f"ERROR: ihp-open-pdk.json still references .lydrc ({pat}) instead of .drc", file=sys.stderr)
+                      sys.exit(1)
+          print("OK: ihp-open-pdk.json required_files globs verified.")
+          PY

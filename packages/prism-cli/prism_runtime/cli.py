@@ -419,6 +419,12 @@ def _ralplan_check(args):
     else:
         raise ValueError('ralplan-check requires --intent <intent.json> or explicit --skip-interview')
 
+    spec_traceability = (
+        parse_json(files['governance/spec_traceability.json'])
+        if 'governance/spec_traceability.json' in files
+        else None
+    )
+
     gate = evaluate_pre_hg1_gate(
         intent_spec=intent,
         ralplan=ralplan,
@@ -428,6 +434,7 @@ def _ralplan_check(args):
         models=models,
         expected_snapshot_sha256=snap_sha,
         prior_guards=prior_guards,
+        spec_traceability=spec_traceability,
         max_ambiguity_permille=args.max_ambiguity_permille,
         min_dimension_clarity_permille=args.min_dimension_clarity_permille,
         min_reserve_permille=args.min_reserve_permille,
@@ -536,6 +543,12 @@ def _spice_check(args):
         allowed_models=tuple(args.allow_model or ()),
         allowed_ideal_elements=tuple(args.allow_ideal or ()),
         allow_multiple_subckts=bool(args.allow_multiple_subckts),
+        max_ideal_cap_ff=args.max_ideal_cap_ff,
+        max_total_ideal_cap_ff=args.max_total_ideal_cap_ff,
+        max_ideal_count=args.max_ideal_count,
+        forbid_signal_ideal_cap=bool(args.forbid_signal_ideal_cap),
+        forbid_expr_params=bool(args.forbid_expr_params),
+        allowed_element_params=tuple(args.allow_param or ()),
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
@@ -1581,6 +1594,12 @@ def main(argv=None):
     sp_cmd.add_argument('--allow-model', action='append', help='exact allowed model/subckt name (repeatable)')
     sp_cmd.add_argument('--allow-ideal', action='append', help='allowed primitive element letter e.g. M, C (repeatable; X always allowed)')
     sp_cmd.add_argument('--allow-multiple-subckts', action='store_true', help='permit helper .subckt definitions in the same file')
+    sp_cmd.add_argument('--max-ideal-cap-ff', type=int, default=None, help='max single ideal capacitor value in fF (accounts for m= multiplier)')
+    sp_cmd.add_argument('--max-total-ideal-cap-ff', type=int, default=None, help='max total ideal capacitance across netlist in fF')
+    sp_cmd.add_argument('--max-ideal-count', type=int, default=None, help='max total count of ideal passive/source elements')
+    sp_cmd.add_argument('--forbid-signal-ideal-cap', action='store_true', help='reject ideal capacitors whose terminals are both signal nets')
+    sp_cmd.add_argument('--forbid-expr-params', action='store_true', help='reject braced {...} or quoted expression device parameters')
+    sp_cmd.add_argument('--allow-param', action='append', help='optional allowlist of device parameter names (repeatable)')
     sp_cmd.add_argument('--json', action='store_true')
     sp_cmd.set_defaults(handler=_spice_check)
     from prism_core.schemas import SCHEMA_NAMES

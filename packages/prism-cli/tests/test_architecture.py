@@ -19,7 +19,7 @@ class ArchitectureTests(unittest.TestCase):
                         self.assertIn(node.module, {'collections', 'dataclasses', 'math', 'typing'})
                     elif isinstance(node, ast.Import):
                         for alias in node.names:
-                            self.assertIn(alias.name, {'hashlib', 'json', 'heapq', 're'})
+                            self.assertIn(alias.name, {'ast', 'hashlib', 'json', 'heapq', 're'})
                     elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                         self.assertNotIn(node.func.id, {'open', 'exec', 'eval', '__import__'})
 

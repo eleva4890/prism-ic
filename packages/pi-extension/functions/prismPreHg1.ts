@@ -20,15 +20,20 @@ import {
   summarizePlannerForDashboard,
 } from './preHg1Dashboard.ts';
 import {
+  type ApprovedRelaxation,
   type Context,
   type FindingItem,
   applyScopedPreHg1Patch,
   archiveJson,
   checkCleanWorktree,
   fetchPrismSchema,
+  filterUnapprovedRelaxations,
+  quarantineAndResetCommit,
   readCommittedChipContext,
   readHeadFile,
+  readPersistedOwnerBase,
   resolveHeadCommitSha,
+  resolveOwnerBaseStateFile,
   resolvePlanTimeouts,
   runCompileGraph,
   runDeterministicEvidence,
@@ -37,6 +42,7 @@ import {
   runRalplanCheck,
   validateOptionalIntentPath,
   validateScopedPreHg1Path,
+  writePersistedOwnerBase,
 } from './preHg1Cli.ts';
 import { runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
 
@@ -59,6 +65,22 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       max_workers: { type: 'integer', minimum: 1, maximum: 8 },
       base_revision: { type: 'string', minLength: 1, maxLength: 120 },
       allow_relaxation: { type: 'boolean' },
+      approved_relaxations: {
+        type: 'array',
+        maxItems: 64,
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['file', 'target'],
+          properties: {
+            file: { type: 'string', minLength: 1, maxLength: 220 },
+            target: { type: 'string', minLength: 1, maxLength: 120 },
+            before: { type: 'string', maxLength: 240 },
+            after: { type: 'string', maxLength: 240 },
+            reason: { type: 'string', maxLength: 240 },
+          },
+        },
+      },
       auto_repair_steps: { type: 'boolean' },
       fast_check_steps: { type: 'boolean' },
       cache_dir: { type: 'string', minLength: 1, maxLength: 512 },
@@ -73,6 +95,9 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
             id: { type: 'string', minLength: 1, maxLength: 64 },
             summary: { type: 'string', minLength: 1, maxLength: 300 },
             priority: { type: 'integer', minimum: 0, maximum: 10 },
+            order: { type: 'integer', minimum: 0, maximum: 1000 },
+            file: { type: 'string', minLength: 1, maxLength: 220 },
+            line_hint: { type: 'string', minLength: 1, maxLength: 120 },
             files: { type: 'array', maxItems: 16, items: { type: 'string', minLength: 1, maxLength: 220 } },
           },
         },
@@ -103,18 +128,41 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
     const argWrapUpSec = typeof args.wrap_up_sec === 'number' ? args.wrap_up_sec : null;
     const baseRevision = typeof args.base_revision === 'string' && args.base_revision.trim() ? args.base_revision.trim() : null;
     const allowRelaxation = args.allow_relaxation === true;
+    const rawApprovedRel = Array.isArray(args.approved_relaxations) ? args.approved_relaxations : [];
+    const approvedRelaxations: ApprovedRelaxation[] = rawApprovedRel
+      .filter((r): r is Record<string, JsonValue> => record(r) && typeof r.file === 'string' && typeof r.target === 'string')
+      .map(r => ({
+        file: String(r.file).slice(0, 220),
+        target: String(r.target).slice(0, 120),
+        ...(typeof r.before === 'string' ? { before: r.before.slice(0, 240) } : {}),
+        ...(typeof r.after === 'string' ? { after: r.after.slice(0, 240) } : {}),
+        ...(typeof r.reason === 'string' ? { reason: r.reason.slice(0, 240) } : {}),
+      }));
     const fastCheckSteps = args.fast_check_steps === true;
     const cacheDir = typeof args.cache_dir === 'string' && args.cache_dir.trim() ? args.cache_dir.trim() : null;
     const rawFindings = Array.isArray(args.findings) ? args.findings : [];
     const initialFindings: FindingItem[] = rawFindings
       .filter((f): f is Record<string, JsonValue> => record(f) && typeof f.id === 'string' && typeof f.summary === 'string')
-      .map(f => ({
-        id: String(f.id).slice(0, 64),
-        summary: String(f.summary).slice(0, 300),
-        priority: typeof f.priority === 'number' && Number.isSafeInteger(f.priority) ? f.priority : 1,
-        files: Array.isArray(f.files) ? f.files.filter((x): x is string => typeof x === 'string').slice(0, 16) : [],
-      }))
-      .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+      .map(f => {
+        const fileList = Array.isArray(f.files) ? f.files.filter((x): x is string => typeof x === 'string').slice(0, 16) : [];
+        if (typeof f.file === 'string' && f.file.trim() && !fileList.includes(f.file.trim())) {
+          fileList.unshift(f.file.trim());
+        }
+        return {
+          id: String(f.id).slice(0, 64),
+          summary: String(f.summary).slice(0, 300),
+          priority: typeof f.priority === 'number' && Number.isSafeInteger(f.priority) ? f.priority : 1,
+          ...(typeof f.order === 'number' && Number.isSafeInteger(f.order) ? { order: f.order } : {}),
+          ...(typeof f.line_hint === 'string' && f.line_hint.trim() ? { line_hint: f.line_hint.trim().slice(0, 120) } : {}),
+          files: fileList.slice(0, 16),
+        };
+      })
+      .sort(
+        (a, b) =>
+          (a.order ?? 1_000_000) - (b.order ?? 1_000_000) ||
+          a.priority - b.priority ||
+          a.id.localeCompare(b.id),
+      );
     const autoRepairSteps = args.auto_repair_steps === true || initialFindings.length > 0;
 
     if (
@@ -150,6 +198,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
         argWrapUpSec,
         baseRevision,
         allowRelaxation,
+        approvedRelaxations,
         autoRepairSteps,
         fastCheckSteps,
         cacheDir,
@@ -176,6 +225,7 @@ async function runPreHg1Workflow(
     argWrapUpSec: number | null;
     baseRevision: string | null;
     allowRelaxation: boolean;
+    approvedRelaxations: ApprovedRelaxation[];
     autoRepairSteps: boolean;
     fastCheckSteps: boolean;
     cacheDir: string | null;
@@ -195,6 +245,7 @@ async function runPreHg1Workflow(
     argWrapUpSec,
     baseRevision,
     allowRelaxation,
+    approvedRelaxations,
     autoRepairSteps,
     fastCheckSteps,
     cacheDir,
@@ -713,57 +764,119 @@ async function runPreHg1Workflow(
     integrationLabel = `${compiledGraph.integration_node} · 統合`;
   }
 
-  // V-15 / V-21: If base_revision was supplied, mechanically diff governance/verify conditions right away.
-  if (baseRevision && commitSha && commitSha !== '0'.repeat(40)) {
-    lastConditionDiff = await runPreHg1Diff(ctx, baseRevision, commitSha);
+  // J-04 / J-05 / V-15 / V-21: Fail-closed condition diff against explicit base_revision OR persisted owner baseline.
+  const ownerBaseFile = resolveOwnerBaseStateFile(cacheDir);
+  const persistedBase =
+    !baseRevision && commitSha && commitSha !== '0'.repeat(40)
+      ? await readPersistedOwnerBase(ctx, ownerBaseFile, commitSha)
+      : null;
+  const effectiveBaseRev = baseRevision ?? persistedBase;
+
+  if (effectiveBaseRev && commitSha && commitSha !== '0'.repeat(40)) {
+    try {
+      lastConditionDiff = await runPreHg1Diff(ctx, effectiveBaseRev, commitSha);
+    } catch (diffErr) {
+      const diffMsg = diffErr instanceof Error ? diffErr.message : String(diffErr);
+      const blocked: BlockedReason[] = [{
+        code: 'DIFF_CHECK_FAILED',
+        target: `base_revision (${effectiveBaseRev.slice(0, 16)})`,
+        node: 'ralplan',
+        actual: diffMsg.slice(0, 160),
+        threshold: 'pre-hg1-diff が正常終了すること（fail-closed）',
+        next_action: '有効な base_revision コミット SHA と CLI 実行環境を確認して再実行してください',
+        owner: 'human',
+      }];
+      const summaryText = formatBlockedSummary('Pre-HG1 は条件差分検査（pre-hg1-diff）の実行失敗により安全停止しました（推論 0 回）', blocked);
+      emitLive({
+        role: 'Pre-HG1',
+        model: 'prism.pre-hg1-diff/v1',
+        action: 'Condition Diff Guard Error',
+        outcome: 'ERROR',
+        summary: summaryText,
+        node: 'ralplan',
+        ralplanState: 'stopped',
+        blocked,
+      });
+      return {
+        report: {
+          schema: 'prism.pre-hg1-ralplan/v1',
+          status: 'DIFF_CHECK_FAILED',
+          interview_skipped: interviewSkipped,
+          iterations_used: 0,
+          snapshot_sha256: '',
+          blueprint_sha256: '',
+          ralplan_sha256: '',
+          challenge_verdict: null,
+          critic_verdict: null,
+          freeze_allowed: false,
+          short_circuited_at: 'condition_diff_error',
+          blocked_reasons: blocked,
+          summary_text: summaryText,
+          can_promote: false,
+          can_approve_from_file: false,
+        },
+        archive,
+      };
+    }
+
     if (lastConditionDiff) {
       const dRef = await archiveJson(ctx, lastConditionDiff);
       if (dRef) archive['PreHg1ConditionDiff.json'] = { ...dRef };
-      if (lastConditionDiff.relaxation_detected === true && !allowRelaxation) {
+      if (lastConditionDiff.relaxation_detected === true) {
         const rels = Array.isArray(lastConditionDiff.relaxations) ? lastConditionDiff.relaxations.filter(record) : [];
-        const blocked: BlockedReason[] = rels.slice(0, 8).map(r => ({
-          code: 'CONDITION_RELAXED',
-          target: String(r.target ?? r.file ?? 'verify/').slice(0, 64),
-          node: 'ralplan',
-          actual: String(r.detail ?? 'condition relaxed').slice(0, 120),
-          threshold: '条件・上限の緩和にはオーナー承認が必要',
-          next_action: '緩和を元に戻すか、オーナー確認後に allow_relaxation: true で再実行してください',
-          owner: 'human' as const,
-        }));
-        const summaryText = formatBlockedSummary('Pre-HG1 は検査条件・上限の緩和差分を検出したため停止しました（推論 0 回）', blocked);
-        emitLive({
-          role: 'Pre-HG1',
-          model: 'prism.pre-hg1-diff/v1',
-          action: 'Condition Diff Relaxation Guard',
-          outcome: 'BLOCKED',
-          summary: summaryText,
-          node: 'ralplan',
-          ralplanState: 'stopped',
-          blocked,
-        });
-        return {
-          report: {
-            schema: 'prism.pre-hg1-ralplan/v1',
-            status: 'RELAXATION_APPROVAL_REQUIRED',
-            interview_skipped: interviewSkipped,
-            iterations_used: 0,
-            snapshot_sha256: '',
-            blueprint_sha256: '',
-            ralplan_sha256: '',
-            challenge_verdict: null,
-            critic_verdict: null,
-            freeze_allowed: false,
-            short_circuited_at: 'condition_diff_guard',
-            condition_diff: lastConditionDiff,
-            blocked_reasons: blocked,
-            summary_text: summaryText,
-            can_promote: false,
-            can_approve_from_file: false,
-          },
-          archive,
-        };
+        const { unapproved } = filterUnapprovedRelaxations(rels, approvedRelaxations, allowRelaxation);
+        if (unapproved.length > 0) {
+          const blocked: BlockedReason[] = unapproved.slice(0, 8).map(r => ({
+            code: 'CONDITION_RELAXED',
+            target: String(r.target ?? r.file ?? 'verify/').slice(0, 64),
+            node: 'ralplan',
+            actual: String(r.detail ?? 'condition relaxed').slice(0, 140),
+            threshold: '条件・上限の緩和にはオーナー個別承認が必要',
+            next_action: '緩和を元に戻すか、対象を approved_relaxations: [{file, target, before, after}] に明示して再実行してください',
+            owner: 'human' as const,
+          }));
+          const summaryText = formatBlockedSummary('Pre-HG1 は未承認の検査条件・上限緩和差分を検出したため停止しました（推論 0 回）', blocked);
+          emitLive({
+            role: 'Pre-HG1',
+            model: 'prism.pre-hg1-diff/v1',
+            action: 'Condition Diff Relaxation Guard',
+            outcome: 'BLOCKED',
+            summary: summaryText,
+            node: 'ralplan',
+            ralplanState: 'stopped',
+            blocked,
+          });
+          return {
+            report: {
+              schema: 'prism.pre-hg1-ralplan/v1',
+              status: 'RELAXATION_APPROVAL_REQUIRED',
+              interview_skipped: interviewSkipped,
+              iterations_used: 0,
+              snapshot_sha256: '',
+              blueprint_sha256: '',
+              ralplan_sha256: '',
+              challenge_verdict: null,
+              critic_verdict: null,
+              freeze_allowed: false,
+              short_circuited_at: 'condition_diff_guard',
+              base_revision_used: effectiveBaseRev,
+              condition_diff: lastConditionDiff,
+              unapproved_relaxations: unapproved,
+              blocked_reasons: blocked,
+              summary_text: summaryText,
+              can_promote: false,
+              can_approve_from_file: false,
+            },
+            archive,
+          };
+        }
       }
+      // Clean or explicitly approved against baseline -> advance persisted owner baseline
+      writePersistedOwnerBase(ownerBaseFile, commitSha);
     }
+  } else if (commitSha && commitSha !== '0'.repeat(40)) {
+    // First observed clean commit -> establish owner baseline externally
+    writePersistedOwnerBase(ownerBaseFile, commitSha);
   }
 
   const initialCheckMode: 'full' | 'fast' = fastCheckSteps && findingQueue.length > 0 ? 'fast' : 'full';
@@ -881,7 +994,6 @@ async function runPreHg1Workflow(
   }
 
   if (evidence.status === 'MECHANICAL_BLOCKED') {
-    setStage('evidence', { status: 'stopped', elapsed_s: evDurS, started_at_ms: undefined, detail: '機械検査で停止' });
     const blocked = evBlocked.length > 0 ? evBlocked : [{
       code: 'MECHANICAL_BLOCKED',
       target: 'Walking Skeleton',
@@ -891,72 +1003,114 @@ async function runPreHg1Workflow(
       next_action: 'governance/* または verify/*（fixtures 含む）を修正してコミットし、再実行してください',
       owner: 'ai' as const,
     }];
-    const summaryText = formatBlockedSummary('Pre-HG1 は機械検査で止まりました（推論 0 回）', blocked);
-    const wsEv = record(evidence.walking_skeleton_evidence) ? evidence.walking_skeleton_evidence : {};
-    const failedSet = new Set(Array.isArray(wsEv.failed_works) ? wsEv.failed_works.map(String) : []);
-    const workMap: Record<string, string> = {};
-    for (const w of workNodes) {
-      workMap[w] = failedSet.has(w) ? 'Fail' : 'DryRunPass';
+    const hasHumanOnlyBlocker = blocked.some(
+      b => b.owner === 'human' && (b.code === 'FEASIBILITY_INFEASIBLE' || b.code === 'RESERVE_BELOW_THRESHOLD' || b.code === 'BUDGET_OVERCOMMIT'),
+    );
+    // J-03: When auto_repair_steps / findings are provided and blockers are AI-fixable (not human budget/feasibility),
+    // enter the scoped repair step loop directly instead of short-circuiting at iterations_used=0!
+    const canEnterAutoRepair = autoRepairSteps && !hasHumanOnlyBlocker && (findingQueue.length > 0 || blocked.some(b => b.owner === 'ai'));
+    if (canEnterAutoRepair) {
+      if (findingQueue.length === 0) {
+        for (let bIdx = 0; bIdx < blocked.length; bIdx++) {
+          const b = blocked[bIdx];
+          if (b.owner !== 'ai') continue;
+          findingQueue.push({
+            id: `MECH-${bIdx + 1}-${b.code.slice(0, 24)}`,
+            summary: `${b.target}: ${b.actual} (${b.next_action})`.slice(0, 300),
+            priority: 0,
+            files: ['governance/plan.json', 'governance/contract.json', 'verify/run_work.py'],
+          });
+        }
+      }
+      setStage('evidence', { status: 'revised', elapsed_s: evDurS, started_at_ms: undefined, detail: '初期機械検査 FAIL → 修正ステップ開始' });
+      emitLive({
+        role: 'Oracle',
+        model: 'prism.ralplan-evidence/v1',
+        action: 'Initial Mechanical Check Failed · Entering Repair Steps',
+        outcome: 'REVISE',
+        summary: `初期機械検査で ${blocked.length} 件の不備を検出。${findingQueue.length} 件の修正ステップを開始します`,
+        node: 'skeleton',
+        startMs: evStartMs,
+        durationS: evDurS,
+        ralplanState: 'running',
+        skeleton: 'Fail',
+        hg1: 'plan_incomplete',
+        budget: evBudgetVerdict,
+        blocked,
+        preHg1: makePreHg1Summary({
+          ralplan_status: 'RUNNING',
+          skeleton_status: 'FAIL',
+        }),
+      });
+    } else {
+      setStage('evidence', { status: 'stopped', elapsed_s: evDurS, started_at_ms: undefined, detail: '機械検査で停止' });
+      const summaryText = formatBlockedSummary('Pre-HG1 は機械検査で止まりました（推論 0 回）', blocked);
+      const wsEv = record(evidence.walking_skeleton_evidence) ? evidence.walking_skeleton_evidence : {};
+      const failedSet = new Set(Array.isArray(wsEv.failed_works) ? wsEv.failed_works.map(String) : []);
+      const workMap: Record<string, string> = {};
+      for (const w of workNodes) {
+        workMap[w] = failedSet.has(w) ? 'Fail' : 'DryRunPass';
+      }
+      emitLive({
+        role: 'Oracle',
+        model: 'prism.ralplan-evidence/v1',
+        action: 'Mechanical Evidence Blocked',
+        outcome: 'BLOCKED',
+        summary: summaryText,
+        node: 'skeleton',
+        startMs: evStartMs,
+        durationS: evDurS,
+        skeleton: 'Fail',
+        hg1: 'plan_incomplete',
+        budget: evBudgetVerdict,
+        workMap,
+        blocked,
+        preHg1: makePreHg1Summary({
+          ralplan_status: 'MECHANICAL_BLOCKED',
+          skeleton_status: 'FAIL',
+        }),
+      });
+      return {
+        report: {
+          schema: 'prism.pre-hg1-ralplan/v1',
+          status: 'MECHANICAL_BLOCKED',
+          interview_skipped: interviewSkipped,
+          iterations_used: 0,
+          snapshot_sha256: snapshotSha,
+          blueprint_sha256: '',
+          ralplan_sha256: '',
+          challenge_verdict: null,
+          critic_verdict: null,
+          freeze_allowed: false,
+          short_circuited_at: 'walking_skeleton',
+          blocked_reasons: blocked,
+          summary_text: summaryText,
+          can_promote: false,
+          can_approve_from_file: false,
+        },
+        archive,
+      };
     }
+  } else {
+    setStage('evidence', { status: 'done', elapsed_s: evDurS, started_at_ms: undefined, detail: '機械検査 PASS' });
     emitLive({
       role: 'Oracle',
       model: 'prism.ralplan-evidence/v1',
-      action: 'Mechanical Evidence Blocked',
-      outcome: 'BLOCKED',
-      summary: summaryText,
+      action: 'Mechanical Evidence Ready',
+      outcome: 'PASS',
+      summary: 'Feasibility / Walking Skeleton / Write-Scope 保護確認 PASS。合意ループを開始します',
       node: 'skeleton',
       startMs: evStartMs,
       durationS: evDurS,
-      skeleton: 'Fail',
+      skeleton: 'DryRunPass',
       hg1: 'plan_incomplete',
       budget: evBudgetVerdict,
-      workMap,
-      blocked,
       preHg1: makePreHg1Summary({
-        ralplan_status: 'MECHANICAL_BLOCKED',
-        skeleton_status: 'FAIL',
+        ralplan_status: 'RUNNING',
+        skeleton_status: 'PASS',
       }),
     });
-    return {
-      report: {
-        schema: 'prism.pre-hg1-ralplan/v1',
-        status: 'MECHANICAL_BLOCKED',
-        interview_skipped: interviewSkipped,
-        iterations_used: 0,
-        snapshot_sha256: snapshotSha,
-        blueprint_sha256: '',
-        ralplan_sha256: '',
-        challenge_verdict: null,
-        critic_verdict: null,
-        freeze_allowed: false,
-        short_circuited_at: 'walking_skeleton',
-        blocked_reasons: blocked,
-        summary_text: summaryText,
-        can_promote: false,
-        can_approve_from_file: false,
-      },
-      archive,
-    };
   }
-
-  setStage('evidence', { status: 'done', elapsed_s: evDurS, started_at_ms: undefined, detail: '機械検査 PASS' });
-  emitLive({
-    role: 'Oracle',
-    model: 'prism.ralplan-evidence/v1',
-    action: 'Mechanical Evidence Ready',
-    outcome: 'PASS',
-    summary: 'Feasibility / Walking Skeleton / Write-Scope 保護確認 PASS。合意ループを開始します',
-    node: 'skeleton',
-    startMs: evStartMs,
-    durationS: evDurS,
-    skeleton: 'DryRunPass',
-    hg1: 'plan_incomplete',
-    budget: evBudgetVerdict,
-    preHg1: makePreHg1Summary({
-      ralplan_status: 'RUNNING',
-      skeleton_status: 'PASS',
-    }),
-  });
 
   // Export canonical chip-bound JSON Schemas directly from `prism schema --name ... --root .`.
   const plannerSchema = await fetchPrismSchema(ctx, 'planner_blueprint');
@@ -970,7 +1124,7 @@ async function runPreHg1Workflow(
       repairSchema = {
         type: 'object',
         additionalProperties: false,
-        required: ['finding_id', 'files', 'commit_message', 'handoff', 'rationale'],
+        required: ['finding_id', 'commit_message', 'handoff', 'rationale'],
         properties: {
           finding_id: { type: 'string', minLength: 1, maxLength: 64 },
           files: {
@@ -983,6 +1137,20 @@ async function runPreHg1Workflow(
               properties: {
                 path: { type: 'string', minLength: 1, maxLength: 220 },
                 content: { type: 'string', maxLength: 131072 },
+              },
+            },
+          },
+          edits: {
+            type: 'array',
+            maxItems: 32,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['path', 'target', 'replacement'],
+              properties: {
+                path: { type: 'string', minLength: 1, maxLength: 220 },
+                target: { type: 'string', minLength: 1, maxLength: 32768 },
+                replacement: { type: 'string', maxLength: 32768 },
               },
             },
           },
@@ -1125,14 +1293,21 @@ async function runPreHg1Workflow(
         allowTimeoutHandoff: true,
         task:
           `Fix ONLY finding ${currentFinding.id} strictly inside governance/ or verify/. ` +
+          'Prefer compact exact search/replace hunks via edits: [{path, target, replacement}] for existing files ' +
+          '(especially large verify/*.py files); use files: [{path, content}] only for new or small files. ' +
           'Never silently relax verification limits, worst-case corners, or stress constants. ' +
           'Return a canonical pre_hg1_repo_patch with concise handoff (done, remaining, next, completed).',
         data: {
           step: iteration,
           max_steps: maxIterations,
+          step_budget_sec: stepSec,
+          wrap_up_sec: wrapUpSec,
+          total_remaining_sec: Math.max(0, Math.round(totalSec - (repStartMs - runStartMs) / 1000)),
           finding: {
             id: currentFinding.id,
             summary: currentFinding.summary,
+            ...(currentFinding.line_hint ? { line_hint: currentFinding.line_hint } : {}),
+            ...(currentFinding.order !== undefined ? { order: currentFinding.order } : {}),
             files: currentFinding.files,
           },
           prior_handoff: lastHandoff,
@@ -1152,13 +1327,22 @@ async function runPreHg1Workflow(
       if (repairRes.timedOut) {
         timeoutHandoffs += 1;
         consecutiveTimeouts[currentFinding.id] = (consecutiveTimeouts[currentFinding.id] ?? 0) + 1;
+        const prevDone: string[] = record(lastHandoff) && Array.isArray(lastHandoff.done)
+          ? lastHandoff.done.filter((x): x is string => typeof x === 'string')
+          : [];
+        const errNotes = (repairRes.lastErrors ?? []).slice(0, 4).map(e => String(e).slice(0, 180));
         lastHandoff = {
           timed_out: true,
           finding_id: currentFinding.id,
           step: iteration,
-          done: [],
-          remaining: [currentFinding.summary],
-          next: `Continue remaining work for ${currentFinding.id} within ${stepSec}s timebox`,
+          elapsed_s: repDurS,
+          attempts_used: repairRes.attemptsUsed,
+          wrap_up_notified: repairRes.wrapUpNotified === true,
+          done: prevDone,
+          remaining: [currentFinding.summary, ...errNotes],
+          next:
+            `Continue ${currentFinding.id} within ${stepSec}s using compact edits[] search/replace hunks ` +
+            '(avoid rewriting large files wholesale)',
           completed: false,
         };
         emitLive({
@@ -1230,67 +1414,135 @@ async function runPreHg1Workflow(
         ctx,
         patchPayload.files,
         typeof patchPayload.commit_message === 'string' ? patchPayload.commit_message : `fix(pre-hg1): ${currentFinding.id}`,
+        patchPayload.edits,
       );
       if (applied.newHead) commitSha = applied.newHead;
       lastHandoff = record(patchPayload.handoff) ? patchPayload.handoff : null;
 
-      // V-15 / V-21: Mechanically inspect diff of governance/verify after every step commit.
+      // J-04 / J-05 / V-15 / V-21: Mechanically inspect diff of governance/verify after every step commit.
       if (applied.committed && prevHead && commitSha && prevHead !== commitSha) {
-        const stepDiff = await runPreHg1Diff(ctx, prevHead, commitSha);
+        let stepDiff: Record<string, JsonValue> | null = null;
+        try {
+          stepDiff = await runPreHg1Diff(ctx, prevHead, commitSha);
+        } catch (diffErr) {
+          const quar = await quarantineAndResetCommit(ctx, prevHead, commitSha);
+          commitSha = prevHead;
+          const diffMsg = diffErr instanceof Error ? diffErr.message : String(diffErr);
+          const blocked: BlockedReason[] = [{
+            code: 'DIFF_CHECK_FAILED',
+            target: `step ${iteration} (${currentFinding.id})`,
+            node: 'ralplan',
+            actual: diffMsg.slice(0, 160),
+            threshold: 'pre-hg1-diff が正常終了すること（fail-closed）',
+            next_action: `コミットは ${prevHead.slice(0, 12)} へ巻き戻し済みです（退避 ref: ${quar.quarantinedRef}）。環境確認後に再実行してください`,
+            owner: 'human',
+          }];
+          const summaryText = formatBlockedSummary(
+            `Step ${iteration}（${currentFinding.id}）後の条件差分検査に失敗したためコミットを巻き戻して停止しました`,
+            blocked,
+          );
+          emitLive({
+            role: 'Pre-HG1',
+            model: 'prism.pre-hg1-diff/v1',
+            action: `Step ${iteration} Diff Guard Error`,
+            outcome: 'ERROR',
+            summary: summaryText,
+            node: 'ralplan',
+            ralplanState: 'stopped',
+            blocked,
+          });
+          return {
+            report: {
+              schema: 'prism.pre-hg1-ralplan/v1',
+              status: 'DIFF_CHECK_FAILED',
+              interview_skipped: interviewSkipped,
+              iterations_used: iteration,
+              snapshot_sha256: snapshotSha,
+              blueprint_sha256: lastBlueprintSha,
+              ralplan_sha256: '',
+              min_reserve_permille: effectiveMinReserve,
+              challenge_verdict: lastChallengeVerdict,
+              critic_verdict: lastCriticVerdict,
+              timeout_handoffs: timeoutHandoffs,
+              reverted_to: quar.revertedTo,
+              quarantined_ref: quar.quarantinedRef,
+              handoff: lastHandoff,
+              blocked_reasons: blocked,
+              summary_text: summaryText,
+              freeze_allowed: false,
+              short_circuited_at: 'condition_diff_error',
+              can_promote: false,
+              can_approve_from_file: false,
+            },
+            archive,
+          };
+        }
+
         if (stepDiff) {
           lastConditionDiff = stepDiff;
           const dRef = await archiveJson(ctx, stepDiff);
           if (dRef) archive[`PreHg1ConditionDiff-step${iteration}.json`] = { ...dRef };
-          if (stepDiff.relaxation_detected === true && !allowRelaxation) {
+          if (stepDiff.relaxation_detected === true) {
             const rels = Array.isArray(stepDiff.relaxations) ? stepDiff.relaxations.filter(record) : [];
-            const blocked: BlockedReason[] = rels.slice(0, 8).map(r => ({
-              code: 'CONDITION_RELAXED',
-              target: String(r.target ?? r.file ?? 'verify/').slice(0, 64),
-              node: 'ralplan',
-              actual: String(r.detail ?? 'condition relaxed').slice(0, 120),
-              threshold: '条件・上限の緩和にはオーナー承認が必要',
-              next_action: '緩和を元に戻すか、オーナー確認後に allow_relaxation: true で再実行してください',
-              owner: 'human' as const,
-            }));
-            const summaryText = formatBlockedSummary(
-              `Step ${iteration}（${currentFinding.id}）で検査条件・上限の緩和差分を検出したため停止しました`,
-              blocked,
-            );
-            emitLive({
-              role: 'Pre-HG1',
-              model: 'prism.pre-hg1-diff/v1',
-              action: `Step ${iteration} Relaxation Guard`,
-              outcome: 'BLOCKED',
-              summary: summaryText,
-              node: 'ralplan',
-              ralplanState: 'stopped',
-              blocked,
-            });
-            return {
-              report: {
-                schema: 'prism.pre-hg1-ralplan/v1',
-                status: 'RELAXATION_APPROVAL_REQUIRED',
-                interview_skipped: interviewSkipped,
-                iterations_used: iteration,
-                snapshot_sha256: snapshotSha,
-                blueprint_sha256: lastBlueprintSha,
-                ralplan_sha256: '',
-                min_reserve_permille: effectiveMinReserve,
-                challenge_verdict: lastChallengeVerdict,
-                critic_verdict: lastCriticVerdict,
-                timeout_handoffs: timeoutHandoffs,
-                condition_diff: stepDiff,
-                handoff: lastHandoff,
-                blocked_reasons: blocked,
-                summary_text: summaryText,
-                freeze_allowed: false,
-                short_circuited_at: 'condition_diff_guard',
-                can_promote: false,
-                can_approve_from_file: false,
-              },
-              archive,
-            };
+            const { unapproved } = filterUnapprovedRelaxations(rels, approvedRelaxations, allowRelaxation);
+            if (unapproved.length > 0) {
+              // J-05: Never leave a rejected relaxation commit on HEAD; quarantine & reset to prevHead!
+              const quar = await quarantineAndResetCommit(ctx, prevHead, commitSha);
+              commitSha = prevHead;
+              const blocked: BlockedReason[] = unapproved.slice(0, 8).map(r => ({
+                code: 'CONDITION_RELAXED',
+                target: String(r.target ?? r.file ?? 'verify/').slice(0, 64),
+                node: 'ralplan',
+                actual: String(r.detail ?? 'condition relaxed').slice(0, 140),
+                threshold: '条件・上限の緩和にはオーナー個別承認が必要',
+                next_action: `HEAD は ${prevHead.slice(0, 12)} へ巻き戻し済み（退避: ${quar.quarantinedRef}）。許可する項目のみ approved_relaxations に明示してください`,
+                owner: 'human' as const,
+              }));
+              const summaryText = formatBlockedSummary(
+                `Step ${iteration}（${currentFinding.id}）で未承認の条件緩和を検出したため HEAD を巻き戻して停止しました`,
+                blocked,
+              );
+              emitLive({
+                role: 'Pre-HG1',
+                model: 'prism.pre-hg1-diff/v1',
+                action: `Step ${iteration} Relaxation Guard (Reverted)`,
+                outcome: 'BLOCKED',
+                summary: summaryText,
+                node: 'ralplan',
+                ralplanState: 'stopped',
+                blocked,
+              });
+              return {
+                report: {
+                  schema: 'prism.pre-hg1-ralplan/v1',
+                  status: 'RELAXATION_APPROVAL_REQUIRED',
+                  interview_skipped: interviewSkipped,
+                  iterations_used: iteration,
+                  snapshot_sha256: snapshotSha,
+                  blueprint_sha256: lastBlueprintSha,
+                  ralplan_sha256: '',
+                  min_reserve_permille: effectiveMinReserve,
+                  challenge_verdict: lastChallengeVerdict,
+                  critic_verdict: lastCriticVerdict,
+                  timeout_handoffs: timeoutHandoffs,
+                  reverted_to: quar.revertedTo,
+                  quarantined_ref: quar.quarantinedRef,
+                  condition_diff: stepDiff,
+                  unapproved_relaxations: unapproved,
+                  handoff: lastHandoff,
+                  blocked_reasons: blocked,
+                  summary_text: summaryText,
+                  freeze_allowed: false,
+                  short_circuited_at: 'condition_diff_guard',
+                  can_promote: false,
+                  can_approve_from_file: false,
+                },
+                archive,
+              };
+            }
           }
+          // Step commit passed diff guard -> advance persisted owner baseline
+          writePersistedOwnerBase(ownerBaseFile, commitSha);
         }
       }
 
@@ -1309,9 +1561,22 @@ async function runPreHg1Workflow(
       const stepWsEv = record(evidence.walking_skeleton_evidence) ? evidence.walking_skeleton_evidence : {};
       lastCacheHits = Array.isArray(stepWsEv.cache_hits) ? stepWsEv.cache_hits.map(String) : [];
       const hCompleted = record(patchPayload.handoff) && patchPayload.handoff.completed === true;
-      if (hCompleted && evidence.status === 'EVIDENCE_READY') {
+      if (hCompleted && (evidence.status === 'EVIDENCE_READY' || findingQueue.length > 1)) {
+        // Advance to next queued finding if current one declared completed; consensus still requires EVIDENCE_READY.
         findingQueue.shift();
         currentFindingLabel = findingQueue.length > 0 ? `${findingQueue[0].id}: ${findingQueue[0].summary.slice(0, 80)}` : '';
+      }
+      if (findingQueue.length === 0 && evidence.status === 'MECHANICAL_BLOCKED' && iteration < maxIterations) {
+        const remBlocked = extractBlockedReasons(evidence.blocked_reasons);
+        const aiBlocker = remBlocked.find(b => b.owner === 'ai');
+        if (aiBlocker) {
+          findingQueue.push({
+            id: `MECH-STEP${iteration}-${aiBlocker.code.slice(0, 20)}`,
+            summary: `${aiBlocker.target}: ${aiBlocker.actual}`.slice(0, 300),
+            priority: 0,
+            files: ['governance/plan.json', 'governance/contract.json', 'verify/run_work.py'],
+          });
+        }
       }
       emitLive({
         role: 'Planner',

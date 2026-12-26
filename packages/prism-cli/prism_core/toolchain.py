@@ -368,6 +368,14 @@ def validate_recipe(doc: Any) -> dict[str, Any]:
             )
             for sk, sv in raw_pins.items()
         }
+        raw_req_py = doc.get('required_tool_python_modules') or {}
+        _require(isinstance(raw_req_py, dict), 'pdk recipe required_tool_python_modules must be an object')
+        clean_req_py = {
+            _check_safe_token(tk, _ID_RE, 'pdk.required_tool_python_modules.key'): _check_safe_token(
+                tv, _PY_MOD_RE, 'pdk.required_tool_python_modules.val',
+            )
+            for tk, tv in raw_req_py.items()
+        }
         return {
             'schema': RECIPE_SCHEMA,
             'kind': 'pdk',
@@ -384,6 +392,7 @@ def validate_recipe(doc: Any) -> dict[str, Any]:
             'env_vars': dict(doc.get('env_vars') or {}),
             'spiceinit_lines': list(spiceinit),
             'magic_batch_prelude': magic_prelude,
+            'required_tool_python_modules': clean_req_py,
             'required_files': list(req_files),
             'smoke_checks': dict(doc.get('smoke_checks') or {}),
         }
@@ -529,6 +538,14 @@ def compile_toolchain_lock(
         'target_dir': pdk_target,
         'build_deps_apt': list(pdk_rec.get('build_deps_apt') or []),
     }
+    if pdk_rec.get('spiceinit_lines'):
+        lock_pdk['spiceinit_lines'] = list(pdk_rec['spiceinit_lines'])
+    if pdk_rec.get('id_vars'):
+        lock_pdk['id_vars'] = dict(pdk_rec['id_vars'])
+    if pdk_rec.get('smoke_checks'):
+        lock_pdk['smoke_checks'] = dict(pdk_rec['smoke_checks'])
+    if pdk_rec.get('required_tool_python_modules'):
+        lock_pdk['required_tool_python_modules'] = dict(pdk_rec['required_tool_python_modules'])
     if pdk_src.get('post_install_profile'):
         lock_pdk['post_install_profile'] = pdk_src['post_install_profile']
     if pdk_src.get('helper_archives'):

@@ -12,6 +12,8 @@ from typing import Any
 from .canonical import canonical, digest
 
 SPEC_COVERAGE_SCHEMA = 'prism.spec-coverage/v1'
+SPEC_TRACEABILITY_SCHEMA = 'prism.spec-traceability/v1'
+SPEC_TRACEABILITY_PATH = 'governance/spec_traceability.json'
 
 _STOP_WORDS = {
     'worst', 'corner', 'total', 'active', 'typical', 'max', 'min', 'nominal',
@@ -339,5 +341,139 @@ def evaluate_spec_coverage(
         'advisories': advisories,
     }
     out['coverage_sha256'] = digest(out)
+    canonical(out)
+    return out
+
+
+def evaluate_spec_traceability(
+    traceability: dict[str, Any],
+    *,
+    contract: dict[str, Any] | None = None,
+    feasibility_report: dict[str, Any] | None = None,
+    plan: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify source-spec / P0-item traceability manifest (`governance/spec_traceability.json`, V-30).
+
+    Every declared requirement item MUST map either to an executable check/contract/bound
+    (`bound_check`) OR to an explicit non-empty `exclusion_rationale`. Omitted or broken
+    bindings emit fail-closed `PND-SPEC-TRACEABILITY-<ID>` pending checks (`freeze_allowed=False`).
+    """
+    if not isinstance(traceability, dict) or traceability.get('schema') != SPEC_TRACEABILITY_SCHEMA:
+        raise ValueError(f'unsupported spec_traceability schema (expected {SPEC_TRACEABILITY_SCHEMA!r})')
+    items = traceability.get('items')
+    if not isinstance(items, list) or not items:
+        raise ValueError('spec_traceability.items must be a non-empty list')
+
+    bounds = list((feasibility_report or {}).get('analytical_bounds') or []) if isinstance(feasibility_report, dict) else []
+    bounds_by_id = {str(b.get('id') or ''): b for b in bounds if isinstance(b, dict) and b.get('id')}
+    atomic_gates = dict((plan or {}).get('atomic_gates') or {}) if isinstance(plan, dict) else {}
+
+    seen_ids: set[str] = set()
+    entries: list[dict[str, Any]] = []
+    pending_checks: list[dict[str, str]] = []
+    advisories: list[dict[str, str]] = []
+    unbound_ids: list[str] = []
+    bound_count = 0
+    excluded_count = 0
+
+    for idx, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f'spec_traceability.items[{idx}] must be an object')
+        iid = str(item.get('id') or '').strip()
+        src_ref = str(item.get('source_ref') or '').strip()
+        param = str(item.get('parameter') or '').strip()
+        bound_check = str(item.get('bound_check') or '').strip()
+        exclusion = str(item.get('exclusion_rationale') or '').strip()
+        if not iid or iid in seen_ids:
+            raise ValueError(f'spec_traceability.items[{idx}] requires unique non-empty id')
+        if not src_ref or not param:
+            raise ValueError(f'spec_traceability item {iid!r} requires non-empty source_ref and parameter')
+        seen_ids.add(iid)
+
+        status = 'unbound'
+        detail = ''
+        if bound_check:
+            resolved = False
+            if bound_check.startswith('contract:'):
+                cpath = bound_check[len('contract:'):]
+                ok, _ = _resolve_dotted_path(contract or {}, cpath)
+                resolved = ok
+                detail = f'resolved {bound_check}' if ok else f'contract path not found: {cpath}'
+            elif bound_check.startswith('feasibility:'):
+                fb_id = bound_check[len('feasibility:'):]
+                resolved = fb_id in bounds_by_id
+                detail = f'resolved {bound_check}' if resolved else f'feasibility bound not found: {fb_id}'
+            elif '.' in bound_check and bound_check.split('.', 1)[0].startswith('W_'):
+                wid, chk = bound_check.split('.', 1)
+                gate = atomic_gates.get(wid)
+                if isinstance(gate, dict) and chk in set(gate.get('required_checks') or []):
+                    resolved = True
+                    detail = f'resolved plan:{wid}.{chk}'
+                else:
+                    detail = f'check {chk!r} not in plan.atomic_gates[{wid!r}].required_checks'
+            elif bound_check in bounds_by_id:
+                resolved = True
+                detail = f'resolved feasibility:{bound_check}'
+            elif bound_check in atomic_gates:
+                resolved = True
+                detail = f'resolved plan:{bound_check}'
+            else:
+                detail = f'unresolvable bound_check reference: {bound_check!r}'
+
+            if resolved:
+                status = 'bound'
+                bound_count += 1
+            else:
+                unbound_ids.append(iid)
+                pending_checks.append({
+                    'code': f'PND-SPEC-TRACEABILITY-{iid}',
+                    'scope': src_ref[:48],
+                    'category': 'Broken Source-Spec Traceability (V-30)',
+                    'summary': f'PND-SPEC-TRACEABILITY: {iid} ({param} / {src_ref}) の bound_check={bound_check!r} が解決できません ({detail})。',
+                    'resolution': 'governance/plan.json / contract.json / verify/run_feasibility.py に実測チェックを接続するか、妥当な exclusion_rationale を明記してください。',
+                })
+        elif len(exclusion) >= 8:
+            status = 'excluded'
+            excluded_count += 1
+            detail = exclusion[:160]
+            advisories.append({
+                'code': f'ADV-SPEC-TRACEABILITY-EXCL-{iid}',
+                'scope': src_ref[:48],
+                'category': 'Explicitly Excluded Source Spec Item (V-30)',
+                'summary': f'{iid} ({param}): 検証除外理由「{exclusion[:160]}」',
+            })
+        else:
+            unbound_ids.append(iid)
+            detail = 'neither bound_check nor exclusion_rationale (>= 8 chars) provided'
+            pending_checks.append({
+                'code': f'PND-SPEC-TRACEABILITY-{iid}',
+                'scope': src_ref[:48],
+                'category': 'Unbound Source-Spec Item (V-30)',
+                'summary': f'PND-SPEC-TRACEABILITY: 原仕様項目 {iid} ({param} / {src_ref}) に bound_check も除外理由も未記載です。',
+                'resolution': f'{SPEC_TRACEABILITY_PATH} の {iid} に実行可能な bound_check（例: W_work.check）または明示的な exclusion_rationale を記録してください。',
+            })
+
+        entries.append({
+            'id': iid,
+            'source_ref': src_ref,
+            'parameter': param,
+            'bound_check': bound_check,
+            'exclusion_rationale': exclusion,
+            'status': status,
+            'detail': detail,
+        })
+
+    out: dict[str, Any] = {
+        'schema': SPEC_TRACEABILITY_SCHEMA,
+        'total_items': len(entries),
+        'bound_items': bound_count,
+        'excluded_items': excluded_count,
+        'unbound_item_ids': unbound_ids,
+        'all_accounted_for': len(unbound_ids) == 0,
+        'entries': entries,
+        'pending_checks': pending_checks,
+        'advisories': advisories,
+    }
+    out['traceability_sha256'] = digest(out)
     canonical(out)
     return out

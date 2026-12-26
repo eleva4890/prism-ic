@@ -1139,3 +1139,289 @@ test('r17: host-authoritative critic model prevents Gemini same_vendor_critic re
       rmSync(tmp, { recursive: true, force: true });
     }
   }));
+
+test('r22 J-03/J-04/J-05/J-07/V-26/V-28: initial MECHANICAL_BLOCKED repair entry, fail-closed diff error, quarantine+reset+itemized approval, partial edits', () =>
+  makeEnv(async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'prism-r22-ts-'));
+    const intentFile = join(tmp, 'intent.json');
+    const cacheDir = join(tmp, 'cache');
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'r22-chip' }));
+    try {
+      // 1. J-04: pre-hg1-diff non-zero exit (e.g. invalid base_revision) halts fail-closed as DIFF_CHECK_FAILED!
+      const { ctx: diffErrCtx } = makeCtx({ interviewReady: true });
+      const origDiffShell = diffErrCtx.shell;
+      diffErrCtx.shell = async (cmd, opts) => {
+        if (cmd.includes('pre-hg1-diff')) {
+          return { exitCode: 2, stdout: '', stderr: 'fatal: ambiguous argument nonexistent_sha' };
+        }
+        return origDiffShell(cmd, opts);
+      };
+      const diffErrRes = await prismPreHg1Ralplan.run(
+        { intent_path: intentFile, base_revision: 'nonexistent_sha', cache_dir: cacheDir },
+        diffErrCtx,
+      );
+      assert.equal(diffErrRes.report.status, 'DIFF_CHECK_FAILED');
+      assert.equal(diffErrRes.report.freeze_allowed, false);
+      assert.equal(diffErrRes.report.short_circuited_at, 'condition_diff_error');
+
+      // 2. J-05: itemized approved_relaxations allows ONLY matched item and blocks unmatched items!
+      const { ctx: itemCtx } = makeCtx({ interviewReady: true });
+      const origItemShell = itemCtx.shell;
+      itemCtx.shell = async (cmd, opts) => {
+        if (cmd.includes('pre-hg1-diff')) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              schema: 'prism.pre-hg1-diff/v1',
+              base_revision: 'a'.repeat(40),
+              head_revision: 'e'.repeat(40),
+              changed_files: ['verify/run_work.py'],
+              relaxation_detected: true,
+              relaxation_count: 2,
+              tightening_count: 0,
+              other_change_count: 0,
+              relaxations: [
+                { file: 'verify/run_work.py', kind: 'constant_relaxed', target: 'R_VDD_OHM', before: '5', after: '1', detail: 'R_VDD_OHM 5 -> 1' },
+                { file: 'verify/run_work.py', kind: 'constant_relaxed', target: 'LIMIT_MAX', before: '10', after: '50', detail: 'LIMIT_MAX 10 -> 50' },
+              ],
+              tightenings: [],
+              other_changes: [],
+              summary: '2 relaxation(s)',
+            }),
+            stderr: '',
+          };
+        }
+        return origItemShell(cmd, opts);
+      };
+      // Approving only R_VDD_OHM still blocks LIMIT_MAX!
+      const partialRes = await prismPreHg1Ralplan.run(
+        {
+          intent_path: intentFile,
+          base_revision: 'a'.repeat(40),
+          cache_dir: cacheDir,
+          approved_relaxations: [{ file: 'verify/run_work.py', target: 'R_VDD_OHM', before: '5', after: '1' }],
+        },
+        itemCtx,
+      );
+      assert.equal(partialRes.report.status, 'RELAXATION_APPROVAL_REQUIRED');
+      assert.equal(partialRes.report.unapproved_relaxations.length, 1);
+      assert.equal(partialRes.report.unapproved_relaxations[0].target, 'LIMIT_MAX');
+
+      // Approving BOTH items passes!
+      const bothRes = await prismPreHg1Ralplan.run(
+        {
+          intent_path: intentFile,
+          base_revision: 'a'.repeat(40),
+          cache_dir: cacheDir,
+          approved_relaxations: [
+            { file: 'verify/run_work.py', target: 'R_VDD_OHM', before: '5', after: '1' },
+            { file: 'verify/run_work.py', target: 'LIMIT_MAX', before: '10', after: '50' },
+          ],
+        },
+        itemCtx,
+      );
+      assert.equal(bothRes.report.status, 'READY_FOR_HG1_DOSSIER');
+
+      // 3. J-03 + J-05 quarantine/reset + J-07 partial edits + V-28 order/file/line_hint:
+      // Initial MECHANICAL_BLOCKED (AI-fixable) enters repair step loop directly when findings provided!
+      const repoDir = join(tmp, 'chip-j03');
+      mkdirSync(join(repoDir, 'verify'), { recursive: true });
+      writeFileSync(join(repoDir, 'verify/run_work.py'), 'LIMIT_MIN = 10\n');
+      const prevCwd = process.cwd();
+      process.chdir(repoDir);
+      try {
+        let evCallCount = 0;
+        let headSha = '1'.repeat(40);
+        const sawOrderSeq = [];
+        let sawLineHint = '';
+        let sawStepBudgetSec = 0;
+        const gitOps = [];
+
+        const { ctx: j03Ctx } = makeCtx({ interviewReady: true });
+        const origJ03Shell = j03Ctx.shell;
+        j03Ctx.shell = async (cmd, opts) => {
+          if (cmd.includes('git rev-parse HEAD')) {
+            return { exitCode: 0, stdout: `${headSha}\n`, stderr: '' };
+          }
+          if (cmd.includes('git add -- governance verify')) {
+            gitOps.push('add');
+            return { exitCode: 0, stdout: '', stderr: '' };
+          }
+          if (cmd.includes('git commit -m')) {
+            gitOps.push('commit');
+            headSha = headSha === '1'.repeat(40) ? '2'.repeat(40) : '5'.repeat(40);
+            return { exitCode: 0, stdout: '', stderr: '' };
+          }
+          if (cmd.includes('git update-ref') || cmd.includes('git reset --hard')) {
+            gitOps.push(cmd.includes('reset') ? `reset:${opts?.env?.PRISM_PREV_HEAD}` : `quar:${opts?.env?.PRISM_QUAR_REF}`);
+            if (cmd.includes('reset')) headSha = opts?.env?.PRISM_PREV_HEAD ?? headSha;
+            return { exitCode: 0, stdout: '', stderr: '' };
+          }
+          if (cmd.includes('pre-hg1-diff')) {
+            // Simulate clean non-relaxing edit
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                schema: 'prism.pre-hg1-diff/v1',
+                base_revision: '1'.repeat(40),
+                head_revision: headSha,
+                changed_files: ['verify/run_work.py'],
+                relaxation_detected: false,
+                relaxation_count: 0,
+                tightening_count: 1,
+                other_change_count: 0,
+                relaxations: [],
+                tightenings: [{ file: 'verify/run_work.py', kind: 'constant_tightened', target: 'LIMIT_MIN', before: '10', after: '20', detail: 'tightened' }],
+                other_changes: [],
+                summary: '0 relaxation(s)',
+              }),
+              stderr: '',
+            };
+          }
+          if (cmd.includes('ralplan-evidence')) {
+            evCallCount += 1;
+            const okNow = evCallCount >= 2;
+            return {
+              exitCode: okNow ? 0 : 1,
+              stdout: JSON.stringify({
+                schema: 'prism.ralplan-evidence/v1',
+                status: okNow ? 'EVIDENCE_READY' : 'MECHANICAL_BLOCKED',
+                snapshot_sha256: SNAP,
+                commit_sha: headSha,
+                min_reserve_permille: 150,
+                feasibility_evidence: { snapshot_sha256: SNAP, report_sha256: 'c'.repeat(64), report: {} },
+                walking_skeleton_evidence: { snapshot_sha256: SNAP, l1_passed: okNow, dag_dry_run_passed: okNow },
+                blocked_reasons: okNow
+                  ? []
+                  : [{ code: 'ORACLE_CONTROLS_FAILED', target: 'W_ana', node: 'skeleton', actual: 'bad fixture failed', threshold: 'PASS', next_action: 'fix verify/run_work.py', owner: 'ai' }],
+              }),
+              stderr: '',
+            };
+          }
+          return origJ03Shell(cmd, opts);
+        };
+        const origJ03Agent = j03Ctx.agent;
+        j03Ctx.agent = async (prompt, opts) => {
+          if (opts.prismMode === 'pre_hg1_repair') {
+            const parsed = JSON.parse(prompt.split('\n').at(-1));
+            sawOrderSeq.push(parsed.finding.id);
+            if (parsed.finding.id === 'FIRST') {
+              sawLineHint = parsed.finding.line_hint;
+              sawStepBudgetSec = parsed.step_budget_sec;
+              return {
+                finding_id: 'FIRST',
+                edits: [{ path: 'verify/run_work.py', target: 'LIMIT_MIN = 10', replacement: 'LIMIT_MIN = 20' }],
+                commit_message: 'fix(pre-hg1): tighten LIMIT_MIN via partial edit (1)',
+                handoff: { done: ['tightened LIMIT_MIN to 20'], remaining: [], next: 'next finding', completed: true },
+                rationale: 'J-07 compact search/replace step 1',
+              };
+            }
+            return {
+              finding_id: parsed.finding.id,
+              edits: [{ path: 'verify/run_work.py', target: 'LIMIT_MIN = 20', replacement: 'LIMIT_MIN = 30' }],
+              commit_message: 'fix(pre-hg1): tighten LIMIT_MIN via partial edit (2)',
+              handoff: { done: ['tightened LIMIT_MIN to 30'], remaining: [], next: 'done', completed: true },
+              rationale: 'J-07 compact search/replace step 2',
+            };
+          }
+          return origJ03Agent(prompt, opts);
+        };
+
+        const j03Res = await prismPreHg1Ralplan.run(
+          {
+            intent_path: intentFile,
+            max_iterations: 4,
+            step_sec: 300,
+            cache_dir: join(tmp, 'cache-j03'),
+            findings: [
+              { id: 'SECOND', order: 2, summary: 'Later finding', file: 'verify/run_work.py' },
+              { id: 'FIRST', order: 1, summary: 'First finding', file: 'verify/run_work.py', line_hint: 'L1' },
+            ],
+          },
+          j03Ctx,
+        );
+        // Both findings executed in exact V-28 order via partial edits, then reached READY_FOR_HG1_DOSSIER!
+        assert.deepEqual(sawOrderSeq, ['FIRST', 'SECOND'], 'V-28 order field must sort FIRST ahead of SECOND');
+        assert.equal(sawLineHint, 'L1');
+        assert.equal(sawStepBudgetSec, 300);
+        assert.equal(readFileSync(join(repoDir, 'verify/run_work.py'), 'utf8'), 'LIMIT_MIN = 30\n');
+        assert.ok(gitOps.includes('commit'));
+        assert.ok(evCallCount >= 3);
+        assert.equal(j03Res.report.status, 'READY_FOR_HG1_DOSSIER');
+
+        // 4. J-05 step relaxation -> quarantines bad commit & resets HEAD back to prevHead!
+        const gitOpsRel = [];
+        headSha = '3'.repeat(40);
+        writeFileSync(join(repoDir, 'verify/run_work.py'), 'LIMIT_MIN = 20\n');
+        const origRelStepShell = j03Ctx.shell;
+        j03Ctx.shell = async (cmd, opts) => {
+          if (cmd.includes('git rev-parse HEAD')) return { exitCode: 0, stdout: `${headSha}\n`, stderr: '' };
+          if (cmd.includes('git commit -m')) {
+            headSha = '4'.repeat(40);
+            return { exitCode: 0, stdout: '', stderr: '' };
+          }
+          if (cmd.includes('git update-ref')) {
+            gitOpsRel.push(`quar:${opts?.env?.PRISM_QUAR_REF}`);
+            return { exitCode: 0, stdout: '', stderr: '' };
+          }
+          if (cmd.includes('git reset --hard')) {
+            gitOpsRel.push(`reset:${opts?.env?.PRISM_PREV_HEAD}`);
+            headSha = opts?.env?.PRISM_PREV_HEAD ?? headSha;
+            return { exitCode: 0, stdout: '', stderr: '' };
+          }
+          if (cmd.includes('pre-hg1-diff')) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                schema: 'prism.pre-hg1-diff/v1',
+                base_revision: '3'.repeat(40),
+                head_revision: '4'.repeat(40),
+                changed_files: ['verify/run_work.py'],
+                relaxation_detected: true,
+                relaxation_count: 1,
+                tightening_count: 0,
+                other_change_count: 0,
+                relaxations: [{ file: 'verify/run_work.py', kind: 'constant_relaxed', target: 'LIMIT_MIN', before: '20', after: '5', detail: 'relaxed' }],
+                tightenings: [],
+                other_changes: [],
+                summary: '1 relaxation(s)',
+              }),
+              stderr: '',
+            };
+          }
+          return origRelStepShell(cmd, opts);
+        };
+        j03Ctx.agent = async (prompt, opts) => {
+          if (opts.prismMode === 'pre_hg1_repair') {
+            return {
+              finding_id: 'BAD-REL',
+              edits: [{ path: 'verify/run_work.py', target: 'LIMIT_MIN = 20', replacement: 'LIMIT_MIN = 5' }],
+              commit_message: 'bad relaxation attempt',
+              handoff: { done: ['relaxed'], remaining: [], next: 'done', completed: true },
+              rationale: 'attempting relaxation',
+            };
+          }
+          return origJ03Agent(prompt, opts);
+        };
+        const quarRes = await prismPreHg1Ralplan.run(
+          {
+            intent_path: intentFile,
+            max_iterations: 3,
+            cache_dir: join(tmp, 'cache-quar'),
+            findings: [{ id: 'BAD-REL', summary: 'test quarantine', file: 'verify/run_work.py' }],
+          },
+          j03Ctx,
+        );
+        assert.equal(quarRes.report.status, 'RELAXATION_APPROVAL_REQUIRED');
+        assert.equal(quarRes.report.reverted_to, '3'.repeat(40));
+        assert.match(String(quarRes.report.quarantined_ref), /^refs\/prism-rejected-relaxation\//);
+        assert.equal(headSha, '3'.repeat(40), 'HEAD must be reset to prevHead');
+        assert.ok(gitOpsRel.some(op => op.startsWith('quar:')));
+        assert.ok(gitOpsRel.includes(`reset:${'3'.repeat(40)}`));
+      } finally {
+        process.chdir(prevCwd);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }));

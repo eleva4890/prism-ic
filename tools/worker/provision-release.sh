@@ -98,6 +98,8 @@ if [[ ! -d "${SRC}/.git" ]]; then
   rm -rf "$SRC"
   git clone --no-checkout "$REPO_URL" "$SRC"
 else
+  # J-09: Reclaim root ownership before running git on re-provision so Git safe.directory never fails (exit 128).
+  chown -R root:root "$SRC"
   git -C "$SRC" remote set-url origin "$REPO_URL"
   git -C "$SRC" fetch --prune origin
 fi

@@ -37,13 +37,37 @@ Undine HG1 の Architect と Reviewer は各 600 秒、測定と回答照合の 
 
 | scriptPath | 登録関数 | args 例 | 開始条件と目的 |
 |---|---|---|---|
-| `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{"intent_path":"/tmp/pre-hg1/intent.json"}` | 必須 `interview-check` → 決定論的 `compile-graph`・`ralplan-evidence` → 本体スキーマ検証付き Planner/Challenger/Critic（1〜5 反復）→ `prism.ralplan/v1` と `ralplan-check` |
+| `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{"intent_path":"/tmp/pre-hg1/intent.json","step_sec":600,"max_iterations":10,"total_sec":6000}` | 必須 `interview-check`（または明示 `skip_interview:true`）→ 決定論的 `compile-graph`・`ralplan-evidence` → 1 指摘 1 ステップの有界修正・条件緩和差分ガード（fail-closed）→ 本体スキーマ検証付き Planner/Challenger/Critic（1〜50 ステップ）→ `prism.ralplan/v1` と `ralplan-check` |
 | `workflows/phase0-skeleton.js` | `prismSkeletonGate` | `{"epoch":1}` | 初回コミット後の入口。G1 凍結前に L1 疎通・配置・見積収支・Watchlist を審査 |
 | `workflows/refine-block.js` | `prismRefineBlock` | Mock: `{"node":"W_frontend","base":"<SHA>"}`<br>Chip: `{"node":"W_digital","base":"<HG1凍結SHA>","repo_id":1}` | 解放済み Work の再検証。Fail のときだけ有界改良（`chip` では `work_design_patch` を `oracle-work --patch -` で隔離コミット評価、`mock` では並列 Type A 探索）と別ベンダー Reviewer 監査（`work_audit`）を実行。自動マージや `HEAD` 移動は行わない |
 | `workflows/distill-epoch.js` | `prismDistillEpoch` | `{"epoch":1}` | 有効な全条件測定が 1 Work 以上あれば知見の草案を作成 |
 | `workflows/tapeout-gate.js` | `prismTapeoutGate` | `{"epoch":1}` | G1 凍結、全ノード Valid・解放済み、全 Work の L3 測定、収支 Pass・警告なし。EDV 後に HG2 を審査 |
 
 **新規 Mock チップは HG1 資料と検査依頼まで。** HG1 の監査が Veto でなければ `archive["HG1Submission.json"]` に提出物と SHA-256 を保存する。外部 CLI の [機械検証依頼・Actions 照合](../../docs/phase0-ci.ja.md) は別操作。 `blocked` は `report.facts.blockers` を確認する。推論は行われない。`pending_external_ci` は外部検証が必要という表示で、CI 起動や承認ではない。`vetoed` は監査による差し止め、`mock_draft` は知見草案。Mock のどの入口も `checkpoint()`、設計反映、出荷、世代遷移を実行しない。
+
+### Pre-HG1 タイムボックス・自動修正オプション（`workflows/pre-hg1.js`）
+
+`prismPreHg1Ralplan` は `1〜50` ステップ（`max_iterations`）・時間上限（`step_sec` / `total_sec` / `wrap_up_sec` / `stall_steps`）・1 指摘 1 コミットの `governance/`・`verify/` 修正（部分置換 `edits` または `files`）・途中ステップ高速化（`cache_dir` / `fast_check_steps`）・条件緩和差分ガード（`base_revision` / `approved_relaxations` / `allow_relaxation`）に対応する。`auto_repair_steps: true`（または `findings` 指定時）に初期の `ralplan-evidence` が AI 修正可能な `MECHANICAL_BLOCKED` なら、そのまま修正ループへ入る。未承認の緩和コミットは `refs/prism-rejected-relaxation/<sha>` へ退避した上で `HEAD` を直前コミットへ巻き戻して停止する。
+
+10 ステップ × 10 分の実行例：
+
+```json
+{
+  "intent_path": "/tmp/pre-hg1/intent.json",
+  "step_sec": 600,
+  "max_iterations": 10,
+  "total_sec": 6000,
+  "wrap_up_sec": 90,
+  "stall_steps": 3,
+  "auto_repair_steps": true,
+  "fast_check_steps": true,
+  "cache_dir": "/tmp/pre-hg1/cache",
+  "base_revision": "<40桁のオーナー基準コミットSHA>",
+  "findings": [
+    {"id": "P0-1", "order": 1, "file": "verify/run_work.py", "line_hint": "L420", "summary": "最悪コーナー判定の抜けを修正"}
+  ]
+}
+```
 
 ### Work の独立監査
 

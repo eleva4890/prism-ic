@@ -840,16 +840,31 @@ def check_toolchain(
     pdk_res = _probe_pdk(pdk_decl, pdk_rec, pdk_base=p_base, run_smoke=run_smoke)
     pdk_root_path = Path(pdk_res['path']) if pdk_res['path'] else None
 
+    pdk_req_py_mods = dict(pdk_rec.get('required_tool_python_modules') or {})
     tool_results: list[dict[str, Any]] = []
     for t_entry in decl['tools']:
         t_rec = recipes.get(f'tool:{t_entry["id"]}')
         if t_rec is None:
             raise ValueError(f'unknown tool recipe: {t_entry["id"]}')
-        tool_results.append(_probe_tool(
-            t_entry, t_rec,
+        eff_entry = dict(t_entry)
+        pdk_needs_pymod = t_entry['id'] in pdk_req_py_mods and not bool(t_entry.get('python_module'))
+        if pdk_needs_pymod and run_smoke:
+            eff_entry['python_module'] = True
+        t_res = _probe_tool(
+            eff_entry, t_rec,
             tools_base=t_base, search_path=search_path,
             pdk_root=pdk_root_path, pdk_id=pdk_decl['id'], pdk_recipe=pdk_rec, run_smoke=run_smoke,
-        ))
+        )
+        if pdk_needs_pymod:
+            req_mod_name = pdk_req_py_mods[t_entry['id']]
+            t_res['pdk_required_python_module'] = req_mod_name
+            if not t_res['python_module_ok']:
+                t_res['detail'] = (
+                    f'{t_res["detail"]} '
+                    f'[J-10: PDK {pdk_decl["recipe"]} の DRC/LVS は {req_mod_name} を必要とします — '
+                    f'governance/toolchain.json の {t_entry["id"]} に "python_module": true を明記してください]'
+                )
+        tool_results.append(t_res)
 
     optional_results: list[dict[str, Any]] = []
     for o_entry in decl['optional']:

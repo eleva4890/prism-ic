@@ -189,6 +189,12 @@ def _v1_subject(
             'HG1 approval requires --intent <intent.json> or explicit human --skip-interview acknowledgment'
         )
 
+    spec_traceability = (
+        parse_json(files['governance/spec_traceability.json'])
+        if 'governance/spec_traceability.json' in files
+        else None
+    )
+
     gate = evaluate_pre_hg1_gate(
         intent_spec=intent_spec,
         ralplan=ralplan,
@@ -197,6 +203,7 @@ def _v1_subject(
         contract=contract,
         models=models,
         expected_snapshot_sha256=snap_sha,
+        spec_traceability=spec_traceability,
         interview_skipped=eff_skip,
     )
     if gate['freeze_allowed'] is not True:

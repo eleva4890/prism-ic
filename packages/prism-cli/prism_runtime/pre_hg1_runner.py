@@ -479,10 +479,57 @@ def probe_work_oracle_controls(
 
     tc_env = resolve_oracle_toolchain_env(files)
 
+    # V-24 / V-29: Load optional `expected-fail.json` declarations and reject trivial/empty `{}` bad fixtures!
+    def _is_trivial_empty_fixture(ov: dict[str, bytes]) -> str | None:
+        if not ov:
+            return 'empty fixture overlay'
+        for rel_p, raw_b in sorted(ov.items()):
+            stripped = raw_b.strip()
+            if not stripped:
+                return f'0-byte empty file in bad fixture ({rel_p})'
+            if rel_p.endswith('.json'):
+                try:
+                    parsed = json.loads(stripped.decode('utf-8'))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return f'malformed JSON in bad fixture ({rel_p})'
+                if parsed == {} or parsed == []:
+                    return f'trivial empty JSON ({{}}/[]) in bad fixture ({rel_p}); must represent a realistic fault'
+        return None
+
+    def _load_expected_fail_spec(wid: str, check_id: str | None) -> tuple[set[str] | None, bool]:
+        """Return (expected_fail_checks_or_None, allow_additional_failures) from expected-fail.json or plan.json (V-29)."""
+        cand_paths = (
+            [f'{FIXTURES_PREFIX}{wid}/checks/{check_id}/expected-fail.json']
+            if check_id is not None
+            else [f'{FIXTURES_PREFIX}{wid}/expected-fail.json']
+        )
+        for cp in cand_paths:
+            if cp in files:
+                try:
+                    ef_doc = parse_json(files[cp])
+                except ValueError as exc:
+                    raise ValueError(f'invalid {cp}: {exc}') from exc
+                if not isinstance(ef_doc, dict):
+                    raise ValueError(f'{cp} must be a JSON object')
+                raw_chks = ef_doc.get('expected_fail_checks')
+                chks_set = {str(x) for x in raw_chks} if isinstance(raw_chks, list) else None
+                allow_extra = bool(ef_doc.get('allow_additional_failures', False))
+                return chks_set, allow_extra
+        gate_ef = (plan['atomic_gates'][wid].get('expected_fail_checks') if isinstance(plan['atomic_gates'].get(wid), dict) else None)
+        if isinstance(gate_ef, dict) and check_id is not None and isinstance(gate_ef.get(check_id), list):
+            return {str(x) for x in gate_ef[check_id]}, False
+        if isinstance(gate_ef, list) and check_id is None:
+            return {str(x) for x in gate_ef}, False
+        return None, False
+
     def _run_one(
         job: tuple[str, str | None, str, str, dict[str, bytes], dict[str, bytes], str],
-    ) -> tuple[str, str | None, str, str, bool, str]:
+    ) -> tuple[str, str | None, str, str, bool, str, list[str]]:
         wid, check_id, variant, oracle_cmd, up_good, own_ov, expected_res = job
+        if variant == 'bad':
+            empty_err = _is_trivial_empty_fixture(own_ov)
+            if empty_err:
+                return wid, check_id, variant, 'Invalid', False, f'V-24 rejected: {empty_err}', []
         try:
             # Identical directory prefix, env vars, and fixture-free scratch tree as production!
             with TemporaryDirectory(prefix=f'prism-work-{wid}-', dir='/tmp') as td:
@@ -506,6 +553,9 @@ def probe_work_oracle_controls(
             gate = evaluate_work_gate(plan, budget, meas)
             if gate['work'] != wid:
                 raise ValueError(f'oracle returned measurement for wrong work_id: {gate["work"]}')
+            failed_chk_list = sorted(
+                k for k, v in (meas.get('checks') or {}).items() if str(v) != 'Pass'
+            )
             if check_id is not None:
                 chk_val = str((meas.get('checks') or {}).get(check_id, 'Missing'))
                 ok_chk = (chk_val == 'Pass') if expected_res == 'Pass' else (chk_val != 'Pass')
@@ -517,8 +567,9 @@ def probe_work_oracle_controls(
                         chk_val,
                         False,
                         f'check {check_id} {variant} fixture expected {expected_res}, got {chk_val}',
+                        failed_chk_list,
                     )
-                return wid, check_id, variant, chk_val, True, ''
+                return wid, check_id, variant, chk_val, True, '', failed_chk_list
             if gate['result'] != expected_res:
                 msg = f'{variant} fixture expected {expected_res}, got {gate["result"]} ({", ".join(gate["reasons"])})'
                 if variant == 'good':
@@ -528,17 +579,42 @@ def probe_work_oracle_controls(
                             f' [unoverlaid write_scope files: {", ".join(missing_ws)} — '
                             f'stale workspace files remained in scratch]'
                         )
-                return wid, None, variant, gate['result'], False, msg
-            return wid, None, variant, gate['result'], True, ''
+                return wid, None, variant, gate['result'], False, msg, failed_chk_list
+            if variant == 'bad':
+                exp_chks, allow_extra = _load_expected_fail_spec(wid, None)
+                if exp_chks is not None:
+                    actual_set = set(failed_chk_list)
+                    missing_exp = sorted(exp_chks - actual_set)
+                    extra_unexp = sorted(actual_set - exp_chks) if not allow_extra else []
+                    if missing_exp or extra_unexp:
+                        parts_e = []
+                        if missing_exp:
+                            parts_e.append(f'missing expected fails: {missing_exp}')
+                        if extra_unexp:
+                            parts_e.append(f'unexpected coupled fails: {extra_unexp}')
+                        return (
+                            wid, None, variant, 'Mismatch', False,
+                            f'V-24/V-29 expected-fail mismatch ({"; ".join(parts_e)})',
+                            failed_chk_list,
+                        )
+            return wid, None, variant, gate['result'], True, '', failed_chk_list
         except (ValueError, TimeoutExpired) as exc:
             lbl = f'check {check_id} {variant}' if check_id else variant
-            return wid, check_id, variant, 'Error', False, f'{lbl} fixture error: {exc}'
+            return wid, check_id, variant, 'Error', False, f'{lbl} fixture error: {exc}', []
 
     if jobs:
+        good_failed_by_key: dict[tuple[str, str | None], set[str]] = {}
+        bad_failed_by_key: dict[tuple[str, str | None], set[str]] = {}
         with ThreadPoolExecutor(max_workers=max(1, min(8, int(max_workers)))) as pool:
-            for wid, check_id, variant, outcome, ok_var, detail in pool.map(_run_one, jobs):
+            for wid, check_id, variant, outcome, ok_var, detail, failed_chks in pool.map(_run_one, jobs):
+                if variant == 'good':
+                    good_failed_by_key[(wid, check_id)] = set(failed_chks)
+                else:
+                    bad_failed_by_key[(wid, check_id)] = set(failed_chks)
                 if check_id is not None:
                     results[wid]['checks'][check_id][variant] = outcome
+                    if variant == 'bad':
+                        results[wid]['checks'][check_id]['failed_checks'] = failed_chks
                     if not ok_var:
                         results[wid][variant] = 'Error' if outcome == 'Error' else ('Fail' if variant == 'good' else 'Pass')
                         failures.add(wid)
@@ -546,10 +622,36 @@ def probe_work_oracle_controls(
                         results[wid]['detail'] = f'{prev}; {detail}'.lstrip('; ')
                 else:
                     results[wid][variant] = outcome
+                    if variant == 'bad':
+                        results[wid]['bad_failed_checks'] = failed_chks
                     if not ok_var:
                         failures.add(wid)
                         prev = results[wid]['detail']
                         results[wid]['detail'] = f'{prev}; {detail}'.lstrip('; ')
+
+        # V-24 / V-29 cross-check for per-check fixtures: ensure bad/ fails ONLY target check (plus declared expected-fail)!
+        for (wid, check_id), bad_set in sorted(bad_failed_by_key.items()):
+            if check_id is None or wid in failures:
+                continue
+            good_set = good_failed_by_key.get((wid, check_id), set())
+            newly_failed = bad_set - good_set
+            try:
+                exp_chks, allow_extra = _load_expected_fail_spec(wid, check_id)
+            except ValueError as exc:
+                failures.add(wid)
+                results[wid]['bad'] = 'Error'
+                results[wid]['detail'] = f'{results[wid]["detail"]}; {exc}'.lstrip('; ')
+                continue
+            allowed_new = exp_chks if exp_chks is not None else {check_id}
+            unexpected_new = sorted(newly_failed - allowed_new) if not allow_extra else []
+            if unexpected_new:
+                failures.add(wid)
+                results[wid]['bad'] = 'Mismatch'
+                msg = (
+                    f'V-24/V-29 check {check_id} bad fixture also broke unrelated check(s) {unexpected_new} '
+                    f'(declare coupled checks in expected-fail.json if physically linked)'
+                )
+                results[wid]['detail'] = f'{results[wid]["detail"]}; {msg}'.lstrip('; ')
 
     if cache_dir is not None:
         for wid in work_ids:
@@ -708,6 +810,8 @@ def build_pre_hg1_blocked_reasons(
             'owner': 'ai',
         })
     fw = list(failed_works or [])
+    if not fw and isinstance(controls, dict) and controls.get('failures'):
+        fw = [str(x) for x in controls['failures']]
     if fw:
         ctrl_present = bool(controls and controls.get('present'))
         head_w = fw[0]
@@ -724,11 +828,24 @@ def build_pre_hg1_blocked_reasons(
                 'owner': 'ai',
             })
         else:
+            # J-11: Surface the first concrete oracle control failure detail directly in blocked_reasons & dashboard.
+            ctrl_results = (controls.get('results') or {}) if isinstance(controls, dict) else {}
+            first_detail = ''
+            for w_fail in fw:
+                det_txt = str((ctrl_results.get(w_fail) or {}).get('detail') or '').strip()
+                if det_txt:
+                    first_detail = f'{w_fail}: {det_txt}'
+                    break
+            actual_txt = (
+                f'対照見本失敗 {len(fw)} 件（{first_detail}）'
+                if first_detail
+                else f'対照見本失敗 {len(fw)} 件'
+            )
             reasons.append({
                 'code': 'WORK_CONTROLS_FAILED',
                 'target': target_lbl[:64],
                 'node': f'work:{head_w}',
-                'actual': f'対照見本失敗 {len(fw)} 件',
+                'actual': actual_txt[:180],
                 'threshold': '全 Work の good=Pass / bad=Fail',
                 'next_action': 'verify/fixtures/<Work>/{good,bad}（または checks/<check>/{good,bad}）と verify/run_work.py を修正する',
                 'owner': 'ai',
@@ -1494,6 +1611,12 @@ def compile_hg1_pdr_bundle(
     if nodes_compiled is not None and plan is not None:
         compiled_graph = compile_execution_graph(nodes_compiled, plan, budget, models=eff_models)
 
+    spec_traceability = (
+        parse_json(files['governance/spec_traceability.json'])
+        if 'governance/spec_traceability.json' in files
+        else None
+    )
+
     ssot = evaluate_hg1_ssot(
         intent_spec=intent_spec,
         ralplan=ralplan,
@@ -1503,6 +1626,7 @@ def compile_hg1_pdr_bundle(
         models=eff_models,
         expected_snapshot_sha256=snap_sha,
         prior_guards=prior_guards,
+        spec_traceability=spec_traceability,
         bayesian_priors=bayesian_priors,
         compiled_graph=compiled_graph,
         max_ambiguity_permille=max_ambiguity_permille,

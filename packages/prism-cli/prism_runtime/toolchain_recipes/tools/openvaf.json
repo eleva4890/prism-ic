@@ -3,16 +3,32 @@
   "kind": "tool",
   "id": "openvaf",
   "license": "GPL-3.0-only",
-  "description": "OpenVAF-Reloaded Verilog-A to OSDI compiler for ngspice compact models",
-  "binary": "openvaf-r",
+  "description": "OpenVAF Verilog-A to OSDI compiler for ngspice compact models (23.5.0 emits OSDI v0.3 for ngspice 42/43; 24.0.3 emits OSDI v0.5)",
+  "binary": "openvaf",
   "version_args": ["--version"],
   "version_regex": "([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)",
+  "lib_subdirs": ["lib"],
   "install_root_template": "/opt/prism-tools/{id}/{version}",
   "bin_subdir": "bin",
-  "launcher_candidates": ["bin/openvaf-r", "bin/openvaf"],
+  "launcher_candidates": ["bin/openvaf", "bin/openvaf-r"],
   "smoke_args": ["--version"],
-  "build_deps_apt": [],
+  "build_deps_apt": ["libllvm18"],
   "releases": [
+    {
+      "version": "23.5.0",
+      "source_type": "archive",
+      "url": "https://github.com/JuliaBinaryWrappers/OpenVAF_jll.jl/releases/download/OpenVAF-v23.5.0%2B2/OpenVAF.v23.5.0.x86_64-linux-gnu.tar.gz",
+      "sha256": "d75aa516545ebfd115e33573aada7a442541060ca795eb3cac1931545f20f4d3",
+      "estimated_size_mb": 127,
+      "build_profile": "prebuilt-openvaf-osdi03",
+      "extra_archives": [
+        {
+          "name": "libllvm-16.0.6-linux-x86_64.tar.gz",
+          "url": "https://github.com/JuliaBinaryWrappers/libLLVM_jll.jl/releases/download/libLLVM-v16.0.6%2B7/libLLVM.v16.0.6.x86_64-linux-gnu-cxx11-llvm_version%2B16.tar.gz",
+          "sha256": "767d0886ef57f8c5d680dfcde4da18a04cbee39e896f983fe8dc544fcbba354c"
+        }
+      ]
+    },
     {
       "version": "24.0.3",
       "source_type": "archive",

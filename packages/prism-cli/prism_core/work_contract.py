@@ -209,6 +209,11 @@ def evaluate_work_gate(plan, budget, measurement):
         if used > limit:
             reasons.append(f'budget_exceeded:{axis}')
 
+    if gate.get('require_area_estimate') is True:
+        area_val = measurement['budget_usage'].get('area_um2')
+        if type(area_val) is not int or area_val <= 0:
+            reasons.append('missing_area_estimate')
+
     return {
         'work': work_id,
         'result': 'Pass' if not reasons else 'Fail',

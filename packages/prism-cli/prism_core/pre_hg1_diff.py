@@ -1,20 +1,25 @@
-"""Deterministic Pre-HG1 condition, limit, and verification-constant diff engine (V-15 / V-21).
+"""Deterministic Pre-HG1 condition, limit, and verification-constant diff engine (V-15 / V-21 / J-06).
 
 Pure functional core module (zero I/O, zero floats in output JSON, zero external libraries):
-Compares two committed snapshots of `governance/` and `verify/` to surface EVERY change to:
+Compares two committed snapshots of `governance/` and `verify/` using Python's `ast` parser
+to surface EVERY change to:
 1. `governance/contract.json` (`must` numeric bounds, `pdk`)
 2. `governance/budget.yaml` (`total`, `reserve`, `allocations`, `reserve_policy`)
 3. `governance/plan.json` (`corners`, `required_checks`, `budget_axes`, `pre_hg1_control_mode`,
    `compute_budget`, `abort_policy`)
-4. `verify/*.py` AST-level module/function constants (e.g. `SH_IPHOTO_MAX_A = 1.0e-12`,
-   `SHIELD_MIN_UM = 20`) and worst-case PVT/process corner tokens (e.g. `res_bcs` -> `res_typ`!)
+4. `verify/*.py` AST-level assignments (numeric literals, constant arithmetic expressions like
+   `150e-15 + 22e-15`, dicts like `{"lo": 0.9, "hi": 1.1}`, booleans, lists/tuples/sets of
+   temperatures/corners), predicate/return trivializations (`return True`), assertion removals,
+   worst-case corner token reductions, and line-level unclassified code changes.
 
-Automatically classifies each change as `relaxation`, `tightening`, or `other_change` so:
-- Challenger & Critic ALWAYS see exact mechanical diffs (catching silent relaxations like I2-01,
-  I2-08, and I2-10 that prose reports omit).
-- Workflows can halt fail-closed (`RELAXATION_APPROVAL_REQUIRED`) when any limit/corner/check/
-  stress-constant is relaxed or deleted without explicit owner acknowledgment (V-21).
+Fail-closed J-06 policy:
+- Any change whose direction cannot be proven strictly tightening is classified as a relaxation
+  so the gate halts rather than silently passing.
+- Any non-comment code line change in `verify/*.py` not already covered by an AST/token finding
+  is surfaced in `unclassified_changes` and flagged as a relaxation so "not found" is never
+  confused with "no change".
 """
+import ast
 import json
 import re
 from typing import Any
@@ -47,8 +52,16 @@ _CORNER_TOKENS_WORST = frozenset({
 })
 _CORNER_TOKENS_TYP = frozenset({'res_typ', 'cap_typ', 'mos_tt', 'tt', 'typ', 'typical', 'nominal'})
 _TOKEN_RE = re.compile(r'\b[A-Za-z][A-Za-z0-9_]{1,40}\b')
-_MIN_KEY_HINTS = ('min', 'margin', 'floor', 'reserve', 'shield', 'isolation', 'psrr', 'pm', 'gain', 'startup', 'iphoto', 'leak', 'noise', 'drift', 'stress')
-_MAX_KEY_HINTS = ('max', 'cap', 'limit', 'ceiling', 'budget', 'idd', 'iq', 'power', 'area', 'offset', 'ripple', 'drop', 'overshoot', 'undershoot', 'settle', 'timeout')
+_MIN_KEY_HINTS = (
+    'min', 'margin', 'floor', 'reserve', 'shield', 'isolation', 'psrr', 'pm',
+    'gain', 'startup', 'iphoto', 'leak', 'noise', 'drift', 'stress', 'lo', 'low',
+)
+_MAX_KEY_HINTS = (
+    'max', 'cap', 'limit', 'ceiling', 'budget', 'idd', 'iq', 'power', 'area',
+    'offset', 'ripple', 'drop', 'overshoot', 'undershoot', 'settle', 'timeout', 'hi', 'high',
+)
+_PERMISSIVE_BOOL_HINTS = ('allow', 'skip', 'ignore', 'bypass', 'relax', 'ideal', 'disable', 'waive')
+_STRICT_BOOL_HINTS = ('require', 'enforce', 'strict', 'check', 'enable', 'verify', 'assert')
 
 
 def _safe_json(raw: bytes | None) -> dict[str, Any]:
@@ -115,14 +128,17 @@ def _compare_numeric_str(old_s: str, new_s: str) -> int:
 
 def _classify_bound_direction(key: str) -> str:
     low = key.lower()
-    parts = re.split(r'[._-]+', low)
+    parts = re.split(r'[._\[\]-]+', low)
     if any(p in ('max', 'cap', 'limit', 'ceiling', 'upper') or low.endswith('_max') or low.startswith('max_') for p in parts):
-        # Note: leakage/stress maxima like SH_IPHOTO_MAX_A are injected stress bounds where lowering relaxes the test!
         if any(s in low for s in ('iphoto', 'leak', 'stress', 'noise_inj', 'disturb')):
             return 'higher_is_stricter'
         return 'lower_is_stricter'
     if any(p in ('min', 'margin', 'floor', 'reserve', 'lower') or low.endswith('_min') or low.startswith('min_') for p in parts):
         return 'higher_is_stricter'
+    if any(p in ('lo', 'low') for p in parts):
+        return 'higher_is_stricter'
+    if any(p in ('hi', 'high') for p in parts):
+        return 'lower_is_stricter'
     if any(h in low for h in _MIN_KEY_HINTS):
         return 'higher_is_stricter'
     if any(h in low for h in _MAX_KEY_HINTS):
@@ -130,45 +146,232 @@ def _classify_bound_direction(key: str) -> str:
     return 'unknown'
 
 
-_CONST_ASSIGN_RE = re.compile(
-    r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*[A-Za-z0-9_\[\]| ]+\s*)?=\s*'
-    r'(?:([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)|[\'"]([A-Za-z0-9_.-]+)[\'"])\s*(?:#.*)?$'
-)
-_STRING_LIT_RE = re.compile(r'[\'"]([^\'"]{1,160})[\'"]')
+def _eval_numeric_ast(node: ast.AST) -> float | None:
+    """Safely evaluate constant numeric arithmetic AST expressions (e.g. `150e-15 + 22e-15`, `-40`)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        sub = _eval_numeric_ast(node.operand)
+        if sub is None:
+            return None
+        return -sub if isinstance(node.op, ast.USub) else sub
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Pow)):
+        left = _eval_numeric_ast(node.left)
+        right = _eval_numeric_ast(node.right)
+        if left is None or right is None:
+            return None
+        try:
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                return None if right == 0 else left / right
+            if isinstance(node.op, ast.FloorDiv):
+                return None if right == 0 else left // right
+            if isinstance(node.op, ast.Pow):
+                if abs(right) > 100:
+                    return None
+                return float(left ** right)
+        except (OverflowError, ZeroDivisionError, ValueError):
+            return None
+    return None
 
 
-def _extract_verify_py_facts(raw: bytes | None) -> tuple[dict[str, str], dict[str, int]]:
-    """Extract uppercase/threshold numeric constants and corner-token counts from a verify/*.py file."""
+def _fmt_num(val: float, node: ast.AST) -> str:
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return str(node.value)
+    if val.is_integer() and abs(val) < 1e15:
+        return str(int(val))
+    return repr(val)
+
+
+def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
+    """Parse verify/*.py using Python's AST to capture constants, dicts, bools, sweeps, returns, and asserts."""
     if not raw:
-        return {}, {}
+        return {
+            'parsed': True,
+            'scalars': {},
+            'sweeps': {},
+            'returns': {},
+            'assert_count': 0,
+            'trivial_true_asserts': 0,
+            'pass_literals': 0,
+            'corner_counts': {},
+            'lines': [],
+        }
     text = raw.decode('utf-8', errors='replace')
-    consts: dict[str, str] = {}
+    lines = text.splitlines()
     corner_counts: dict[str, int] = {}
+    scalars: dict[str, tuple[str, int]] = {}  # key -> (typed_val, lineno)
+    sweeps: dict[str, tuple[str, list[Any], int]] = {}  # key -> ('num'|'str', sorted_vals, lineno)
+    returns: dict[str, list[tuple[str, int]]] = {}  # fn_name -> [(expr_kind, lineno)]
+    assert_count = 0
+    trivial_true_asserts = 0
+    pass_literals = 0
 
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith('#'):
-            continue
-        m = _CONST_ASSIGN_RE.match(line)
-        if m:
-            ident, num_s, str_s = m.group(1), m.group(2), m.group(3)
-            interesting = ident.isupper() or any(
-                h in ident.lower()
-                for h in ('min', 'max', 'limit', 'thresh', 'corner', 'margin', 'iphoto', 'leak', 'shield')
-            )
-            if interesting:
-                if num_s is not None:
-                    consts[ident] = repr(float(num_s)) if ('.' in num_s or 'e' in num_s.lower()) else str(int(num_s))
-                elif str_s is not None and (str_s.lower() in _CORNER_TOKENS_WORST or str_s.lower() in _CORNER_TOKENS_TYP):
-                    consts[ident] = f'str:{str_s}'
-        # Strip inline comment before scanning string literals for corner tokens
-        code_part = line.split('#', 1)[0]
-        for lit in _STRING_LIT_RE.findall(code_part):
-            for tok in _TOKEN_RE.findall(lit):
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return {
+            'parsed': False,
+            'scalars': {},
+            'sweeps': {},
+            'returns': {},
+            'assert_count': 0,
+            'trivial_true_asserts': 0,
+            'pass_literals': 0,
+            'corner_counts': {},
+            'lines': lines,
+        }
+
+    def _record_value(full_name: str, val_node: ast.AST, lineno: int) -> None:
+        if isinstance(val_node, ast.Constant) and type(val_node.value) is bool:
+            scalars[full_name] = (f'bool:{val_node.value}', lineno)
+            return
+        num_val = _eval_numeric_ast(val_node)
+        if num_val is not None:
+            scalars[full_name] = (f'num:{_fmt_num(num_val, val_node)}', lineno)
+            return
+        if isinstance(val_node, ast.Constant) and isinstance(val_node.value, str):
+            s = val_node.value.strip()
+            if s and len(s) <= 120:
+                scalars[full_name] = (f'str:{s}', lineno)
+            return
+        if isinstance(val_node, ast.Dict):
+            for k_node, v_node in zip(val_node.keys, val_node.values):
+                if isinstance(k_node, ast.Constant) and isinstance(k_node.value, (str, int)):
+                    k_lbl = str(k_node.value)
+                    _record_value(f'{full_name}[{k_lbl}]', v_node, getattr(v_node, 'lineno', lineno))
+            return
+        if isinstance(val_node, (ast.List, ast.Tuple, ast.Set)) and val_node.elts:
+            nums: list[float] = []
+            strs: list[str] = []
+            for el in val_node.elts:
+                nv = _eval_numeric_ast(el)
+                if nv is not None:
+                    nums.append(nv)
+                elif isinstance(el, ast.Constant) and isinstance(el.value, str):
+                    strs.append(el.value)
+            if len(nums) == len(val_node.elts):
+                sweeps[full_name] = ('num', sorted(nums), lineno)
+            elif len(strs) == len(val_node.elts):
+                sweeps[full_name] = ('str', sorted(set(strs)), lineno)
+
+    def _walk_body(stmts: list[ast.stmt], scope: str) -> None:
+        nonlocal assert_count, trivial_true_asserts, pass_literals
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                sub_scope = f'{scope}.{stmt.name}' if scope else stmt.name
+                _walk_body(stmt.body, sub_scope)
+            elif isinstance(stmt, ast.ClassDef):
+                sub_scope = f'{scope}.{stmt.name}' if scope else stmt.name
+                _walk_body(stmt.body, sub_scope)
+            elif isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        key = f'{scope}.{tgt.id}' if scope else tgt.id
+                        _record_value(key, stmt.value, stmt.lineno)
+                    elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                        sl = tgt.slice
+                        if isinstance(sl, ast.Constant) and isinstance(sl.value, (str, int)):
+                            key = f'{scope}.{tgt.value.id}[{sl.value}]' if scope else f'{tgt.value.id}[{sl.value}]'
+                            _record_value(key, stmt.value, stmt.lineno)
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
+                key = f'{scope}.{stmt.target.id}' if scope else stmt.target.id
+                _record_value(key, stmt.value, stmt.lineno)
+            elif isinstance(stmt, ast.Return):
+                fn_key = scope or '<module>'
+                if stmt.value is None:
+                    kind = 'none'
+                elif isinstance(stmt.value, ast.Constant) and stmt.value.value is True:
+                    kind = 'const_true'
+                elif isinstance(stmt.value, ast.Constant) and stmt.value.value == 'Pass':
+                    kind = 'const_pass'
+                elif isinstance(stmt.value, ast.Constant) and stmt.value.value is False:
+                    kind = 'const_false'
+                else:
+                    kind = 'expr:' + ast.dump(stmt.value, include_attributes=False)[:120]
+                returns.setdefault(fn_key, []).append((kind, stmt.lineno))
+            elif isinstance(stmt, ast.Assert):
+                assert_count += 1
+                if isinstance(stmt.test, ast.Constant) and stmt.test.value is True:
+                    trivial_true_asserts += 1
+            else:
+                for child_attr in ('body', 'orelse', 'finalbody'):
+                    child_list = getattr(stmt, child_attr, None)
+                    if isinstance(child_list, list):
+                        _walk_body(child_list, scope)
+                handlers = getattr(stmt, 'handlers', None)
+                if isinstance(handlers, list):
+                    for h in handlers:
+                        _walk_body(h.body, scope)
+
+    _walk_body(tree.body, '')
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            val_s = node.value
+            if val_s == 'Pass':
+                pass_literals += 1
+            for tok in _TOKEN_RE.findall(val_s):
                 tl = tok.lower()
                 if tl in _CORNER_TOKENS_WORST or tl in _CORNER_TOKENS_TYP:
                     corner_counts[tl] = corner_counts.get(tl, 0) + 1
-    return consts, corner_counts
+
+    return {
+        'parsed': True,
+        'scalars': scalars,
+        'sweeps': sweeps,
+        'returns': returns,
+        'assert_count': assert_count,
+        'trivial_true_asserts': trivial_true_asserts,
+        'pass_literals': pass_literals,
+        'corner_counts': corner_counts,
+        'lines': lines,
+    }
+
+
+def _line_diff_unclassified(
+    vpath: str,
+    base_lines: list[str],
+    head_lines: list[str],
+    covered_lines: set[int],
+) -> list[dict[str, Any]]:
+    """Surface changed non-comment lines in verify/*.py not already explained by an AST finding."""
+    def _norm(ln: str) -> str:
+        code = ln.split('#', 1)[0].strip()
+        return ' '.join(code.split())
+
+    b_norm = [_norm(x) for x in base_lines]
+    h_norm = [_norm(x) for x in head_lines]
+    b_set = set(x for x in b_norm if x)
+    h_set = set(x for x in h_norm if x)
+    unclassified: list[dict[str, Any]] = []
+
+    max_len = max(len(base_lines), len(head_lines))
+    for idx in range(max_len):
+        lineno = idx + 1
+        if lineno in covered_lines:
+            continue
+        bl = b_norm[idx] if idx < len(b_norm) else ''
+        hl = h_norm[idx] if idx < len(h_norm) else ''
+        if bl == hl:
+            continue
+        if not bl and not hl:
+            continue
+        # Skip pure line shifts where the exact normalized line still exists in both versions
+        if (not bl or bl in h_set) and (not hl or hl in b_set):
+            continue
+        unclassified.append({
+            'file': vpath,
+            'line': lineno,
+            'before': (base_lines[idx].strip()[:140] if idx < len(base_lines) else '<absent>'),
+            'after': (head_lines[idx].strip()[:140] if idx < len(head_lines) else '<removed>'),
+        })
+    return unclassified
 
 
 def compute_pre_hg1_condition_diff(
@@ -188,16 +391,29 @@ def compute_pre_hg1_condition_diff(
     relaxations: list[dict[str, Any]] = []
     tightenings: list[dict[str, Any]] = []
     other_changes: list[dict[str, Any]] = []
+    unclassified_changes: list[dict[str, Any]] = []
 
-    def _add(bucket: list[dict[str, Any]], file_path: str, kind: str, target: str, before: str, after: str, detail: str) -> None:
-        bucket.append({
+    def _add(
+        bucket: list[dict[str, Any]],
+        file_path: str,
+        kind: str,
+        target: str,
+        before: str,
+        after: str,
+        detail: str,
+        line: int | None = None,
+    ) -> None:
+        entry: dict[str, Any] = {
             'file': file_path,
             'kind': kind,
             'target': target,
             'before': before[:160],
             'after': after[:160],
             'detail': detail[:240],
-        })
+        }
+        if line is not None:
+            entry['line'] = line
+        bucket.append(entry)
 
     # 1. governance/contract.json
     c_base = _safe_json(base_files.get('governance/contract.json'))
@@ -220,7 +436,8 @@ def compute_pre_hg1_condition_diff(
                 elif (direction == 'lower_is_stricter' and cmp < 0) or (direction == 'higher_is_stricter' and cmp > 0):
                     _add(tightenings, 'governance/contract.json', 'must_bound_tightened', k, m_base[k], m_head[k], f'Must bound {k} was tightened ({m_base[k]} -> {m_head[k]})')
                 else:
-                    _add(other_changes, 'governance/contract.json', 'must_bound_changed', k, m_base[k], m_head[k], f'Must bound {k} changed ({m_base[k]} -> {m_head[k]})')
+                    # J-06: Unknown direction on Must bound -> treat fail-closed as relaxation!
+                    _add(relaxations, 'governance/contract.json', 'must_bound_unverified_change', k, m_base[k], m_head[k], f'Must bound {k} changed with unverified direction ({m_base[k]} -> {m_head[k]})')
 
     # 2. governance/budget.yaml
     b_base = _parse_simple_yaml_scalars(base_files.get('governance/budget.yaml'))
@@ -289,45 +506,168 @@ def compute_pre_hg1_condition_diff(
                 bucket = relaxations if relaxed else tightenings
                 _add(bucket, 'governance/plan.json', f'compute_budget_{ck}', f'compute_budget.{ck}', str(ov), str(nv), f'compute_budget.{ck} changed ({ov} -> {nv})')
 
-    # 4. verify/*.py (AST constants + worst-case PVT corner token tracking: catches I2-01, I2-08, I2-10!)
+    # 4. verify/*.py (True Python AST diff — catches all 15 J-06 classes fail-closed!)
     verify_py_files = sorted(k for k in changed_files if k.startswith('verify/') and k.endswith('.py'))
     for vpath in verify_py_files:
-        c_b, tok_b = _extract_verify_py_facts(base_files.get(vpath))
-        c_h, tok_h = _extract_verify_py_facts(head_files.get(vpath))
+        fb = _extract_ast_facts(base_files.get(vpath))
+        fh = _extract_ast_facts(head_files.get(vpath))
+        covered_lines: set[int] = set()
 
-        for name in sorted(set(c_b) | set(c_h)):
-            if name in c_b and name not in c_h:
+        if not fh['parsed']:
+            _add(relaxations, vpath, 'verify_syntax_error', vpath, 'valid python', 'syntax error', f'{vpath} failed Python AST parsing')
+            continue
+
+        # 4a. Scalar constants, expressions, booleans, dict bounds
+        sc_b: dict[str, tuple[str, int]] = fb['scalars']
+        sc_h: dict[str, tuple[str, int]] = fh['scalars']
+        for name in sorted(set(sc_b) | set(sc_h)):
+            if name in sc_b and name not in sc_h:
+                bval, bline = sc_b[name]
+                covered_lines.add(bline)
                 _add(
                     relaxations,
                     vpath,
                     'verify_constant_removed',
                     name,
-                    c_b[name],
+                    bval.split(':', 1)[-1],
                     '<removed>',
-                    f'Verification constant {name}={c_b[name]} was removed from {vpath}',
+                    f'Verification binding {name}={bval.split(":", 1)[-1]} was removed from {vpath}',
+                    line=bline,
                 )
-            elif name not in c_b and name in c_h:
-                _add(tightenings, vpath, 'verify_constant_added', name, '<absent>', c_h[name], f'Verification constant {name}={c_h[name]} added')
-            elif c_b[name] != c_h[name]:
-                bv, hv = c_b[name], c_h[name]
-                if bv.startswith('str:') or hv.startswith('str:'):
-                    b_tok = bv.removeprefix('str:').lower()
-                    h_tok = hv.removeprefix('str:').lower()
-                    if b_tok in _CORNER_TOKENS_WORST and h_tok in _CORNER_TOKENS_TYP:
-                        _add(relaxations, vpath, 'corner_relaxed_to_typical', name, bv.removeprefix('str:'), hv.removeprefix('str:'), f'Corner constant {name} relaxed from worst-case {b_tok!r} to typical {h_tok!r}')
+            elif name not in sc_b and name in sc_h:
+                hval, hline = sc_h[name]
+                covered_lines.add(hline)
+                _add(
+                    tightenings,
+                    vpath,
+                    'verify_constant_added',
+                    name,
+                    '<absent>',
+                    hval.split(':', 1)[-1],
+                    f'Verification binding {name}={hval.split(":", 1)[-1]} added in {vpath}',
+                    line=hline,
+                )
+            else:
+                bval, bline = sc_b[name]
+                hval, hline = sc_h[name]
+                if bval == hval:
+                    continue
+                covered_lines.add(bline)
+                covered_lines.add(hline)
+                b_kind, b_body = bval.split(':', 1)
+                h_kind, h_body = hval.split(':', 1)
+                low_name = name.lower()
+
+                if b_kind == 'bool' and h_kind == 'bool':
+                    # True->False on allow_ideal/skip/relax is tightening; False->True or unknown bool flip is relaxation!
+                    is_permissive = any(h in low_name for h in _PERMISSIVE_BOOL_HINTS)
+                    is_strict = any(h in low_name for h in _STRICT_BOOL_HINTS)
+                    if is_permissive and b_body == 'True' and h_body == 'False':
+                        _add(tightenings, vpath, 'verify_bool_tightened', name, b_body, h_body, f'Permissive flag {name} tightened ({b_body} -> {h_body})', line=hline)
+                    elif is_strict and b_body == 'False' and h_body == 'True':
+                        _add(tightenings, vpath, 'verify_bool_tightened', name, b_body, h_body, f'Strict flag {name} enabled ({b_body} -> {h_body})', line=hline)
                     else:
-                        _add(other_changes, vpath, 'verify_constant_changed', name, bv.removeprefix('str:'), hv.removeprefix('str:'), f'Constant {name} changed ({bv} -> {hv})')
-                else:
-                    cmp = _compare_numeric_str(bv, hv)
+                        _add(relaxations, vpath, 'verify_bool_relaxed', name, b_body, h_body, f'Verification boolean {name} changed ({b_body} -> {h_body}) — fail-closed relaxation', line=hline)
+                elif b_kind == 'num' and h_kind == 'num':
+                    cmp = _compare_numeric_str(b_body, h_body)
                     direction = _classify_bound_direction(name)
                     if (direction == 'lower_is_stricter' and cmp > 0) or (direction == 'higher_is_stricter' and cmp < 0):
-                        _add(relaxations, vpath, 'verify_constant_relaxed', name, bv, hv, f'Verification constant {name} relaxed ({bv} -> {hv})')
+                        _add(relaxations, vpath, 'verify_constant_relaxed', name, b_body, h_body, f'Verification constant {name} relaxed ({b_body} -> {h_body})', line=hline)
                     elif (direction == 'lower_is_stricter' and cmp < 0) or (direction == 'higher_is_stricter' and cmp > 0):
-                        _add(tightenings, vpath, 'verify_constant_tightened', name, bv, hv, f'Verification constant {name} tightened ({bv} -> {hv})')
+                        _add(tightenings, vpath, 'verify_constant_tightened', name, b_body, h_body, f'Verification constant {name} tightened ({b_body} -> {h_body})', line=hline)
                     else:
-                        _add(other_changes, vpath, 'verify_constant_changed', name, bv, hv, f'Verification constant {name} changed ({bv} -> {hv})')
+                        # J-06: Any constant whose strictness direction is unknown (e.g. R_VDD, PACKET_LEN, THERMAL_DRIFT)
+                        # MUST halt fail-closed rather than passing silently in other_changes!
+                        _add(
+                            relaxations,
+                            vpath,
+                            'verify_constant_unverified_change',
+                            name,
+                            b_body,
+                            h_body,
+                            f'Verification constant {name} changed ({b_body} -> {h_body}) with unverified strictness direction',
+                            line=hline,
+                        )
+                elif b_kind == 'str' and h_kind == 'str':
+                    if b_body.lower() in _CORNER_TOKENS_WORST and h_body.lower() in _CORNER_TOKENS_TYP:
+                        _add(relaxations, vpath, 'corner_relaxed_to_typical', name, b_body, h_body, f'Corner constant {name} relaxed from worst-case {b_body!r} to typical {h_body!r}', line=hline)
+                    elif b_body.lower() in _CORNER_TOKENS_TYP and h_body.lower() in _CORNER_TOKENS_WORST:
+                        _add(tightenings, vpath, 'corner_tightened', name, b_body, h_body, f'Corner constant {name} tightened ({b_body!r} -> {h_body!r})', line=hline)
+                    else:
+                        _add(relaxations, vpath, 'verify_string_unverified_change', name, b_body, h_body, f'Verification string {name} changed ({b_body!r} -> {h_body!r})', line=hline)
+                else:
+                    _add(relaxations, vpath, 'verify_type_changed', name, bval, hval, f'Verification binding {name} changed type/value ({bval} -> {hval})', line=hline)
 
-        # Detect dropped worst-case corner tokens (e.g. `res_bcs` -> `res_typ` inside a corner table, I2-01!)
+        # 4b. Sweep / temperature / corner lists & tuples (e.g. [-40, 27, 125] -> [27])
+        sw_b: dict[str, tuple[str, list[Any], int]] = fb['sweeps']
+        sw_h: dict[str, tuple[str, list[Any], int]] = fh['sweeps']
+        for name in sorted(set(sw_b) | set(sw_h)):
+            if name in sw_b and name not in sw_h:
+                _, b_vals, bline = sw_b[name]
+                covered_lines.add(bline)
+                _add(relaxations, vpath, 'verify_sweep_removed', name, str(b_vals), '<removed>', f'Sweep/corner list {name} removed from {vpath}', line=bline)
+            elif name not in sw_b and name in sw_h:
+                _, h_vals, hline = sw_h[name]
+                covered_lines.add(hline)
+                _add(tightenings, vpath, 'verify_sweep_added', name, '<absent>', str(h_vals), f'Sweep/corner list {name} added in {vpath}', line=hline)
+            else:
+                b_kind, b_vals, bline = sw_b[name]
+                h_kind, h_vals, hline = sw_h[name]
+                if b_kind == h_kind and b_vals == h_vals:
+                    continue
+                covered_lines.add(bline)
+                covered_lines.add(hline)
+                if b_kind == 'num' and h_kind == 'num':
+                    # Strictly expanded numeric sweep (covers >= old range and >= old points) = tightening; otherwise relaxation!
+                    old_set = set(b_vals)
+                    new_set = set(h_vals)
+                    if old_set.issubset(new_set) and len(new_set) > len(old_set):
+                        _add(tightenings, vpath, 'verify_sweep_expanded', name, str(b_vals), str(h_vals), f'Numeric sweep {name} expanded ({b_vals} -> {h_vals})', line=hline)
+                    else:
+                        _add(relaxations, vpath, 'verify_sweep_narrowed', name, str(b_vals), str(h_vals), f'Numeric/temperature sweep {name} narrowed or altered ({b_vals} -> {h_vals})', line=hline)
+                elif b_kind == 'str' and h_kind == 'str':
+                    old_set = set(b_vals)
+                    new_set = set(h_vals)
+                    if old_set.issubset(new_set) and len(new_set) > len(old_set):
+                        _add(tightenings, vpath, 'verify_corner_list_expanded', name, str(b_vals), str(h_vals), f'Corner/check list {name} expanded', line=hline)
+                    else:
+                        _add(relaxations, vpath, 'verify_corner_list_shrunk', name, str(b_vals), str(h_vals), f'Corner/check list {name} shrunk or altered ({sorted(old_set - new_set)})', line=hline)
+                else:
+                    _add(relaxations, vpath, 'verify_sweep_changed', name, str(b_vals), str(h_vals), f'Sweep list {name} altered', line=hline)
+
+        # 4c. Predicate / return trivializations (`return expr` -> `return True` / `return 'Pass'`) & assert drops
+        ret_b: dict[str, list[tuple[str, int]]] = fb['returns']
+        ret_h: dict[str, list[tuple[str, int]]] = fh['returns']
+        for fn_name in sorted(set(ret_b) & set(ret_h)):
+            b_true_cnt = sum(1 for k, _ in ret_b[fn_name] if k in ('const_true', 'const_pass'))
+            h_true_items = [(k, ln) for k, ln in ret_h[fn_name] if k in ('const_true', 'const_pass')]
+            if len(h_true_items) > b_true_cnt:
+                ln = h_true_items[0][1]
+                covered_lines.add(ln)
+                _add(
+                    relaxations,
+                    vpath,
+                    'predicate_replaced_with_true',
+                    f'{fn_name}.return',
+                    f'const_true_count={b_true_cnt}',
+                    f'const_true_count={len(h_true_items)}',
+                    f'Function {fn_name} in {vpath} replaced predicate with constant True/Pass (line {ln})',
+                    line=ln,
+                )
+        if fh['assert_count'] < fb['assert_count'] or fh['trivial_true_asserts'] > fb['trivial_true_asserts']:
+            _add(
+                relaxations,
+                vpath,
+                'assertion_removed_or_trivialized',
+                f'{vpath}.assert',
+                f'asserts={fb["assert_count"]},trivial={fb["trivial_true_asserts"]}',
+                f'asserts={fh["assert_count"]},trivial={fh["trivial_true_asserts"]}',
+                f'Assertion count decreased or trivialized in {vpath}',
+            )
+
+        # 4d. Worst-case corner tokens reduced anywhere in string literals
+        tok_b: dict[str, int] = fb['corner_counts']
+        tok_h: dict[str, int] = fh['corner_counts']
         typ_grew = any(tok_h.get(t, 0) > tok_b.get(t, 0) for t in _CORNER_TOKENS_TYP)
         for wtok in sorted(_CORNER_TOKENS_WORST):
             b_cnt = tok_b.get(wtok, 0)
@@ -344,8 +684,27 @@ def compute_pre_hg1_condition_diff(
                     f'Worst-case corner token {wtok!r} reduced in {vpath} ({b_cnt} -> {h_cnt}){extra}',
                 )
 
+        # 4e. J-06: Surface ANY remaining non-comment code line changes so "not found" != "no change"!
+        uncls = _line_diff_unclassified(vpath, fb['lines'], fh['lines'], covered_lines)
+        if uncls:
+            unclassified_changes.extend(uncls[:32])
+            line_nums = ', '.join(f'L{u["line"]}' for u in uncls[:8])
+            if len(uncls) > 8:
+                line_nums += f' (+{len(uncls) - 8})'
+            _add(
+                relaxations,
+                vpath,
+                'verify_unclassified_code_change',
+                f'{vpath}:{line_nums}',
+                uncls[0]['before'],
+                uncls[0]['after'],
+                f'Unclassified verification logic change in {vpath} at {line_nums} (must be reviewed; fail-closed)',
+                line=uncls[0]['line'],
+            )
+
     summary = (
-        f'{len(relaxations)} relaxation(s), {len(tightenings)} tightening(s), {len(other_changes)} other change(s) '
+        f'{len(relaxations)} relaxation(s), {len(tightenings)} tightening(s), '
+        f'{len(other_changes)} other change(s), {len(unclassified_changes)} unclassified line(s) '
         f'across {len(changed_files)} tracked governance/verify file(s)'
     )
     out = {
@@ -357,9 +716,11 @@ def compute_pre_hg1_condition_diff(
         'relaxation_count': len(relaxations),
         'tightening_count': len(tightenings),
         'other_change_count': len(other_changes),
+        'unclassified_change_count': len(unclassified_changes),
         'relaxations': relaxations[:64],
         'tightenings': tightenings[:64],
         'other_changes': other_changes[:64],
+        'unclassified_changes': unclassified_changes[:64],
         'summary': summary,
     }
     canonical(out)

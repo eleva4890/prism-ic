@@ -37,7 +37,8 @@
     "libqt5multimediawidgets5",
     "libqt5designer5",
     "libruby3.2",
-    "libpython3.12t64"
+    "libpython3.12t64",
+    "libgit2-1.7"
   ],
   "releases": [
     {

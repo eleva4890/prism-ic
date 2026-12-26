@@ -173,13 +173,24 @@ def compile_execution_graph(
     unit_stale_cents = int(((plan.get('regret_policy') or {}).get('stale_reverify_cost_usd_cents', 150)))
     role_models = {str(k): str(v) for k, v in sorted((models or {}).items())}
 
+    # V-31: Track explicit cross-Work allocation dependencies (`reads_allocations_of`)
+    reads_alloc_by_work: dict[str, list[str]] = {}
+    alloc_readers_by_work: dict[str, set[str]] = {w: set() for w in work_order}
+    for wid in work_order:
+        raw_rao = plan['atomic_gates'][wid].get('reads_allocations_of') or []
+        rao_sorted = sorted(str(x) for x in raw_rao if str(x) in work_set)
+        reads_alloc_by_work[wid] = rao_sorted
+        for target_w in rao_sorted:
+            alloc_readers_by_work[target_w].add(wid)
+
     works_compiled: dict[str, dict[str, Any]] = {}
     for topo_idx, wid in enumerate(work_order):
         overlay_set = set(own_scopes[wid])
         for up_b in bind_upstream_works[wid]:
             overlay_set.update(own_scopes[up_b])
         dependents_sorted = sorted(trans_work_dependents[wid], key=work_order.index)
-        blast_radius = len(dependents_sorted)
+        alloc_readers_sorted = sorted(alloc_readers_by_work[wid], key=work_order.index)
+        blast_radius = len(set(dependents_sorted) | set(alloc_readers_sorted))
         works_compiled[wid] = {
             'work': wid,
             'topological_index': topo_idx,
@@ -190,6 +201,8 @@ def compile_execution_graph(
             'direct_work_deps': direct_work_deps[wid],
             'upstream_works': upstream_works[wid],
             'bind_upstream_works': bind_upstream_works[wid],
+            'reads_allocations_of': reads_alloc_by_work[wid],
+            'allocation_readers': alloc_readers_sorted,
             'direct_work_children': sorted(direct_work_children[wid], key=work_order.index),
             'transitive_dependents': dependents_sorted,
             'integration_dependents': sorted(integ_dependents[wid]),

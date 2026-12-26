@@ -128,8 +128,36 @@ After the initial commit passes `doctor --strict`, the host agent stops editing 
 - **Unified Pre-HG1 flow (`prism-interview` required whenever specs have ambiguity; `skip_interview: true` requires explicit human confirmation; `prism-ralplan` mandatory for HG1)**:
   1. When specifications have any ambiguity, run `prism-interview` (`prism interview-check --intent <outside-chip/intent.json> --root . --json`). Omitting both `intent_path` and `skip_interview: true` stops fail-closed with `INTERVIEW_REQUIRED` (never auto-skips). Only when a human explicitly confirms zero ambiguity may you pass `{"skip_interview":true}`, which still checks all 6 structured governance essentials (PDK, numeric floorplan/die boundary, numeric `must` specs, compute `spend_cap`, PVT/check conditions, and interface/trade-off policy).
   2. Commit initial `governance/*` and `verify/*` (including whole-Work `verify/fixtures/<Work>/{good,bad}/` or per-check `verify/fixtures/<Work>/checks/<check>/{good,bad}/` controls for unimplemented Works).
-  3. Run `workflows/pre-hg1.js` (`{"intent_path":"/abs/path/outside-chip/intent.json"}` or explicit `{"skip_interview":true}`). If stopped at `MECHANICAL_BLOCKED`, follow the structured `blocked_reasons` shown in Pi and at the top of `/prism-dashboard`, commit fixes, and re-run.
+  3. Run `workflows/pre-hg1.js` (`{"intent_path":"/abs/path/outside-chip/intent.json"}` or explicit `{"skip_interview":true}`). If stopped at `MECHANICAL_BLOCKED`, follow the structured `blocked_reasons` shown in Pi and at the top of `/prism-dashboard`, or pass `auto_repair_steps: true` / `findings` to repair `governance/` and `verify/` in bounded timeboxed steps (`1–50` steps).
   4. After `READY_FOR_HG1_DOSSIER`, run `prism hg1-dossier` to produce `hg1_manifest.json` and review sheets, then approve HG1 via [trustful mode](trustful-hg1.md) or [Strict YubiKey mode](yubikey-hg1.md) bound to both `ralplan.json` and `hg1_manifest.json` (if the interview was skipped, the human approver must also explicitly pass `--skip-interview` so the skip acknowledgment is cryptographically bound into the signed HG1 subject).
+
+### Pre-HG1 Plan & Timebox Settings (`governance/plan.json` & `workflows/pre-hg1.js`)
+
+Configure optional Pre-HG1 timebox and oracle control fields in `governance/plan.json`:
+
+```json
+{
+  "ralplan": {"step_sec": 600, "max_steps": 10, "total_sec": 6000, "stall_steps": 3, "wrap_up_sec": 90},
+  "atomic_gates": {
+    "W_analog": {
+      "oracle_cmd": "verify/run_work.py",
+      "fast_check_supported": true,
+      "require_area_estimate": true,
+      "expected_fail_checks": {"gain": ["gain", "ugbw"]}
+    },
+    "W_top": {
+      "pre_hg1_control_mode": "negative_only",
+      "pre_hg1_negative_only_reason": "Requires upstream W_analog layout GDS before positive control can pass",
+      "reads_allocations_of": ["W_analog"]
+    }
+  }
+}
+```
+
+- **Intermediate fast mode**: Set `fast_check_steps: true` and `cache_dir` on `workflows/pre-hg1.js` (or `--check-mode fast --cache-dir <dir>` on `prism ralplan-evidence`); oracles receive `PRISM_CHECK_MODE=fast` during intermediate repair steps, while PRISM enforces a mandatory uncached `full` verification pass before consensus.
+- **Fixture negative controls**: Empty `{}` or syntax-broken bad fixtures are rejected fail-closed. For coupled checks where breaking check A inevitably trips check B, declare `verify/fixtures/<Work>/checks/<check>/expected-fail.json` (`{"expected_fail_checks": ["A", "B"]}`) or `atomic_gates.<Work>.expected_fail_checks`.
+- **Source-spec traceability (`governance/spec_traceability.json`)**: Optional `prism.spec-traceability/v1` manifest listing every P0 source requirement (`id`, `source_ref`, `parameter`, and either executable `bound_check` or non-empty `exclusion_rationale`); omitted entries block HG1 freeze with `PND-SPEC-TRACEABILITY`.
+- **Relaxation approval**: Pass `base_revision` (persisted automatically across runs) and approve individual justified relaxations via `approved_relaxations: [{"file": "...", "target": "...", "before": "...", "after": "..."}]` (avoid blanket `allow_relaxation: true`).
 
 ## Changing Your Models Later & Migrating Legacy Templates
 

@@ -166,10 +166,10 @@ class ToolchainTests(unittest.TestCase):
         ):
             self.assertIn(key, recipes)
 
-        # H-05: IHP recipe uses real osdi/*.osdi paths and pinned openvaf-r helper archive.
+        # H-05 / J-01 #4: IHP recipe uses real osdi/*.osdi paths and pinned OSDI v0.3 openvaf helper archive.
         ihp_r = recipes['pdk:ihp-open-pdk']
         self.assertTrue(any('osdi/psp103_nqs.osdi' in line for line in ihp_r['spiceinit_lines']))
-        self.assertTrue(any('openvaf-r' in h['name'] for h in ihp_r['source'].get('helper_archives', ())))
+        self.assertTrue(any('openvaf' in h['name'] for h in ihp_r['source'].get('helper_archives', ())))
         self.assertIn('ihp-sg13cmos5l', ihp_r['id_vars'])
 
         ihp_decl = {

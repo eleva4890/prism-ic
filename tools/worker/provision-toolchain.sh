@@ -88,11 +88,11 @@ if not (safe_id.fullmatch(pdk['id']) and safe_sha40.fullmatch(pdk['revision']) a
     raise SystemExit('Invalid PDK entry in lockfile')
 if pdk_src_type not in ('git', 'volare_tar_zst'):
     raise SystemExit(f'Unsupported PDK source_type: {pdk_src_type}')
-post_prof = pdk.get('post_install_profile') or ''
-if post_prof and not safe_id.fullmatch(post_prof):
+post_prof = pdk.get('post_install_profile') or 'NONE'
+if post_prof != 'NONE' and not safe_id.fullmatch(post_prof):
     raise SystemExit(f'Invalid post_install_profile: {post_prof}')
 (out_dir / 'pdk.tsv').write_text(
-    f"{pdk['id']}\t{pdk['revision']}\t{pdk_src_type}\t{pdk['url']}\t{post_prof}\n",
+    f"{pdk['id']}|{pdk['revision']}|{pdk_src_type}|{pdk['url']}|{post_prof}\n",
     encoding='utf-8',
 )
 
@@ -129,12 +129,13 @@ for t in doc.get('tools', []) + doc.get('optional', []):
     if not safe_id.fullmatch(binary):
         raise SystemExit(f"Invalid tool binary: {binary}")
     py_mod = t.get('python_module_name') or ''
-    if not t.get('python_module'):
-        py_mod = ''
-    smoke_args = ' '.join(t.get('smoke_args') or [])
+    if not t.get('python_module') or not py_mod:
+        py_mod = 'NONE'
+    smoke_args = ' '.join(t.get('smoke_args') or []) or 'NONE'
+    # J-01 #2: Use non-whitespace '|' delimiter + NONE sentinel so empty fields never collapse in bash `read`.
     tool_lines.append(
-        f"{t['id']}\t{t['version']}\t{t['source_type']}\t{t['build_profile']}\t{t['url']}\t{t['sha256']}\t"
-        f"{binary}\t{py_mod}\t{smoke_args}\n"
+        f"{t['id']}|{t['version']}|{t['source_type']}|{t['build_profile']}|{t['url']}|{t['sha256']}|"
+        f"{binary}|{py_mod}|{smoke_args}\n"
     )
     for ex in t.get('extra_archives') or []:
         if not (safe_id.fullmatch(ex['name']) and safe_url.fullmatch(ex['url']) and safe_sha64.fullmatch(ex['sha256'])):
@@ -253,7 +254,8 @@ register_ro_mount() {
 }
 
 # Step 2: Provision PDK into versioned directory (atomic swap; never modifies existing revision on error).
-IFS=$'\t' read -r PDK_ID PDK_REV PDK_SRC_TYPE PDK_URL PDK_POST_PROFILE < "${WORK_TMP}/pdk.tsv"
+IFS='|' read -r PDK_ID PDK_REV PDK_SRC_TYPE PDK_URL PDK_POST_PROFILE < "${WORK_TMP}/pdk.tsv"
+[[ "$PDK_POST_PROFILE" == "NONE" ]] && PDK_POST_PROFILE=""
 PDK_TARGET="${PDK_BASE}/${PDK_ID}/${PDK_REV}"
 PDK_STAGE="${PDK_BASE}/${PDK_ID}/.${PDK_REV}.staging.$$"
 mkdir -p "${PDK_BASE}/${PDK_ID}"
@@ -289,7 +291,7 @@ else
     fi
   fi
 
-  # H-05: Compile Verilog-A models to OSDI using SHA-256-pinned openvaf-r helper when declared by recipe.
+  # H-05 / J-01: Compile Verilog-A models to OSDI v0.3 using SHA-256-pinned helper archives.
   if [[ "$PDK_POST_PROFILE" == "ihp-osdi-compile" ]]; then
     HELPER_BIN_DIR="${WORK_TMP}/pdk-helper-bin"
     mkdir -p "$HELPER_BIN_DIR"
@@ -297,7 +299,12 @@ else
       [[ -z "${HNAME:-}" ]] && continue
       HFILE="${WORK_TMP}/${HNAME}"
       fetch_verified_archive "${PDK_ID}-helper" "$HNAME" "$HURL" "$HSHA" "$HFILE"
-      tar -xzf "$HFILE" -C "$HELPER_BIN_DIR" --strip-components=1
+      # Support both root-level bin/lib archives (OpenVAF 23.5.0 + libLLVM 16) and 1-level wrapper archives (openvaf-r).
+      if tar -tzf "$HFILE" | grep -qE '^(\./)?(bin|lib)/'; then
+        tar -xzf "$HFILE" -C "$HELPER_BIN_DIR"
+      else
+        tar -xzf "$HFILE" -C "$HELPER_BIN_DIR" --strip-components=1
+      fi
     done < "${WORK_TMP}/pdk_helpers.tsv"
     VA_DIR="${PDK_STAGE}/${PDK_ID}/libs.tech/verilog-a"
     if [[ ! -f "${VA_DIR}/openvaf-compile-va.sh" ]]; then
@@ -306,7 +313,9 @@ else
     fi
     (
       cd "$VA_DIR"
-      PATH="${HELPER_BIN_DIR}/bin:${PATH}" bash ./openvaf-compile-va.sh
+      LD_LIBRARY_PATH="${HELPER_BIN_DIR}/lib:${LD_LIBRARY_PATH:-}" \
+        PATH="${HELPER_BIN_DIR}/bin:${PATH}" \
+        bash ./openvaf-compile-va.sh
     )
     if [[ ! -s "${PDK_STAGE}/${PDK_ID}/libs.tech/ngspice/osdi/psp103.osdi" ]]; then
       echo "OSDI compilation did not produce psp103.osdi" >&2
@@ -327,8 +336,10 @@ else
 fi
 
 # Step 3: Provision each EDA tool into /opt/prism-tools/<id>/<ver>/ with final --prefix + DESTDIR staging.
-while IFS=$'\t' read -r TID TVER _ TPROF TURL TSHA TBIN TPYMOD TSMOKE; do
+while IFS='|' read -r TID TVER _ TPROF TURL TSHA TBIN TPYMOD TSMOKE; do
   [[ -z "${TID:-}" ]] && continue
+  [[ "$TPYMOD" == "NONE" ]] && TPYMOD=""
+  [[ "$TSMOKE" == "NONE" ]] && TSMOKE=""
   TOOL_TARGET="${TOOLS_BASE}/${TID}/${TVER}"
   TOOL_STAGE="${TOOLS_BASE}/${TID}/.${TVER}.staging.$$"
   STAGE_DESTDIR="${WORK_TMP}/destdir-${TID}-${TVER}"
@@ -444,6 +455,24 @@ KLAYOUT_WRAP
       DESTDIR="$STAGE_DESTDIR" cmake --install "${BUILD_DIR}/build"
       cp -a "${STAGE_DESTDIR}${TOOL_TARGET}/." "$TOOL_STAGE/"
       ;;
+    prebuilt-openvaf-osdi03)
+      tar -xzf "$ARCH_FILE" -C "$TOOL_STAGE"
+      while IFS=$'\t' read -r ETID EVER ENAME EURL ESHA; do
+        [[ "${ETID:-}" == "$TID" && "${EVER:-}" == "$TVER" ]] || continue
+        EFILE="${WORK_TMP}/${TID}-${TVER}-${ENAME}"
+        fetch_verified_archive "${TID}-extra" "$ENAME" "$EURL" "$ESHA" "$EFILE"
+        tar -xzf "$EFILE" -C "$TOOL_STAGE"
+      done < "${WORK_TMP}/tool_extras.tsv"
+      if [[ -f "${TOOL_STAGE}/bin/openvaf" ]]; then
+        mv "${TOOL_STAGE}/bin/openvaf" "${TOOL_STAGE}/bin/.openvaf.real"
+        cat > "${TOOL_STAGE}/bin/openvaf" <<OPENVAF_WRAP
+#!/usr/bin/env bash
+export LD_LIBRARY_PATH="${TOOL_TARGET}/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+exec "${TOOL_TARGET}/bin/.openvaf.real" "\$@"
+OPENVAF_WRAP
+        chmod 0755 "${TOOL_STAGE}/bin/openvaf"
+      fi
+      ;;
     prebuilt-strip1)
       tar -xzf "$ARCH_FILE" -C "$TOOL_STAGE" --strip-components=1
       ;;
@@ -494,6 +523,110 @@ while IFS=$'\t' read -r CID CREF; do
     docker image inspect "$CREF" >/dev/null
   fi
 done < "${WORK_TMP}/containers.tsv"
+
+# Step 4.5 (J-01 #4): Run PDK-level functional smoke checks (including ngspice OSDI transistor current)
+# as $WORKER_USER before ever reporting PROVISIONED PRISM TOOLCHAIN OK.
+PDK_SMOKE_SCRIPT="${WORK_TMP}/run_pdk_smoke.py"
+cat > "$PDK_SMOKE_SCRIPT" <<'PYSMOKE'
+import json, os, re, subprocess, sys, tempfile
+from pathlib import Path
+
+lock = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+pdk_target = Path(sys.argv[2])
+tools_base = Path(sys.argv[3])
+pdk = lock.get('pdk') or {}
+pdk_id = str(pdk.get('id') or '')
+smokes = pdk.get('smoke_checks') or {}
+if not smokes:
+    sys.exit(0)
+
+id_vars = (pdk.get('id_vars') or {}).get(pdk_id) or {}
+tvars = {'pdk_root': str(pdk_target), 'pdk_id': pdk_id, 'pdk_subdir': pdk_id, **id_vars}
+
+tools_by_id = {t['id']: t for t in (lock.get('tools') or [])}
+for tid, sc in smokes.items():
+    tinfo = tools_by_id.get(tid)
+    if not tinfo:
+        continue
+    troot = tools_base / tid / tinfo['version']
+    tbin = troot / 'bin' / (tinfo.get('binary') or tid)
+    if not tbin.is_file():
+        continue
+    first_match = None
+    for pat in (sc.get('required_files') or []):
+        rendered = pat.format(**tvars)
+        hits = sorted(pdk_target.glob(rendered))
+        if not hits:
+            print(f'PDK SMOKE FAILED ({tid}): missing required file pattern {rendered} under {pdk_target}', file=sys.stderr)
+            sys.exit(1)
+        if first_match is None:
+            first_match = hits[0]
+    deck_tpl = sc.get('spice_deck_template')
+    if isinstance(deck_tpl, str) and deck_tpl.strip():
+        with tempfile.TemporaryDirectory(prefix=f'prism-pdk-smoke-{tid}-') as td:
+            sp = Path(td)
+            spiceinit_lines = [ln.format(**tvars) for ln in (pdk.get('spiceinit_lines') or [])]
+            if spiceinit_lines:
+                (sp / '.spiceinit').write_text('\n'.join(spiceinit_lines) + '\n', encoding='utf-8')
+            deck = sp / 'smoke.spice'
+            deck.write_text(deck_tpl.format(**tvars), encoding='utf-8')
+            env = {
+                'PATH': f'{tbin.parent}:/usr/bin:/bin',
+                'HOME': str(sp),
+                'PDK_ROOT': str(pdk_target),
+                'PDK': pdk_id,
+            }
+            res = subprocess.run([str(tbin), '-b', str(deck)], cwd=sp, env=env, capture_output=True, text=True, timeout=60)
+            combined = (res.stdout or '') + '\n' + (res.stderr or '')
+            if res.returncode != 0:
+                print(f'PDK SMOKE FAILED ({tid}): exit {res.returncode}\n{combined[-800:]}', file=sys.stderr)
+                sys.exit(1)
+            expect_re = sc.get('expect_regex')
+            if expect_re:
+                m = re.search(expect_re, combined)
+                if not m:
+                    print(f'PDK SMOKE FAILED ({tid}): output did not match {expect_re}\n{combined[-800:]}', file=sys.stderr)
+                    sys.exit(1)
+                nz = sc.get('expect_nonzero_group')
+                if isinstance(nz, int) and nz > 0 and float(m.group(nz)) == 0.0:
+                    print(f'PDK SMOKE FAILED ({tid}): measured zero current\n{combined[-800:]}', file=sys.stderr)
+                    sys.exit(1)
+        print(f'[PDK-SMOKE] {tid} PASS (non-zero transistor current verified with OSDI)')
+    cmd_tpl = sc.get('command_args_template')
+    if isinstance(cmd_tpl, list) and cmd_tpl:
+        with tempfile.TemporaryDirectory(prefix=f'prism-pdk-cmd-{tid}-') as td:
+            sp = Path(td)
+            args = [str(a).format(**{**tvars, 'first_match': str(first_match or '')}) for a in cmd_tpl]
+            env = {
+                'PATH': f'{tbin.parent}:/usr/bin:/bin',
+                'HOME': str(sp),
+                'PDK_ROOT': str(pdk_target),
+                'PDK': pdk_id,
+            }
+            res = subprocess.run(
+                [str(tbin), *args],
+                cwd=sp,
+                input=sc.get('stdin_text') if isinstance(sc.get('stdin_text'), str) else None,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if res.returncode != 0:
+                combined = (res.stdout or '') + '\n' + (res.stderr or '')
+                print(f'PDK SMOKE FAILED ({tid}): exit {res.returncode}\n{combined[-800:]}', file=sys.stderr)
+                sys.exit(1)
+        print(f'[PDK-SMOKE] {tid} PASS')
+PYSMOKE
+chmod 0644 "$PDK_SMOKE_SCRIPT"
+LOCK_FOR_WORKER="${WORK_TMP}/lock-smoke.json"
+cp "$LOCK_FILE" "$LOCK_FOR_WORKER"
+chmod 0644 "$LOCK_FOR_WORKER"
+chmod 0755 "$WORK_TMP"
+if ! run_as_worker "python3 '${PDK_SMOKE_SCRIPT}' '${LOCK_FOR_WORKER}' '${PDK_TARGET}' '${TOOLS_BASE}'"; then
+  echo "POST-INSTALL PDK SMOKE FAILED (OSDI / PDK compatibility error); aborting." >&2
+  exit 1
+fi
 
 # Step 5: Optional boot-time remount helper registration for WSL restarts.
 if [[ "$INSTALL_BOOT_MOUNT" -eq 1 ]]; then
