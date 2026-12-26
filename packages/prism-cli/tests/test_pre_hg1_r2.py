@@ -453,7 +453,8 @@ class PreHg1Round2Tests(unittest.TestCase):
         # Case C: W_top mixed-signal integration verified PASS -> tapeout allowed (subject to waivers)!
         manifest_ok = copy.deepcopy(manifest_missing_top)
         manifest_ok['layer0_ci']['nodes'].append(
-            {'id': 'W_top', 'node_type': 'Integration', 'can_tapeout': True, 'sim': 'PASS', 'drc': 'PASS', 'lvs': 'PASS'}
+            {'id': 'W_top', 'node_type': 'Integration', 'can_tapeout': True, 'sim': 'PASS', 'drc': 'PASS', 'lvs': 'PASS',
+             'covered_works': ['W_analog', 'W_digital']}
         )
         audit_clean = {**audit, 'verdict': 'PASS_TO_HUMAN', 'waivers': []}
         manifest_ok['layer1_reviewer']['verdict'] = 'PASS_TO_HUMAN'

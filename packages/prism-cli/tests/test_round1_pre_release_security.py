@@ -1,0 +1,1042 @@
+"""Round 1 pre-release security regression tests (ADR-007: R1-P0-01..04, R1-P1-01..09, hardeners)."""
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+from copy import deepcopy
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from prism_core import chip_dag, compute_budget, evidence_graph, hg2_dossier, work_contract
+from prism_core.canonical import canonical, digest
+from prism_core.dag import compile_dag
+from prism_core.plan import PLAN_PATH, validate_plan
+from prism_runtime import approval, cli, confirmation, hg2_chip, oracle_receipts, oracle_runner, personal, review_sheet, trial_ledger, webauthn
+from prism_runtime.documents import parse_dag, parse_json, parse_quantities
+from prism_runtime.git_snapshot import Revision
+
+from tests.test_r23_audit import _git, _make_chip_repo
+
+
+def _run_cli(argv: list[str]) -> tuple[int, dict]:
+    buf = StringIO()
+    with redirect_stdout(buf):
+        rc = cli.main(argv)
+    return rc, json.loads(buf.getvalue())
+
+
+def _fake_strict_owner(repo_id: int) -> dict:
+    ident = {'rp': personal.RP, 'user_id': 'ab' * 32, 'credential': '1234'}
+    return {
+        **ident,
+        'schema': personal.YUBIKEY,
+        'repo': 'local/r1-sec',
+        'repo_id': repo_id,
+        'approver': 'gate-owner',
+        'fingerprint': digest(ident),
+    }
+
+
+class Round1PreReleaseSecurityTests(unittest.TestCase):
+    # =========================================================================
+    # RC-01 (P0, Option A1) + R-A #4 (strict bool revoked)
+    # =========================================================================
+    def test_rc01_strict_freeze_attestation_binds_payload_and_rejects_old_bundle(self):
+        with TemporaryDirectory(prefix='prism-r1-rc01-', dir='/tmp') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            repo.mkdir()
+            info = _make_chip_repo(repo, emit_artifacts=True)
+            head = info['head']
+            repo_id = 61001
+            owner = _fake_strict_owner(repo_id)
+            frozen_files = Revision.at(repo, head).read_head()
+            nodes = compile_dag(parse_dag(frozen_files['governance/dag.yaml']))
+            budget = parse_quantities(frozen_files['governance/budget.yaml'])
+            plan = parse_json(frozen_files[PLAN_PATH])
+            plan_sha = validate_plan(plan, nodes, budget, epoch=1)
+            contract_sha = digest(parse_json(frozen_files['governance/contract.json']))
+            oracle_sha = oracle_runner.oracle_tree_digest(frozen_files)
+            hg1_sha, ral_sha = '1' * 64, '2' * 64
+
+            subject = {
+                'ci': {'merge_sha': head, 'repository_id': repo_id},
+                'work': ['W_digital'],
+                'hg1': {
+                    'epoch': 1,
+                    'contract_sha256': contract_sha,
+                    'plan_sha256': plan_sha,
+                    'oracle_tree_sha256': oracle_sha,
+                    'hg1_manifest_sha256': hg1_sha,
+                    'ralplan_sha256': ral_sha,
+                },
+            }
+            signed_vote = {'decision': 'Approve', 'sequence': 1, 'subject': subject}
+            bundle = {'signed': signed_vote, 'assertion': {'mock': True}}
+            payload = {
+                'schema': approval.FREEZE_ATTESTATION_SCHEMA,
+                'repository_id': repo_id,
+                'repository': owner['repo'],
+                'epoch': 1,
+                'sequence': 1,
+                'merged_sha': head,
+                'contract_sha256': contract_sha,
+                'plan_sha256': plan_sha,
+                'oracle_tree_sha256': oracle_sha,
+                'hg1_manifest_sha256': hg1_sha,
+                'ralplan_sha256': ral_sha,
+                'subject_sha256': digest(subject),
+                'decision_sha256': digest(signed_vote),
+                'work': ['W_digital'],
+                'work_scopes': {'W_digital': list(plan['subagent_tasks']['W_digital']['write_scope'])},
+                'approval_mode': 'strict',
+                'issued_at': 1700000000,
+                'expires_at': 1700003600,
+                'owner_public': owner,
+            }
+            payload_sha = digest(payload)
+            expected_challenge = approval.strict_freeze_attestation_challenge(owner, payload_sha)
+
+            def _fake_verify_freeze(own, chal, assertion):
+                if assertion.get('bound_challenge') != chal.hex():
+                    raise ValueError('strict WebAuthn assertion challenge mismatch')
+
+            att_path = base / 'strict_att.json'
+            valid_doc = {
+                'schema': approval.FREEZE_ATTESTATION_SCHEMA,
+                'revoked': False,
+                'payload': payload,
+                'payload_sha256': payload_sha,
+                'proof': {
+                    'kind': 'strict_webauthn_attestation',
+                    'decision_bundle': bundle,
+                    'attestation_assertion': {'bound_challenge': expected_challenge.hex()},
+                },
+            }
+
+            def _write(doc: dict) -> None:
+                att_path.write_bytes(canonical(doc) + b'\n')
+                os.chmod(att_path, 0o644)
+
+            with (
+                patch.object(personal, 'signed_ballot', return_value=None),
+                patch.object(webauthn, 'verify_freeze_attestation', side_effect=_fake_verify_freeze),
+            ):
+                # Normal control: properly WebAuthn-bound strict attestation succeeds
+                _write(valid_doc)
+                verified = approval.verify_freeze_attestation(
+                    repo, att_path, repo_id=repo_id, merged=head, work_id='W_digital', now=1700000100,
+                )
+                self.assertEqual(verified['approval_mode'], 'strict')
+                self.assertEqual(verified['work'], ['W_digital'])
+
+                # 1. Legacy unsigned strict_webauthn_decision_bundle MUST be rejected
+                legacy = deepcopy(valid_doc)
+                legacy['proof'] = {'kind': 'strict_webauthn_decision_bundle', 'decision_bundle': bundle}
+                _write(legacy)
+                with self.assertRaisesRegex(ValueError, 'strict_webauthn_attestation'):
+                    approval.verify_freeze_attestation(
+                        repo, att_path, repo_id=repo_id, merged=head, work_id='W_digital', now=1700000100,
+                    )
+
+                # 2. Tampering expires_at while keeping old attestation_assertion MUST fail WebAuthn challenge check
+                tampered_exp = deepcopy(valid_doc)
+                tampered_exp['payload']['expires_at'] = 1900000000
+                tampered_exp['payload_sha256'] = digest(tampered_exp['payload'])
+                _write(tampered_exp)
+                with self.assertRaisesRegex(ValueError, 'challenge mismatch'):
+                    approval.verify_freeze_attestation(
+                        repo, att_path, repo_id=repo_id, merged=head, work_id='W_digital', now=1700000100,
+                    )
+
+                # 3. Tampering work list in payload even with re-bound assertion fails signed_vote cross-check
+                tampered_work = deepcopy(valid_doc)
+                tampered_work['payload']['work'] = ['W_digital', 'W_extra']
+                tampered_work['payload']['work_scopes']['W_extra'] = ['workspace/cells/W_extra']
+                tampered_work['payload_sha256'] = digest(tampered_work['payload'])
+                tampered_work['proof']['attestation_assertion'] = {
+                    'bound_challenge': approval.strict_freeze_attestation_challenge(
+                        owner, tampered_work['payload_sha256'],
+                    ).hex(),
+                }
+                _write(tampered_work)
+                with self.assertRaisesRegex(ValueError, 'signed work list mismatch'):
+                    approval.verify_freeze_attestation(
+                        repo, att_path, repo_id=repo_id, merged=head, work_id='W_digital', now=1700000100,
+                    )
+
+                # 4. R-A #4: non-boolean revoked flag MUST be rejected fail-closed
+                for bad_rev in (0, 1, 'false', None, []):
+                    bad_doc = deepcopy(valid_doc)
+                    bad_doc['revoked'] = bad_rev
+                    _write(bad_doc)
+                    with self.subTest(revoked=bad_rev), self.assertRaisesRegex(ValueError, 'revoked flag'):
+                        approval.verify_freeze_attestation(
+                            repo, att_path, repo_id=repo_id, merged=head, work_id='W_digital', now=1700000100,
+                        )
+
+    # =========================================================================
+    # RC-08 (P1) + P1-01 isolation: revoke invalidates pre-existing copies
+    # =========================================================================
+    def test_rc08_freeze_revocation_blocks_preexisting_copy_without_personal_access(self):
+        with TemporaryDirectory(prefix='prism-r1-rc08-', dir='/tmp') as td:
+            base = Path(td)
+            fake_home = base / 'home'
+            fake_home.mkdir(mode=0o700)
+            repo = base / 'chip'
+            repo.mkdir()
+            info = _make_chip_repo(repo, emit_artifacts=True)
+            head = info['head']
+            repo_id = 61008
+            engine_sha, ci_sha = 'a' * 40, 'b' * 40
+
+            att_dir = base / 'att_dir'
+            att_dir.mkdir(mode=0o755)
+            tracked = att_dir / 'tracked.json'
+            same_dir_copy = att_dir / 'preexisting_copy.json'
+            other_dir = base / 'other_dir'
+            other_dir.mkdir(mode=0o755)
+            other_dir_copy = other_dir / 'external_copy.json'
+            central_rev = base / 'central_revocations.json'
+
+            env_patch = {'HOME': str(fake_home), 'PRISM_FREEZE_REVOCATIONS': str(central_rev)}
+            with patch.dict(os.environ, env_patch):
+                personal.register_owner(
+                    repo,
+                    {'schema': personal.TRUSTFUL, 'repo': 'local/r1-rc08', 'repo_id': repo_id, 'approver': 'gate-admin'},
+                    mode='chip',
+                )
+                folder = personal.directory(repo, repo_id)
+                owner = json.loads((folder / 'owner.json').read_text(encoding='utf-8'))
+
+                def _sign(own, ch):
+                    proc = subprocess.run(
+                        [personal.KEYGEN, '-q', '-Y', 'sign', '-f', 'signer', '-n', personal.TRUSTFUL_NAMESPACE],
+                        cwd=folder, env=personal.KEY_ENV, input=ch, capture_output=True, check=True,
+                    )
+                    return proc.stdout.decode('ascii')
+
+                files_h = Revision.at(repo, head).read_head()
+                nodes_h = compile_dag(parse_dag(files_h['governance/dag.yaml']))
+                budget_h = parse_quantities(files_h['governance/budget.yaml'])
+                plan_h = parse_json(files_h[PLAN_PATH])
+                plan_sha_h = validate_plan(plan_h, nodes_h, budget_h, epoch=1)
+                contract_h = parse_json(files_h['governance/contract.json'])
+                l1 = {
+                    'commit_sha': head,
+                    'oracle_tree_sha256': oracle_runner.oracle_tree_digest(files_h),
+                    'measurement': {'blockers': [], 'recipe': 'l1/v1'},
+                }
+                l1['measurement_sha256'] = digest(l1['measurement'])
+                l1_p = base / 'l1.json'
+                l1_p.write_bytes(canonical(l1))
+                plan_p = base / 'plan.json'
+                plan_p.write_bytes(canonical(plan_h))
+                hg1_m = {
+                    'schema': 'prism.hg1-manifest/v1', 'project': 'r1-rc08', 'epoch': 1,
+                    'commit_sha': head, 'plan_sha256': plan_sha_h,
+                }
+                hg1_p = base / 'hg1.json'
+                hg1_p.write_bytes(canonical(hg1_m))
+                subject = {
+                    'schema': 'prism.personal-hg1-subject/v1', 'domain': 'undine',
+                    'ci': {
+                        'schema': 'prism.ci-subject/v1', 'domain': 'undine',
+                        'repository': owner['repo'], 'repository_id': repo_id,
+                        'pr': 1, 'base_sha': head, 'head_sha': head, 'merge_sha': head,
+                        'engine_sha': engine_sha, 'ci_sha': ci_sha,
+                        'run_id': 1, 'attempt': 1, 'gate': 'prism.v1-hg1/v1',
+                        'node': 'hg1_skeleton', 'result_sha256': digest(l1),
+                    },
+                    'hg1': {
+                        'gate_type': 'hg1_skeleton', 'epoch': 1,
+                        'contract_sha256': digest(contract_h),
+                        'plan_sha256': plan_sha_h,
+                        'oracle_tree_sha256': l1['oracle_tree_sha256'],
+                        'l1_measurement_sha256': l1['measurement_sha256'],
+                        'snapshot_sha256': '3' * 64,
+                        'ralplan_sha256': digest(plan_h),
+                        'hg1_manifest_sha256': digest(hg1_m),
+                        'interview_skipped': False,
+                        'interview_skip_acknowledged': False,
+                        'recipe': 'l1/v1',
+                    },
+                    'work': ['W_digital'], 'pi_run_id': '11111111-1111-1111-1111-111111111111',
+                    'verdict': 'PASS', 'watchlist': [],
+                    'approver': owner['approver'], 'fingerprint': owner['fingerprint'],
+                }
+                with patch.object(
+                    confirmation, '_v1_subject',
+                    return_value=(subject, l1, digest(hg1_m), 'rc08 test'),
+                ):
+                    confirmation.confirm_v1_trustful(
+                        repo, repo_id, base, engine_sha, ci_sha, l1_p, 'Approve',
+                        ralplan_path=plan_p, hg1_manifest_path=hg1_p,
+                        prompt=lambda _: {'confirm': True, 'feedback': {}},
+                        authenticate=_sign,
+                    )
+                approval.activate_v1_freeze(repo, repo_id, head, freeze_attestation_out=tracked)
+                shutil.copyfile(tracked, same_dir_copy)
+                shutil.copyfile(tracked, other_dir_copy)
+                os.chmod(same_dir_copy, 0o644)
+                os.chmod(other_dir_copy, 0o644)
+
+                # Before revoke: all 3 copies verify cleanly WITHOUT touching personal.directory!
+                with patch.object(personal, 'directory', side_effect=AssertionError('Worker accessed Personal')):
+                    for p in (tracked, same_dir_copy, other_dir_copy):
+                        res = approval.verify_freeze_attestation(
+                            repo, p, repo_id=repo_id, merged=head, work_id='W_digital',
+                        )
+                        self.assertEqual(res['epoch'], 1)
+
+                # Gate revokes HG1 attestations
+                approval.invalidate_freeze_attestations(folder)
+
+                # After revoke: tracked, same-dir copy, AND external-dir copy (via central revocation list)
+                # ALL fail with 'revoked' WITHOUT accessing personal.directory!
+                with patch.object(personal, 'directory', side_effect=AssertionError('Worker accessed Personal')):
+                    for label, p in (
+                        ('tracked', tracked),
+                        ('same_dir_copy', same_dir_copy),
+                        ('other_dir_copy', other_dir_copy),
+                    ):
+                        with self.subTest(copy=label), self.assertRaisesRegex(ValueError, 'revoked'):
+                            approval.verify_freeze_attestation(
+                                repo, p, repo_id=repo_id, merged=head, work_id='W_digital',
+                            )
+
+    # =========================================================================
+    # RB-01 (P0): Mixed-signal top integration MUST NOT pass with absent coverage
+    # =========================================================================
+    def test_rb01_mixed_signal_top_integration_requires_explicit_coverage_evidence(self):
+        base_manifest = {
+            'project': 'rb01-mixed',
+            'candidate_id': 'cand_rb01',
+            'parent_hg1': {'epoch': 1, 'manifest_sha256': '1' * 64},
+            'layer0_ci': {
+                'all_can_tapeout': True,
+                'hg1_freeze_intact': True,
+                'nodes': [
+                    {'id': 'W_analog', 'node_type': 'AnalogLayout', 'can_tapeout': True, 'drc': 'PASS', 'lvs': 'PASS'},
+                    {'id': 'W_digital', 'node_type': 'DigitalRTL', 'can_tapeout': True, 'drc': 'PASS', 'lvs': 'PASS'},
+                    {'id': 'I_top', 'node_type': 'Integration', 'can_tapeout': True, 'drc': 'PASS', 'lvs': 'PASS'},
+                ],
+                'must_checks': [],
+                'budget_accounting': {
+                    'hard_cap_usd_cents': 1000, 'spent_usd_cents': 100,
+                    'max_cpu_minutes': 120, 'spent_cpu_minutes': 10,
+                    'attempts_used': 1, 'max_attempts': 4, 'usage_verified': True,
+                },
+            },
+            'layer1_reviewer': {'model_id': 'openai-codex/gpt-6.3-astra:high', 'verdict': 'PASS_TO_HUMAN', 'p0_count': 0},
+        }
+        audit = {
+            'schema': 'prism.hg2-reviewer-audit/v1',
+            'candidate_id': 'cand_rb01',
+            'reviewer_model': 'openai-codex/gpt-6.3-astra:high',
+            'verdict': 'PASS_TO_HUMAN',
+            'integrity_checks': {
+                'hg1_oracle_intact': True, 'test_conditions_valid': True,
+                'physical_sanity_ok': True, 'no_margin_cliff': True,
+            },
+            'findings': [], 'waivers': [], 'recommendation': 'APPROVE_TAPEOUT', 'rationale': 'ok',
+        }
+        # Absent covered_works AND absent integration_policy MUST be blocked as Pending Check!
+        blocked = review_sheet.evaluate_signoff_ssot(base_manifest, audit)
+        self.assertFalse(blocked['tapeout_allowed'])
+        self.assertEqual(blocked['overall_status'], 'TAPEOUT_BLOCKED')
+        pnd = [p for p in blocked['pending_checks'] if p['id'] == 'PND-TOP-MIXED-SIGNAL']
+        self.assertEqual(len(pnd), 1)
+        self.assertIn('依存被覆証跡', pnd[0]['summary'])
+
+        # Control: explicit full coverage passes cleanly
+        good = deepcopy(base_manifest)
+        good['layer0_ci']['nodes'][2]['covered_works'] = ['W_analog', 'W_digital']
+        ok = review_sheet.evaluate_signoff_ssot(good, audit)
+        self.assertTrue(ok['tapeout_allowed'], ok['headline_reason'])
+        self.assertEqual(ok['overall_status'], 'READY_FOR_SIGNOFF')
+
+    # =========================================================================
+    # RC-02 (P0) + CLUE-08: Contradictory must_checks & hg2-decision rebuild check
+    # =========================================================================
+    def test_rc02_contradictory_must_check_and_hg2_decision_deterministic_rebuild(self):
+        with TemporaryDirectory(prefix='prism-r1-rc02-', dir='/tmp') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            repo.mkdir()
+            info = _make_chip_repo(repo, emit_artifacts=True)
+            head = info['head']
+            art_dir = base / 'arts'
+            dag_rep = oracle_runner.run_chip_dag(repo, head, head, allow_unfrozen_dry_run=True, artifacts_out=art_dir)
+            dag_rep['freeze_verified'] = True
+            dag_p, hg1_p = base / 'dag.json', base / 'hg1.json'
+            dag_p.write_bytes(canonical(dag_rep))
+            hg1_p.write_bytes(canonical({
+                'schema': 'prism.hg1-manifest/v1', 'project': 'r1-rc02', 'epoch': 1,
+                'commit_sha': head, 'plan_sha256': dag_rep['plan_sha256'],
+            }))
+            l0_p = base / 'layer0.json'
+            l0_res = hg2_chip.build_layer0_from_dag(
+                repo, dag_p, hg1_p, artifacts_dir=art_dir,
+                spent_usd_cents=0, spent_cpu_minutes=0, output_path=l0_p,
+            )
+            self.assertTrue(l0_res['all_can_tapeout'])
+
+            # 1. validate_layer0 rejects passed=True paired with FAIL / Missing / UNVERIFIED text
+            for fld, bad_val in (
+                ('worst_measured', 'FAIL'),
+                ('worst_measured', 'Missing'),
+                ('margin', 'FAIL (Missing)'),
+                ('margin', 'UNVERIFIED'),
+            ):
+                bad_l0 = deepcopy(l0_res['layer0'])
+                bad_l0['must_checks'][0][fld] = bad_val
+                bad_l0['must_checks'][0]['passed'] = True
+                with self.subTest(field=fld, val=bad_val), self.assertRaisesRegex(
+                    ValueError, 'failing/unverified measurement or margin',
+                ):
+                    hg2_dossier.validate_layer0(bad_l0)
+
+            # Negative numeric margin (e.g. '-0.62 C') remains valid when passed=True
+            neg_margin_l0 = deepcopy(l0_res['layer0'])
+            neg_margin_l0['must_checks'][0]['margin'] = '-0.62 C'
+            self.assertTrue(hg2_dossier.validate_layer0(neg_margin_l0))
+
+            # 2. hg2-decision deterministic Layer-0 rebuild check rejects forged layer0.json
+            audit_doc = {
+                'schema': 'prism.hg2-reviewer-audit/v1',
+                'candidate_id': l0_res['layer0']['candidate_id'],
+                'reviewer_model': 'openai-codex/gpt-6.3-astra:high',
+                'verdict': 'PASS_TO_HUMAN',
+                'integrity_checks': {
+                    'hg1_oracle_intact': True, 'test_conditions_valid': True,
+                    'physical_sanity_ok': True, 'no_margin_cliff': True,
+                },
+                'findings': [], 'waivers': [], 'recommendation': 'APPROVE_TAPEOUT', 'rationale': 'ok',
+            }
+            audit_p = base / 'audit.json'
+            audit_p.write_bytes(canonical(audit_doc))
+            models_p = base / 'models.json'
+            models_p.write_bytes(canonical(info['prism']))
+            m_doc = hg2_dossier.build_manifest(l0_res['layer0'], audit_doc, info['prism']['models'])
+            m_p = base / 'hg2_manifest.json'
+            m_p.write_bytes(canonical(m_doc))
+
+            # Control: genuine layer0 matches deterministic rebuild from dag_report + hg1_manifest
+            owner = _fake_strict_owner(61002)
+            folder = base / 'personal_folder'
+            folder.mkdir(mode=0o700)
+            freeze_anchor = {
+                'schema': 'prism.personal-freeze/v1',
+                'epoch': 1,
+                'merged_sha': head,
+                'plan_sha256': dag_rep['plan_sha256'],
+                'work': ['W_digital'],
+            }
+            with (
+                patch.object(hg2_chip.release, 'verify_local', return_value=None),
+                patch.object(
+                    hg2_chip.approval, 'verify_oracle_freeze_locked',
+                    return_value=freeze_anchor,
+                ),
+                patch.object(
+                    hg2_chip.personal, 'history',
+                    return_value=(
+                        {'checkpoint': True, 'response': {'signed': {'decision': 'Approve', 'subject': {'ci': {'merge_sha': head}}}}},
+                        [],
+                        'frozen',
+                    ),
+                ),
+            ):
+                bound = hg2_chip._rebuild_and_bind(
+                    root=repo, folder=folder, owner=owner, repo_id=61002,
+                    engine_root=base, engine_sha='a' * 40, ci_sha='b' * 40,
+                    layer0_path=l0_p, audit_path=audit_p, models_path=models_p, hg2_manifest_path=m_p,
+                    artifacts_dir=art_dir, dag_report_path=dag_p, hg1_manifest_path=hg1_p,
+                )
+                self.assertEqual(bound['subject']['candidate_id'], l0_res['layer0']['candidate_id'])
+
+                # Forged layer0 with altered worst_measured (still passes validate_layer0 alone!) MUST fail rebuild bind!
+                forged_l0 = deepcopy(l0_res['layer0'])
+                forged_l0['must_checks'][3]['worst_measured'] = '1'
+                forged_l0_p = base / 'forged_layer0.json'
+                forged_l0_p.write_bytes(canonical(forged_l0))
+                forged_m = hg2_dossier.build_manifest(forged_l0, audit_doc, info['prism']['models'])
+                forged_m_p = base / 'forged_manifest.json'
+                forged_m_p.write_bytes(canonical(forged_m))
+                with self.assertRaisesRegex(ValueError, 'does not match deterministic rebuild from dag_report'):
+                    hg2_chip._rebuild_and_bind(
+                        root=repo, folder=folder, owner=owner, repo_id=61002,
+                        engine_root=base, engine_sha='a' * 40, ci_sha='b' * 40,
+                        layer0_path=forged_l0_p, audit_path=audit_p, models_path=models_p, hg2_manifest_path=forged_m_p,
+                        artifacts_dir=art_dir, dag_report_path=dag_p, hg1_manifest_path=hg1_p,
+                    )
+
+    # =========================================================================
+    # RA-01 / RB-05 / RC-03 (P0/P1): Non-zero budget defaults & monotonic inheritance
+    # =========================================================================
+    def test_ra01_rb05_rc03_omitted_budget_and_dag_hard_stop_block_hg2_layer0(self):
+        with TemporaryDirectory(prefix='prism-r1-budget-', dir='/tmp') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            repo.mkdir()
+            info = _make_chip_repo(repo, emit_artifacts=True)
+            head = info['head']
+            art_dir = base / 'arts'
+            dag_rep = oracle_runner.run_chip_dag(repo, head, head, allow_unfrozen_dry_run=True, artifacts_out=art_dir)
+            dag_rep['freeze_verified'] = True
+            dag_p, hg1_p = base / 'dag.json', base / 'hg1.json'
+            dag_p.write_bytes(canonical(dag_rep))
+            hg1_p.write_bytes(canonical({
+                'schema': 'prism.hg1-manifest/v1', 'project': 'r1-budget', 'epoch': 1,
+                'commit_sha': head, 'plan_sha256': dag_rep['plan_sha256'],
+            }))
+
+            # 1. RC-03: Omitting --spent-usd-cents / --spent-cpu-minutes on CLI fails closed (NEVER defaults to 0!)
+            rc_omit, out_omit = _run_cli([
+                'hg2-layer0', '--root', str(repo), '--dag-report', str(dag_p),
+                '--hg1-manifest', str(hg1_p), '--artifacts-dir', str(art_dir), '--json',
+            ])
+            self.assertEqual(rc_omit, 1)
+            self.assertFalse(out_omit['all_can_tapeout'])
+            self.assertIs(out_omit['layer0']['budget_accounting']['usage_verified'], False)
+            self.assertTrue(any('compute_budget_unverified' in b for b in out_omit['hard_blockers']))
+
+            # 2. RA-01: dag_report recording hard_stop=True blocks Layer-0 even when caller supplies 0 usage
+            stopped_rep = deepcopy(dag_rep)
+            stopped_rep['compute_budget_status'] = {
+                'schema': compute_budget.STATUS_SCHEMA, 'status': 'STOP', 'hard_stop': True,
+                'usage_verified': True,
+                'usage': {'spent_cpu_ms': 10_000_000, 'spent_cpu_minutes': 167, 'spent_usd_cents': 0, 'attempts_used': 1},
+                'violations': ['compute_budget_exceeded:cpu_minutes (167 > 120)'],
+            }
+            stopped_p = base / 'stopped_dag.json'
+            stopped_p.write_bytes(canonical(stopped_rep))
+            rc_stop, out_stop = _run_cli([
+                'hg2-layer0', '--root', str(repo), '--dag-report', str(stopped_p),
+                '--hg1-manifest', str(hg1_p), '--artifacts-dir', str(art_dir),
+                '--spent-usd-cents', '0', '--spent-cpu-minutes', '0', '--json',
+            ])
+            self.assertEqual(rc_stop, 1)
+            self.assertFalse(out_stop['all_can_tapeout'])
+            self.assertTrue(any('compute_budget_exceeded:budget_stopped' in b for b in out_stop['hard_blockers']))
+            self.assertGreaterEqual(out_stop['layer0']['budget_accounting']['spent_cpu_minutes'], 167)
+
+            # 3. RB-05: --budget-ledger cumulative usage monotonically overrides lower CLI usage
+            bl_path = base / 'budget.json'
+            bl_doc = compute_budget.build_accounting_document(
+                epoch=1, spent_cpu_ms=150 * 60_000, attempts_used=1,
+                attempts_by_work={'W_digital': 1}, spent_usd_cents=50, spent_tokens=100,
+            )
+            bl_path.write_bytes(canonical(bl_doc) + b'\n')
+            rc_bl, out_bl = _run_cli([
+                'hg2-layer0', '--root', str(repo), '--dag-report', str(dag_p),
+                '--hg1-manifest', str(hg1_p), '--artifacts-dir', str(art_dir),
+                '--budget-ledger', str(bl_path),
+                '--spent-usd-cents', '0', '--spent-cpu-minutes', '0', '--json',
+            ])
+            self.assertEqual(rc_bl, 1)
+            self.assertFalse(out_bl['all_can_tapeout'])
+            self.assertTrue(any('compute_budget_exceeded:cpu_minutes (150 > 120)' in b for b in out_bl['hard_blockers']))
+
+    # =========================================================================
+    # RA-02 (P1): evaluate_compute_budget_compliance requires usage_verified & tokens
+    # =========================================================================
+    def test_ra02_evaluate_compute_budget_compliance_requires_usage_verified_and_tokens(self):
+        base_acct = {
+            'hard_cap_usd_cents': 1000,
+            'spent_usd_cents': 100,
+            'max_cpu_minutes': 120,
+            'spent_cpu_minutes': 10,
+            'attempts_used': 1,
+            'max_attempts': 4,
+        }
+        # Missing usage_verified fails closed
+        v_missing = compute_budget.evaluate_compute_budget_compliance(dict(base_acct))
+        self.assertEqual(v_missing, ['compute_budget_unverified: budget.usage_verified is missing'])
+        # Invalid type still raises ValueError even when usage_verified is missing!
+        with self.assertRaisesRegex(ValueError, 'spent_cpu_minutes'):
+            compute_budget.evaluate_compute_budget_compliance({**base_acct, 'spent_cpu_minutes': -1})
+        # max_tokens without spent_tokens fails closed
+        v_tok = compute_budget.evaluate_compute_budget_compliance({**base_acct, 'usage_verified': True, 'max_tokens': 5000})
+        self.assertEqual(v_tok, ['compute_budget_unverified: budget.spent_tokens missing while max_tokens is set'])
+        # Control: usage_verified=True + spent_tokens within cap passes
+        self.assertEqual(
+            compute_budget.evaluate_compute_budget_compliance(
+                {**base_acct, 'usage_verified': True, 'max_tokens': 5000, 'spent_tokens': 4999},
+            ),
+            [],
+        )
+
+    # =========================================================================
+    # RA-03 (P1): Sandbox overlay MUST NOT resurrect candidate-deleted in-scope files
+    # =========================================================================
+    def test_ra03_sandbox_overlay_does_not_resurrect_candidate_deleted_files(self):
+        with TemporaryDirectory(prefix='prism-r1-ra03-', dir='/tmp') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            repo.mkdir()
+            _make_chip_repo(repo, emit_artifacts=False, with_integration=False)
+            # Add obsolete.v explicitly inside W_digital write_scope
+            plan_p = repo / PLAN_PATH
+            plan_doc = json.loads(plan_p.read_text(encoding='utf-8'))
+            plan_doc['subagent_tasks']['W_digital']['write_scope'] = [
+                'workspace/cells/W_digital/rtl/core.v',
+                'workspace/cells/W_digital/rtl/obsolete.v',
+                'workspace/cells/W_digital/design.json',
+            ]
+            plan_p.write_bytes(canonical(plan_doc) + b'\n')
+            dag_p = repo / 'governance/dag.yaml'
+            dag_p.write_text(
+                dag_p.read_text(encoding='utf-8').replace(
+                    '      - workspace/cells/W_digital/rtl/core.v\n',
+                    '      - workspace/cells/W_digital/rtl/core.v\n      - workspace/cells/W_digital/rtl/obsolete.v\n',
+                ),
+                encoding='utf-8',
+            )
+            obsolete = repo / 'workspace/cells/W_digital/rtl/obsolete.v'
+            obsolete.write_text('// stale file in frozen commit\n', encoding='utf-8')
+            # Oracle fails if obsolete.v is still visible!
+            work_py = repo / 'verify/run_work.py'
+            work_py.write_text(
+                'import json\nfrom pathlib import Path\n'
+                'stale_seen = Path("workspace/cells/W_digital/rtl/obsolete.v").exists()\n'
+                'core_ok = "module core" in Path("workspace/cells/W_digital/rtl/core.v").read_text(encoding="utf-8")\n'
+                'ok = core_ok and (not stale_seen)\n'
+                'print(json.dumps({"schema": "prism.work-measurement/v1", "work": "W_digital", "recipe": "dig/v1", '
+                '"corners": ["tt"], "checks": {"func_tb": "Pass" if ok else "Fail", '
+                '"drc_clean": "Pass" if ok else "Fail", "lvs_clean": "Pass" if ok else "Fail"}, '
+                '"metrics": {"stale_seen": int(stale_seen)}, "budget_usage": {"area_um2": 100, "idd_ua": 10}, "artifacts": {}}))\n',
+                encoding='utf-8',
+            )
+            _git(repo, 'add', '.')
+            _git(repo, 'commit', '-q', '-m', 'freeze with obsolete.v')
+            frozen_head = _git(repo, 'rev-parse', 'HEAD')
+
+            # Frozen head itself sees obsolete.v -> Fail
+            res_frozen = oracle_runner.run_work_oracle(repo, frozen_head, frozen_head, 'W_digital', allow_unfrozen_dry_run=True)
+            self.assertEqual(res_frozen['gate']['result'], 'Fail')
+            self.assertEqual(res_frozen['measurement']['metrics']['stale_seen'], 1)
+
+            # Candidate deletes obsolete.v -> sandbox MUST NOT resurrect it from frozen_head!
+            obsolete.unlink()
+            _git(repo, 'add', '-A')
+            _git(repo, 'commit', '-q', '-m', 'delete obsolete.v')
+            cand_head = _git(repo, 'rev-parse', 'HEAD')
+            res_cand = oracle_runner.run_work_oracle(repo, frozen_head, cand_head, 'W_digital', allow_unfrozen_dry_run=True)
+            self.assertEqual(res_cand['gate']['result'], 'Pass', res_cand)
+            self.assertEqual(res_cand['measurement']['metrics']['stale_seen'], 0)
+
+    # =========================================================================
+    # RA-04 / RB-03 / RB-04 / RB-07 (P1): Unified completion verdict & CLI exits
+    # =========================================================================
+    def test_ra04_rb03_rb04_rb07_unified_dag_completion_and_cli_exit_codes(self):
+        # 1. Core evaluate_dag_completion == Runtime evaluate_pr_ci_work_verdict on every failing condition
+        base_run = {
+            'failed_works': {},
+            'dag_status': {
+                'nodes': {
+                    'W_digital': {'status': 'Valid', 'kind': 'Work'},
+                    'A_budget_check': {'status': 'Valid', 'verdict': 'Pass', 'reasons': []},
+                    'I_top': {'status': 'Valid', 'kind': 'Integration'},
+                },
+            },
+            'integration_results': {'I_top': {'gate': {'result': 'Pass'}}},
+            'compute_budget_status': {'status': 'OK', 'hard_stop': False},
+        }
+        self.assertIs(chip_dag.evaluate_dag_completion(base_run)['passed'], True)
+        self.assertIs(oracle_receipts.evaluate_pr_ci_work_verdict(base_run)[0], True)
+
+        for label, mutate, check_fn in (
+            ('budget_check_fail', lambda d: d['dag_status']['nodes']['A_budget_check'].update(verdict='Fail'),
+             lambda c, _e: c['budget_ok'] is False),
+            ('integration_not_valid', lambda d: d['dag_status']['nodes']['I_top'].update(status='Unverified'),
+             lambda c, e: c['unverified_integrations'] == ['I_top'] and e.get('unverified_integrations') == ['I_top']),
+            ('compute_hard_stop', lambda d: d['compute_budget_status'].update(hard_stop=True, status='STOP'),
+             lambda c, e: c['compute_budget_stopped'] is True and 'budget_stopped' in (e.get('stop_reasons') or [])),
+        ):
+            case = deepcopy(base_run)
+            mutate(case)
+            with self.subTest(case=label):
+                c_ver = chip_dag.evaluate_dag_completion(case)
+                r_ok, r_extra = oracle_receipts.evaluate_pr_ci_work_verdict(case)
+                self.assertIs(c_ver['passed'], False)
+                self.assertIs(r_ok, False)
+                self.assertTrue(check_fn(c_ver, r_extra), (c_ver, r_extra))
+
+        # 2. RB-04 & RB-07: oracle-work --budget-ledger returns exit 2 on hard_stop
+        with TemporaryDirectory(prefix='prism-r1-rb04-', dir='/tmp') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            repo.mkdir()
+            info = _make_chip_repo(repo, emit_artifacts=False)
+            head = info['head']
+            bl_path = base / 'budget_ledger.json'
+            bl_doc = compute_budget.build_accounting_document(
+                epoch=1, spent_cpu_ms=0, attempts_used=4,
+                attempts_by_work={'W_digital': 4}, spent_usd_cents=0, spent_tokens=0,
+            )
+            bl_path.write_bytes(canonical(bl_doc) + b'\n')
+            rc_w, out_w = _run_cli([
+                'oracle-work', '--root', str(repo), '--frozen', head, '--candidate', head,
+                '--work', 'W_digital', '--budget-ledger', str(bl_path),
+                '--dry-run', '--json',
+            ])
+            self.assertEqual(rc_w, 2, out_w)
+            self.assertIn('compute_budget_exceeded:attempts', out_w.get('error', ''))
+
+            # oracle-dag --budget-ledger ALSO returns non-zero when hard_stop occurs
+            rc_d, out_d = _run_cli([
+                'oracle-dag', '--root', str(repo), '--frozen', head, '--candidate', head,
+                '--budget-ledger', str(bl_path), '--dry-run', '--json',
+            ])
+            self.assertEqual(rc_d, 2, out_d)
+            self.assertTrue(out_d['compute_budget_status']['hard_stop'])
+
+    # =========================================================================
+    # RB-02 (P1): Ambiguous multi-integration without integration_gate.node fails closed
+    # =========================================================================
+    def test_rb02_ambiguous_multi_integration_without_explicit_gate_node_fails_closed(self):
+        ambig_plan = {
+            'dag': {'work_nodes': ['W_a'], 'integration_nodes': ['I_sub', 'I_top']},
+            'integration_gate': {'required_checks': ['top_lvs'], 'corners': ['tt']},
+        }
+        with self.assertRaisesRegex(ValueError, 'ambiguous top integration node'):
+            work_contract.resolve_top_integration_node(ambig_plan, require_unambiguous=True)
+
+        explicit_plan = deepcopy(ambig_plan)
+        explicit_plan['integration_gate']['node'] = 'I_top'
+        self.assertEqual(work_contract.resolve_top_integration_node(explicit_plan, require_unambiguous=True), 'I_top')
+
+    # =========================================================================
+    # RB-06 / RC-04 / RC-05 / CLUE-03 / R-B schema: Receipt freshness & integrity
+    # =========================================================================
+    def test_rb06_rc04_rc05_clue03_receipt_freshness_toolchain_rules_schema_and_archives(self):
+        with TemporaryDirectory(prefix='prism-r1-rcpt-', dir='/tmp') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            repo.mkdir()
+            info = _make_chip_repo(repo, emit_artifacts=True, with_integration=True)
+            head = info['head']
+            rec1 = base / 'r1.json'
+            rec2 = base / 'r2.json'
+            art1 = base / 'art1'
+
+            oracle_runner.run_chip_dag(
+                repo, head, head, allow_unfrozen_dry_run=True,
+                receipts_out=rec1, artifacts_out=art1,
+            )
+            # RB-06: Chained reuse (--receipts-in r1 --receipts-out r2) preserves archived_artifacts!
+            rep2 = oracle_runner.run_chip_dag(
+                repo, head, head, allow_unfrozen_dry_run=True,
+                receipts_in=rec1, receipts_out=rec2,
+            )
+            self.assertEqual(rep2['executed_works'], [])
+            self.assertEqual(rep2['reused_works'], ['W_digital'])
+            r2_doc = json.loads(rec2.read_text(encoding='utf-8'))
+            self.assertTrue(r2_doc['archived_artifacts']['W_digital']['files'])
+            self.assertTrue(r2_doc['archived_artifacts']['I_top']['files'])
+
+            # CLUE-03: Old-engine receipt missing '@rules' in recorded_inputs is rejected as Stale!
+            old_rules_doc = json.loads(rec1.read_text(encoding='utf-8'))
+            w_rec = old_rules_doc['receipts']['W_digital']['receipt']
+            self.assertEqual(w_rec['recorded_inputs'].get('@rules'), chip_dag.RECEIPT_RULE_DIGEST)
+            w_rec['recorded_inputs'] = {k: v for k, v in w_rec['recorded_inputs'].items() if k != '@rules'}
+            old_rules_doc['receipts']['W_digital']['receipt_sha256'] = digest(w_rec)
+            old_rules_p = base / 'old_rules.json'
+            old_rules_p.write_bytes(canonical(old_rules_doc))
+            rep_old = oracle_runner.run_chip_dag(
+                repo, head, head, allow_unfrozen_dry_run=True,
+                receipts_in=old_rules_p, status_only=True,
+            )
+            self.assertEqual(rep_old['dag_status']['nodes']['W_digital']['status'], 'Stale')
+            self.assertIn('bind_changed:@rules', rep_old['dag_status']['nodes']['W_digital']['reasons'])
+
+            # R-B: Receipt with wrong schema is marked Stale (schema_mismatch)
+            bad_schema_doc = json.loads(rec1.read_text(encoding='utf-8'))
+            bw_rec = bad_schema_doc['receipts']['W_digital']['receipt']
+            bw_rec['schema'] = 'prism.forged-receipt/v0'
+            bad_schema_doc['receipts']['W_digital']['receipt_sha256'] = digest(bw_rec)
+            bad_schema_p = base / 'bad_schema.json'
+            bad_schema_p.write_bytes(canonical(bad_schema_doc))
+            rep_bad_schema = oracle_runner.run_chip_dag(
+                repo, head, head, allow_unfrozen_dry_run=True,
+                receipts_in=bad_schema_p, status_only=True,
+            )
+            self.assertEqual(rep_bad_schema['dag_status']['nodes']['W_digital']['status'], 'Stale')
+            self.assertIn('schema_mismatch', rep_bad_schema['dag_status']['nodes']['W_digital']['reasons'])
+
+            # RC-05: Receipt with stale toolchain_provenance against active toolchain_env is NOT reused!
+            tc_env = {
+                'pdk_id': 'sky130A',
+                'pdk_revision': '9' * 40,
+                'tools': {'ngspice': {'version': '42'}},
+            }
+            stale_tc_doc = json.loads(rec1.read_text(encoding='utf-8'))
+            tw_rec = stale_tc_doc['receipts']['W_digital']['receipt']
+            tw_rec['measurement']['toolchain_provenance'] = {
+                'pdk_id': 'sky130A',
+                'pdk_revision': '0' * 40,  # stale PDK revision!
+                'tools': {'ngspice': {'version': '42'}},
+            }
+            stale_tc_doc['receipts']['W_digital']['receipt_sha256'] = digest(tw_rec)
+            budget_doc = parse_quantities(Revision.at(repo, head).read_head()['governance/budget.yaml'])
+            restored_bad = oracle_receipts._try_restore_single_work(
+                work_id='W_digital',
+                active_receipts={'W_digital': stale_tc_doc['receipts']['W_digital']},
+                receipt_archived_artifacts={},
+                plan=info['plan'],
+                budget=budget_doc,
+                design_digests={'W_digital': tw_rec['design_sha256']},
+                toolchain_env=tc_env,
+            )
+            self.assertIsNone(restored_bad)
+
+            # Also verify wrapped toolchain_env {'env': ..., 'provenance': ...} from resolve_oracle_toolchain_env!
+            restored_wrapped_bad = oracle_receipts._try_restore_single_work(
+                work_id='W_digital',
+                active_receipts={'W_digital': stale_tc_doc['receipts']['W_digital']},
+                receipt_archived_artifacts={},
+                plan=info['plan'],
+                budget=budget_doc,
+                design_digests={'W_digital': tw_rec['design_sha256']},
+                toolchain_env={'env': {}, 'provenance': tc_env},
+            )
+            self.assertIsNone(restored_wrapped_bad)
+
+            # Control: matching toolchain_provenance IS restored cleanly (both direct and wrapped)
+            tw_rec['measurement']['toolchain_provenance']['pdk_revision'] = '9' * 40
+            stale_tc_doc['receipts']['W_digital']['receipt_sha256'] = digest(tw_rec)
+            restored_ok = oracle_receipts._try_restore_single_work(
+                work_id='W_digital',
+                active_receipts={'W_digital': stale_tc_doc['receipts']['W_digital']},
+                receipt_archived_artifacts={},
+                plan=info['plan'],
+                budget=budget_doc,
+                design_digests={'W_digital': tw_rec['design_sha256']},
+                toolchain_env={'env': {}, 'provenance': tc_env},
+            )
+            self.assertIsNotNone(restored_ok)
+            self.assertTrue(restored_ok['reused'])
+
+            # RC-04: Reused dag_report blocked on hg2-layer0 unless --allow-reused-receipts
+            rep2['freeze_verified'] = True
+            dag2_p, hg1_p = base / 'dag2.json', base / 'hg1.json'
+            dag2_p.write_bytes(canonical(rep2))
+            hg1_p.write_bytes(canonical({
+                'schema': 'prism.hg1-manifest/v1', 'project': 'r1-rcpt', 'epoch': 1,
+                'commit_sha': head, 'plan_sha256': rep2['plan_sha256'],
+            }))
+            rc_blk, out_blk = _run_cli([
+                'hg2-layer0', '--root', str(repo), '--dag-report', str(dag2_p),
+                '--hg1-manifest', str(hg1_p), '--artifacts-dir', str(art1),
+                '--spent-usd-cents', '0', '--spent-cpu-minutes', '0', '--json',
+            ])
+            self.assertEqual(rc_blk, 1)
+            self.assertTrue(any('unverified_reused_receipts' in b for b in out_blk['hard_blockers']))
+            rc_allow, out_allow = _run_cli([
+                'hg2-layer0', '--root', str(repo), '--dag-report', str(dag2_p),
+                '--hg1-manifest', str(hg1_p), '--artifacts-dir', str(art1),
+                '--spent-usd-cents', '0', '--spent-cpu-minutes', '0',
+                '--allow-reused-receipts', '--json',
+            ])
+            self.assertEqual(rc_allow, 0, out_allow)
+            self.assertTrue(out_allow['all_can_tapeout'])
+
+    # =========================================================================
+    # RC-07 (P1): Trial is_current requires exact epoch AND candidate_commit match
+    # =========================================================================
+    def test_rc07_trial_is_current_requires_exact_epoch_and_candidate_commit(self):
+        old_commit = 'a' * 40
+        cur_commit = 'd' * 40
+        old_rec = {
+            'schema': 'prism.trial-record/v1',
+            'index': 1,
+            'epoch': 1,
+            'work': 'W_a',
+            'candidate_commit': old_commit,
+            'dut_sha256': 'b' * 64,
+            'result': 'Pass',
+            'reasons': [],
+            'summary': 'W_a Pass',
+            'resolution': '過去候補',
+            'unverified_hypothesis': False,
+            'trial_id': 'cand-new',
+        }
+        # 1. project_trials_for_graph filters by epoch and refuses commit mismatch
+        proj_ep2 = trial_ledger.project_trials_for_graph(
+            [old_rec], current_candidate_id='cand-new', current_candidate_commit=cur_commit, epoch=2,
+        )
+        self.assertEqual(proj_ep2, [])
+        proj_wrong_commit = trial_ledger.project_trials_for_graph(
+            [old_rec], current_candidate_id='cand-new', current_candidate_commit=cur_commit, epoch=1,
+        )
+        self.assertEqual(len(proj_wrong_commit), 1)
+        self.assertIs(proj_wrong_commit[0]['is_current'], False)
+
+        # 2. compile_evidence_graph ignores forged is_current=True on stale epoch/commit trial
+        g = evidence_graph.compile_evidence_graph(
+            project='rc07-test',
+            epoch=2,
+            candidate_id='cand-new',
+            layer0_ci={
+                'worktree_ref': cur_commit,
+                'all_can_tapeout': False,
+                'hg1_freeze_intact': True,
+            },
+            trials=[{
+                'trial_id': 'cand-new',
+                'epoch': 1,
+                'work': 'W_a',
+                'result': 'Pass',
+                'candidate_commit': old_commit,
+                'dut_sha256': 'b' * 64,
+                'is_current': True,  # forged!
+            }],
+        )
+        self.assertEqual(len(g['tables']['trials']), 1)
+        self.assertIs(g['tables']['trials'][0]['is_current'], False)
+        self.assertFalse(any(e['from'] == 'ART:cand-new' and e['kind'] == 'produces' for e in g['edges']))
+
+        # Control: matching epoch AND candidate_commit marks is_current=True
+        g_ok = evidence_graph.compile_evidence_graph(
+            project='rc07-test',
+            epoch=2,
+            candidate_id='cand-new',
+            layer0_ci={'worktree_ref': cur_commit, 'all_can_tapeout': False, 'hg1_freeze_intact': True},
+            trials=[{
+                'trial_id': 'cand-new',
+                'epoch': 2,
+                'work': 'W_a',
+                'result': 'Pass',
+                'candidate_commit': cur_commit,
+                'dut_sha256': 'b' * 64,
+            }],
+        )
+        self.assertIs(g_ok['tables']['trials'][0]['is_current'], True)
+        self.assertTrue(any(e['from'] == 'ART:cand-new' and e['kind'] == 'produces' for e in g_ok['edges']))
+
+    # =========================================================================
+    # RA-05 / RA-06 / U-02: Fail-closed empty graph, missing Check, Strict timestamps
+    # =========================================================================
+    def test_ra05_ra06_u02_empty_graph_missing_budget_check_and_strict_hg2_timestamps(self):
+        # RA-05: Empty layer0_ci & audit default to fail-closed False / BLOCK
+        g_empty = evidence_graph.compile_evidence_graph(project='ra05', epoch=1)
+        self.assertIs(g_empty['meta']['all_can_tapeout'], False)
+        self.assertIs(g_empty['meta']['hg1_freeze_intact'], False)
+        self.assertEqual(g_empty['meta']['reviewer_verdict'], 'BLOCK')
+
+        # RA-06: Missing A_budget_check in dag_report when frozen DAG declares Check -> hard blocker
+        frozen = 'c' * 40
+        dag_nodes = compile_dag({
+            'schema': 'prism.dag/v1',
+            'nodes': [
+                {'id': 'G1_walking_skeleton', 'kind': 'Integration', 'ports': ['out']},
+                {'id': 'W_a', 'kind': 'Work', 'level': 'L2', 'ports': ['out'], 'write_scope': ['workspace/cells/W_a/d.json']},
+                {'id': 'A_budget_check', 'kind': 'Check', 'ports': ['verdict']},
+            ],
+            'edges': [
+                {'from': 'G1_walking_skeleton', 'to': 'W_a', 'kind': 'unlock', 'requires': 'Frozen'},
+                {'from': 'W_a', 'to': 'A_budget_check', 'kind': 'bind', 'port': 'out'},
+            ],
+        })
+        plan = {
+            'epoch': 1,
+            'dag': {'work_nodes': ['W_a'], 'integration_nodes': []},
+            'atomic_gates': {'W_a': {'required_checks': ['drc'], 'budget_axes': ['area_um2']}},
+            'subagent_tasks': {'W_a': {'max_attempts': 4}},
+            'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 120},
+        }
+        l0_missing_chk = hg2_dossier.build_chip_layer0_signoff(
+            dag_report={
+                'frozen_commit': frozen, 'candidate_commit': frozen, 'plan_sha256': digest(plan),
+                'freeze_verified': True,
+                'dag_status': {'nodes': {'W_a': {'status': 'Valid'}}},  # A_budget_check omitted!
+                'executed_works': ['W_a'],
+                'work_results': {'W_a': {'measurement': {
+                    'checks': {'drc': 'Pass'}, 'budget_usage': {'area_um2': 100},
+                    'artifacts': {'final_gds': 'a' * 64, 'extracted_netlist': 'b' * 64},
+                }}},
+                'integration_results': {},
+            },
+            hg1_manifest={'schema': 'prism.hg1-manifest/v1', 'project': 'ra06', 'epoch': 1, 'commit_sha': frozen},
+            plan=plan, budget={'allocations': {'W_a': {'area_um2': 300}}},
+            candidate_id='cand_ra06', official_ci_run_id='run-ra06',
+            dag_nodes_def=dag_nodes, spent_usd_cents=0, spent_cpu_minutes=0,
+        )
+        self.assertFalse(l0_missing_chk['all_can_tapeout'])
+        self.assertTrue(any('missing_budget_check_node' in b for b in l0_missing_chk['hard_blockers']))
+
+        # U-02: Strict HG2 pending challenge rejects future issued_at & non-int timestamps
+        with TemporaryDirectory(prefix='prism-r1-u02-', dir='/tmp') as td:
+            base = Path(td)
+            fake_home = base / 'home'
+            fake_home.mkdir(mode=0o700)
+            repo = base / 'chip'
+            repo.mkdir()
+            _make_chip_repo(repo, emit_artifacts=True)
+            repo_id = 61002
+            owner = _fake_strict_owner(repo_id)
+            with patch.dict(os.environ, {'HOME': str(fake_home)}):
+                personal.register_owner(repo, owner, mode='chip')
+                folder = personal.directory(repo, repo_id)
+                subj = {'candidate_id': 'cand-u02', 'required_waiver_ids': [], 'hg1_freeze_sha256': '1' * 64, 'hg2_manifest_sha256': '2' * 64}
+                manifest = {
+                    'schema': 'prism.hg2-manifest/v1', 'approval_authority': 'external_hg2_webauthn_ledger',
+                    'layer0_ci': {'all_can_tapeout': True}, 'escalation_state': 'READY_FOR_HUMAN', 'required_waiver_ids': [],
+                }
+                bound = {'subject': subj, 'subject_sha256': digest(subj), 'hg2_manifest': manifest, 'ssot': {'tapeout_allowed': True}}
+                dummy = base / 'd.json'
+                dummy.write_text('{}', encoding='utf-8')
+                with (
+                    patch.object(hg2_chip, '_rebuild_and_bind', return_value=bound),
+                    patch.object(hg2_chip, 'time', return_value=1700000000),
+                ):
+                    prep = hg2_chip.prepare_strict_challenge(
+                        repo, repo_id, base, 'a' * 40, 'b' * 40,
+                        layer0_path=dummy, audit_path=dummy, models_path=dummy, hg2_manifest_path=dummy,
+                        human_decision='REJECT_TO_ITERATE',
+                        confirm_subject=bound['subject_sha256'], ttl_sec=60,
+                    )
+                    chal = prep['challenge_sha256']
+                    c_file = folder / f'hg2-challenge-{chal[:16]}.json'
+                    pending = json.loads(c_file.read_text(encoding='utf-8'))
+
+                    # Future issued_at (> now + 60) rejected
+                    assertion_p = base / 'assertion.json'
+                    assertion_p.write_text('{"mock": true}', encoding='utf-8')
+                    bad_future = deepcopy(pending)
+                    bad_future['issued_at'] = 1700000500
+                    bad_future['expires_at'] = 1700000600
+                    c_file.write_bytes(canonical(bad_future))
+                    with self.assertRaisesRegex(ValueError, 'issued_at is in the future'):
+                        hg2_chip.record(
+                            repo, repo_id, base, 'a' * 40, 'b' * 40,
+                            layer0_path=dummy, audit_path=dummy, models_path=dummy, hg2_manifest_path=dummy,
+                            human_decision='REJECT_TO_ITERATE',
+                            confirm_subject=bound['subject_sha256'],
+                            challenge_sha256=chal, webauthn_assertion_path=assertion_p,
+                        )
+
+                    # Non-int expires_at (float/bool) rejected
+                    bad_type = deepcopy(pending)
+                    bad_type['expires_at'] = True
+                    c_file.write_bytes(canonical(bad_type))
+                    with self.assertRaisesRegex(ValueError, 'invalid Strict HG2 pending challenge timestamps'):
+                        hg2_chip.record(
+                            repo, repo_id, base, 'a' * 40, 'b' * 40,
+                            layer0_path=dummy, audit_path=dummy, models_path=dummy, hg2_manifest_path=dummy,
+                            human_decision='REJECT_TO_ITERATE',
+                            confirm_subject=bound['subject_sha256'],
+                            challenge_sha256=chal, webauthn_assertion_path=assertion_p,
+                        )
+
+
+if __name__ == '__main__':
+    unittest.main()

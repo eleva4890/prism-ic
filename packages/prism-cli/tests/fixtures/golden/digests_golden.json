@@ -8,13 +8,13 @@
   },
   "evidence_graph": {
    "flags": {
-    "all_can_tapeout": true,
+    "all_can_tapeout": false,
     "edge_count": 9,
     "node_count": 10
    },
    "input_sha256": "8935d0fbc275f54a994808b22bfc6b857add5e6c90259ef9d35aedc01acfc1e0",
    "output_keys": ["candidate_id", "edges", "epoch", "meta", "nodes", "project", "schema", "tables"],
-   "output_sha256": "99e3cab5026e5a960f5ff2851f0309520a99d1f2694209810669fd5e3344bde1"
+   "output_sha256": "08042312da526fd666242e99748f29d1c4d5cd71f11f46c9cb9a342f766f260a"
   },
   "freeze_attestation_shape": {
    "can_tapeout_in_export_summary": true,
@@ -68,15 +68,15 @@
    "output_sha256": "7a76b1e60b2e6a355d7bb1abea6f49580ee152ffd965bf94ebd49529ac359691"
   },
   "hg2_challenge": {
-   "input_sha256": "bfb0e7d0b2d76dbf882e42320a29125ccf9e5a58f9703379e877c9cb7cbc1b48",
+   "input_sha256": "47a2c88f0b6b0974604b922f0360150578337a572dc195992ab23c33bb7d1b7f",
    "output_keys": null,
-   "output_sha256": "1974774cffa12189086e4ccc4be94b54e40afeb3a07624ec125175cc7c04fbf3"
+   "output_sha256": "9b4793a201dca58944650457d8ae3b5e1c02feac944af54092480ccabc29f7d0"
   },
   "hg2_manifest": {
    "flags": {
     "escalation_state": "READY_FOR_HUMAN"
    },
-   "input_sha256": "84ddb93b06b0807bfc23ab1f28e5acf3240cf5c5e9870ac40d0745fd01d3a8ec",
+   "input_sha256": "8159740feb96e05a916f401c44de3c3ac1d5c2e6c88d3d5a862a68ffff7322fd",
    "manifest_fields": [
     "approval_authority",
     "can_approve_from_file",
@@ -109,7 +109,7 @@
     "tapeout_artifacts",
     "worktree_ref"
    ],
-   "output_sha256": "fcd2d835565e22c39898ac6a56fdd91656612a21c731d8f065f7043a8b9193d1"
+   "output_sha256": "07b35742810bcab04e4a395149551f311a2e764359345462de594d054aabaf88"
   },
   "layer0_signoff": {
    "flags": {
@@ -135,7 +135,7 @@
     "visuals",
     "worktree_ref"
    ],
-   "output_sha256": "d37b53fb4b0b2547f29be4532995a149f181fd33216795ef6f96c9fda558d293"
+   "output_sha256": "1c5dbfde75ed92154bb39b0a95056cf207c8e395b8ff77512bb95acb891f5311"
   },
   "layer0_signoff_missing_artifacts": {
    "flags": {
@@ -162,7 +162,7 @@
     "visuals",
     "worktree_ref"
    ],
-   "output_sha256": "09d462c55eb0681cdd7e129e0f8011dc8111c1a345f05bead5564b1ea27542ca"
+   "output_sha256": "2fc0ba5d960c18c32a3f05b14c61d795921d1b60daacec01ad4a67a3357f9e0a"
   },
   "oracle_tree_digest": {
    "documents": [

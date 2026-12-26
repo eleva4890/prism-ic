@@ -46,7 +46,8 @@ def _layer0(*, all_ok=True, hard_blockers=(), freeze_intact=True):
             {'id': 'W_digital', 'node_type': 'DigitalRTL', 'formal': 'PASS', 'pre_sim': 'PASS',
              'drc': 'PASS', 'lvs': 'PASS', 'pex_post_sim': 'PASS', 'can_tapeout': True},
             {'id': 'I_sensor', 'node_type': 'Integration', 'formal': 'PASS', 'pre_sim': 'PASS',
-             'drc': 'PASS (0 err / 1 warn)', 'lvs': 'PASS', 'pex_post_sim': 'PASS', 'can_tapeout': all_ok},
+             'drc': 'PASS (0 err / 1 warn)', 'lvs': 'PASS', 'pex_post_sim': 'PASS', 'can_tapeout': all_ok,
+             'covered_works': ['W_analog', 'W_digital']},
         ],
         'must_checks': [
             {'contract_id': 'C-01', 'metric': '1pt Error (3sigma)', 'must_limit': '<= 1.0 C',
@@ -60,6 +61,7 @@ def _layer0(*, all_ok=True, hard_blockers=(), freeze_intact=True):
             'hard_cap_usd_cents': 2500, 'spent_usd_cents': 1620,
             'max_cpu_minutes': 240, 'spent_cpu_minutes': 155,
             'attempts_used': 3, 'max_attempts': 5,
+            'usage_verified': True,
         },
         'visuals': ['evidence/visuals/layout_top.png', 'evidence/visuals/key_waveforms.png'],
         'hard_blockers': list(hard_blockers),

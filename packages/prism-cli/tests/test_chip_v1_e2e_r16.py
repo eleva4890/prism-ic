@@ -643,6 +643,7 @@ class R16FindingsTests(unittest.TestCase):
                     '--dag-report', str(dag_report_path),
                     '--hg1-manifest', str(hg1_manifest_path),
                     '--artifacts-dir', str(art_dir),
+                    '--spent-usd-cents', '0', '--spent-cpu-minutes', '0',
                     '--output', str(layer0_path), '--json',
                 )
                 self.assertEqual(rc, 0, l0_out)

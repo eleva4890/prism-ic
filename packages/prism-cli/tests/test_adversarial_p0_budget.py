@@ -451,7 +451,8 @@ class AdversarialP0BudgetTests(unittest.TestCase):
             )
             rc4, out4 = _run_cli([
                 'hg2-layer0', '--root', str(repo_ok), '--dag-report', str(dag_p_ok),
-                '--hg1-manifest', str(hg1_p_ok), '--artifacts-dir', str(art_dir), '--json',
+                '--hg1-manifest', str(hg1_p_ok), '--artifacts-dir', str(art_dir),
+                '--spent-usd-cents', '0', '--spent-cpu-minutes', '0', '--json',
             ])
             self.assertEqual(rc4, 0, out4)
             self.assertTrue(out4['all_can_tapeout'])
@@ -498,7 +499,9 @@ class AdversarialP0BudgetTests(unittest.TestCase):
             )
 
             # 1. Normal archive pair -> verified and technical pass, can_tapeout False
-            res_ok = hg2_chip.build_layer0_from_dag(repo, dag_p, hg1_p, artifacts_dir=art_dir)
+            res_ok = hg2_chip.build_layer0_from_dag(
+                repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_usd_cents=0, spent_cpu_minutes=0,
+            )
             self.assertTrue(res_ok['all_can_tapeout'])
             self.assertFalse(res_ok['can_tapeout'])
             self.assertEqual(res_ok['verified_archived_artifacts'], 3)

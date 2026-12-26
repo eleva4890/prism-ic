@@ -247,7 +247,9 @@ class P1RuntimeE2ETests(unittest.TestCase):
             hg1_p.write_bytes(canonical(hg1_m))
             l0_p = base / 'layer0.json'
             l0_res = hg2_chip.build_layer0_from_dag(
-                repo, dag_p, hg1_p, artifacts_dir=art_dir, output_path=l0_p)
+                repo, dag_p, hg1_p, artifacts_dir=art_dir,
+                spent_usd_cents=0, spent_cpu_minutes=0, output_path=l0_p,
+            )
             self.assertTrue(l0_res['all_can_tapeout'])
             self.assertFalse(l0_res['can_tapeout'])
 

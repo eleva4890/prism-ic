@@ -335,6 +335,7 @@ class ComputeBudgetCorePolicyTests(unittest.TestCase):
                 'max_attempts': 4,
                 'max_tokens': 1003,
                 'spent_tokens': 950,
+                'usage_verified': True,
             }),
             [],
         )
@@ -895,6 +896,7 @@ class F3VerificationRegressionTests(unittest.TestCase):
             'spent_cpu_minutes': 10,
             'attempts_used': 1,
             'max_attempts': 4,
+            'usage_verified': True,
         }
         # Omitted optional keys -> accepted.
         self.assertEqual(hg2_dossier.evaluate_compute_budget_compliance(dict(base_acct)), [])

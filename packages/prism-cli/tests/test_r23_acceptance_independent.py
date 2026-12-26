@@ -178,8 +178,13 @@ class GateAcceptance(OfflineCase):
         return data
 
     def layer_cli(self, report, *args, rc=0):
+        extra = list(args)
+        if '--spent-usd-cents' not in extra:
+            extra.extend(['--spent-usd-cents', '0'])
+        if '--spent-cpu-minutes' not in extra:
+            extra.extend(['--spent-cpu-minutes', '0'])
         data = self.invoke('hg2-layer0', '--root', self.repo, '--hg1-manifest', self.hg1,
-                           '--dag-report', write_json(self.base / 'dag.json', report), *args, rc=rc)
+                           '--dag-report', write_json(self.base / 'dag.json', report), *extra, rc=rc)
         if rc != 2:
             self.assertIs(data['can_tapeout'], False)
             self.assertIs(data['all_can_tapeout'], rc == 0)
@@ -231,7 +236,8 @@ class GateAcceptance(OfflineCase):
         if 'measurement_sha256' in top:
             top['measurement_sha256'] = digest(top['measurement'])
         result = hg2_chip.build_layer0_from_dag(
-            self.repo, write_json(self.base / 'missing-pex.json', report), self.hg1)
+            self.repo, write_json(self.base / 'missing-pex.json', report), self.hg1,
+            spent_usd_cents=0, spent_cpu_minutes=0)
         layer = result['layer0']
         self.assertIs(result['can_tapeout'], False)
         self.assertEqual(
@@ -356,7 +362,11 @@ class GateAcceptance(OfflineCase):
             self.assertTrue(old['archived_artifacts']['files'])
             self.assertEqual(new['archived_artifacts'], old['archived_artifacts'])
         self.assertEqual(resumed['artifact_manifest_sha256'], fresh['artifact_manifest_sha256'])
-        after = self.layer_cli(resumed, '--artifacts-dir', self.archive)
+        # RC-04 (Decision B1): Official Layer-0 blocks reused unsigned receipts by default.
+        blocked_reused = self.layer_cli(resumed, '--artifacts-dir', self.archive, rc=1)
+        self.assertIn('unverified_reused_receipts', ' '.join(blocked_reused['hard_blockers']))
+        # Diagnostic opt-in preserves P1-03 rehash equivalence.
+        after = self.layer_cli(resumed, '--artifacts-dir', self.archive, '--allow-reused-receipts')
         for key in ('final_gds_sha256', 'extracted_netlist_sha256'):
             self.assertEqual(before['layer0']['tapeout_artifacts'][key], after['layer0']['tapeout_artifacts'][key])
         for key in ('nodes', 'must_checks', 'all_can_tapeout', 'hard_blockers'):
@@ -435,9 +445,10 @@ class GateAcceptance(OfflineCase):
         report = self.run_dag()
 
         def layer(**usage):
+            kwargs = {'spent_usd_cents': 0, 'spent_cpu_minutes': 0, **usage}
             return hg2_dossier.build_chip_layer0_signoff(
                 dag_report=report, hg1_manifest=self.manifest, plan=self.plan, budget=self.budget,
-                candidate_id='sample', official_ci_run_id='synthetic-23', **usage)
+                candidate_id='sample', official_ci_run_id='synthetic-23', **kwargs)
 
         cap = self.plan['compute_budget']['max_cpu_minutes']
         for spent in (cap - 1, cap, cap + 1, 999999, None, -1):
@@ -455,7 +466,7 @@ class GateAcceptance(OfflineCase):
                         hg2_dossier.validate_layer0(dict(result, all_can_tapeout=True))
 
         limits = {'hard_cap_usd_cents': 17, 'max_cpu_minutes': 37, 'max_tokens': 4103, 'max_attempts': 5}
-        usage = dict(limits, spent_usd_cents=0, spent_cpu_minutes=0, spent_tokens=0, attempts_used=0)
+        usage = dict(limits, spent_usd_cents=0, spent_cpu_minutes=0, spent_tokens=0, attempts_used=0, usage_verified=True)
         for name, axis, limit in [('spent_usd_cents', 'usd_cents', 17), ('spent_cpu_minutes', 'cpu_minutes', 37),
                                   ('spent_tokens', 'tokens', 4103), ('attempts_used', 'attempts', 5)]:
             for amount in (limit - 1, limit, limit + 1, None, -1, True, 0.5):
@@ -889,7 +900,8 @@ class SignoffAcceptance(OfflineCase):
                     'epoch': 1, 'plan_sha256': plan_sha}
         return hg2_dossier.build_chip_layer0_signoff(
             dag_report=report, hg1_manifest=manifest, plan=plan, budget=budget, candidate_id='demo',
-            official_ci_run_id='local-f3', contract={'design_kind': kind}, dag_nodes_def=nodes)
+            official_ci_run_id='local-f3', contract={'design_kind': kind}, dag_nodes_def=nodes,
+            spent_usd_cents=0, spent_cpu_minutes=0)
 
     def audit(self, layer):
         return {
