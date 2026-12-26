@@ -839,6 +839,284 @@ class R16FindingsTests(unittest.TestCase):
         self.assertNotIn('$', svg)
         self.assertNotIn('USD', svg)
 
+    def test_r19_oracle_work_patch_and_hg1_decision_activate_commit(self):
+        """P1 fixes: public hg1-decision --mode chip --activate [--commit] and oracle-work --patch."""
+        import io
+        from contextlib import redirect_stdout
+        with TemporaryDirectory(prefix='prism-r19-', dir='/tmp') as td:
+            base = Path(td)
+            fake_home = base / 'home'
+            fake_home.mkdir(mode=0o700)
+            repo = base / 'chip'
+            repo.mkdir()
+            ext = base / 'ext'
+            ext.mkdir()
+            engine_root = Path(__file__).resolve().parents[3]
+            engine_sha = '1' * 40
+            ci_sha = 'a' * 40
+
+            recipes_dir = base / 'recipes'
+            (recipes_dir / 'pdk').mkdir(parents=True)
+            (recipes_dir / 'tools').mkdir(parents=True)
+            (recipes_dir / 'pdk/demo-pdk.json').write_text(json.dumps({
+                'schema': 'prism.toolchain-recipe/v1',
+                'kind': 'pdk',
+                'id': 'demo-pdk',
+                'license': 'MIT',
+                'description': 'Synthetic test PDK',
+                'supported_ids': ['generic-demo'],
+                'install_root_template': '/opt/prism-pdk/{pdk_id}/{revision}',
+                'required_files': ['pdk.marker'],
+                'env_vars': {'PDK_ROOT': '{pdk_root}'},
+                'spiceinit': [],
+                'source': {'type': 'git', 'url': 'https://example.invalid/demo.git', 'pinned_revisions': {'2' * 40: []}},
+            }), encoding='utf-8')
+            (recipes_dir / 'tools/demo-py.json').write_text(json.dumps({
+                'schema': 'prism.toolchain-recipe/v1',
+                'kind': 'tool',
+                'id': 'demo-py',
+                'license': 'PSF',
+                'description': 'Python 3 test tool',
+                'binary': 'python3',
+                'install_root_template': '/opt/prism-tools/{id}/{version}',
+                'version_args': ['--version'],
+                'version_regex': r'Python\s+([0-9]+\.[0-9]+\.[0-9]+)',
+                'smoke_args': ['--version'],
+                'releases': [{
+                    'version': '3.11.0',
+                    'source_type': 'source_tarball',
+                    'url': 'https://example.invalid/python.tar.gz',
+                    'sha256': '3' * 64,
+                }],
+            }), encoding='utf-8')
+            pdk_base = base / 'pdk_base'
+            pdk_ver = pdk_base / 'generic-demo' / ('2' * 40)
+            pdk_ver.mkdir(parents=True)
+            (pdk_ver / 'pdk.marker').write_text('ok\n', encoding='utf-8')
+
+            _make_full_chip_repo(repo, with_integration_gate=False, with_toolchain=True)
+            # Start with a failing W_digital design so Stage 1 fails and --patch fixes it cleanly
+            (repo / 'workspace/cells/W_digital/rtl/sar_ctrl.v').write_text('module broken(); endmodule\n', encoding='utf-8')
+            (repo / 'workspace/cells/W_digital/design.json').write_text(
+                json.dumps({'ok': False, 'area_um2': 12000, 'idd_ua': 80}) + '\n',
+                encoding='utf-8',
+            )
+            _git(repo, 'add', '.')
+            _git(repo, 'commit', '-m', 'initial failing W_digital before freeze')
+            head = _git(repo, 'rev-parse', 'HEAD')
+
+            def run_cli(argv: list[str], *, stdin_text: str | None = None) -> tuple[int, dict]:
+                buf = io.StringIO()
+                old_stdin = cli.sys.stdin
+                if stdin_text is not None:
+                    cli.sys.stdin = type(
+                        '_FakeStdin', (), {'buffer': io.BytesIO(stdin_text.encode('utf-8'))},
+                    )()
+                try:
+                    with redirect_stdout(buf):
+                        rc = cli.main(argv)
+                finally:
+                    cli.sys.stdin = old_stdin
+                return rc, json.loads(buf.getvalue())
+
+            tc_env_patch = {
+                'HOME': str(fake_home),
+                'PRISM_TOOLCHAIN_RECIPES': str(recipes_dir),
+                'PRISM_PDK_BASE': str(pdk_base),
+            }
+            with (
+                patch.dict(os.environ, tc_env_patch),
+                patch('prism_runtime.release.verify_local', return_value={'ok': True}),
+                patch('prism_runtime.trustful._operator', return_value=None),
+            ):
+                # 1. Pre-HG1 L1 + ralplan + hg1-dossier
+                l1 = oracle_runner.run_l1_oracle(repo, head)
+                l1_path = ext / 'l1.json'
+                l1_path.write_text(canonical(l1).decode('utf-8'), encoding='utf-8')
+                ev = pre_hg1_runner.run_ralplan_evidence_pass(repo, head)
+                self.assertEqual(ev['status'], 'EVIDENCE_READY', ev)
+                from prism_core.pre_hg1 import synthesize_skipped_intent
+                synth_intent = synthesize_skipped_intent(
+                    project_name=repo.name,
+                    contract=json.loads((repo / 'governance/contract.json').read_text(encoding='utf-8')),
+                    budget=pre_hg1_runner.parse_quantities((repo / 'governance/budget.yaml').read_bytes()),
+                    floorplan_text=(repo / 'governance/floorplan.yaml').read_text(encoding='utf-8'),
+                    plan=json.loads((repo / 'governance/plan.json').read_text(encoding='utf-8')),
+                )
+                ralplan = {
+                    'schema': 'prism.ralplan/v1',
+                    'project': synth_intent['project'],
+                    'epoch': 1,
+                    'intent_sha256': digest(synth_intent),
+                    'interview_skipped': True,
+                    'max_iterations': 5,
+                    'status': 'CONSENSUS_APPROVED',
+                    'iterations': [{
+                        'iteration': 1,
+                        'snapshot_sha256': ev['snapshot_sha256'],
+                        'planner_blueprint': {
+                            'principles': ['Preserve >=15% reserve', 'Keep write_scope strict', 'Use real oracles'],
+                            'decision_drivers': ['Area <= 50000', 'Current <= 500', 'Clean RTL/DRC/LVS'],
+                            'options': [
+                                {'option_id': 'OPT1', 'title': 'Standard RTL', 'pros': ['Low area'], 'cons': ['None'],
+                                 'status': 'SELECTED', 'rationale': 'Fits reserve'},
+                                {'option_id': 'OPT2', 'title': 'Custom', 'pros': ['Fast'], 'cons': ['Complex'],
+                                 'status': 'RULED_OUT', 'rationale': 'Not needed'},
+                            ],
+                            'adr': {'decision': 'OPT1', 'drivers': ['Area'], 'alternatives_considered': ['OPT2'],
+                                    'why_chosen': 'Lowest risk', 'consequences': ['Need RTL fix'], 'follow_ups': []},
+                            'meso_slack_plan': [],
+                            'plot_plan': [{'plot_id': 'P1', 'title': 'RTL', 'kind': 'table', 'x_axis': 'corner',
+                                           'y_axis': 'pass', 'sweeps_planned': 1, 'spec_limit_overlay': 'all Pass'}],
+                            'planned_coverage': [{'test_id': 'T1', 'test': 'func_tb', 'work': 'W_digital',
+                                                  'planned': 1, 'require_dut_sha256': True, 'note': ''}],
+                            'pre_mortem': [
+                                {'id': 'PM1', 'category': 'physics_cliff', 'scenario': 'Area grows', 'impact': 'Fail',
+                                 'mitigation_summary': 'Check DRC', 'mitigation_ref': {'kind': 'work_check', 'work': 'W_digital', 'target': 'drc_clean'}},
+                                {'id': 'PM2', 'category': 'reward_hacking', 'scenario': 'Swap DUT', 'impact': 'Cheat',
+                                 'mitigation_summary': 'DUT hash lock', 'mitigation_ref': {'kind': 'dut_equivalence', 'work': 'W_digital', 'target': 'require_dut_sha256'}},
+                                {'id': 'PM3', 'category': 'reward_hacking', 'scenario': 'TB edit', 'impact': 'Cheat',
+                                 'mitigation_summary': 'Tamper lock', 'mitigation_ref': {'kind': 'write_scope_lock', 'work': 'Top', 'target': 'verify_write_scope'}},
+                            ],
+                            'assumptions_and_exclusions': [],
+                        },
+                        'feasibility_evidence': ev['feasibility_evidence'],
+                        'walking_skeleton_evidence': ev['walking_skeleton_evidence'],
+                        'challenger_review': {
+                            'model': 'google-ai-ultra/gemini-4-carbon:high',
+                            'snapshot_sha256': ev['snapshot_sha256'],
+                            'verdict': 'PASS',
+                            'steelman_summary': 'Feasible with 70% reserve',
+                            'work_convergence_ok': True,
+                            'concerns': [],
+                        },
+                        'critic_review': {
+                            'model': 'openai-codex/gpt-6.3-astra:high',
+                            'snapshot_sha256': ev['snapshot_sha256'],
+                            'verdict': 'APPROVE',
+                            'p0_loopholes': [],
+                            'p1_findings': [],
+                            'macro_guards_verified': True,
+                            'rationale': 'All controls verified',
+                        },
+                    }],
+                }
+                rp_path = ext / 'ralplan.json'
+                rp_path.write_text(canonical(ralplan).decode('utf-8'), encoding='utf-8')
+                hg1_dir = ext / 'hg1'
+                rc_dos, _ = run_cli([
+                    'hg1-dossier', '--root', str(repo), '--skip-interview',
+                    '--ralplan', str(rp_path), '--output', str(hg1_dir), '--json',
+                ])
+                self.assertEqual(rc_dos, 0)
+                hm_path = hg1_dir / 'hg1_manifest.json'
+
+                # 2. Register, Approve, and ACTIVATE via public CLI `hg1-decision --mode chip --activate --commit`
+                rc_reg, _ = run_cli([
+                    'hg1-trustful', '--mode', 'chip', '--root', str(repo), '--repo-id', '77',
+                    '--engine-root', str(engine_root), '--engine-sha', engine_sha, '--ci-sha', ci_sha,
+                    '--register', '--repo', 'local/r19-chip', '--approver', 'tester', '--confirm-register', '--json',
+                ])
+                self.assertEqual(rc_reg, 0)
+                rc_ins, ins_doc = run_cli([
+                    'hg1-trustful', '--mode', 'chip', '--root', str(repo), '--repo-id', '77',
+                    '--engine-root', str(engine_root), '--engine-sha', engine_sha, '--ci-sha', ci_sha,
+                    '--inspect', '--l1-report', str(l1_path), '--ralplan', str(rp_path),
+                    '--hg1-manifest', str(hm_path), '--skip-interview', '--json',
+                ])
+                self.assertEqual(rc_ins, 0)
+                rc_app, _ = run_cli([
+                    'hg1-trustful', '--mode', 'chip', '--root', str(repo), '--repo-id', '77',
+                    '--engine-root', str(engine_root), '--engine-sha', engine_sha, '--ci-sha', ci_sha,
+                    '--decision', 'Approve', '--confirm-subject', ins_doc['subject_sha256'],
+                    '--l1-report', str(l1_path), '--ralplan', str(rp_path),
+                    '--hg1-manifest', str(hm_path), '--skip-interview', '--json',
+                ])
+                self.assertEqual(rc_app, 0)
+
+                rc_act, act_doc = run_cli([
+                    'hg1-decision', '--mode', 'chip', '--root', str(repo), '--repo-id', '77',
+                    '--engine-root', str(engine_root), '--engine-sha', engine_sha, '--ci-sha', ci_sha,
+                    '--activate', '--commit', head, '--json',
+                ])
+                self.assertEqual(rc_act, 0, act_doc)
+                self.assertEqual(act_doc['status'], 'frozen')
+                self.assertTrue(act_doc['g1_frozen'])
+                self.assertTrue(act_doc['work_released'])
+
+                rc_st, st_doc = run_cli([
+                    'hg1-decision', '--mode', 'chip', '--root', str(repo), '--repo-id', '77',
+                    '--engine-root', str(engine_root), '--engine-sha', engine_sha, '--ci-sha', ci_sha,
+                    '--status', '--commit', head, '--json',
+                ])
+                self.assertEqual(rc_st, 0, st_doc)
+                self.assertTrue(st_doc['freeze_verified'])
+
+                # 3. Stage 1 oracle-work fails on frozen HEAD; then `--patch -` fixes it in an isolated commit!
+                rc_s1, s1_doc = run_cli([
+                    'oracle-work', '--root', str(repo), '--frozen', head, '--candidate', head,
+                    '--work', 'W_digital', '--repo-id', '77', '--json',
+                ])
+                self.assertEqual(rc_s1, 1)
+                self.assertEqual(s1_doc['gate']['result'], 'Fail')
+                self.assertTrue(s1_doc['freeze_verified'])
+
+                # 3a. Out-of-scope patch is rejected fail-closed
+                evil_patch = {
+                    'work': 'W_digital',
+                    'files': [{'path': 'verify/run_work.py', 'content': 'print("hack")'}],
+                    'rationale': 'attempt to edit oracle',
+                }
+                rc_evil, evil_doc = run_cli([
+                    'oracle-work', '--root', str(repo), '--frozen', head, '--candidate', head,
+                    '--work', 'W_digital', '--repo-id', '77', '--patch', '-', '--json',
+                ], stdin_text=json.dumps(evil_patch))
+                self.assertEqual(rc_evil, 2)
+                self.assertEqual(evil_doc['result'], 'Blocked')
+
+                # 3b. Unchanged patch is rejected fail-closed
+                noop_patch = {
+                    'work': 'W_digital',
+                    'files': [{'path': 'workspace/cells/W_digital/rtl/sar_ctrl.v', 'content': 'module broken(); endmodule\n'}],
+                    'rationale': 'no change',
+                }
+                rc_noop, noop_doc = run_cli([
+                    'oracle-work', '--root', str(repo), '--frozen', head, '--candidate', head,
+                    '--work', 'W_digital', '--repo-id', '77', '--patch', '-', '--json',
+                ], stdin_text=json.dumps(noop_patch))
+                self.assertEqual(rc_noop, 2)
+                self.assertIn('unchanged work_design_patch', noop_doc['error'])
+
+                # 3c. Valid multi-file nested write_scope patch materializes isolated commit and PASSES!
+                fix_patch = {
+                    'work': 'W_digital',
+                    'files': [
+                        {'path': 'workspace/cells/W_digital/rtl/sar_ctrl.v', 'content': 'module sar_ctrl(); endmodule\n'},
+                        {'path': 'workspace/cells/W_digital/design.json',
+                         'content': json.dumps({'ok': True, 'area_um2': 12000, 'idd_ua': 80}) + '\n'},
+                    ],
+                    'rationale': 'Implement sar_ctrl module and mark ok=true inside W_digital write_scope',
+                }
+                rc_fix, fix_doc = run_cli([
+                    'oracle-work', '--root', str(repo), '--frozen', head, '--candidate', head,
+                    '--work', 'W_digital', '--repo-id', '77', '--patch', '-', '--json',
+                ], stdin_text=json.dumps(fix_patch))
+                self.assertEqual(rc_fix, 0, fix_doc)
+                self.assertEqual(fix_doc['gate']['result'], 'Pass')
+                self.assertEqual(fix_doc['parent_commit'], head)
+                self.assertNotEqual(fix_doc['candidate_commit'], head)
+                self.assertEqual(len(fix_doc['patch_sha256']), 64)
+                # Working tree and HEAD must remain 100% untouched!
+                self.assertEqual(_git(repo, 'rev-parse', 'HEAD'), head)
+                self.assertEqual(_git(repo, 'status', '--porcelain'), '')
+                # Materialized commit is a real Git object that can be re-evaluated directly
+                rc_re, re_doc = run_cli([
+                    'oracle-work', '--root', str(repo), '--frozen', head, '--candidate', fix_doc['candidate_commit'],
+                    '--work', 'W_digital', '--repo-id', '77', '--json',
+                ])
+                self.assertEqual(rc_re, 0, re_doc)
+                self.assertEqual(re_doc['gate']['result'], 'Pass')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -313,9 +313,13 @@ export async function runStructuredSubagent(
 
     let rawReply: unknown;
     try {
+      // Single-turn structured inference (limit: 1) uses the disposable Worker's single-turn protocol
+      // without changing worker.mjs or invalidating pinned Rootless Docker PRISM_WORKER_IMAGE labels;
+      // ctx.agent still receives options.role === spec.role so prismGuardHooks enforces model alias and prismMode.
+      const workerRole = spec.role === 'prism-builder' ? 'prism-architect' : spec.role;
       rawReply = spec.invoke
         ? await spec.invoke(`${instruction}\n${JSON.stringify(attemptData)}`, options, attemptData)
-        : await work(ctx, { role: spec.role, instruction, data: attemptData, limit: 1 }, prompt => ctx.agent(prompt, options));
+        : await work(ctx, { role: workerRole, instruction, data: attemptData, limit: 1 }, prompt => ctx.agent(prompt, options));
     } catch (err) {
       if (!ctx.run.signal.aborted && (isTimeoutErr(err) || nowFn() >= deadlineMs)) {
         if (spec.allowTimeoutHandoff) {

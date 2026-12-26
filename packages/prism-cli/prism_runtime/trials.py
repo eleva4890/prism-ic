@@ -47,6 +47,79 @@ def isolated_commit(root, parent, path, data, binding):
     return git(root, 'hash-object', '-w', '-t', 'commit', '--stdin', data=raw).decode().strip()
 
 
+def _build_mktree(root, node: dict) -> bytes:
+    """Recursively build nested Git tree objects from a {name: blob_oid_bytes | subtree_dict} map."""
+    entries: list[bytes] = []
+    for name in sorted(node.keys()):
+        val = node[name]
+        if isinstance(val, dict):
+            sub_oid = _build_mktree(root, val)
+            entries.append(b'040000 tree ' + sub_oid + b'\t' + name.encode('utf-8'))
+        else:
+            oid_bytes = val if isinstance(val, bytes) else str(val).encode('ascii')
+            entries.append(b'100644 blob ' + oid_bytes + b'\t' + name.encode('utf-8'))
+    return git(root, 'mktree', '-z', data=b'\0'.join(entries) + b'\0').strip()
+
+
+def materialize_patch_commit(root, parent, file_updates: dict[str, bytes], work_id: str, patch_sha256: str) -> str:
+    """Materialize a multi-file chip Work patch as an unreferenced Git commit without touching HEAD or worktree."""
+    parent_sha = commit_sha(parent)
+    pin = hex_digest(patch_sha256, 'patch_sha256')
+    if not file_updates:
+        raise ValueError('work_design_patch contains no files')
+    parent_tree = read_tree(root, parent_sha)
+    merged = dict(parent_tree)
+    for rel, raw_bytes in sorted(file_updates.items()):
+        parts = rel.split('/')
+        if (
+            not isinstance(rel, str)
+            or not rel
+            or rel.startswith('/')
+            or '..' in parts
+            or '.' in parts
+            or '' in parts
+            or '\x00' in rel
+        ):
+            raise ValueError(f'unsafe patch path: {rel!r}')
+        oid = git(root, 'hash-object', '-w', '--stdin', data=raw_bytes).strip()
+        merged[rel] = oid
+    if merged == parent_tree:
+        raise ValueError('unchanged work_design_patch: candidate files are identical to parent commit')
+
+    nested: dict = {}
+    for rel, oid in sorted(merged.items()):
+        cur = nested
+        parts = rel.split('/')
+        for seg in parts[:-1]:
+            nxt = cur.get(seg)
+            if nxt is None:
+                nxt = {}
+                cur[seg] = nxt
+            elif not isinstance(nxt, dict):
+                raise ValueError(f'file/directory collision in patch tree at {seg!r}')
+            cur = nxt
+        leaf = parts[-1]
+        if isinstance(cur.get(leaf), dict):
+            raise ValueError(f'directory/file collision in patch tree at {rel!r}')
+        cur[leaf] = oid
+
+    tree_oid = _build_mktree(root, nested).decode('ascii')
+    identity = 'PRISM Chip trial <trial@example.invalid> 946684800 +0000'
+    raw_commit = (
+        f'tree {tree_oid}\n'
+        f'parent {parent_sha}\n'
+        f'author {identity}\n'
+        f'committer {identity}\n\n'
+        f'Unreferenced PRISM chip Work proposal; no approval\n'
+        f'Work: {work_id}\n'
+        f'Patch: {pin}\n'
+    ).encode('utf-8')
+    new_sha = git(root, 'hash-object', '-w', '-t', 'commit', '--stdin', data=raw_commit).decode('ascii').strip()
+    if read_tree(root, new_sha) != merged:
+        raise ValueError('materialized patch tree verification mismatch')
+    return new_sha
+
+
 @dataclass(frozen=True)
 class Trial:
     source: Source

@@ -73,12 +73,24 @@ def _oracle_work(args):
     from .git_snapshot import git
     from .oracle_runner import run_work_oracle
     cand = args.candidate or git(args.root, 'rev-parse', 'HEAD').decode().strip()
+    patch_doc = None
+    if args.patch is not None:
+        if args.patch == '-':
+            raw_patch = sys.stdin.buffer.read(524289)
+        else:
+            patch_path = Path(args.patch)
+            require_external(args.root, patch_path)
+            raw_patch = read_file(patch_path)
+        if len(raw_patch) > 524288:
+            raise ValueError('work_design_patch payload exceeds 512 KiB')
+        patch_doc = parse_json(raw_patch)
     report = run_work_oracle(
         args.root, args.frozen, cand, args.work,
         repo_id=args.repo_id, allow_unfrozen_dry_run=args.dry_run_unfrozen,
         expected_oracle_sha256=args.oracle_sha256, trial_ledger=args.trial_ledger,
         artifacts_out=args.artifacts_out,
         timeout=args.timeout,
+        patch=patch_doc,
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
@@ -857,7 +869,8 @@ def _decision(args):
     from .approval import decide
     return decide(args.root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha,
                   activate=args.activate, status=args.status,
-                  export_response=args.export_response, latest=args.latest, mode=args.mode)
+                  export_response=args.export_response, latest=args.latest, mode=args.mode,
+                  commit=getattr(args, 'commit', None))
 
 
 def _hg1_request(args):
@@ -1118,6 +1131,7 @@ def main(argv=None):
     action.add_argument('--status', action='store_true', help='revalidate an existing G1 binding')
     action.add_argument('--latest', action='store_true', help='verify history and show the last ruling without activating it')
     action.add_argument('--export-response', type=Path, help='write latest verified response to a new external file')
+    decision.add_argument('--commit', help='chip mode --activate/--status: target frozen Git commit SHA (default: HEAD)')
     trustful = commands.add_parser('hg1-trustful', allow_abbrev=False,
                                    help='trustful mode: register or sign with a local key (interactive TTY or chat flags)')
     signing = trustful.add_mutually_exclusive_group(required=True)
@@ -1291,6 +1305,7 @@ def main(argv=None):
     o_work.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path outside chip repo')
     o_work.add_argument('--artifacts-out', type=Path,
                         help='external directory outside chip repo to archive $PRISM_ARTIFACTS_DIR files with SHA-256 verification')
+    o_work.add_argument('--patch', help='optional work_design_patch JSON file (outside chip repo) or - for stdin; materializes an unreferenced isolated commit on top of --candidate')
     o_work.add_argument('--timeout', type=int, default=None, help='override oracle timeout in seconds (defaults to plan.json timeouts.oracle_sec or 120)')
     o_work.add_argument('--json', action='store_true')
     o_work.set_defaults(handler=_oracle_work)

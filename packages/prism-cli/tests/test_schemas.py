@@ -61,8 +61,8 @@ SAMPLE_MODELS = {
 
 
 class StructuredOutputSchemaTests(unittest.TestCase):
-    def test_all_ten_schemas_are_strict_closed_objects_and_canonical(self):
-        self.assertEqual(len(SCHEMA_NAMES), 10)
+    def test_all_eleven_schemas_are_strict_closed_objects_and_canonical(self):
+        self.assertEqual(len(SCHEMA_NAMES), 11)
         for name in SCHEMA_NAMES:
             sch = export_json_schema(name, plan=SAMPLE_PLAN, work_id='W_analog', eligible_donors=['W_digital'])
             self.assertEqual(sch['type'], 'object', name)
@@ -134,6 +134,30 @@ class StructuredOutputSchemaTests(unittest.TestCase):
         self.assertFalse(res_sv['valid'])
         self.assertTrue(any(e['code'] == 'same_vendor_critic' for e in res_sv['errors']))
 
+        # 2b. work_audit schema validates cross-vendor Reviewer and rejects same-vendor
+        wa_ok = {
+            'schema': 'prism.work-audit/v1',
+            'work': 'W_analog',
+            'candidate_commit': 'c' * 40,
+            'reviewer_model': 'openai-codex/gpt-5.4:high',
+            'verdict': 'PASS',
+            'failure_scenarios': ['Process corner SS at 125C reduces phase margin'],
+            'blind_spot': 'Bondwire inductance above 3nH not swept',
+            'assertion': 'All required checks and budget margins hold at worst corner',
+            'rationale': 'Verified independent measurements and margins',
+        }
+        res_wa_ok = validate_structured_output('work_audit', wa_ok, plan=SAMPLE_PLAN, models=SAMPLE_MODELS, work_id='W_analog')
+        self.assertTrue(res_wa_ok['valid'], res_wa_ok)
+        res_wa_sv = validate_structured_output(
+            'work_audit',
+            {**wa_ok, 'reviewer_model': 'google-ai-ultra/gemini-3.1-pro:high'},
+            plan=SAMPLE_PLAN,
+            models=SAMPLE_MODELS,
+            work_id='W_analog',
+        )
+        self.assertFalse(res_wa_sv['valid'])
+        self.assertTrue(any(e['code'] == 'same_vendor_reviewer' for e in res_wa_sv['errors']))
+
         # 3. PlannerBlueprint unbound mitigation_ref detection & repair
         bp = {
             'principles': ['Preserve >=15% reserve', 'Lock single-DUT hash', 'Isolate power IR'],
@@ -202,7 +226,7 @@ class StructuredOutputSchemaTests(unittest.TestCase):
             b_list = StringIO()
             with redirect_stdout(b_list):
                 self.assertEqual(main(['schema', '--list', '--json']), 0)
-            self.assertEqual(len(json.loads(b_list.getvalue())['schemas']), 10)
+            self.assertEqual(len(json.loads(b_list.getvalue())['schemas']), 11)
 
             b_exp = StringIO()
             with redirect_stdout(b_exp):

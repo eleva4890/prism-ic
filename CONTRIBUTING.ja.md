@@ -31,7 +31,7 @@
 | 初期化・診断・配布 | `prism_runtime/{scaffold,documents,doctor,release}.py`、[CLI 定義](packages/prism-cli/prism_runtime/cli.py) | `test_setup.py`、`test_chip_mode.py`、`test_docs.py` | [Bootstrap](BOOTSTRAP.ja.md)・CLI |
 | 探索・試行 | `prism_core/search.py`、`prism_runtime/{search,trials}.py`、`functions/{parallel,structuredSubagent,prismRefineBlock}.ts` | `test_search.py`、`parallel.test.mjs`、`frontier.test.mjs`、`batch-host.mjs`、`host.mjs` | CLI・[Pi](packages/pi-extension/README.ja.md) |
 | 審査・知見・表示 | `prism_core/{analysis,review,knowledge}.py`、`prism_runtime/{reviews,brief}.py` | `test_reviews.py`、`workflows.test.mjs` | CLI・Pi |
-| ロール・権限・入口 | [index.ts](packages/pi-extension/index.ts)、`roles/`、`hooks/`、`functions/`、`start.sh` | `roles.test.mjs`、`workflows.test.mjs`、`preHg1.test.mjs`、`host.mjs` | Pi |
+| ロール・権限・入口 | [index.ts](packages/pi-extension/index.ts)、`roles/`、`hooks/`、`functions/`、`start.sh` | `roles.test.mjs`、`workflows.test.mjs`、`preHg1.test.mjs`、`chipRefineBlock.test.mjs`、`host.mjs` | Pi |
 | 反映・GitHub・CI | `prism_runtime/{authority,receipts,work_pr,github,ci}.py`、[Workflow 原本](packages/prism-cli/prism_runtime/templates/prism-gate.yml.in) | `test_work_pr.py`、`test_ci.py`、`test_recovery.py` | [Work PR](docs/work-pr.ja.md) |
 | EDA runner の資格試験と供給 | [使い捨て VM](ci/undine)、[Stage 0 の供給判定](ci/undine/stage0.py) | [登録・通信・照合の単体試験](ci/undine/test_runner.py) | [運用手順](docs/runner-qualification.ja.md) |
 | 参照バッファの独立 VM | [固定ディスク](ci/undine/bank_image.py)・[依頼と供給](ci/undine/bank_runner.py)・[フック](ci/undine/bank_guest.py)・`ci/undine/{offline,netcheck,hg2_runner,hg2_image}.py` | [割当・役割・検査結果の分離](ci/undine/test_bank_runner.py)・[共通経路](ci/undine/test_hg2_runner.py) | [独立 CI](docs/buffer-bank.ja.md#独立-ci) |

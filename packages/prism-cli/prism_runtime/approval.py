@@ -137,25 +137,29 @@ def activate_v1_freeze(root, repo_id, merged):
 
 
 def decide(root, repo_id, engine, revision, ci, *, activate=False, status=False,
-           export_response=None, latest=False, mode='undine'):
+           export_response=None, latest=False, mode='undine', commit=None):
     if (export_response is not None) + activate + status + latest > 1:
         raise ValueError('choose one Personal action')
     root = root.resolve(strict=True)
     if mode == 'chip':
         if activate:
             release.verify_local(root, engine, revision, ci)
-            current = Source.current(root).head
-            return activate_v1_freeze(root, repo_id, current)
+            target = commit_sha(commit) if commit is not None else Source.current(root).head
+            return activate_v1_freeze(root, repo_id, target)
         if status:
             release.verify_local(root, engine, revision, ci)
-            current = Source.current(root).head
-            anchor = verify_oracle_freeze(root, repo_id, current, work_id=None)
+            target = commit_sha(commit) if commit is not None else Source.current(root).head
+            anchor = verify_oracle_freeze(root, repo_id, target, work_id=None)
             with personal.locked(root, repo_id, mode='chip') as (_, owner):
                 amode = hg1.MODES.get(owner['schema'], 'legacy')
             return {'status': 'frozen', 'approval_mode': amode, 'anchor': anchor,
                     'freeze_verified': True, 'can_tapeout': False}
+        if commit is not None:
+            raise ValueError('--commit is only valid with --mode chip and --activate or --status')
         if not (latest or export_response is not None):
             raise ValueError('chip mode hg1-decision supports --activate, --status, --latest, or --export-response')
+    elif commit is not None:
+        raise ValueError('--commit is only supported with --mode chip')
     with personal.locked(root, repo_id, mode=mode) as (folder, owner):
         if not (latest or export_response is not None):
             _live(owner)

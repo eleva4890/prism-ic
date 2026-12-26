@@ -39,6 +39,7 @@ SCHEMA_NAMES = (
     'critic_review',
     'pre_hg1_repo_patch',
     'work_design_patch',
+    'work_audit',
     'meso_donor_proposal',
     'hg2_reviewer_audit',
     'edv_proposal',
@@ -401,7 +402,7 @@ def export_json_schema(
                 'files': _arr(
                     _obj({
                         'path': path_schema,
-                        'content': _str(1, 65536),
+                        'content': _str(1, 131072),
                     }),
                     1,
                     16,
@@ -409,6 +410,35 @@ def export_json_schema(
                 'rationale': TEXT,
             },
             title='PRISM Scoped Builder Design Patch',
+        )
+
+    elif schema_name == 'work_audit':
+        work_const_wa: dict[str, Any] = (
+            {'type': 'string', 'const': work_id}
+            if work_id
+            else _str(3, 64, pattern=r'^W_[A-Za-z0-9_]+$')
+        )
+        wa_rev_field: dict[str, Any] = _str(1, 120)
+        if isinstance(models, dict):
+            rev_alias = str(models.get('prism-reviewer') or '').strip()
+            rev_v = _resolve_vendor(rev_alias)
+            arch_v = _resolve_vendor(str(models.get('prism-architect') or ''))
+            bld_v = _resolve_vendor(str(models.get('prism-builder') or ''))
+            if rev_alias and rev_v and rev_v not in (arch_v, bld_v):
+                wa_rev_field = _pinned_model_schema(rev_alias, 'reviewer')
+        root = _obj(
+            {
+                'schema': {'type': 'string', 'const': 'prism.work-audit/v1'},
+                'work': work_const_wa,
+                'candidate_commit': _str(40, 40, pattern=r'^[a-f0-9]{40}$'),
+                'reviewer_model': wa_rev_field,
+                'verdict': {'type': 'string', 'enum': ['PASS', 'WARN', 'VETO']},
+                'failure_scenarios': _arr(_str(1, 240), 1, 8),
+                'blind_spot': _str(1, 240),
+                'assertion': _str(1, 240),
+                'rationale': _str(1, 300),
+            },
+            title='PRISM Chip Work Atomic Gate Audit',
         )
 
     elif schema_name == 'meso_donor_proposal':
@@ -724,6 +754,32 @@ def validate_structured_output(
                         'message': f'duplicate file path in patch: {p_str}',
                     })
                 seen_paths_wd.add(p_str)
+
+        elif schema_name == 'work_audit':
+            if models is not None:
+                raw_m = str(payload.get('reviewer_model') or '').strip()
+                c_v = _resolve_vendor(raw_m)
+                a_v = _resolve_vendor(str(models.get('prism-architect') or ''))
+                b_v = _resolve_vendor(str(models.get('prism-builder') or ''))
+                expected_rev = str(models.get('prism-reviewer') or '').strip()
+                if not c_v:
+                    hint = f' (use assigned alias {expected_rev!r})' if expected_rev else ''
+                    errors.append({
+                        'path': '$.reviewer_model',
+                        'code': 'unrecognized_reviewer_model',
+                        'message': (
+                            f'work_audit.reviewer_model {raw_m!r} could not be mapped to a known provider/family vendor{hint}'
+                        ),
+                    })
+                elif c_v in (a_v, b_v):
+                    errors.append({
+                        'path': '$.reviewer_model',
+                        'code': 'same_vendor_reviewer',
+                        'message': (
+                            f'work_audit.reviewer_model ({raw_m!r}, vendor={c_v}) must belong to an independent vendor '
+                            f'distinct from architect ({a_v}) and builder ({b_v})'
+                        ),
+                    })
 
         elif schema_name == 'hg2_reviewer_audit':
             findings = payload.get('findings') or []

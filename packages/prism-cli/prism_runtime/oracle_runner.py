@@ -29,6 +29,7 @@ from prism_core.graph_compiler import (
     init_frontier_state,
 )
 from prism_core.plan import PLAN_PATH, validate_plan
+from prism_core.schemas import validate_structured_output
 from prism_core.work_contract import (
     evaluate_integration_gate,
     evaluate_work_gate,
@@ -41,6 +42,7 @@ from .git_snapshot import Revision, commit_parents, require_external
 from .progress import ProgressEmitter
 from .toolchain_runner import resolve_oracle_toolchain_env, verify_measurement_toolchain_provenance
 from .trial_ledger import append_trial_record, load_trial_ledger
+from .trials import materialize_patch_commit
 
 ORACLE_PREFIX = 'verify/'
 FIXTURES_PREFIX = 'verify/fixtures/'
@@ -257,10 +259,13 @@ def run_work_oracle(
     trial_ledger=None,
     artifacts_out=None,
     timeout=None,
+    patch=None,
 ):
     """Execute HG1-frozen verify/ oracle against a write_scope-checked Work candidate."""
     frozen_commit = commit_sha(frozen_revision)
-    candidate_commit = commit_sha(candidate_revision)
+    parent_commit = commit_sha(candidate_revision)
+    candidate_commit = parent_commit
+    patch_sha = None
 
     freeze_verified = False
     if repo_id is not None:
@@ -275,7 +280,6 @@ def run_work_oracle(
         )
 
     frozen_files = Revision.at(root, frozen_commit).read_head()
-    candidate_files = Revision.at(root, candidate_commit).read_head()
 
     nodes = compile_dag(parse_dag(frozen_files['governance/dag.yaml']))
     budget = parse_quantities(frozen_files['governance/budget.yaml'])
@@ -297,6 +301,20 @@ def run_work_oracle(
     if expected_oracle_sha256 is not None:
         if hex_digest(expected_oracle_sha256, 'expected_oracle_sha256') != oracle_sha:
             raise ValueError('oracle tree hash mismatch against HG1 freeze')
+
+    if patch is not None:
+        val = validate_structured_output('work_design_patch', patch, plan=plan, work_id=work_id)
+        if not val['valid']:
+            first_err = val['errors'][0]['message'] if val['errors'] else 'invalid work_design_patch'
+            raise ValueError(f'invalid work_design_patch: {first_err}')
+        patch_sha = val['payload_sha256']
+        file_updates = {
+            str(entry['path']): str(entry['content']).encode('utf-8')
+            for entry in patch['files']
+        }
+        candidate_commit = materialize_patch_commit(root, parent_commit, file_updates, work_id, patch_sha)
+
+    candidate_files = Revision.at(root, candidate_commit).read_head()
 
     scope = plan['subagent_tasks'][work_id]['write_scope']
     changed = verify_write_scope(frozen_files, candidate_files, scope)
@@ -349,6 +367,7 @@ def run_work_oracle(
         'work': work_id,
         'frozen_commit': frozen_commit,
         'candidate_commit': candidate_commit,
+        **({'parent_commit': parent_commit, 'patch_sha256': patch_sha} if patch_sha is not None else {}),
         'freeze_verified': freeze_verified,
         'work_released': freeze_verified,
         'plan_sha256': plan_sha,

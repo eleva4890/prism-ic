@@ -39,7 +39,7 @@ Undine HG1 の Architect と Reviewer は各 600 秒、測定と回答照合の 
 |---|---|---|---|
 | `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{"intent_path":"/tmp/pre-hg1/intent.json"}` | 必須 `interview-check` → 決定論的 `compile-graph`・`ralplan-evidence` → 本体スキーマ検証付き Planner/Challenger/Critic（1〜5 反復）→ `prism.ralplan/v1` と `ralplan-check` |
 | `workflows/phase0-skeleton.js` | `prismSkeletonGate` | `{"epoch":1}` | 初回コミット後の入口。G1 凍結前に L1 疎通・配置・見積収支・Watchlist を審査 |
-| `workflows/refine-block.js` | `prismRefineBlock` | `{"node":"W_frontend","base":"<変更前SHA>"}` | 解放済み Work の再検証。測定 Fail のときだけ並列探索 |
+| `workflows/refine-block.js` | `prismRefineBlock` | Mock: `{"node":"W_frontend","base":"<SHA>"}`<br>Chip: `{"node":"W_digital","base":"<HG1凍結SHA>","repo_id":1}` | 解放済み Work の再検証。Fail のときだけ有界改良（`chip` では `work_design_patch` を `oracle-work --patch -` で隔離コミット評価、`mock` では並列 Type A 探索）と別ベンダー Reviewer 監査（`work_audit`）を実行。自動マージや `HEAD` 移動は行わない |
 | `workflows/distill-epoch.js` | `prismDistillEpoch` | `{"epoch":1}` | 有効な全条件測定が 1 Work 以上あれば知見の草案を作成 |
 | `workflows/tapeout-gate.js` | `prismTapeoutGate` | `{"epoch":1}` | G1 凍結、全ノード Valid・解放済み、全 Work の L3 測定、収支 Pass・警告なし。EDV 後に HG2 を審査 |
 

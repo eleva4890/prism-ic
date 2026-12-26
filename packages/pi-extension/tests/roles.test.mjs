@@ -31,7 +31,8 @@ test('three model-free roles and narrowing-only tools', () => {
 });
 
 test('mode ownership, trust, aliases and isolation', () => {
-  for (const [mode, role] of Object.entries({plan_charter: 'prism-architect', edv_distill: 'prism-architect',
+  for (const [mode, role] of Object.entries({plan_charter: 'prism-architect', work_refine: 'prism-builder',
+    work_audit: 'prism-reviewer', edv_distill: 'prism-architect',
     edv_verify: 'prism-reviewer', hg1_audit: 'prism-reviewer', hg2_audit: 'prism-reviewer'})) {
     const cfg = configuration();
     prepare(cfg, context(role, mode));

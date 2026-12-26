@@ -21,8 +21,8 @@ PRISM 本体は **チップ・PDK 非依存** のガバナンスエンジンで�
 
 1. **チップリポジトリ作成**: ネイティブ Linux 領域に `prism-chip-template` から独立したチップリポジトリを作成する。
 2. **Pre-HG1 準備**: `governance/{dag.yaml, contract.json, budget.yaml, floorplan.yaml, plan.json}`（`compute_budget`・`abort_policy`・各 Work の `oracle_cmd` を含む）と `prism.json`（異ベンダーモデル）を定義し、`verify/run_l1.py` / `verify/run_work.py` に対象 PDK/EDA を接続する。
-3. **HG1 審査と凍結**: 決定論的に生成された `HG1_DOSSIER.md` と `hg1_manifest.json` を確認し、チャット承認 `trustful`（`prism hg1-trustful --decision Approve --confirm-subject <subject_sha256>`）または YubiKey `Strict`（`prism hg1-yubikey`）で署名・凍結する。
-4. **Micro / Meso ループ**: Builder は `workspace/cells/<WorkID>/` のみ編集可能。PRISM 本体は HG1 凍結コミットの `verify/` だけを読出専用で隔離実行して Atomic Gate・予算保存則・Level 1 ECO を判定する（`verify/` や `governance/` への変更は実行前に fail-closed 拒否）。
+3. **HG1 審査と凍結**: 決定論的に生成された `HG1_DOSSIER.md` と `hg1_manifest.json` を確認し、チャット承認 `trustful`（`prism hg1-trustful --mode chip --decision Approve --confirm-subject <subject_sha256>` → `prism hg1-trustful --mode chip --activate`）または YubiKey `Strict` で署名後、`prism hg1-decision --mode chip --activate` で `governance/` と `verify/` を凍結する。
+4. **Micro / Meso ループ**: Pi の `workflows/refine-block.js`（`{"node":"<WorkID>","base":"<HG1凍結SHA>","repo_id":<REPO_ID>}`）または `prism oracle-work` / `prism oracle-dag` で反復改良する。Builder は `workspace/cells/<WorkID>/` のみ編集可能で、PRISM 本体は HG1 凍結コミットの `verify/` だけを読出専用で隔離実行して Atomic Gate・予算保存則・別ベンダー Reviewer 監査・Level 1 ECO を判定する（`verify/` や `governance/` への変更は実行前に fail-closed 拒否）。
 5. **3 層 HG2 テープアウト裁定**: Layer 0 決定論的 CI（`CanTapeout`）→ Layer 1 異ベンダー Reviewer（`REVIEWER_AUDIT.md`, Veto 権のみ）→ Layer 2 人間最終裁定（`HG2_DOSSIER.md`: `APPROVE_TAPEOUT` / `SCRAP_AND_REBUILD` / `ECO_ROLLBACK_TO_HG1` / `REJECT_TO_ITERATE` / `ABORT_PROJECT`、チップ外 YubiKey 署名）。
 
 ## 2 つの始め方

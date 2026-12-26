@@ -39,7 +39,7 @@ Pass `scriptPath` (chip-root relative) and `args` to the `workflow` tool. Wrappe
 |---|---|---|---|
 | `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{"intent_path":"/tmp/pre-hg1/intent.json"}` | Mandatory `interview-check` → baseline `compile-graph` & `ralplan-evidence` → CLI-schema Planner/Challenger/Critic (1–5 iter) → `prism.ralplan/v1` & `ralplan-check` |
 | `workflows/phase0-skeleton.js` | `prismSkeletonGate` | `{"epoch":1}` | Post-init entry. Reviews L1 connectivity, floorplan, budget estimates, and Watchlist before G1 Freeze |
-| `workflows/refine-block.js` | `prismRefineBlock` | `{"node":"W_frontend","base":"<pre-change SHA>"}` | Re-verifies an unlocked Work; runs parallel search only on measurement Fail |
+| `workflows/refine-block.js` | `prismRefineBlock` | Mock: `{"node":"W_frontend","base":"<SHA>"}`<br>Chip: `{"node":"W_digital","base":"<HG1-frozen SHA>","repo_id":1}` | Re-verifies an unlocked Work; on Fail, runs bounded refinement (`work_design_patch` materialized via `oracle-work --patch -` in `chip` mode, or parallel Type A search in `mock`) and independent cross-vendor Reviewer audit (`work_audit`). Never auto-merges or moves `HEAD` |
 | `workflows/distill-epoch.js` | `prismDistillEpoch` | `{"epoch":1}` | Drafts knowledge deltas when at least one Work has valid full-corner measurements |
 | `workflows/tapeout-gate.js` | `prismTapeoutGate` | `{"epoch":1}` | Requires Frozen G1, all nodes Valid & unlocked, all Work L3 measured, budget Pass with no warnings; reviews HG2 after EDV |
 

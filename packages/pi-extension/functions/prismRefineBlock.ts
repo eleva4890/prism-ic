@@ -1,13 +1,21 @@
+import { isAbsolute, relative, resolve } from 'node:path';
 import { runBatches } from './parallel.ts';
 import { work } from './worker.ts';
 import { cliEnvironment } from './cli.ts';
-import { observeReport } from './dashboard.ts';
-import type { JsonValue, WorkflowFunction, WorkflowFunctionContext } from 'pi-extensible-workflows/types';
+import { observePreHg1Progress, observeReport } from './dashboard.ts';
+import type { JsonSchema, JsonValue, WorkflowFunction, WorkflowFunctionContext } from 'pi-extensible-workflows/types';
 import { ask, canonical, record, schema } from './analysis.ts';
+import { runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
 
 type Data = Record<string, JsonValue>;
 type Context = Readonly<WorkflowFunctionContext>;
 const sha = (v: JsonValue) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
+const commitHex = (v: JsonValue): v is string => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
+const NODE_RE = /^[A-Za-z][A-Za-z0-9_]{0,95}$/;
+const CHIP_ALLOWED_KEYS = new Set([
+  'node', 'base', 'candidate', 'repo_id', 'dry_run_unfrozen',
+  'max_attempts', 'trial_ledger', 'artifacts_out', 'timeout_sec', 'step_timeout_ms',
+]);
 const operations = { verify: 'gate-check', prepare: 'prepare', validate: 'prepare --charter',
   trial: 'try-design', select: 'select-winner --candidates -', eco: 'eco --request -' };
 
@@ -209,18 +217,611 @@ async function redesign(ctx: Context, run: ReturnType<typeof client>, stage1: Da
   return { report: audited, archive };
 }
 
+function assertExternalPath(rawPath: string, label: string): string {
+  if (!isAbsolute(rawPath) || rawPath.includes('\x00')) {
+    throw new Error(`${label} must be an absolute path outside the chip repository`);
+  }
+  const rootAbs = resolve('.');
+  const targetAbs = resolve(rawPath);
+  const rel = relative(rootAbs, targetAbs);
+  if (!rel || (!rel.startsWith('..') && !isAbsolute(rel))) {
+    throw new Error(`${label} must be outside the chip repository`);
+  }
+  return targetAbs;
+}
+
+async function gitShowOptional(ctx: Context, rev: string, relPath: string, maxBytes = 65536): Promise<string | null> {
+  const res = await ctx.shell('git show "$PRISM_GIT_SPEC"', {
+    timeoutMs: 15_000,
+    env: { PRISM_GIT_SPEC: `${rev}:${relPath}` },
+  });
+  if (res.exitCode !== 0) return null;
+  const out = res.stdout ?? '';
+  return Buffer.byteLength(out, 'utf8') > maxBytes ? out.slice(0, maxBytes) : out;
+}
+
+async function fetchChipWorkSchema(ctx: Context, schemaName: 'work_design_patch' | 'work_audit', workId: string): Promise<JsonSchema> {
+  const env = cliEnvironment();
+  const res = await ctx.shell('"$PRISM_CLI" schema --name "$PRISM_SCHEMA_NAME" --root . --work "$PRISM_WORK_ID"', {
+    timeoutMs: 30_000,
+    env: { ...env, PRISM_SCHEMA_NAME: schemaName, PRISM_WORK_ID: workId },
+  });
+  if (res.exitCode !== 0 || Buffer.byteLength(res.stdout, 'utf8') > 524288) {
+    throw new Error(`PRISM chip schema fetch failed: ${schemaName}`);
+  }
+  const parsed: unknown = JSON.parse(res.stdout);
+  if (!record(parsed) || parsed.type !== 'object') {
+    throw new Error(`Invalid PRISM JSON Schema for ${schemaName}`);
+  }
+  return parsed as JsonSchema;
+}
+
+type ChipOracleOpts = {
+  base: string;
+  candidate: string;
+  node: string;
+  repoId?: number;
+  dryRunUnfrozen: boolean;
+  trialLedger?: string;
+  artifactsOut?: string;
+  timeoutSec?: number;
+  patch?: Data;
+};
+
+type ChipOracleResult =
+  | { kind: 'ok'; report: Data }
+  | { kind: 'unchanged'; error: string };
+
+async function runChipOracleWork(ctx: Context, opts: ChipOracleOpts): Promise<ChipOracleResult> {
+  const env = cliEnvironment();
+  const shellEnv: Record<string, string> = {
+    ...env,
+    PRISM_BASE: opts.base,
+    PRISM_CANDIDATE: opts.candidate,
+    PRISM_NODE: opts.node,
+  };
+  let cmd = '"$PRISM_CLI" oracle-work --root . --frozen "$PRISM_BASE" --candidate "$PRISM_CANDIDATE" --work "$PRISM_NODE" --json';
+  if (opts.repoId !== undefined) {
+    shellEnv.PRISM_REPO_ID = String(opts.repoId);
+    cmd += ' --repo-id "$PRISM_REPO_ID"';
+  } else if (opts.dryRunUnfrozen) {
+    cmd += ' --dry-run-unfrozen';
+  }
+  if (opts.trialLedger) {
+    shellEnv.PRISM_TRIAL_LEDGER = opts.trialLedger;
+    cmd += ' --trial-ledger "$PRISM_TRIAL_LEDGER"';
+  }
+  if (opts.artifactsOut) {
+    shellEnv.PRISM_ARTIFACTS_OUT = opts.artifactsOut;
+    cmd += ' --artifacts-out "$PRISM_ARTIFACTS_OUT"';
+  }
+  if (opts.timeoutSec !== undefined) {
+    shellEnv.PRISM_ORACLE_TIMEOUT = String(opts.timeoutSec);
+    cmd += ' --timeout "$PRISM_ORACLE_TIMEOUT"';
+  }
+  if (opts.patch !== undefined) {
+    const payload = canonical(opts.patch);
+    if (Buffer.byteLength(payload, 'utf8') > 524288) {
+      throw new Error('work_design_patch payload exceeds 512 KiB');
+    }
+    shellEnv.PRISM_PATCH_PAYLOAD = payload;
+    cmd = `printf '%s' "$PRISM_PATCH_PAYLOAD" | ${cmd} --patch -`;
+  }
+  const timeoutMs = Math.max(120_000, ((opts.timeoutSec ?? 120) + 30) * 1000);
+  const result = await ctx.shell(cmd, { timeoutMs, env: shellEnv });
+  if (result.exitCode === 2) {
+    let errText = 'oracle-work blocked';
+    try {
+      const parsed: unknown = JSON.parse(result.stdout || '{}');
+      if (record(parsed) && typeof parsed.error === 'string' && parsed.error.trim()) {
+        errText = parsed.error.trim();
+      }
+    } catch { /* fallback */ }
+    if (opts.patch !== undefined && errText.includes('unchanged work_design_patch')) {
+      return { kind: 'unchanged', error: errText };
+    }
+    throw new Error(`PRISM chip verification blocked: ${errText}`);
+  }
+  if ((result.exitCode !== 0 && result.exitCode !== 1) || Buffer.byteLength(result.stdout, 'utf8') > 524288) {
+    throw new Error(`PRISM chip verification blocked: oracle-work (exit ${result.exitCode})`);
+  }
+  const data: JsonValue = JSON.parse(result.stdout);
+  if (
+    !record(data) ||
+    data.work !== opts.node ||
+    data.frozen_commit !== opts.base ||
+    !commitHex(data.candidate_commit) ||
+    data.can_promote !== false ||
+    !record(data.gate) ||
+    data.gate.result !== (result.exitCode === 0 ? 'Pass' : 'Fail')
+  ) {
+    throw new Error('Unexpected chip oracle-work response');
+  }
+  if (opts.repoId !== undefined && (data.freeze_verified !== true || data.work_released !== true)) {
+    throw new Error('Unverified HG1 Freeze on chip oracle-work response');
+  }
+  return { kind: 'ok', report: data };
+}
+
+function sortedFailureSignature(gate: Data): string {
+  const reasons = Array.isArray(gate.reasons) ? gate.reasons.map(String).sort() : [];
+  const margins = record(gate.margins) ? canonical(gate.margins) : '{}';
+  return `${reasons.join('|')}::${margins}`;
+}
+
+async function runChipRefineBlock(args: Data, ctx: Context): Promise<{ report: Data; archive: Data }> {
+  for (const key of Object.keys(args)) {
+    if (!CHIP_ALLOWED_KEYS.has(key)) throw new Error('Invalid Work input');
+  }
+  const node = args.node;
+  const base = args.base;
+  if (typeof node !== 'string' || !NODE_RE.test(node) || !commitHex(base)) {
+    throw new Error('Invalid Work input');
+  }
+  if (!ctx.evidence) throw new Error('External evidence storage required');
+
+  const repoIdRaw = args.repo_id;
+  const dryRunUnfrozen = args.dry_run_unfrozen === true;
+  if (repoIdRaw !== undefined && (typeof repoIdRaw !== 'number' || !Number.isSafeInteger(repoIdRaw) || repoIdRaw < 1)) {
+    throw new Error('Invalid repo_id');
+  }
+  if (args.dry_run_unfrozen !== undefined && typeof args.dry_run_unfrozen !== 'boolean') {
+    throw new Error('Invalid dry_run_unfrozen');
+  }
+  const repoId = typeof repoIdRaw === 'number' ? repoIdRaw : undefined;
+  if (repoId !== undefined && dryRunUnfrozen) {
+    throw new Error('Cannot combine repo_id with dry_run_unfrozen');
+  }
+  if (repoId === undefined && !dryRunUnfrozen) {
+    throw new Error(
+      'chip mode refine-block requires repo_id (verified Personal HG1 Freeze) ' +
+      'or explicit dry_run_unfrozen: true (non-authoritative local diagnostics)',
+    );
+  }
+
+  let startCandidate: string;
+  if (args.candidate !== undefined) {
+    if (!commitHex(args.candidate)) throw new Error('Invalid candidate commit SHA');
+    startCandidate = args.candidate;
+  } else {
+    const headRes = await ctx.shell('git rev-parse HEAD', { timeoutMs: 15_000 });
+    const headStr = (headRes.stdout || '').trim();
+    if (headRes.exitCode !== 0 || !commitHex(headStr)) {
+      throw new Error('Cannot resolve chip repository HEAD commit SHA');
+    }
+    startCandidate = headStr;
+  }
+
+  let maxAttemptsArg: number | undefined;
+  if (args.max_attempts !== undefined) {
+    if (typeof args.max_attempts !== 'number' || !Number.isSafeInteger(args.max_attempts) || args.max_attempts < 1 || args.max_attempts > 12) {
+      throw new Error('Invalid max_attempts (expected integer 1..12)');
+    }
+    maxAttemptsArg = args.max_attempts;
+  }
+  let timeoutSec: number | undefined;
+  if (args.timeout_sec !== undefined) {
+    if (typeof args.timeout_sec !== 'number' || !Number.isSafeInteger(args.timeout_sec) || args.timeout_sec < 10 || args.timeout_sec > 3600) {
+      throw new Error('Invalid timeout_sec (expected integer 10..3600)');
+    }
+    timeoutSec = args.timeout_sec;
+  }
+  let stepTimeoutMs = 600_000;
+  if (args.step_timeout_ms !== undefined) {
+    if (typeof args.step_timeout_ms !== 'number' || !Number.isSafeInteger(args.step_timeout_ms) || args.step_timeout_ms < 30_000 || args.step_timeout_ms > 1_800_000) {
+      throw new Error('Invalid step_timeout_ms (expected integer 30000..1800000)');
+    }
+    stepTimeoutMs = args.step_timeout_ms;
+  }
+  const trialLedger = typeof args.trial_ledger === 'string'
+    ? assertExternalPath(args.trial_ledger, 'trial_ledger')
+    : undefined;
+  if (args.trial_ledger !== undefined && typeof args.trial_ledger !== 'string') {
+    throw new Error('Invalid trial_ledger');
+  }
+  const artifactsOut = typeof args.artifacts_out === 'string'
+    ? assertExternalPath(args.artifacts_out, 'artifacts_out')
+    : undefined;
+  if (args.artifacts_out !== undefined && typeof args.artifacts_out !== 'string') {
+    throw new Error('Invalid artifacts_out');
+  }
+
+  // Clean worktree guard: refuse uncommitted changes so measured Git commits match the workspace.
+  const statusRes = await ctx.shell('git status --porcelain', { timeoutMs: 15_000 });
+  if (statusRes.exitCode !== 0) throw new Error('Unable to inspect chip Git worktree status');
+  const dirtyLines = (statusRes.stdout || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (dirtyLines.length > 0) {
+    throw new Error(
+      `DIRTY_WORKTREE: commit or stash uncommitted changes before running chip refine-block (${dirtyLines.slice(0, 4).join(', ')})`,
+    );
+  }
+
+  // Read HG1-frozen governance strictly from `base` (never from unverified working tree).
+  const rawPlan = await gitShowOptional(ctx, base, 'governance/plan.json', 262144);
+  if (!rawPlan) throw new Error(`Missing HG1-frozen governance/plan.json at ${base}`);
+  const frozenPlan: unknown = JSON.parse(rawPlan);
+  if (!record(frozenPlan) || !record(frozenPlan.subagent_tasks) || !record(frozenPlan.atomic_gates)) {
+    throw new Error('Invalid HG1-frozen governance/plan.json');
+  }
+  const taskSpec = frozenPlan.subagent_tasks[node];
+  const gateSpec = frozenPlan.atomic_gates[node];
+  if (!record(taskSpec) || !Array.isArray(taskSpec.write_scope) || !taskSpec.write_scope.length || !record(gateSpec)) {
+    throw new Error(`Work node ${node} not declared in HG1-frozen governance/plan.json`);
+  }
+  const writeScope = taskSpec.write_scope.filter((p): p is string => typeof p === 'string' && p.length > 0);
+  if (writeScope.length !== taskSpec.write_scope.length) {
+    throw new Error(`Invalid write_scope for ${node} in HG1-frozen governance/plan.json`);
+  }
+  const planMaxAttempts = typeof taskSpec.max_attempts === 'number' && Number.isSafeInteger(taskSpec.max_attempts) && taskSpec.max_attempts >= 1
+    ? Math.min(taskSpec.max_attempts, 12)
+    : 3;
+  // Callers may tighten max_attempts below frozen plan.json, never loosen it.
+  const effectiveMaxAttempts = maxAttemptsArg !== undefined ? Math.min(maxAttemptsArg, planMaxAttempts) : planMaxAttempts;
+  const abortPolicy = record(frozenPlan.abort_policy) ? frozenPlan.abort_policy : null;
+  const stagnationLimit = abortPolicy && typeof abortPolicy.stagnation_limit === 'number' && abortPolicy.stagnation_limit >= 1
+    ? Math.min(abortPolicy.stagnation_limit, 12)
+    : 3;
+
+  const rawContract = await gitShowOptional(ctx, base, 'governance/contract.json', 131072);
+  const frozenContract = rawContract ? (JSON.parse(rawContract) as JsonValue) : null;
+  const frozenBudgetYaml = (await gitShowOptional(ctx, base, 'governance/budget.yaml', 65536)) ?? '';
+  const oracleCmd = typeof gateSpec.oracle_cmd === 'string' ? gateSpec.oracle_cmd : '';
+  const frozenOracleSnippet = oracleCmd ? ((await gitShowOptional(ctx, base, oracleCmd, 32768)) ?? '') : '';
+  const rawPrismCfg = (await gitShowOptional(ctx, startCandidate, 'prism.json', 65536))
+    ?? (await gitShowOptional(ctx, base, 'prism.json', 65536));
+  let reviewerModelAlias = '';
+  if (rawPrismCfg) {
+    try {
+      const pCfg: unknown = JSON.parse(rawPrismCfg);
+      if (record(pCfg) && record(pCfg.models) && typeof pCfg.models['prism-reviewer'] === 'string') {
+        reviewerModelAlias = pCfg.models['prism-reviewer'].trim();
+      }
+    } catch { /* optional */ }
+  }
+  const projectName = record(frozenContract) && typeof frozenContract.chip_name === 'string' && frozenContract.chip_name.trim()
+    ? frozenContract.chip_name.trim()
+    : 'prism-chip';
+  const epochNum = typeof frozenPlan.epoch === 'number' && Number.isSafeInteger(frozenPlan.epoch) ? frozenPlan.epoch : 1;
+
+  const emitChipProgress = (stageStatus: string, summary: string, activeAttempt: number, latestGate?: Data) => {
+    const gateRes = latestGate && typeof latestGate.result === 'string' ? latestGate.result : 'Running';
+    observePreHg1Progress(ctx, {
+      project: projectName,
+      mode: 'chip',
+      epoch: epochNum,
+      stage: 'post_hg1_refine',
+      commit_sha: startCandidate,
+      status: stageStatus,
+      work_node: node,
+      attempt: activeAttempt,
+      max_attempts: effectiveMaxAttempts,
+      summary,
+      nodes: {
+        [node]: { status: gateRes === 'Pass' ? 'Pass' : (gateRes === 'Fail' ? 'Fail' : 'Running'), frozen: false },
+      },
+    });
+  };
+
+  ctx.phase(`Stage 1 · chip oracle-work (${node})`);
+  emitChipProgress('RUNNING', `${node} の現行コミットを HG1 凍結オラクルで検証中`, 0);
+  const stage1Res = await runChipOracleWork(ctx, {
+    base,
+    candidate: startCandidate,
+    node,
+    repoId,
+    dryRunUnfrozen,
+    trialLedger,
+    artifactsOut,
+    timeoutSec,
+  });
+  if (stage1Res.kind !== 'ok') throw new Error('Unexpected unchanged result during Stage 1 verification');
+  const stage1 = stage1Res.report;
+  const stage1Ref = await ctx.evidence(stage1);
+  const stage1Gate = stage1.gate as Data;
+  if (stage1Gate.result === 'Pass') {
+    emitChipProgress('PASS', `${node} は Stage 1 で既に合格（追加試行不要）`, 0, stage1Gate);
+    return {
+      report: {
+        schema: 'prism.chip-refine/v1',
+        domain: 'chip',
+        mode: 'chip',
+        node,
+        frozen_commit: base,
+        candidate_commit: stage1.candidate_commit,
+        status: 'Pass',
+        attempts: 0,
+        freeze_verified: stage1.freeze_verified === true,
+        work_released: stage1.work_released === true,
+        can_promote: false,
+        can_checkpoint: false,
+        gate: stage1Gate,
+        measurement: stage1.measurement,
+        oracle_report: stage1,
+      },
+      archive: { stage1: { ...stage1Ref } },
+    };
+  }
+
+  const patchSchema = await fetchChipWorkSchema(ctx, 'work_design_patch', node);
+  const auditSchema = await fetchChipWorkSchema(ctx, 'work_audit', node);
+
+  let currentCandidate = String(stage1.candidate_commit);
+  let latestReport: Data = stage1;
+  let lastFailSig = sortedFailureSignature(stage1Gate);
+  let stagnantCount = 0;
+  let stagnated = false;
+  const history: Data[] = [];
+  const attemptArchives: Data[] = [];
+
+  for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
+    ctx.phase(`Stage 2 · Builder refinement (${node} · attempt ${attempt}/${effectiveMaxAttempts})`);
+    emitChipProgress('RUNNING', `${node} を改良中（試行 ${attempt}/${effectiveMaxAttempts}）`, attempt, latestReport.gate as Data);
+
+    const currentFiles: Record<string, string> = {};
+    let totalRead = 0;
+    for (const relPath of writeScope) {
+      if (totalRead >= 262144) break;
+      const body = await gitShowOptional(ctx, currentCandidate, relPath, 65536);
+      if (body !== null) {
+        currentFiles[relPath] = body;
+        totalRead += Buffer.byteLength(body, 'utf8');
+      }
+    }
+
+    const builderResult = await runStructuredSubagent(ctx, {
+      role: 'prism-builder',
+      mode: 'work_refine',
+      label: `Builder · ${node} #${attempt}`,
+      schemaName: 'work_design_patch',
+      outputSchema: patchSchema,
+      timeoutMs: stepTimeoutMs,
+      maxRepairs: 2,
+      task:
+        `Refine Work block "${node}" strictly inside its HG1-frozen write_scope to resolve all failing Atomic Gate checks ` +
+        `and stay within budget allocations. Return ONLY a canonical work_design_patch JSON object with work="${node}" and ` +
+        `complete file contents for each modified path in write_scope. Never modify governance/ or verify/, never repeat a prior failed attempt.`,
+      data: {
+        work: node,
+        attempt,
+        max_attempts: effectiveMaxAttempts,
+        frozen_commit: base,
+        candidate_commit: currentCandidate,
+        write_scope: writeScope,
+        atomic_gate: gateSpec,
+        contract: frozenContract,
+        budget_yaml: frozenBudgetYaml,
+        oracle_script_readonly: frozenOracleSnippet,
+        current_files: currentFiles,
+        latest_gate: latestReport.gate,
+        latest_measurement: latestReport.measurement,
+        prior_attempts: history,
+      },
+      validateSemantic: payload => validateWithPrismCli(ctx, 'work_design_patch', payload, { root: '.', workId: node }),
+    });
+
+    const patchPayload = builderResult.payload;
+    const patchRef = await ctx.evidence(patchPayload);
+
+    ctx.phase(`Stage 2 · verify patch (${node} · attempt ${attempt}/${effectiveMaxAttempts})`);
+    const trialRes = await runChipOracleWork(ctx, {
+      base,
+      candidate: currentCandidate,
+      node,
+      repoId,
+      dryRunUnfrozen,
+      trialLedger,
+      artifactsOut,
+      timeoutSec,
+      patch: patchPayload,
+    });
+
+    if (trialRes.kind === 'unchanged') {
+      stagnantCount++;
+      history.push({
+        attempt,
+        status: 'unchanged',
+        candidate_commit: currentCandidate,
+        rationale: typeof patchPayload.rationale === 'string' ? patchPayload.rationale : '',
+        error: trialRes.error,
+      });
+      attemptArchives.push({ attempt, status: 'unchanged', patch: { ...patchRef } });
+      if (stagnantCount >= stagnationLimit) {
+        stagnated = true;
+        break;
+      }
+      continue;
+    }
+
+    const trialReport = trialRes.report;
+    const trialRef = await ctx.evidence(trialReport);
+    const trialGate = trialReport.gate as Data;
+    const nextCand = String(trialReport.candidate_commit);
+    history.push({
+      attempt,
+      status: String(trialGate.result),
+      parent_commit: currentCandidate,
+      candidate_commit: nextCand,
+      patch_sha256: typeof trialReport.patch_sha256 === 'string' ? trialReport.patch_sha256 : '',
+      rationale: typeof patchPayload.rationale === 'string' ? patchPayload.rationale : '',
+      reasons: Array.isArray(trialGate.reasons) ? trialGate.reasons : [],
+      margins: record(trialGate.margins) ? trialGate.margins : {},
+    });
+    attemptArchives.push({
+      attempt,
+      status: String(trialGate.result),
+      candidate_commit: nextCand,
+      patch: { ...patchRef },
+      oracle_report: { ...trialRef },
+    });
+    currentCandidate = nextCand;
+    latestReport = trialReport;
+
+    if (trialGate.result === 'Pass') {
+      ctx.phase(`Stage 3 · independent Reviewer audit (${node})`);
+      emitChipProgress('AUDITING', `${node} の合格候補を別ベンダー Reviewer で監査中`, attempt, trialGate);
+      const reviewerModelHint = reviewerModelAlias
+        ? `Set reviewer_model to "${reviewerModelAlias}" and candidate_commit to "${nextCand}". `
+        : `Set candidate_commit to "${nextCand}". `;
+      const auditResult = await runStructuredSubagent(ctx, {
+        role: 'prism-reviewer',
+        mode: 'work_audit',
+        label: `Reviewer · ${node} Atomic Gate`,
+        schemaName: 'work_audit',
+        outputSchema: auditSchema,
+        timeoutMs: stepTimeoutMs,
+        maxRepairs: 2,
+        task:
+          `Independently audit the passing candidate commit "${nextCand}" for Work block "${node}" against the HG1-frozen ` +
+          `contract, corners, budget, and verification integrity. ${reviewerModelHint}` +
+          `Include concrete failure_scenarios, a blind_spot, and an assertion. Return verdict PASS, WARN, or VETO; never approve tapeout or redesign.`,
+        data: {
+          work: node,
+          frozen_commit: base,
+          candidate_commit: nextCand,
+          atomic_gate: gateSpec,
+          contract: frozenContract,
+          budget_yaml: frozenBudgetYaml,
+          stage1_gate: stage1.gate,
+          passing_gate: trialReport.gate,
+          passing_measurement: trialReport.measurement,
+          applied_patch: patchPayload,
+          attempt_history: history,
+        },
+        normalizeBeforeValidate: raw => (reviewerModelAlias ? { ...raw, reviewer_model: reviewerModelAlias } : raw),
+        validateSemantic: async payload => {
+          const errs: string[] = [];
+          if (payload.candidate_commit !== nextCand) {
+            errs.push(`$.candidate_commit [mismatch]: expected "${nextCand}"`);
+          }
+          const cliVal = await validateWithPrismCli(ctx, 'work_audit', payload, { root: '.', workId: node });
+          if (!cliVal.valid) errs.push(...(cliVal.errors ?? ['work_audit validation failed']));
+          return errs.length === 0
+            ? { valid: true, errors: [] }
+            : { valid: false, errors: errs, repairInstruction: cliVal.repairInstruction };
+        },
+      });
+      const auditPayload: Data = auditResult.payload;
+      const auditRef = await ctx.evidence(auditPayload);
+      const verdict = String(auditPayload.verdict);
+      const finalStatus = verdict === 'VETO' ? 'vetoed' : 'chip_recommendation';
+      emitChipProgress(
+        verdict === 'VETO' ? 'VETOED' : 'PASS',
+        verdict === 'VETO'
+          ? `${node} は Reviewer により VETO されました（${nextCand.slice(0, 12)}）`
+          : `${node} が試行 ${attempt} で合格・監査通過（候補 ${nextCand.slice(0, 12)}）`,
+        attempt,
+        trialGate,
+      );
+      return {
+        report: {
+          schema: 'prism.chip-refine/v1',
+          domain: 'chip',
+          mode: 'chip',
+          node,
+          frozen_commit: base,
+          parent_commit: trialReport.parent_commit ?? startCandidate,
+          candidate_commit: nextCand,
+          patch_sha256: trialReport.patch_sha256 ?? '',
+          status: finalStatus,
+          attempts: attempt,
+          freeze_verified: trialReport.freeze_verified === true,
+          work_released: trialReport.work_released === true,
+          can_promote: false,
+          can_checkpoint: false,
+          gate: trialGate,
+          measurement: trialReport.measurement,
+          audit: auditPayload,
+          oracle_report: trialReport,
+          history,
+          ...(finalStatus === 'chip_recommendation' ? { apply_hint: `git cherry-pick ${nextCand}` } : {}),
+        },
+        archive: {
+          stage1: { ...stage1Ref },
+          attempts: attemptArchives,
+          winning_patch: { ...patchRef },
+          winning_oracle: { ...trialRef },
+          audit: { ...auditRef },
+        },
+      };
+    }
+
+    const sig = sortedFailureSignature(trialGate);
+    if (sig === lastFailSig) {
+      stagnantCount++;
+      if (stagnantCount >= stagnationLimit) {
+        stagnated = true;
+        break;
+      }
+    } else {
+      stagnantCount = 0;
+      lastFailSig = sig;
+    }
+  }
+
+  const endStatus = stagnated ? 'stagnated' : 'exhausted';
+  emitChipProgress(
+    endStatus.toUpperCase(),
+    `${node} は ${history.length} 回の試行で未達（${endStatus}）`,
+    history.length,
+    latestReport.gate as Data,
+  );
+  return {
+    report: {
+      schema: 'prism.chip-refine/v1',
+      domain: 'chip',
+      mode: 'chip',
+      node,
+      frozen_commit: base,
+      candidate_commit: currentCandidate,
+      status: endStatus,
+      attempts: history.length,
+      freeze_verified: latestReport.freeze_verified === true,
+      work_released: latestReport.work_released === true,
+      can_promote: false,
+      can_checkpoint: false,
+      gate: latestReport.gate,
+      measurement: latestReport.measurement,
+      oracle_report: latestReport,
+      history,
+    },
+    archive: {
+      stage1: { ...stage1Ref },
+      attempts: attemptArchives,
+    },
+  };
+}
+
 export const prismRefineBlock: WorkflowFunction = {
-  description: 'Reverify one committed Mock Work; only on full Fail, run bounded orthogonal trials and independent audit.',
-  input: { type: 'object', additionalProperties: false, required: ['node', 'base'], properties: {
-    node: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,95}$' }, base: { type: 'string', pattern: '^[a-f0-9]{40}$' },
-  } },
+  description:
+    'Reverify one committed Work (mock or chip mode); on Fail, run bounded scoped refinement trials and independent cross-vendor Reviewer audit. Never auto-merges or moves HEAD.',
+  input: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['node', 'base'],
+    properties: {
+      node: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,95}$' },
+      base: { type: 'string', pattern: '^[a-f0-9]{40}$' },
+      candidate: { type: 'string', pattern: '^[a-f0-9]{40}$' },
+      repo_id: { type: 'integer', minimum: 1 },
+      dry_run_unfrozen: { type: 'boolean' },
+      max_attempts: { type: 'integer', minimum: 1, maximum: 12 },
+      trial_ledger: { type: 'string', minLength: 1, maxLength: 512 },
+      artifacts_out: { type: 'string', minLength: 1, maxLength: 512 },
+      timeout_sec: { type: 'integer', minimum: 10, maximum: 3600 },
+      step_timeout_ms: { type: 'integer', minimum: 30000, maximum: 1800000 },
+    },
+  },
   output: { type: 'object', additionalProperties: false, required: ['report', 'archive'], properties: {
     report: { type: 'object' }, archive: { type: 'object' },
   } },
   async run(args, ctx) {
+    const env = cliEnvironment();
+    if (env.PRISM_MODE === 'chip') {
+      return runChipRefineBlock(args, ctx);
+    }
     const { node, base } = args;
-    if (Object.keys(args).length !== 2 || typeof node !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,95}$/.test(node) ||
-        typeof base !== 'string' || !/^[a-f0-9]{40}$/.test(base)) throw new Error('Invalid Work input');
+    if (Object.keys(args).length !== 2 || typeof node !== 'string' || !NODE_RE.test(node) ||
+        !commitHex(base)) throw new Error('Invalid Work input');
     const run = client(ctx, node, base);
     ctx.phase('Stage 1 · reverify');
     const stage1 = await ctx.withWorktree(`verify-${node}`, () => run('verify'));
