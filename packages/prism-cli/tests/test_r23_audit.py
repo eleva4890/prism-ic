@@ -21,6 +21,7 @@ from prism_core.canonical import canonical, digest
 from prism_core.dag import compile_dag
 from prism_core.evidence_graph import compile_evidence_graph, project_view
 from prism_core.hg2_dossier import (
+    build_chip_layer0_signoff,
     build_manifest,
     evaluate_compute_budget_compliance,
     validate_layer0,
@@ -976,6 +977,67 @@ class R23AuditTests(unittest.TestCase):
                     if expected == 'INVALID':
                         self.assertEqual(res['top_cells'], [])
 
+    def test_p0_05_gds_reference_graph_must_be_named_resolved_and_acyclic(self):
+        top = 'tt_um_p005_graph'
+        head = _gds_rec(0x0002, struct.pack('>H', 600)) + _GDS_BGNLIB + _gds_rec(0x0206, b'LIB') + _gds_rec(0x0305, b'\x00' * 16)
+        begin, end, endlib = _gds_rec(0x0502, b'\x00' * 24), _gds_rec(0x0700), _gds_rec(0x0400)
+
+        def name(text: str) -> bytes:
+            return _gds_rec(0x0606, text.encode('ascii'))
+
+        def ref(target: str, element: int = 0x0A00) -> bytes:
+            return (_gds_rec(element) + _gds_rec(0x1206, target.encode('ascii'))
+                    + _gds_rec(0x1003, b'\x00' * 8) + _gds_rec(0x1100))
+
+        def cell(text: str, *targets: str) -> bytes:
+            return begin + name(text) + b''.join(ref(t) for t in targets) + end
+
+        def lib(*structures: bytes) -> bytes:
+            return head + b''.join(structures) + endlib
+
+        chain = [f'c{i}' for i in range(3000)]
+        cases = {
+            # Normal controls. A shared leaf (diamond) is a legal DAG and must not look like a cycle.
+            'single': (lib(cell(top)), 'VERIFIED'),
+            'child_defined_later': (lib(cell(top, 'a'), cell('a')), 'VERIFIED'),
+            'diamond': (lib(cell('leaf'), cell('a', 'leaf'), cell('b', 'leaf'), cell(top, 'a', 'b')), 'VERIFIED'),
+            'diamond_and_direct_leaf': (lib(cell(top, 'a', 'leaf'), cell('a', 'leaf'), cell('leaf')), 'VERIFIED'),
+            'repeated_instances': (lib(cell(top, 'a', 'a', 'a'), cell('a')), 'VERIFIED'),
+            'aref_child': (lib(begin + name(top) + ref('a', 0x0B00) + end, cell('a')), 'VERIFIED'),
+            'deep_hierarchy': (
+                lib(cell(top, chain[0]), *(cell(c, *chain[i + 1:i + 2]) for i, c in enumerate(chain))), 'VERIFIED',
+            ),
+            'nul_tape_padding': (lib(cell(top, 'a'), cell('a')) + b'\x00' * 512, 'VERIFIED'),
+            # Every structure carries exactly one unique STRNAME ahead of its elements.
+            'unnamed_structure': (lib(cell(top), begin + end), 'INVALID'),
+            'two_names_in_structure': (lib(begin + name(top) + name('orphan') + end), 'INVALID'),
+            'duplicate_definition': (lib(cell(top), cell(top)), 'INVALID'),
+            'element_before_name': (lib(cell('a'), begin + ref('a') + name(top) + end), 'INVALID'),
+            # References resolve inside the file and never form a cycle, even below a valid single top.
+            'undefined_reference': (lib(cell(top, 'nowhere')), 'INVALID'),
+            'undefined_reference_in_child': (lib(cell(top, 'a'), cell('a', 'nowhere')), 'INVALID'),
+            'self_referencing_orphan': (lib(cell(top), cell('orphan', 'orphan')), 'INVALID'),
+            'self_referencing_top': (lib(cell(top, top)), 'INVALID'),
+            'cyclic_orphan_pair': (lib(cell(top), cell('a', 'b'), cell('b', 'a')), 'INVALID'),
+            'cyclic_orphan_triple': (lib(cell(top), cell('a', 'b'), cell('b', 'c'), cell('c', 'a')), 'INVALID'),
+            'cycle_below_top': (lib(cell(top, 'a'), cell('a', 'b'), cell('b', 'a')), 'INVALID'),
+            'cycle_without_top': (lib(cell(top, 'a'), cell('a', top)), 'INVALID'),
+            # An acyclic island that the expected top cannot reach has its own root.
+            'acyclic_island': (lib(cell(top, 'a'), cell('a'), cell('isle', 'isle_leaf'), cell('isle_leaf')), 'AMBIGUOUS'),
+            'island_sharing_a_leaf': (lib(cell(top, 'a'), cell('a'), cell('isle', 'a')), 'AMBIGUOUS'),
+        }
+        with TemporaryDirectory(prefix='prism-p005c-', dir='/tmp') as td:
+            gds_p = Path(td) / 'graph.gds'
+            for label, (stream, expected) in cases.items():
+                with self.subTest(graph=label):
+                    gds_p.write_bytes(stream)
+                    res = inspect_gds_top_cells(gds_p)
+                    self.assertEqual(res['status'], expected, res['detail'])
+                    self.assertEqual(res['observed_top_cell'], top if expected == 'VERIFIED' else None)
+                    if expected == 'VERIFIED':
+                        self.assertEqual(res['top_cells'], [top])
+                        self.assertEqual(res['sha256'], sha256(stream).hexdigest())
+
     # =========================================================================
     # P0-06: Mixed-signal top integration cannot be bypassed by node names or partial I_sub
     # =========================================================================
@@ -1153,6 +1215,114 @@ class R23AuditTests(unittest.TestCase):
                 view = _eval('I_top', **kwargs)
                 self.assertTrue(view['tapeout_allowed'], view['falsify'])
                 self.assertEqual(view['overall_status'], 'READY_FOR_SIGNOFF')
+
+    def test_p0_06_only_work_and_integration_edges_count_as_physical_coverage(self):
+        works = ['W_mac', 'W_rx']
+        frozen = 'c' * 40
+        models = {
+            'prism-architect': 'google-ai-ultra/gemini-4-carbon:high',
+            'prism-builder': 'google-ai-ultra/gemini-helium:medium',
+            'prism-reviewer': 'openai-codex/gpt-6.3-astra:high',
+        }
+
+        def _bind(src: str, dst: str) -> dict:
+            return {'from': src, 'to': dst, 'kind': 'bind', 'port': 'out'}
+
+        budget_unlock = {'from': 'A_budget_check', 'kind': 'unlock', 'requires': 'Pass'}
+
+        def _signoff(edges: list[dict], integrations: list[str]) -> tuple[dict, dict]:
+            """Compile a real mixed-signal DAG, build Layer-0 from it and evaluate the production signoff view."""
+            nodes = compile_dag({
+                'schema': 'prism.dag/v1',
+                'nodes': [
+                    {'id': 'G1_walking_skeleton', 'kind': 'Integration', 'ports': ['out']},
+                    {'id': 'C_relay', 'kind': 'Contract', 'ports': ['out']},
+                    *({
+                        'id': w, 'kind': 'Work', 'level': 'L2', 'ports': ['out'],
+                        'write_scope': [f'workspace/cells/{w}/design.json'],
+                    } for w in works),
+                    {'id': 'A_budget_check', 'kind': 'Check', 'ports': ['out']},
+                    *({'id': i, 'kind': 'Integration', 'ports': ['out']} for i in integrations),
+                ],
+                'edges': [
+                    *({'from': 'G1_walking_skeleton', 'to': w, 'kind': 'unlock', 'requires': 'Frozen'} for w in works),
+                    *(_bind(w, 'A_budget_check') for w in works),
+                    *edges,
+                ],
+            })
+            plan = {
+                'epoch': 1,
+                'dag': {'work_nodes': works, 'integration_nodes': integrations},
+                'atomic_gates': {w: {'required_checks': ['drc_clean'], 'budget_axes': ['area_um2']} for w in works},
+                'subagent_tasks': {w: {'max_attempts': 4} for w in works},
+                'integration_gate': {'node': 'I_top', 'required_checks': ['top_lvs'], 'corners': ['tt']},
+                'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 120},
+            }
+            hg1_manifest = {
+                'schema': 'prism.hg1-manifest/v1', 'project': 'p006-physical', 'epoch': 1, 'commit_sha': frozen,
+            }
+            states = {n: {'status': 'Valid', 'verdict': 'Pass'} for n in (*works, 'A_budget_check', *integrations)}
+            layer0 = build_chip_layer0_signoff(
+                dag_report={
+                    'frozen_commit': frozen, 'candidate_commit': frozen, 'plan_sha256': digest(plan),
+                    'freeze_verified': True, 'dag_status': {'nodes': states}, 'executed_works': works,
+                    'work_results': {
+                        w: {'measurement': {'checks': {'drc_clean': 'Pass'}, 'budget_usage': {'area_um2': 100}}}
+                        for w in works
+                    },
+                    'integration_results': {
+                        i: {'gate': {'result': 'Pass'}, 'measurement': {
+                            'checks': {'top_lvs': 'Pass'},
+                            'artifacts': {'final_gds': 'a' * 64, 'extracted_netlist': 'b' * 64},
+                        }} for i in integrations
+                    },
+                },
+                hg1_manifest=hg1_manifest, plan=plan, budget={'allocations': {w: {'area_um2': 300} for w in works}},
+                candidate_id='cand_1', official_ci_run_id='local-p006',
+                contract={'design_kind': 'mixed_signal'}, dag_nodes_def=nodes,
+            )
+            self.assertTrue(layer0['all_can_tapeout'], layer0['hard_blockers'])  # isolate the coverage rule
+            audit = {
+                'schema': 'prism.hg2-reviewer-audit/v1', 'candidate_id': 'cand_1',
+                'reviewer_model': models['prism-reviewer'], 'verdict': 'PASS_TO_HUMAN',
+                'integrity_checks': {
+                    'hg1_oracle_intact': True, 'test_conditions_valid': True,
+                    'physical_sanity_ok': True, 'no_margin_cliff': True,
+                },
+                'findings': [], 'waivers': [], 'recommendation': 'APPROVE_TAPEOUT', 'rationale': 'synthetic input',
+            }
+            view = review_sheet.evaluate_signoff_ssot(build_manifest(layer0, audit, models), audit, dag_states=states)
+            return layer0, view
+
+        direct = [_bind(w, 'I_top') for w in works]
+        gate = {**budget_unlock, 'to': 'I_top'}
+        cases = {
+            # Normal controls: direct and staged physical integration, with the usual budget unlock beside them.
+            'direct_works': ([*direct, gate], ['I_top'], works),
+            'staged_through_i_sub': (
+                [*(_bind(w, 'I_sub') for w in works), _bind('I_sub', 'I_top'), gate], ['I_sub', 'I_top'], works,
+            ),
+            'work_chain': ([_bind('W_mac', 'W_rx'), _bind('W_rx', 'I_top'), gate], ['I_top'], works),
+            # A budget check or a contract reaches every Work without integrating any of them.
+            'budget_unlock_only': ([gate], ['I_top'], []),
+            'budget_bind_only': ([_bind('A_budget_check', 'I_top')], ['I_top'], []),
+            'budget_unlock_behind_i_sub': (
+                [{**budget_unlock, 'to': 'I_sub'}, _bind('I_sub', 'I_top')], ['I_sub', 'I_top'], [],
+            ),
+            'contract_relay': ([*(_bind(w, 'C_relay') for w in works), _bind('C_relay', 'I_top')], ['I_top'], []),
+            'one_work_plus_budget': ([_bind('W_rx', 'I_top'), gate], ['I_top'], ['W_rx']),
+        }
+        for label, (edges, integrations, covered) in cases.items():
+            with self.subTest(topology=label):
+                layer0, view = _signoff(edges, integrations)
+                self.assertEqual(layer0['integration_policy']['top_integration_covered_works'], covered)
+                top_row = next(n for n in layer0['nodes'] if n['id'] == 'I_top')
+                self.assertEqual(top_row['covered_works'], covered)
+                complete = covered == works
+                self.assertIs(view['tapeout_allowed'], complete, view['headline_reason'])
+                self.assertEqual(view['overall_status'], 'READY_FOR_SIGNOFF' if complete else 'TAPEOUT_BLOCKED')
+                pending = {p['id'] for p in view['pending_checks']}
+                self.assertEqual('PND-TOP-MIXED-SIGNAL' in pending, not complete)
 
     # =========================================================================
     # P1-01: Gate-signed Freeze Attestation works without touching Gate HOME

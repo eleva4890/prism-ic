@@ -6,6 +6,7 @@ Existing `undine` DAC paths (`tt-stage`, `tt-origin`, `tt-inspect`, `tt-rebuild`
 """
 from __future__ import annotations
 
+from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -54,6 +55,7 @@ def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
     Pure-Python GDSII record parser: validates HEADER/BGNLIB/BGNSTR/STRNAME/SNAME/ENDSTR/ENDLIB
     framing and never falls back to a declared or CLI-supplied name. Only an SNAME inside an
     SREF/AREF element of a structure counts as a reference; any other SNAME is a corrupt stream.
+    Every structure needs one unique STRNAME, and references must resolve inside the file without cycles.
     """
     def _invalid(detail: str) -> dict[str, Any]:
         return {
@@ -102,9 +104,8 @@ def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
     in_struct = False
     open_element: int | None = None
     ref_named = False
-    defined: list[str] = []
-    defined_set: set[str] = set()
-    referenced: set[str] = set()
+    struct_name: str | None = None
+    refs: dict[str, set[str]] = {}  # structure name -> directly referenced structure names
 
     while offset < len(data):
         if offset + 4 > len(data):
@@ -188,18 +189,21 @@ def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
                     'observed_top_cell': None,
                     'detail': 'empty STRNAME in GDSII stream',
                 }
-            if name not in defined_set:
-                defined_set.add(name)
-                defined.append(name)
+            if struct_name is not None:
+                return _invalid('multiple STRNAME records in one structure')
+            if name in refs:
+                return _invalid(f'duplicate structure definition: {name}')
+            struct_name = name
+            refs[name] = set()
         elif tag in _GDS_ELEMENTS:
-            if not in_struct:
-                return _invalid('GDSII element outside structure')
+            if struct_name is None:
+                return _invalid('GDSII element outside a named structure')
             if open_element is not None:
                 return _invalid('GDSII element started before ENDEL of the previous element')
             open_element = tag
             ref_named = False
         elif tag == 0x1206:  # SNAME (SREF / AREF target)
-            if not in_struct or open_element not in _GDS_REF_ELEMENTS:
+            if struct_name is None or open_element not in _GDS_REF_ELEMENTS:
                 return _invalid('SNAME outside SREF/AREF element')
             if ref_named:
                 return _invalid('duplicate SNAME in SREF/AREF element')
@@ -210,7 +214,7 @@ def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
             if not ref_name:
                 return _invalid('empty SNAME in GDSII stream')
             ref_named = True
-            referenced.add(ref_name)
+            refs[struct_name].add(ref_name)
         elif tag == 0x1100:  # ENDEL
             if not in_struct:
                 return _invalid('ENDEL outside structure')
@@ -229,7 +233,10 @@ def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
                 }
             if open_element is not None:
                 return _invalid('ENDSTR before ENDEL of the open element')
+            if struct_name is None:
+                return _invalid('structure without STRNAME')
             in_struct = False
+            struct_name = None
         elif tag == 0x0400:  # ENDLIB
             saw_endlib = True
             offset += rec_len
@@ -246,6 +253,7 @@ def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
             break
         offset += rec_len
 
+    defined = list(refs)
     if not saw_header or not saw_endlib or in_struct or not defined:
         return {
             'status': 'INVALID',
@@ -256,6 +264,15 @@ def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
             'detail': 'incomplete GDSII library (missing HEADER, ENDLIB, balanced ENDSTR, or structures)',
         }
 
+    referenced: set[str] = set().union(*refs.values())
+    undefined = sorted(referenced - refs.keys())
+    if undefined:
+        return _invalid(f'reference to undefined structure: {undefined[0]}')
+    try:
+        TopologicalSorter(refs).prepare()
+    except CycleError:
+        return _invalid('cyclic structure references')
+    # In an acyclic library every cell is reachable from an unreferenced one, so a single top reaches all cells.
     top_cells = [c for c in defined if c not in referenced]
     if len(top_cells) == 1:
         return {

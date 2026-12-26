@@ -797,9 +797,12 @@ def build_chip_layer0_signoff(
     )
     covered_by_top: list[str] = []
     if dag_nodes_def and top_integ_node:
+        # Only Work and Integration predecessors carry physical coverage. A Check such as A_budget_check
+        # depends on every Work without integrating any of them, and a Contract integrates nothing.
+        physical = {dn.id for dn in dag_nodes_def if dn.kind in ('Work', 'Integration')}
         trans_anc: dict[str, set[str]] = {}
         for dn in dag_nodes_def:
-            ps = {src for src, _ in (*dn.binds, *dn.unlocks)}
+            ps = {src for src, _ in (*dn.binds, *dn.unlocks) if src in physical}
             anc = set(ps)
             for p in ps:
                 anc |= trans_anc.get(p, set())
