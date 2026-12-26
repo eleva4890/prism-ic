@@ -200,6 +200,8 @@ class ArchitectureTests(unittest.TestCase):
             PACKAGE / 'prism_runtime/pre_hg1_runner.py',
             PACKAGE / 'prism_runtime/interview_session.py',
             ENGINE / 'packages/pi-extension/functions/prismPreHg1.ts',
+            ENGINE / 'packages/pi-extension/functions/preHg1Repair.ts',
+            ENGINE / 'packages/pi-extension/functions/preHg1Consensus.ts',
             ENGINE / 'packages/pi-extension/functions/preHg1Dashboard.ts',
             ENGINE / 'packages/pi-extension/functions/preHg1Cli.ts',
         ]
