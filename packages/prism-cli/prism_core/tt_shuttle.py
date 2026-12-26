@@ -679,3 +679,35 @@ def shuttle_pin_summary(shuttle: str, *, flow: str, tools_sha: str | None = None
     }
     out['pin_sha256'] = digest(out)
     return out
+
+
+def shuttle_adapter_metadata(
+    shuttle: str,
+    *,
+    flow: str = 'custom_gds',
+    def_sha256: str | None = None,
+    def_area_um2_scaled: int | None = None,
+    def_area_scale: int = 10_000,
+    uses_vapwr: bool = False,
+) -> dict[str, Any]:
+    """Emit canonical Shuttle Adapter metadata + SHA-256 for IntentSpec & governance provenance (Round 2 #8)."""
+    prof = get_shuttle_profile(shuttle, flow=flow)
+    out: dict[str, Any] = {
+        'schema': 'prism.shuttle-adapter/v1',
+        'shuttle_id': shuttle,
+        'foundry': prof['foundry'],
+        'pdk_id': prof['pdk'],
+        'pdk_sha': prof['pdk_sha'],
+        'flow': flow,
+        'power_rails': list(prof['power_pins_3v3'] if uses_vapwr else prof['power_pins_1v8']),
+        'analog_pins_max': int(prof['analog_pins_max']),
+        'allowed_tiles': list(prof['digital_tiles'] if flow == 'digital' else prof['analog_tiles']),
+        'allowed_3v3_tiles': list(prof['analog_3v3_tiles']),
+        'canonical_3v3_key': prof['canonical_3v3_key'],
+        'uses_vapwr': bool(uses_vapwr),
+        **({'def_sha256': hex_digest(def_sha256, 'def_sha256')} if def_sha256 else {}),
+        **({'def_area_um2_scaled': int(def_area_um2_scaled), 'def_area_scale': int(def_area_scale)}
+           if def_area_um2_scaled is not None else {}),
+    }
+    out['adapter_sha256'] = digest(out)
+    return out

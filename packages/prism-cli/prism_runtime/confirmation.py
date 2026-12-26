@@ -194,6 +194,7 @@ def _v1_subject(
         ralplan=ralplan,
         plan=raw_plan,
         budget=budget,
+        contract=contract,
         models=models,
         expected_snapshot_sha256=snap_sha,
         interview_skipped=eff_skip,

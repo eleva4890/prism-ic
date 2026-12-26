@@ -1,0 +1,372 @@
+"""Standalone read-only HTML compiler for HG1 PDR and HG2 TRR Human Decision Interfaces."""
+from __future__ import annotations
+
+from html import escape
+import json
+import re
+
+from .signoff_plots import render_uncertainty_regret_svg
+
+
+def _esc(text: object) -> str:
+    return escape(str(text), quote=True)
+
+
+def _inline_html(text: str) -> str:
+    escaped = _esc(text)
+    escaped = re.sub(r'~~([^~]+)~~', r'<del>\1</del>', escaped)
+    escaped = re.sub(r'\*\*([^*]+)\*\*', r'<strong>\1</strong>', escaped)
+    escaped = re.sub(r'`([^`]+)`', r'<code>\1</code>', escaped)
+    escaped = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', r'<a href="\2">\1</a>', escaped)
+    return escaped
+
+
+def _split_md_table_row(raw: str) -> list[str]:
+    """Split a Markdown table row honoring escaped ``\\|`` pipes inside cells."""
+    s = raw.strip()
+    if s.startswith('|'):
+        s = s[1:]
+    if s.endswith('|') and not s.endswith(r'\|'):
+        s = s[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    idx = 0
+    while idx < len(s):
+        if s[idx] == '\\' and idx + 1 < len(s) and s[idx + 1] == '|':
+            buf.append('|')
+            idx += 2
+        elif s[idx] == '|':
+            cells.append(''.join(buf).strip())
+            buf = []
+            idx += 1
+        else:
+            buf.append(s[idx])
+            idx += 1
+    cells.append(''.join(buf).strip())
+    return cells
+
+
+def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[str, str]]]:
+    lines = md_text.replace('\r\n', '\n').split('\n')
+    out: list[str] = []
+    toc: list[tuple[str, str]] = []
+    i = 0
+
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+        if stripped.startswith('<!-- AI_COMMENTARY_START:'):
+            open_attr = '' if 'COLLAPSED' in stripped else ' open'
+            out.append(
+                f'<details class="ai-commentary"{open_attr}>'
+                '<summary>AI 解釈・ピアレビュー所見を表示（origin: ai_unverified — 物理証拠を先に確認推奨）</summary>'
+                '<div class="ai-body">'
+            )
+            i += 1
+            continue
+        if stripped == '<!-- AI_COMMENTARY_END -->':
+            out.append('</div></details>')
+            i += 1
+            continue
+        img = re.fullmatch(r'!\[([^\]]*)\]\(([^)]+)\)', stripped)
+        if img:
+            alt, path = img.group(1), img.group(2)
+            key = path.rsplit('/', 1)[-1]
+            svg = visuals.get(key) or visuals.get(path)
+            if svg:
+                out.append(f'<figure class="visual">{svg}<figcaption>{_esc(alt)}</figcaption></figure>')
+            else:
+                out.append(f'<p class="muted">[図: {_esc(alt)}]</p>')
+            i += 1
+            continue
+        hdr = re.match(r'^(#{1,4})\s+(.*)$', line)
+        if hdr:
+            lvl = len(hdr.group(1))
+            text = hdr.group(2).strip()
+            if lvl == 2:
+                sec_id = f'sec-{len(toc)}'
+                toc.append((sec_id, re.sub(r'（[^）]*）', '', text).strip()))
+                out.append(f'<h2 id="{sec_id}">{_inline_html(text)}</h2>')
+            else:
+                out.append(f'<h{lvl}>{_inline_html(text)}</h{lvl}>')
+            i += 1
+            continue
+        if re.fullmatch(r'---+', stripped):
+            out.append('<hr>')
+            i += 1
+            continue
+        if stripped.startswith('>'):
+            buf = []
+            while i < len(lines) and lines[i].strip().startswith('>'):
+                buf.append(_inline_html(lines[i].strip().lstrip('>').strip()))
+                i += 1
+            out.append('<blockquote>' + '<br>'.join(buf) + '</blockquote>')
+            continue
+        if '|' in line and i + 1 < len(lines) and re.fullmatch(r'[\s|:-]+', lines[i + 1].strip()) and '|' in lines[i + 1]:
+            ths = ''.join(f'<th>{_inline_html(c)}</th>' for c in _split_md_table_row(line))
+            i += 2
+            rows_html = []
+            while i < len(lines) and '|' in lines[i] and lines[i].strip():
+                tds = ''.join(f'<td>{_inline_html(c)}</td>' for c in _split_md_table_row(lines[i]))
+                rows_html.append(f'<tr>{tds}</tr>')
+                i += 1
+            out.append(f'<div class="table-wrap"><table><thead><tr>{ths}</tr></thead><tbody>{"".join(rows_html)}</tbody></table></div>')
+            continue
+        if re.match(r'^\s*[-*]\s+', line):
+            items = []
+            while i < len(lines) and re.match(r'^\s*[-*]\s+', lines[i]):
+                item = re.sub(r'^\s*[-*]\s+', '', lines[i])
+                items.append(f'<li>{_inline_html(item)}</li>')
+                i += 1
+            out.append('<ul>' + ''.join(items) + '</ul>')
+            continue
+        if re.match(r'^\s*\d+\.\s+', line):
+            items = []
+            while i < len(lines) and re.match(r'^\s*\d+\.\s+', lines[i]):
+                item = re.sub(r'^\s*\d+\.\s+', '', lines[i])
+                items.append(f'<li>{_inline_html(item)}</li>')
+                i += 1
+            out.append('<ol>' + ''.join(items) + '</ol>')
+            continue
+        out.append(f'<p>{_inline_html(stripped)}</p>')
+        i += 1
+    return '\n'.join(out), toc
+
+
+def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
+    st = ssot['overall_status']
+    is_hg1 = (ssot.get('gate_stage') == 'HG1') or ('APPROVE_SPEC_FREEZE' in (ssot.get('allowed_actions') or {}))
+    if is_hg1:
+        cls = 'blocked' if st == 'EXPLORATION_BLOCKED' else ('waiver' if st == 'READY_WITH_ASSUMPTIONS' else 'ready')
+        badge_txt = st.replace('_', ' ')
+        proj = (manifest or {}).get('project') or ssot.get('project') or 'PRISM Spec Freeze Review'
+        ep = (manifest or {}).get('epoch') or ssot.get('epoch', 1)
+        pdk = (manifest or {}).get('process_pdk') or ssot.get('process_pdk') or ''
+        wm = ssot.get('worst_metric') or {
+            'label': 'Pre-Freeze Readiness',
+            'value': badge_txt,
+            'sub': ssot['headline_reason'],
+            'tone': 'bad' if cls == 'blocked' else 'ok',
+        }
+        bud = ssot['budget']
+        pnd_cnt = len(ssot['pending_checks'])
+        blk_cnt = len(ssot['hard_blockers'])
+        scope_val = 'Ready & Locked' if (blk_cnt == 0 and pnd_cnt == 0) else f'Blocked ({blk_cnt + pnd_cnt})'
+        scope_tone = 'ok' if (blk_cnt == 0 and pnd_cnt == 0) else ('bad' if blk_cnt > 0 else 'warn')
+        raw_pct = ssot.get('min_raw_reserve_permille', ssot.get('min_axis_reserve_permille', 0)) / 10.0
+        eff_pct = ssot.get('min_axis_reserve_permille', 0) / 10.0
+        req_res_pct = ssot.get('required_min_reserve_permille', 150) / 10.0
+        all_res_ok = all(r.get('passed', True) for r in (ssot.get('axis_reserves') or [])) and (
+            len(ssot.get('axis_reserves') or []) > 0 or eff_pct >= req_res_pct
+        )
+        res_tone = 'ok' if all_res_ok else 'bad'
+        has_fixed_hero = any(int(r.get('fixed_committed_amount') or 0) > 0 for r in (ssot.get('axis_reserves') or []))
+        if (ssot.get('reserve_policy') or {}).get('customized'):
+            res_sub = (
+                f'Frozen per-axis policy (adj {eff_pct:.1f}%)'
+                if has_fixed_hero
+                else 'Frozen per-axis policy (see table)'
+            )
+        else:
+            res_sub = f'Minimum {req_res_pct:.1f}% headroom rule'
+
+        chips = []
+        for key in ('APPROVE_SPEC_FREEZE', 'REJECT_TO_RALPLAN', 'REOPEN_INTERVIEW', 'ABORT_PROJECT'):
+            act = ssot['allowed_actions'][key]
+            if not act['available']:
+                chips.append(f'<span class="act-chip unavailable">⛔ {_esc(act["label"])} · Unavailable</span>')
+            elif act.get('recommended'):
+                chips.append(f'<span class="act-chip recommended">★ {_esc(act["label"])} · 推奨</span>')
+            else:
+                chips.append(f'<span class="act-chip available">✓ {_esc(act["label"])}</span>')
+
+        return (
+            f'<section class="decision-hero {cls}" aria-label="Deterministic Spec Freeze Authorization Banner">'
+            '<div class="hero-top">'
+            f'<div><div class="hero-kicker">HG1 · ARCHITECTURE &amp; SPEC FREEZE REVIEW · Rev. {ep} · {_esc(pdk)}</div>'
+            f'<div class="hero-title">{_esc(proj)}</div></div>'
+            f'<div class="hero-verdict {cls}"><strong>{_esc(badge_txt)}</strong><span>{_esc(ssot["headline_reason"])}</span></div>'
+            '</div>'
+            '<div class="kpi-grid">'
+            f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
+            f'<div class="kpi {scope_tone}"><small>Flow &amp; Testbench Locks</small><b>{_esc(scope_val)}</b><span>Hard Blocker: {blk_cnt} / Pending: {pnd_cnt}</span></div>'
+            f'<div class="kpi {res_tone}"><small>Actual Budget Reserve</small><b>{raw_pct:.1f}%</b><span>{_esc(res_sub)}</span></div>'
+            f'<div class="kpi ok"><small>Max Exploration Resource Cap</small><b>{bud["remaining_cpu_h"]:.1f} CPU-h</b><span>Auto-stop @ {bud.get("stop_pct", 100)}% · Reserve {bud.get("reserve_pct", 15)}%</span></div>'
+            '</div>'
+            f'<div class="hero-actions"><span class="act-lbl">Available Decisions:</span>{"".join(chips)}</div>'
+            '</section>'
+        )
+
+    cls = 'blocked' if st == 'TAPEOUT_BLOCKED' else ('waiver' if st == 'READY_WITH_WAIVERS' else 'ready')
+    badge_txt = st.replace('_', ' ')
+    proj = (manifest or {}).get('project') or 'PRISM Signoff Review'
+    cand = (manifest or {}).get('candidate_id') or ''
+    ep = ((manifest or {}).get('parent_hg1') or {}).get('epoch', 1)
+    wm = ssot.get('worst_metric') or {'label': 'Automated Signoff', 'value': badge_txt, 'sub': ssot['headline_reason'], 'tone': 'bad' if cls == 'blocked' else 'ok'}
+    bud = ssot['budget']
+    pnd_cnt = len(ssot['pending_checks'])
+    scope_val = 'Complete' if pnd_cnt == 0 else f'Pending ({pnd_cnt})'
+    scope_tone = 'ok' if pnd_cnt == 0 else 'warn'
+    att_val = f'{bud["attempts_used"]} / {bud["attempts_max"]}' if bud['attempts_max'] > 0 else '—'
+    att_sub = '追加試行には裁定が必要' if bud['attempts_exhausted'] else '試行枠内'
+    att_tone = 'warn' if bud['attempts_exhausted'] else 'ok'
+
+    chips = []
+    for key in ('APPROVE_TAPEOUT', 'REJECT_TO_ITERATE', 'SCRAP_AND_REBUILD', 'ECO_ROLLBACK_TO_HG1'):
+        act = ssot['allowed_actions'][key]
+        if not act['available']:
+            chips.append(f'<span class="act-chip unavailable">⛔ {_esc(act["label"])} · Unavailable</span>')
+        elif act.get('recommended'):
+            chips.append(f'<span class="act-chip recommended">★ {_esc(act["label"])} · 推奨</span>')
+        else:
+            chips.append(f'<span class="act-chip available">✓ {_esc(act["label"])}</span>')
+
+    return (
+        f'<section class="decision-hero {cls}" aria-label="Deterministic Signoff Decision Banner">'
+        '<div class="hero-top">'
+        f'<div><div class="hero-kicker">HG2 · PRE-TAPEOUT REVIEW · {_esc(cand)} / HG1 Rev. {ep}</div>'
+        f'<div class="hero-title">{_esc(proj)}</div></div>'
+        f'<div class="hero-verdict {cls}"><strong>{_esc(badge_txt)}</strong><span>{_esc(ssot["headline_reason"])}</span></div>'
+        '</div>'
+        '<div class="kpi-grid">'
+        f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
+        f'<div class="kpi {scope_tone}"><small>Verification Scope</small><b>{_esc(scope_val)}</b><span>Hard Blocker: {len(ssot["hard_blockers"])} / Pending: {pnd_cnt}</span></div>'
+        f'<div class="kpi ok"><small>Remaining Compute Budget</small><b>{bud["remaining_cpu_h"]:.1f} CPU-h</b><span>残 {bud["remaining_pct"]}% · 非課金リソース管理</span></div>'
+        f'<div class="kpi {att_tone}"><small>Attempt Budget</small><b>{_esc(att_val)}</b><span>{_esc(att_sub)}</span></div>'
+        '</div>'
+        f'<div class="hero-actions"><span class="act-lbl">Available Decisions:</span>{"".join(chips)}</div>'
+        '</section>'
+    )
+
+
+def compile_review_html(
+    title: str,
+    review_md: str,
+    visuals: dict[str, str],
+    manifest: dict | None = None,
+    *,
+    ssot: dict | None = None,
+) -> str:
+    """Compile a 1360px read-only executive Human Decision Interface HTML with sticky TOC & SSOT-synced manifest."""
+    merged_visuals = dict(visuals or {})
+    if ssot is not None and 'hg2_uncertainty_regret.svg' not in merged_visuals:
+        lp = ssot.get('loop_posterior')
+        if isinstance(lp, dict) and len(lp.get('uncertainty_trajectory') or []) >= 2:
+            merged_visuals['hg2_uncertainty_regret.svg'] = render_uncertainty_regret_svg(lp)
+    body_html, toc = _md_to_html(review_md, merged_visuals)
+    hero_html = _render_decision_hero(ssot, manifest) if ssot is not None else ''
+
+    toc_links = ''.join(f'<a href="#{sid}">{_esc(lbl)}</a>' for sid, lbl in toc)
+    if manifest is not None:
+        toc_links += '<a href="#appendix-manifest">Appendix · Manifest</a>'
+    toc_nav = f'<nav class="toc" aria-label="Section Navigation">{toc_links}</nav>' if toc_links else ''
+
+    manifest_block = ''
+    if manifest is not None:
+        manifest_payload = dict(manifest)
+        if ssot is not None:
+            cv = ssot.get('cognitive_view') or {}
+            ssot_eval_summary = {
+                'overall_status': ssot['overall_status'],
+                'tapeout_allowed': ssot.get('tapeout_allowed', False),
+                'evidence_graph_sha256': cv.get('graph_sha256'),
+                'dut_equivalence_ok': ssot.get('dut_equivalence_ok', True),
+                'hard_blocker_count': len(ssot['hard_blockers']),
+                'pending_check_count': len(ssot['pending_checks']),
+                'waivable_risk_count': len(ssot['waivable_risks']),
+                'allowed_actions': {k: v['available'] for k, v in ssot['allowed_actions'].items()},
+            }
+            if 'freeze_allowed' in ssot:
+                ssot_eval_summary['freeze_allowed'] = bool(ssot['freeze_allowed'])
+            manifest_payload['ssot_evaluation'] = ssot_eval_summary
+        pretty = _esc(json.dumps(manifest_payload, ensure_ascii=False, indent=2))
+        manifest_block = (
+            '<details id="appendix-manifest" class="manifest-drawer">'
+            '<summary>Appendix · 機械正本・暗号ダイジェスト・SSOT 評価結果（Manifest 詳細を展開）</summary>'
+            f'<pre>{pretty}</pre></details>'
+        )
+    return f"""<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{_esc(title)}</title>
+<style>
+*{{box-sizing:border-box}}
+html{{scroll-behavior:smooth}}
+body{{margin:0;padding:18px 20px 52px;background:radial-gradient(1100px 460px at 14% -4%,rgba(45,212,191,.13),transparent 62%),#060b10;color:#dce8ee;font:14.5px/1.68 "Segoe UI","Yu Gothic UI","Hiragino Sans",sans-serif}}
+.toc{{position:sticky;top:0;z-index:20;max-width:1360px;margin:0 auto 14px;padding:9px 16px;border-radius:12px;background:rgba(7,15,23,.90);backdrop-filter:blur(10px);border:1px solid rgba(118,176,204,.22);display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}}
+.toc a{{color:#9cc0d0;text-decoration:none;font:600 12px/1.4 Consolas,ui-monospace,monospace;padding:3px 8px;border-radius:6px;transition:background .12s,color .12s}}
+.toc a:hover{{background:rgba(45,212,191,.14);color:#5eead4}}
+main{{max-width:1360px;margin:auto;background:rgba(11,20,28,.84);border:1px solid rgba(118,176,204,.22);border-top-color:rgba(125,224,235,.34);border-radius:16px;padding:28px 34px;box-shadow:0 16px 40px rgba(0,0,0,.45)}}
+.decision-hero{{margin-bottom:22px;padding:18px 22px;border-radius:14px;background:rgba(6,13,20,.88);border:1px solid rgba(118,176,204,.26)}}
+.decision-hero.blocked{{border-color:rgba(248,113,113,.55);box-shadow:0 0 24px rgba(248,113,113,.12)}}
+.decision-hero.waiver{{border-color:rgba(245,158,11,.55);box-shadow:0 0 24px rgba(245,158,11,.10)}}
+.decision-hero.ready{{border-color:rgba(45,212,191,.55);box-shadow:0 0 24px rgba(45,212,191,.12)}}
+.hero-top{{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:14px}}
+.hero-kicker{{font:700 11px Consolas,ui-monospace,monospace;letter-spacing:.8px;color:#7dd3fc;text-transform:uppercase}}
+.hero-title{{font-size:22px;font-weight:700;color:#f2fbff;margin-top:2px}}
+.hero-verdict{{padding:8px 14px;border-radius:10px;text-align:right}}
+.hero-verdict strong{{display:block;font:800 14px Consolas,ui-monospace,monospace;letter-spacing:.6px}}
+.hero-verdict span{{font-size:12px;color:#cfe2ec}}
+.hero-verdict.blocked{{background:rgba(248,113,113,.15);border:1px solid rgba(248,113,113,.45);color:#fca5a5}}
+.hero-verdict.waiver{{background:rgba(245,158,11,.15);border:1px solid rgba(245,158,11,.45);color:#fcd34d}}
+.hero-verdict.ready{{background:rgba(45,212,191,.15);border:1px solid rgba(45,212,191,.45);color:#5eead4}}
+.kpi-grid{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}}
+.kpi{{padding:12px 14px;border-radius:10px;background:rgba(12,24,34,.85);border:1px solid rgba(118,176,204,.2)}}
+.kpi small{{display:block;font:600 11px Consolas,ui-monospace,monospace;color:#8aa3b2}}
+.kpi b{{display:block;font:700 20px Consolas,ui-monospace,monospace;color:#effaff;margin:3px 0}}
+.kpi span{{font-size:11.5px;color:#9cc0d0}}
+.kpi.bad{{border-color:rgba(248,113,113,.45)}}.kpi.bad b{{color:#fca5a5}}
+.kpi.warn{{border-color:rgba(245,158,11,.45)}}.kpi.warn b{{color:#fcd34d}}
+.kpi.ok b{{color:#5eead4}}
+.hero-actions{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding-top:10px;border-top:1px solid rgba(118,176,204,.16)}}
+.act-lbl{{font:600 11.5px Consolas,ui-monospace,monospace;color:#8aa3b2;margin-right:4px}}
+.act-chip{{font:600 11.5px Consolas,ui-monospace,monospace;padding:4px 10px;border-radius:999px;border:1px solid rgba(118,176,204,.28)}}
+.act-chip.unavailable{{background:rgba(248,113,113,.10);border-color:rgba(248,113,113,.38);color:#fca5a5;text-decoration:line-through}}
+.act-chip.recommended{{background:rgba(45,212,191,.18);border-color:rgba(45,212,191,.55);color:#99f6e4}}
+.act-chip.available{{background:rgba(56,189,248,.10);border-color:rgba(56,189,248,.34);color:#bae6fd}}
+h1{{font-size:23px;color:#f2fbff;margin:0 0 12px;padding-bottom:10px;border-bottom:1px solid rgba(118,176,204,.22)}}
+h2{{font-size:18px;color:#2dd4bf;margin:28px 0 10px;scroll-margin-top:64px}}
+h3{{font-size:15px;color:#7dd3fc;margin:18px 0 8px}}
+h4{{font-size:14px;color:#fcd34d;margin:14px 0 6px}}
+p{{margin:8px 0;color:#d2e6f0}}
+del{{color:#8aa3b2}}
+blockquote{{margin:12px 0;padding:12px 16px;border-left:3px solid #38bdf8;background:rgba(56,189,248,.09);border-radius:0 10px 10px 0;color:#d9f1fc}}
+hr{{border:0;border-top:1px solid rgba(118,176,204,.18);margin:22px 0}}
+ul,ol{{margin:8px 0 12px;padding-left:22px}}
+li{{margin:5px 0}}
+code{{font-family:Consolas,ui-monospace,monospace;font-size:12px;color:#7dd3fc;background:rgba(56,189,248,.12);padding:1px 6px;border-radius:4px}}
+a{{color:#5eead4}}
+.table-wrap{{overflow-x:auto;margin:12px 0}}
+table{{width:100%;border-collapse:collapse;font-size:13px}}
+th,td{{padding:8px 10px;border:1px solid rgba(118,176,204,.22);text-align:left;vertical-align:top}}
+th{{background:rgba(45,212,191,.11);color:#99f6e4;font-weight:600;white-space:nowrap}}
+tr:nth-child(even) td{{background:rgba(255,255,255,.02)}}
+figure.visual{{margin:16px 0;padding:12px;border-radius:12px;background:rgba(5,10,16,.76);border:1px solid rgba(118,176,204,.2)}}
+figure.visual svg{{display:block;width:100%;height:auto}}
+figcaption{{margin-top:7px;font-size:12px;color:#8aa3b2;text-align:center}}
+.manifest-drawer{{margin-top:28px;border:1px solid rgba(118,176,204,.22);border-radius:10px;padding:12px 16px;background:rgba(4,9,14,.65);scroll-margin-top:64px}}
+.manifest-drawer summary{{cursor:pointer;font-weight:600;color:#9cc0d0;font-size:13px}}
+.manifest-drawer pre{{margin:10px 0 0;max-height:420px;overflow:auto;font:11.5px/1.45 Consolas,ui-monospace,monospace;color:#8ab1c4}}
+.ai-commentary{{margin:12px 0;border:1px dashed rgba(245,158,11,.42);border-radius:10px;padding:10px 14px;background:rgba(20,16,8,.45)}}
+.ai-commentary summary{{cursor:pointer;font:600 13px Consolas,ui-monospace,monospace;color:#fcd34d}}
+.ai-commentary .ai-body{{margin-top:10px}}
+footer{{text-align:center;margin-top:22px;font-size:12px;color:#6f8897}}
+@media(max-width:900px){{.kpi-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}main{{padding:18px 16px}}}}
+</style>
+</head>
+<body>
+{toc_nav}
+<main>
+{hero_html}
+{body_html}
+{manifest_block}
+<footer>PRISM Read-Only Human Decision Interface · この画面単体では承認権限を持ちません（署名は外部台帳・YubiKey CLI で実行）</footer>
+</main>
+</body>
+</html>
+"""

@@ -84,8 +84,8 @@ class ArchitectureTests(unittest.TestCase):
             '__init__', '_hg1_table', 'analysis', 'assurance', 'atomic', 'bayesian_loop',
             'budget', 'canonical', 'chip_dag', 'dag', 'decision', 'evidence_graph', 'floorplan', 'gates',
             'graph_compiler', 'hg1', 'hg2_dossier', 'knowledge', 'merkle', 'meso', 'plan', 'pre_hg1',
-            'pre_hg1_diff', 'repo_identity', 'review', 'schemas', 'search', 'spice_guard', 'toolchain',
-            'work_contract',
+            'pre_hg1_coverage', 'pre_hg1_diff', 'pre_hg1_interview', 'repo_identity', 'review', 'schemas',
+            'search', 'spice_guard', 'toolchain', 'work_contract',
         }
         # Shuttle-specific pure verification modules (Tiny Tapeout SKY profiles & precheck evidence).
         shuttle_core = {'tt_shuttle', 'tt_evidence'}
@@ -145,13 +145,18 @@ class ArchitectureTests(unittest.TestCase):
         chip_mode_files = [
             PACKAGE / 'prism_core/toolchain.py',
             PACKAGE / 'prism_core/pre_hg1.py',
+            PACKAGE / 'prism_core/pre_hg1_interview.py',
+            PACKAGE / 'prism_core/pre_hg1_coverage.py',
             PACKAGE / 'prism_core/chip_dag.py',
             PACKAGE / 'prism_core/graph_compiler.py',
             PACKAGE / 'prism_core/work_contract.py',
             PACKAGE / 'prism_runtime/toolchain_runner.py',
             PACKAGE / 'prism_runtime/oracle_runner.py',
             PACKAGE / 'prism_runtime/pre_hg1_runner.py',
+            PACKAGE / 'prism_runtime/interview_session.py',
             ENGINE / 'packages/pi-extension/functions/prismPreHg1.ts',
+            ENGINE / 'packages/pi-extension/functions/preHg1Dashboard.ts',
+            ENGINE / 'packages/pi-extension/functions/preHg1Cli.ts',
         ]
         for path in chip_mode_files:
             with self.subTest(file=path.relative_to(ENGINE)):

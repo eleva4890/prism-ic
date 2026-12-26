@@ -116,7 +116,25 @@ def export_json_schema(
             {
                 'clarity_permille': _int(0, 1000),
                 'summary': _str(0, 300),
-                'open_questions': _arr(_str(1, 240), 0, 16),
+                'open_questions': _arr(
+                    {
+                        'anyOf': [
+                            _str(1, 240),
+                            _obj(
+                                {
+                                    'id': _str(1, 48),
+                                    'question': _str(1, 240),
+                                    'kind': {'type': 'string', 'enum': ['blocking', 'deferred', 'advisory', 'awaiting_evidence']},
+                                    'field': _str(1, 64),
+                                    'depends_on': _arr(_str(1, 64), 0, 8),
+                                },
+                                required=['question', 'kind'],
+                            ),
+                        ],
+                    },
+                    0,
+                    16,
+                ),
                 'evidence_basis': _str(0, 240),
             },
             required=['clarity_permille', 'summary', 'open_questions'],
@@ -127,13 +145,41 @@ def export_json_schema(
                 'block': _str(1, 64),
                 'parameter': _str(1, 96),
                 'tier': {'type': 'string', 'enum': ['hard', 'target']},
-                'direction': {'type': 'string', 'enum': ['min', 'max']},
+                'direction': {'type': 'string', 'enum': ['min', 'max', 'eq', 'range', 'enum']},
+                'comparator': {'type': 'string', 'enum': ['min', 'max', 'eq', 'range', 'enum']},
                 'limit_scaled': _int(),
+                'min_scaled': _int(),
+                'max_scaled': _int(),
+                'allowed_values': _arr(_str(1, 64), 1, 32),
                 'scale': _int(1, 10**12),
                 'limit_text': _str(1, 48),
                 'target_text': _str(1, 48),
                 'unit': _str(0, 32),
                 'conditions': _str(1, 200),
+                'measurement': _obj(
+                    {
+                        'stimulus': _str(1, 240),
+                        'measurement_method': _str(1, 240),
+                        'acceptance': _str(1, 240),
+                        'aggregation': _str(1, 240),
+                        'secondary_methods': _arr(_str(1, 240), 0, 8),
+                    },
+                    required=['stimulus', 'measurement_method', 'acceptance', 'aggregation'],
+                ),
+                'verification_bindings': _arr(
+                    _obj(
+                        {
+                            'contract_path': _str(1, 120),
+                            'feasibility_bound_id': _str(1, 120),
+                            'work': _str(1, 64),
+                            'check': _str(1, 120),
+                            'corner': _str(1, 64),
+                        },
+                        required=[],
+                    ),
+                    0,
+                    16,
+                ),
             },
             required=[
                 'id', 'block', 'parameter', 'tier', 'direction',
@@ -163,8 +209,49 @@ def export_json_schema(
                 'spend_cap': _obj({
                     'hard_cap_usd_cents': _int(0, 100_000_000),
                     'max_cpu_minutes': _int(1, 1_000_000),
+                    'max_tokens': _int(1, 10**12),
                     'billing_mode': {'type': 'string', 'enum': ['metered', 'subscription', 'included']},
                 }, required=['hard_cap_usd_cents', 'max_cpu_minutes']),
+                'platform': _obj(
+                    {
+                        'pdk_id': _str(1, 64),
+                        'shuttle_id': _str(1, 64),
+                        'shuttle_variant': _str(1, 64),
+                        'excluded_pdk_ids': _arr(_str(1, 64), 0, 16),
+                        'excluded_shuttle_ids': _arr(_str(1, 64), 0, 16),
+                        'supply_mv': _int(100, 50_000),
+                        'analog_pins_max': _int(0, 1024),
+                        'uses_vapwr': {'type': 'boolean'},
+                        'def_sha256': HASH,
+                        'def_area_um2_scaled': _int(1, 2**52),
+                        'def_area_scale': _int(1, 10**12),
+                        'adapter_sha256': HASH,
+                    },
+                    required=['pdk_id'],
+                ),
+                'evidence_refs': _arr(
+                    _obj(
+                        {
+                            'id': _str(1, 48),
+                            'kind': _str(1, 48),
+                            'sha256': HASH,
+                            'url': _str(1, 300),
+                            'commit': _str(1, 64),
+                            'summary': _str(1, 240),
+                        },
+                        required=['id', 'kind', 'sha256'],
+                    ),
+                    0,
+                    64,
+                ),
+                'interview_policy': _obj(
+                    {
+                        'max_ambiguity_permille': _int(0, 500),
+                        'min_dimension_clarity_permille': _int(100, 1000),
+                        'rationale': _str(0, 240),
+                    },
+                    required=['max_ambiguity_permille', 'min_dimension_clarity_permille'],
+                ),
                 'interview_skipped': {'type': 'boolean'},
                 'scored_by': _obj({
                     'role': _str(1, 48),

@@ -1,48 +1,104 @@
 """Pre-HG1 specification disambiguation (prism-interview) and adversarial consensus (prism-ralplan).
 
-Pure functional core module (zero I/O, zero floats, 100% chip/PDK-agnostic):
-1. Stage 1 (`prism-interview` / `prism.intent-spec/v1`):
-   Scores ambiguity across 6 Mixed-Signal IC specification dimensions in integer permille
-   and gates transition into `prism-ralplan` on weighted ambiguity <= 150 permille (15%)
-   and per-dimension clarity >= 700 permille (70%), emitting at most one highest-leverage
-   disambiguation question at a time.
-2. Stage 2 (`prism-ralplan` / `prism.ralplan/v1` + `prism.feasibility-study/v1`):
-   Couples Architecture/DAG option comparison, deterministic Feasibility Study (physics bounds +
-   PDK probes + >= 15% physical budget reserve), Walking Skeleton E2E proof (including 1-byte
-   write_scope tamper rejection), executable Pre-Mortem testbench bindings, Challenger steelman
-   review, Cross-Vendor Critic adversarial loophole audit, and Macro Loop guard continuity
-   under a single cryptographic snapshot SHA-256.
+Pure functional core module (zero I/O, zero floats, 100% chip/PDK-agnostic).
+Facade module that re-exports Stage-1 Interview (`pre_hg1_interview.py`) and
+Hard-Spec executable coverage (`pre_hg1_coverage.py`) while implementing
+Stage-2 Ralplan validation (`prism.ralplan/v1`, `prism.feasibility-study/v1`)
+and the authoritative Pre-HG1 readiness gate (`evaluate_pre_hg1_gate`).
 """
-import re
 from typing import Any
 
-from .analysis import text, vendor
 from .assurance import independent_reviewer
 from .canonical import canonical, digest, fields, hex_digest
+from .pre_hg1_coverage import SPEC_COVERAGE_SCHEMA, evaluate_spec_coverage
+from .pre_hg1_interview import (
+    DEFAULT_MAX_AMBIGUITY_PERMILLE,
+    DEFAULT_MIN_DIMENSION_CLARITY_PERMILLE,
+    DIMENSION_DEPENDENCY_TIER,
+    DIMENSION_DEPENDS_ON,
+    DIMENSION_DOWNSTREAM,
+    DIMENSION_LABELS,
+    DIMENSION_WEIGHTS,
+    INTENT_SCHEMA,
+    INTERVIEW_GATE_SCHEMA,
+    QUESTION_KINDS,
+    SPEC_COMPARATORS,
+    _BILLING_MODES,
+    _clean_line,
+    _fmt_permille_pct,
+    _is_placeholder_text,
+    _normalize_open_question,
+    _opt_line,
+    _resolve_vendor,
+    _safe_int,
+    _spend_cap_satisfied,
+    _string_list,
+    build_spec_entry,
+    check_planning_essentials,
+    check_spec_measurement_completeness,
+    detect_intent_contradictions,
+    evaluate_interview_ambiguity,
+    format_scaled_decimal,
+    parse_decimal_to_scaled,
+    resolve_interview_policy,
+    scaled_margin_ppm,
+    synthesize_skipped_intent,
+    validate_intent_spec,
+)
 
-INTENT_SCHEMA = 'prism.intent-spec/v1'
-INTERVIEW_GATE_SCHEMA = 'prism.interview-gate/v1'
+__all__ = [
+    'DEFAULT_MAX_AMBIGUITY_PERMILLE',
+    'DEFAULT_MIN_DIMENSION_CLARITY_PERMILLE',
+    'DEFAULT_MIN_RESERVE_PERMILLE',
+    'DIMENSION_DEPENDENCY_TIER',
+    'DIMENSION_DEPENDS_ON',
+    'DIMENSION_DOWNSTREAM',
+    'DIMENSION_LABELS',
+    'DIMENSION_WEIGHTS',
+    'FEASIBILITY_SCHEMA',
+    'FEASIBILITY_VERDICTS',
+    'INTENT_SCHEMA',
+    'INTERVIEW_GATE_SCHEMA',
+    'MITIGATION_REF_KINDS',
+    'PRE_HG1_GATE_SCHEMA',
+    'PRE_MORTEM_CATEGORIES',
+    'QUESTION_KINDS',
+    'RALPLAN_SCHEMA',
+    'RALPLAN_STATUSES',
+    'SPEC_COMPARATORS',
+    'SPEC_COVERAGE_SCHEMA',
+    '_BILLING_MODES',
+    '_clean_line',
+    '_fmt_permille_pct',
+    '_is_placeholder_text',
+    '_normalize_open_question',
+    '_opt_line',
+    '_resolve_vendor',
+    '_safe_int',
+    '_spend_cap_satisfied',
+    '_string_list',
+    'build_spec_entry',
+    'check_planning_essentials',
+    'check_spec_measurement_completeness',
+    'detect_intent_contradictions',
+    'evaluate_interview_ambiguity',
+    'evaluate_pre_hg1_gate',
+    'evaluate_spec_coverage',
+    'format_scaled_decimal',
+    'parse_decimal_to_scaled',
+    'resolve_interview_policy',
+    'resolve_reserve_policy',
+    'scaled_margin_ppm',
+    'synthesize_skipped_intent',
+    'validate_feasibility_study',
+    'validate_intent_spec',
+    'validate_ralplan_record',
+    'verify_pre_mortem_binding',
+]
+
 FEASIBILITY_SCHEMA = 'prism.feasibility-study/v1'
 RALPLAN_SCHEMA = 'prism.ralplan/v1'
 PRE_HG1_GATE_SCHEMA = 'prism.pre-hg1-gate/v1'
-
-DIMENSION_WEIGHTS: dict[str, int] = {
-    'process_shuttle_boundary': 200,
-    'power_clock_interface': 150,
-    'hard_must_vs_target_specs': 250,
-    'pvt_mc_verification_scope': 150,
-    'tradeoff_hierarchy': 150,
-    'resource_abort_policy': 100,
-}
-
-DIMENSION_LABELS: dict[str, str] = {
-    'process_shuttle_boundary': 'Process / Shuttle / Area & Tile Boundary',
-    'power_clock_interface': 'Power Domains / Clocks / Pin & Kelvin Interface',
-    'hard_must_vs_target_specs': 'Hard Spec (Disqualification) vs Optimization Targets',
-    'pvt_mc_verification_scope': 'PVT Corners / Monte Carlo / Post-PEX Signoff Scope',
-    'tradeoff_hierarchy': 'Engineering Trade-off Hierarchy & Freeze Boundary',
-    'resource_abort_policy': 'Exploration Spend Cap & Automatic Stop Rules',
-}
 
 FEASIBILITY_VERDICTS = ('FEASIBLE', 'FEASIBLE_WITH_CONSTRAINTS', 'INFEASIBLE')
 RALPLAN_STATUSES = ('CONSENSUS_APPROVED', 'ITERATING', 'ESCALATED_INFEASIBLE', 'BLOCKED')
@@ -160,744 +216,6 @@ def resolve_reserve_policy(
     }
     canonical(policy)
     return policy
-
-
-_BILLING_MODES = ('metered', 'subscription', 'included')
-
-
-def _is_placeholder_text(value: object) -> bool:
-    if value is None or not isinstance(value, str):
-        return True
-    s = value.strip()
-    return (
-        not s
-        or s.startswith('<')
-        or s.endswith('>')
-        or 'REPLACE_WITH' in s.upper()
-        or s.upper() in ('TBD', 'TODO', 'UNFILLED', 'NONE')
-    )
-
-
-def _spend_cap_satisfied(spend_cap: dict[str, Any]) -> bool:
-    """Distinguish flat-rate/subscription ($0 extra API spend) from metered API budgets (PHY-004)."""
-    usd = spend_cap.get('hard_cap_usd_cents')
-    cpu = spend_cap.get('max_cpu_minutes')
-    if type(usd) is not int or type(cpu) is not int or cpu <= 0 or usd < 0:
-        return False
-    mode = spend_cap.get('billing_mode', 'metered')
-    if mode not in _BILLING_MODES:
-        return False
-    if mode in ('subscription', 'included'):
-        return True
-    return usd > 0
-
-
-def _clean_line(val: object, label: str, max_len: int = 240) -> str:
-    s = ' '.join(str(val or '').split())
-    if not s:
-        raise ValueError(f'expected non-empty string for {label}')
-    return text(s[:max_len], label)
-
-
-def _fmt_permille_pct(permille: int) -> str:
-    sign = '-' if permille < 0 else ''
-    av = abs(permille)
-    return f'{sign}{av // 10}.{av % 10}%'
-
-
-def _opt_line(val: object, max_len: int = 240) -> str:
-    s = ' '.join(str(val or '').split())
-    if not s:
-        return ''
-    return s.replace('\x00', '')[:max_len]
-
-
-def _safe_int(val: object, label: str, low: int = -(2**52), high: int = 2**52) -> int:
-    if type(val) is not int or not (low <= val <= high):
-        raise ValueError(f'expected integer in [{low}, {high}] for {label}')
-    return val
-
-
-def _string_list(val: object, label: str, *, allow_empty: bool = False, max_items: int = 64) -> list[str]:
-    if not isinstance(val, list) or (not allow_empty and not val) or len(val) > max_items:
-        raise ValueError(f'invalid string list for {label}')
-    return [_clean_line(item, label) for item in val]
-
-
-def _resolve_vendor(model: str) -> str | None:
-    if not isinstance(model, str) or not model.strip():
-        return None
-    m = model.strip()
-    v = vendor(m)
-    if v is not None:
-        return v
-    if ':' not in m:
-        return vendor(f'{m}:medium')
-    return None
-
-
-def scaled_margin_ppm(measured_scaled: int, limit_scaled: int, direction: str, unit: str = '') -> int:
-    """Exact integer parts-per-million margin score without floating-point arithmetic."""
-    u = unit.strip().lower()
-    if u in ('err', 'error', 'errors', 'violation', 'violations') and limit_scaled == 0:
-        return 1_000_000 if measured_scaled <= 0 else -1_000_000 * max(1, measured_scaled)
-    delta = (measured_scaled - limit_scaled) if direction == 'min' else (limit_scaled - measured_scaled)
-    denom = abs(limit_scaled) if limit_scaled != 0 else 1
-    raw = (delta * 1_000_000) // denom
-    return max(-(2**50), min(2**50, raw))
-
-
-def validate_intent_spec(intent_spec: dict[str, Any]) -> str:
-    """Validate Stage-1 IntentSpec (`prism.intent-spec/v1`) and return its canonical SHA-256."""
-    if not isinstance(intent_spec, dict) or intent_spec.get('schema') != INTENT_SCHEMA:
-        raise ValueError('unsupported intent spec schema')
-    allowed = {
-        'schema',
-        'project',
-        'epoch',
-        'process_pdk',
-        'summary',
-        'dimensions',
-        'specifications',
-        'tradeoff_hierarchy',
-        'spend_cap',
-    }
-    for opt in ('exclusions', 'eco_context', 'scored_by', 'interview_skipped', 'decision_provenance'):
-        if opt in intent_spec:
-            allowed.add(opt)
-    fields(intent_spec, allowed, 'intent_spec')
-    canonical(intent_spec)
-    if 'interview_skipped' in intent_spec and type(intent_spec['interview_skipped']) is not bool:
-        raise ValueError('intent_spec.interview_skipped must be bool')
-    if 'decision_provenance' in intent_spec:
-        prov = intent_spec['decision_provenance']
-        if not isinstance(prov, list) or len(prov) > 128:
-            raise ValueError('intent_spec.decision_provenance must be a list of at most 128 items')
-        for idx_p, item in enumerate(prov, 1):
-            p_allowed = {'id', 'dimension', 'source', 'answer'}
-            if isinstance(item, dict):
-                for p_opt in ('question', 'ts'):
-                    if p_opt in item:
-                        p_allowed.add(p_opt)
-            fields(item, p_allowed, f'decision_provenance[{idx_p}]')
-            _clean_line(item['id'], f'decision_provenance[{idx_p}].id', 48)
-            if item['dimension'] not in DIMENSION_WEIGHTS and item['dimension'] != 'general':
-                raise ValueError(f'invalid decision_provenance[{idx_p}].dimension: {item["dimension"]!r}')
-            if item['source'] not in ('human', 'ai_recommended', 'delegated'):
-                raise ValueError(
-                    f'decision_provenance[{idx_p}].source must be human, ai_recommended, or delegated'
-                )
-            _clean_line(item['answer'], f'decision_provenance[{idx_p}].answer', 300)
-            if 'question' in item and str(item['question']).strip():
-                _clean_line(item['question'], f'decision_provenance[{idx_p}].question', 240)
-            if 'ts' in item and str(item['ts']).strip():
-                _clean_line(item['ts'], f'decision_provenance[{idx_p}].ts', 64)
-    if 'scored_by' in intent_spec:
-        sb = intent_spec['scored_by']
-        fields(sb, {'role', 'agent', 'independent'}, 'intent_spec.scored_by')
-        _clean_line(sb['role'], 'intent_spec.scored_by.role', 48)
-        _clean_line(sb['agent'], 'intent_spec.scored_by.agent', 120)
-        if type(sb['independent']) is not bool:
-            raise ValueError('intent_spec.scored_by.independent must be bool')
-
-    _clean_line(intent_spec['project'], 'intent_spec.project', 120)
-    _safe_int(intent_spec['epoch'], 'intent_spec.epoch', 1, 10_000)
-    pdk_val = _clean_line(intent_spec['process_pdk'], 'intent_spec.process_pdk', 160)
-    if _is_placeholder_text(pdk_val):
-        raise ValueError('intent_spec.process_pdk cannot be an unfilled template placeholder')
-    _clean_line(intent_spec['summary'], 'intent_spec.summary', 300)
-
-    dims = intent_spec['dimensions']
-    fields(dims, set(DIMENSION_WEIGHTS.keys()), 'intent_spec.dimensions')
-    for dim_key in DIMENSION_WEIGHTS:
-        entry = dims[dim_key]
-        dim_allowed = {'clarity_permille', 'summary', 'open_questions'}
-        if isinstance(entry, dict) and 'evidence_basis' in entry:
-            dim_allowed.add('evidence_basis')
-        fields(entry, dim_allowed, f'dimensions.{dim_key}')
-        _safe_int(entry['clarity_permille'], f'dimensions.{dim_key}.clarity_permille', 0, 1000)
-        if not isinstance(entry['summary'], str):
-            raise ValueError(f'dimensions.{dim_key}.summary must be str')
-        if entry['summary'].strip():
-            _clean_line(entry['summary'], f'dimensions.{dim_key}.summary', 300)
-        if 'evidence_basis' in entry:
-            if not isinstance(entry['evidence_basis'], str):
-                raise ValueError(f'dimensions.{dim_key}.evidence_basis must be str')
-            if entry['evidence_basis'].strip():
-                _clean_line(entry['evidence_basis'], f'dimensions.{dim_key}.evidence_basis', 240)
-        _string_list(entry['open_questions'], f'dimensions.{dim_key}.open_questions', allow_empty=True, max_items=16)
-
-    specs = intent_spec['specifications']
-    if not isinstance(specs, list):
-        raise ValueError('intent_spec.specifications must be a list')
-    seen_spec_ids: set[str] = set()
-    for idx, sp in enumerate(specs, 1):
-        sp_allowed = {
-            'id',
-            'block',
-            'parameter',
-            'tier',
-            'direction',
-            'limit_scaled',
-            'scale',
-            'limit_text',
-            'unit',
-            'conditions',
-        }
-        if isinstance(sp, dict) and 'target_text' in sp:
-            sp_allowed.add('target_text')
-        fields(sp, sp_allowed, f'specifications[{idx}]')
-        sid = _clean_line(sp['id'], f'specifications[{idx}].id', 48)
-        if sid in seen_spec_ids:
-            raise ValueError(f'duplicate specification id: {sid}')
-        seen_spec_ids.add(sid)
-        _clean_line(sp['block'], f'specifications[{idx}].block', 64)
-        _clean_line(sp['parameter'], f'specifications[{idx}].parameter', 96)
-        if sp['tier'] not in ('hard', 'target'):
-            raise ValueError(f'invalid specification tier for {sid}: {sp["tier"]!r}')
-        if sp['direction'] not in ('min', 'max'):
-            raise ValueError(f'invalid specification direction for {sid}: {sp["direction"]!r}')
-        _safe_int(sp['limit_scaled'], f'specifications[{idx}].limit_scaled')
-        _safe_int(sp['scale'], f'specifications[{idx}].scale', 1, 10**12)
-        _clean_line(sp['limit_text'], f'specifications[{idx}].limit_text', 48)
-        if not isinstance(sp['unit'], str):
-            raise ValueError(f'specifications[{idx}].unit must be str')
-        _clean_line(sp['conditions'], f'specifications[{idx}].conditions', 200)
-
-    th = intent_spec['tradeoff_hierarchy']
-    fields(
-        th,
-        {'non_negotiable', 'acceptable_compromises', 'delegated_to_ai', 'frozen_at_hg1'},
-        'intent_spec.tradeoff_hierarchy',
-    )
-    for k in ('non_negotiable', 'acceptable_compromises', 'delegated_to_ai', 'frozen_at_hg1'):
-        _string_list(th[k], f'tradeoff_hierarchy.{k}', allow_empty=True, max_items=24)
-
-    sc = intent_spec['spend_cap']
-    sc_allowed = {'hard_cap_usd_cents', 'max_cpu_minutes'}
-    if isinstance(sc, dict) and 'billing_mode' in sc:
-        sc_allowed.add('billing_mode')
-    fields(sc, sc_allowed, 'intent_spec.spend_cap')
-    _safe_int(sc['hard_cap_usd_cents'], 'spend_cap.hard_cap_usd_cents', 0, 100_000_000)
-    _safe_int(sc['max_cpu_minutes'], 'spend_cap.max_cpu_minutes', 0, 1_000_000)
-    if 'billing_mode' in sc and sc['billing_mode'] not in _BILLING_MODES:
-        raise ValueError(f'spend_cap.billing_mode must be one of {", ".join(_BILLING_MODES)}')
-
-    if 'exclusions' in intent_spec:
-        if not isinstance(intent_spec['exclusions'], list):
-            raise ValueError('intent_spec.exclusions must be a list')
-        for idx, ex in enumerate(intent_spec['exclusions'], 1):
-            fields(ex, {'id', 'scope', 'summary'}, f'exclusions[{idx}]')
-            _clean_line(ex['id'], f'exclusions[{idx}].id', 48)
-            _clean_line(ex['scope'], f'exclusions[{idx}].scope', 64)
-            _clean_line(ex['summary'], f'exclusions[{idx}].summary', 240)
-
-    if 'eco_context' in intent_spec:
-        eco = intent_spec['eco_context']
-        fields(
-            eco,
-            {'previous_epoch', 'trigger_reason', 'spec_changes', 'stale_works', 'reused_works'},
-            'intent_spec.eco_context',
-        )
-        prev_ep = _safe_int(eco['previous_epoch'], 'eco_context.previous_epoch', 1, 10_000)
-        if prev_ep >= intent_spec['epoch']:
-            raise ValueError('eco_context.previous_epoch must be < intent_spec.epoch')
-        _clean_line(eco['trigger_reason'], 'eco_context.trigger_reason', 240)
-        _string_list(eco['spec_changes'], 'eco_context.spec_changes', allow_empty=False, max_items=24)
-        _string_list(eco['stale_works'], 'eco_context.stale_works', allow_empty=True, max_items=32)
-        _string_list(eco['reused_works'], 'eco_context.reused_works', allow_empty=True, max_items=32)
-
-    return digest(intent_spec)
-
-
-def evaluate_interview_ambiguity(
-    intent_spec: dict[str, Any],
-    *,
-    max_ambiguity_permille: int = 150,
-    min_dimension_clarity_permille: int = 700,
-    allow_skipped: bool = False,
-) -> dict[str, Any]:
-    """Deterministically score Stage-1 specification ambiguity across 6 Mixed-Signal IC dimensions."""
-    intent_sha = validate_intent_spec(intent_spec)
-    if intent_spec.get('interview_skipped') is True and not allow_skipped:
-        raise ValueError(
-            'external intent_spec cannot set interview_skipped=true; '
-            'run prism-interview or pass explicit --skip-interview / skip_interview: true'
-        )
-    max_amb = _safe_int(max_ambiguity_permille, 'max_ambiguity_permille', 0, 500)
-    min_clar = _safe_int(min_dimension_clarity_permille, 'min_dimension_clarity_permille', 100, 1000)
-
-    dims = intent_spec['dimensions']
-    missing_requirements: list[str] = []
-    has_hard_spec = any(s['tier'] == 'hard' for s in intent_spec['specifications'])
-    if not has_hard_spec:
-        missing_requirements.append('at_least_one_hard_specification_required')
-    if not intent_spec['tradeoff_hierarchy']['non_negotiable']:
-        missing_requirements.append('tradeoff_non_negotiable_required')
-    sc = intent_spec['spend_cap']
-    if not _spend_cap_satisfied(sc):
-        missing_requirements.append('positive_spend_cap_required')
-
-    structural_penalties: dict[str, str] = {}
-    if not has_hard_spec:
-        structural_penalties['hard_must_vs_target_specs'] = (
-            'Hard Spec（失格ライン）が1件も定義されていません。必須仕様と最適化目標の境界を指定してください。'
-        )
-    if not intent_spec['tradeoff_hierarchy']['non_negotiable']:
-        structural_penalties['tradeoff_hierarchy'] = (
-            '最優先で死守する制約（面積・電力・安定性など）の優先順位を指定してください。'
-        )
-    if not _spend_cap_satisfied(sc):
-        structural_penalties['resource_abort_policy'] = (
-            '自律探索に投入を許可する最大リソース上限（従量管理は正の hard_cap_usd_cents、定額契約で追加上限なし 0 の場合は billing_mode: "subscription" と正の max_cpu_minutes）を指定してください。'
-        )
-
-    weighted_sum = 0
-    dimension_scores: dict[str, dict[str, Any]] = {}
-    candidates: list[tuple[int, int, str, str, str, str]] = []
-    blocking_dimensions: list[str] = []
-    total_open_questions = 0
-
-    spec_conds_joined = ' '.join(str(s.get('conditions') or '') for s in intent_spec['specifications']).lower()
-    spec_params_joined = ' '.join(
-        f'{s.get("parameter") or ""} {s.get("unit") or ""} {s.get("block") or ""}'
-        for s in intent_spec['specifications']
-    ).lower()
-    th_doc = intent_spec['tradeoff_hierarchy']
-    has_tradeoff_detail = bool(
-        th_doc.get('acceptable_compromises') or th_doc.get('delegated_to_ai') or th_doc.get('frozen_at_hg1')
-    )
-    _dim_evidence_tokens: dict[str, tuple[str, ...]] = {
-        'process_shuttle_boundary': ('pdk', 'process', 'shuttle', 'tile', 'die', 'area', 'um', 'mm', 'nm', 'package', 'slot', 'boundary', 'wafer', '面積', 'タイル', 'パッケージ'),
-        'power_clock_interface': ('vdd', 'vss', 'vin', 'vout', 'volt', 'mv', 'ua', 'ma', 'power', 'clock', 'clk', 'hz', 'pin', 'pad', 'io', 'i/o', 'spi', 'i2c', 'kelvin', 'interface', 'domain', '電源', 'クロック', 'ピン', '端子', '電流', '電圧'),
-        'pvt_mc_verification_scope': ('pvt', 'corner', 'tt', 'ss', 'ff', 'sf', 'fs', 'typical', 'mc', 'monte', 'carlo', 'pex', 'drc', 'lvs', 'temp', 'sigma', 'verify', 'verification', 'sim', 'コーナー', 'モンテカルロ', '温度', '検証'),
-    }
-
-    for dim_key, weight in DIMENSION_WEIGHTS.items():
-        entry = dims[dim_key]
-        raw_clarity = int(entry['clarity_permille'])
-        summary = entry['summary'].strip()
-        evidence_basis = str(entry.get('evidence_basis') or '').strip()
-        raw_open_qs = list(entry['open_questions'])
-        total_open_questions += len(raw_open_qs)
-        clamp_reasons: list[str] = []
-
-        # Prevent artificially high self-scored clarity when summary, answers, or structural evidence is absent.
-        effective_clarity = raw_clarity
-        if not summary:
-            effective_clarity = min(effective_clarity, min_clar - 100)
-            clamp_reasons.append('empty_summary')
-        if raw_open_qs:
-            # Unanswered open_questions mathematically prove the dimension is not yet clear!
-            effective_clarity = min(effective_clarity, min_clar - 1)
-            clamp_reasons.append('unanswered_open_questions')
-        if dim_key in structural_penalties:
-            effective_clarity = min(effective_clarity, 200)
-            clamp_reasons.append('missing_structural_requirement')
-        elif not (allow_skipped and intent_spec.get('interview_skipped') is True):
-            # Evidence-based check for dimensions without dedicated hard-blocker structures
-            combined_txt = f'{summary} {evidence_basis}'.lower()
-            has_num = bool(re.search(r'\d', combined_txt))
-            if dim_key in _dim_evidence_tokens:
-                toks = _dim_evidence_tokens[dim_key]
-                extra_txt = spec_conds_joined if dim_key == 'pvt_mc_verification_scope' else spec_params_joined
-                if not has_num and not any(t in combined_txt for t in toks) and not any(t in extra_txt for t in toks):
-                    effective_clarity = min(effective_clarity, min_clar - 50)
-                    clamp_reasons.append('missing_concrete_evidence')
-            elif dim_key == 'tradeoff_hierarchy' and not has_tradeoff_detail and len(summary) < 12:
-                effective_clarity = min(effective_clarity, min_clar - 50)
-                clamp_reasons.append('missing_tradeoff_boundaries')
-
-        effective_clarity = max(0, min(1000, effective_clarity))
-        weighted_sum += effective_clarity * weight
-
-        struct_reason = structural_penalties.get(dim_key, '')
-        agent_q = raw_open_qs[0] if raw_open_qs else ''
-        if struct_reason and agent_q and struct_reason != agent_q:
-            q_text = f'{agent_q} 【構造不足: {struct_reason}】'
-        elif agent_q:
-            q_text = agent_q
-        elif struct_reason:
-            q_text = struct_reason
-        else:
-            q_text = f'{DIMENSION_LABELS[dim_key]} の未確定条件を明確化してください。'
-
-        dim_blocked = (effective_clarity < min_clar) or bool(raw_open_qs) or (dim_key in structural_penalties)
-        if dim_blocked:
-            blocking_dimensions.append(dim_key)
-            deficit_score = weight * (1000 - effective_clarity)
-            candidates.append((deficit_score, weight, dim_key, q_text, agent_q, struct_reason))
-
-        dimension_scores[dim_key] = {
-            'label': DIMENSION_LABELS[dim_key],
-            'weight_permille': weight,
-            'raw_clarity_permille': raw_clarity,
-            'effective_clarity_permille': effective_clarity,
-            'passing': not dim_blocked,
-            'open_question_count': len(raw_open_qs),
-            'open_questions': raw_open_qs,
-            'clamp_reasons': clamp_reasons,
-            **({'evidence_basis': evidence_basis} if evidence_basis else {}),
-        }
-
-    if total_open_questions > 0:
-        missing_requirements.append(f'unanswered_open_questions:{total_open_questions}')
-
-    weighted_clarity = weighted_sum // 1000
-    ambiguity = 1000 - weighted_clarity
-    ready = (
-        (ambiguity <= max_amb)
-        and (not blocking_dimensions)
-        and (not missing_requirements)
-        and (total_open_questions == 0)
-    )
-
-    next_question = None
-    if not ready:
-        if not candidates:
-            # Weighted ambiguity > max_amb even though each dimension >= min_clar; pick highest deficit*weight.
-            for dim_key, weight in DIMENSION_WEIGHTS.items():
-                eff = dimension_scores[dim_key]['effective_clarity_permille']
-                if eff < 1000:
-                    qs = dims[dim_key]['open_questions']
-                    a_q = qs[0] if qs else ''
-                    q_txt = a_q or f'{DIMENSION_LABELS[dim_key]} の詳細条件を補足してください。'
-                    candidates.append((weight * (1000 - eff), weight, dim_key, q_txt, a_q, ''))
-        candidates.sort(key=lambda item: (-item[0], -item[1], item[2]))
-        if candidates:
-            _, w_pm, d_key, q_txt, a_q, s_r = candidates[0]
-            next_question = {
-                'dimension': d_key,
-                'label': DIMENSION_LABELS[d_key],
-                'weight_permille': w_pm,
-                'clarity_permille': dimension_scores[d_key]['effective_clarity_permille'],
-                'question': q_txt,
-                **({'agent_question': a_q} if a_q else {}),
-                **({'structural_reason': s_r} if s_r else {}),
-            }
-
-    sb_raw = intent_spec.get('scored_by')
-    if isinstance(sb_raw, dict):
-        scored_by = {
-            'role': _clean_line(sb_raw['role'], 'scored_by.role', 48),
-            'agent': _clean_line(sb_raw['agent'], 'scored_by.agent', 120),
-            'independent': bool(sb_raw['independent']),
-        }
-    else:
-        scored_by = {'role': 'unspecified', 'agent': 'unspecified', 'independent': False}
-    interview_skipped = bool(allow_skipped and intent_spec.get('interview_skipped'))
-    self_scored_warn = (not interview_skipped) and (not scored_by['independent'])
-    self_scored_notice = (
-        '⚠️ 自己採点警告: clarity_permille は独立監査者ではなく自己申告（scored_by.independent=false）です。'
-        '各次元の数値・根拠・未回答質問を人間が確認してください。'
-        if self_scored_warn
-        else ''
-    )
-
-    out = {
-        'schema': INTERVIEW_GATE_SCHEMA,
-        'intent_sha256': intent_sha,
-        'project': intent_spec['project'],
-        'epoch': intent_spec['epoch'],
-        'weighted_clarity_permille': weighted_clarity,
-        'ambiguity_permille': ambiguity,
-        'max_ambiguity_permille': max_amb,
-        'min_dimension_clarity_permille': min_clar,
-        'total_open_questions': total_open_questions,
-        'dimension_scores': dimension_scores,
-        'blocking_dimensions': blocking_dimensions,
-        'missing_requirements': missing_requirements,
-        'next_question': next_question,
-        'ready_for_ralplan': ready,
-        'interview_skipped': interview_skipped,
-        'scored_by': scored_by,
-        'self_scored_warning': self_scored_warn,
-        'self_scored_notice': self_scored_notice,
-    }
-    canonical(out)
-    return out
-
-
-_FLOORPLAN_DIM_KEY_RE = re.compile(
-    r'^\s*(die_um|tile_um|regions_um|width_um|height_um|area_um2|die|tile|regions)\s*:\s*(.*)$',
-    re.IGNORECASE,
-)
-_POSITIVE_NUM_RE = re.compile(r'(?<![0-9.-])[1-9][0-9]*(?:\.[0-9]+)?')
-
-
-def _has_structured_floorplan_boundary(floorplan_text: str | None) -> bool:
-    """Require structured dimension keys with positive numeric bounds (never bare 'um' substring)."""
-    if not isinstance(floorplan_text, str) or not floorplan_text.strip():
-        return False
-    lines = floorplan_text.splitlines()
-    for idx, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped or stripped.startswith('#'):
-            continue
-        m = _FLOORPLAN_DIM_KEY_RE.match(line)
-        if not m:
-            continue
-        val_tail = m.group(2).strip()
-        if val_tail and not val_tail.startswith('#') and _POSITIVE_NUM_RE.search(val_tail):
-            return True
-        if not val_tail:
-            # Indented nested YAML block (e.g. die_um:\n  width: 200 or regions_um:\n  W_a: [0, 0, 100, 100])
-            base_indent = len(line) - len(line.lstrip())
-            for sub in lines[idx + 1:]:
-                if not sub.strip() or sub.strip().startswith('#'):
-                    continue
-                if (len(sub) - len(sub.lstrip())) <= base_indent:
-                    break
-                if _POSITIVE_NUM_RE.search(sub):
-                    return True
-    return False
-
-
-def _has_structured_must_specs(must_map: object) -> bool:
-    """Require at least one numeric Hard Spec bound (not arbitrary non-empty prose dict)."""
-    if not isinstance(must_map, dict) or not must_map:
-        return False
-    for key, val in must_map.items():
-        if not isinstance(key, str) or not key.strip() or _is_placeholder_text(key):
-            continue
-        if type(val) is int:
-            return True
-        if isinstance(val, dict) and any(
-            isinstance(pk, str) and pk.strip() and not _is_placeholder_text(pk) and type(pv) is int
-            for pk, pv in val.items()
-        ):
-            return True
-    return False
-
-
-def check_planning_essentials(
-    *,
-    contract: dict[str, Any] | None,
-    budget: dict[str, Any] | None,
-    floorplan_text: str | None,
-    plan: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Check structured governance essentials across all 6 dimensions when `prism-interview` is explicitly skipped."""
-    missing: list[dict[str, str]] = []
-
-    pdk = ''
-    if isinstance(contract, dict):
-        for k in ('process_pdk', 'pdk', 'process', 'technology'):
-            v = contract.get(k)
-            if isinstance(v, str) and not _is_placeholder_text(v):
-                pdk = v.strip()[:160]
-                break
-    if not pdk and isinstance(floorplan_text, str):
-        for line in floorplan_text.splitlines():
-            low = line.strip().lower()
-            if low.startswith(('pdk:', 'process:', 'process_pdk:', 'technology:', 'shuttle:')):
-                val = line.split(':', 1)[1].strip().strip('"\'')
-                if not _is_placeholder_text(val):
-                    pdk = val[:160]
-                    break
-    if not pdk:
-        missing.append({
-            'field': 'pdk',
-            'label': '対象 PDK / プロセス',
-            'next_action': 'governance/contract.json の "pdk"（未記入ひな形不可）と governance/toolchain.json を記入してください',
-        })
-
-    has_tile = _has_structured_floorplan_boundary(floorplan_text)
-    if not has_tile and isinstance(budget, dict) and isinstance(budget.get('total'), dict):
-        area_val = budget['total'].get('area_um2')
-        if type(area_val) is int and area_val > 0:
-            has_tile = True
-    if not has_tile:
-        missing.append({
-            'field': 'tile_boundary',
-            'label': 'タイル・面積境界',
-            'next_action': 'governance/floorplan.yaml に数値寸法（die_um / tile_um / regions_um 等）または governance/budget.yaml に正の total.area_um2 を記入してください',
-        })
-
-    must_map = contract.get('must') if isinstance(contract, dict) else None
-    has_must = _has_structured_must_specs(must_map)
-    if not has_must:
-        missing.append({
-            'field': 'must_specs',
-            'label': '必須仕様（Hard Spec / must）',
-            'next_action': 'governance/contract.json の "must" に数値制約（min_* / *_max 等の整数境界）を最低 1 件記入してください',
-        })
-
-    cb = plan.get('compute_budget') if isinstance(plan, dict) else None
-    has_spend = isinstance(cb, dict) and _spend_cap_satisfied(cb)
-    if not has_spend:
-        missing.append({
-            'field': 'spend_cap',
-            'label': '支出・計算資源の上限',
-            'next_action': 'governance/plan.json の compute_budget に正の hard_cap_usd_cents（定額契約で追加上限 0 の場合は billing_mode: "subscription"）と正の max_cpu_minutes を記入してください',
-        })
-
-    # Simplified ambiguity check on skip: require explicit PVT/verification scope in plan.atomic_gates.
-    gates = plan.get('atomic_gates') if isinstance(plan, dict) else None
-    has_pvt = (
-        isinstance(gates, dict)
-        and len(gates) > 0
-        and all(
-            isinstance(g, dict)
-            and isinstance(g.get('corners'), list)
-            and len(g['corners']) > 0
-            and all(isinstance(c, str) and bool(c.strip()) for c in g['corners'])
-            and isinstance(g.get('required_checks'), list)
-            and len(g['required_checks']) > 0
-            and all(isinstance(c, str) and bool(c.strip()) for c in g['required_checks'])
-            for g in gates.values()
-        )
-    )
-    if not has_pvt:
-        missing.append({
-            'field': 'pvt_conditions',
-            'label': 'PVT コーナー・検証条件',
-            'next_action': 'governance/plan.json の atomic_gates に各 Work の corners と required_checks を明記してください',
-        })
-
-    # Simplified ambiguity check on skip: require explicit interface / trade-off / objective directives.
-    has_contract_obj = isinstance(contract, dict) and any(
-        (isinstance(contract.get(k), str) and not _is_placeholder_text(contract.get(k)))
-        or (isinstance(contract.get(k), (list, dict)) and bool(contract.get(k)))
-        for k in ('objective', 'tradeoffs', 'tradeoff_hierarchy', 'interfaces', 'ports')
-    )
-    tasks = plan.get('subagent_tasks') if isinstance(plan, dict) else None
-    has_task_dirs = (
-        isinstance(tasks, dict)
-        and len(tasks) > 0
-        and all(
-            isinstance(t, dict) and isinstance(t.get('architect'), str) and not _is_placeholder_text(t.get('architect'))
-            for t in tasks.values()
-        )
-        and isinstance(plan.get('abort_policy') if isinstance(plan, dict) else None, dict)
-    )
-    has_interface_tradeoff = has_contract_obj or has_task_dirs
-    if not has_interface_tradeoff:
-        missing.append({
-            'field': 'interface_tradeoff',
-            'label': 'インターフェース・トレードオフ方針',
-            'next_action': 'governance/contract.json に objective / interfaces / tradeoffs を記述するか、prism-interview で intent_spec.json を作成してください',
-        })
-
-    dimension_ready = {
-        'process_shuttle_boundary': bool(pdk) and has_tile,
-        'power_clock_interface': has_interface_tradeoff,
-        'hard_must_vs_target_specs': has_must,
-        'pvt_mc_verification_scope': has_pvt,
-        'tradeoff_hierarchy': has_interface_tradeoff,
-        'resource_abort_policy': has_spend and isinstance(plan.get('abort_policy') if isinstance(plan, dict) else None, dict),
-    }
-
-    out = {'ok': len(missing) == 0, 'pdk': pdk, 'missing': missing, 'dimension_ready': dimension_ready}
-    canonical(out)
-    return out
-
-
-def synthesize_skipped_intent(
-    *,
-    project_name: str,
-    contract: dict[str, Any] | None,
-    budget: dict[str, Any] | None,
-    floorplan_text: str | None,
-    plan: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Build a canonical `prism.intent-spec/v1` from committed governance/ when interview is skipped."""
-    ess = check_planning_essentials(contract=contract, budget=budget, floorplan_text=floorplan_text, plan=plan)
-    if not ess['ok']:
-        labels = ', '.join(f'{m["field"]} ({m["label"]})' for m in ess['missing'])
-        raise ValueError(f'interview skipped but missing required planning fields: {labels}')
-
-    assert isinstance(contract, dict) and isinstance(plan, dict)
-    proj = _clean_line(contract.get('chip_name') or contract.get('project') or project_name, 'project', 120)
-    ep = _safe_int(plan.get('epoch', contract.get('epoch', 1)), 'epoch', 1, 10_000)
-    pdk = _clean_line(ess['pdk'], 'process_pdk', 160)
-    cb = plan['compute_budget']
-    specs: list[dict[str, Any]] = []
-    idx = 0
-    for block, rules in sorted((contract.get('must') or {}).items()):
-        if isinstance(rules, dict):
-            for param, val in sorted(rules.items()):
-                if type(val) is not int:
-                    continue
-                idx += 1
-                direction = 'min' if param.startswith('min_') or param.endswith('_min') else 'max'
-                specs.append({
-                    'id': f'MUST-{idx:02d}',
-                    'block': _clean_line(block, 'block', 64),
-                    'parameter': _clean_line(param, 'parameter', 96),
-                    'tier': 'hard',
-                    'direction': direction,
-                    'limit_scaled': val,
-                    'scale': 1,
-                    'limit_text': str(val),
-                    'unit': '',
-                    'conditions': 'Derived from committed governance/contract.json (interview skipped)',
-                })
-        elif type(rules) is int:
-            idx += 1
-            direction = 'min' if str(block).startswith('min_') or str(block).endswith('_min') else 'max'
-            specs.append({
-                'id': f'MUST-{idx:02d}',
-                'block': 'Top',
-                'parameter': _clean_line(block, 'parameter', 96),
-                'tier': 'hard',
-                'direction': direction,
-                'limit_scaled': rules,
-                'scale': 1,
-                'limit_text': str(rules),
-                'unit': '',
-                'conditions': 'Derived from committed governance/contract.json (interview skipped)',
-            })
-    if not specs:
-        specs.append({
-            'id': 'MUST-01',
-            'block': 'Top',
-            'parameter': 'contract_must_spec',
-            'tier': 'hard',
-            'direction': 'max',
-            'limit_scaled': 0,
-            'scale': 1,
-            'limit_text': '0',
-            'unit': 'violations',
-            'conditions': 'Derived from committed governance/contract.json (interview skipped)',
-        })
-
-    dim_ready = ess.get('dimension_ready') or {}
-    doc: dict[str, Any] = {
-        'schema': INTENT_SCHEMA,
-        'project': proj,
-        'epoch': ep,
-        'process_pdk': pdk,
-        'summary': f'Pre-HG1 specification derived directly from committed governance/ (prism-interview explicitly skipped for {proj}).',
-        'interview_skipped': True,
-        'scored_by': {'role': 'skipped', 'agent': 'governance_essentials_check', 'independent': False},
-        'dimensions': {
-            k: {
-                'clarity_permille': 700 if dim_ready.get(k, False) else 0,
-                'summary': (
-                    f'Verified via committed governance essentials ({k}); full interactive interview skipped by explicit human flag.'
-                    if dim_ready.get(k, False)
-                    else f'Missing governance detail for {k}.'
-                ),
-                'open_questions': [],
-            }
-            for k in DIMENSION_WEIGHTS
-        },
-        'specifications': specs,
-        'tradeoff_hierarchy': {
-            'non_negotiable': ['Committed governance/contract.json Hard Specs & physical budget limits'],
-            'acceptable_compromises': ['Interview skipped; explicit trade-off ranking not collected'],
-            'delegated_to_ai': ['Block circuit topology, transistor sizing, and cell layout within write_scope'],
-            'frozen_at_hg1': ['governance/* contracts, budgets, plan.json, and verify/* testbenches'],
-        },
-        'spend_cap': {
-            'hard_cap_usd_cents': int(cb['hard_cap_usd_cents']),
-            'max_cpu_minutes': int(cb['max_cpu_minutes']),
-            **({'billing_mode': str(cb['billing_mode'])} if 'billing_mode' in cb else {}),
-        },
-    }
-    validate_intent_spec(doc)
-    return doc
 
 
 def validate_feasibility_study(
@@ -1350,18 +668,27 @@ def validate_ralplan_record(
     expected_snapshot_sha256: str | None = None,
     prior_guards: dict[str, Any] | None = None,
     min_reserve_permille: int | None = None,
+    expected_interview_policy_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Validate Stage-2 Ralplan consensus record (`prism.ralplan/v1`) and classify 4-tier risks."""
     if not isinstance(ralplan, dict) or ralplan.get('schema') != RALPLAN_SCHEMA:
         raise ValueError('unsupported ralplan schema')
     allowed_rp_keys = {'schema', 'project', 'epoch', 'intent_sha256', 'max_iterations', 'status', 'iterations'}
-    for opt_rp in ('min_reserve_permille', 'reserve_policy', 'interview_skipped', 'interview_scored_by'):
+    for opt_rp in (
+        'min_reserve_permille',
+        'reserve_policy',
+        'interview_skipped',
+        'interview_scored_by',
+        'interview_policy_sha256',
+    ):
         if opt_rp in ralplan:
             allowed_rp_keys.add(opt_rp)
     fields(ralplan, allowed_rp_keys, 'ralplan')
     canonical(ralplan)
     if 'interview_skipped' in ralplan and type(ralplan['interview_skipped']) is not bool:
         raise ValueError('ralplan.interview_skipped must be bool')
+    if 'interview_policy_sha256' in ralplan:
+        hex_digest(ralplan['interview_policy_sha256'], 'ralplan.interview_policy_sha256')
     if 'interview_scored_by' in ralplan:
         sb = ralplan['interview_scored_by']
         fields(sb, {'role', 'agent', 'independent'}, 'ralplan.interview_scored_by')
@@ -1548,7 +875,6 @@ def validate_ralplan_record(
             raise ValueError('critic.macro_guards_verified must be bool')
         _clean_line(cr['rationale'], 'critic.rationale', 300)
 
-    # Evaluate final iteration readiness & 4-tier risks
     last = iters[-1]
     last_snap = last['snapshot_sha256']
     bp = last['planner_blueprint']
@@ -1575,6 +901,16 @@ def validate_ralplan_record(
                 'category': 'Intent Spec Drift',
                 'summary': 'Ralplan が参照する IntentSpec ハッシュと現在の要求仕様書が不一致です。',
                 'resolution': '最新の要求仕様書に対して Ralplan 合意・検証を再実行してください（免除不可）。',
+            })
+
+    if expected_interview_policy_sha256 is not None and 'interview_policy_sha256' in ralplan:
+        if ralplan['interview_policy_sha256'] != expected_interview_policy_sha256:
+            hard_blockers.append({
+                'code': 'BLK-INTERVIEW-POLICY-DRIFT',
+                'scope': 'Top',
+                'category': 'Interview Policy Drift',
+                'summary': 'Ralplan の interview_policy_sha256 と現在の IntentSpec インタビュー閾値ポリシーが不一致です。',
+                'resolution': '同一の interview_policy のもとで Ralplan を再検証してください（免除不可）。',
             })
 
     if expected_snapshot_sha256 is not None:
@@ -1619,7 +955,6 @@ def validate_ralplan_record(
             'impact': '標準 15% 基準からの差分（固定シャトル枠・固定構造物等）を HG1 承認者が明示確認・受容する必要があります。',
         })
 
-    # Cross-check governance/budget.yaml allocations vs total if provided
     if isinstance(budget, dict) and isinstance(budget.get('total'), dict) and isinstance(budget.get('allocations'), dict):
         rules = budget.get('rules') or {}
         for axis, total_cap in sorted(budget['total'].items()):
@@ -1887,20 +1222,21 @@ def evaluate_pre_hg1_gate(
     ralplan: dict[str, Any],
     plan: dict[str, Any] | None = None,
     budget: dict[str, Any] | None = None,
+    contract: dict[str, Any] | None = None,
     models: dict[str, str] | None = None,
     expected_snapshot_sha256: str | None = None,
     prior_guards: dict[str, Any] | None = None,
-    max_ambiguity_permille: int = 150,
+    max_ambiguity_permille: int | None = None,
+    min_dimension_clarity_permille: int | None = None,
     min_reserve_permille: int | None = None,
     interview_skipped: bool = False,
 ) -> dict[str, Any]:
-    """Authoritative Pre-HG1 readiness gate combining Stage-1 Interview (or explicit skip) and mandatory Stage-2 Ralplan."""
-    # Unify skip authority: ONLY the explicit caller flag (`--skip-interview` / `skip_interview: true`)
-    # may authorize skipping the interview — never an unverified field inside an external intent.json or ralplan.json.
+    """Authoritative Pre-HG1 readiness gate combining Stage-1 Interview, Hard-Spec coverage, and Stage-2 Ralplan."""
     skipped = bool(interview_skipped)
     iv = evaluate_interview_ambiguity(
         intent_spec,
         max_ambiguity_permille=max_ambiguity_permille,
+        min_dimension_clarity_permille=min_dimension_clarity_permille,
         allow_skipped=skipped,
     )
     rp = validate_ralplan_record(
@@ -1912,12 +1248,27 @@ def evaluate_pre_hg1_gate(
         expected_snapshot_sha256=expected_snapshot_sha256,
         prior_guards=prior_guards,
         min_reserve_permille=min_reserve_permille,
+        expected_interview_policy_sha256=iv['interview_policy_sha256'],
+    )
+
+    last_iter = ralplan['iterations'][-1]
+    fe_report = last_iter['feasibility_evidence']['report']
+    spec_cov = evaluate_spec_coverage(
+        intent_spec,
+        contract=contract,
+        feasibility_report=fe_report,
+        plan=plan,
     )
 
     hard_blockers = list(rp['hard_blockers'])
     pending_checks = list(rp['pending_checks'])
     waivable_risks = list(rp['waivable_risks'])
     advisories = list(rp['advisories'])
+
+    # Round 2 P0 #1: unbound Hard Specs fail closed with PND-SPEC-COVERAGE.
+    pending_checks.extend(spec_cov['pending_checks'])
+    advisories.extend(spec_cov['advisories'])
+
     if skipped:
         waivable_risks.append({
             'code': 'INT-SKIPPED',
@@ -1981,6 +1332,9 @@ def evaluate_pre_hg1_gate(
         'freeze_allowed': freeze_allowed,
         'interview_skipped': skipped,
         'interview_scored_by': iv['scored_by'],
+        'interview_policy': iv['interview_policy'],
+        'interview_policy_sha256': iv['interview_policy_sha256'],
+        'spec_coverage': spec_cov,
         'interview': iv,
         'ralplan': rp,
         'hard_blockers': hard_blockers,

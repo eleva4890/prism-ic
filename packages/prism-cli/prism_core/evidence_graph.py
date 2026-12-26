@@ -538,8 +538,68 @@ def compile_evidence_graph(
             },
         )
 
+    l0 = layer0_ci or {}
     l1 = layer1_reviewer or {}
     aud = audit or {}
+
+    # Round 2 #10: When both analog and digital blocks exist, top-level mixed-signal integration
+    # (W_top / I_top / Integration node) MUST be executed and passing; missing/unverified integration
+    # is a non-waivable Pending Check (PND-TOP-MIXED-SIGNAL), never waivable.
+    l0_nodes = [n for n in (l0.get('nodes') or []) if isinstance(n, dict)]
+    if l0_nodes:
+        _analog_hints = ('analog', 'vco', 'afe', 'ldo', 'pll', 'adc', 'dac', 'bias', 'comp', 'ota', 'bandgap')
+        _digital_hints = ('digital', 'rtl', 'counter', 'fsm', 'ctrl', 'decim', 'spi', 'i2c')
+        has_analog = False
+        has_digital = False
+        top_nodes: list[dict[str, Any]] = []
+        for nd in l0_nodes:
+            nid_low = str(nd.get('id') or '').strip().lower()
+            ntype_low = str(nd.get('node_type') or '').strip().lower()
+            is_top = (
+                ntype_low == 'integration'
+                or nid_low.startswith('i_')
+                or nid_low in ('w_top', 'top', 'w_top_mixed', 'top_mixed')
+            )
+            if is_top:
+                top_nodes.append(nd)
+                continue
+            if 'analog' in ntype_low or any(h in nid_low for h in _analog_hints):
+                has_analog = True
+            if 'digital' in ntype_low or any(h in nid_low for h in _digital_hints):
+                has_digital = True
+
+        if has_analog and has_digital:
+            def _top_node_verified(tn: dict[str, Any]) -> bool:
+                if tn.get('can_tapeout') is not True:
+                    return False
+                tid = str(tn.get('id') or '')
+                if isinstance(dag_states, dict) and tid in dag_states:
+                    dst = str((dag_states[tid] or {}).get('status') or '')
+                    if dst not in ('Pass', 'Valid'):
+                        return False
+                for fld in ('sim', 'pre_sim', 'pex_post_sim', 'drc', 'lvs', 'status'):
+                    val = str(tn.get(fld) or '').strip().upper()
+                    if val and any(bad in val for bad in ('UNVERIFIED', 'PENDING', 'FAIL', 'STALE', 'SKIPPED')):
+                        return False
+                return True
+
+            if not top_nodes or not any(_top_node_verified(tn) for tn in top_nodes):
+                top_desc = ', '.join(str(tn.get('id') or '?') for tn in top_nodes) if top_nodes else '未定義'
+                add_node(
+                    'RSK:mixed:top',
+                    'Risk',
+                    'mechanical',
+                    'Top',
+                    'Open',
+                    f'アナログ・デジタル混信号構成ですが、トップレベル統合（W_top / I_top: {top_desc}）の実行可能証跡が未完了または未合格です（Waiver 不可）。',
+                    {
+                        'risk_class': 'PENDING_CHECK',
+                        'code': 'PND-TOP-MIXED-SIGNAL',
+                        'category': 'Mixed-Signal Top Integration Unverified',
+                        'resolution': 'W_top / I_top の混信号統合オラクル（出力幅・静的スイープ・ENOB FFT・サンプルレート・合算電流等）を実行し Pass させてください。',
+                    },
+                )
+
     if l1.get('verdict') == 'BLOCK' and int(l1.get('p0_count', 0)) > 0:
         add_node(
             'RSK:l1:p0', 'Risk', 'mechanical', 'PeerReview', 'Open',
@@ -694,11 +754,13 @@ def compile_hg1_evidence_graph(
     ralplan: dict[str, Any],
     plan: dict[str, Any] | None = None,
     budget: dict[str, Any] | None = None,
+    contract: dict[str, Any] | None = None,
     models: dict[str, str] | None = None,
     expected_snapshot_sha256: str | None = None,
     prior_guards: dict[str, Any] | None = None,
     bayesian_priors: dict[str, Any] | None = None,
-    max_ambiguity_permille: int = 150,
+    max_ambiguity_permille: int | None = None,
+    min_dimension_clarity_permille: int | None = None,
     min_reserve_permille: int | None = None,
     interview_skipped: bool = False,
 ) -> dict[str, Any]:
@@ -708,10 +770,12 @@ def compile_hg1_evidence_graph(
         ralplan=ralplan,
         plan=plan,
         budget=budget,
+        contract=contract,
         models=models,
         expected_snapshot_sha256=expected_snapshot_sha256,
         prior_guards=prior_guards,
         max_ambiguity_permille=max_ambiguity_permille,
+        min_dimension_clarity_permille=min_dimension_clarity_permille,
         min_reserve_permille=min_reserve_permille,
         interview_skipped=interview_skipped,
     )
@@ -1164,6 +1228,7 @@ def compile_hg1_evidence_graph(
         'tables': {
             'specs': spec_rows,
             'target_specs': target_spec_rows,
+            'spec_coverage': list((gate.get('spec_coverage') or {}).get('coverage_entries') or []),
             'coverage': cov_rows,
             'trials': trial_rows,
             'alternatives': alt_rows,
@@ -1192,6 +1257,10 @@ def compile_hg1_evidence_graph(
             'interview_clarity_permille': gate['interview']['weighted_clarity_permille'],
             'interview_skipped': bool(gate.get('interview_skipped')),
             'interview_scored_by': gate.get('interview_scored_by') or {'role': 'unspecified', 'agent': 'unspecified', 'independent': False},
+            'interview_policy': gate.get('interview_policy') or {},
+            'interview_policy_sha256': gate.get('interview_policy_sha256') or '',
+            'spec_coverage': gate.get('spec_coverage') or {},
+            'spend_cap': intent_spec.get('spend_cap') or {},
             'decision_provenance': list(intent_spec.get('decision_provenance') or []),
             'ralplan_iterations': gate['ralplan']['iterations_run'],
             'snapshot_sha256': snap_sha,

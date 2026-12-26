@@ -278,7 +278,7 @@ def _interview_cmd(args):
     from .progress import emit_interview_progress, resolve_default_progress_path
 
     intent_path = args.intent
-    if args.init and not intent_path.exists():
+    if (args.init or args.action == 'start') and not intent_path.exists():
         intent_path.parent.mkdir(parents=True, exist_ok=True)
         starter = build_starter_intent_spec(
             project=args.project or args.root.name or 'prism-chip',
@@ -286,19 +286,26 @@ def _interview_cmd(args):
         )
         intent_path.write_text(json.dumps(starter, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     if not intent_path.is_file():
-        raise ValueError(f'intent file does not exist (pass --init to create a starter): {intent_path}')
+        raise ValueError(f'intent file does not exist (pass --init or --action start to create a starter): {intent_path}')
 
     report = run_interview_turn(
         intent_path,
         chip_root=args.root,
+        action=args.action,
         answer=args.answer,
         dimension=args.dimension,
+        question_id=args.question_id,
+        rationale=args.rationale,
+        supersedes=args.supersedes,
+        affected_spec_ids=list(args.affected_spec or ()),
+        evidence_refs=list(args.evidence_ref or ()),
         decision_source=args.decision_source,
         who=args.who or args.decision_source,
         clarity_permille=args.clarity,
         evidence_basis=args.evidence_basis,
         keep_question=bool(args.keep_question),
         log_path=args.log,
+        export_out=args.export_out,
         max_ambiguity_permille=args.max_ambiguity_permille,
         min_dimension_clarity_permille=args.min_dimension_clarity_permille,
     )
@@ -417,10 +424,12 @@ def _ralplan_check(args):
         ralplan=ralplan,
         plan=plan,
         budget=budget,
+        contract=contract,
         models=models,
         expected_snapshot_sha256=snap_sha,
         prior_guards=prior_guards,
         max_ambiguity_permille=args.max_ambiguity_permille,
+        min_dimension_clarity_permille=args.min_dimension_clarity_permille,
         min_reserve_permille=args.min_reserve_permille,
         interview_skipped=eff_skip,
     )
@@ -465,6 +474,7 @@ def _hg1_dossier(args):
         bayesian_priors=priors,
         extra_visuals=extra_vis,
         max_ambiguity_permille=args.max_ambiguity_permille,
+        min_dimension_clarity_permille=args.min_dimension_clarity_permille,
         min_reserve_permille=args.min_reserve_permille,
         skip_interview=bool(args.skip_interview),
         progress_out=args.progress_out,
@@ -1434,21 +1444,29 @@ def main(argv=None):
                         help='skip interactive interview and verify only mandatory governance planning fields')
     iv_chk.add_argument('--root', type=Path, default=Path.cwd(), help='chip repository root')
     iv_chk.add_argument('--progress-out', type=Path, help='optional external progress JSON path')
-    iv_chk.add_argument('--max-ambiguity-permille', type=int, default=150)
-    iv_chk.add_argument('--min-dimension-clarity-permille', type=int, default=700)
+    iv_chk.add_argument('--max-ambiguity-permille', type=int, default=None)
+    iv_chk.add_argument('--min-dimension-clarity-permille', type=int, default=None)
     iv_chk.add_argument('--json', action='store_true')
     iv_chk.set_defaults(handler=_interview_check)
     iv_cmd = commands.add_parser(
         'interview',
-        help='run a Stage-1 specification interview turn, update intent_spec.json, and append external interview_log.jsonl',
+        help='run a Stage-1 specification interview lifecycle action (start/status/answer/diff/resume/export) with external ledgers',
     )
     iv_cmd.add_argument('--intent', type=Path, required=True, help='external IntentSpec JSON path')
     iv_cmd.add_argument('--root', type=Path, default=Path.cwd(), help='chip repository root')
+    iv_cmd.add_argument('--action', choices=('start', 'status', 'answer', 'diff', 'resume', 'export'), default=None,
+                        help='interview session action (defaults to answer if --answer is given, else status)')
     iv_cmd.add_argument('--init', action='store_true', help='create a starter IntentSpec JSON if --intent does not exist')
-    iv_cmd.add_argument('--project', help='project name used with --init')
-    iv_cmd.add_argument('--pdk', help='process_pdk string (must include toolchain pdk.id) used with --init')
+    iv_cmd.add_argument('--project', help='project name used with --init / --action start')
+    iv_cmd.add_argument('--pdk', help='process_pdk string (must include toolchain pdk.id) used with --init / --action start')
     iv_cmd.add_argument('--answer', help='answer text for the active or --dimension question')
     iv_cmd.add_argument('--dimension', help='target dimension key (defaults to next_question.dimension)')
+    iv_cmd.add_argument('--question-id', help='optional stable question ID recorded in answer_ledger.jsonl')
+    iv_cmd.add_argument('--rationale', help='optional engineering rationale recorded in answer_ledger.jsonl')
+    iv_cmd.add_argument('--supersedes', help='prior decision ID (e.g. DEC-01) replaced by this answer; flags downstream stale dimensions')
+    iv_cmd.add_argument('--affected-spec', action='append', help='spec ID affected by this decision (repeatable)')
+    iv_cmd.add_argument('--evidence-ref', action='append', help='external evidence ref ID backing this decision (repeatable)')
+    iv_cmd.add_argument('--export-out', type=Path, help='external path for clean active-decisions-only IntentSpec (--action export)')
     iv_cmd.add_argument('--decision-source', choices=('human', 'ai_recommended', 'delegated'), default='human',
                         help='record whether this decision came from human, ai_recommended, or delegated ("omakase")')
     iv_cmd.add_argument('--who', help='responder label recorded in external interview_log.jsonl')
@@ -1457,8 +1475,8 @@ def main(argv=None):
     iv_cmd.add_argument('--keep-question', action='store_true', help='keep open_questions[0] instead of popping it')
     iv_cmd.add_argument('--log', type=Path, help='external interview_log.jsonl path outside chip repo')
     iv_cmd.add_argument('--progress-out', type=Path, help='optional external progress JSON path')
-    iv_cmd.add_argument('--max-ambiguity-permille', type=int, default=150)
-    iv_cmd.add_argument('--min-dimension-clarity-permille', type=int, default=700)
+    iv_cmd.add_argument('--max-ambiguity-permille', type=int, default=None)
+    iv_cmd.add_argument('--min-dimension-clarity-permille', type=int, default=None)
     iv_cmd.add_argument('--json', action='store_true')
     iv_cmd.set_defaults(handler=_interview_cmd)
     rp_ev = commands.add_parser(
@@ -1498,7 +1516,8 @@ def main(argv=None):
     rp_chk.add_argument('--models', type=Path, help='optional prism.json or models JSON')
     rp_chk.add_argument('--prior-guards', type=Path, help='optional prior Epoch macro_compiled_guards.json')
     rp_chk.add_argument('--revision', help='Git commit SHA (default: HEAD)')
-    rp_chk.add_argument('--max-ambiguity-permille', type=int, default=150)
+    rp_chk.add_argument('--max-ambiguity-permille', type=int, default=None)
+    rp_chk.add_argument('--min-dimension-clarity-permille', type=int, default=None)
     rp_chk.add_argument(
         '--min-reserve-permille',
         type=int,
@@ -1521,7 +1540,8 @@ def main(argv=None):
     h1_doc.add_argument('--bayesian-priors', type=Path, help='optional prior Epoch bayesian_priors.json')
     h1_doc.add_argument('--visuals-dir', type=Path, help='optional directory of custom SVG diagrams')
     h1_doc.add_argument('--revision', help='Git commit SHA (default: HEAD)')
-    h1_doc.add_argument('--max-ambiguity-permille', type=int, default=150)
+    h1_doc.add_argument('--max-ambiguity-permille', type=int, default=None)
+    h1_doc.add_argument('--min-dimension-clarity-permille', type=int, default=None)
     h1_doc.add_argument(
         '--min-reserve-permille',
         type=int,
