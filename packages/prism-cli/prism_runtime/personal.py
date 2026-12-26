@@ -70,9 +70,9 @@ def store(path, value):
         os.close(parent)
 
 
-def register_owner(root, profile):
+def register_owner(root, profile, *, mode='undine'):
     repo_id = positive_id(profile['repo_id'])
-    require_origin(root, profile['repo'], mode='undine')
+    require_origin(root, profile['repo'], mode=mode)
     folder = directory(root, repo_id)
     if profile['schema'] == TRUSTFUL:
         fields(profile, {'schema', 'repo', 'repo_id', 'approver'}, 'trustful enrollment')
@@ -110,7 +110,7 @@ def check_yubikey(owner):
 
 
 @contextmanager
-def locked(root, repo_id):
+def locked(root, repo_id, *, mode=None):
     folder = directory(root, repo_id)
     if not folder.is_dir() or folder.stat().st_uid != os.geteuid() or folder.stat().st_mode & 0o077:
         raise ValueError('expected a private Personal registration directory')
@@ -139,7 +139,8 @@ def locked(root, repo_id):
             _signer(owner)
         else:
             raise ValueError('unknown Personal registration')
-        require_origin(root, owner['repo'], mode='undine')
+        eff_mode = mode if mode is not None else ('chip' if str(owner.get('repo', '')).startswith('local/') else 'undine')
+        require_origin(root, owner['repo'], mode=eff_mode)
         yield folder, owner
     finally:
         os.close(fd)

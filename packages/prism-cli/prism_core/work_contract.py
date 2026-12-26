@@ -6,9 +6,11 @@ from .canonical import canonical, digest, fields, hex_digest
 
 L1_SCHEMA = 'prism.l1-measurement/v1'
 WORK_SCHEMA = 'prism.work-measurement/v1'
+INTEGRATION_SCHEMA = 'prism.integration-measurement/v1'
 
 _ORACLE_PATH = re.compile(r'^verify/[A-Za-z0-9][A-Za-z0-9_./-]*\.(py|sh)$')
 _WORK_ID = re.compile(r'^W_[A-Za-z0-9_]+$')
+_NODE_ID = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,95}$')
 
 
 def validate_oracle_path(path):
@@ -212,5 +214,107 @@ def evaluate_work_gate(plan, budget, measurement):
         'result': 'Pass' if not reasons else 'Fail',
         'reasons': reasons,
         'margins': margins,
+        'measurement_sha256': meas_sha,
+    }
+
+
+def validate_integration_measurement(data):
+    """Validate chip-agnostic Top Integration Gate output (prism.integration-measurement/v1) (F-21)."""
+    allowed = {'schema', 'node', 'recipe', 'corners', 'checks', 'metrics', 'artifacts'}
+    for opt in ('check_bindings', 'assumptions', 'toolchain_provenance'):
+        if isinstance(data, dict) and opt in data:
+            allowed.add(opt)
+    fields(data, allowed, 'integration measurement')
+    if data['schema'] != INTEGRATION_SCHEMA:
+        raise ValueError('unsupported integration measurement schema')
+    if not isinstance(data['node'], str) or not _NODE_ID.fullmatch(data['node']):
+        raise ValueError('invalid integration node identifier in measurement')
+    text(data['recipe'], 'integration.recipe')
+    _unique_strings(data['corners'], 'integration.corners')
+
+    checks = data['checks']
+    if not isinstance(checks, dict) or not checks:
+        raise ValueError('integration.checks must be a non-empty Pass/Fail map')
+    for key, val in checks.items():
+        text(key, 'integration.check')
+        if val not in ('Pass', 'Fail'):
+            raise ValueError(f'invalid status for integration.checks.{key}')
+
+    metrics = data['metrics']
+    if not isinstance(metrics, dict):
+        raise ValueError('integration.metrics must be an int map')
+    for key, val in metrics.items():
+        text(key, 'integration.metric')
+        if type(val) is not int:
+            raise ValueError(f'integration.metrics.{key} must be an integer')
+
+    artifacts = data['artifacts']
+    if not isinstance(artifacts, dict):
+        raise ValueError('integration.artifacts must be a sha256 map')
+    for key, val in artifacts.items():
+        text(key, 'integration.artifact')
+        hex_digest(val, f'integration.artifacts.{key}')
+
+    if 'check_bindings' in data:
+        bindings = data['check_bindings']
+        if not isinstance(bindings, list):
+            raise ValueError('integration.check_bindings must be a list')
+        for item in bindings:
+            if not isinstance(item, dict):
+                raise ValueError('integration.check_binding must be a dict')
+            req_keys = {'check', 'dut_sha256', 'planned', 'executed', 'failed'}
+            if 'tb_sha256' in item:
+                req_keys.add('tb_sha256')
+                hex_digest(item['tb_sha256'], 'integration.check_binding.tb_sha256')
+            fields(item, req_keys, 'integration.check_binding')
+            text(item['check'], 'integration.check_binding.check')
+            hex_digest(item['dut_sha256'], 'integration.check_binding.dut_sha256')
+            for cnt_key in ('planned', 'executed', 'failed'):
+                if type(item[cnt_key]) is not int or item[cnt_key] < 0:
+                    raise ValueError(f'integration.check_binding.{cnt_key} must be a nonnegative int')
+
+    if 'assumptions' in data:
+        assumptions = data['assumptions']
+        if not isinstance(assumptions, list):
+            raise ValueError('integration.assumptions must be a list')
+        for item in assumptions:
+            fields(item, {'id', 'summary', 'verified'}, 'integration.assumption')
+            text(item['id'], 'integration.assumption.id')
+            text(item['summary'], 'integration.assumption.summary')
+            if type(item['verified']) is not bool:
+                raise ValueError('integration.assumption.verified must be bool')
+
+    if 'toolchain_provenance' in data:
+        _validate_toolchain_provenance(data['toolchain_provenance'], 'integration')
+
+    return digest(data)
+
+
+def evaluate_integration_gate(plan, measurement):
+    """Evaluate an optional top-level Integration Gate strictly from frozen plan + validated measurement (F-21)."""
+    meas_sha = validate_integration_measurement(measurement)
+    ig = plan.get('integration_gate')
+    if not isinstance(ig, dict):
+        raise ValueError('plan does not declare integration_gate')
+    integ_nodes = list((plan.get('dag') or {}).get('integration_nodes') or [])
+    expected_node = ig.get('node') or (integ_nodes[0] if integ_nodes else 'I_top')
+    if measurement['node'] != expected_node:
+        raise ValueError(f'integration oracle returned node {measurement["node"]!r}, expected {expected_node!r}')
+
+    reasons = []
+    if measurement['recipe'] != ig['recipe']:
+        reasons.append(f'recipe_mismatch:{measurement["recipe"]}')
+    missing_corners = sorted(set(ig['corners']) - set(measurement['corners']))
+    for corner in missing_corners:
+        reasons.append(f'missing_corner:{corner}')
+    for check in ig['required_checks']:
+        status = measurement['checks'].get(check)
+        if status != 'Pass':
+            reasons.append(f'check_failed:{check}')
+
+    return {
+        'node': expected_node,
+        'result': 'Pass' if not reasons else 'Fail',
+        'reasons': reasons,
         'measurement_sha256': meas_sha,
     }

@@ -251,6 +251,74 @@ def _v1_subject(
     return subject, l1, hg1_manifest_sha, context
 
 
+def inspect_v1_subject(
+    root: Path,
+    repo_id,
+    engine,
+    revision,
+    ci,
+    l1_report_path: Path,
+    *,
+    ralplan_path: Path,
+    hg1_manifest_path: Path,
+    intent_path: Path | None = None,
+    skip_interview: bool = False,
+    decision: str = 'Approve',
+    method: str | None = None,
+):
+    """Read-only non-interactive inspection of a chip/v1 HG1 subject_sha256 and approval card (F-20)."""
+    if decision not in ('Approve', 'Reject'):
+        raise ValueError('expected Approve or Reject')
+    root = root.resolve(strict=True)
+    l1_report_path = l1_report_path.resolve(strict=True)
+    ralplan_path = ralplan_path.resolve(strict=True)
+    hg1_manifest_path = hg1_manifest_path.resolve(strict=True)
+    eff_intent = intent_path.resolve(strict=True) if intent_path is not None else None
+    with personal.locked(root, repo_id, mode='chip') as (folder, owner):
+        if method is not None:
+            _require_method(owner, method)
+        last, seen, phase = personal.history(folder, owner)
+        prior = last['response']['signed'] if last else None
+        subject, _l1, manifest_sha, context = _v1_subject(
+            owner, root, engine, revision, ci, l1_report_path,
+            ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
+            intent_path=eff_intent, skip_interview=skip_interview,
+        )
+        seq = prior['sequence'] + 1 if prior else 1
+        sub_sha = digest(subject)
+        ci_part = subject['ci']
+        hg1_part = subject['hg1']
+        card = {
+            'action': decision,
+            'approver': subject['approver'],
+            'sequence': seq,
+            'subject_sha256': sub_sha,
+            'fingerprint': subject['fingerprint'],
+            'review': subject['verdict'],
+            'work': subject['work'],
+            'context': context,
+            'interview_skipped': hg1_part['interview_skipped'],
+            'ralplan_sha256': hg1_part['ralplan_sha256'],
+            'hg1_manifest_sha256': manifest_sha,
+            **{k: ci_part[k] for k in ('repository', 'repository_id', 'base_sha', 'merge_sha',
+                                       'engine_sha', 'ci_sha')},
+        }
+        return {
+            'status': 'inspect_ready',
+            'approval_mode': hg1.MODES.get(owner['schema'], 'legacy'),
+            'ledger_phase': phase,
+            'already_approved': bool(prior and prior['decision'] == 'Approve'),
+            'already_decided_on_head': ci_part['base_sha'] in seen,
+            'subject_sha256': sub_sha,
+            'subject': subject,
+            'card': card,
+            'context': context,
+            'can_promote': False,
+            'work_released': False,
+            'can_tapeout': False,
+        }
+
+
 def _confirm_v1_impl(
     root: Path,
     repo_id,
@@ -275,7 +343,7 @@ def _confirm_v1_impl(
     ralplan_path = ralplan_path.resolve(strict=True)
     hg1_manifest_path = hg1_manifest_path.resolve(strict=True)
     eff_intent = intent_path.resolve(strict=True) if intent_path is not None else None
-    with personal.locked(root, repo_id) as (folder, owner):
+    with personal.locked(root, repo_id, mode='chip') as (folder, owner):
         _require_method(owner, method)
         last, seen, _ = personal.history(folder, owner)
         prior = last['response']['signed'] if last else None
@@ -306,7 +374,7 @@ def _confirm_v1_impl(
     validate_decision(subject, ballot, personal.receipt_time(ballot['issued_at'], time),
                       sequence=seq, previous=previous)
     bundle = _authenticate(owner, ballot, card, proof, manifest_sha, authenticate)
-    with personal.locked(root, repo_id) as (folder, current):
+    with personal.locked(root, repo_id, mode='chip') as (folder, current):
         _require_method(current, method)
         cur_subject, _, _, _ = _v1_subject(
             current, root, engine, revision, ci, l1_report_path,
@@ -413,10 +481,10 @@ def confirm_direct(root: Path, repo_id, engine, revision, ci, decision, confirm_
     return _result('approved_pending_merge' if phase == 'pending' else 'rejected', subject, ballot['sequence'], method)
 
 
-def revoke(root: Path, repo_id, *, prompt, authenticate, method=hg1.YUBIKEY):
+def revoke(root: Path, repo_id, *, prompt, authenticate, method=hg1.YUBIKEY, mode='undine'):
     """Revocation remains possible after a merge or CI change. It needs no new PR or Pi vote."""
     root = root.resolve(strict=True)
-    with personal.locked(root, repo_id) as (folder, owner):
+    with personal.locked(root, repo_id, mode=mode) as (folder, owner):
         _require_method(owner, method)
         last, _, _ = personal.history(folder, owner)
         if not last or last['response']['signed']['decision'] != 'Approve':
@@ -431,7 +499,7 @@ def revoke(root: Path, repo_id, *, prompt, authenticate, method=hg1.YUBIKEY):
             'sequence': card['sequence'],
             'previous': digest(prior), 'repository_id': repo_id}
     bundle = _authenticate(owner, vote, card, None, None, authenticate)
-    with personal.locked(root, repo_id) as (folder, current):
+    with personal.locked(root, repo_id, mode=mode) as (folder, current):
         latest, _, _ = personal.history(folder, current)
         if canonical(owner) != canonical(current) or canonical(latest) != canonical(last):
             raise ValueError('registration or last approval changed')

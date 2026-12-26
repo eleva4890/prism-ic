@@ -12,7 +12,7 @@ from .budget import CHECK, PAIR_LIMIT, combine, donor_caps
 from .canonical import canonical, digest, fields, hex_digest, port_digest
 from .dag import G1, Node
 from .plan import validate_plan
-from .work_contract import evaluate_work_gate
+from .work_contract import evaluate_integration_gate, evaluate_work_gate
 
 DAG_STATUS_SCHEMA = 'prism.chip-dag-status/v1'
 RECEIPT_BUNDLE_SCHEMA = 'prism.chip-work-receipts/v1'
@@ -95,6 +95,30 @@ def build_work_receipt(
     return {'receipt': body, 'receipt_sha256': digest(body)}
 
 
+def build_integration_receipt(
+    *,
+    epoch: int,
+    node_id: str,
+    oracle_tree_sha256: str,
+    recorded_inputs: dict[str, str],
+    measurement: dict[str, Any],
+    plan: dict[str, Any],
+) -> dict[str, Any]:
+    """Create a cryptographically bound Top Integration receipt strictly from a passing evaluation (F-21)."""
+    gate = evaluate_integration_gate(plan, measurement)
+    if gate['node'] != node_id or gate['result'] != 'Pass':
+        raise ValueError(f'cannot issue Integration receipt for non-passing node: {node_id}')
+    body = {
+        'schema': 'prism.chip-integration-pass/v1',
+        'epoch': int(epoch),
+        'node': node_id,
+        'oracle_tree_sha256': hex_digest(oracle_tree_sha256, 'oracle_tree_sha256'),
+        'recorded_inputs': {str(k): hex_digest(v, f'input.{k}') for k, v in sorted(recorded_inputs.items())},
+        'measurement': measurement,
+    }
+    return {'receipt': body, 'receipt_sha256': digest(body)}
+
+
 def evaluate_chip_dag(
     *,
     nodes: tuple[Node, ...],
@@ -106,6 +130,8 @@ def evaluate_chip_dag(
     skeleton_frozen: bool,
     l1_passed: bool,
     work_receipts: dict[str, dict[str, Any]] | None = None,
+    integration_receipts: dict[str, dict[str, Any]] | None = None,
+    integration_failures: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate generic chip Merkle DAG validity, selective Stale invalidation, and budget conservation."""
     epoch = int(plan['epoch'])
@@ -113,6 +139,8 @@ def evaluate_chip_dag(
     rules = _budget_rules(budget_doc)
     oracle_sha = hex_digest(oracle_tree_sha256, 'oracle_tree_sha256')
     receipts_in = work_receipts or {}
+    integ_receipts_in = integration_receipts or {}
+    integ_failures_in = integration_failures or {}
 
     total_caps = budget_doc['total']
     allocations = budget_doc['allocations']
@@ -309,18 +337,52 @@ def evaluate_chip_dag(
                 or (req == 'Frozen' and not results[src]['frozen'])
             ]
             # An Integration node unlocked by A_budget_check requires A_budget_check == Valid (Pass)
+            unlocked_now = not locked and not waiting
             st = 'Unverified'
+            i_verdict = 'Pending'
             reasons_i = [f'locked:{u}' for u in locked] + [f'waiting:{w}' for w in waiting]
-            if not reasons_i:
+            i_rec_env = integ_receipts_in.get(nid)
+            if unlocked_now and nid in integ_failures_in:
+                st = 'Fail'
+                i_verdict = 'Fail'
+                reasons_i = list(integ_failures_in[nid]) or ['integration_gate_failed']
+            elif i_rec_env is not None and isinstance(plan.get('integration_gate'), dict):
+                fields(i_rec_env, {'receipt', 'receipt_sha256'}, f'integration_receipt.{nid}')
+                i_rec = i_rec_env['receipt']
+                if digest(i_rec) != i_rec_env['receipt_sha256']:
+                    raise ValueError(f'tampered Integration receipt digest for {nid}')
+                stale_reasons: list[str] = []
+                if i_rec.get('epoch') != epoch or i_rec.get('node') != nid:
+                    stale_reasons.append('epoch_or_node_mismatch')
+                if i_rec.get('oracle_tree_sha256') != oracle_sha:
+                    stale_reasons.append('oracle_changed')
+                old_in = i_rec.get('recorded_inputs') or {}
+                for ref in sorted(set(old_in.keys()) | set(inputs.keys())):
+                    if old_in.get(ref) != inputs.get(ref):
+                        stale_reasons.append(f'bind_changed:{ref}')
+                stale_reasons.extend(reasons_i)
+                i_gate = evaluate_integration_gate(plan, i_rec['measurement'])
+                if i_gate['result'] != 'Pass':
+                    stale_reasons.append('gate_failed:' + ','.join(i_gate['reasons']))
+                if stale_reasons:
+                    st = 'Stale'
+                    i_verdict = 'Pending'
+                    reasons_i = stale_reasons
+                else:
+                    st = 'Valid'
+                    i_verdict = 'Pass'
+                    reasons_i = []
+            elif not reasons_i:
                 reasons_i = ['ready_for_top_signoff']
             results[nid] = {
                 'kind': node.kind,
                 'status': st,
+                'verdict': i_verdict,
                 'reasons': reasons_i,
-                'unlocked': not locked and not waiting,
+                'unlocked': unlocked_now,
                 'locked_by': locked,
                 'waiting_on': waiting,
-                'next': 'verify' if (not locked and not waiting) else 'wait',
+                'next': 'keep' if st == 'Valid' else ('verify' if unlocked_now else 'wait'),
                 'frozen': False,
                 'ports': {p: port_digest(nid, p, st) for p in node.ports},
                 'inputs': inputs,

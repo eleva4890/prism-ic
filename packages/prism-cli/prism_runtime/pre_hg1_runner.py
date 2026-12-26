@@ -182,7 +182,8 @@ def _map_fixture_overlay(
     eff_prefix = prefix if prefix is not None else f'{FIXTURES_PREFIX}{work_id}/{variant}/'
     scope_set = set(write_scope)
     parents = {str(Path(p).parent).replace('\\', '/') for p in write_scope}
-    common_dir = next(iter(parents)) if len(parents) == 1 else f'workspace/cells/{work_id}'
+    cell_root = f'workspace/cells/{work_id}'
+    single_parent = next(iter(parents)) if len(parents) == 1 else None
     overlay: dict[str, bytes] = {}
     for rel, content in sorted(files.items()):
         if not rel.startswith(eff_prefix):
@@ -190,15 +191,14 @@ def _map_fixture_overlay(
         sub = rel[len(eff_prefix):]
         if not sub or sub.endswith('/'):
             continue
-        if sub in scope_set:
-            dst = sub
-        else:
-            cand = f'{common_dir}/{sub}' if common_dir and common_dir != '.' else sub
-            if cand not in scope_set:
-                raise ValueError(
-                    f'fixture {rel} does not map into {work_id} write_scope ({sorted(write_scope)})'
-                )
-            dst = cand
+        candidates = [sub, f'{cell_root}/{sub}']
+        if single_parent and single_parent not in ('.', cell_root):
+            candidates.append(f'{single_parent}/{sub}')
+        dst = next((c for c in candidates if c in scope_set), None)
+        if dst is None:
+            raise ValueError(
+                f'fixture {rel} does not map into {work_id} write_scope ({sorted(write_scope)})'
+            )
         overlay[dst] = content
     return overlay
 
@@ -519,14 +519,15 @@ def probe_work_oracle_controls(
                     )
                 return wid, check_id, variant, chk_val, True, ''
             if gate['result'] != expected_res:
-                return (
-                    wid,
-                    None,
-                    variant,
-                    gate['result'],
-                    False,
-                    f'{variant} fixture expected {expected_res}, got {gate["result"]} ({", ".join(gate["reasons"])})',
-                )
+                msg = f'{variant} fixture expected {expected_res}, got {gate["result"]} ({", ".join(gate["reasons"])})'
+                if variant == 'good':
+                    missing_ws = [p for p in plan['subagent_tasks'][wid]['write_scope'] if p not in own_ov]
+                    if missing_ws:
+                        msg += (
+                            f' [unoverlaid write_scope files: {", ".join(missing_ws)} — '
+                            f'stale workspace files remained in scratch]'
+                        )
+                return wid, None, variant, gate['result'], False, msg
             return wid, None, variant, gate['result'], True, ''
         except (ValueError, TimeoutExpired) as exc:
             lbl = f'check {check_id} {variant}' if check_id else variant

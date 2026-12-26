@@ -1,0 +1,603 @@
+"""Generic chip/v1 HG2 Layer-0 builder, preflight, signing ceremony, and pre-ship verifier (F-19, F-24)."""
+from __future__ import annotations
+
+from hashlib import sha256
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from time import time
+from typing import Any
+
+from prism_core import hg1
+from prism_core.canonical import canonical, commit_sha, digest, fields, hex_digest
+from prism_core.dag import compile_dag
+from prism_core.hg2_dossier import (
+    HUMAN_TO_LEAN_CHOICE,
+    build_chip_layer0_signoff,
+    build_manifest,
+    chip_hg2_challenge_sha256,
+    evaluate_human_decision,
+)
+from prism_core.plan import PLAN_PATH, validate_plan
+
+from . import approval, personal, release, webauthn
+from .documents import load_json, parse_dag, parse_json, parse_quantities, safe_path
+from .git_snapshot import Revision, require_external
+from .oracle_runner import ARTIFACT_MANIFEST_SCHEMA
+from .review_sheet import evaluate_signoff_ssot
+from .trial_ledger import load_trial_ledger
+
+CHIP_HG2_SUBJECT_SCHEMA = 'prism.chip-hg2-subject/v1'
+CHIP_HG2_BALLOT_SCHEMA = 'prism.chip-hg2-decision/v1'
+CHIP_HG2_RECORD_SCHEMA = 'prism.chip-hg2-ledger-record/v1'
+TRUSTFUL_HG2_NAMESPACE = 'prism-trustful-hg2-v1'
+
+
+def verify_archived_artifacts(
+    artifacts_dir: Path,
+    *,
+    chip_root: Path | None = None,
+    expected_frozen_commit: str | None = None,
+    expected_candidate_commit: str | None = None,
+    expected_plan_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Independently re-hash every file recorded in `artifact_manifest.json` on disk (F-23/F-24)."""
+    art_dir = artifacts_dir.resolve(strict=True)
+    if chip_root is not None:
+        require_external(chip_root, art_dir)
+    manifest_path = safe_path(art_dir, 'artifact_manifest.json')
+    if not manifest_path.is_file():
+        raise ValueError(f'missing artifact_manifest.json in {art_dir}')
+    manifest = load_json(manifest_path)
+    fields(
+        manifest,
+        {'schema', 'frozen_commit', 'candidate_commit', 'oracle_tree_sha256', 'plan_sha256', 'nodes'},
+        'artifact_manifest',
+    )
+    if manifest['schema'] != ARTIFACT_MANIFEST_SCHEMA:
+        raise ValueError('unsupported artifact_manifest schema')
+    if expected_frozen_commit and manifest['frozen_commit'] != expected_frozen_commit:
+        raise ValueError('artifact_manifest frozen_commit mismatch')
+    if expected_candidate_commit and manifest['candidate_commit'] != expected_candidate_commit:
+        raise ValueError('artifact_manifest candidate_commit mismatch')
+    if expected_plan_sha256 and manifest['plan_sha256'] != expected_plan_sha256:
+        raise ValueError('artifact_manifest plan_sha256 mismatch')
+
+    verified_count = 0
+    nodes = manifest['nodes']
+    if not isinstance(nodes, dict):
+        raise ValueError('artifact_manifest.nodes must be a mapping')
+    for nid, entry in sorted(nodes.items()):
+        files_map = entry.get('files') if isinstance(entry, dict) else None
+        if not isinstance(files_map, dict):
+            raise ValueError(f'artifact_manifest.nodes.{nid}.files must be a mapping')
+        for rel, meta in sorted(files_map.items()):
+            relpath = str(meta.get('relpath') or f'{nid}/{rel}')
+            expected_sha = hex_digest(meta.get('sha256'), f'artifact.{relpath}')
+            fpath = safe_path(art_dir, relpath)
+            if fpath.is_symlink() or not fpath.is_file():
+                raise ValueError(f'archived artifact missing or symlink: {relpath}')
+            raw = fpath.read_bytes()
+            actual_sha = sha256(raw).hexdigest()
+            if actual_sha != expected_sha:
+                raise ValueError(
+                    f'archived artifact tampered on disk: {relpath} '
+                    f'(expected {expected_sha[:12]}, got {actual_sha[:12]})'
+                )
+            verified_count += 1
+
+    return {
+        'manifest': manifest,
+        'manifest_sha256': digest(manifest),
+        'verified_files': verified_count,
+    }
+
+
+def build_layer0_from_dag(
+    root: Path,
+    dag_report_path: Path,
+    hg1_manifest_path: Path,
+    *,
+    revision: str | None = None,
+    candidate_id: str | None = None,
+    ci_run_id: str | None = None,
+    artifacts_dir: Path | None = None,
+    trial_ledger: Path | None = None,
+    spent_usd_cents: int = 0,
+    spent_cpu_minutes: int = 0,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Runtime entry for `prism hg2-layer0` converting `oracle-dag` JSON into validated Layer-0 JSON (F-19)."""
+    root_path = root.resolve(strict=True)
+    require_external(root_path, dag_report_path)
+    require_external(root_path, hg1_manifest_path)
+    dag_report = load_json(dag_report_path)
+    hg1_manifest = load_json(hg1_manifest_path)
+
+    frozen_commit = commit_sha(revision or str(dag_report.get('frozen_commit') or ''))
+    cand_commit = commit_sha(str(dag_report.get('candidate_commit') or ''))
+    files = Revision.at(root_path, frozen_commit).read_head()
+    nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
+    budget = parse_quantities(files['governance/budget.yaml'])
+    plan = parse_json(files[PLAN_PATH])
+    plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
+    if dag_report.get('plan_sha256') != plan_sha:
+        raise ValueError('dag_report plan_sha256 does not match frozen commit governance/plan.json')
+
+    art_manifest = None
+    art_verified = None
+    if artifacts_dir is not None:
+        art_info = verify_archived_artifacts(
+            artifacts_dir,
+            chip_root=root_path,
+            expected_frozen_commit=frozen_commit,
+            expected_candidate_commit=cand_commit,
+            expected_plan_sha256=plan_sha,
+        )
+        art_manifest = art_info['manifest']
+        art_verified = art_info['verified_files']
+
+    eff_attempts: int | None = None
+    if trial_ledger is not None:
+        require_external(root_path, trial_ledger)
+        if trial_ledger.exists():
+            recs = [r for r in load_trial_ledger(trial_ledger, chip_root=root_path) if r['epoch'] == plan['epoch']]
+            eff_attempts = len(recs)
+
+    eff_cand_id = candidate_id or f'cand-{cand_commit[:12]}'
+    eff_run_id = ci_run_id or f'oracle-dag-{cand_commit[:12]}'
+    layer0 = build_chip_layer0_signoff(
+        dag_report=dag_report,
+        hg1_manifest=hg1_manifest,
+        plan=plan,
+        budget=budget,
+        candidate_id=eff_cand_id,
+        official_ci_run_id=eff_run_id,
+        artifact_manifest=art_manifest,
+        spent_usd_cents=spent_usd_cents,
+        spent_cpu_minutes=spent_cpu_minutes,
+        attempts_used=eff_attempts,
+    )
+    if output_path is not None:
+        require_external(root_path, output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(canonical(layer0) + b'\n')
+    out: dict[str, Any] = {
+        'layer0': layer0,
+        'layer0_sha256': digest(layer0),
+        'all_can_tapeout': layer0['all_can_tapeout'],
+        'hard_blockers': list(layer0['hard_blockers']),
+        'can_promote': False,
+        'can_tapeout': False,
+    }
+    if art_verified is not None:
+        out['verified_archived_artifacts'] = art_verified
+    return out
+
+
+def _operator() -> None:
+    uid = os.geteuid()
+    if not uid:
+        raise ValueError('Personal HG2 ceremony cannot run as root')
+    home = Path.home()
+    try:
+        resolved = home.resolve(strict=True)
+        owner_uid = home.stat().st_uid
+    except OSError as exc:
+        raise ValueError('Personal HG2 requires a non-root user with its own HOME') from exc
+    if resolved != home or owner_uid != uid:
+        raise ValueError('Personal HG2 requires a non-root user with its own HOME')
+
+
+def _sign_trustful_hg2(root: Path, owner: dict[str, Any], payload: bytes) -> str:
+    personal.check_trustful(owner)
+    folder = personal.directory(root, owner['repo_id'])
+    key = safe_path(folder, 'signer')
+    if (folder.resolve(strict=True) != folder or folder.stat().st_uid != os.geteuid()
+            or folder.stat().st_mode & 0o077 or key.stat().st_uid != os.geteuid() or key.stat().st_mode & 0o077
+            or load_json(safe_path(folder, 'owner.json')) != owner):
+        raise ValueError('untrusted trustful key or registration')
+    proc = subprocess.run(
+        [personal.KEYGEN, '-q', '-Y', 'sign', '-f', 'signer', '-n', TRUSTFUL_HG2_NAMESPACE],
+        cwd=folder, env=personal.KEY_ENV, input=payload, capture_output=True,
+        start_new_session=True, timeout=10,
+    )
+    if proc.returncode:
+        raise ValueError('trustful HG2 signing failed')
+    return proc.stdout.decode('ascii')
+
+
+def _verify_trustful_hg2(owner: dict[str, Any], payload: bytes, signature: str) -> None:
+    personal.check_trustful(owner)
+    principal = owner['approver']
+    pub_key = owner['public_key']
+    if not isinstance(signature, str) or not 0 < len(signature) <= 4096:
+        raise ValueError('invalid trustful HG2 signature')
+    with TemporaryDirectory(prefix='prism-hg2-sig-', dir='/tmp') as scratch:
+        td = Path(scratch)
+        (td / 'signers').write_text(
+            f'{principal} namespaces="{TRUSTFUL_HG2_NAMESPACE}" {pub_key}\n', encoding='ascii',
+        )
+        (td / 'signature').write_bytes(signature.encode('ascii'))
+        proc = subprocess.run(
+            [personal.KEYGEN, '-Y', 'verify', '-f', 'signers', '-I', principal,
+             '-n', TRUSTFUL_HG2_NAMESPACE, '-s', 'signature'],
+            input=payload, cwd=td, capture_output=True, env=personal.KEY_ENV, timeout=10,
+        )
+    if proc.returncode:
+        raise ValueError('invalid trustful HG2 signature')
+
+
+def _rebuild_and_bind(
+    *,
+    root: Path,
+    folder: Path,
+    owner: dict[str, Any],
+    repo_id: int,
+    engine_root: Path,
+    engine_sha: str,
+    ci_sha: str,
+    layer0_path: Path,
+    audit_path: Path,
+    models_path: Path,
+    hg2_manifest_path: Path,
+    hg1_commit: str | None = None,
+    artifacts_dir: Path | None = None,
+) -> dict[str, Any]:
+    release.verify_local(root, engine_root, engine_sha, ci_sha)
+    for p in (layer0_path, audit_path, models_path, hg2_manifest_path):
+        require_external(root, p)
+
+    layer0 = load_json(layer0_path)
+    audit = load_json(audit_path)
+    models_doc = load_json(models_path)
+    models = models_doc['models'] if isinstance(models_doc, dict) and 'models' in models_doc else models_doc
+    hg2_manifest = load_json(hg2_manifest_path)
+
+    rebuilt = build_manifest(layer0, audit, models)
+    ssot = evaluate_signoff_ssot(rebuilt, audit)
+    if not ssot['tapeout_allowed'] and rebuilt['escalation_state'] in ('READY_FOR_HUMAN', 'READY_WITH_WAIVERS'):
+        rebuilt = {
+            **rebuilt,
+            'escalation_state': 'BLOCKED_LAYER0' if ssot['hard_blockers'] else 'BLOCKED_PENDING_CHECKS',
+        }
+    if canonical(rebuilt) != canonical(hg2_manifest):
+        raise ValueError('hg2_manifest.json does not match deterministic rebuild from layer0 + audit + models')
+
+    # Verify active Personal HG1 Freeze in the locked ledger without re-acquiring flock
+    last_hg1, _, phase_hg1 = personal.history(folder, owner)
+    if not last_hg1 or not last_hg1['checkpoint'] or last_hg1['response']['signed']['decision'] != 'Approve':
+        raise ValueError('no active Personal HG1 approval')
+    hg1_vote = last_hg1['response']['signed']
+    eff_hg1_commit = commit_sha(hg1_commit or hg1_vote['subject']['ci']['merge_sha'])
+    freeze_anchor = approval.verify_oracle_freeze_locked(folder, owner, eff_hg1_commit, work_id=None)
+    if freeze_anchor.get('hg1_manifest_sha256') and freeze_anchor['hg1_manifest_sha256'] != layer0['parent_hg1']['manifest_sha256']:
+        raise ValueError('layer0 parent_hg1.manifest_sha256 does not match active HG1 Freeze')
+
+    art_manifest_sha: str | None = None
+    verified_artifacts = 0
+    if artifacts_dir is not None:
+        art_info = verify_archived_artifacts(
+            artifacts_dir,
+            chip_root=root,
+            expected_frozen_commit=eff_hg1_commit,
+            expected_candidate_commit=str(layer0['worktree_ref']),
+            expected_plan_sha256=str(layer0['parent_hg1']['plan_sha256']),
+        )
+        art_manifest_sha = art_info['manifest_sha256']
+        verified_artifacts = art_info['verified_files']
+
+    subject = {
+        'schema': CHIP_HG2_SUBJECT_SCHEMA,
+        'repository': owner['repo'],
+        'repository_id': owner['repo_id'],
+        'approver': owner['approver'],
+        'fingerprint': owner['fingerprint'],
+        'engine_sha': commit_sha(engine_sha),
+        'ci_sha': commit_sha(ci_sha),
+        'hg1_freeze_sha256': digest(freeze_anchor),
+        'hg1_merged_sha': eff_hg1_commit,
+        'hg2_manifest_sha256': digest(hg2_manifest),
+        'layer0_sha256': digest(layer0),
+        'audit_sha256': digest(audit),
+        'candidate_id': hg2_manifest['candidate_id'],
+        'tapeout_artifacts': dict(hg2_manifest['tapeout_artifacts']),
+        'artifact_manifest_sha256': art_manifest_sha,
+        'required_waiver_ids': list(hg2_manifest['required_waiver_ids']),
+        'escalation_state': hg2_manifest['escalation_state'],
+    }
+    return {
+        'layer0': layer0,
+        'audit': audit,
+        'hg2_manifest': hg2_manifest,
+        'ssot': ssot,
+        'freeze_anchor': freeze_anchor,
+        'subject': subject,
+        'subject_sha256': digest(subject),
+        'verified_artifacts': verified_artifacts,
+        'hg1_phase': phase_hg1,
+    }
+
+
+def _hg2_records(folder: Path, owner: dict[str, Any]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for i, path in enumerate(sorted(folder.glob('hg2-decision-*.json')), start=1):
+        if path != safe_path(folder, f'hg2-decision-{i:08d}.json'):
+            raise ValueError('Personal HG2 decision sequence gap')
+        rec = load_json(path)
+        fields(rec, {'schema', 'ballot', 'auth_mode', 'recorded_at', 'proof'}, 'HG2 ledger record')
+        if rec['schema'] != CHIP_HG2_RECORD_SCHEMA:
+            raise ValueError('unsupported HG2 ledger record schema')
+        ballot = rec['ballot']
+        if not isinstance(ballot, dict) or ballot.get('schema') != CHIP_HG2_BALLOT_SCHEMA:
+            raise ValueError('invalid HG2 ballot in ledger')
+        if ballot.get('sequence') != i:
+            raise ValueError('HG2 ballot sequence mismatch')
+        challenge_hex = chip_hg2_challenge_sha256(owner, ballot)
+        if rec['auth_mode'] == 'strict':
+            if owner['schema'] != personal.YUBIKEY:
+                raise ValueError('strict HG2 record requires YubiKey owner registration')
+            webauthn.verify_chip_hg2(owner, bytes.fromhex(challenge_hex), rec['proof'])
+        elif rec['auth_mode'] == 'trustful':
+            if owner['schema'] != personal.TRUSTFUL:
+                raise ValueError('trustful HG2 record requires trustful owner registration')
+            _verify_trustful_hg2(owner, challenge_hex.encode('ascii'), rec['proof'])
+        else:
+            raise ValueError('unknown HG2 auth_mode in ledger')
+        records.append(rec)
+    return records
+
+
+def _decision_matrix(hg2_manifest: dict[str, Any]) -> dict[str, Any]:
+    req_waivers = list(hg2_manifest.get('required_waiver_ids') or [])
+    matrix: dict[str, Any] = {}
+    for choice in HUMAN_TO_LEAN_CHOICE:
+        unsigned = evaluate_human_decision(
+            hg2_manifest, choice, accepted_waiver_ids=req_waivers, verified_hardware_signature=False,
+        )
+        signed_no_waiver = evaluate_human_decision(
+            hg2_manifest, choice, accepted_waiver_ids=(), verified_hardware_signature=True,
+        )
+        signed_with_waivers = evaluate_human_decision(
+            hg2_manifest, choice, accepted_waiver_ids=req_waivers, verified_hardware_signature=True,
+        )
+        matrix[choice] = {
+            'unsigned_allowed': unsigned['allowed'],
+            'signed_without_waivers_allowed': signed_no_waiver['allowed'],
+            'signed_with_required_waivers_allowed': signed_with_waivers['allowed'],
+            'effect_if_signed': signed_with_waivers['effect'],
+        }
+    return matrix
+
+
+def inspect_hg2(
+    root: Path,
+    repo_id: int,
+    engine_root: Path,
+    engine_sha: str,
+    ci_sha: str,
+    *,
+    layer0_path: Path,
+    audit_path: Path,
+    models_path: Path,
+    hg2_manifest_path: Path,
+    hg1_commit: str | None = None,
+    artifacts_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only chip/v1 HG2 preflight verifying freeze, manifest rebuild, artifacts, and decision matrix (F-24)."""
+    _operator()
+    root_path = root.resolve(strict=True)
+    with personal.locked(root_path, repo_id, mode='chip') as (folder, owner):
+        bound = _rebuild_and_bind(
+            root=root_path, folder=folder, owner=owner, repo_id=repo_id,
+            engine_root=engine_root, engine_sha=engine_sha, ci_sha=ci_sha,
+            layer0_path=layer0_path, audit_path=audit_path,
+            models_path=models_path, hg2_manifest_path=hg2_manifest_path,
+            hg1_commit=hg1_commit, artifacts_dir=artifacts_dir,
+        )
+        prior_records = _hg2_records(folder, owner)
+        amode = hg1.MODES.get(owner['schema'], 'legacy')
+        return {
+            'status': 'hg2_preflight_ready',
+            'approval_mode': amode,
+            'subject_sha256': bound['subject_sha256'],
+            'subject': bound['subject'],
+            'hg1_freeze_sha256': bound['subject']['hg1_freeze_sha256'],
+            'hg2_manifest_sha256': bound['subject']['hg2_manifest_sha256'],
+            'escalation_state': bound['hg2_manifest']['escalation_state'],
+            'required_waiver_ids': bound['subject']['required_waiver_ids'],
+            'tapeout_allowed_by_ssot': bool(bound['ssot']['tapeout_allowed']),
+            'verified_archived_artifacts': bound['verified_artifacts'],
+            'recorded_hg2_decisions': len(prior_records),
+            'decision_matrix': _decision_matrix(bound['hg2_manifest']),
+            'can_ship': False,
+            'can_tapeout': False,
+        }
+
+
+def record(
+    root: Path,
+    repo_id: int,
+    engine_root: Path,
+    engine_sha: str,
+    ci_sha: str,
+    *,
+    layer0_path: Path,
+    audit_path: Path,
+    models_path: Path,
+    hg2_manifest_path: Path,
+    human_decision: str,
+    confirm_subject: str,
+    accepted_waivers: tuple[str, ...] = (),
+    override_reviewer_block: bool = False,
+    override_reason: str = '',
+    pivot_counterexample: bool = False,
+    hg1_commit: str | None = None,
+    artifacts_dir: Path | None = None,
+    webauthn_assertion_path: Path | None = None,
+) -> dict[str, Any]:
+    """Sign and immutably record a chip/v1 HG2 decision in the external Personal ledger (F-24)."""
+    _operator()
+    root_path = root.resolve(strict=True)
+    expected_sub = hex_digest(confirm_subject, 'confirm_subject')
+    if webauthn_assertion_path is not None:
+        require_external(root_path, webauthn_assertion_path)
+
+    with personal.locked(root_path, repo_id, mode='chip') as (folder, owner):
+        if owner['schema'] not in hg1.MODES:
+            raise ValueError('legacy Ed25519 history is read-only')
+        amode = hg1.MODES[owner['schema']]
+        bound = _rebuild_and_bind(
+            root=root_path, folder=folder, owner=owner, repo_id=repo_id,
+            engine_root=engine_root, engine_sha=engine_sha, ci_sha=ci_sha,
+            layer0_path=layer0_path, audit_path=audit_path,
+            models_path=models_path, hg2_manifest_path=hg2_manifest_path,
+            hg1_commit=hg1_commit, artifacts_dir=artifacts_dir,
+        )
+        if bound['subject_sha256'] != expected_sub:
+            raise ValueError('HG2 subject_sha256 mismatch; run --inspect to verify current subject')
+
+        eval_res = evaluate_human_decision(
+            bound['hg2_manifest'],
+            human_decision,
+            accepted_waiver_ids=accepted_waivers,
+            override_reviewer_block=override_reviewer_block,
+            override_reason=override_reason,
+            pivot_counterexample=pivot_counterexample,
+            verified_hardware_signature=True,
+        )
+        if not eval_res['allowed']:
+            raise ValueError(
+                f'HG2 decision {human_decision!r} rejected by Layer-2 kernel '
+                f'(escalation={bound["hg2_manifest"]["escalation_state"]}, '
+                f'required_waivers={bound["subject"]["required_waiver_ids"]}, '
+                f'accepted={sorted(set(accepted_waivers))})'
+            )
+
+        prior_records = _hg2_records(folder, owner)
+        seq = len(prior_records) + 1
+        previous = digest(prior_records[-1]['ballot']) if prior_records else None
+        now = int(time())
+        ballot = {
+            'schema': CHIP_HG2_BALLOT_SCHEMA,
+            'sequence': seq,
+            'previous': previous,
+            'issued_at': now,
+            'decision': human_decision,
+            'lean_choice': eval_res['lean_choice'],
+            'effect': eval_res['effect'],
+            'accepted_waiver_ids': eval_res['accepted_waiver_ids'],
+            'override_recorded': eval_res['override_recorded'],
+            'override_sha256': eval_res['override_sha256'],
+            'subject_sha256': bound['subject_sha256'],
+            'subject': bound['subject'],
+        }
+        challenge_hex = chip_hg2_challenge_sha256(owner, ballot)
+        if amode == 'strict':
+            if webauthn_assertion_path is None:
+                raise ValueError(
+                    f'Strict YubiKey HG2 signing requires --webauthn-assertion <path> '
+                    f'for challenge_sha256={challenge_hex}'
+                )
+            assertion = load_json(webauthn_assertion_path)
+            webauthn.verify_chip_hg2(owner, bytes.fromhex(challenge_hex), assertion)
+            proof: Any = assertion
+        else:
+            proof = _sign_trustful_hg2(root_path, owner, challenge_hex.encode('ascii'))
+
+        rec = {
+            'schema': CHIP_HG2_RECORD_SCHEMA,
+            'auth_mode': amode,
+            'recorded_at': now,
+            'ballot': ballot,
+            'proof': proof,
+        }
+        rec_file = safe_path(folder, f'hg2-decision-{seq:08d}.json')
+        personal.store(rec_file, rec)
+        return {
+            'status': 'hg2_recorded',
+            'approval_mode': amode,
+            'sequence': seq,
+            'decision': human_decision,
+            'lean_choice': eval_res['lean_choice'],
+            'effect': eval_res['effect'],
+            'subject_sha256': bound['subject_sha256'],
+            'ballot_sha256': digest(ballot),
+            'accepted_waiver_ids': eval_res['accepted_waiver_ids'],
+            'can_ship': False,
+            'can_tapeout': False,
+        }
+
+
+def verify_preship(
+    root: Path,
+    repo_id: int,
+    engine_root: Path,
+    engine_sha: str,
+    ci_sha: str,
+    *,
+    layer0_path: Path,
+    audit_path: Path,
+    models_path: Path,
+    hg2_manifest_path: Path,
+    hg1_commit: str | None = None,
+    artifacts_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Post-signing pre-ship verification proving freeze, manifest rebuild, artifacts, waivers, and signature (F-24)."""
+    _operator()
+    root_path = root.resolve(strict=True)
+    with personal.locked(root_path, repo_id, mode='chip') as (folder, owner):
+        amode = hg1.MODES.get(owner['schema'], 'legacy')
+        bound = _rebuild_and_bind(
+            root=root_path, folder=folder, owner=owner, repo_id=repo_id,
+            engine_root=engine_root, engine_sha=engine_sha, ci_sha=ci_sha,
+            layer0_path=layer0_path, audit_path=audit_path,
+            models_path=models_path, hg2_manifest_path=hg2_manifest_path,
+            hg1_commit=hg1_commit, artifacts_dir=artifacts_dir,
+        )
+        records = _hg2_records(folder, owner)
+        if not records:
+            raise ValueError('no recorded chip/v1 HG2 decision in Personal ledger')
+        latest = records[-1]
+        ballot = latest['ballot']
+        if canonical(ballot['subject']) != canonical(bound['subject']):
+            raise ValueError('recorded HG2 decision subject disagrees with current manifest/freeze/artifacts')
+
+        is_strict_hw = latest['auth_mode'] == 'strict' and owner['schema'] == personal.YUBIKEY
+        eval_hw = evaluate_human_decision(
+            bound['hg2_manifest'],
+            ballot['decision'],
+            accepted_waiver_ids=ballot['accepted_waiver_ids'],
+            override_reviewer_block=bool(ballot.get('override_recorded')),
+            override_reason='recorded-override' if ballot.get('override_recorded') else '',
+            pivot_counterexample=(ballot['decision'] == 'ECO_ROLLBACK_TO_HG1'),
+            verified_hardware_signature=is_strict_hw,
+        )
+        eval_rehearsal = evaluate_human_decision(
+            bound['hg2_manifest'],
+            ballot['decision'],
+            accepted_waiver_ids=ballot['accepted_waiver_ids'],
+            override_reviewer_block=bool(ballot.get('override_recorded')),
+            override_reason='recorded-override' if ballot.get('override_recorded') else '',
+            pivot_counterexample=(ballot['decision'] == 'ECO_ROLLBACK_TO_HG1'),
+            verified_hardware_signature=True,
+        )
+        can_ship_now = bool(is_strict_hw and eval_hw['allowed'] and eval_hw['effect'] == 'Ship')
+        return {
+            'status': 'preship_verified' if can_ship_now else ('trustful_rehearsal_verified' if eval_rehearsal['allowed'] else 'preship_blocked'),
+            'approval_mode': amode,
+            'hardware_signature_verified': is_strict_hw,
+            'signature_verified': True,
+            'sequence': ballot['sequence'],
+            'decision': ballot['decision'],
+            'effect': eval_hw['effect'] if is_strict_hw else eval_rehearsal['effect'],
+            'accepted_waiver_ids': ballot['accepted_waiver_ids'],
+            'subject_sha256': bound['subject_sha256'],
+            'hg1_freeze_sha256': bound['subject']['hg1_freeze_sha256'],
+            'hg2_manifest_sha256': bound['subject']['hg2_manifest_sha256'],
+            'verified_archived_artifacts': bound['verified_artifacts'],
+            'rehearsal_preship_ok': bool(eval_rehearsal['allowed']),
+            'can_ship': can_ship_now,
+            'can_tapeout': False,
+        }

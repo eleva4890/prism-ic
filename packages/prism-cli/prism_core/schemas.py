@@ -384,7 +384,11 @@ def export_json_schema(
         path_schema: dict[str, Any] = (
             {'type': 'string', 'enum': allowed_paths}
             if allowed_paths
-            else _str(1, 180, pattern=r'^workspace/cells/W_[A-Za-z0-9_]+/[A-Za-z0-9_][A-Za-z0-9_.-]*$')
+            else _str(
+                1,
+                180,
+                pattern=r'^workspace/cells/W_[A-Za-z0-9_]+/[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$',
+            )
         )
         work_const: dict[str, Any] = (
             {'type': 'string', 'const': work_id}

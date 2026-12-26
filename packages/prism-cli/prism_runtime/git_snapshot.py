@@ -83,6 +83,12 @@ def read_tree(root, sha):
         mode, kind, oid, length = meta.split()
         key = path.decode('utf-8')
         if mode != b'100644' or kind != b'blob':
+            if mode == b'100755' and kind == b'blob':
+                raise ValueError(
+                    f'snapshot requires regular non-executable files: {key!r} '
+                    f'(git mode 100755; fix with: git update-index --chmod=-x {key} && chmod -x {key}; '
+                    f'PRISM invokes verify/*.py via python3 directly without +x)'
+                )
             raise ValueError(f'snapshot requires regular non-executable files: {key!r}')
         size += int(length)
         if int(length) > 4 * 1024**2 or size > 16 * 1024**2 or len(entries) >= 256:

@@ -31,8 +31,8 @@
 | `tt-rebuild` | — | 必須 | [設計原本からの再生成](adapters/undine/README.ja.md#設計原本からの再生成) | 設計幅と固定 DEF から参照 ZIP・独立 LVS・両ストリームの検査・テスト ZIP を再生成。昇格・出荷権限なし |
 | `tt-inspect` | — | 必須 | [参照便の再検査](adapters/undine/README.ja.md#参照便の再検査) | 参照 ZIP に対し、任意の提出 ZIP・独立 LVS 証跡を照合。チップ外に XML・比較結果・[テスト ZIP](adapters/undine/README.ja.md#テスト-zip) を保存。昇格・出荷権限なし |
 | `undine-work` | undine | 必須 | [Personal DAC Work](../../docs/undine-work.ja.md) の着手確認、測定、受領証・最新 CI の照合 | 設計は読取のみ。チップ外に保存。公称結果のみ、L3 合格なし |
-| `hg1-decision` | undine | 必須 | [Personal の状態と効力](../../docs/personal.ja.md) | 既定は未承認のカード準備。[受渡し](../../docs/worker-isolation.ja.md#hg1-前景確認)・[取込後の照合](../../docs/undine-hg1.ja.md)・[履歴確認](../../docs/yubikey-hg1.ja.md#台帳の確認)は別操作 |
-| `hg1-trustful` | undine | 必須 | [trustful の端末操作](../../docs/trustful-hg1.ja.md) | Gatekeeper 本人の対話端末から新規登録・回答の確定・取消。既存 Strict 登録には使えない |
+| `hg1-decision` | undine / chip | 必須 | [Personal の状態と効力](../../docs/personal.ja.md) | `undine` は既定でカード準備、`chip` は `--activate`・`--status`・`--latest` で v1 HG1 Freeze を有効化・照合 |
+| `hg1-trustful` | undine / chip | 必須 | [trustful の端末操作](../../docs/trustful-hg1.ja.md) | 登録（`chip` は `local/<name>` または GitHub origin）・`--inspect`・`--decision`・`--activate`・`--latest`・`--revoke`。既存 Strict 登録には使えない |
 | `hg1-request` | mock / undine | 必須 | HG1 検査依頼（[Mock](../../docs/phase0-ci.ja.md)・[Undine](../../docs/undine-hg1.ja.md)） | 提出物と外部 pin 必須。既定 dry-run、`--branch` はローカル ref 新規作成のみ。承認・解放なし |
 | `work-receipt` | mock | 必須 | [変更前の全条件測定](../../docs/work-pr.ja.md) | Mock の受領証だけを再生成。既定 dry-run、`--branch` はローカル専用。正規の宣言発行元がない間は隔離試験限定 |
 | `gate-ci` | mock / undine | 任意 | PR テストマージの再測定（[Mock](../../docs/work-pr.ja.md)・[Undine](../../docs/undine-hg1.ja.md)） | Mock の HG1・Work・受領証・Level 1 と Undine の HG1・DAC Work を差分で識別。Work 不合格または局所阻害は 1、不正入力は 2。`--actions-receipt` は固定 runner 専用 |
@@ -41,8 +41,10 @@
 | `distill` | mock | 任意 | `--extract` で有効な測定を抽出 | 読み取りのみ。測定ゼロは `blocked`、終了値 1 |
 | `epoch-init` | mock | 任意 | 既に宣言された次世代の HG1 をプレビュー | 読み取りのみ。状態や履歴を書き換えない。終了値は `review` と同じ |
 | `oracle-l1` | — | 任意 | チップ側 `verify/` の L1 オラクル（`prism.l1-measurement/v1`）を隔離実行 | チップは読取のみ。`blockers: []` は 0、阻害ありは 1、異常は 2。承認権限なし |
-| `oracle-work` | — | 任意 | HG1 凍結済みの `verify/` Work オラクル（`prism.work-measurement/v1`）を実行 | `write_scope` と凍結 `verify/` ハッシュを強制。Pass は 0、Fail は 1、違反・異常は 2 |
-| `oracle-dag` | — | 任意 | 汎用チップ Merkle DAG 評価・Dependency-Frontier（`--scheduler frontier` 既定）または Wave 並列実行・0ms Early Cutoff・Meso Level-1 移譲提案 | 外部 `--receipts-in`/`--receipts-out` および `--pr-merge` CI 検証対応。全通過は 0、Fail は 1、違反は 2 |
+| `oracle-work` | — | 任意 | HG1 凍結済みの `verify/` Work オラクル（`prism.work-measurement/v1`）を実行 | `write_scope`（配下サブディレクトリ対応）と凍結 `verify/` ハッシュを強制。`--artifacts-out` で `$PRISM_ARTIFACTS_DIR` をチップ外へ永続アーカイブ。Pass は 0、Fail は 1、違反・異常は 2 |
+| `oracle-dag` | — | 任意 | 汎用チップ Merkle DAG 評価・Dependency-Frontier（`--scheduler frontier` 既定）または Wave 並列実行・0ms Early Cutoff・任意の `integration_gate`（`I_top`）実行・Meso Level-1 移譲提案 | 外部 `--receipts-in`/`--receipts-out`、`--artifacts-out`（`artifact_manifest.json`）および `--pr-merge` CI 検証対応。全通過は 0、Fail は 1、違反は 2 |
+| `hg2-layer0` | — | 任意 | `oracle-dag` 出力（＋アーカイブ成果物）を `hg2-dossier` 用の Layer-0 署名入力 JSON へ決定論的に変換 | チップ内は読取専用。`--artifacts-dir` 指定時は実ファイルの SHA-256 を独立再計算。`all_can_tapeout: true` で 0、未達で 1 |
+| `hg2-decision` | chip | 必須 | 汎用チップ（`chip/v1`）の Personal HG2 事前検証（`--inspect`）・署名記録（`--decision`）・出荷前検証（`--verify-preship`） | `hg2_manifest.json` のビット一致再構成・HG1 Freeze・成果物ハッシュを検証し Personal 台帳へ不変記録。`can_ship: true` は検証済み Strict YubiKey 署名のみ |
 | `hg2-dossier` | — | 任意 | 3 層 HG2 マニフェスト・`REVIEWER_AUDIT.md`・`HG2_DOSSIER.md` を生成 | 承認状態を持たない純粋投影。上程可能は 0、BLOCK は 1 |
 | `interview` | — | 任意 | Stage 1 仕様ヒアリングを 1 ターン実行（`--init` / `--answer` / `--decision-source human\|ai_recommended\|delegated`）し、`intent_spec.json` 更新と外部 `interview_log.jsonl` 追記を行う | チップ外へ対話ログを保存。6 次元内訳・自己採点警告・残質問を表示。準備完了で 0、継続中で 1 |
 | `interview-check` | — | 任意 | Stage 1 要求仕様書（`prism.intent-spec/v1`）の 6 次元曖昧度を整数採点 | 読み取りのみ。未回答の `open_questions` がある次元は必ずブロック。6 次元表と自己採点警告を表示。曖昧度 `<= 15%` かつ全次元通過で 0、不足時は最優先質問を返して 1 |

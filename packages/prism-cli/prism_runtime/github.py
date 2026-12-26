@@ -68,7 +68,21 @@ def _require_ref(repo, name, revision, response=None):
 
 def require_origin(root, repo, *, mode):
     # Publication is Mock-only. Native and generic chip observation is read-only.
-    if mode in ('undine', 'chip'):
+    if mode == 'chip':
+        if isinstance(repo, str) and repo.startswith('local/'):
+            _require(bool(re.fullmatch(r'local/[a-z0-9][a-z0-9_-]{0,63}', repo)), 'local chip repository')
+            return
+        _require(
+            isinstance(repo, str)
+            and bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,63}', repo))
+            and repo not in (f'{OWNER}/prism', f'{OWNER}/prism-ic',
+                             f'{OWNER}/prism-chip-template', f'{OWNER}/prism-chip-template-public'),
+            'dedicated chip repository',
+        )
+        origin = git(root, 'config', '--get-all', 'remote.origin.url').decode().strip().removesuffix('.git')
+        _require(origin in (f'https://github.com/{repo}', f'git@github.com:{repo}', f'ssh://git@github.com/{repo}'), 'origin')
+        return
+    if mode == 'undine':
         _require(bool(re.fullmatch(re.escape(OWNER) + r'/prism-(?!mock-)[a-z0-9][a-z0-9-]{0,63}', repo))
                  and repo not in (f'{OWNER}/prism', f'{OWNER}/prism-ic',
                                   f'{OWNER}/prism-chip-template', f'{OWNER}/prism-chip-template-public'),

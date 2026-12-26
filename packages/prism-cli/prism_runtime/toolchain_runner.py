@@ -1046,13 +1046,13 @@ def resolve_oracle_toolchain_env(
     env_pdk_root = _effective_pdk_root_for_env(raw_pdk_root, tvars_pre['pdk_subdir'])
     pdk_root = str(env_pdk_root)
 
-    seen_dirs: list[str] = []
+    raw_dirs: list[str] = []
     py_paths: list[str] = []
     lib_dirs: list[str] = []
     for t in chk['tools']:
         bd = t.get('bin_dir')
-        if isinstance(bd, str) and bd and bd not in seen_dirs:
-            seen_dirs.append(bd)
+        if isinstance(bd, str) and bd and bd not in raw_dirs:
+            raw_dirs.append(bd)
         for pp in (t.get('extra_python_paths') or []):
             if pp not in py_paths:
                 py_paths.append(pp)
@@ -1062,11 +1062,20 @@ def resolve_oracle_toolchain_env(
     for o in chk['optional']:
         if o.get('ok'):
             bd = o.get('bin_dir')
-            if isinstance(bd, str) and bd and bd not in seen_dirs:
-                seen_dirs.append(bd)
-    for base_bin in ('/usr/bin', '/bin'):
-        if base_bin not in seen_dirs:
-            seen_dirs.append(base_bin)
+            if isinstance(bd, str) and bd and bd not in raw_dirs:
+                raw_dirs.append(bd)
+    # Order PATH by specificity so custom/user tool directories (e.g. /opt/prism-tools,
+    # ~/.local/bin, venv) always take precedence over generic system directories (/usr/local/bin,
+    # /usr/bin, /bin) regardless of tool declaration order in governance/toolchain.json (F-15).
+    local_sys = {'/usr/local/bin', '/usr/local/sbin'}
+    base_sys = {'/usr/bin', '/bin', '/usr/sbin', '/sbin'}
+    tier_custom = [d for d in raw_dirs if d not in local_sys and d not in base_sys]
+    tier_local = [d for d in raw_dirs if d in local_sys]
+    tier_base = [d for d in raw_dirs if d in base_sys]
+    seen_dirs: list[str] = []
+    for d in (*tier_custom, *tier_local, *tier_base, '/usr/bin', '/bin'):
+        if d not in seen_dirs:
+            seen_dirs.append(d)
 
     extra_env: dict[str, str] = {
         'PRISM_PDK_ROOT': pdk_root,

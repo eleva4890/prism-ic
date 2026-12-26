@@ -1,5 +1,6 @@
 """Isolated chip-agnostic Oracle executor bound strictly to HG1-frozen verify/ trees."""
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from hashlib import sha256
 import os
 from pathlib import Path
 import subprocess
@@ -13,6 +14,7 @@ from prism_core.bayesian_loop import evaluate_loop_regret
 from prism_core.canonical import canonical, commit_sha, digest, hex_digest
 from prism_core.chip_dag import (
     RECEIPT_BUNDLE_SCHEMA,
+    build_integration_receipt,
     build_work_receipt,
     evaluate_chip_dag,
     parallel_work_waves,
@@ -28,6 +30,7 @@ from prism_core.graph_compiler import (
 )
 from prism_core.plan import PLAN_PATH, validate_plan
 from prism_core.work_contract import (
+    evaluate_integration_gate,
     evaluate_work_gate,
     validate_l1_measurement,
     validate_oracle_path,
@@ -42,6 +45,83 @@ from .trial_ledger import append_trial_record, load_trial_ledger
 ORACLE_PREFIX = 'verify/'
 FIXTURES_PREFIX = 'verify/fixtures/'
 GOVERNANCE_PREFIX = 'governance/'
+ARTIFACT_MANIFEST_SCHEMA = 'prism.artifact-manifest/v1'
+_MAX_ARTIFACT_FILES = 64
+_MAX_ARTIFACT_FILE_BYTES = 64 * 1024 * 1024
+_MAX_ARTIFACT_TOTAL_BYTES = 256 * 1024 * 1024
+
+
+def _collect_and_archive_artifacts(
+    artifacts_scratch: Path,
+    dest_dir: Path,
+    measurement: dict,
+    *,
+    owner_label: str,
+) -> dict:
+    """Deterministically hash and archive files emitted into $PRISM_ARTIFACTS_DIR (F-23)."""
+    declared = measurement.get('artifacts') if isinstance(measurement, dict) else {}
+    if not isinstance(declared, dict):
+        declared = {}
+
+    emitted: list[tuple[str, Path]] = []
+    if artifacts_scratch.is_dir():
+        for dirpath, dirnames, filenames in os.walk(artifacts_scratch, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            cur = Path(dirpath)
+            for dname in list(dirnames):
+                if (cur / dname).is_symlink():
+                    raise ValueError(f'symlink forbidden in PRISM_ARTIFACTS_DIR: {dname}')
+            for fname in filenames:
+                fpath = cur / fname
+                if fpath.is_symlink() or not fpath.is_file():
+                    raise ValueError(f'non-regular file forbidden in PRISM_ARTIFACTS_DIR: {fname}')
+                rel = fpath.relative_to(artifacts_scratch).as_posix()
+                if rel.startswith('/') or '..' in Path(rel).parts:
+                    raise ValueError(f'unsafe artifact relative path: {rel}')
+                emitted.append((rel, fpath))
+
+    if len(emitted) > _MAX_ARTIFACT_FILES:
+        raise ValueError(f'too many artifacts emitted by {owner_label} (max {_MAX_ARTIFACT_FILES})')
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    archived_files: dict[str, dict] = {}
+    total_bytes = 0
+    for rel, src in emitted:
+        raw = src.read_bytes()
+        size = len(raw)
+        if size > _MAX_ARTIFACT_FILE_BYTES:
+            raise ValueError(f'artifact {rel} exceeds 64 MiB limit')
+        total_bytes += size
+        if total_bytes > _MAX_ARTIFACT_TOTAL_BYTES:
+            raise ValueError(f'total artifacts for {owner_label} exceed 256 MiB limit')
+        digest_hex = sha256(raw).hexdigest()
+
+        # Cross-verify against any matching key declared in measurement.artifacts
+        stem = Path(rel).stem
+        fname = Path(rel).name
+        for cand_key in (rel, fname, stem):
+            if cand_key in declared and declared[cand_key] != digest_hex:
+                raise ValueError(
+                    f'archived artifact {owner_label}/{rel} sha256 ({digest_hex[:12]}) '
+                    f'disagrees with measurement.artifacts[{cand_key!r}] ({declared[cand_key][:12]})'
+                )
+
+        target = dest_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        archived_files[rel] = {
+            'sha256': digest_hex,
+            'bytes': size,
+            'relpath': f'{owner_label}/{rel}',
+        }
+
+    return {
+        'owner': owner_label,
+        'files': archived_files,
+        'file_count': len(archived_files),
+        'total_bytes': total_bytes,
+    }
 
 
 def _oracle_runtime_files(files):
@@ -84,7 +164,7 @@ def _write_tree(scratch, entries, *, readonly=False):
             os.chmod(target, mode)
 
 
-def _exec_oracle(scratch, oracle_rel, extra_env, *, timeout, toolchain_env=None):
+def _exec_oracle(scratch, oracle_rel, extra_env, *, timeout, toolchain_env=None, artifacts_dir=None):
     oracle_path = scratch / oracle_rel
     cmd = [sys.executable, str(oracle_path)] if oracle_rel.endswith('.py') else ['/bin/bash', str(oracle_path)]
     fake_home = scratch / '.oracle_home'
@@ -97,11 +177,16 @@ def _exec_oracle(scratch, oracle_rel, extra_env, *, timeout, toolchain_env=None)
         ws_spiceinit = scratch / '.spiceinit'
         if not ws_spiceinit.exists():
             ws_spiceinit.write_text(spiceinit, encoding='utf-8')
+    art_env = {}
+    if artifacts_dir is not None:
+        artifacts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        art_env['PRISM_ARTIFACTS_DIR'] = str(artifacts_dir)
     env = {
         'PATH': tc_path or os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'),
         'LC_ALL': 'C',
         'HOME': str(fake_home),
         **tc_env,
+        **art_env,
         **extra_env,
     }
     proc = subprocess.run(
@@ -170,6 +255,7 @@ def run_work_oracle(
     allow_unfrozen_dry_run=False,
     expected_oracle_sha256=None,
     trial_ledger=None,
+    artifacts_out=None,
     timeout=None,
 ):
     """Execute HG1-frozen verify/ oracle against a write_scope-checked Work candidate."""
@@ -216,6 +302,10 @@ def run_work_oracle(
     changed = verify_write_scope(frozen_files, candidate_files, scope)
     eff_timeout = int((plan.get('timeouts') or {}).get('oracle_sec', 120)) if timeout is None else int(timeout)
     tc_env = resolve_oracle_toolchain_env(frozen_files)
+    art_out_path = Path(artifacts_out) if artifacts_out is not None else None
+    if art_out_path is not None:
+        require_external(Path(root), art_out_path)
+    archived_info = None
 
     with TemporaryDirectory(prefix=f'prism-work-{work_id}-', dir='/tmp') as td:
         scratch = Path(td)
@@ -226,6 +316,7 @@ def run_work_oracle(
         base_ws = {k: v for k, v in frozen_files.items() if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))}
         cand_scope = {k: candidate_files[k] for k in scope if k in candidate_files}
         _write_tree(scratch, {**base_ws, **cand_scope}, readonly=True)
+        art_scratch = (scratch / '.prism_artifacts') if art_out_path is not None else None
         measurement = _exec_oracle(
             scratch,
             oracle_cmd,
@@ -237,7 +328,12 @@ def run_work_oracle(
             },
             timeout=eff_timeout,
             toolchain_env=tc_env,
+            artifacts_dir=art_scratch,
         )
+        if art_out_path is not None and art_scratch is not None:
+            archived_info = _collect_and_archive_artifacts(
+                art_scratch, art_out_path / work_id, measurement, owner_label=work_id,
+            )
 
     gate = evaluate_work_gate(plan, budget, measurement)
     if gate['work'] != work_id:
@@ -265,6 +361,8 @@ def run_work_oracle(
     }
     if tc_env is not None:
         out['toolchain_provenance'] = tc_env['provenance']
+    if archived_info is not None:
+        out['archived_artifacts'] = archived_info
     if trial_ledger is not None:
         rec = append_trial_record(
             Path(trial_ledger),
@@ -402,6 +500,7 @@ def _execute_work_in_isolated_scratch(
     overlay_scopes,
     timeout,
     toolchain_env=None,
+    artifacts_out=None,
 ):
     oracle_cmd = plan['atomic_gates'][work_id].get('oracle_cmd')
     if not oracle_cmd:
@@ -410,6 +509,7 @@ def _execute_work_in_isolated_scratch(
     if oracle_cmd not in frozen_files:
         raise ValueError(f'frozen commit missing oracle: {oracle_cmd}')
     eff_tc = toolchain_env if toolchain_env is not None else resolve_oracle_toolchain_env(frozen_files)
+    archived_info = None
 
     with TemporaryDirectory(prefix=f'prism-work-{work_id}-', dir='/tmp') as td:
         scratch = Path(td)
@@ -418,6 +518,7 @@ def _execute_work_in_isolated_scratch(
         base_ws = {k: v for k, v in frozen_files.items() if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))}
         cand_overlay = {k: candidate_files[k] for k in overlay_scopes if k in candidate_files}
         _write_tree(scratch, {**base_ws, **cand_overlay}, readonly=True)
+        art_scratch = (scratch / '.prism_artifacts') if artifacts_out is not None else None
         measurement = _exec_oracle(
             scratch,
             oracle_cmd,
@@ -429,7 +530,12 @@ def _execute_work_in_isolated_scratch(
             },
             timeout=timeout,
             toolchain_env=eff_tc,
+            artifacts_dir=art_scratch,
         )
+        if artifacts_out is not None and art_scratch is not None:
+            archived_info = _collect_and_archive_artifacts(
+                art_scratch, Path(artifacts_out) / work_id, measurement, owner_label=work_id,
+            )
     gate = evaluate_work_gate(plan, budget, measurement)
     if gate['work'] != work_id:
         raise ValueError('oracle returned measurement for a different work_id')
@@ -443,6 +549,63 @@ def _execute_work_in_isolated_scratch(
     res_out = {'work': work_id, 'dut_sha256': dut_sha, 'gate': gate, 'measurement': measurement}
     if eff_tc is not None:
         res_out['toolchain_provenance'] = eff_tc['provenance']
+    if archived_info is not None:
+        res_out['archived_artifacts'] = archived_info
+    return res_out
+
+
+def _execute_integration_in_isolated_scratch(
+    *,
+    node_id,
+    plan,
+    frozen_commit,
+    candidate_commit,
+    frozen_files,
+    candidate_files,
+    union_scope,
+    timeout,
+    toolchain_env=None,
+    artifacts_out=None,
+):
+    ig = plan['integration_gate']
+    oracle_cmd = ig['oracle_cmd']
+    validate_oracle_path(oracle_cmd)
+    if oracle_cmd not in frozen_files:
+        raise ValueError(f'frozen commit missing integration oracle: {oracle_cmd}')
+    eff_tc = toolchain_env if toolchain_env is not None else resolve_oracle_toolchain_env(frozen_files)
+    archived_info = None
+
+    with TemporaryDirectory(prefix=f'prism-integ-{node_id}-', dir='/tmp') as td:
+        scratch = Path(td)
+        _write_tree(scratch, {k: v for k, v in frozen_files.items() if k.startswith(GOVERNANCE_PREFIX)}, readonly=True)
+        _write_tree(scratch, _oracle_runtime_files(frozen_files), readonly=True)
+        base_ws = {k: v for k, v in frozen_files.items() if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))}
+        cand_overlay = {k: candidate_files[k] for k in union_scope if k in candidate_files}
+        _write_tree(scratch, {**base_ws, **cand_overlay}, readonly=True)
+        art_scratch = (scratch / '.prism_artifacts') if artifacts_out is not None else None
+        measurement = _exec_oracle(
+            scratch,
+            oracle_cmd,
+            {
+                'PRISM_STAGE': 'INTEGRATION',
+                'PRISM_NODE_ID': node_id,
+                'PRISM_FROZEN_COMMIT': frozen_commit,
+                'PRISM_CANDIDATE_COMMIT': candidate_commit,
+            },
+            timeout=timeout,
+            toolchain_env=eff_tc,
+            artifacts_dir=art_scratch,
+        )
+        if artifacts_out is not None and art_scratch is not None:
+            archived_info = _collect_and_archive_artifacts(
+                art_scratch, Path(artifacts_out) / node_id, measurement, owner_label=node_id,
+            )
+    gate = evaluate_integration_gate(plan, measurement)
+    res_out = {'node': node_id, 'gate': gate, 'measurement': measurement}
+    if eff_tc is not None:
+        res_out['toolchain_provenance'] = eff_tc['provenance']
+    if archived_info is not None:
+        res_out['archived_artifacts'] = archived_info
     return res_out
 
 
@@ -457,6 +620,7 @@ def run_chip_dag(
     receipts_in=None,
     receipts_out=None,
     trial_ledger=None,
+    artifacts_out=None,
     meso_propose=True,
     max_workers=4,
     timeout=None,
@@ -514,7 +678,12 @@ def run_chip_dag(
     changed_files = verify_write_scope(frozen_files, candidate_files, union_scope)
     contract_digests, design_digests = _contract_and_design_digests(nodes, frozen_files, candidate_files, plan)
 
+    art_out_path = Path(artifacts_out) if artifacts_out is not None else None
+    if art_out_path is not None:
+        require_external(root_path, art_out_path)
+
     active_receipts: dict[str, dict] = {}
+    active_integration_receipts: dict[str, dict] = {}
     if receipts_in is not None:
         in_path = Path(receipts_in)
         require_external(root_path, in_path)
@@ -523,6 +692,7 @@ def run_chip_dag(
             if not isinstance(bundle, dict) or bundle.get('schema') != RECEIPT_BUNDLE_SCHEMA:
                 raise ValueError('unsupported Work receipts bundle schema')
             active_receipts = dict(bundle.get('receipts') or {})
+            active_integration_receipts = dict(bundle.get('integration_receipts') or {})
 
     g1_effective = freeze_verified or allow_unfrozen_dry_run
     initial_dag = evaluate_chip_dag(
@@ -535,6 +705,7 @@ def run_chip_dag(
         skeleton_frozen=g1_effective,
         l1_passed=g1_effective,
         work_receipts=active_receipts,
+        integration_receipts=active_integration_receipts,
     )
     reused_set: set[str] = (
         {w for w in work_ids if initial_dag['nodes'][w]['status'] == 'Valid'} if status_only else set()
@@ -587,6 +758,7 @@ def run_chip_dag(
             candidate_files=candidate_files,
             overlay_scopes=overlay,
             timeout=timeout,
+            artifacts_out=art_out_path,
         )
         if trial_ledger is not None:
             own_changed = [f for f in changed_files if f in set(plan['subagent_tasks'][wid]['write_scope'])]
@@ -856,7 +1028,79 @@ def run_chip_dag(
         skeleton_frozen=g1_effective,
         l1_passed=g1_effective,
         work_receipts=active_receipts,
+        integration_receipts=active_integration_receipts,
     )
+
+    # F-21: Execute optional top-level Integration Gate (e.g. I_top) once all upstream Works & A_budget_check pass.
+    integration_results: dict[str, dict] = {}
+    integration_failures: dict[str, list[str]] = {}
+    if not status_only and isinstance(plan.get('integration_gate'), dict):
+        ig = plan['integration_gate']
+        integ_nodes_list = list((plan.get('dag') or {}).get('integration_nodes') or [])
+        ig_node = str(ig.get('node') or (integ_nodes_list[0] if integ_nodes_list else 'I_top'))
+        ig_state = (final_dag.get('nodes') or {}).get(ig_node)
+        if isinstance(ig_state, dict) and ig_state.get('unlocked') and ig_state.get('status') != 'Valid':
+            ig_res = _execute_integration_in_isolated_scratch(
+                node_id=ig_node,
+                plan=plan,
+                frozen_commit=frozen_commit,
+                candidate_commit=candidate_commit,
+                frozen_files=frozen_files,
+                candidate_files=candidate_files,
+                union_scope=union_scope,
+                timeout=timeout,
+                artifacts_out=art_out_path,
+            )
+            integration_results[ig_node] = ig_res
+            if ig_res['gate']['result'] == 'Pass':
+                active_integration_receipts[ig_node] = build_integration_receipt(
+                    epoch=plan['epoch'],
+                    node_id=ig_node,
+                    oracle_tree_sha256=oracle_sha,
+                    recorded_inputs=dict(ig_state['inputs']),
+                    measurement=ig_res['measurement'],
+                    plan=plan,
+                )
+            else:
+                active_integration_receipts.pop(ig_node, None)
+                integration_failures[ig_node] = list(ig_res['gate']['reasons'])
+            final_dag = evaluate_chip_dag(
+                nodes=nodes,
+                plan=plan,
+                budget_doc=budget,
+                contract_digests=contract_digests,
+                design_digests=design_digests,
+                oracle_tree_sha256=oracle_sha,
+                skeleton_frozen=g1_effective,
+                l1_passed=g1_effective,
+                work_receipts=active_receipts,
+                integration_receipts=active_integration_receipts,
+                integration_failures=integration_failures,
+            )
+
+    artifact_manifest_path: str | None = None
+    artifact_manifest_sha256: str | None = None
+    if art_out_path is not None and not status_only:
+        art_nodes: dict[str, dict] = {}
+        for wid, wres in sorted(work_results.items()):
+            if 'archived_artifacts' in wres:
+                art_nodes[wid] = wres['archived_artifacts']
+        for nid, ires in sorted(integration_results.items()):
+            if 'archived_artifacts' in ires:
+                art_nodes[nid] = ires['archived_artifacts']
+        manifest_doc = {
+            'schema': ARTIFACT_MANIFEST_SCHEMA,
+            'frozen_commit': frozen_commit,
+            'candidate_commit': candidate_commit,
+            'oracle_tree_sha256': oracle_sha,
+            'plan_sha256': plan_sha,
+            'nodes': art_nodes,
+        }
+        art_out_path.mkdir(parents=True, exist_ok=True)
+        m_path = art_out_path / 'artifact_manifest.json'
+        m_path.write_bytes(canonical(manifest_doc) + b'\n')
+        artifact_manifest_path = str(m_path)
+        artifact_manifest_sha256 = digest(manifest_doc)
 
     meso_proposals: list[dict] = []
     if meso_propose and failed_works:
@@ -903,13 +1147,14 @@ def run_chip_dag(
             'epoch': int(plan['epoch']),
             'oracle_tree_sha256': oracle_sha,
             'receipts': active_receipts,
+            **({'integration_receipts': active_integration_receipts} if active_integration_receipts else {}),
         }
         out_path.write_bytes(canonical(bundle_out) + b'\n')
 
     if emitter is not None:
         emitter.finish_dag(final_dag=final_dag, meso_count=len(meso_proposals))
 
-    return {
+    out_report = {
         'frozen_commit': frozen_commit,
         'candidate_commit': candidate_commit,
         'freeze_verified': freeze_verified,
@@ -923,6 +1168,7 @@ def run_chip_dag(
         'quarantined_works': quarantined_works,
         'work_results': work_results,
         'failed_works': {k: v['gate'] for k, v in failed_works.items()},
+        'integration_results': integration_results,
         'meso_proposals': meso_proposals,
         'compiled_graph': {
             'compiled_graph_sha256': compiled_graph['compiled_graph_sha256'],
@@ -933,6 +1179,10 @@ def run_chip_dag(
         'frontier_trace': frontier_trace,
         'dag_status': final_dag,
     }
+    if artifact_manifest_path is not None:
+        out_report['artifact_manifest_path'] = artifact_manifest_path
+        out_report['artifact_manifest_sha256'] = artifact_manifest_sha256
+    return out_report
 
 
 def run_chip_pr_ci(root, base_revision, head_revision, merge_revision, *, max_workers=4, timeout=120, scheduler='frontier'):

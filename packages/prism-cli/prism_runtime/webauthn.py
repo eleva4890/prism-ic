@@ -27,6 +27,14 @@ def verify_hg2(owner, brief, request, answer, assertion):
     return True
 
 
+def verify_chip_hg2(owner, challenge_bytes, assertion):
+    """Verify a Strict YubiKey WebAuthn assertion for a chip/v1 HG2 decision challenge (F-24)."""
+    if not isinstance(challenge_bytes, (bytes, bytearray)) or len(challenge_bytes) != 32:
+        raise ValueError('expected 32-byte chip HG2 challenge')
+    _verify_assertion(owner, assertion, bytes(challenge_bytes))
+    return True
+
+
 def _verify_assertion(owner, assertion, challenge):
     fields(assertion, {'id', 'rawId', 'type', 'response'}, 'WebAuthn assertion')
     fields(assertion['response'], {'clientDataJSON', 'authenticatorData', 'signature', 'userHandle'},

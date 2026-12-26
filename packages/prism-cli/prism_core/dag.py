@@ -52,8 +52,10 @@ def compile_dag(doc):
             scope = spec['write_scope']
             if (not isinstance(scope, list) or not scope
                     or any(not isinstance(p, str) or not re.fullmatch(
-                        rf'workspace/cells/{key}/[A-Za-z0-9_][A-Za-z0-9_.-]*', p) for p in scope)
-                    or len(set(scope)) != len(scope)):
+                        rf'workspace/cells/{key}/[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*',
+                        p) for p in scope)
+                    or len(set(scope)) != len(scope)
+                    or any(p2.startswith(p1 + '/') for p1 in scope for p2 in scope)):
                 raise ValueError(f'unsupported write_scope: {key}')
         if key in nodes:
             raise ValueError(f'duplicate node: {key}')

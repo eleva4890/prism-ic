@@ -7,8 +7,9 @@ import sys
 
 from prism_core.attestation import REJECT_TAGS
 from prism_core.canonical import hex_digest
-from . import confirmation, personal, release
+from . import approval, confirmation, personal, release
 from .documents import load_json, safe_path
+from .git_snapshot import Source
 from .github import require_origin
 
 
@@ -82,20 +83,52 @@ def _sign(root, owner, challenge):
 def run(args):
     _operator()
     root = args.root.resolve(strict=True)
+    mode = getattr(args, 'mode', 'undine')
     release.verify_local(root, args.engine_root, args.engine_sha, args.ci_sha)
     if args.register:
         if not args.repo or not args.approver:
             raise ValueError('registration requires --repo and --approver')
-        require_origin(root, args.repo, mode='undine')
+        require_origin(root, args.repo, mode=mode)
         if personal.directory(root, args.repo_id).exists():
             raise ValueError('existing Personal registration, cannot switch approval mode')
         if not getattr(args, 'confirm_register', False):
             _prompt(dict(action='Register', repository=args.repo, repository_id=args.repo_id,
                          approver=args.approver))
-        return personal.register_owner(root, dict(schema=personal.TRUSTFUL, repo=args.repo, repo_id=args.repo_id,
-                                                   approver=args.approver))
+        return personal.register_owner(
+            root,
+            dict(schema=personal.TRUSTFUL, repo=args.repo, repo_id=args.repo_id, approver=args.approver),
+            mode=mode,
+        )
     if any(x is not None for x in (args.repo, args.approver)):
         raise ValueError('registration-only arguments')
+
+    if getattr(args, 'inspect', False):
+        if mode != 'chip':
+            raise ValueError('--inspect is only supported with --mode chip')
+        l1_rep = getattr(args, 'l1_report', None)
+        rp_path = getattr(args, 'ralplan', None)
+        hm_path = getattr(args, 'hg1_manifest', None)
+        if l1_rep is None or rp_path is None or hm_path is None:
+            raise ValueError('chip HG1 --inspect requires --l1-report, --ralplan, and --hg1-manifest')
+        return confirmation.inspect_v1_subject(
+            root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha, l1_rep,
+            ralplan_path=rp_path, hg1_manifest_path=hm_path,
+            intent_path=getattr(args, 'intent', None),
+            skip_interview=bool(getattr(args, 'skip_interview', False)),
+            method=personal.TRUSTFUL,
+        )
+
+    if getattr(args, 'activate', False):
+        if mode != 'chip':
+            raise ValueError('--activate on hg1-trustful is only supported with --mode chip (use hg1-decision for undine)')
+        target = getattr(args, 'commit', None) or Source.current(root).head
+        return approval.activate_v1_freeze(root, args.repo_id, target)
+
+    if getattr(args, 'latest', False):
+        return approval.decide(
+            root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha,
+            latest=True, mode=mode,
+        )
 
     def sign(owner, challenge):
         return _sign(root, owner, challenge)
@@ -112,9 +145,10 @@ def run(args):
             prompt_fn = revoke_prompt
         else:
             prompt_fn = _prompt
-        return confirmation.revoke(root, args.repo_id, method=personal.TRUSTFUL, prompt=prompt_fn, authenticate=sign)
+        return confirmation.revoke(root, args.repo_id, method=personal.TRUSTFUL, prompt=prompt_fn, authenticate=sign,
+                                   mode=mode)
 
-    if getattr(args, 'mode', 'undine') == 'chip' and getattr(args, 'decision', None) is not None:
+    if mode == 'chip' and getattr(args, 'decision', None) is not None:
         l1_rep = getattr(args, 'l1_report', None)
         rp_path = getattr(args, 'ralplan', None)
         hm_path = getattr(args, 'hg1_manifest', None)

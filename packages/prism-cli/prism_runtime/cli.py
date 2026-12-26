@@ -77,6 +77,7 @@ def _oracle_work(args):
         args.root, args.frozen, cand, args.work,
         repo_id=args.repo_id, allow_unfrozen_dry_run=args.dry_run_unfrozen,
         expected_oracle_sha256=args.oracle_sha256, trial_ledger=args.trial_ledger,
+        artifacts_out=args.artifacts_out,
         timeout=args.timeout,
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
@@ -116,6 +117,7 @@ def _oracle_dag(args):
         receipts_in=args.receipts_in,
         receipts_out=args.receipts_out,
         trial_ledger=args.trial_ledger,
+        artifacts_out=args.artifacts_out,
         meso_propose=not args.no_meso,
         max_workers=args.workers,
         timeout=args.timeout,
@@ -133,7 +135,11 @@ def _oracle_dag(args):
     if args.status_only:
         return 0
     b_verdict = (report['dag_status']['nodes'].get('A_budget_check') or {}).get('verdict')
-    return 0 if (not report['failed_works'] and b_verdict != 'Fail') else 1
+    integ_failed = any(
+        (res.get('gate') or {}).get('result') != 'Pass'
+        for res in (report.get('integration_results') or {}).values()
+    )
+    return 0 if (not report['failed_works'] and b_verdict != 'Fail' and not integ_failed) else 1
 
 
 def _interview_check(args):
@@ -615,6 +621,63 @@ def _schema_cmd(args):
     return 0 if res['valid'] else 1
 
 
+def _hg2_layer0(args):
+    from .hg2_chip import build_layer0_from_dag
+    report = build_layer0_from_dag(
+        args.root,
+        args.dag_report,
+        args.hg1_manifest,
+        revision=args.revision,
+        candidate_id=args.candidate_id,
+        ci_run_id=args.ci_run_id,
+        artifacts_dir=args.artifacts_dir,
+        trial_ledger=args.trial_ledger,
+        spent_usd_cents=args.spent_usd_cents,
+        spent_cpu_minutes=args.spent_cpu_minutes,
+        output_path=args.output,
+    )
+    if args.json:
+        print(canonical(report).decode('utf-8'))
+    else:
+        print(
+            f'HG2 LAYER0 · {report["layer0"]["candidate_id"]} · '
+            f'all_can_tapeout={report["all_can_tapeout"]} · sha256={report["layer0_sha256"][:12]}'
+        )
+    return 0 if report['all_can_tapeout'] else 1
+
+
+def _hg2_decision(args):
+    from . import hg2_chip
+    if args.inspect:
+        return hg2_chip.inspect_hg2(
+            args.root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha,
+            layer0_path=args.layer0, audit_path=args.audit,
+            models_path=args.models, hg2_manifest_path=args.hg2_manifest,
+            hg1_commit=args.hg1_commit, artifacts_dir=args.artifacts_dir,
+        )
+    if args.verify_preship:
+        return hg2_chip.verify_preship(
+            args.root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha,
+            layer0_path=args.layer0, audit_path=args.audit,
+            models_path=args.models, hg2_manifest_path=args.hg2_manifest,
+            hg1_commit=args.hg1_commit, artifacts_dir=args.artifacts_dir,
+        )
+    if not args.confirm_subject:
+        raise ValueError('--decision requires --confirm-subject <subject_sha256>')
+    return hg2_chip.record(
+        args.root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha,
+        layer0_path=args.layer0, audit_path=args.audit,
+        models_path=args.models, hg2_manifest_path=args.hg2_manifest,
+        human_decision=args.decision, confirm_subject=args.confirm_subject,
+        accepted_waivers=tuple(args.accept_waiver or ()),
+        override_reviewer_block=bool(args.override_reviewer_block),
+        override_reason=args.override_reason or '',
+        pivot_counterexample=bool(args.pivot_counterexample),
+        hg1_commit=args.hg1_commit, artifacts_dir=args.artifacts_dir,
+        webauthn_assertion_path=args.webauthn_assertion,
+    )
+
+
 def _hg2_dossier(args):
     from prism_core.canonical import digest
     from prism_core.hg2_dossier import build_manifest
@@ -794,7 +857,7 @@ def _decision(args):
     from .approval import decide
     return decide(args.root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha,
                   activate=args.activate, status=args.status,
-                  export_response=args.export_response, latest=args.latest)
+                  export_response=args.export_response, latest=args.latest, mode=args.mode)
 
 
 def _hg1_request(args):
@@ -1059,12 +1122,19 @@ def main(argv=None):
                                    help='trustful mode: register or sign with a local key (interactive TTY or chat flags)')
     signing = trustful.add_mutually_exclusive_group(required=True)
     signing.add_argument('--register', action='store_true', help='new repository only, cannot replace Strict')
+    signing.add_argument('--inspect', action='store_true',
+                         help='chip mode: read-only inspection of HG1 subject_sha256 and approval card')
     signing.add_argument('--checkpoint-run', type=Path, help='completed foreground Pi run to confirm')
     signing.add_argument('--decision', choices=('Approve', 'Reject'),
                          help='chat-delegated trustful decision (requires --confirm-subject)')
+    signing.add_argument('--activate', action='store_true',
+                         help='chip mode: activate an approved v1 HG1 Freeze into the Personal ledger')
+    signing.add_argument('--latest', action='store_true',
+                         help='verify Personal ledger history and show the latest HG1 ruling')
     signing.add_argument('--revoke', action='store_true', help='confirm revocation of the latest approval')
     for option in ('repo', 'approver'):
         trustful.add_argument('--'+option, help='required only with --register')
+    trustful.add_argument('--commit', help='chip mode --activate: target frozen Git commit SHA (default: HEAD)')
     trustful.add_argument('--confirm-register', action='store_true',
                           help='non-interactive confirmation for --register in trustful mode')
     trustful.add_argument('--confirm-subject',
@@ -1125,7 +1195,7 @@ def main(argv=None):
         command.add_argument('--root', type=Path, required=True)
         command.add_argument('--ci-sha', required=True)
         command.add_argument('--mode', choices=['mock', 'undine'] if command in (hg1, observe)
-                             else (['undine', 'chip'] if command is trustful else ['undine']), required=True)
+                             else (['undine', 'chip'] if command in (trustful, decision) else ['undine']), required=True)
         command.add_argument('--engine-root', type=Path, required=command is not hg1)
         command.add_argument('--engine-sha', required=command is not hg1)
         command.add_argument('--json', action='store_true', required=True)
@@ -1219,6 +1289,8 @@ def main(argv=None):
                         help='diagnostic-only local run without HG1 Freeze (sets work_released=false)')
     o_work.add_argument('--oracle-sha256', help='expected HG1-frozen verify/ tree SHA-256')
     o_work.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path outside chip repo')
+    o_work.add_argument('--artifacts-out', type=Path,
+                        help='external directory outside chip repo to archive $PRISM_ARTIFACTS_DIR files with SHA-256 verification')
     o_work.add_argument('--timeout', type=int, default=None, help='override oracle timeout in seconds (defaults to plan.json timeouts.oracle_sec or 120)')
     o_work.add_argument('--json', action='store_true')
     o_work.set_defaults(handler=_oracle_work)
@@ -1237,6 +1309,8 @@ def main(argv=None):
     o_dag.add_argument('--receipts-in', type=Path, help='external Work receipts JSON for Merkle Early Cutoff')
     o_dag.add_argument('--receipts-out', type=Path, help='external output path for updated Work receipts JSON')
     o_dag.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path outside chip repo')
+    o_dag.add_argument('--artifacts-out', type=Path,
+                       help='external directory outside chip repo to archive $PRISM_ARTIFACTS_DIR files and artifact_manifest.json')
     o_dag.add_argument('--no-meso', action='store_true', help='disable automatic Meso Level-1 transfer proposals')
     o_dag.add_argument('--scheduler', choices=('frontier', 'wave'), default='frontier',
                        help='Work scheduling engine: dynamic dependency-frontier (default) or synchronous wave')
@@ -1246,6 +1320,56 @@ def main(argv=None):
                        help='external JSON path updated atomically on each DAG/Work transition for live dashboard')
     o_dag.add_argument('--json', action='store_true')
     o_dag.set_defaults(handler=_oracle_dag)
+    h2_l0 = commands.add_parser(
+        'hg2-layer0',
+        help='deterministically convert verified oracle-dag output (+ archived artifacts) into HG2 Layer-0 signoff JSON',
+    )
+    h2_l0.add_argument('--root', type=Path, default=Path.cwd())
+    h2_l0.add_argument('--dag-report', type=Path, required=True, help='external JSON output from prism oracle-dag --json')
+    h2_l0.add_argument('--hg1-manifest', type=Path, required=True, help='external hg1_manifest.json from HG1 freeze')
+    h2_l0.add_argument('--revision', help='HG1-frozen Git commit SHA (defaults to dag-report frozen_commit)')
+    h2_l0.add_argument('--candidate-id', help='candidate identifier (defaults to cand-<commit[:12]>)')
+    h2_l0.add_argument('--ci-run-id', help='CI run identifier (defaults to oracle-dag-<commit[:12]>)')
+    h2_l0.add_argument('--artifacts-dir', type=Path, help='optional external --artifacts-out dir to re-hash and bind')
+    h2_l0.add_argument('--trial-ledger', type=Path, help='optional external JSONL Trial Ledger for attempt count')
+    h2_l0.add_argument('--spent-usd-cents', type=int, default=0)
+    h2_l0.add_argument('--spent-cpu-minutes', type=int, default=0)
+    h2_l0.add_argument('--output', type=Path, help='optional external output path for Layer-0 JSON')
+    h2_l0.add_argument('--json', action='store_true')
+    h2_l0.set_defaults(handler=_hg2_layer0)
+    h2_dec = commands.add_parser(
+        'hg2-decision',
+        allow_abbrev=False,
+        help='chip/v1 Personal HG2 preflight (--inspect), signing ceremony (--decision), and pre-ship check (--verify-preship)',
+    )
+    h2_dec.set_defaults(handler=_json_command, operation=_hg2_decision)
+    h2_act = h2_dec.add_mutually_exclusive_group(required=True)
+    h2_act.add_argument('--inspect', action='store_true', help='read-only preflight, manifest rebuild, and subject_sha256')
+    h2_act.add_argument(
+        '--decision',
+        choices=('APPROVE_TAPEOUT', 'REJECT_TO_ITERATE', 'SCRAP_AND_REBUILD', 'ECO_ROLLBACK_TO_HG1', 'ABORT_PROJECT'),
+        help='sign and record a sovereign Layer-2 HG2 decision into the Personal ledger',
+    )
+    h2_act.add_argument('--verify-preship', action='store_true', help='post-signing pre-ship verification')
+    h2_dec.add_argument('--mode', choices=['chip'], required=True)
+    h2_dec.add_argument('--root', type=Path, required=True)
+    h2_dec.add_argument('--repo-id', type=int, required=True)
+    h2_dec.add_argument('--engine-root', type=Path, required=True)
+    h2_dec.add_argument('--engine-sha', required=True)
+    h2_dec.add_argument('--ci-sha', required=True)
+    h2_dec.add_argument('--layer0', type=Path, required=True, help='external Layer-0 signoff JSON')
+    h2_dec.add_argument('--audit', type=Path, required=True, help='external Layer-1 Reviewer audit JSON')
+    h2_dec.add_argument('--models', type=Path, required=True, help='external prism.json or models JSON')
+    h2_dec.add_argument('--hg2-manifest', type=Path, required=True, help='external hg2_manifest.json from hg2-dossier')
+    h2_dec.add_argument('--hg1-commit', help='optional HG1-frozen Git commit SHA (defaults to active freeze)')
+    h2_dec.add_argument('--artifacts-dir', type=Path, help='optional external --artifacts-out dir to re-hash on disk')
+    h2_dec.add_argument('--confirm-subject', help='expected HG2 subject_sha256 (required with --decision)')
+    h2_dec.add_argument('--accept-waiver', action='append', help='waiver ID explicitly accepted by human (repeatable)')
+    h2_dec.add_argument('--override-reviewer-block', action='store_true', help='override Layer-1 Reviewer P0 block when Layer-0 passed')
+    h2_dec.add_argument('--override-reason', help='explicit human rationale required with --override-reviewer-block')
+    h2_dec.add_argument('--pivot-counterexample', action='store_true', help='declare counterexample for ECO_ROLLBACK_TO_HG1')
+    h2_dec.add_argument('--webauthn-assertion', type=Path, help='external Strict YubiKey WebAuthn assertion JSON')
+    h2_dec.add_argument('--json', action='store_true', required=True)
     h2_doc = commands.add_parser('hg2-dossier', help='build 3-layer HG2 manifest, Reviewer Audit, and Dossier')
     h2_doc.add_argument('--layer0', type=Path, required=True, help='Layer-0 CI signoff JSON')
     h2_doc.add_argument('--audit', type=Path, required=True, help='Layer-1 Reviewer audit JSON')

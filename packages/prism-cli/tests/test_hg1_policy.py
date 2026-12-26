@@ -72,7 +72,7 @@ class HG1PolicyTests(unittest.TestCase):
         self.assertCountEqual(commands, """
             dashboard init sync doctor launch dag-status gate-check work-receipt gate-ci hg1-request
             ci-verify hg1-intake hg1-decision hg1-trustful undine-work tt-stage tt-origin tt-inspect tt-rebuild budget-audit eco prepare try-design select-winner
-            work-pr review distill epoch-init oracle-l1 oracle-work oracle-dag hg2-dossier
+            work-pr review distill epoch-init oracle-l1 oracle-work oracle-dag hg2-layer0 hg2-decision hg2-dossier
             interview interview-check ralplan-evidence ralplan-check hg1-dossier compile-graph pre-hg1-diff spice-check schema toolchain""".split())
 
     def test_aliases_and_dynamic_outputs_are_counted(self):
@@ -97,9 +97,9 @@ class HG1PolicyTests(unittest.TestCase):
             'personal.append': ['confirmation.confirm', 'confirmation.confirm_direct',
                                 'confirmation._confirm_v1_impl', 'confirmation.revoke'],
             'personal.store': ['approval.enroll', 'approval.decide_locked', 'approval.decide_locked',
-                               'approval.activate_v1_freeze', 'undine_work.run'],
+                               'approval.activate_v1_freeze', 'undine_work.run', 'hg2_chip.record'],
             'hg1.replay': ['personal.history'],
-            'hg1.authority': ['approval.active_freeze', 'approval.verify_oracle_freeze',
+            'hg1.authority': ['approval.active_freeze', 'approval.verify_oracle_freeze_locked',
                               'approval.activate_v1_freeze', 'approval.activate_v1_freeze',
                               'approval.decide_locked', 'approval.decide_locked'],
             'approval.active_freeze': ['undine_work.active'],
@@ -123,7 +123,8 @@ class HG1PolicyTests(unittest.TestCase):
             'work_released': ['approval.decide_locked', 'approval.activate_v1_freeze',
                               'undine_work.run', 'oracle_runner.run_work_oracle', 'oracle_runner.run_chip_dag'],
             'g1_frozen': ['approval.decide_locked', 'approval.activate_v1_freeze'],
-            'can_tapeout': ['hg2.assess'],
+            'can_tapeout': ['hg2.assess', 'hg2_dossier.build_chip_layer0_signoff',
+                            'hg2_dossier.build_chip_layer0_signoff'],
             'hg2.assess': ['hg2_review._review'],
             'dac_gates.pull': ['hg2.assess'],
             'gates.pull': ['dac_gates.pull', 'bank_gates.project'],
@@ -135,7 +136,8 @@ class HG1PolicyTests(unittest.TestCase):
             'decision.ci_fresh': ['hg2.assess'],
             'decision.tapeout': ['hg2.assess'],
             'decision.effect': ['hg2_review.ceremony', 'hg2_review.next_epoch', 'hg2_dossier.evaluate_human_decision'],
-            'effect': ['decision.release', 'hg2_review.ceremony', 'hg2_dossier.evaluate_human_decision'],
+            'effect': ['decision.release', 'hg2_review.ceremony', 'hg2_dossier.evaluate_human_decision',
+                       'hg2_chip.record', 'hg2_chip.record', 'hg2_chip.verify_preship'],
             'decision.file_digests': ['hg2_review.preflight'],
             'hg2_review.ceremony': ['hg2_link.record'],
             'hg2_review.preflight': ['hg2_link.preflight'],
@@ -143,10 +145,11 @@ class HG1PolicyTests(unittest.TestCase):
             'hg2_review._save': [],
             '_save': ['hg2_review.ceremony'],
             'webauthn.verify_hg2': ['hg2_review.ceremony', 'hg2_review.preflight', 'hg2_review.next_epoch'],
+            'webauthn.verify_chip_hg2': ['hg2_chip._hg2_records', 'hg2_chip.record'],
             'hg2_review.next_epoch': [],
-            '_verify_assertion': ['webauthn.verify', 'webauthn.verify_hg2'],
+            '_verify_assertion': ['webauthn.verify', 'webauthn.verify_hg2', 'webauthn.verify_chip_hg2'],
             'webauthn._verify_assertion': [],
-            'can_ship': ['hg2_review.preflight'],
+            'can_ship': ['hg2_review.preflight', 'hg2_chip.verify_preship'],
         }
         actual: Counter = Counter()
         paths = list((PACKAGE/'prism_runtime').rglob('*.py')) + list((PACKAGE/'prism_core').rglob('*.py'))

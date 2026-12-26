@@ -84,31 +84,36 @@ def active_freeze(folder, owner, revision, ci, merged, request, head):
     return anchor
 
 
-def verify_oracle_freeze(root, repo_id, merged, work_id):
+def verify_oracle_freeze_locked(folder, owner, merged, work_id=None):
+    """Verify an already-activated Personal HG1 Freeze while caller holds `personal.locked`."""
+    _live(owner)
+    last, _, phase = personal.history(folder, owner)
+    if not last or not last['checkpoint'] or last['response']['signed']['decision'] != 'Approve':
+        raise ValueError('no active Personal HG1 approval')
+    vote = last['response']['signed']
+    if vote['subject']['ci'].get('gate') == 'prism.v1-hg1/v1':
+        hg1_part = vote['subject'].get('hg1') or {}
+        hex_digest(hg1_part.get('ralplan_sha256'), 'v1 HG1 ralplan_sha256')
+        hex_digest(hg1_part.get('hg1_manifest_sha256'), 'v1 HG1 hg1_manifest_sha256')
+    anchor = _anchor(owner['repo_id'], last, merged)
+    stored = read_file(safe_path(folder, f"freeze-{vote['sequence']:08d}.json"))
+    hg1.authority(phase, owner, last, anchor, stored=stored, merged=merged, activate=False)
+    if work_id is not None and work_id not in anchor['work']:
+        raise ValueError(f'work {work_id} is not unlocked by the active HG1 Freeze')
+    return anchor
+
+
+def verify_oracle_freeze(root, repo_id, merged, work_id=None):
     """Verify an already-activated Personal HG1 Freeze (Strict YubiKey or trustful) for Work execution."""
-    with personal.locked(root, repo_id) as (folder, owner):
-        _live(owner)
-        last, _, phase = personal.history(folder, owner)
-        if not last or not last['checkpoint'] or last['response']['signed']['decision'] != 'Approve':
-            raise ValueError('no active Personal HG1 approval')
-        vote = last['response']['signed']
-        if vote['subject']['ci'].get('gate') == 'prism.v1-hg1/v1':
-            hg1_part = vote['subject'].get('hg1') or {}
-            hex_digest(hg1_part.get('ralplan_sha256'), 'v1 HG1 ralplan_sha256')
-            hex_digest(hg1_part.get('hg1_manifest_sha256'), 'v1 HG1 hg1_manifest_sha256')
-        anchor = _anchor(owner['repo_id'], last, merged)
-        stored = read_file(safe_path(folder, f"freeze-{vote['sequence']:08d}.json"))
-        hg1.authority(phase, owner, last, anchor, stored=stored, merged=merged, activate=False)
-        if work_id not in anchor['work']:
-            raise ValueError(f'work {work_id} is not unlocked by the active HG1 Freeze')
-        return anchor
+    with personal.locked(root, repo_id, mode='chip') as (folder, owner):
+        return verify_oracle_freeze_locked(folder, owner, merged, work_id=work_id)
 
 
 def activate_v1_freeze(root, repo_id, merged):
     """Activate a v1 Personal HG1 Freeze after a verified Approve ballot bound to ralplan + hg1_manifest."""
     root = root.resolve(strict=True)
     target = commit_sha(merged)
-    with personal.locked(root, repo_id) as (folder, owner):
+    with personal.locked(root, repo_id, mode='chip') as (folder, owner):
         _live(owner)
         last, _, phase = personal.history(folder, owner)
         if not last or not last['checkpoint'] or last['response']['signed']['decision'] != 'Approve':
@@ -132,11 +137,26 @@ def activate_v1_freeze(root, repo_id, merged):
 
 
 def decide(root, repo_id, engine, revision, ci, *, activate=False, status=False,
-           export_response=None, latest=False):
+           export_response=None, latest=False, mode='undine'):
     if (export_response is not None) + activate + status + latest > 1:
         raise ValueError('choose one Personal action')
     root = root.resolve(strict=True)
-    with personal.locked(root, repo_id) as (folder, owner):
+    if mode == 'chip':
+        if activate:
+            release.verify_local(root, engine, revision, ci)
+            current = Source.current(root).head
+            return activate_v1_freeze(root, repo_id, current)
+        if status:
+            release.verify_local(root, engine, revision, ci)
+            current = Source.current(root).head
+            anchor = verify_oracle_freeze(root, repo_id, current, work_id=None)
+            with personal.locked(root, repo_id, mode='chip') as (_, owner):
+                amode = hg1.MODES.get(owner['schema'], 'legacy')
+            return {'status': 'frozen', 'approval_mode': amode, 'anchor': anchor,
+                    'freeze_verified': True, 'can_tapeout': False}
+        if not (latest or export_response is not None):
+            raise ValueError('chip mode hg1-decision supports --activate, --status, --latest, or --export-response')
+    with personal.locked(root, repo_id, mode=mode) as (folder, owner):
         if not (latest or export_response is not None):
             _live(owner)
         return decide_locked(folder, owner, root, repo_id, engine, revision, ci, activate=activate,

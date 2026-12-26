@@ -84,6 +84,8 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
             wrap_sec = _int_range(rp['wrap_up_sec'], 'ralplan.wrap_up_sec', 15, 600)
             if wrap_sec >= step_sec:
                 raise ValueError('ralplan.wrap_up_sec must be less than ralplan.step_sec')
+    if isinstance(plan, dict) and 'integration_gate' in plan:
+        allowed_top.add('integration_gate')
     fields(plan, allowed_top, 'development plan')
     if plan['schema'] != SCHEMA or type(plan['epoch']) is not int or plan['epoch'] != epoch:
         raise ValueError('unsupported development plan schema or epoch')
@@ -159,5 +161,26 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
             text(task[role_key], f'subagent_tasks.{work_id}.{role_key}')
         if type(task['max_attempts']) is not int or not 1 <= task['max_attempts'] <= 8:
             raise ValueError(f'invalid max_attempts for {work_id}')
+
+    if 'integration_gate' in plan:
+        ig = plan['integration_gate']
+        if not isinstance(ig, dict):
+            raise ValueError('integration_gate must be an object')
+        allowed_ig = {'oracle_cmd', 'recipe', 'corners', 'required_checks'}
+        for opt in ('node', 'testbench'):
+            if opt in ig:
+                allowed_ig.add(opt)
+        fields(ig, allowed_ig, 'integration_gate')
+        validate_oracle_path(ig['oracle_cmd'])
+        text(ig['recipe'], 'integration_gate.recipe')
+        if 'testbench' in ig:
+            text(ig['testbench'], 'integration_gate.testbench')
+        _unique_strings(ig['corners'], 'integration_gate.corners')
+        _unique_strings(ig['required_checks'], 'integration_gate.required_checks')
+        if not integrations:
+            raise ValueError('integration_gate requires at least one Integration node in DAG')
+        if 'node' in ig:
+            if ig['node'] not in integrations:
+                raise ValueError(f'integration_gate.node {ig["node"]!r} not in DAG integration_nodes')
 
     return digest(plan)
