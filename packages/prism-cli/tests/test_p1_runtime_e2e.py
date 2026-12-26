@@ -195,6 +195,9 @@ class P1RuntimeE2ETests(unittest.TestCase):
             self.assertEqual(rep_stale['reused_works'], [])
             self.assertEqual(rep_stale['work_results']['W_digital']['gate']['result'], 'Pass')
             self.assertTrue(rep_stale['work_results']['W_digital']['archived_artifacts']['files'])
+            self.assertFalse(rep_stale['integration_results']['I_top'].get('reused'))
+            self.assertEqual(rep_stale['integration_results']['I_top']['gate']['result'], 'Pass')
+            self.assertTrue(rep_stale['integration_results']['I_top']['archived_artifacts']['files'])
 
             # Tampered receipt body (receipt digest no longer matches) fails
             # closed instead of silently reusing or fabricating evidence.

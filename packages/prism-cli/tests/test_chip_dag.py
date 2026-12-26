@@ -8,7 +8,13 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from prism_core.canonical import canonical
-from prism_core.chip_dag import parallel_work_waves, propose_chip_meso_transfer
+from prism_core.chip_dag import (
+    build_integration_receipt,
+    build_work_receipt,
+    evaluate_chip_dag,
+    parallel_work_waves,
+    propose_chip_meso_transfer,
+)
 from prism_core.dag import compile_dag
 from prism_runtime.cli import main
 from prism_runtime.documents import parse_dag
@@ -428,6 +434,309 @@ class GenericChipDagAndMesoTests(unittest.TestCase):
             merge_evil = _git(chip, 'rev-parse', 'HEAD')
             with self.assertRaisesRegex(ValueError, 'cannot mix governance/verify edits'):
                 run_chip_pr_ci(chip, base_sha, head_evil, merge_evil)
+
+    def test_integration_receipt_binds_physical_work_design_and_blocks_published_ports_cutoff(self):
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            chip = base / 'chip'
+            _build_multi_work_chip(chip)
+            # Attach a top Integration gate whose final GDS hashes W_analog's physical design.
+            (chip / 'verify/run_integration.py').write_text(
+                'import hashlib, json, os\n'
+                'from pathlib import Path\n'
+                'raw = Path("workspace/cells/W_analog/design.json").read_bytes()\n'
+                'gds = b"GDS-" + raw\n'
+                'pex = b"PEX-" + raw\n'
+                'art_dir = os.environ.get("PRISM_ARTIFACTS_DIR")\n'
+                'if art_dir:\n'
+                '    (Path(art_dir) / "final_gds.gds").write_bytes(gds)\n'
+                '    (Path(art_dir) / "extracted_netlist.spice").write_bytes(pex)\n'
+                'print(json.dumps({\n'
+                '    "schema": "prism.integration-measurement/v1",\n'
+                '    "node": "I_top",\n'
+                '    "recipe": "generic-top/v1",\n'
+                '    "corners": ["tt"],\n'
+                '    "checks": {"top_drc": "Pass", "top_lvs": "Pass"},\n'
+                '    "metrics": {"top_area_um2": 47000},\n'
+                '    "artifacts": {\n'
+                '        "final_gds": hashlib.sha256(gds).hexdigest(),\n'
+                '        "extracted_netlist": hashlib.sha256(pex).hexdigest(),\n'
+                '    },\n'
+                '}))\n',
+                encoding='utf-8',
+            )
+            plan_doc = json.loads((chip / 'governance/plan.json').read_text(encoding='utf-8'))
+            plan_doc['integration_gate'] = {
+                'node': 'I_top',
+                'oracle_cmd': 'verify/run_integration.py',
+                'recipe': 'generic-top/v1',
+                'corners': ['tt'],
+                'required_checks': ['top_drc', 'top_lvs'],
+            }
+            (chip / 'governance/plan.json').write_bytes(canonical(plan_doc))
+            frozen = _commit(chip, 'add-integration-gate')
+
+            rec_file = base / 'receipts.json'
+            art_dir = base / 'arts'
+            r1 = run_chip_dag(
+                chip, frozen, frozen, allow_unfrozen_dry_run=True,
+                receipts_out=rec_file, artifacts_out=art_dir, max_workers=3,
+            )
+            self.assertFalse(r1['integration_results']['I_top'].get('reused'))
+            gds_a = r1['integration_results']['I_top']['measurement']['artifacts']['final_gds']
+
+            # Identical commit reuses both all Works and I_top.
+            r_same = run_chip_dag(
+                chip, frozen, frozen, allow_unfrozen_dry_run=True,
+                receipts_in=rec_file, receipts_out=base / 'receipts_same.json',
+            )
+            self.assertEqual(r_same['executed_works'], [])
+            self.assertTrue(r_same['integration_results']['I_top'].get('reused'))
+            self.assertEqual(r_same['integration_results']['I_top']['measurement']['artifacts']['final_gds'], gds_a)
+
+            # Modify W_analog internally while keeping published_ports.analog_out identical.
+            # W_top_analog (sibling Work) still uses early cutoff, but I_top (physical Integration)
+            # MUST re-execute even though I_top only depends on W_analog transitively!
+            (chip / 'workspace/cells/W_analog/design.json').write_text(
+                json.dumps({'area_um2': 17500, 'idd_ua': 19, 'published_ports': {'analog_out': {'vref_mv': 1200}}}),
+                encoding='utf-8',
+            )
+            cand_b = _commit(chip, 'analog-internal-unchanged-ports')
+            r_b = run_chip_dag(
+                chip, frozen, cand_b, allow_unfrozen_dry_run=True,
+                receipts_in=rec_file, receipts_out=base / 'receipts_b.json', artifacts_out=art_dir,
+            )
+            self.assertEqual(r_b['executed_works'], ['W_analog'])
+            self.assertIn('W_top_analog', r_b['reused_works'])
+            self.assertFalse(r_b['integration_results']['I_top'].get('reused'))
+            gds_b = r_b['integration_results']['I_top']['measurement']['artifacts']['final_gds']
+            self.assertNotEqual(gds_b, gds_a)
+
+            # Direct Core check: mixing Candidate B Work receipts with Candidate A I_top receipt
+            # (or a legacy pre-fix I_top receipt missing *.@design keys) MUST mark I_top Stale.
+            nodes = compile_dag(parse_dag((chip / 'governance/dag.yaml').read_bytes()))
+            budget_doc = json.loads(json.dumps({
+                'epoch': 1,
+                'total': {'area_um2': 75000, 'idd_ua': 75},
+                'reserve': {'area_um2': 5000, 'idd_ua': 5},
+                'allocations': {
+                    'W_analog': {'area_um2': 20000, 'idd_ua': 25},
+                    'W_digital': {'area_um2': 25000, 'idd_ua': 20},
+                    'W_io': {'area_um2': 15000, 'idd_ua': 15},
+                    'W_top_analog': {'area_um2': 10000, 'idd_ua': 10},
+                },
+            }))
+            bundle_a = json.loads(rec_file.read_text(encoding='utf-8'))
+            bundle_b = json.loads((base / 'receipts_b.json').read_text(encoding='utf-8'))
+            design_b = {w: bundle_b['receipts'][w]['receipt']['design_sha256'] for w in bundle_b['receipts']}
+            mixed_eval = evaluate_chip_dag(
+                nodes=nodes, plan=plan_doc, budget_doc=budget_doc, contract_digests={},
+                design_digests=design_b, oracle_tree_sha256=bundle_b['oracle_tree_sha256'],
+                skeleton_frozen=True, l1_passed=True,
+                work_receipts=bundle_b['receipts'], integration_receipts=bundle_a['integration_receipts'],
+            )
+            self.assertEqual(mixed_eval['nodes']['I_top']['status'], 'Stale')
+            self.assertIn('bind_changed:W_analog.@design', mixed_eval['nodes']['I_top']['reasons'])
+
+            legacy_inputs = {
+                k: v for k, v in bundle_b['integration_receipts']['I_top']['receipt']['recorded_inputs'].items()
+                if not k.endswith('.@design')
+            }
+            legacy_i_rec = build_integration_receipt(
+                epoch=1, node_id='I_top', oracle_tree_sha256=bundle_b['oracle_tree_sha256'],
+                recorded_inputs=legacy_inputs,
+                measurement=bundle_b['integration_receipts']['I_top']['receipt']['measurement'],
+                plan=plan_doc,
+            )
+            legacy_eval = evaluate_chip_dag(
+                nodes=nodes, plan=plan_doc, budget_doc=budget_doc, contract_digests={},
+                design_digests=design_b, oracle_tree_sha256=bundle_b['oracle_tree_sha256'],
+                skeleton_frozen=True, l1_passed=True,
+                work_receipts=bundle_b['receipts'], integration_receipts={'I_top': legacy_i_rec},
+            )
+            self.assertEqual(legacy_eval['nodes']['I_top']['status'], 'Stale')
+            self.assertIn('bind_changed:W_analog.@design', legacy_eval['nodes']['I_top']['reasons'])
+
+            # Defense in depth: if Candidate B stops on compute budget before I_top runs,
+            # Candidate A's stale I_top receipt must be evicted and NOT written into receipts_out.
+            stopped_rec = base / 'receipts_stopped.json'
+            r_stop = run_chip_dag(
+                chip, frozen, cand_b, allow_unfrozen_dry_run=True,
+                receipts_in=rec_file, receipts_out=stopped_rec, spent_usd_cents=999999,
+            )
+            self.assertNotIn('I_top', r_stop['integration_results'])
+            stopped_bundle = json.loads(stopped_rec.read_text(encoding='utf-8'))
+            self.assertNotIn('I_top', stopped_bundle.get('integration_receipts') or {})
+
+            # Partial integration I_sub (not integration_gate.node) only binds its own upstream Works,
+            # so editing an unrelated Work preserves I_sub's Valid receipt.
+            sub_dag = compile_dag({
+                'schema': 'prism.dag/v1',
+                'nodes': [
+                    {'id': 'C_if', 'kind': 'Contract', 'ports': ['spec']},
+                    {'id': 'G1_walking_skeleton', 'kind': 'Integration', 'ports': ['ok']},
+                    {'id': 'W_a', 'kind': 'Work', 'level': 'L3', 'ports': ['out'],
+                     'write_scope': ['workspace/cells/W_a/a.json']},
+                    {'id': 'W_b', 'kind': 'Work', 'level': 'L3', 'ports': ['out'],
+                     'write_scope': ['workspace/cells/W_b/b.json']},
+                    {'id': 'I_sub', 'kind': 'Integration', 'ports': ['ok']},
+                    {'id': 'I_top', 'kind': 'Integration', 'ports': ['ok']},
+                ],
+                'edges': [
+                    {'kind': 'bind', 'from': 'C_if', 'port': 'spec', 'to': 'G1_walking_skeleton'},
+                    {'kind': 'unlock', 'from': 'G1_walking_skeleton', 'requires': 'Frozen', 'to': 'W_a'},
+                    {'kind': 'unlock', 'from': 'G1_walking_skeleton', 'requires': 'Frozen', 'to': 'W_b'},
+                    {'kind': 'bind', 'from': 'W_a', 'port': 'out', 'to': 'I_sub'},
+                    {'kind': 'bind', 'from': 'I_sub', 'port': 'ok', 'to': 'I_top'},
+                    {'kind': 'bind', 'from': 'W_b', 'port': 'out', 'to': 'I_top'},
+                ],
+            })
+            sub_plan = {
+                'schema': 'prism.development-plan/v1',
+                'epoch': 1,
+                'dag': {'work_nodes': ['W_a', 'W_b'], 'integration_nodes': ['I_sub', 'I_top']},
+                'atomic_gates': {
+                    w: {'recipe': 'r', 'testbench': 'verify/run.py', 'oracle_cmd': 'verify/run.py',
+                        'corners': ['tt'], 'required_checks': ['drc'], 'budget_axes': ['area_um2']}
+                    for w in ('W_a', 'W_b')
+                },
+                'subagent_tasks': {
+                    'W_a': {'write_scope': ['workspace/cells/W_a/a.json'], 'architect': 'a', 'builder': 'b',
+                            'reviewer': 'r', 'max_attempts': 2, 'escalation': 'human_hg1'},
+                    'W_b': {'write_scope': ['workspace/cells/W_b/b.json'], 'architect': 'a', 'builder': 'b',
+                            'reviewer': 'r', 'max_attempts': 2, 'escalation': 'human_hg1'},
+                },
+                'integration_gate': {
+                    'node': 'I_top', 'oracle_cmd': 'verify/run_integration.py',
+                    'recipe': 'top/v1', 'corners': ['tt'], 'required_checks': ['top_drc'],
+                },
+                'compute_budget': {'hard_cap_usd_cents': 1000, 'max_tokens': 100000, 'max_cpu_minutes': 60,
+                                   'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100},
+                'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
+            }
+            sub_budget = {
+                'total': {'area_um2': 1000}, 'reserve': {'area_um2': 0},
+                'allocations': {'W_a': {'area_um2': 400}, 'W_b': {'area_um2': 400}},
+            }
+            ora = '1' * 64
+            d_a, d_b1, d_b2 = '2' * 64, '3' * 64, '4' * 64
+            w_recs = {}
+            for wid, dsha in (('W_a', d_a), ('W_b', d_b2)):
+                meas = {'schema': 'prism.work-measurement/v1', 'work': wid, 'recipe': 'r', 'corners': ['tt'],
+                        'checks': {'drc': 'Pass'}, 'metrics': {}, 'budget_usage': {'area_um2': 100},
+                        'artifacts': {}, 'published_ports': {'out': {'v': 1}}}
+                w_recs[wid] = build_work_receipt(
+                    epoch=1, work_id=wid, oracle_tree_sha256=ora, design_sha256=dsha,
+                    recorded_inputs={}, measurement=meas, plan=sub_plan, budget_doc=sub_budget,
+                )
+            base_eval = evaluate_chip_dag(
+                nodes=sub_dag, plan=sub_plan, budget_doc=sub_budget, contract_digests={},
+                design_digests={'W_a': d_a, 'W_b': d_b1}, oracle_tree_sha256=ora,
+                skeleton_frozen=True, l1_passed=True,
+                work_receipts={'W_a': w_recs['W_a']},
+            )
+            sub_inputs_1 = dict(base_eval['nodes']['I_sub']['inputs'])
+            top_inputs_1 = dict(base_eval['nodes']['I_top']['inputs'])
+            self.assertIn('W_a.@design', sub_inputs_1)
+            self.assertNotIn('W_b.@design', sub_inputs_1)
+            self.assertIn('W_a.@design', top_inputs_1)
+            self.assertIn('W_b.@design', top_inputs_1)
+
+            re_eval = evaluate_chip_dag(
+                nodes=sub_dag, plan=sub_plan, budget_doc=sub_budget, contract_digests={},
+                design_digests={'W_a': d_a, 'W_b': d_b2}, oracle_tree_sha256=ora,
+                skeleton_frozen=True, l1_passed=True,
+                work_receipts=w_recs,
+            )
+            self.assertEqual(re_eval['nodes']['I_sub']['inputs'], sub_inputs_1)
+            self.assertNotEqual(re_eval['nodes']['I_top']['inputs']['W_b.@design'], top_inputs_1['W_b.@design'])
+
+    def test_check_node_enforces_unlock_edges_and_prevents_bypass(self):
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            # Case 1: G1 -> A_gate (Check) -> W_digital (unfrozen status-only keeps W locked)
+            chip1 = base / 'chip_gate'
+            _build_multi_work_chip(chip1)
+            (chip1 / 'governance/dag.yaml').write_text(
+                'schema: prism.dag/v1\nnodes:\n'
+                '  - {id: C_if, kind: Contract, ports: [spec]}\n'
+                '  - {id: C_budget, kind: Contract, ports: [W_analog, W_digital, W_io, W_top_analog, total]}\n'
+                '  - {id: G1_walking_skeleton, kind: Integration, ports: [status]}\n'
+                '  - {id: A_gate, kind: Check, ports: [ok]}\n'
+                '  - {id: W_analog, kind: Work, level: L3, ports: [budget, analog_out],'
+                ' write_scope: [workspace/cells/W_analog/design.json]}\n'
+                '  - {id: W_digital, kind: Work, level: L3, ports: [budget, dig_out],'
+                ' write_scope: [workspace/cells/W_digital/design.json]}\n'
+                '  - {id: W_io, kind: Work, level: L3, ports: [budget, io_out],'
+                ' write_scope: [workspace/cells/W_io/design.json]}\n'
+                '  - {id: W_top_analog, kind: Work, level: L3, ports: [budget, top_a_out],'
+                ' write_scope: [workspace/cells/W_top_analog/design.json]}\n'
+                '  - {id: I_top, kind: Integration, ports: [status]}\n'
+                'edges:\n'
+                '  - {kind: bind, from: C_if, port: spec, to: G1_walking_skeleton}\n'
+                '  - {kind: unlock, from: G1_walking_skeleton, requires: Frozen, to: A_gate}\n'
+                '  - {kind: unlock, from: A_gate, requires: Pass, to: W_analog}\n'
+                '  - {kind: unlock, from: A_gate, requires: Pass, to: W_digital}\n'
+                '  - {kind: unlock, from: A_gate, requires: Pass, to: W_io}\n'
+                '  - {kind: unlock, from: A_gate, requires: Pass, to: W_top_analog}\n'
+                '  - {kind: bind, from: W_digital, port: dig_out, to: I_top}\n',
+                encoding='utf-8',
+            )
+            head1 = _commit(chip1, 'check-unlock-dag')
+            st1 = run_chip_dag(chip1, head1, head1, status_only=True)
+            self.assertFalse(st1['dag_status']['nodes']['A_gate']['unlocked'])
+            self.assertEqual(st1['dag_status']['nodes']['A_gate']['locked_by'], ['G1_walking_skeleton'])
+            self.assertFalse(st1['dag_status']['nodes']['W_digital']['unlocked'])
+            self.assertEqual(st1['dag_status']['nodes']['W_digital']['locked_by'], ['A_gate'])
+            self.assertEqual(st1['dag_status']['nodes']['W_digital']['next'], 'wait')
+
+            # Case 2: G1 -> I_sub -> A_gate -> W_digital (even with G1 valid/frozen via dry-run,
+            # unverified I_sub locks A_gate and blocks W_digital from executing!)
+            chip2 = base / 'chip_sub_gate'
+            _build_multi_work_chip(chip2)
+            (chip2 / 'governance/dag.yaml').write_text(
+                'schema: prism.dag/v1\nnodes:\n'
+                '  - {id: C_if, kind: Contract, ports: [spec]}\n'
+                '  - {id: C_budget, kind: Contract, ports: [W_analog, W_digital, W_io, W_top_analog, total]}\n'
+                '  - {id: G1_walking_skeleton, kind: Integration, ports: [status]}\n'
+                '  - {id: I_sub, kind: Integration, ports: [ok]}\n'
+                '  - {id: A_gate, kind: Check, ports: [ok]}\n'
+                '  - {id: W_analog, kind: Work, level: L3, ports: [budget, analog_out],'
+                ' write_scope: [workspace/cells/W_analog/design.json]}\n'
+                '  - {id: W_digital, kind: Work, level: L3, ports: [budget, dig_out],'
+                ' write_scope: [workspace/cells/W_digital/design.json]}\n'
+                '  - {id: W_io, kind: Work, level: L3, ports: [budget, io_out],'
+                ' write_scope: [workspace/cells/W_io/design.json]}\n'
+                '  - {id: W_top_analog, kind: Work, level: L3, ports: [budget, top_a_out],'
+                ' write_scope: [workspace/cells/W_top_analog/design.json]}\n'
+                '  - {id: I_top, kind: Integration, ports: [status]}\n'
+                'edges:\n'
+                '  - {kind: bind, from: C_if, port: spec, to: G1_walking_skeleton}\n'
+                '  - {kind: unlock, from: G1_walking_skeleton, requires: Frozen, to: I_sub}\n'
+                '  - {kind: unlock, from: I_sub, requires: Pass, to: A_gate}\n'
+                '  - {kind: unlock, from: A_gate, requires: Pass, to: W_analog}\n'
+                '  - {kind: unlock, from: A_gate, requires: Pass, to: W_digital}\n'
+                '  - {kind: unlock, from: A_gate, requires: Pass, to: W_io}\n'
+                '  - {kind: unlock, from: A_gate, requires: Pass, to: W_top_analog}\n'
+                '  - {kind: bind, from: W_digital, port: dig_out, to: I_top}\n',
+                encoding='utf-8',
+            )
+            p2 = json.loads((chip2 / 'governance/plan.json').read_text(encoding='utf-8'))
+            p2['dag']['integration_nodes'] = ['I_sub', 'I_top']
+            (chip2 / 'governance/plan.json').write_bytes(canonical(p2))
+            head2 = _commit(chip2, 'isub-check-unlock-dag')
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc = main([
+                    'oracle-dag', '--root', str(chip2), '--frozen', head2, '--dry-run-unfrozen', '--json',
+                ])
+            self.assertEqual(rc, 1)
+            out2 = json.loads(buf.getvalue())
+            self.assertEqual(out2['executed_works'], [])
+            self.assertFalse(out2['dag_status']['nodes']['A_gate']['unlocked'])
+            self.assertEqual(out2['dag_status']['nodes']['A_gate']['locked_by'], ['I_sub'])
+            self.assertFalse(out2['dag_status']['nodes']['W_digital']['unlocked'])
+            self.assertEqual(out2['dag_status']['nodes']['W_digital']['next'], 'wait')
 
 
 if __name__ == '__main__':

@@ -226,6 +226,8 @@ def resolve_integration_gate(
     ig_node = str(ig.get('node') or (integ_nodes_list[0] if integ_nodes_list else 'I_top'))
     ig_state = (final_dag.get('nodes') or {}).get(ig_node)
     if not (isinstance(ig_state, dict) and ig_state.get('unlocked')):
+        if isinstance(ig_state, dict) and ig_state.get('status') == 'Stale':
+            active_integration_receipts.pop(ig_node, None)
         return integration_results, final_dag
 
     restored = _try_restore_integration(
@@ -235,6 +237,7 @@ def resolve_integration_gate(
     if restored is not None:
         integration_results[ig_node] = restored
         return integration_results, final_dag
+    active_integration_receipts.pop(ig_node, None)
     if not admit_integration(ig_node):
         mark_budget_stopped(ig_node)
         return integration_results, final_dag

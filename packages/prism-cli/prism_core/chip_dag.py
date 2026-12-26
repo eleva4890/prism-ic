@@ -37,12 +37,8 @@ def _budget_rules(budget_doc: dict[str, Any]) -> dict[str, str]:
     return rules
 
 
-def parallel_work_waves(nodes: tuple[Node, ...]) -> list[list[str]]:
-    """Partition DAG Work nodes into deterministic parallel execution waves."""
-    work_ids = {n.id for n in nodes if n.kind == 'Work'}
-    by_id = {n.id: n for n in nodes}
-
-    # Compute transitive Work-to-Work dependencies across intermediate Check/Contract nodes if any.
+def _compute_ancestors(nodes: tuple[Node, ...]) -> dict[str, set[str]]:
+    """Compute transitive ancestor node IDs across both bind and unlock edges."""
     ancestors: dict[str, set[str]] = {}
     for node in nodes:
         parents = {src for src, _ in (*node.binds, *node.unlocks)}
@@ -50,6 +46,24 @@ def parallel_work_waves(nodes: tuple[Node, ...]) -> list[list[str]]:
         for p in parents:
             trans |= ancestors.get(p, set())
         ancestors[node.id] = trans
+    return ancestors
+
+
+def _locked_by(node: Node, results: dict[str, dict[str, Any]]) -> list[str]:
+    """Return unlock predecessors currently blocking a node."""
+    return [
+        src for src, req in node.unlocks
+        if not results[src]['unlocked']
+        or results[src]['status'] != 'Valid'
+        or (req == 'Frozen' and not results[src]['frozen'])
+    ]
+
+
+def parallel_work_waves(nodes: tuple[Node, ...]) -> list[list[str]]:
+    """Partition DAG Work nodes into deterministic parallel execution waves."""
+    work_ids = {n.id for n in nodes if n.kind == 'Work'}
+    by_id = {n.id: n for n in nodes}
+    ancestors = _compute_ancestors(nodes)
 
     remaining = set(work_ids)
     completed: set[str] = set()
@@ -150,6 +164,17 @@ def evaluate_chip_dag(
         if type(reserve.get(ax, 0)) is not int or reserve.get(ax, 0) < 0:
             raise ValueError(f'invalid budget.reserve.{ax}')
 
+    by_id = {n.id: n for n in nodes}
+    work_ids = [n.id for n in nodes if n.kind == 'Work']
+    design_sha_map = {w: hex_digest(design_digests[w], f'{w}.design_sha256') for w in work_ids}
+    ancestors = _compute_ancestors(nodes)
+    ig_cfg = plan.get('integration_gate') if isinstance(plan.get('integration_gate'), dict) else None
+    integ_nodes_list = list((plan.get('dag') or {}).get('integration_nodes') or [])
+    top_ig_node = (
+        str(ig_cfg.get('node') or (integ_nodes_list[0] if integ_nodes_list else 'I_top'))
+        if ig_cfg is not None else None
+    )
+
     results: dict[str, dict[str, Any]] = {}
     work_measured: dict[str, dict[str, int] | None] = {}
 
@@ -197,15 +222,10 @@ def evaluate_chip_dag(
                 'inputs': inputs,
             }
         elif node.kind == 'Work':
-            d_sha = hex_digest(design_digests[nid], f'{nid}.design_sha256')
+            d_sha = design_sha_map[nid]
             inputs = {f'{src}.{port}': results[src]['ports'][port] for src, port in node.binds}
             waiting = sorted({src for src, _ in node.binds if results[src]['status'] != 'Valid'})
-            locked = [
-                src for src, req in node.unlocks
-                if not results[src]['unlocked']
-                or results[src]['status'] != 'Valid'
-                or (req == 'Frozen' and not results[src]['frozen'])
-            ]
+            locked = _locked_by(node, results)
             rec_env = receipts_in.get(nid)
             reasons: list[str] = []
             meas_usage: dict[str, int] | None = None
@@ -271,6 +291,7 @@ def evaluate_chip_dag(
         elif nid == CHECK or node.kind == 'Check':
             inputs = {f'{src}.{port}': results[src]['ports'][port] for src, port in node.binds}
             waiting = sorted({src for src, _ in node.binds if results[src]['status'] != 'Valid'})
+            locked = _locked_by(node, results)
             # Compute chip-wide integer conservation over allocations and effective usage
             alloc_totals = {}
             eff_totals = {}
@@ -315,11 +336,15 @@ def evaluate_chip_dag(
                 'kind': 'Check',
                 'status': st,
                 'verdict': b_verdict,
-                'reasons': flags if flags else ([] if st == 'Valid' else [f'waiting:{w}' for w in waiting]),
-                'unlocked': True,
-                'locked_by': [],
+                'reasons': (
+                    flags
+                    if flags
+                    else ([] if st == 'Valid' else ([f'locked:{u}' for u in locked] + [f'waiting:{w}' for w in waiting]))
+                ),
+                'unlocked': not locked,
+                'locked_by': locked,
                 'waiting_on': waiting,
-                'next': 'keep' if st == 'Valid' else ('wait' if waiting and not flags else 'verify'),
+                'next': 'keep' if st == 'Valid' else ('wait' if (locked or (waiting and not flags)) else 'verify'),
                 'frozen': False,
                 'ports': {p: port_digest(nid, p, b_verdict) for p in node.ports},
                 'inputs': inputs,
@@ -327,15 +352,17 @@ def evaluate_chip_dag(
                 'forecast': eff_totals,
             }
         else:
-            # Integration nodes (e.g. I_top)
+            # Integration nodes (e.g. I_top): physical signoff depends on upstream Work designs,
+            # never early-cutoff published_ports alone. Bind physical design_sha256 into recorded_inputs
+            # under reserved `<work>.@design` keys (`@` is forbidden in DAG port identifiers).
             inputs = {f'{src}.{port}': results[src]['ports'][port] for src, port in node.binds}
+            bound_works = {w for w in ancestors[nid] if by_id[w].kind == 'Work'}
+            if nid == top_ig_node:
+                bound_works |= set(work_ids)
+            for wid in sorted(bound_works):
+                inputs[f'{wid}.@design'] = design_sha_map[wid]
             waiting = sorted({src for src, _ in node.binds if results[src]['status'] != 'Valid'})
-            locked = [
-                src for src, req in node.unlocks
-                if not results[src]['unlocked']
-                or results[src]['status'] != 'Valid'
-                or (req == 'Frozen' and not results[src]['frozen'])
-            ]
+            locked = _locked_by(node, results)
             # An Integration node unlocked by A_budget_check requires A_budget_check == Valid (Pass)
             unlocked_now = not locked and not waiting
             st = 'Unverified'

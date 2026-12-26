@@ -2070,6 +2070,83 @@ class R23AuditTests(unittest.TestCase):
             self.assertTrue(validate_repo_name('eleva4890/ttsky26e-existing-proj', mode='chip', role='chip_dev')['ok'])
             self.assertFalse(validate_repo_name('eleva4890/prism-mock-demo', mode='chip', role='chip_dev')['ok'])
 
+    # =========================================================================
+    # W5-P0-DAG-FIX (§6): Stale top GDS must NEVER pass HG2 via published_ports
+    # =========================================================================
+    def test_w5_p0_dag_fix_stale_top_gds_rejected_when_published_ports_unchanged(self):
+        for label, rel_path, new_text in (
+            ('rtl_body_changed', 'rtl/core.v', 'module core(); wire changed; endmodule\n'),
+            ('sizing_changed', 'design.json', json.dumps({'ok': True, 'area_um2': 11000, 'idd_ua': 70}) + '\n'),
+        ):
+            with self.subTest(case=label), TemporaryDirectory(prefix='prism-s6-', dir='/tmp') as td:
+                base = Path(td)
+                repo = base / 'chip'
+                repo.mkdir()
+                head = _make_chip_repo(repo, emit_artifacts=True, with_integration=True)['head']
+                rec_p = base / 'receipts.json'
+                art_a = base / 'art_a'
+
+                first = oracle_runner.run_chip_dag(
+                    repo, head, head, allow_unfrozen_dry_run=True,
+                    receipts_out=rec_p, artifacts_out=art_a,
+                )
+                old_gds = first['integration_results']['I_top']['measurement']['artifacts']['final_gds']
+
+                # Candidate B modifies design inside W_digital while published_ports stays identical.
+                (repo / 'workspace/cells/W_digital' / rel_path).write_text(new_text, encoding='utf-8')
+                _git(repo, 'add', '.')
+                _git(repo, 'commit', '-m', f'candidate-b-{label}')
+                cand_b = _git(repo, 'rev-parse', 'HEAD')
+
+                fresh = oracle_runner.run_chip_dag(
+                    repo, head, cand_b, allow_unfrozen_dry_run=True, artifacts_out=base / 'fresh',
+                )
+                expected_gds = fresh['integration_results']['I_top']['measurement']['artifacts']['final_gds']
+                if label == 'rtl_body_changed':
+                    self.assertNotEqual(expected_gds, old_gds)
+
+                for mode_name, out_dir in (
+                    ('same_archive', art_a),
+                    ('new_archive', base / 'art_new'),
+                    ('no_archive', None),
+                ):
+                    with self.subTest(mode=mode_name):
+                        rep = oracle_runner.run_chip_dag(
+                            repo, head, cand_b, allow_unfrozen_dry_run=True,
+                            receipts_in=rec_p,
+                            **({'artifacts_out': out_dir} if out_dir is not None else {}),
+                        )
+                        self.assertEqual(rep['executed_works'], ['W_digital'])
+                        self.assertFalse(rep['integration_results']['I_top'].get('reused'))
+                        got_gds = rep['integration_results']['I_top']['measurement']['artifacts']['final_gds']
+                        self.assertEqual(got_gds, expected_gds)
+
+                        rep['freeze_verified'] = True
+                        dag_p = base / f'dag_{mode_name}.json'
+                        hg1_p = base / f'hg1_{mode_name}.json'
+                        dag_p.write_bytes(canonical(rep))
+                        hg1_p.write_bytes(canonical({
+                            'schema': 'prism.hg1-manifest/v1',
+                            'project': 'r23-audit',
+                            'epoch': 1,
+                            'commit_sha': head,
+                            'plan_sha256': rep['plan_sha256'],
+                        }))
+                        cli_args = [
+                            'hg2-layer0', '--root', str(repo),
+                            '--dag-report', str(dag_p), '--hg1-manifest', str(hg1_p),
+                            *(['--artifacts-dir', str(out_dir)] if out_dir is not None else []),
+                            '--json',
+                        ]
+                        rc, out = _run_cli(cli_args)
+                        self.assertEqual(rc, 0, out)
+                        self.assertFalse(out['can_tapeout'])
+                        self.assertTrue(out['all_can_tapeout'])
+                        self.assertEqual(out['layer0']['worktree_ref'], cand_b)
+                        self.assertEqual(out['layer0']['tapeout_artifacts']['final_gds_sha256'], expected_gds)
+                        if label == 'rtl_body_changed':
+                            self.assertNotEqual(out['layer0']['tapeout_artifacts']['final_gds_sha256'], old_gds)
+
 
 if __name__ == '__main__':
     unittest.main()
