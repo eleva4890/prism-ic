@@ -10,7 +10,7 @@ import yaml
 
 from prism_core.canonical import commit_sha
 from .documents import load_json, read_file
-from .git_snapshot import git
+from .git_snapshot import git, read_blobs
 from .scaffold import MODELS, REPOSITORY, TEMPLATES, WORKFLOW
 
 CLI = 'packages/prism-cli'
@@ -55,8 +55,9 @@ def _verify_files(engine, revision, prefix, directory):
                 actual.add(key)
     if actual != expected.keys():
         raise ValueError('installed file set differs from pin')
+    blobs = read_blobs(engine, expected.values())
     for key, oid in expected.items():
-        if read_file(directory / key) != git(engine, 'cat-file', 'blob', oid):
+        if read_file(directory / key) != blobs[oid]:
             raise ValueError('installed file differs from pin')
     return expected
 
@@ -148,10 +149,12 @@ def extension_sources(engine, revision):
 
 def extensions(engine, revision, scratch):
     """Probe locked dependencies, not a possibly modified node_modules or chip .npmrc."""
-    for key, oid in extension_sources(engine, revision).items():
+    files = extension_sources(engine, revision)
+    blobs = read_blobs(engine, files.values())
+    for key, oid in files.items():
         path = scratch / key
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(git(engine, 'cat-file', 'blob', oid))
+        path.write_bytes(blobs[oid])
     proc = subprocess.run(['npm', 'ci', '--ignore-scripts', '--legacy-peer-deps', '--omit=dev', '--offline',
                            '--no-audit', '--no-fund'], cwd=scratch, capture_output=True, timeout=30)
     if proc.returncode:

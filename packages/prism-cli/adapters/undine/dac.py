@@ -1,5 +1,6 @@
 """Stage 0: static 4-bit R-2R DAC. Stimuli and switch/load model are bench-only."""
 from bisect import bisect_left, bisect_right
+from functools import lru_cache
 from math import fsum
 
 from . import FIXTURES, native
@@ -89,38 +90,8 @@ def schematic(driver_um=4, *, corner='tt', rail='1.8', temp_c=27):
     return ('\n'.join(lines)+'\n').encode()
 
 
-def views():
-    return {f'libs/analog/{TB}/{TB}.sch': schematic(), 'libs/analog/step/step.sym': (FIXTURES / 'step.sym').read_bytes()}
-
-
-def pvt_inputs(case, driver_um=4):
-    """Vary only the PVT axes of the reference DAC. Keep an independent SPICE oracle."""
-    if not isinstance(case, list) or len(case) != 3:
-        raise ValueError('expected DAC PVT triple')
-    corner, mv, temp = case
-    if (corner not in ('tt', 'ss', 'ff') or type(mv) is not int or mv not in (1710, 1800, 1890)
-            or type(temp) is not int or temp not in (0, 27, 70)):
-        raise ValueError('unsupported SKY130A DAC conditions')
-    rail = f'{mv//1000}.{mv%1000:03d}'.rstrip('0')
-    files, deck = work_inputs(driver_um)
-    files[f'libs/analog/{TB}/{TB}.sch'] = schematic(driver_um, corner=corner, rail=rail, temp_c=temp)
-    rows = deck.decode('ascii').splitlines(keepends=True)
-    for i, line in enumerate(rows):
-        if line.startswith(('Vrail ', 'Vin0 ', 'Vin1 ', 'Vin2 ', 'Vin3 ')):
-            rows[i] = line.replace(' 1.8', ' '+rail)
-        elif line == '.lib @SKY@ tt\n':
-            rows[i] = f'.lib @SKY@ {corner}\n'
-        elif line == '.temp 27\n':
-            rows[i] = f'.temp {temp}\n'
-    return files, ''.join(rows).encode('ascii')
-
-
-def work_inputs(driver_um):
-    """Fixed driver variants. Use the independent SPICE fixture's geometry cards as references."""
-    if type(driver_um) is not int or driver_um not in (2, 4):
-        raise ValueError('unsupported DAC output driver width')
-    files = views()
-    files[f'libs/analog/{TB}/{TB}.sch'] = schematic(driver_um)
+@lru_cache(maxsize=4)
+def _base_spice(driver_um):
     lines = (VIEWS / SPICE).read_bytes().splitlines(keepends=True)
     if driver_um == 2:
         # The 2/4 um devices already exist in the audited deck. Keep connectivity verbatim.
@@ -132,7 +103,67 @@ def work_inputs(driver_um):
                       and ref.endswith(b' W='+width+b'\n')]
                 lines[i] = line.partition(b' W=')[0] + b' W='+width+b'\n'
                 lines[i+1:i+4] = reference[j+1:j+4]
-    return files, b''.join(lines)
+    return b''.join(lines)
+
+
+def _validate_case(case):
+    if not isinstance(case, list) or len(case) != 3:
+        raise ValueError('expected DAC PVT triple')
+    corner, mv, temp = case
+    if (corner not in ('tt', 'ss', 'ff') or type(mv) is not int or mv not in (1710, 1800, 1890)
+            or type(temp) is not int or temp not in (0, 27, 70)):
+        raise ValueError('unsupported SKY130A DAC conditions')
+    rail = f'{mv//1000}.{mv%1000:03d}'.rstrip('0')
+    return corner, rail, temp
+
+
+def spice_deck(driver_um, case=None):
+    """Build only the independent SPICE deck for a fixed driver width and optional PVT case."""
+    if type(driver_um) is not int or driver_um not in (2, 4):
+        raise ValueError('unsupported DAC output driver width')
+    deck = _base_spice(driver_um)
+    if case is None:
+        return deck
+    corner, rail, temp = _validate_case(case)
+    rows = deck.decode('ascii').splitlines(keepends=True)
+    for i, line in enumerate(rows):
+        if line.startswith(('Vrail ', 'Vin0 ', 'Vin1 ', 'Vin2 ', 'Vin3 ')):
+            rows[i] = line.replace(' 1.8', ' '+rail)
+        elif line == '.lib @SKY@ tt\n':
+            rows[i] = f'.lib @SKY@ {corner}\n'
+        elif line == '.temp 27\n':
+            rows[i] = f'.temp {temp}\n'
+    return ''.join(rows).encode('ascii')
+
+
+@lru_cache(maxsize=1)
+def _step_sym():
+    return (FIXTURES / 'step.sym').read_bytes()
+
+
+def views():
+    return {f'libs/analog/{TB}/{TB}.sch': schematic(), 'libs/analog/step/step.sym': _step_sym()}
+
+
+def pvt_inputs(case, driver_um=4):
+    """Vary only the PVT axes of the reference DAC. Keep an independent SPICE oracle."""
+    corner, rail, temp = _validate_case(case)
+    deck = spice_deck(driver_um, case)
+    files = {
+        f'libs/analog/{TB}/{TB}.sch': schematic(driver_um, corner=corner, rail=rail, temp_c=temp),
+        'libs/analog/step/step.sym': _step_sym(),
+    }
+    return files, deck
+
+
+def work_inputs(driver_um):
+    """Fixed driver variants. Use the independent SPICE fixture's geometry cards as references."""
+    deck = spice_deck(driver_um)
+    files = {
+        f'libs/analog/{TB}/{TB}.sch': schematic(driver_um),
+        'libs/analog/step/step.sym': _step_sym(),
+    }
+    return files, deck
 
 
 def solver_view(data, case):

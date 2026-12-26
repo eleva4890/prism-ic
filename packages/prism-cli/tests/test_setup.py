@@ -495,3 +495,43 @@ class ScaffoldTests(unittest.TestCase):
             call.return_value.stderr = 'sensitive details'
             with self.assertRaisesRegex(ValueError, '^Pi startup reported errors$'):
                 _pi_rpc([])
+
+    def test_read_blobs_handles_empty_duplicates_binary_and_rejects_malformed_framing(self):
+        from prism_runtime.git_snapshot import Source, read_blobs, read_tree
+        repo = self.folder / 'blobs'
+        repo.mkdir()
+        git(repo, 'init', '-q')
+        (repo / 'empty.bin').write_bytes(b'')
+        (repo / 'dup1.bin').write_bytes(b'line1\n\x00line2\n')
+        (repo / 'dup2.bin').write_bytes(b'line1\n\x00line2\n')
+        head = commit(repo, 'blob fixtures')
+        tree = read_tree(repo, head)
+        self.assertEqual(read_blobs(repo, []), {})
+        fetched = read_blobs(repo, [tree['empty.bin'], tree['dup1.bin'], tree['dup2.bin'], tree['empty.bin']])
+        self.assertEqual(fetched[tree['empty.bin']], b'')
+        self.assertEqual(fetched[tree['dup1.bin']], b'line1\n\x00line2\n')
+        self.assertEqual(Source.open(repo, head).read_head(), {
+            'empty.bin': b'',
+            'dup1.bin': b'line1\n\x00line2\n',
+            'dup2.bin': b'line1\n\x00line2\n',
+        })
+        (repo / 'dup1.bin').write_bytes(b'line1\n\x00line3\n')
+        with self.assertRaisesRegex(ValueError, 'uncommitted change'):
+            Source.open(repo, head).read_head()
+        for bad_oid in (b'not-a-sha', b'a' * 39, b'A' * 40, tree['empty.bin'] + b'\nextra'):
+            with self.assertRaisesRegex(ValueError, 'invalid git blob object id'):
+                read_blobs(repo, [bad_oid])
+        with self.assertRaisesRegex(ValueError, 'blob header'):
+            read_blobs(repo, [b'0' * 40])
+        with self.assertRaisesRegex(ValueError, 'blob header'):
+            read_blobs(repo, [head.encode()])
+        oid = tree['empty.bin']
+        with patch('prism_runtime.git_snapshot.git', return_value=oid + b' blob 4194305\n\n'):
+            with self.assertRaisesRegex(ValueError, 'oversized'):
+                read_blobs(repo, [oid])
+        with patch('prism_runtime.git_snapshot.git', return_value=oid + b' blob 5\nabc\n'):
+            with self.assertRaisesRegex(ValueError, 'truncated'):
+                read_blobs(repo, [oid])
+        with patch('prism_runtime.git_snapshot.git', return_value=oid + b' blob 0\n\nextra'):
+            with self.assertRaisesRegex(ValueError, 'trailing'):
+                read_blobs(repo, [oid])

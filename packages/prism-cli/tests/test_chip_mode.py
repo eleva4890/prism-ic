@@ -143,7 +143,7 @@ class ChipModeTests(unittest.TestCase):
                             ignore=shutil.ignore_patterns('__pycache__'))
         for key in ('pyproject.toml', 'uv.lock'):
             shutil.copy(pkg_root / key, engine / 'packages/prism-cli' / key)
-        shutil.copytree(pkg_root.parent / 'pi-extension', engine / EXT, ignore=shutil.ignore_patterns('node_modules'))
+        shutil.copytree(pkg_root.parent / 'pi-extension', engine / EXT, ignore=shutil.ignore_patterns('node_modules', 'tests'))
         for file in engine.joinpath('packages').rglob('*'):
             if file.is_file():
                 file.chmod(0o755 if file.name == 'start.sh' else 0o644)

@@ -3,8 +3,11 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from io import BytesIO
 import os
+import shutil
 import socket
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Any
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
@@ -34,17 +37,92 @@ _DEFAULT = object()
 
 
 class CeremonyTests(unittest.TestCase):
-    def setUp(self):
-        self.hg1 = test_hg1.BridgeTests()
-        self.addCleanup(self.hg1.doCleanups)
-        self.hg1.setUp()
-        self.hg1.prepare()
-        self.chip = self.hg1.chip
+    _tpl_hg1: Any
+    _tpl_temp: Path
+    _tpl_owner: Any
+    _tpl_archive: Any
+    _tpl_inputs: Any
+    _tpl_grant: Any
+    _tpl_lvs_zip: Any
+    _tpl_test_zip: Any
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        tpl = test_hg1.BridgeTests()
+        tpl.setUp()
+        tpl.prepare()
+        cls._tpl_hg1 = tpl
+        cls._tpl_temp = tpl.chip.temp
+        cls._tpl_owner = tpl.ci.load_json(tpl.chip.ledger/'owner.json')
+        cls._tpl_archive = pack(cases.artifact(cls._tpl_owner))
+        cls._tpl_inputs = cases.fixture(cls._tpl_owner)
+        cls._tpl_grant = cases.assignment(cls._tpl_inputs)
+        cls._tpl_lvs_zip = cases.simulated_evidence(cls._tpl_inputs['build'])
+        cls._tpl_test_zip = cases.kit(cls._tpl_inputs['build']['contracts'], cls._tpl_inputs['candidate']['files'])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tpl_hg1.doCleanups()
+        super().tearDownClass()
+
+    def _setup_fresh_hg1(self):
+        hg1 = test_hg1.BridgeTests()
+        self.addCleanup(hg1.doCleanups)
+        hg1.setUp()
+        hg1.prepare()
+        self.hg1 = hg1
+        self.chip = hg1.chip
         self.record = self.chip.ledger/'hg2/current.json'
-        self.owner = self.hg1.ci.load_json(self.chip.ledger/'owner.json')
+        self.owner = hg1.ci.load_json(self.chip.ledger/'owner.json')
         self.archive = pack(cases.artifact(self.owner))
         self.inputs = cases.fixture(self.owner)
         self.grant = cases.assignment(self.inputs)
+        self.dispatch = Dispatch(self.inputs)
+        self.lvs_zip = cases.simulated_evidence(self.inputs['build'])
+        self.test_zip = cases.kit(self.inputs['build']['contracts'], self.inputs['candidate']['files'])
+
+    def setUp(self):
+        mask = os.umask(0o077)
+        self.addCleanup(os.umask, mask)
+        temp_dir = TemporaryDirectory(prefix='prism-ceremony-test-')
+        self.addCleanup(temp_dir.cleanup)
+        t = Path(temp_dir.name)
+        shutil.copytree(self._tpl_temp/'chip', t/'chip')
+        shutil.copytree(self._tpl_temp/'.local', t/'.local')
+        self.enterContext(patch.dict(os.environ, HOME=str(t)))
+        self.enterContext(patch.object(self._tpl_hg1.ci.intake, 'controller', return_value=os.geteuid()))
+        self.enterContext(patch('prism_runtime.doctor.review_preflight'))
+        self.enterContext(patch('prism_runtime.release.verify_local'))
+        key = test_hg1.test_probe.ProbeTests()
+        key.attester = self._tpl_hg1.key.attester
+        key.leaf = self._tpl_hg1.key.leaf
+        key.trust = self._tpl_hg1.key.trust
+        key.key = self._tpl_hg1.key.key
+        key.key_id = self._tpl_hg1.key.key_id
+        key.options = {}
+        hg1 = test_hg1.BridgeTests()
+        hg1.bridge = self._tpl_hg1.bridge
+        hg1.ci = self._tpl_hg1.ci
+        hg1.key = key
+        hg1.server = self._tpl_hg1.server
+        hg1.send = partial(key.exchange, rp=hg1.bridge.personal.RP)
+        ledger = hg1.bridge.personal.directory(t/'chip', 123)
+        chip = SimpleNamespace(
+            root=t/'chip',
+            temp=t,
+            repo=self._tpl_hg1.chip.repo,
+            ledger=ledger,
+            frozen=ledger/'freeze-00000001.json',
+        )
+        hg1.chip = chip
+        self.hg1 = hg1
+        self.chip = chip
+        self.record = self.chip.ledger/'hg2/current.json'
+        self.owner = deepcopy(self._tpl_owner)
+        self.archive = self._tpl_archive
+        self.inputs = deepcopy(self._tpl_inputs)
+        self.grant = deepcopy(self._tpl_grant)
         self.dispatch = Dispatch(self.inputs)
         self.read_controller = hg2_review.hg2_audit.observe
         self.reviewer = self.enterContext(patch.object(hg2_review.hg2_audit, 'observe',
@@ -54,8 +132,8 @@ class CeremonyTests(unittest.TestCase):
                                                     return_value=deepcopy(self.inputs['receipts']['write_scope']['source'])))
         self.remote = self.enterContext(patch.object(hg2_review.tt_origin, '_stable',
                                                      return_value=cases.observed(self.inputs['candidate'])))
-        self.lvs_zip = cases.simulated_evidence(self.inputs['build'])
-        self.test_zip = cases.kit(self.inputs['build']['contracts'], self.inputs['candidate']['files'])
+        self.lvs_zip = self._tpl_lvs_zip
+        self.test_zip = self._tpl_test_zip
 
     def evaluate(self, choice='Ship', *, sign=None, clock=None, prompt=None, refresh=None):
         def ask(card):
@@ -915,6 +993,7 @@ class CeremonyTests(unittest.TestCase):
             self.evaluate(prompt=self.fail, sign=self.fail)
 
     def test_hg1_assertion_and_previous_request_are_not_hg2(self):
+        self._setup_fresh_hg1()
         self.hg1.confirm()
         hg1 = self.hg1.ci.load_json(self.hg1.event)['response']
         old = hg1['assertion']

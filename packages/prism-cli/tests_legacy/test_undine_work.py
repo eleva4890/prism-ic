@@ -5,7 +5,9 @@ from io import StringIO
 import os
 import fcntl
 from pathlib import Path
+import shutil
 import sys
+from tempfile import TemporaryDirectory
 from threading import Timer
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
@@ -54,8 +56,52 @@ def install_release(test):
     path.write_bytes(canonical(spec))
     return case, path
 
+_DEFAULT_DAC_PROFILE = hg1.phase.PROFILES[dac]
+_DEFAULT_APPROVAL_TIME = hg1.approval.time
+
+
 class WorkTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        tpl = hg1.UndineCITests()
+        tpl.setup_project(real=False)
+        tpl.lifecycle()
+        cls._tpl_case = tpl
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tpl_case.doCleanups()
+        super().tearDownClass()
+
     def start(self, real=False):
+        if (not real and hg1.phase.PROFILES[dac] == _DEFAULT_DAC_PROFILE
+                and hg1.approval.time is _DEFAULT_APPROVAL_TIME):
+            mask = os.umask(0o077)
+            self.addCleanup(os.umask, mask)
+            temp_dir = TemporaryDirectory(prefix='prism-work-test-')
+            self.addCleanup(temp_dir.cleanup)
+            t = Path(temp_dir.name)
+            shutil.copytree(self._tpl_case.temp/'chip', t/'chip')
+            shutil.copytree(self._tpl_case.temp/'.local', t/'.local')
+            self.enterContext(patch.dict(os.environ, HOME=str(t)))
+            self.enterContext(patch.object(hg1.intake, 'controller', return_value=os.geteuid()))
+            self.enterContext(patch('prism_runtime.doctor.review_preflight'))
+            self.enterContext(patch('prism_runtime.release.verify_local'))
+            case = hg1.UndineCITests()
+            case.temp = t
+            case.root = t/'chip'
+            case.repo = self._tpl_case.repo
+            case.merge = self._tpl_case.merge
+            case.first = deepcopy(self._tpl_case.first)
+            case.owner = deepcopy(self._tpl_case.owner)
+            case.issued = set(self._tpl_case.issued)
+            case.ledger = personal.directory(case.root, 123)
+            case.frozen = case.ledger/'freeze-00000001.json'
+            self.enterContext(patch('prism_runtime.webauthn.verify', case.verify_fixture))
+            self.case = case
+            self.attach(case, real=False)
+            return
         case = self.case = hg1.UndineCITests()
         self.addCleanup(case.doCleanups)
         case.setup_project(real=real)

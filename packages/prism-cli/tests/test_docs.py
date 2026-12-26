@@ -1,4 +1,5 @@
 """Check the source guides against public interfaces without running their examples."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from io import StringIO
 import json
@@ -30,6 +31,7 @@ class DocumentationTests(unittest.TestCase):
         pages = {p: p.read_text(encoding='utf-8') for p in guides()}
         visited = set()
         pending = [ROOT / 'README.md']
+        scripts: list[tuple[Path, str]] = []
         while pending:
             page = pending.pop()
             if page in visited:
@@ -39,9 +41,7 @@ class DocumentationTests(unittest.TestCase):
             with self.subTest(page=page.relative_to(ROOT)):
                 self.assertEqual(text.count('```') % 2, 0, 'unclosed fence')
                 for script in re.findall(r'^```bash\n(.*?)^```$', text, re.M | re.S):
-                    proc = subprocess.run(['bash', '--noprofile', '--norc', '-n'], input=script,
-                                          capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'})
-                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    scripts.append((page, script))
                 for link in re.findall(r'\]\(([^)\s]+)\)', text):
                     if '://' in link:
                         continue
@@ -53,6 +53,17 @@ class DocumentationTests(unittest.TestCase):
                     if anchor:
                         titles = re.findall(r'^#+ (.+)$', pages[target], re.M)
                         self.assertIn(anchor, [t.lower().replace(' ', '-') for t in titles], link)
+
+        def check_bash(item: tuple[Path, str]) -> tuple[Path, int, str]:
+            page, script = item
+            proc = subprocess.run(['bash', '--noprofile', '--norc', '-n'], input=script,
+                                  capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'})
+            return page, proc.returncode, proc.stderr
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for page, returncode, stderr in pool.map(check_bash, scripts):
+                with self.subTest(page=page.relative_to(ROOT)):
+                    self.assertEqual(returncode, 0, stderr)
         self.assertEqual(visited, set(pages), 'unreachable guide')
 
     def test_maintenance_map_covers_test_files(self):

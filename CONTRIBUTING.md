@@ -87,12 +87,12 @@ Run the commands below in Bash from the **repository root** on Linux / WSL2 with
   set -eu
   cd packages/prism-cli
   uv lock --check
-  uv run --locked python -m unittest discover -s tests
+  uv run --locked python ../../tools/run_tests_parallel.py --dir tests --workers 4
   uv build --no-sources
 )
 ```
 
-Run `uv run --locked python -m unittest discover -s tests_legacy` when modifying frozen legacy reference-chip modules (`adapters/undine/`, `dac*`, `buffer_bank`, `sensor`). Pass `-p test_search.py` to narrow discovery. Real Undine and independent replay tests skip by default; see [the Undine guide](packages/prism-cli/adapters/undine/README.md) when running in a dedicated EDA environment. `test_undine_ci.py` verifies intake, decisions, revocation, and old-history read restrictions using an isolated HOME and disposable keys; `PRISM_TEST_DAC=1` / `PRISM_TEST_SENSOR=1` enable real independent re-measurement. `test_undine_ci.py`, `test_work_pr.py`, and `test_binding.py` use real Git with mocked GitHub APIs and never open external PRs.
+Standard serial discovery (`uv run --locked python -m unittest discover -s tests`) remains fully supported. Run `uv run --locked python ../../tools/run_tests_parallel.py --dir tests_legacy --pythonpath tests_legacy:tests --workers 4` when modifying frozen legacy reference-chip modules (`adapters/undine/`, `dac*`, `buffer_bank`, `sensor`). Pass `-p test_search.py` to `unittest discover` to narrow discovery. Real Undine and independent replay tests skip by default; see [the Undine guide](packages/prism-cli/adapters/undine/README.md) when running in a dedicated EDA environment. `test_undine_ci.py` verifies intake, decisions, revocation, and old-history read restrictions using an isolated HOME and disposable keys; `PRISM_TEST_DAC=1` / `PRISM_TEST_SENSOR=1` enable real independent re-measurement. `test_undine_ci.py`, `test_work_pr.py`, and `test_binding.py` use real Git with mocked GitHub APIs and never open external PRs.
 
 ### Pi
 

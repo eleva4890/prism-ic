@@ -18,17 +18,33 @@ require_version types-PyYAML "$(python3 -I -c 'from importlib.metadata import ve
 require_version actionlint "$(actionlint -version | sed -n '1p')" 1.7.7
 require_version shellcheck "$(shellcheck --version | awk '/^version:/ {print $2}')" 0.9.0
 
-ruff check packages/prism-cli ci/undine ci/uid_handoff.py tools/yubikey tools/hg1_postmerge formal
-(
-  cd packages/prism-cli
-  python3 -I -m mypy --check-untyped-defs --ignore-missing-imports --explicit-package-bases \
-    prism_core prism_runtime adapters ../../ci/uid_handoff.py ../../tools/yubikey/*.py ../../tools/hg1_postmerge/build.py ../../formal/prover.py
-  # Each proof package has its own check.py module.
-  for package in hg1 hg2 budget dag; do
-    MYPYPATH=../../formal python3 -I -m mypy --check-untyped-defs --ignore-missing-imports --explicit-package-bases "../../formal/$package/check.py"
-  done
-)
-actionlint .github/workflows/*.yml
-shellcheck tools/check-static.sh tools/hg1_postmerge/run.sh.in tools/worker/*.sh packages/pi-extension/start.sh ci/undine/guest-hook ci/undine/guest-hg2 ci/undine/guest-bank ci/undine/guest-init ci/undine/guest-network
-node --check tools/worker/accept.mjs
-node --check packages/pi-extension/tests/live.mjs
+log_dir=$(mktemp -d)
+trap 'rm -rf "$log_dir"' EXIT
+
+declare -a pids=()
+declare -a names=()
+
+launch() {
+  local label="$1"
+  shift
+  "$@" >"$log_dir/$label.log" 2>&1 &
+  pids+=("$!")
+  names+=("$label")
+}
+
+launch ruff ruff check packages/prism-cli ci/undine ci/uid_handoff.py tools/yubikey tools/hg1_postmerge tools/run_tests_parallel.py formal
+launch mypy-main bash -c 'cd packages/prism-cli && python3 -I -m mypy --cache-dir "$1" --check-untyped-defs --ignore-missing-imports --explicit-package-bases prism_core prism_runtime adapters ../../ci/uid_handoff.py ../../tools/yubikey/*.py ../../tools/hg1_postmerge/build.py ../../tools/run_tests_parallel.py ../../formal/prover.py' _ "$log_dir/mypy-main"
+for package in hg1 hg2 budget dag; do
+  launch "mypy-$package" bash -c 'cd packages/prism-cli && MYPYPATH=../../formal python3 -I -m mypy --cache-dir "$1" --check-untyped-defs --ignore-missing-imports --explicit-package-bases "../../formal/$2/check.py"' _ "$log_dir/mypy-$package" "$package"
+done
+launch lint-shell bash -c 'set -euo pipefail; actionlint .github/workflows/*.yml; shellcheck tools/check-static.sh tools/hg1_postmerge/run.sh.in tools/worker/*.sh packages/pi-extension/start.sh ci/undine/guest-hook ci/undine/guest-hg2 ci/undine/guest-bank ci/undine/guest-init ci/undine/guest-network; node --check tools/worker/accept.mjs; node --check packages/pi-extension/tests/live.mjs'
+
+failed=0
+for i in "${!pids[@]}"; do
+  if ! wait "${pids[$i]}"; then
+    printf '=== Static check failed: %s ===\n' "${names[$i]}" >&2
+    cat "$log_dir/${names[$i]}.log" >&2
+    failed=1
+  fi
+done
+exit "$failed"

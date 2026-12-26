@@ -95,14 +95,15 @@ for key in ['W_frontend', 'W_qualifier']:
 host_fixture(folder, argv[2])
 `, temp, PRISM_CLI], { cwd: fileURLToPath(new URL('../../prism-cli/', import.meta.url)) });
   process.env.PRISM_CLI = join(temp, 'fixture-cli');
-  for (const [project, wrapper, expected, count] of [
+  const scenarios = [
     ['fresh', 'phase0-skeleton', 'pending_external_ci', 2], ['fresh', 'tapeout-gate', 'blocked', 0],
     ['fresh', 'distill-epoch', 'blocked', 0], ['measured', 'distill-epoch', 'mock_draft', 2],
     ['measured', 'tapeout-gate', 'pending_external_ci', 4], ['measured', 'refine-block', 'Pass', 0],
     ['failed', 'refine-block', 'mock_recommendation', 6], ['failed', 'refine-block', 'vetoed', 6],
     ['failed', 'refine-block', 'exhausted', 5], ['eco', 'refine-block', 'exhausted', 5],
     ['advice', 'refine-block', 'exhausted', 5], ['forecast', 'refine-block', 'Pass', 1],
-  ]) {
+  ];
+  const runScenario = async ([project, wrapper, expected, count], idx) => {
     const cwd = join(temp, project);
     const { modelAliases } = JSON.parse(readFileSync(join(cwd, '.pi/pi-extensible-workflows/settings.json')));
     const models = new Set(Object.values(modelAliases).map(x => x.split(':')[0]));
@@ -118,7 +119,7 @@ host_fixture(folder, argv[2])
     const bridge = withWorkflowFunctions({
       async worktree(owner) {
         assert.ok(!trees.has(owner));
-        const path = join(temp, `tree-${project}-${expected}-${trees.size}`);
+        const path = join(temp, `tree-${idx}-${project}-${expected}-${trees.size}`);
         git(cwd, 'worktree', 'add', '--detach', '-q', path, launch);
         trees.set(owner, path);
         return { path, branch: 'HEAD' };
@@ -206,7 +207,7 @@ host_fixture(folder, argv[2])
         assert.ok(Value.Check(options.outputSchema, reply));
         return reply;
       },
-    }, { replay: async () => undefined, complete: async () => {} }, { cwd, runId: 'local-test', signal }, reg);
+    }, { replay: async () => undefined, complete: async () => {} }, { cwd, runId: `local-test-${idx}`, signal }, reg);
     const script = readFileSync(join(cwd, 'workflows', `${wrapper}.js`), 'utf8');
     const refine = wrapper === 'refine-block';
     const args = refine ? { node: 'W_frontend', base: ['failed', 'eco', 'advice'].includes(project) ? git(cwd, 'rev-parse', 'HEAD^') : launch } : { epoch: 1 };
@@ -260,8 +261,28 @@ host_fixture(folder, argv[2])
       assert.equal(git(dir, 'rev-parse', 'HEAD'), launch);
       assert.equal(git(dir, 'status', '--porcelain'), '');
     }
-    console.log(project, wrapper, expected, calls);
-  }
+    return [project, wrapper, expected, calls];
+  };
+  const results = new Array(scenarios.length);
+  const byProject = new Map();
+  scenarios.forEach((item, idx) => {
+    const group = byProject.get(item[0]) ?? [];
+    group.push([item, idx]);
+    byProject.set(item[0], group);
+  });
+  // Schedule largest project buckets first (LPT) so different Git repos run in parallel with zero lock contention.
+  const buckets = [...byProject.values()].sort((a, b) => b.length - a.length);
+  let nextBucket = 0;
+  const workerCount = Math.min(4, buckets.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextBucket < buckets.length) {
+      const bucket = buckets[nextBucket++];
+      for (const [item, idx] of bucket) {
+        results[idx] = await runScenario(item, idx);
+      }
+    }
+  }));
+  for (const row of results) console.log(...row);
   // The host begins a fresh registry and owns the whole foreground run through session_shutdown.
   const {foreground} = await import('./foreground.mjs');
   const root = join(temp, 'failed');

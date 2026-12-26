@@ -39,6 +39,19 @@ REPO = OWNER+'/prism-stage0-dac4'
 JOBS = 'actions/runs/42/attempts/2/jobs?per_page=100'
 RUN = '00000001-0000-4000-8000-000000000001'
 CHECKPOINT = '00000001-0000-4000-8000-000000000002'
+_KEYPAIR_CACHE: tuple[bytes, bytes, str] | None = None
+
+
+def _fixture_keypair() -> tuple[bytes, bytes, str]:
+    global _KEYPAIR_CACHE
+    if _KEYPAIR_CACHE is None:
+        with TemporaryDirectory(prefix='prism-key-cache-') as folder:
+            key = Path(folder) / 'human'
+            subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True)
+            pub = Path(folder) / 'human.pub'
+            fp = subprocess.check_output(['ssh-keygen', '-lf', pub, '-E', 'sha256']).decode().split()[1]
+            _KEYPAIR_CACHE = (key.read_bytes(), pub.read_bytes(), fp)
+    return _KEYPAIR_CACHE
 
 
 def fixture_adapter(folder, chip, build=None):
@@ -110,9 +123,11 @@ class UndineCITests(unittest.TestCase):
         self.request_args = (self.root, self.base, 1, PIN, self.engine_root, ENGINE, self.sub, digest(answer), self.work, self.pin)
         self.args = (self.root, 123, self.engine_root, ENGINE, PIN)
         self.key = t/'human'
-        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', self.key], check=True)
+        priv_bytes, pub_bytes, fp = _fixture_keypair()
+        self.key.write_bytes(priv_bytes)
+        self.key.chmod(0o600)
         pub = t/'human.pub'
-        fp = subprocess.check_output(['ssh-keygen', '-lf', pub, '-E', 'sha256']).decode().split()[1]
+        pub.write_bytes(pub_bytes)
         self.registration = (self.root, 123, self.repo, 'test-human', pub, fp)
         if register:
             identity = {'credential': 'ab'*128, 'user_id': 'b'*64, 'rp': personal.RP}

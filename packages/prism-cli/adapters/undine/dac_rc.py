@@ -10,7 +10,7 @@ for bus, direction in (('ua', 'INOUT'), ('ui_in', 'INPUT'), ('uio_in', 'INPUT'),
 
 
 def testbench(width, case=None, *, tile=None):
-    _, original = dac.work_inputs(width) if case is None else dac.pvt_inputs(case, width)
+    original = dac.spice_deck(width, case)
     deck = original.decode('ascii')
     # Replace just the DUT. Keep the 500 ohm path, both loads and the selected rail.
     source = '* extracted DAC core\n.include rc.spice\nXD d0 d1 d2 d3 ua0 vdd 0 '

@@ -91,6 +91,42 @@ def read_tree(root, sha):
     return entries
 
 
+def read_blobs(root, oids):
+    """Fetch multiple Git blobs in one `git cat-file --batch` call with strict framing checks."""
+    unique = list(dict.fromkeys(oids))
+    if not unique:
+        return {}
+    for oid in unique:
+        if not isinstance(oid, bytes) or len(oid) != 40 or any(b not in b'0123456789abcdef' for b in oid):
+            raise ValueError('invalid git blob object id')
+    raw = git(root, 'cat-file', '--batch', data=b'\n'.join(unique) + b'\n')
+    blobs: dict[bytes, bytes] = {}
+    pos = 0
+    total = len(raw)
+    for oid in unique:
+        nl = raw.find(b'\n', pos)
+        if nl < 0:
+            raise ValueError('unexpected git cat-file --batch blob header')
+        header = raw[pos:nl].split()
+        if len(header) != 3 or header[0] != oid or header[1] != b'blob':
+            raise ValueError('unexpected git cat-file --batch blob header')
+        try:
+            size = int(header[2])
+        except ValueError as exc:
+            raise ValueError('unexpected git cat-file --batch blob header') from exc
+        if size < 0 or size > 4 * 1024**2:
+            raise ValueError('oversized git blob')
+        start = nl + 1
+        end = start + size
+        if end >= total or raw[end:end + 1] != b'\n':
+            raise ValueError('truncated git cat-file --batch blob payload')
+        blobs[oid] = raw[start:end]
+        pos = end + 1
+    if pos != total:
+        raise ValueError('trailing bytes in git cat-file --batch output')
+    return blobs
+
+
 def changed_files(before, after):
     return {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
 
@@ -200,6 +236,8 @@ class Source:
             mismatch = self.original.keys() ^ paths
             if mismatch:
                 raise ValueError(f'write_scope: added, removed or renamed path: {min(mismatch)!r}')
+        needed = [oid for key, oid in head.items() if not (fast and key in allowed)]
+        blobs = read_blobs(self.root, needed)
         data = {}
         for key, oid in head.items():
             if key not in allowed and oid != self.original[key]:
@@ -214,7 +252,7 @@ class Source:
             if editable:
                 data[key] = current
             else:
-                blob = git(self.root, 'cat-file', 'blob', oid)
+                blob = blobs[oid]
                 if current != blob:
                     raise ValueError(f'write_scope: uncommitted change: {key!r}')
                 data[key] = blob
@@ -241,4 +279,5 @@ class Revision(Source):
             raise ValueError('replayed revision violates write_scope')
         if tree.keys() != self.original.keys():
             raise ValueError('replayed revision changed file set')
-        return {k: git(self.root, 'cat-file', 'blob', oid) for k, oid in tree.items()}
+        blobs = read_blobs(self.root, tree.values())
+        return {k: blobs[oid] for k, oid in tree.items()}

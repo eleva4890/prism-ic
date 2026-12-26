@@ -87,12 +87,12 @@
   set -eu
   cd packages/prism-cli
   uv lock --check
-  uv run --locked python -m unittest discover -s tests
+  uv run --locked python ../../tools/run_tests_parallel.py --dir tests --workers 4
   uv build --no-sources
 )
 ```
 
-レガシー参照チップ領域（`adapters/undine/`・`dac*`・`buffer_bank`・`sensor`）を変更したときは `uv run --locked python -m unittest discover -s tests_legacy` も実行する。絞り込みは `discover -s tests` に `-p test_search.py` などを追加。既定では実 Undine と独立 replay がスキップされる。必要なら [専用環境での手順](packages/prism-cli/adapters/undine/README.ja.md) を追加する。`test_undine_ci.py` は隔離した HOME と使い捨ての鍵で審査取込・裁定・取消と旧履歴の読取制限を検証する。`PRISM_TEST_DAC=1` / `PRISM_TEST_SENSOR=1` では専用環境で独立再測定も行う。`test_undine_ci.py`、`test_work_pr.py` と `test_binding.py` は実 Git と模擬 GitHub API を使い、外部 PR を作らない。通常の試験では `ci-verify` も実 GitHub に接続しない。
+従来の直列実行（`uv run --locked python -m unittest discover -s tests`）もそのまま使える。レガシー参照チップ領域（`adapters/undine/`・`dac*`・`buffer_bank`・`sensor`）を変更したときは `uv run --locked python ../../tools/run_tests_parallel.py --dir tests_legacy --pythonpath tests_legacy:tests --workers 4` も実行する。絞り込みは `unittest discover -s tests` に `-p test_search.py` などを追加。既定では実 Undine と独立 replay がスキップされる。必要なら [専用環境での手順](packages/prism-cli/adapters/undine/README.ja.md) を追加する。`test_undine_ci.py` は隔離した HOME と使い捨ての鍵で審査取込・裁定・取消と旧履歴の読取制限を検証する。`PRISM_TEST_DAC=1` / `PRISM_TEST_SENSOR=1` では専用環境で独立再測定も行う。`test_undine_ci.py`、`test_work_pr.py` と `test_binding.py` は実 Git と模擬 GitHub API を使い、外部 PR を作らない。通常の試験では `ci-verify` も実 GitHub に接続しない。
 
 ### Pi
 
