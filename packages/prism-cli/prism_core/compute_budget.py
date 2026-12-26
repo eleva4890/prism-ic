@@ -124,15 +124,15 @@ def evaluate_compute_budget(
     if type(usage_verified) is not bool:
         raise ValueError(f'expected bool for {label_prefix}.usage_verified')
 
-    billing_mode_raw = policy.get('billing_mode')
-    if billing_mode_raw is None:
-        billing_mode = 'metered'
-        allow_zero_usd = True  # HG2 layer0.budget_accounting omits billing_mode even for subscription plans
-    else:
+    if 'billing_mode' in policy:
+        billing_mode_raw = policy['billing_mode']
         if not isinstance(billing_mode_raw, str) or billing_mode_raw not in BILLING_MODES:
             raise ValueError('compute_budget.billing_mode must be metered, subscription, or included')
         billing_mode = billing_mode_raw
         allow_zero_usd = billing_mode in ('subscription', 'included')
+    else:
+        billing_mode = 'metered'
+        allow_zero_usd = True  # HG2 layer0.budget_accounting omits billing_mode even for subscription plans
 
     if allow_zero_usd:
         hard_cap_usd = require_nonneg_int(policy.get('hard_cap_usd_cents'), f'{label_prefix}.hard_cap_usd_cents')
@@ -143,7 +143,7 @@ def evaluate_compute_budget(
     max_attempts = require_pos_int(policy.get('max_attempts'), f'{label_prefix}.max_attempts')
 
     max_tokens: int | None = None
-    if 'max_tokens' in policy and policy['max_tokens'] is not None:
+    if 'max_tokens' in policy:
         max_tokens = require_pos_int(policy['max_tokens'], f'{label_prefix}.max_tokens')
 
     warn_raw = policy.get('warn_pct', 80)
@@ -296,16 +296,20 @@ def evaluate_compute_budget_compliance(budget_accounting: dict[str, Any]) -> lis
         'max_cpu_minutes': budget_accounting['max_cpu_minutes'],
         'max_attempts': budget_accounting['max_attempts'],
     }
-    has_tokens = 'max_tokens' in budget_accounting and 'spent_tokens' in budget_accounting
-    if has_tokens:
-        policy['max_tokens'] = budget_accounting['max_tokens']
+    if 'billing_mode' in budget_accounting:
+        policy['billing_mode'] = budget_accounting['billing_mode']
+    if 'max_tokens' in budget_accounting:
+        policy['max_tokens'] = require_pos_int(budget_accounting['max_tokens'], 'budget.max_tokens')
+    spent_tokens_val: int | None = None
+    if 'spent_tokens' in budget_accounting:
+        spent_tokens_val = require_nonneg_int(budget_accounting['spent_tokens'], 'budget.spent_tokens')
 
     res = evaluate_compute_budget(
         policy,
         spent_cpu_minutes=budget_accounting['spent_cpu_minutes'],
         spent_usd_cents=budget_accounting['spent_usd_cents'],
         attempts_used=budget_accounting['attempts_used'],
-        spent_tokens=budget_accounting['spent_tokens'] if has_tokens else None,
+        spent_tokens=spent_tokens_val,
         usage_verified=usage_verified,
         enforce_stop_pct=False,
         label_prefix='budget',
@@ -377,13 +381,12 @@ def validate_accounting_document(doc: dict[str, Any], *, epoch: int) -> tuple[di
         raise ValueError('compute budget accounting document must be a JSON object')
     if doc.get('schema') != ACCOUNTING_SCHEMA:
         raise ValueError('unsupported compute budget accounting schema')
-    if 'accounting_sha256' in doc:
-        recorded_sha = hex_digest(doc['accounting_sha256'], 'accounting_sha256')
-        body = {k: v for k, v in doc.items() if k != 'accounting_sha256'}
-        if digest(body) != recorded_sha:
-            raise ValueError('tampered compute budget accounting ledger')
-    else:
-        body = dict(doc)
+    if 'accounting_sha256' not in doc:
+        raise ValueError('missing required accounting_sha256 in compute budget accounting ledger')
+    recorded_sha = hex_digest(doc['accounting_sha256'], 'accounting_sha256')
+    body = {k: v for k, v in doc.items() if k != 'accounting_sha256'}
+    if digest(body) != recorded_sha:
+        raise ValueError('tampered compute budget accounting ledger')
 
     required_fields = {
         'schema',
@@ -394,10 +397,10 @@ def validate_accounting_document(doc: dict[str, Any], *, epoch: int) -> tuple[di
         'attempts_by_work',
         'spent_usd_cents',
         'spent_tokens',
+        'epochs',
     }
-    allowed_fields = set(required_fields) | {'epochs'}
-    if not (required_fields <= set(body.keys()) <= allowed_fields):
-        fields(body, required_fields | ({'epochs'} if 'epochs' in body else set()), 'compute budget accounting')
+    if set(body.keys()) != required_fields:
+        fields(body, required_fields, 'compute budget accounting')
 
     top_ep = require_pos_int(body['epoch'], 'accounting.epoch')
     top_cpu = require_nonneg_int(body['spent_cpu_ms'], 'accounting.spent_cpu_ms')
@@ -414,36 +417,47 @@ def validate_accounting_document(doc: dict[str, Any], *, epoch: int) -> tuple[di
         str(k): require_nonneg_int(v, f'accounting.attempts_by_work.{k}')
         for k, v in sorted(raw_by_work.items())
     }
+    top_entry = {
+        'spent_cpu_ms': top_cpu,
+        'attempts_used': top_att,
+        'attempts_by_work': top_by_work,
+        'spent_usd_cents': top_usd,
+        'spent_tokens': top_tok,
+    }
 
+    epoch_entry_fields = {
+        'spent_cpu_ms',
+        'attempts_used',
+        'attempts_by_work',
+        'spent_usd_cents',
+        'spent_tokens',
+    }
     epochs_map: dict[str, dict[str, Any]] = {}
-    if 'epochs' in body:
-        raw_epochs = body['epochs']
-        if not isinstance(raw_epochs, dict):
-            raise ValueError('accounting.epochs must be a mapping')
-        for ek, ev in sorted(raw_epochs.items()):
-            if not isinstance(ek, str) or not ek.isdigit() or int(ek) < 1 or not isinstance(ev, dict):
-                raise ValueError(f'invalid accounting epoch entry: {ek!r}')
-            raw_bw = ev.get('attempts_by_work')
-            if not isinstance(raw_bw, dict):
-                raise ValueError(f'invalid epochs.{ek}.attempts_by_work')
-            epochs_map[ek] = {
-                'spent_cpu_ms': require_nonneg_int(ev.get('spent_cpu_ms'), f'epochs.{ek}.spent_cpu_ms'),
-                'attempts_used': require_nonneg_int(ev.get('attempts_used'), f'epochs.{ek}.attempts_used'),
-                'attempts_by_work': {
-                    str(wk): require_nonneg_int(wv, f'epochs.{ek}.attempts_by_work.{wk}')
-                    for wk, wv in sorted(raw_bw.items())
-                },
-                'spent_usd_cents': require_nonneg_int(ev.get('spent_usd_cents'), f'epochs.{ek}.spent_usd_cents'),
-                'spent_tokens': require_nonneg_int(ev.get('spent_tokens'), f'epochs.{ek}.spent_tokens'),
-            }
-    if str(top_ep) not in epochs_map:
-        epochs_map[str(top_ep)] = {
-            'spent_cpu_ms': top_cpu,
-            'attempts_used': top_att,
-            'attempts_by_work': top_by_work,
-            'spent_usd_cents': top_usd,
-            'spent_tokens': top_tok,
+    raw_epochs = body['epochs']
+    if not isinstance(raw_epochs, dict):
+        raise ValueError('accounting.epochs must be a mapping')
+    for ek, ev in sorted(raw_epochs.items()):
+        if not isinstance(ek, str) or not ek.isdigit() or int(ek) < 1 or not isinstance(ev, dict):
+            raise ValueError(f'invalid accounting epoch entry: {ek!r}')
+        if set(ev.keys()) != epoch_entry_fields:
+            fields(ev, epoch_entry_fields, f'accounting.epochs.{ek}')
+        raw_bw = ev['attempts_by_work']
+        if not isinstance(raw_bw, dict):
+            raise ValueError(f'invalid epochs.{ek}.attempts_by_work')
+        epochs_map[ek] = {
+            'spent_cpu_ms': require_nonneg_int(ev['spent_cpu_ms'], f'epochs.{ek}.spent_cpu_ms'),
+            'attempts_used': require_nonneg_int(ev['attempts_used'], f'epochs.{ek}.attempts_used'),
+            'attempts_by_work': {
+                str(wk): require_nonneg_int(wv, f'epochs.{ek}.attempts_by_work.{wk}')
+                for wk, wv in sorted(raw_bw.items())
+            },
+            'spent_usd_cents': require_nonneg_int(ev['spent_usd_cents'], f'epochs.{ek}.spent_usd_cents'),
+            'spent_tokens': require_nonneg_int(ev['spent_tokens'], f'epochs.{ek}.spent_tokens'),
         }
+    if str(top_ep) not in epochs_map:
+        raise ValueError(f'missing current epoch {top_ep} in compute budget accounting.epochs')
+    if epochs_map[str(top_ep)] != top_entry:
+        raise ValueError(f'inconsistent compute budget accounting between top-level and epochs[{str(top_ep)!r}]')
 
     entry = epochs_map.get(
         str(ep),

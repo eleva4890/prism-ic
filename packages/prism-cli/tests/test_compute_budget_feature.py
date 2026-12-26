@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 import ast
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from prism_core import compute_budget, hg2_dossier
 from prism_core.canonical import canonical, digest
 from prism_core.chip_dag import build_work_receipt
-from prism_runtime import oracle_runner
+from prism_runtime import cli, oracle_runner
 
 PACKAGE = Path(__file__).resolve().parents[1]
 
@@ -441,17 +444,13 @@ class ExplorationBudgetEnforcementTests(unittest.TestCase):
                 self.assertTrue(cbs['hard_stop'], cbs)
                 self.assertEqual(cbs['status'], 'STOP')
                 self.assertGreater(cbs['usage']['spent_cpu_ms'], 51_000)
-                if scheduler == 'frontier':
-                    # Frontier dispatches at most max_workers=2 initially, then halts W_c/W_d!
-                    self.assertLessEqual(len(rep['executed_works']), 2)
-                    self.assertTrue(rep.get('budget_stopped_works'), rep)
-                    self.assertTrue(
-                        any(t['resolution'] == 'budget_stopped' for t in rep['frontier_trace']),
-                        rep['frontier_trace'],
-                    )
-                else:
-                    # Wave checks before each submit; once in-flight/committed crosses 51_000ms, later nodes stop.
-                    self.assertTrue(rep['executed_works'])
+                # Both frontier and wave must halt pending/queued works once cumulative CPU crosses 51_000ms.
+                self.assertLessEqual(len(rep['executed_works']), 2)
+                self.assertTrue(rep.get('budget_stopped_works'), rep)
+                self.assertTrue(
+                    any(t['resolution'] == 'budget_stopped' for t in rep['frontier_trace']),
+                    rep['frontier_trace'],
+                )
 
                 # Verify persisted accounting file is monotonically updated and valid
                 persisted = json.loads(budget_p.read_text(encoding='utf-8'))
@@ -518,6 +517,291 @@ class ExplorationBudgetEnforcementTests(unittest.TestCase):
                 )
                 self.assertEqual(env['receipt_sha256'], rebuilt['receipt_sha256'])
                 self.assertEqual(digest(env['receipt']), env['receipt_sha256'])
+
+
+class F3VerificationRegressionTests(unittest.TestCase):
+    """Regression coverage for F3 independent verification findings #1, #2, #3, #4, and #6."""
+
+    def test_f3_finding_1_pr_ci_and_cli_fail_closed_on_budget_stop_and_preserve_status(self):
+        # 1A. Paired control for run_chip_pr_ci: 10 ms step -> Pass; 51_001 ms step -> Fail with STOP reasons.
+        for step_ms, expect_pass in ((10, True), (51_001, False)):
+            with self.subTest(step_ms=step_ms), TemporaryDirectory(prefix=f'prism-f3-1a-{step_ms}-') as td:
+                repo = Path(td) / 'chip'
+                base_sha, _plan, _bud = _make_multi_work_budget_repo(
+                    repo, works=('W_a', 'W_b', 'W_c'), max_cpu_minutes=1, stop_pct=85, max_attempts=3,
+                )
+                _git(repo, 'checkout', '-q', '-b', 'cand')
+                (repo / 'workspace/cells/W_a/design.json').write_text(
+                    json.dumps({'area_um2': 5500, 'idd_ua': 3, 'gain_db': 46}), encoding='utf-8',
+                )
+                cand_sha = _commit(repo, 'candidate W_a update')
+                _git(repo, 'checkout', '-q', 'main')
+                _git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', '--no-ff', 'cand', '-m', 'merge')
+                merge_sha = _git(repo, 'rev-parse', 'HEAD')
+
+                clock = [1_000_000_000]
+                real_exec = oracle_runner._execute_work_in_isolated_scratch
+
+                def _stepped_exec(*args, **kwargs):
+                    res = real_exec(*args, **kwargs)
+                    clock[0] += step_ms * 1_000_000
+                    return res
+
+                with (
+                    patch.object(oracle_runner.time, 'monotonic_ns', side_effect=lambda: clock[0]),
+                    patch.object(oracle_runner, '_execute_work_in_isolated_scratch', side_effect=_stepped_exec),
+                ):
+                    ci_rep = oracle_runner.run_chip_pr_ci(repo, base_sha, cand_sha, merge_sha, max_workers=1)
+
+                self.assertIs(ci_rep['can_tapeout'], False)
+                self.assertIs(ci_rep['can_promote'], False)
+                if expect_pass:
+                    self.assertEqual(ci_rep['result'], 'Pass')
+                    self.assertEqual(ci_rep['executed_works'], ['W_a', 'W_b', 'W_c'])
+                    self.assertNotIn('budget_stopped_works', ci_rep)
+                else:
+                    self.assertEqual(ci_rep['result'], 'Fail')
+                    self.assertEqual(ci_rep['executed_works'], ['W_a'])
+                    self.assertEqual(ci_rep['budget_stopped_works'], ['W_b', 'W_c'])
+                    self.assertEqual(ci_rep['compute_budget_status']['status'], 'STOP')
+                    self.assertIs(ci_rep['compute_budget_status']['hard_stop'], True)
+                    self.assertIn('budget_stopped', ci_rep['stop_reasons'])
+
+        # 1B. oracle-dag CLI after max_attempts exhausted must return non-zero and preserve STOP + violations.
+        with TemporaryDirectory(prefix='prism-f3-1b-') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            head, _plan, _bud = _make_multi_work_budget_repo(
+                repo, works=('W_a',), max_cpu_minutes=10, stop_pct=85, max_attempts=2,
+            )
+            ledger = base / 'trials.jsonl'
+            progress_p = base / 'progress.json'
+            for _ in range(2):
+                r = oracle_runner.run_work_oracle(
+                    repo, head, head, 'W_a', allow_unfrozen_dry_run=True, trial_ledger=ledger,
+                )
+                self.assertEqual(r['gate']['result'], 'Pass')
+
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main([
+                    'oracle-dag', '--dry-run-unfrozen',
+                    '--root', str(repo),
+                    '--frozen', head,
+                    '--trial-ledger', str(ledger),
+                    '--progress-out', str(progress_p),
+                    '--json',
+                ])
+            self.assertNotEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload['executed_works'], [])
+            self.assertEqual(payload['budget_stopped_works'], ['W_a'])
+            cbs = payload['compute_budget_status']
+            self.assertEqual(cbs['status'], 'STOP')
+            self.assertIs(cbs['hard_stop'], True)
+            self.assertTrue(any('compute_budget_exceeded:attempts (3 > 2)' in v for v in cbs['violations']), cbs)
+
+    def test_f3_finding_2_resume_merges_receipts_in_monotonically_and_tracks_readonly_receipts(self):
+        # 2A. Resuming from receipts_in=R with a brand-new empty trial_ledger preserves prior CPU/attempts/tokens.
+        with TemporaryDirectory(prefix='prism-f3-2a-') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            head, _plan, _bud = _make_multi_work_budget_repo(
+                repo, works=('W_a',), max_cpu_minutes=10, stop_pct=85, max_attempts=4, sleep_ms=20,
+            )
+            rec_p = base / 'receipts.json'
+            rep1 = oracle_runner.run_chip_dag(
+                repo, head, head,
+                allow_unfrozen_dry_run=True, receipts_out=rec_p, spent_tokens=912,
+            )
+            cpu1 = rep1['compute_budget_status']['usage']['spent_cpu_ms']
+            self.assertGreater(cpu1, 0)
+            self.assertEqual(rep1['compute_budget_status']['usage']['attempts_used'], 1)
+            self.assertEqual(rep1['compute_budget_status']['usage']['spent_tokens'], 912)
+
+            empty_tl = base / 'new_trials.jsonl'
+            rep2 = oracle_runner.run_chip_dag(
+                repo, head, head,
+                allow_unfrozen_dry_run=True, receipts_in=rec_p, trial_ledger=empty_tl,
+            )
+            self.assertEqual(rep2['executed_works'], [])
+            self.assertEqual(rep2['reused_works'], ['W_a'])
+            u2 = rep2['compute_budget_status']['usage']
+            self.assertEqual(u2['spent_cpu_ms'], cpu1)
+            self.assertEqual(u2['attempts_used'], 1)
+            self.assertEqual(u2['spent_tokens'], 912)
+
+        # 2B. Repeated runs with only receipts_in=R (no receipts_out/trial_ledger/budget_ledger) enforce max_attempts=2.
+        with TemporaryDirectory(prefix='prism-f3-2b-') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            head, _plan, _bud = _make_multi_work_budget_repo(
+                repo, works=('W_a',), max_cpu_minutes=10, stop_pct=85, max_attempts=2,
+            )
+            rec_p = base / 'receipts.json'
+            rep1 = oracle_runner.run_chip_dag(repo, head, head, allow_unfrozen_dry_run=True, receipts_out=rec_p)
+            self.assertEqual(rep1['executed_works'], ['W_a'])
+            rec_bytes_before = rec_p.read_bytes()
+
+            (repo / 'workspace/cells/W_a/design.json').write_text(
+                json.dumps({'area_um2': 5200, 'idd_ua': 2, 'gain_db': 70}), encoding='utf-8',
+            )
+            cand2 = _commit(repo, 'edit W_a')
+
+            # Second overall attempt (with only receipts_in=R) succeeds and records attempts_used=2.
+            rep2 = oracle_runner.run_chip_dag(repo, head, cand2, allow_unfrozen_dry_run=True, receipts_in=rec_p)
+            self.assertEqual(rep2['executed_works'], ['W_a'])
+            self.assertEqual(rep2['compute_budget_status']['usage']['attempts_used'], 2)
+            self.assertEqual(rec_p.read_bytes(), rec_bytes_before)
+
+            # Third overall attempt (still only receipts_in=R) must be blocked by max_attempts=2!
+            rep3 = oracle_runner.run_chip_dag(repo, head, cand2, allow_unfrozen_dry_run=True, receipts_in=rec_p)
+            self.assertEqual(rep3['executed_works'], [])
+            self.assertEqual(rep3['budget_stopped_works'], ['W_a'])
+            self.assertEqual(rep3['compute_budget_status']['status'], 'STOP')
+            self.assertIs(rep3['compute_budget_status']['hard_stop'], True)
+            self.assertEqual(rep3['compute_budget_status']['usage']['attempts_used'], 2)
+            self.assertEqual(rec_p.read_bytes(), rec_bytes_before)
+
+    def test_f3_finding_3_accounting_requires_sha256_and_epoch_consistency(self):
+        valid_doc = compute_budget.build_accounting_document(
+            epoch=1, spent_cpu_ms=51_001, attempts_used=0, attempts_by_work={},
+        )
+        # Missing accounting_sha256 must be rejected fail-closed.
+        no_sha = {k: v for k, v in valid_doc.items() if k != 'accounting_sha256'}
+        with self.assertRaisesRegex(ValueError, 'accounting_sha256'):
+            compute_budget.validate_accounting_document(no_sha, epoch=1)
+
+        # Explicit null accounting_sha256 must be rejected.
+        with self.assertRaisesRegex(ValueError, 'accounting_sha256'):
+            compute_budget.validate_accounting_document({**no_sha, 'accounting_sha256': None}, epoch=1)
+
+        # Mutated epochs["1"] with top-level mismatch must be rejected even with a recomputed accounting_sha256!
+        mismatched_body = {
+            **no_sha,
+            'epochs': {
+                '1': {
+                    'spent_cpu_ms': 0,
+                    'attempts_used': 0,
+                    'attempts_by_work': {},
+                    'spent_usd_cents': 0,
+                    'spent_tokens': 0,
+                },
+            },
+        }
+        rehashed_mismatch = {**mismatched_body, 'accounting_sha256': digest(mismatched_body)}
+        with self.assertRaisesRegex(ValueError, 'inconsistent compute budget accounting'):
+            compute_budget.validate_accounting_document(rehashed_mismatch, epoch=1)
+
+        # Removing accounting_sha256 + zeroing epochs["1"] on disk must block run_work_oracle fail-closed.
+        with TemporaryDirectory(prefix='prism-f3-3-') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            head, _plan, _bud = _make_multi_work_budget_repo(
+                repo, works=('W_a',), max_cpu_minutes=1, stop_pct=85, max_attempts=3,
+            )
+            tl = base / 'trials.jsonl'
+            sidecar = base / 'trials.jsonl.budget.json'
+            sidecar.write_bytes(canonical(mismatched_body) + b'\n')
+            with self.assertRaisesRegex(ValueError, 'accounting_sha256'):
+                oracle_runner.run_work_oracle(repo, head, head, 'W_a', allow_unfrozen_dry_run=True, trial_ledger=tl)
+
+    def test_f3_finding_4_wave_stops_queued_works_and_work_oracle_records_failed_attempts(self):
+        # 4A. Wave mode with 4 independent Works, 2 workers, 50_900 ms seed, 140 ms each stops queued Works 3 & 4.
+        with TemporaryDirectory(prefix='prism-f3-4a-') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            head, _plan, _bud = _make_multi_work_budget_repo(
+                repo,
+                works=('W_a', 'W_b', 'W_c', 'W_d'),
+                max_cpu_minutes=1,
+                stop_pct=85,
+                max_attempts=4,
+                sleep_ms=140,
+            )
+            budget_p = base / 'wave_budget.json'
+            seed = compute_budget.build_accounting_document(
+                epoch=1, spent_cpu_ms=50_900, attempts_used=0, attempts_by_work={},
+            )
+            budget_p.write_bytes(canonical(seed) + b'\n')
+            rep = oracle_runner.run_chip_dag(
+                repo, head, head,
+                allow_unfrozen_dry_run=True, budget_ledger=budget_p, max_workers=2, scheduler='wave',
+            )
+            self.assertLessEqual(len(rep['executed_works']), 2, rep)
+            self.assertEqual(len(rep['executed_works']) + len(rep.get('budget_stopped_works') or []), 4)
+            self.assertEqual(rep['compute_budget_status']['status'], 'STOP')
+            self.assertIs(rep['compute_budget_status']['hard_stop'], True)
+
+        # 4B. Failing oracle (exit 1) in run_work_oracle still records attempts & CPU ms so attempt 3 is blocked!
+        with TemporaryDirectory(prefix='prism-f3-4b-') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            head, _plan, _bud = _make_multi_work_budget_repo(
+                repo, works=('W_a',), max_cpu_minutes=10, stop_pct=85, max_attempts=2,
+            )
+            (repo / 'workspace/cells/W_a/design.json').write_text('{}', encoding='utf-8')
+            bad_cand = _commit(repo, 'broken design causing oracle exit 1')
+            tl = base / 'trials.jsonl'
+            sidecar = base / 'trials.jsonl.budget.json'
+
+            for expected_att in (1, 2):
+                with self.assertRaisesRegex(ValueError, 'oracle exited non-zero'):
+                    oracle_runner.run_work_oracle(
+                        repo, head, bad_cand, 'W_a', allow_unfrozen_dry_run=True, trial_ledger=tl,
+                    )
+                self.assertTrue(sidecar.is_file())
+                acct, _ = compute_budget.validate_accounting_document(json.loads(sidecar.read_text(encoding='utf-8')), epoch=1)
+                self.assertEqual(acct['attempts_used'], expected_att)
+                self.assertEqual(acct['attempts_by_work']['W_a'], expected_att)
+
+            with patch.object(oracle_runner, '_exec_oracle', side_effect=AssertionError('third oracle must not run')):
+                with self.assertRaisesRegex(ValueError, r'compute_budget_exceeded:attempts \(3 > 2\)'):
+                    oracle_runner.run_work_oracle(
+                        repo, head, bad_cand, 'W_a', allow_unfrozen_dry_run=True, trial_ledger=tl,
+                    )
+
+    def test_f3_finding_6_hg2_budget_accounting_rejects_explicit_null_optional_keys(self):
+        base_acct = {
+            'hard_cap_usd_cents': 1000,
+            'spent_usd_cents': 100,
+            'max_cpu_minutes': 60,
+            'spent_cpu_minutes': 10,
+            'attempts_used': 1,
+            'max_attempts': 4,
+        }
+        # Omitted optional keys -> accepted.
+        self.assertEqual(hg2_dossier.evaluate_compute_budget_compliance(dict(base_acct)), [])
+        # Both present and exceeding -> violation reported.
+        self.assertEqual(
+            hg2_dossier.evaluate_compute_budget_compliance({**base_acct, 'max_tokens': 1000, 'spent_tokens': 1001}),
+            ['compute_budget_exceeded:tokens (1001 > 1000)'],
+        )
+        # Explicit None (null) in either or both optional keys must raise ValueError!
+        for bad_patch in (
+            {'max_tokens': None, 'spent_tokens': 1001},
+            {'max_tokens': 1000, 'spent_tokens': None},
+            {'max_tokens': None, 'spent_tokens': None},
+            {'max_tokens': None},
+            {'spent_tokens': None},
+            {'billing_mode': None},
+            {'usage_verified': None},
+        ):
+            with self.subTest(bad_patch=bad_patch):
+                with self.assertRaises(ValueError):
+                    hg2_dossier.evaluate_compute_budget_compliance({**base_acct, **bad_patch})
+
+        # Direct evaluate_compute_budget policy with explicit null max_tokens or billing_mode must also fail closed.
+        with self.assertRaisesRegex(ValueError, 'max_tokens'):
+            compute_budget.evaluate_compute_budget(
+                {'hard_cap_usd_cents': 100, 'max_cpu_minutes': 10, 'max_attempts': 2, 'max_tokens': None},
+                spent_cpu_ms=0,
+            )
+        with self.assertRaisesRegex(ValueError, 'billing_mode'):
+            compute_budget.evaluate_compute_budget(
+                {'hard_cap_usd_cents': 100, 'max_cpu_minutes': 10, 'max_attempts': 2, 'billing_mode': None},
+                spent_cpu_ms=0,
+            )
 
 
 if __name__ == '__main__':

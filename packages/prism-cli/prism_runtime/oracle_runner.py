@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import time
-from typing import Any, Callable
+from typing import Any
 
 from prism_core.assurance import independent_reviewer
 from prism_core.canonical import canonical, commit_sha, digest, hex_digest
@@ -23,10 +22,12 @@ from .git_snapshot import Revision, commit_parents
 from .oracle_artifacts import (
     ARTIFACT_MANIFEST_SCHEMA as ARTIFACT_MANIFEST_SCHEMA,
     _collect_and_archive_artifacts as _collect_and_archive_artifacts,
-    init_progress_emitter, record_frontier_trace_event, validate_artifacts_out_dir, write_artifact_manifest,
+    init_progress_emitter, validate_artifacts_out_dir, write_artifact_manifest,
 )
 from .oracle_receipts import (
+    DagRunState,
     _contract_and_design_digests as _contract_and_design_digests,
+    evaluate_pr_ci_work_verdict, execute_timed_dag_integration, execute_timed_dag_work,
     load_evi_priorities, load_receipt_bundle, propose_meso_transfers_for_failures,
     record_work_receipt_or_failure, record_work_trial_and_regret,
     resolve_integration_gate, restore_reused_works, write_receipt_bundle,
@@ -39,7 +40,7 @@ from .oracle_sandbox import (
     _load_budget_accounting as _load_budget_accounting, _merge_budget_statuses as _merge_budget_statuses,
     _oracle_runtime_files as _oracle_runtime_files, _resolve_budget_paths as _resolve_budget_paths,
     _write_budget_accounting as _write_budget_accounting, _write_tree as _write_tree,
-    execute_timed_dag_integration, execute_timed_dag_work, materialize_optional_patch,
+    materialize_optional_patch,
     run_l1_oracle as run_l1_oracle, run_work_sandbox_once, verify_write_scope as verify_write_scope,
 )
 from .oracle_tree import ORACLE_PREFIX as ORACLE_PREFIX, oracle_tree_digest as oracle_tree_digest
@@ -77,46 +78,6 @@ def _verify_hg1_freeze(
             'or --dry-run-unfrozen for non-authoritative local diagnostics'
         )
     return False
-
-
-@dataclass
-class _DagRun:
-    """Shared state container passed across DAG scheduler loops."""
-
-    nodes: tuple[Node, ...]
-    plan: dict[str, Any]
-    budget: dict[str, Any]
-    compiled_graph: dict[str, Any]
-    work_ids: list[str]
-    oracle_sha: str
-    design_digests: dict[str, str]
-    active_receipts: dict[str, dict[str, Any]]
-    accountant: BudgetAccountant
-    emitter: ProgressEmitter | None
-    eval_dag: Callable[[], dict[str, Any]]
-    worker: Callable[[str], dict[str, Any]]
-    t0_ns: int
-    reused_set: set[str] = field(default_factory=set)
-    work_results: dict[str, dict[str, Any]] = field(default_factory=dict)
-    failed_works: dict[str, dict[str, Any]] = field(default_factory=dict)
-    quarantined_works: dict[str, list[str]] = field(default_factory=dict)
-    budget_stopped_works: list[str] = field(default_factory=list)
-    frontier_trace: list[dict[str, Any]] = field(default_factory=list)
-
-    def elapsed_ms(self) -> int:
-        return max(0, (time.monotonic_ns() - self.t0_ns) // 1_000_000)
-
-    def trace(self, wid: str, resolution: str, admitted_ms: int, completed_ms: int, **kwargs: Any) -> None:
-        record_frontier_trace_event(
-            self.frontier_trace, compiled_graph=self.compiled_graph, work_id=wid,
-            resolution=resolution, admitted_ms=admitted_ms, completed_ms=completed_ms, **kwargs,
-        )
-
-    def mark_budget_stopped(self, wid: str) -> None:
-        if wid not in self.budget_stopped_works:
-            self.budget_stopped_works.append(wid)
-            now = self.elapsed_ms()
-            self.trace(wid, 'budget_stopped', now, now, emitter=None)
 
 
 def _load_frozen_governance(
@@ -184,15 +145,23 @@ def run_work_oracle(
     tc_env = resolve_oracle_toolchain_env(frozen_files)
     art_out_path = validate_artifacts_out_dir(root_path, artifacts_out)
 
-    measurement, exec_cpu_ms, archived_info = run_work_sandbox_once(
-        work_id=work_id, oracle_cmd=oracle_cmd, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
-        frozen_files=frozen_files, candidate_files=candidate_files, scope=scope,
-        timeout=eff_timeout, toolchain_env=tc_env, art_out_path=art_out_path,
-    )
-    gate = evaluate_work_gate(plan, budget, measurement)
-    if gate['work'] != work_id:
-        raise ValueError('oracle returned measurement for a different work_id')
-    compute_budget_status = accountant.record_single_work_completion(work_id, exec_cpu_ms)
+    launched_t0: list[int] = []
+    exec_cpu_ms: int | None = None
+    compute_budget_status: dict[str, Any] = {}
+    try:
+        measurement, exec_cpu_ms, archived_info = run_work_sandbox_once(
+            work_id=work_id, oracle_cmd=oracle_cmd, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
+            frozen_files=frozen_files, candidate_files=candidate_files, scope=scope,
+            timeout=eff_timeout, toolchain_env=tc_env, art_out_path=art_out_path,
+            exec_fn=_exec_oracle, launched_t0=launched_t0,
+        )
+        gate = evaluate_work_gate(plan, budget, measurement)
+        if gate['work'] != work_id:
+            raise ValueError('oracle returned measurement for a different work_id')
+    finally:
+        if launched_t0:
+            rec_ms = exec_cpu_ms if exec_cpu_ms is not None else max(0, (time.monotonic_ns() - launched_t0[0]) // 1_000_000)
+            compute_budget_status = accountant.record_single_work_completion(work_id, rec_ms)
 
     scope_blobs = {k: candidate_files[k] for k in scope if k in candidate_files}
     dut_sha = measurement['artifacts'].get('dut_netlist') or measurement['artifacts'].get('dut') or digest(file_hashes(scope_blobs))
@@ -218,7 +187,7 @@ def run_work_oracle(
     return out
 
 
-def _run_frontier_scheduler(ctx: _DagRun, *, max_workers: int, evi_by_work: dict[str, int]) -> None:
+def _run_frontier_scheduler(ctx: DagRunState, *, max_workers: int, evi_by_work: dict[str, int]) -> None:
     """Execute ready Works asynchronously via the Dependency-Frontier scheduler."""
     f_state = init_frontier_state(ctx.compiled_graph)
     admitted_at: dict[str, int] = {}
@@ -262,6 +231,10 @@ def _run_frontier_scheduler(ctx: _DagRun, *, max_workers: int, evi_by_work: dict
             done_pairs = sorted(((in_flight.pop(f), f) for f in done_futs), key=lambda pair: ctx.work_ids.index(pair[0]))
             for done_wid, fut in done_pairs:
                 res = fut.result()
+                if res.get('__budget_stopped__'):
+                    f_state['running'].discard(done_wid)
+                    ctx.mark_budget_stopped(done_wid)
+                    continue
                 done_ms = ctx.elapsed_ms()
                 start_ms = admitted_at.get(done_wid, done_ms)
                 ctx.work_results[done_wid] = res
@@ -281,8 +254,8 @@ def _run_frontier_scheduler(ctx: _DagRun, *, max_workers: int, evi_by_work: dict
                     ctx.trace(q_wid, 'quarantined', done_ms, done_ms, quarantined_by=q_roots, emitter=ctx.emitter)
 
 
-def _run_wave_scheduler(ctx: _DagRun, *, max_workers: int) -> None:
-    """Execute ready Works wave-by-wave via the static Wave scheduler."""
+def _run_wave_scheduler(ctx: DagRunState, *, max_workers: int) -> None:
+    """Execute ready Works wave-by-wave via the static Wave scheduler with bounded concurrency."""
     for wave in parallel_work_waves(ctx.nodes):
         cur_dag = ctx.eval_dag()
         to_run: list[str] = []
@@ -298,18 +271,38 @@ def _run_wave_scheduler(ctx: _DagRun, *, max_workers: int) -> None:
             continue
 
         wave_start_ms = ctx.elapsed_ms()
-        with ThreadPoolExecutor(max_workers=min(int(max_workers), len(to_run))) as pool:
-            futures: list[tuple[str, Future[dict[str, Any]]]] = []
-            for wid in to_run:
-                if not ctx.accountant.try_admit(wid, is_work=True):
-                    ctx.mark_budget_stopped(wid)
-                    continue
-                if ctx.emitter is not None:
-                    ctx.emitter.mark_work_running(wid, elapsed_ms=wave_start_ms)
-                futures.append((wid, pool.submit(ctx.worker, wid)))
-            wave_outputs = [(wid, fut.result(), ctx.elapsed_ms()) for wid, fut in futures]
+        wave_out_by_wid: dict[str, tuple[dict[str, Any], int]] = {}
+        pending_wave = list(to_run)
+        in_flight_wave: dict[Future[dict[str, Any]], str] = {}
+        eff_max_w = min(int(max_workers), len(to_run))
+        with ThreadPoolExecutor(max_workers=eff_max_w) as pool:
+            while pending_wave or in_flight_wave:
+                while pending_wave and len(in_flight_wave) < eff_max_w:
+                    wid = pending_wave.pop(0)
+                    if not ctx.accountant.try_admit(wid, is_work=True):
+                        ctx.mark_budget_stopped(wid)
+                        for rem_wid in pending_wave:
+                            ctx.mark_budget_stopped(rem_wid)
+                        pending_wave.clear()
+                        break
+                    if ctx.emitter is not None:
+                        ctx.emitter.mark_work_running(wid, elapsed_ms=wave_start_ms)
+                    in_flight_wave[pool.submit(ctx.worker, wid)] = wid
+                if not in_flight_wave:
+                    break
+                done_futs, _ = wait(set(in_flight_wave.keys()), return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    done_wid = in_flight_wave.pop(fut)
+                    res = fut.result()
+                    if res.get('__budget_stopped__'):
+                        ctx.mark_budget_stopped(done_wid)
+                        continue
+                    wave_out_by_wid[done_wid] = (res, ctx.elapsed_ms())
 
-        for wid, res, done_ms in wave_outputs:
+        for wid in to_run:
+            if wid not in wave_out_by_wid:
+                continue
+            res, done_ms = wave_out_by_wid[wid]
             ctx.work_results[wid] = res
             passed = record_work_receipt_or_failure(
                 work_id=wid, res=res, plan=ctx.plan, budget=ctx.budget, oracle_sha=ctx.oracle_sha,
@@ -391,6 +384,7 @@ def run_chip_dag(
             frozen_commit=frozen_commit, candidate_commit=candidate_commit, frozen_files=frozen_files,
             candidate_files=candidate_files, changed_files=changed_files, oracle_sha=oracle_sha,
             timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant, trial_ledger=trial_ledger,
+            exec_work_fn=_execute_work_in_isolated_scratch,
         )
 
     def _execute_integration(ig_node: str) -> dict[str, Any]:
@@ -398,9 +392,10 @@ def run_chip_dag(
             node_id=ig_node, plan=plan, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
             frozen_files=frozen_files, candidate_files=candidate_files, union_scope=union_scope,
             timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant,
+            exec_integ_fn=_execute_integration_in_isolated_scratch,
         )
 
-    ctx = _DagRun(
+    ctx = DagRunState(
         nodes=nodes, plan=plan, budget=budget, compiled_graph=compiled_graph, work_ids=work_ids,
         oracle_sha=oracle_sha, design_digests=design_digests, active_receipts=active_receipts,
         accountant=accountant, emitter=emitter, eval_dag=_eval_dag, worker=_worker, t0_ns=time.monotonic_ns(),
@@ -454,7 +449,7 @@ def run_chip_dag(
         active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
         work_results=ctx.work_results, integration_results=integration_results,
     )
-    final_budget_status = accountant.finalize_dag()
+    final_budget_status = accountant.finalize_dag(has_stopped_works=bool(ctx.budget_stopped_works))
     if emitter is not None:
         emitter.finish_dag(final_dag=final_dag, meso_count=len(meso_proposals))
 
@@ -527,17 +522,14 @@ def run_chip_pr_ci(
         root_path, base_sha, merge_sha,
         allow_unfrozen_dry_run=True, max_workers=max_workers, timeout=timeout, scheduler=scheduler,
     )
-    b_node = dag_run['dag_status']['nodes'].get('A_budget_check') or {}
-    budget_ok = b_node.get('verdict') in (None, 'Pass', 'Pending') and not any(
-        str(r).endswith('_over') or '_over:' in str(r) for r in (b_node.get('reasons') or [])
-    )
+    passed, ci_extra = evaluate_pr_ci_work_verdict(dag_run)
     out_work: dict[str, Any] = {
         'schema': 'prism.chip-ci/v1', 'phase': 'post_hg1_work_dag',
         'base_sha': base_sha, 'head_sha': head_sha, 'merge_sha': merge_sha, 'changed_files': changed,
         'plan_sha256': dag_run['plan_sha256'], 'oracle_tree_sha256': dag_run['oracle_tree_sha256'],
         'executed_works': dag_run['executed_works'], 'failed_works': dag_run['failed_works'],
-        'meso_proposals': dag_run['meso_proposals'],
-        'result': 'Pass' if (len(dag_run['failed_works']) == 0 and budget_ok) else 'Fail',
+        'meso_proposals': dag_run['meso_proposals'], **ci_extra,
+        'result': 'Pass' if passed else 'Fail',
         'can_promote': False, 'can_tapeout': False,
     }
     canonical(out_work)

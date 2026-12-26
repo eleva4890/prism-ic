@@ -1,37 +1,33 @@
 """Isolated read-only sandbox execution and integer compute-budget accounting for Oracle runs."""
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from tempfile import TemporaryDirectory
 import threading
 from threading import Lock
 import time
-from typing import Any
+from typing import Any, Callable
 
 from prism_core.canonical import canonical, commit_sha, digest
 from prism_core.compute_budget import (
-    build_accounting_document,
-    evaluate_compute_budget,
-    extract_plan_budget_policy,
-    require_nonneg_int,
-    validate_accounting_document,
+    build_accounting_document, evaluate_compute_budget, extract_plan_budget_policy,
+    require_nonneg_int, validate_accounting_document,
 )
 from prism_core.schemas import validate_structured_output
 from prism_core.work_contract import (
-    evaluate_integration_gate,
-    evaluate_work_gate,
-    validate_l1_measurement,
-    validate_oracle_path,
+    evaluate_integration_gate, evaluate_work_gate, validate_l1_measurement, validate_oracle_path,
 )
 from .documents import file_hashes, load_json, parse_json
 from .git_snapshot import Revision, require_external
 from .oracle_artifacts import _collect_and_archive_artifacts
 from .oracle_tree import ORACLE_PREFIX, oracle_tree_digest
 from .toolchain_runner import resolve_oracle_toolchain_env, verify_measurement_toolchain_provenance
-from .trial_ledger import append_trial_record, load_trial_ledger
+from .trial_ledger import load_trial_ledger
 from .trials import materialize_patch_commit
 
 FIXTURES_PREFIX = 'verify/fixtures/'
@@ -46,39 +42,80 @@ def _external_sidecar(root_path: Path, raw: Path | str) -> Path:
     return sidecar
 
 
+def _fallback_receipts_budget_path(receipts_in_path: Path) -> Path:
+    key = digest({'schema': 'prism.readonly-receipts-budget/v1', 'receipts_in': str(receipts_in_path.resolve(strict=False))})[:24]
+    return Path(tempfile.gettempdir()) / 'prism-budget-accounting' / f'{key}.budget.json'
+
+
+def _checked_accounting_path(root_path: Path, path: Path, seen: set[str], dest: list[Path]) -> None:
+    if path.is_symlink():
+        raise ValueError('compute budget accounting file must not be a symlink')
+    require_external(root_path, path)
+    key = str(path.resolve(strict=False))
+    if key not in seen:
+        seen.add(key)
+        dest.append(path)
+
+
 def _resolve_budget_paths(
     root_path: Path, *, budget_ledger: Path | str | None = None, trial_ledger: Path | str | None = None,
     receipts_in: Path | str | None = None, receipts_out: Path | str | None = None,
-) -> tuple[Path | None, Path | None]:
-    """Resolve external read/write paths for persistent integer compute budget accounting."""
-    if budget_ledger is not None:
-        p = Path(budget_ledger)
-        if p.is_symlink():
-            raise ValueError('compute budget accounting file must not be a symlink')
-        require_external(root_path, p)
-        return p, p
-    if trial_ledger is not None:
-        sidecar = _external_sidecar(root_path, trial_ledger)
-        return sidecar, sidecar
-    read_p = _external_sidecar(root_path, receipts_in) if receipts_in is not None else None
-    write_p = _external_sidecar(root_path, receipts_out) if receipts_out is not None else None
-    return read_p, write_p
+) -> tuple[list[Path], list[Path], Path | None]:
+    """Resolve all external read sources and write targets for monotonic integer compute budget accounting."""
+    read_paths: list[Path] = []
+    write_paths: list[Path] = []
+    seen_r: set[str] = set()
+    seen_w: set[str] = set()
+    budget_p = Path(budget_ledger) if budget_ledger is not None else None
+    trial_sc = _external_sidecar(root_path, trial_ledger) if trial_ledger is not None else None
+    ri_sc = _external_sidecar(root_path, receipts_in) if receipts_in is not None else None
+    ri_fb = _fallback_receipts_budget_path(Path(receipts_in)) if receipts_in is not None else None
+    ro_sc = _external_sidecar(root_path, receipts_out) if receipts_out is not None else None
+    for cand in (budget_p, trial_sc, ri_sc, ri_fb, ro_sc):
+        if cand is not None:
+            _checked_accounting_path(root_path, cand, seen_r, read_paths)
+    fallback_write: Path | None = None
+    if budget_p is not None:
+        _checked_accounting_path(root_path, budget_p, seen_w, write_paths)
+    else:
+        for cand in (trial_sc, ro_sc):
+            if cand is not None:
+                _checked_accounting_path(root_path, cand, seen_w, write_paths)
+        if not write_paths and ri_sc is not None:
+            _checked_accounting_path(root_path, ri_sc, seen_w, write_paths)
+            fallback_write = ri_fb
+    return read_paths, write_paths, fallback_write
+
+
+def _merge_epoch_monotonic(target: dict[str, Any], source: dict[str, Any]) -> None:
+    for key in ('spent_cpu_ms', 'attempts_used', 'spent_usd_cents', 'spent_tokens'):
+        target[key] = max(int(target.get(key, 0)), int(source.get(key, 0)))
+    t_bw = target.setdefault('attempts_by_work', {})
+    for wid, cnt in (source.get('attempts_by_work') or {}).items():
+        t_bw[str(wid)] = max(int(t_bw.get(str(wid), 0)), int(cnt))
 
 
 def _load_budget_accounting(
-    root_path: Path, read_path: Path | None, *, epoch: int, trial_ledger: Path | str | None = None,
+    root_path: Path, read_paths: list[Path] | Path | None, *, epoch: int, trial_ledger: Path | str | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """Restore monotonic cumulative compute usage for ``epoch`` from budget ledger and trial ledger."""
+    """Restore monotonic cumulative compute usage for ``epoch`` across all budget and trial ledgers."""
     state: dict[str, Any] = {
         'spent_cpu_ms': 0, 'attempts_used': 0, 'attempts_by_work': {}, 'spent_usd_cents': 0, 'spent_tokens': 0,
     }
     epochs_map: dict[str, dict[str, Any]] = {}
-    if read_path is not None:
+    paths = [] if read_paths is None else ([read_paths] if isinstance(read_paths, Path) else list(read_paths))
+    for read_path in paths:
         require_external(root_path, read_path)
         if read_path.is_symlink():
             raise ValueError('compute budget accounting file must not be a symlink')
         if read_path.exists():
-            state, epochs_map = validate_accounting_document(load_json(read_path), epoch=epoch)
+            loaded_state, loaded_epochs = validate_accounting_document(load_json(read_path), epoch=epoch)
+            _merge_epoch_monotonic(state, loaded_state)
+            for ek, ev in loaded_epochs.items():
+                if ek not in epochs_map:
+                    epochs_map[ek] = {**ev, 'attempts_by_work': dict(ev['attempts_by_work'])}
+                else:
+                    _merge_epoch_monotonic(epochs_map[ek], ev)
     if trial_ledger is not None:
         prior_trials = [r for r in load_trial_ledger(Path(trial_ledger), chip_root=root_path) if r['epoch'] == epoch]
         state['attempts_used'] = max(state['attempts_used'], len(prior_trials))
@@ -122,6 +159,20 @@ def _write_budget_accounting(
     return doc
 
 
+def _persist_budget_accounting(
+    root_path: Path, write_paths: list[Path], fallback_write_path: Path | None,
+    *, epoch: int, state: dict[str, Any], prior_epochs: dict[str, dict[str, Any]],
+) -> None:
+    for idx, wp in enumerate(write_paths):
+        try:
+            _write_budget_accounting(root_path, wp, epoch=epoch, state=state, prior_epochs=prior_epochs)
+        except OSError as exc:
+            if fallback_write_path is not None and idx == 0 and exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                _write_budget_accounting(root_path, fallback_write_path, epoch=epoch, state=state, prior_epochs=prior_epochs)
+            else:
+                raise
+
+
 def _merge_budget_statuses(primary: dict[str, Any], secondary: dict[str, Any]) -> dict[str, Any]:
     """Combine work-level and chip-wide budget statuses conservatively (fail-closed)."""
     violations = list(dict.fromkeys([*primary['violations'], *secondary['violations']]))
@@ -159,27 +210,29 @@ class BudgetAccountant:
         if type(usage_verified) is not bool:
             raise ValueError('expected bool for budget.usage_verified')
         self.usage_verified = usage_verified
-        read_p, self.write_path = _resolve_budget_paths(
+        read_paths, self.write_paths, self.fallback_write = _resolve_budget_paths(
             root_path, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
             receipts_in=receipts_in, receipts_out=receipts_out,
         )
         self.state, self.prior_epochs = _load_budget_accounting(
-            root_path, read_p, epoch=self.epoch, trial_ledger=trial_ledger,
+            root_path, read_paths, epoch=self.epoch, trial_ledger=trial_ledger,
         )
         self.state['spent_usd_cents'] = max(self.state['spent_usd_cents'], caller_usd)
         if self.caller_tok is not None:
             self.state['spent_tokens'] = max(self.state['spent_tokens'], self.caller_tok)
         self.in_flight_start_ns: dict[str, int] = {}
         self.budget_stopped = False
+        self.stop_statuses: list[dict[str, Any]] = []
 
     @property
     def eff_usd(self) -> int:
         return int(self.state['spent_usd_cents'])
 
     def _persist_locked(self) -> None:
-        if self.write_path is not None and not self.status_only:
-            _write_budget_accounting(
-                self.root_path, self.write_path, epoch=self.epoch, state=self.state, prior_epochs=self.prior_epochs,
+        if self.write_paths and not self.status_only:
+            _persist_budget_accounting(
+                self.root_path, self.write_paths, self.fallback_write,
+                epoch=self.epoch, state=self.state, prior_epochs=self.prior_epochs,
             )
 
     def evaluate_locked(
@@ -219,14 +272,29 @@ class BudgetAccountant:
         """Atomically check budget and reserve an in-flight slot for a DAG Work or Integration Gate."""
         with self.lock:
             pre_st = self.evaluate_locked(
-                pending_work=node_id if is_work else None,
-                extra_attempts=1 if is_work else 0,
-                primary='total',
+                pending_work=node_id if is_work else None, extra_attempts=1 if is_work else 0, primary='total',
             )
             if self.budget_stopped or pre_st['hard_stop']:
                 self.budget_stopped = True
+                if pre_st['hard_stop']:
+                    self.stop_statuses.append(pre_st)
                 return False
             self.in_flight_start_ns[node_id] = time.monotonic_ns()
+            return True
+
+    def recheck_before_exec(self, work_id: str) -> bool:
+        """Re-verify budget inside worker immediately before launching the oracle subprocess."""
+        with self.lock:
+            if self.budget_stopped:
+                self.in_flight_start_ns.pop(work_id, None)
+                return False
+            recheck_st = self.evaluate_locked(pending_work=work_id, extra_attempts=0, primary='total')
+            if recheck_st['hard_stop']:
+                self.budget_stopped = True
+                self.stop_statuses.append(recheck_st)
+                self.in_flight_start_ns.pop(work_id, None)
+                return False
+            self.in_flight_start_ns[work_id] = time.monotonic_ns()
             return True
 
     def record_completion_locked(self, node_label: str, exec_ms: int, *, is_work: bool) -> None:
@@ -237,10 +305,20 @@ class BudgetAccountant:
             self.state['attempts_by_work'][node_label] = self.state['attempts_by_work'].get(node_label, 0) + 1
         self._persist_locked()
 
-    def finalize_dag(self) -> dict[str, Any]:
+    def finalize_dag(self, *, has_stopped_works: bool = False) -> dict[str, Any]:
         with self.lock:
             self._persist_locked()
-            return self.evaluate_locked(extra_attempts=0, primary='total')
+            final_st = self.evaluate_locked(extra_attempts=0, primary='total')
+            if self.budget_stopped or has_stopped_works:
+                for stop_st in self.stop_statuses:
+                    final_st = _merge_budget_statuses(final_st, stop_st)
+                if not final_st['hard_stop']:
+                    viols = list(dict.fromkeys([*final_st['violations'], 'compute_budget_exceeded:budget_stopped']))
+                    final_st = {
+                        **final_st, 'hard_stop': True, 'violations': viols,
+                        'status': 'UNVERIFIED' if not final_st['usage_verified'] else 'STOP',
+                    }
+            return final_st
 
 
 def _oracle_runtime_files(files: dict[str, bytes]) -> dict[str, bytes]:
@@ -320,17 +398,21 @@ def _exec_oracle(
 
 def _run_sandbox_exec(
     *, prefix: str, owner_label: str, oracle_cmd: str, frozen_files: dict[str, bytes],
-    overlay_files: dict[str, bytes] | None, extra_env: dict[str, str],
-    timeout: int, toolchain_env: dict[str, Any] | None, art_out_path: Path | None,
+    overlay_files: dict[str, bytes] | None, extra_env: dict[str, str], timeout: int,
+    toolchain_env: dict[str, Any] | None, art_out_path: Path | None,
+    exec_fn: Callable[..., Any] | None = None, launched_t0: list[int] | None = None,
 ) -> tuple[Any, int, dict[str, Any] | None]:
     """Run an oracle inside an isolated read-only ``/tmp`` sandbox, measuring CPU time and archiving artifacts."""
     archived_info: dict[str, Any] | None = None
+    runner = _exec_oracle if exec_fn is None else exec_fn
     with TemporaryDirectory(prefix=prefix, dir='/tmp') as td:
         scratch = Path(td)
         populate_readonly_sandbox(scratch, frozen_files, overlay_files)
         art_scratch = (scratch / '.prism_artifacts') if art_out_path is not None else None
         exec_t0_ns = time.monotonic_ns()
-        measurement = _exec_oracle(
+        if launched_t0 is not None:
+            launched_t0.append(exec_t0_ns)
+        measurement = runner(
             scratch, oracle_cmd, extra_env, timeout=timeout, toolchain_env=toolchain_env, artifacts_dir=art_scratch,
         )
         exec_cpu_ms = max(0, (time.monotonic_ns() - exec_t0_ns) // 1_000_000)
@@ -382,6 +464,7 @@ def run_work_sandbox_once(
     *, work_id: str, oracle_cmd: str, frozen_commit: str, candidate_commit: str,
     frozen_files: dict[str, bytes], candidate_files: dict[str, bytes], scope: list[str],
     timeout: int, toolchain_env: dict[str, Any] | None, art_out_path: Path | None,
+    exec_fn: Callable[..., Any] | None = None, launched_t0: list[int] | None = None,
 ) -> tuple[dict[str, Any], int, dict[str, Any] | None]:
     """Run one isolated Work oracle invocation and return ``(measurement, exec_cpu_ms, archived_info)``."""
     cand_overlay = {k: candidate_files[k] for k in scope if k in candidate_files}
@@ -393,6 +476,7 @@ def run_work_sandbox_once(
             'PRISM_FROZEN_COMMIT': frozen_commit, 'PRISM_CANDIDATE_COMMIT': candidate_commit,
         },
         timeout=timeout, toolchain_env=toolchain_env, art_out_path=art_out_path,
+        exec_fn=exec_fn, launched_t0=launched_t0,
     )
 
 
@@ -456,53 +540,3 @@ def _execute_integration_in_isolated_scratch(
     if archived_info is not None:
         res_out['archived_artifacts'] = archived_info
     return res_out
-
-
-def execute_timed_dag_work(
-    *, root_path: Path, work_id: str, plan: dict[str, Any], budget: dict[str, Any], compiled_graph: dict[str, Any],
-    frozen_commit: str, candidate_commit: str, frozen_files: dict[str, bytes], candidate_files: dict[str, bytes],
-    changed_files: list[str], oracle_sha: str, timeout: int, art_out_path: Path | None,
-    accountant: BudgetAccountant, trial_ledger: Path | str | None,
-) -> dict[str, Any]:
-    """Execute one DAG Work attempt, record monotonic CPU/attempt usage, and append to trial ledger."""
-    overlay = list(compiled_graph['works'][work_id]['overlay_write_scope'])
-    w_t0_ns = time.monotonic_ns()
-    try:
-        res = _execute_work_in_isolated_scratch(
-            work_id=work_id, plan=plan, budget=budget, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
-            frozen_files=frozen_files, candidate_files=candidate_files, overlay_scopes=overlay,
-            timeout=timeout, artifacts_out=art_out_path,
-        )
-    finally:
-        w_cpu_ms = max(0, (time.monotonic_ns() - w_t0_ns) // 1_000_000)
-        with accountant.lock:
-            accountant.record_completion_locked(work_id, w_cpu_ms, is_work=True)
-    if trial_ledger is not None:
-        own_changed = [f for f in changed_files if f in set(plan['subagent_tasks'][work_id]['write_scope'])]
-        with accountant.lock:
-            append_trial_record(
-                Path(trial_ledger), epoch=plan['epoch'], work=work_id, frozen_commit=frozen_commit,
-                candidate_commit=candidate_commit, dut_sha256=res['dut_sha256'], oracle_tree_sha256=oracle_sha,
-                changed_files=own_changed, result=res['gate']['result'], reasons=res['gate']['reasons'],
-                margins=res['gate']['margins'], metrics=res['measurement']['metrics'], chip_root=root_path,
-            )
-    return res
-
-
-def execute_timed_dag_integration(
-    *, node_id: str, plan: dict[str, Any], frozen_commit: str, candidate_commit: str,
-    frozen_files: dict[str, bytes], candidate_files: dict[str, bytes], union_scope: list[str],
-    timeout: int, art_out_path: Path | None, accountant: BudgetAccountant,
-) -> dict[str, Any]:
-    """Execute one DAG Integration Gate attempt and record monotonic CPU usage."""
-    ig_t0_ns = time.monotonic_ns()
-    try:
-        return _execute_integration_in_isolated_scratch(
-            node_id=node_id, plan=plan, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
-            frozen_files=frozen_files, candidate_files=candidate_files, union_scope=union_scope,
-            timeout=timeout, artifacts_out=art_out_path,
-        )
-    finally:
-        ig_cpu_ms = max(0, (time.monotonic_ns() - ig_t0_ns) // 1_000_000)
-        with accountant.lock:
-            accountant.record_completion_locked(node_id, ig_cpu_ms, is_work=False)

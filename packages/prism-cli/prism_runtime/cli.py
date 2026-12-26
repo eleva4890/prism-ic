@@ -153,7 +153,19 @@ def _oracle_dag(args):
         (res.get('gate') or {}).get('result') != 'Pass'
         for res in (report.get('integration_results') or {}).values()
     )
-    return 0 if (not report['failed_works'] and b_verdict != 'Fail' and not integ_failed) else 1
+    cbs = report.get('compute_budget_status') or {}
+    budget_stopped = (
+        bool(report.get('budget_stopped_works'))
+        or bool(cbs.get('hard_stop'))
+        or cbs.get('status') in ('STOP', 'UNVERIFIED')
+    )
+    incomplete_works = any(
+        isinstance(info, dict) and info.get('kind') == 'Work' and info.get('status') != 'Valid'
+        for info in ((report.get('dag_status') or {}).get('nodes') or {}).values()
+    )
+    if budget_stopped:
+        return 2
+    return 0 if (not report['failed_works'] and b_verdict != 'Fail' and not integ_failed and not incomplete_works) else 1
 
 
 def _interview_check(args):

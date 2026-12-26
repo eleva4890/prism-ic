@@ -1,7 +1,9 @@
 """Receipt restoration, bundle I/O, trial-ledger regret integration, and Meso transfer proposals."""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
+import time
 from typing import Any, Callable
 
 from prism_core.bayesian_loop import evaluate_loop_regret
@@ -16,7 +18,7 @@ from prism_core.dag import Node
 from prism_core.work_contract import evaluate_integration_gate, evaluate_work_gate
 from .documents import file_hashes, load_json
 from .git_snapshot import require_external
-from .oracle_artifacts import collect_archived_artifacts_by_node
+from .oracle_artifacts import collect_archived_artifacts_by_node, record_frontier_trace_event
 from .trial_ledger import append_trial_record, load_trial_ledger
 
 
@@ -168,6 +170,9 @@ def restore_reused_works(
             mark_budget_stopped(wid)
             continue
         res = execute_work(wid)
+        if res.get('__budget_stopped__'):
+            mark_budget_stopped(wid)
+            continue
         work_results[wid] = res
         record_work_receipt_or_failure(
             work_id=wid, res=res, plan=plan, budget=budget, oracle_sha=oracle_sha,
@@ -357,3 +362,132 @@ def propose_meso_transfers_for_failures(
             candidates_for_w.sort(key=lambda p: (0 if p['level'] == 1 else p['level'], -int(p.get('net_regret_reduction_cents', -10**9)), p['pair'][0]))
             meso_proposals.append(candidates_for_w[0])
     return meso_proposals
+
+
+@dataclass
+class DagRunState:
+    """Shared state container passed across DAG scheduler loops."""
+
+    nodes: tuple[Node, ...]
+    plan: dict[str, Any]
+    budget: dict[str, Any]
+    compiled_graph: dict[str, Any]
+    work_ids: list[str]
+    oracle_sha: str
+    design_digests: dict[str, str]
+    active_receipts: dict[str, dict[str, Any]]
+    accountant: Any
+    emitter: Any
+    eval_dag: Callable[[], dict[str, Any]]
+    worker: Callable[[str], dict[str, Any]]
+    t0_ns: int
+    reused_set: set[str] = field(default_factory=set)
+    work_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    failed_works: dict[str, dict[str, Any]] = field(default_factory=dict)
+    quarantined_works: dict[str, list[str]] = field(default_factory=dict)
+    budget_stopped_works: list[str] = field(default_factory=list)
+    frontier_trace: list[dict[str, Any]] = field(default_factory=list)
+
+    def elapsed_ms(self) -> int:
+        return max(0, (time.monotonic_ns() - self.t0_ns) // 1_000_000)
+
+    def trace(self, wid: str, resolution: str, admitted_ms: int, completed_ms: int, **kwargs: Any) -> None:
+        record_frontier_trace_event(
+            self.frontier_trace, compiled_graph=self.compiled_graph, work_id=wid,
+            resolution=resolution, admitted_ms=admitted_ms, completed_ms=completed_ms, **kwargs,
+        )
+
+    def mark_budget_stopped(self, wid: str) -> None:
+        if wid not in self.budget_stopped_works:
+            self.budget_stopped_works.append(wid)
+            now = self.elapsed_ms()
+            self.trace(wid, 'budget_stopped', now, now, emitter=None)
+
+
+def evaluate_pr_ci_work_verdict(dag_run: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    """Fail-closed PR CI verdict over a post-HG1 DAG run, preserving budget-stop and unverified reasons."""
+    b_node = dag_run['dag_status']['nodes'].get('A_budget_check') or {}
+    budget_ok = b_node.get('verdict') in (None, 'Pass', 'Pending') and not any(
+        str(r).endswith('_over') or '_over:' in str(r) for r in (b_node.get('reasons') or [])
+    )
+    cbs = dag_run.get('compute_budget_status') or {}
+    budget_stopped_works = list(dag_run.get('budget_stopped_works') or [])
+    compute_budget_stopped = (
+        bool(budget_stopped_works) or bool(cbs.get('hard_stop')) or cbs.get('status') in ('STOP', 'UNVERIFIED')
+    )
+    unverified_works = [
+        nid
+        for nid, info in sorted(((dag_run.get('dag_status') or {}).get('nodes') or {}).items())
+        if isinstance(info, dict) and info.get('kind') == 'Work' and info.get('status') != 'Valid'
+    ]
+    integ_failed = any(
+        (res.get('gate') or {}).get('result') != 'Pass'
+        for res in (dag_run.get('integration_results') or {}).values()
+    )
+    passed = (
+        (len(dag_run['failed_works']) == 0)
+        and budget_ok
+        and not compute_budget_stopped
+        and not unverified_works
+        and not integ_failed
+    )
+    extra: dict[str, Any] = {'compute_budget_status': cbs}
+    if budget_stopped_works:
+        extra['budget_stopped_works'] = budget_stopped_works
+    if unverified_works:
+        extra['unverified_works'] = unverified_works
+    if compute_budget_stopped:
+        extra['stop_reasons'] = list(dict.fromkeys(['budget_stopped', *(cbs.get('violations') or [])]))
+    return passed, extra
+
+
+def execute_timed_dag_work(
+    *, root_path: Path, work_id: str, plan: dict[str, Any], budget: dict[str, Any], compiled_graph: dict[str, Any],
+    frozen_commit: str, candidate_commit: str, frozen_files: dict[str, bytes], candidate_files: dict[str, bytes],
+    changed_files: list[str], oracle_sha: str, timeout: int, art_out_path: Path | None,
+    accountant: Any, trial_ledger: Path | str | None, exec_work_fn: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    """Execute one DAG Work attempt, re-checking budget before launch and recording monotonic usage."""
+    if not accountant.recheck_before_exec(work_id):
+        return {'__budget_stopped__': True}
+    overlay = list(compiled_graph['works'][work_id]['overlay_write_scope'])
+    w_t0_ns = time.monotonic_ns()
+    try:
+        res = exec_work_fn(
+            work_id=work_id, plan=plan, budget=budget, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
+            frozen_files=frozen_files, candidate_files=candidate_files, overlay_scopes=overlay,
+            timeout=timeout, artifacts_out=art_out_path,
+        )
+    finally:
+        w_cpu_ms = max(0, (time.monotonic_ns() - w_t0_ns) // 1_000_000)
+        with accountant.lock:
+            accountant.record_completion_locked(work_id, w_cpu_ms, is_work=True)
+    if trial_ledger is not None:
+        own_changed = [f for f in changed_files if f in set(plan['subagent_tasks'][work_id]['write_scope'])]
+        with accountant.lock:
+            append_trial_record(
+                Path(trial_ledger), epoch=plan['epoch'], work=work_id, frozen_commit=frozen_commit,
+                candidate_commit=candidate_commit, dut_sha256=res['dut_sha256'], oracle_tree_sha256=oracle_sha,
+                changed_files=own_changed, result=res['gate']['result'], reasons=res['gate']['reasons'],
+                margins=res['gate']['margins'], metrics=res['measurement']['metrics'], chip_root=root_path,
+            )
+    return res
+
+
+def execute_timed_dag_integration(
+    *, node_id: str, plan: dict[str, Any], frozen_commit: str, candidate_commit: str,
+    frozen_files: dict[str, bytes], candidate_files: dict[str, bytes], union_scope: list[str],
+    timeout: int, art_out_path: Path | None, accountant: Any, exec_integ_fn: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    """Execute one DAG Integration Gate attempt and record monotonic CPU usage."""
+    ig_t0_ns = time.monotonic_ns()
+    try:
+        return exec_integ_fn(
+            node_id=node_id, plan=plan, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
+            frozen_files=frozen_files, candidate_files=candidate_files, union_scope=union_scope,
+            timeout=timeout, artifacts_out=art_out_path,
+        )
+    finally:
+        ig_cpu_ms = max(0, (time.monotonic_ns() - ig_t0_ns) // 1_000_000)
+        with accountant.lock:
+            accountant.record_completion_locked(node_id, ig_cpu_ms, is_work=False)
