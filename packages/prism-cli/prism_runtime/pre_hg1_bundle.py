@@ -1,0 +1,441 @@
+"""HG1 PDR bundle: committed snapshot digest, structured blocked reasons, and the SSOT-verified HG1 dossier.
+
+`compile_hg1_pdr_bundle` evaluates `G_HG1 -> P_HG1 = T(G_HG1, 'hg1_pdr', H)`, auto-renders deterministic
+architecture/budget/DAG SVGs, and publishes `hg1_manifest.json`, `evidence_graph.json`, `HG1_REVIEW.md` and a
+standalone `hg1_review.html`. A bundle never approves: `can_promote` and `can_approve_from_file` stay false.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from prism_core.canonical import canonical, commit_sha, digest
+from prism_core.chip_dag import parallel_work_waves
+from prism_core.dag import compile_dag
+from prism_core.graph_compiler import compile_execution_graph
+from prism_core.plan import PLAN_PATH
+from prism_core.pre_hg1 import synthesize_skipped_intent
+
+from .documents import file_hashes, parse_dag, parse_json, parse_quantities, publish
+from .git_snapshot import Revision, git, require_external
+from .oracle_runner import GOVERNANCE_PREFIX, ORACLE_PREFIX
+from .progress import emit_hg1_dossier_progress, resolve_default_progress_path
+from .review_sheet import (
+    compile_review_html,
+    evaluate_hg1_ssot,
+    hg1_pdr_review_md,
+    render_budget_breakdown_svg,
+    render_dag_topology_svg,
+    render_schematic_svg,
+)
+
+HG1_MANIFEST_SCHEMA = 'prism.hg1-manifest/v1'
+
+
+def compute_pre_hg1_snapshot_sha256(files: dict[str, bytes]) -> str:
+    """Compute canonical SHA-256 over all files mounted into the Pre-HG1 feasibility sandbox."""
+    has_gov_or_oracle = any(k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX)) for k in files)
+    if not has_gov_or_oracle:
+        raise ValueError('repository has no governance/ or verify/ files')
+    return digest(file_hashes(files))
+
+
+def _fmt_pm(permille: int) -> str:
+    sign = '-' if permille < 0 else ''
+    av = abs(permille)
+    return f'{sign}{av // 10}.{av % 10}%'
+
+
+def build_pre_hg1_blocked_reasons(
+    *,
+    feas_eval: dict[str, Any],
+    feas_report: dict[str, Any],
+    l1_blockers: list[str] | None = None,
+    controls: dict[str, Any] | None = None,
+    failed_works: list[str] | None = None,
+    budget_verdict: str = 'Pending',
+    budget_reasons: list[str] | None = None,
+    budget_node: dict[str, Any] | None = None,
+    budget_doc: dict[str, Any] | None = None,
+    tamper_ok: bool = True,
+) -> list[dict[str, str]]:
+    """Build canonical structured `blocked_reasons` shared identically by Pi CLI and Dashboard."""
+    reasons: list[dict[str, str]] = []
+    if not feas_eval.get('feasible'):
+        cx = feas_report.get('counterexample') or {}
+        reasons.append({
+            'code': 'FEASIBILITY_INFEASIBLE',
+            'target': 'Feasibility',
+            'node': 'skeleton',
+            'actual': str(cx.get('measured_vs_limit') or cx.get('summary') or 'INFEASIBLE')[:120],
+            'threshold': '物理成立（FEASIBLE）',
+            'next_action': '要求仕様・面積枠・電力枠を再交渉してください',
+            'owner': 'human',
+        })
+    res_viol = list(feas_eval.get('reserve_violations') or [])
+    if res_viol:
+        parts = [f'{rv["axis"]} {_fmt_pm(int(rv["reserve_permille"]))}' for rv in res_viol]
+        req_txt = ', '.join(sorted({_fmt_pm(int(rv['required_permille'])) for rv in res_viol}))
+        reasons.append({
+            'code': 'RESERVE_BELOW_THRESHOLD',
+            'target': ', '.join(rv['axis'] for rv in res_viol)[:64],
+            'node': 'budget',
+            'actual': '、'.join(parts)[:120],
+            'threshold': f'基準 {req_txt}',
+            'next_action': '配分を直すか、governance/budget.yaml の reserve_policy に理由と固定構造物を書く',
+            'owner': 'human',
+        })
+    if budget_verdict == 'Fail':
+        totals = (budget_doc.get('total') if isinstance(budget_doc, dict) else {}) or {}
+        allocs = ((budget_node or {}).get('allocated') if isinstance(budget_node, dict) else {}) or {}
+        over_parts: list[str] = []
+        for br in (budget_reasons or []):
+            if br.startswith('allocation_over:'):
+                ax = br.split(':', 1)[1]
+                used = (allocs.get(ax) or {}).get('used_ceil')
+                cap = totals.get(ax)
+                if used is not None and cap is not None:
+                    over_parts.append(f'{ax}: {used:,} / {cap:,}')
+                else:
+                    over_parts.append(ax)
+        reasons.append({
+            'code': 'BUDGET_ALLOCATION_OVER',
+            'target': 'A_budget_check',
+            'node': 'budget',
+            'actual': (', '.join(over_parts) or ', '.join(budget_reasons or ['Fail']))[:120],
+            'threshold': '配分合計 <= 全体上限',
+            'next_action': 'governance/budget.yaml の allocations 合計と reserve を上限以内に収める',
+            'owner': 'human',
+        })
+    if l1_blockers:
+        l1_head = ', '.join(l1_blockers[:3])
+        if len(l1_blockers) > 3:
+            l1_head = f'{l1_head} (+{len(l1_blockers) - 3} more)'
+        reasons.append({
+            'code': 'L1_SKELETON_FAILED',
+            'target': 'G1_walking_skeleton',
+            'node': 'skeleton',
+            'actual': l1_head[:120],
+            'threshold': 'blockers = 0',
+            'next_action': 'verify/run_l1.py（および任意の verify/fixtures/L1/{good,bad}）を修正して L1 を通過させる',
+            'owner': 'ai',
+        })
+    fw = list(failed_works or [])
+    if not fw and isinstance(controls, dict) and controls.get('failures'):
+        fw = [str(x) for x in controls['failures']]
+    if fw:
+        ctrl_present = bool(controls and controls.get('present'))
+        head_w = fw[0]
+        extra_cnt = len(fw) - 1
+        target_lbl = f'{head_w} ほか {extra_cnt} 件' if extra_cnt > 0 else head_w
+        if not ctrl_present:
+            reasons.append({
+                'code': 'WORK_UNIMPLEMENTED_OR_FAILED',
+                'target': target_lbl[:64],
+                'node': f'work:{head_w}',
+                'actual': f'不合格 Work {len(fw)} 件（対照見本なし）',
+                'threshold': '全 Work 合格、または good/bad 見本合格',
+                'next_action': 'verify/fixtures/<Work>/{good,bad}（または checks/<check>/{good,bad}）に見本を置く',
+                'owner': 'ai',
+            })
+        else:
+            # J-11: Surface the first concrete oracle control failure detail directly in blocked_reasons & dashboard.
+            ctrl_results = (controls.get('results') or {}) if isinstance(controls, dict) else {}
+            first_detail = ''
+            for w_fail in fw:
+                det_txt = str((ctrl_results.get(w_fail) or {}).get('detail') or '').strip()
+                if det_txt:
+                    first_detail = f'{w_fail}: {det_txt}'
+                    break
+            actual_txt = (
+                f'対照見本失敗 {len(fw)} 件（{first_detail}）'
+                if first_detail
+                else f'対照見本失敗 {len(fw)} 件'
+            )
+            reasons.append({
+                'code': 'WORK_CONTROLS_FAILED',
+                'target': target_lbl[:64],
+                'node': f'work:{head_w}',
+                'actual': actual_txt[:180],
+                'threshold': '全 Work の good=Pass / bad=Fail',
+                'next_action': 'verify/fixtures/<Work>/{good,bad}（または checks/<check>/{good,bad}）と verify/run_work.py を修正する',
+                'owner': 'ai',
+            })
+    if not tamper_ok:
+        reasons.append({
+            'code': 'WRITE_SCOPE_LOCK_FAILED',
+            'target': 'verify/',
+            'node': 'freeze',
+            'actual': '改ざん検知失敗',
+            'threshold': '1 バイト改変を拒否',
+            'next_action': 'governance/plan.json の write_scope が verify/ を含まないことを確認する',
+            'owner': 'ai',
+        })
+    return reasons
+
+
+def _auto_block_diagram_spec(
+    project: str,
+    process_pdk: str,
+    waves: list[list[str]],
+    integration_nodes: list[str],
+) -> dict[str, Any]:
+    """Synthesize a clean architectural boundary & domain block diagram when custom SVG is not provided."""
+    blocks: list[dict[str, Any]] = [
+        {'id': 'io_in', 'label': 'External Pins & Power', 'sub': process_pdk[:24], 'kind': 'power', 'x': 18, 'y': 42, 'w': 142, 'h': 58},
+    ]
+    wires: list[dict[str, Any]] = []
+    eff_waves = waves or [['W_core']]
+    prev_ids = ['io_in']
+    for w_idx, wave in enumerate(eff_waves):
+        bx = 198 + w_idx * 172
+        cur_ids: list[str] = []
+        for idx, wid in enumerate(wave):
+            by = 18 + idx * 66
+            low = wid.lower()
+            kind = 'digital' if ('dig' in low or 'rtl' in low or 'ctrl_d' in low) else ('power' if ('pwr' in low or 'pass' in low) else 'analog')
+            blocks.append({
+                'id': wid,
+                'label': wid,
+                'sub': f'Design Stage {w_idx + 1}',
+                'kind': kind,
+                'x': bx,
+                'y': by,
+                'w': 138,
+                'h': 50,
+            })
+            for pid in prev_ids:
+                wires.append({'from': pid, 'to': wid, 'style': 'power' if pid == 'io_in' else 'signal'})
+            cur_ids.append(wid)
+        prev_ids = cur_ids
+
+    integ_x = 198 + len(eff_waves) * 172
+    integ_lbl = integration_nodes[0] if integration_nodes else 'Top Signoff'
+    blocks.append({
+        'id': 'top_out',
+        'label': integ_lbl,
+        'sub': 'Full-Chip Post-PEX',
+        'kind': 'io',
+        'x': integ_x,
+        'y': 42,
+        'w': 144,
+        'h': 58,
+    })
+    for pid in prev_ids:
+        wires.append({'from': pid, 'to': 'top_out', 'style': 'feedback'})
+    return {
+        'title': f'{project} — システム構成・電源／ブロック境界図',
+        'blocks': blocks,
+        'wires': wires,
+    }
+
+
+def compile_hg1_pdr_bundle(
+    *,
+    root: Path | str,
+    intent_spec: dict[str, Any] | None = None,
+    ralplan: dict[str, Any],
+    output_dir: Path | None = None,
+    revision: str | None = None,
+    models: dict[str, str] | None = None,
+    prior_guards: dict[str, Any] | None = None,
+    bayesian_priors: dict[str, Any] | None = None,
+    extra_visuals: dict[str, str] | None = None,
+    max_ambiguity_permille: int | None = None,
+    min_dimension_clarity_permille: int | None = None,
+    min_reserve_permille: int | None = None,
+    skip_interview: bool = False,
+    progress_out: Path | None = None,
+) -> dict[str, Any]:
+    """Compile SSOT-verified HG1 PDR Manifest, Evidence Graph, Markdown, SVGs, and standalone HTML."""
+    root_path = Path(root)
+    rev_str = revision or git(root_path, 'rev-parse', 'HEAD').decode().strip()
+    commit = commit_sha(rev_str)
+    files = Revision.at(root_path, commit).read_head()
+    snap_sha = compute_pre_hg1_snapshot_sha256(files)
+
+    plan = parse_json(files[PLAN_PATH]) if PLAN_PATH in files else None
+    budget = parse_quantities(files['governance/budget.yaml']) if 'governance/budget.yaml' in files else None
+    contract = parse_json(files['governance/contract.json']) if 'governance/contract.json' in files else None
+    fp_text = files['governance/floorplan.yaml'].decode('utf-8', errors='replace') if 'governance/floorplan.yaml' in files else ''
+    if intent_spec is not None and skip_interview:
+        raise ValueError('intent_spec and skip_interview=True are mutually exclusive')
+    if intent_spec is None:
+        if not skip_interview:
+            raise ValueError('intent_spec is required unless skip_interview=True is explicitly passed')
+        intent_spec = synthesize_skipped_intent(
+            project_name=root_path.name or 'prism-chip',
+            contract=contract,
+            budget=budget,
+            floorplan_text=fp_text,
+            plan=plan,
+        )
+    waves: list[list[str]] = []
+    nodes_compiled = None
+    if 'governance/dag.yaml' in files:
+        nodes_compiled = compile_dag(parse_dag(files['governance/dag.yaml']))
+        waves = parallel_work_waves(nodes_compiled)
+
+    eff_models = models
+    if eff_models is None and 'prism.json' in files:
+        prism_cfg = parse_json(files['prism.json'])
+        if isinstance(prism_cfg, dict) and isinstance(prism_cfg.get('models'), dict):
+            eff_models = prism_cfg['models']
+
+    compiled_graph = None
+    if nodes_compiled is not None and plan is not None:
+        compiled_graph = compile_execution_graph(nodes_compiled, plan, budget, models=eff_models)
+
+    spec_traceability = (
+        parse_json(files['governance/spec_traceability.json'])
+        if 'governance/spec_traceability.json' in files
+        else None
+    )
+
+    ssot = evaluate_hg1_ssot(
+        intent_spec=intent_spec,
+        ralplan=ralplan,
+        plan=plan,
+        budget=budget,
+        contract=contract,
+        models=eff_models,
+        expected_snapshot_sha256=snap_sha,
+        prior_guards=prior_guards,
+        spec_traceability=spec_traceability,
+        bayesian_priors=bayesian_priors,
+        compiled_graph=compiled_graph,
+        max_ambiguity_permille=max_ambiguity_permille,
+        min_dimension_clarity_permille=min_dimension_clarity_permille,
+        min_reserve_permille=min_reserve_permille,
+        interview_skipped=bool(skip_interview),
+    )
+
+    svg_map: dict[str, str] = dict(extra_visuals or {})
+    if 'hg1_budget_breakdown.svg' not in svg_map:
+        bud_rows = [
+            {
+                'label': f'{ax}',
+                'value': row['estimated_used'],
+                'limit': row['total_cap'],
+                'unit': row['unit'],
+            }
+            for ax, row in sorted((ssot.get('budget_envelope') or {}).items())
+        ]
+        if bud_rows:
+            svg_map['hg1_budget_breakdown.svg'] = render_budget_breakdown_svg(
+                bud_rows,
+                title='物理バジェット配分と予備余白（点線 80% 警戒ライン ／ 最低 15% 余白基準）',
+            )
+    work_nodes = list(((plan or {}).get('dag') or {}).get('work_nodes') or [])
+    integ_nodes = list(((plan or {}).get('dag') or {}).get('integration_nodes') or [])
+    if 'hg1_dag_topology.svg' not in svg_map and (waves or work_nodes):
+        svg_map['hg1_dag_topology.svg'] = render_dag_topology_svg(
+            work_nodes,
+            integration_label=integ_nodes[0] if integ_nodes else 'Top Integration',
+            work_waves=waves or None,
+            title='ブロック別並列設計フローと独立レビュー配置',
+        )
+    if 'hg1_block_diagram.svg' not in svg_map:
+        svg_map['hg1_block_diagram.svg'] = render_schematic_svg(
+            _auto_block_diagram_spec(
+                intent_spec['project'],
+                intent_spec['process_pdk'],
+                waves,
+                integ_nodes,
+            )
+        )
+
+    last_iter = ralplan['iterations'][-1]
+    spec_cov = ssot.get('spec_coverage') or {}
+    manifest = {
+        'schema': HG1_MANIFEST_SCHEMA,
+        'project': intent_spec['project'],
+        'epoch': intent_spec['epoch'],
+        'process_pdk': intent_spec['process_pdk'],
+        'commit_sha': commit,
+        'snapshot_sha256': snap_sha,
+        'intent_sha256': ssot['intent_sha256'],
+        'ralplan_sha256': ssot['ralplan_sha256'],
+        'feasibility_report_sha256': last_iter['feasibility_evidence']['report_sha256'],
+        'oracle_tree_sha256': last_iter['walking_skeleton_evidence']['oracle_tree_sha256'],
+        'plan_sha256': last_iter['walking_skeleton_evidence']['plan_sha256'],
+        'compiled_graph_sha256': compiled_graph['compiled_graph_sha256'] if compiled_graph else '',
+        'critical_path_works': compiled_graph['critical_path_works'] if compiled_graph else [],
+        'evidence_graph_sha256': ssot['cognitive_view']['graph_sha256'],
+        'interview_policy_sha256': ssot.get('interview_policy_sha256') or '',
+        'interview_policy': ssot.get('interview_policy') or {},
+        'spend_cap': intent_spec.get('spend_cap') or {},
+        'spec_coverage_sha256': spec_cov.get('coverage_sha256') or '',
+        'spec_coverage': {
+            'hard_specs': int(spec_cov.get('hard_specs') or 0),
+            'bound_hard_specs': int(spec_cov.get('bound_hard_specs') or 0),
+            'unbound_hard_spec_ids': list(spec_cov.get('unbound_hard_spec_ids') or []),
+            'all_hard_bound': bool(spec_cov.get('all_hard_bound', True)),
+        },
+        'overall_status': ssot['overall_status'],
+        'freeze_allowed': ssot['freeze_allowed'],
+        'min_raw_reserve_permille': ssot['min_raw_reserve_permille'],
+        'min_axis_reserve_permille': ssot['min_axis_reserve_permille'],
+        'min_reserve_permille': ssot['required_min_reserve_permille'],
+        'reserve_policy_customized': bool(ssot['reserve_policy'].get('customized')),
+        'reserve_policy': ssot['reserve_policy'],
+        'axis_reserves': ssot['axis_reserves'],
+        'reviewer_model': last_iter['critic_review']['model'],
+        'reviewer_verdict': last_iter['critic_review']['verdict'],
+        'ralplan_iterations': len(ralplan['iterations']),
+        'interview_skipped': bool(ssot.get('interview_skipped')),
+        'interview_scored_by': ssot.get('interview_scored_by') or {'role': 'unspecified', 'agent': 'unspecified', 'independent': False},
+        'approval_authority': 'external_hg1_hardware_or_trustful_ledger',
+        'can_promote': False,
+        'can_approve_from_file': False,
+    }
+    canonical(manifest)
+
+    review_md = hg1_pdr_review_md(ssot, manifest_link='./hg1_manifest.json')
+    review_html = compile_review_html(
+        f'[HG1] Architecture & Spec Freeze Review · {intent_spec["project"]}',
+        review_md,
+        svg_map,
+        manifest,
+        ssot=ssot,
+    )
+
+    if output_dir is not None:
+        out_path = Path(output_dir)
+        require_external(root_path, out_path)
+        publish(
+            out_path,
+            {
+                'hg1_manifest.json': canonical(manifest),
+                'evidence_graph.json': canonical(ssot['evidence_graph']),
+                'HG1_REVIEW.md': review_md.encode('utf-8'),
+                'hg1_review.html': review_html.encode('utf-8'),
+            },
+        )
+        vis_files = {k: v.encode('utf-8') for k, v in sorted(svg_map.items()) if v}
+        if vis_files:
+            publish(out_path / 'visuals', vis_files)
+
+    eff_progress = progress_out if progress_out is not None else resolve_default_progress_path(root_path)
+    if eff_progress is not None:
+        emit_hg1_dossier_progress(
+            eff_progress,
+            chip_root=root_path,
+            manifest=manifest,
+            ssot=ssot,
+            review_md=review_md,
+            work_nodes=work_nodes,
+            work_waves=waves,
+            critical_path_works=compiled_graph['critical_path_works'] if compiled_graph else [],
+            budget_doc=budget,
+            integration_label=f'{integ_nodes[0]} · 統合' if integ_nodes else 'I_top · 統合',
+        )
+
+    return {
+        'manifest': manifest,
+        'manifest_sha256': digest(manifest),
+        'ssot': ssot,
+        'review_md': review_md,
+        'review_html': review_html,
+        'visuals': svg_map,
+    }

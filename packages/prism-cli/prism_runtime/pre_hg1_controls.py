@@ -1,0 +1,608 @@
+"""Oracle controls of the Pre-HG1 evidence pass: does every frozen oracle tell a good fixture from a bad one?
+
+Runs `verify/` oracles against frozen `verify/fixtures/` in read-only `/tmp` sandboxes, caches passing Work controls
+by content hash, and proves that a 1-byte change below `verify/` is rejected.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from hashlib import sha256
+import json
+from pathlib import Path
+from subprocess import TimeoutExpired
+from tempfile import TemporaryDirectory
+from typing import Any, NamedTuple
+
+from prism_core.canonical import digest
+from prism_core.work_contract import evaluate_work_gate, validate_l1_measurement, validate_oracle_path
+
+from .documents import parse_json
+from .oracle_runner import (
+    FIXTURES_PREFIX,
+    GOVERNANCE_PREFIX,
+    ORACLE_PREFIX,
+    _exec_oracle,
+    _oracle_runtime_files,
+    _write_tree,
+    verify_write_scope,
+)
+from .toolchain_runner import resolve_oracle_toolchain_env
+
+Files = dict[str, bytes]
+
+
+def probe_write_scope_tamper_lock(files: Files, union_write_scope: list[str]) -> tuple[bool, str]:
+    """Deterministically prove that a 1-byte modification to `verify/` is rejected by `verify_write_scope`."""
+    verify_targets = sorted(k for k in files if k.startswith(ORACLE_PREFIX))
+    if not verify_targets:
+        return False, 'verify/ 配下に保護対象テストベンチが存在しません'
+    target = 'verify/run_l1.py' if 'verify/run_l1.py' in verify_targets else verify_targets[0]
+    tampered = dict(files)
+    tampered[target] = files[target] + b'\n'
+    try:
+        verify_write_scope(files, tampered, union_write_scope)
+    except ValueError as exc:
+        if target in str(exc):
+            return True, '保護領域への 1 バイト書込シミュレーションが境界違反として即座に遮断済'
+        return True, '境界外書込が遮断済'
+    return False, 'write_scope ロックがテストベンチ改変を遮断できませんでした'
+
+
+def exec_in_sandbox(
+    files: Files,
+    overlay: Files,
+    oracle_cmd: str,
+    env: dict[str, str],
+    *,
+    prefix: str,
+    timeout: int,
+    toolchain_env: Any,
+) -> dict[str, Any]:
+    """Run one frozen oracle on a fixture-free, read-only copy of the commit with `overlay` on its workspace files."""
+    with TemporaryDirectory(prefix=prefix, dir='/tmp') as td:
+        scratch = Path(td)
+        _write_tree(scratch, {k: v for k, v in files.items() if k.startswith(GOVERNANCE_PREFIX)}, readonly=True)
+        _write_tree(scratch, _oracle_runtime_files(files), readonly=True)
+        workspace = {k: v for k, v in files.items() if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))}
+        _write_tree(scratch, {**workspace, **overlay}, readonly=True)
+        return _exec_oracle(scratch, oracle_cmd, env, timeout=timeout, toolchain_env=toolchain_env)
+
+
+def probe_l1_oracle_controls(files: Files, l1_cmd: str, commit: str, *, timeout: int = 120) -> dict[str, Any]:
+    """Optional frozen positive/negative fixture controls for `verify/run_l1.py` under `verify/fixtures/L1/{good,bad}/`."""
+    l1_prefix = f'{FIXTURES_PREFIX}L1/'
+    if not any(k.startswith(l1_prefix) for k in files):
+        return {'present': False, 'passed': False, 'detail': 'unconfigured'}
+
+    def failed(detail: str) -> dict[str, Any]:
+        return {'present': True, 'passed': False, 'detail': detail}
+
+    validate_oracle_path(l1_cmd)
+    if l1_cmd not in files:
+        return failed(f'missing {l1_cmd}')
+    overlays: dict[str, Files] = {}
+    for variant in ('good', 'bad'):
+        vp = f'{l1_prefix}{variant}/'
+        overlay = {
+            rel[len(vp):]: content
+            for rel, content in sorted(files.items())
+            if rel.startswith(vp) and rel[len(vp):] and not rel.endswith('/')
+        }
+        if not overlay:
+            return failed(f'missing frozen {vp} files')
+        for dst in overlay:
+            if dst.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX)):
+                return failed(f'L1 fixture cannot target protected path: {dst}')
+        overlays[variant] = overlay
+
+    tc_env = resolve_oracle_toolchain_env(files)
+    for variant, expect_clean in (('good', True), ('bad', False)):
+        try:
+            meas = exec_in_sandbox(
+                files, overlays[variant], l1_cmd, {'PRISM_STAGE': 'L1', 'PRISM_COMMIT': commit},
+                prefix='prism-l1-oracle-', timeout=timeout, toolchain_env=tc_env,
+            )
+            validate_l1_measurement(meas)
+            if (len(meas['blockers']) == 0) != expect_clean:
+                return failed(f'L1 {variant} fixture expected {"no blockers" if expect_clean else "non-empty blockers"}')
+        except (ValueError, TimeoutExpired) as exc:
+            return failed(f'L1 {variant} fixture error: {exc}')
+    return {'present': True, 'passed': True, 'detail': 'L1 good/bad controls verified'}
+
+
+def _map_fixture_overlay(
+    files: Files,
+    work_id: str,
+    variant: str,
+    write_scope: list[str],
+    *,
+    prefix: str | None = None,
+) -> Files:
+    """Map frozen `verify/fixtures/<WorkID>/{good,bad}/*` (or per-check) strictly onto `write_scope`."""
+    eff_prefix = prefix if prefix is not None else f'{FIXTURES_PREFIX}{work_id}/{variant}/'
+    scope_set = set(write_scope)
+    parents = {str(Path(p).parent).replace('\\', '/') for p in write_scope}
+    cell_root = f'workspace/cells/{work_id}'
+    single_parent = next(iter(parents)) if len(parents) == 1 else None
+    overlay: Files = {}
+    for rel, content in sorted(files.items()):
+        if not rel.startswith(eff_prefix):
+            continue
+        sub = rel[len(eff_prefix):]
+        if not sub or sub.endswith('/'):
+            continue
+        candidates = [sub, f'{cell_root}/{sub}']
+        if single_parent and single_parent not in ('.', cell_root):
+            candidates.append(f'{single_parent}/{sub}')
+        dst = next((c for c in candidates if c in scope_set), None)
+        if dst is None:
+            raise ValueError(
+                f'fixture {rel} does not map into {work_id} write_scope ({sorted(write_scope)})'
+            )
+        overlay[dst] = content
+    return overlay
+
+
+def _compute_work_control_cache_key(
+    wid: str,
+    files: Files,
+    plan: dict[str, Any],
+    compiled_graph: dict[str, Any],
+    *,
+    check_mode: str,
+) -> str:
+    """Content hash for per-Work Pre-HG1 control/probe caching (V-20)."""
+    up_works = list((compiled_graph['works'][wid].get('bind_upstream_works') or []))
+    prefixes = [
+        GOVERNANCE_PREFIX,
+        f'{FIXTURES_PREFIX}{wid}/',
+        f'workspace/cells/{wid}/',
+    ] + [f'{FIXTURES_PREFIX}{up}/' for up in up_works]
+    oracle_runtime = _oracle_runtime_files(files)
+    relevant: dict[str, str] = {}
+    for k, v in sorted(oracle_runtime.items()):
+        relevant[k] = sha256(v).hexdigest()
+    for k, v in sorted(files.items()):
+        if any(k.startswith(pref) for pref in prefixes):
+            relevant[k] = sha256(v).hexdigest()
+    return digest({
+        'schema': 'prism.pre-hg1-work-cache-key/v1',
+        'work': wid,
+        'check_mode': check_mode,
+        'gate': plan['atomic_gates'][wid],
+        'files': relevant,
+    })
+
+
+def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str) -> dict[str, Any] | None:
+    if cache_dir is None:
+        return None
+    p = cache_dir / f'{wid}-{cache_key[:24]}.json'
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text(encoding='utf-8'))
+        if isinstance(doc, dict) and doc.get('cache_key') == cache_key and doc.get('work') == wid:
+            return doc
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _write_work_cache(cache_dir: Path | None, wid: str, cache_key: str, entry: dict[str, Any]) -> None:
+    if cache_dir is None:
+        return
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        p = cache_dir / f'{wid}-{cache_key[:24]}.json'
+        tmp = cache_dir / f'.{wid}-{cache_key[:24]}.tmp'
+        tmp.write_text(json.dumps({'work': wid, 'cache_key': cache_key, **entry}, sort_keys=True), encoding='utf-8')
+        tmp.replace(p)
+    except OSError:
+        return
+
+
+class _Job(NamedTuple):
+    """One oracle run on one fixture. `check_id` is None for whole-Work fixtures."""
+
+    wid: str
+    check_id: str | None
+    variant: str
+    oracle_cmd: str
+    upstream_good: Files
+    fixture: Files
+    expected: str
+
+
+class _Outcome(NamedTuple):
+    observed: str
+    ok: bool
+    detail: str
+    failed_checks: list[str]
+
+
+@dataclass
+class _Controls:
+    """Frozen inputs and accumulated state of one control pass."""
+
+    files: Files
+    plan: dict[str, Any]
+    budget: dict[str, Any]
+    compiled_graph: dict[str, Any]
+    commit: str
+    timeout: int
+    check_mode: str
+    toolchain_env: Any = None
+    good: dict[str, Files] = field(default_factory=dict)
+    bad: dict[str, Files] = field(default_factory=dict)
+    per_check: dict[str, dict[str, tuple[Files | None, Files]]] = field(default_factory=dict)
+    results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    failures: set[str] = field(default_factory=set)
+    negative_only: dict[str, str] = field(default_factory=dict)
+    cache_keys: dict[str, str] = field(default_factory=dict)
+    cache_hits: list[str] = field(default_factory=list)
+
+    def upstream(self, wid: str) -> list[str]:
+        return list(self.compiled_graph['works'][wid].get('bind_upstream_works') or [])
+
+    def scope(self, wid: str) -> list[str]:
+        return list(self.plan['subagent_tasks'][wid]['write_scope'])
+
+    def fail(self, wid: str, result: dict[str, Any]) -> None:
+        self.results[wid] = result
+        self.failures.add(wid)
+
+    def add_failure(self, wid: str, detail: str) -> None:
+        self.failures.add(wid)
+        self.results[wid]['detail'] = f'{self.results[wid]["detail"]}; {detail}'.lstrip('; ')
+
+
+def _load_fixtures(run: _Controls, wid: str, *, cache_dir: Path | None, use_cache: bool) -> None:
+    """Resolve the fixtures of one Work, or its cached result. Incomplete fixtures fail the Work here."""
+    gate = run.plan['atomic_gates'][wid]
+    neg_reason = str(gate.get('pre_hg1_negative_only_reason') or '').strip()
+    upstream = run.upstream(wid)
+    is_neg_only = str(gate.get('pre_hg1_control_mode') or 'full') == 'negative_only'
+    if is_neg_only and (not upstream or not neg_reason):
+        run.fail(wid, {
+            'mode': 'negative_only',
+            'good': 'Error',
+            'bad': 'Error',
+            'detail': f'{wid}: negative_only requires upstream bind edge and non-empty pre_hg1_negative_only_reason',
+        })
+        return
+
+    ck = _compute_work_control_cache_key(wid, run.files, run.plan, run.compiled_graph, check_mode=run.check_mode)
+    run.cache_keys[wid] = ck
+    if use_cache and cache_dir is not None:
+        cached = _read_work_cache(cache_dir, wid, ck)
+        if cached and cached.get('control_passed') is True and isinstance(cached.get('control_result'), dict):
+            run.results[wid] = dict(cached['control_result'])
+            if is_neg_only:
+                run.negative_only[wid] = neg_reason
+            # A downstream Work that runs uncached still needs the good fixture of this Work.
+            scope = run.scope(wid)
+            try:
+                good = _map_fixture_overlay(run.files, wid, 'good', scope)
+                if good:
+                    run.good[wid] = good
+            except ValueError:
+                pass
+            run.cache_hits.append(wid)
+            return
+
+    scope = run.scope(wid)
+    base = f'{FIXTURES_PREFIX}{wid}/'
+    needed = 'bad' if is_neg_only else 'good,bad'
+    if any(k.startswith((f'{base}good/', f'{base}bad/')) for k in run.files):
+        _load_whole_work_fixtures(run, wid, scope, is_neg_only, neg_reason)
+    elif any(k.startswith(f'{base}checks/') for k in run.files):
+        _load_per_check_fixtures(run, wid, scope, is_neg_only, neg_reason)
+    else:
+        run.fail(wid, {
+            'mode': 'negative_only' if is_neg_only else 'whole_work',
+            'good': 'Deferred (negative_only)' if is_neg_only else 'Missing',
+            'bad': 'Missing',
+            'detail': f'missing frozen verify/fixtures/{wid}/{{{needed}}} or checks/<check>/{{{needed}}} files',
+        })
+
+
+def _load_whole_work_fixtures(run: _Controls, wid: str, scope: list[str], is_neg_only: bool, neg_reason: str) -> None:
+    try:
+        run.good[wid] = _map_fixture_overlay(run.files, wid, 'good', scope)
+        run.bad[wid] = _map_fixture_overlay(run.files, wid, 'bad', scope)
+    except ValueError as exc:
+        run.fail(wid, {'mode': 'whole_work', 'good': 'Error', 'bad': 'Error', 'detail': str(exc)})
+        return
+    good, bad = run.good[wid], run.bad[wid]
+    if not bad or (not is_neg_only and not good):
+        missing_good = 'Deferred (negative_only)' if is_neg_only else 'Missing'
+        run.fail(wid, {
+            'mode': 'negative_only' if is_neg_only else 'whole_work',
+            'good': 'Present' if good else missing_good,
+            'bad': 'Present' if bad else 'Missing',
+            'detail': f'missing frozen verify/fixtures/{wid}/{"bad" if is_neg_only else "good or bad"} files',
+        })
+    elif not good:
+        run.negative_only[wid] = neg_reason
+
+
+def _load_per_check_fixtures(run: _Controls, wid: str, scope: list[str], is_neg_only: bool, neg_reason: str) -> None:
+    req_checks = list(run.plan['atomic_gates'][wid].get('required_checks') or [])
+    error = {'mode': 'per_check', 'good': 'Error', 'bad': 'Error'}
+    if not req_checks:
+        run.fail(wid, {**error, 'detail': f'{wid} has no required_checks declared for per-check fixtures'})
+        return
+    pairs: dict[str, tuple[Files | None, Files]] = {}
+    missing: list[str] = []
+    merged_good: Files = {}
+    for chk in req_checks:
+        base = f'{FIXTURES_PREFIX}{wid}/checks/{chk}'
+        try:
+            good = _map_fixture_overlay(run.files, wid, 'good', scope, prefix=f'{base}/good/')
+            bad = _map_fixture_overlay(run.files, wid, 'bad', scope, prefix=f'{base}/bad/')
+        except ValueError as exc:
+            run.fail(wid, {**error, 'detail': str(exc)})
+            return
+        if not bad or (not is_neg_only and not good):
+            missing.append(chk)
+        else:
+            pairs[chk] = (good or None, bad)
+            merged_good.update(good)
+    if missing:
+        run.fail(wid, {
+            'mode': 'per_check',
+            'good': 'Missing',
+            'bad': 'Missing',
+            'checks': {c: {'good': 'Missing', 'bad': 'Missing'} for c in missing},
+            'detail': f'missing frozen verify/fixtures/{wid}/checks/<check>/{{{"bad" if is_neg_only else "good,bad"}}} for: {", ".join(missing)}',
+        })
+        return
+    run.per_check[wid] = pairs
+    if merged_good:
+        run.good[wid] = merged_good
+    if any(good is None for good, _ in pairs.values()):
+        run.negative_only[wid] = neg_reason
+
+
+def _queue_jobs(run: _Controls, wid: str) -> list[_Job]:
+    """List the oracle runs of one Work with complete fixtures and record its pending result."""
+    oracle_cmd = run.plan['atomic_gates'][wid].get('oracle_cmd')
+    if not oracle_cmd or oracle_cmd not in run.files:
+        run.fail(wid, {'good': 'Error', 'bad': 'Error', 'detail': f'missing oracle_cmd for {wid}'})
+        return []
+    validate_oracle_path(oracle_cmd)
+    upstream_good: Files = {}
+    for up in run.upstream(wid):
+        upstream_good.update(run.good.get(up, {}))
+    deferred = wid in run.negative_only
+    deferral = {'negative_only': True, 'reason': run.negative_only[wid]} if deferred else {}
+    jobs: list[_Job] = []
+    if wid not in run.per_check:
+        run.results[wid] = {
+            'mode': 'negative_only' if deferred else 'whole_work',
+            'good': 'Deferred (negative_only)' if deferred else 'Unrun',
+            'bad': 'Unrun',
+            'detail': '',
+            **deferral,
+        }
+        good = run.good.get(wid)
+        if not deferred and good:
+            jobs.append(_Job(wid, None, 'good', oracle_cmd, upstream_good, good, 'Pass'))
+        jobs.append(_Job(wid, None, 'bad', oracle_cmd, upstream_good, run.bad[wid], 'Fail'))
+        return jobs
+    pairs = run.per_check[wid]
+    run.results[wid] = {
+        'mode': 'per_check_negative_only' if deferred else 'per_check',
+        'good': 'Deferred (negative_only)' if deferred else 'Pass',
+        'bad': 'Fail',
+        'checks': {chk: {'good': 'Deferred' if good is None else 'Unrun', 'bad': 'Unrun'} for chk, (good, _) in pairs.items()},
+        'detail': '',
+        **deferral,
+    }
+    for chk, (good, bad) in pairs.items():
+        if good is not None:
+            jobs.append(_Job(wid, chk, 'good', oracle_cmd, upstream_good, good, 'Pass'))
+        jobs.append(_Job(wid, chk, 'bad', oracle_cmd, upstream_good, bad, 'Fail'))
+    return jobs
+
+
+def _trivial_fixture_error(overlay: Files) -> str | None:
+    """V-24: an empty or `{}` bad fixture fails every oracle and proves nothing."""
+    if not overlay:
+        return 'empty fixture overlay'
+    for rel, raw in sorted(overlay.items()):
+        stripped = raw.strip()
+        if not stripped:
+            return f'0-byte empty file in bad fixture ({rel})'
+        if rel.endswith('.json'):
+            try:
+                parsed = json.loads(stripped.decode('utf-8'))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return f'malformed JSON in bad fixture ({rel})'
+            if parsed == {} or parsed == []:
+                return f'trivial empty JSON ({{}}/[]) in bad fixture ({rel}); must represent a realistic fault'
+    return None
+
+
+def _expected_fail_spec(run: _Controls, wid: str, check_id: str | None) -> tuple[set[str] | None, bool]:
+    """Return (expected_fail_checks_or_None, allow_additional_failures) from expected-fail.json or plan.json (V-29)."""
+    path = f'{FIXTURES_PREFIX}{wid}/' + (f'checks/{check_id}/' if check_id is not None else '') + 'expected-fail.json'
+    if path in run.files:
+        try:
+            doc = parse_json(run.files[path])
+        except ValueError as exc:
+            raise ValueError(f'invalid {path}: {exc}') from exc
+        if not isinstance(doc, dict):
+            raise ValueError(f'{path} must be a JSON object')
+        checks = doc.get('expected_fail_checks')
+        return (
+            {str(x) for x in checks} if isinstance(checks, list) else None,
+            bool(doc.get('allow_additional_failures', False)),
+        )
+    gate = run.plan['atomic_gates'].get(wid)
+    declared = gate.get('expected_fail_checks') if isinstance(gate, dict) else None
+    if isinstance(declared, dict) and check_id is not None and isinstance(declared.get(check_id), list):
+        return {str(x) for x in declared[check_id]}, False
+    if isinstance(declared, list) and check_id is None:
+        return {str(x) for x in declared}, False
+    return None, False
+
+
+def _judge(run: _Controls, job: _Job, meas: dict[str, Any]) -> _Outcome:
+    """Compare one measurement with the result that its fixture must produce."""
+    wid, check_id, variant = job.wid, job.check_id, job.variant
+    gate = evaluate_work_gate(run.plan, run.budget, meas)
+    if gate['work'] != wid:
+        raise ValueError(f'oracle returned measurement for wrong work_id: {gate["work"]}')
+    checks = meas.get('checks') or {}
+    failed = sorted(k for k, v in checks.items() if str(v) != 'Pass')
+    if check_id is not None:
+        value = str(checks.get(check_id, 'Missing'))
+        if (value == 'Pass') == (job.expected == 'Pass'):
+            return _Outcome(value, True, '', failed)
+        return _Outcome(value, False, f'check {check_id} {variant} fixture expected {job.expected}, got {value}', failed)
+    if gate['result'] != job.expected:
+        msg = f'{variant} fixture expected {job.expected}, got {gate["result"]} ({", ".join(gate["reasons"])})'
+        stale = [p for p in run.plan['subagent_tasks'][wid]['write_scope'] if p not in job.fixture] if variant == 'good' else []
+        if stale:
+            msg += f' [unoverlaid write_scope files: {", ".join(stale)} — stale workspace files remained in scratch]'
+        return _Outcome(gate['result'], False, msg, failed)
+    if variant == 'bad':
+        expected, allow_extra = _expected_fail_spec(run, wid, None)
+        missing = sorted(expected - set(failed)) if expected is not None else []
+        extra = sorted(set(failed) - expected) if expected is not None and not allow_extra else []
+        parts = [f'missing expected fails: {missing}'] if missing else []
+        parts += [f'unexpected coupled fails: {extra}'] if extra else []
+        if parts:
+            return _Outcome('Mismatch', False, f'V-24/V-29 expected-fail mismatch ({"; ".join(parts)})', failed)
+    return _Outcome(gate['result'], True, '', failed)
+
+
+def _run_job(run: _Controls, job: _Job) -> _Outcome:
+    if job.variant == 'bad':
+        trivial = _trivial_fixture_error(job.fixture)
+        if trivial:
+            return _Outcome('Invalid', False, f'V-24 rejected: {trivial}', [])
+    try:
+        # Same directory prefix, environment and fixture-free scratch tree as production Work runs.
+        meas = exec_in_sandbox(
+            run.files,
+            {**job.upstream_good, **job.fixture},
+            job.oracle_cmd,
+            {
+                'PRISM_STAGE': 'WORK',
+                'PRISM_WORK_ID': job.wid,
+                'PRISM_FROZEN_COMMIT': run.commit,
+                'PRISM_CANDIDATE_COMMIT': run.commit,
+                'PRISM_CHECK_MODE': run.check_mode,
+            },
+            prefix=f'prism-work-{job.wid}-', timeout=run.timeout, toolchain_env=run.toolchain_env,
+        )
+        return _judge(run, job, meas)
+    except (ValueError, TimeoutExpired) as exc:
+        label = f'check {job.check_id} {job.variant}' if job.check_id else job.variant
+        return _Outcome('Error', False, f'{label} fixture error: {exc}', [])
+
+
+def _record_outcome(run: _Controls, job: _Job, outcome: _Outcome) -> None:
+    result, variant = run.results[job.wid], job.variant
+    if job.check_id is None:
+        result[variant] = outcome.observed
+        if variant == 'bad':
+            result['bad_failed_checks'] = outcome.failed_checks
+    else:
+        check = result['checks'][job.check_id]
+        check[variant] = outcome.observed
+        if variant == 'bad':
+            check['failed_checks'] = outcome.failed_checks
+        if not outcome.ok:
+            result[variant] = 'Error' if outcome.observed == 'Error' else ('Fail' if variant == 'good' else 'Pass')
+    if not outcome.ok:
+        run.add_failure(job.wid, outcome.detail)
+
+
+def _check_coupled_failures(run: _Controls, failed: dict[tuple[str, str, str], set[str]]) -> None:
+    """V-24 / V-29: a per-check bad fixture may break only its own check and the declared coupled ones."""
+    for wid, check_id in sorted((w, c) for w, c, variant in failed if variant == 'bad'):
+        if wid in run.failures:
+            continue
+        newly_failed = failed[wid, check_id, 'bad'] - failed.get((wid, check_id, 'good'), set())
+        try:
+            expected, allow_extra = _expected_fail_spec(run, wid, check_id)
+        except ValueError as exc:
+            run.results[wid]['bad'] = 'Error'
+            run.add_failure(wid, str(exc))
+            continue
+        unexpected = sorted(newly_failed - (expected if expected is not None else {check_id})) if not allow_extra else []
+        if unexpected:
+            run.results[wid]['bad'] = 'Mismatch'
+            run.add_failure(wid, (
+                f'V-24/V-29 check {check_id} bad fixture also broke unrelated check(s) {unexpected} '
+                f'(declare coupled checks in expected-fail.json if physically linked)'
+            ))
+
+
+def probe_work_oracle_controls(
+    files: Files,
+    plan: dict[str, Any],
+    budget: dict[str, Any],
+    compiled_graph: dict[str, Any],
+    commit: str,
+    work_ids: list[str],
+    *,
+    max_workers: int = 4,
+    timeout: int = 120,
+    check_mode: str = 'full',
+    cache_dir: Path | None = None,
+    use_cache: bool = False,
+) -> dict[str, Any]:
+    """Verify every Work oracle discriminates frozen positive (`good/`) vs negative (`bad/`) fixtures.
+
+    Supports:
+    - Whole-Work controls (`verify/fixtures/<WorkID>/{good,bad}/`)
+    - Per-check controls (`verify/fixtures/<WorkID>/checks/<check_id>/{good,bad}/`)
+    - Formal downstream `negative_only` controls (V-14): when `pre_hg1_control_mode == "negative_only"`
+      on a Work bound to an upstream Work, only `bad/` fixtures are required before HG1 while `good/`
+      is explicitly recorded as deferred until post-HG1 implementation.
+    - Per-Work content-hash caching (V-20) when `use_cache=True` and `cache_dir` is provided.
+    """
+    if not any(k.startswith(FIXTURES_PREFIX) and not k.startswith(f'{FIXTURES_PREFIX}L1/') for k in files):
+        return {'present': False, 'passed': False, 'results': {}, 'failures': [], 'negative_only_works': {}, 'cache_hits': []}
+
+    run = _Controls(files, plan, budget, compiled_graph, commit, timeout, check_mode)
+    for wid in work_ids:
+        _load_fixtures(run, wid, cache_dir=cache_dir, use_cache=use_cache)
+    jobs: list[_Job] = []
+    for wid in work_ids:
+        if wid not in run.failures and wid not in run.cache_hits:
+            jobs.extend(_queue_jobs(run, wid))
+    run.toolchain_env = resolve_oracle_toolchain_env(files)
+
+    if jobs:
+        failed: dict[tuple[str, str, str], set[str]] = {}
+        with ThreadPoolExecutor(max_workers=max(1, min(8, int(max_workers)))) as pool:
+            for job, outcome in zip(jobs, pool.map(lambda j: _run_job(run, j), jobs)):
+                if job.check_id is not None:
+                    failed[job.wid, job.check_id, job.variant] = set(outcome.failed_checks)
+                _record_outcome(run, job, outcome)
+        _check_coupled_failures(run, failed)
+
+    if cache_dir is not None:
+        for wid in work_ids:
+            if wid not in run.failures and wid not in run.cache_hits and wid in run.cache_keys and wid in run.results:
+                _write_work_cache(cache_dir, wid, run.cache_keys[wid], {
+                    'control_passed': True,
+                    'control_result': run.results[wid],
+                })
+
+    return {
+        'present': True,
+        'passed': len(run.failures) == 0,
+        'results': run.results,
+        'failures': sorted(run.failures),
+        'negative_only_works': run.negative_only,
+        'cache_hits': sorted(run.cache_hits),
+        'cache_keys': run.cache_keys,
+    }
