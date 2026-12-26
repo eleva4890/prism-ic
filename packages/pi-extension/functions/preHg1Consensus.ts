@@ -1,0 +1,531 @@
+import { createHash } from 'node:crypto';
+import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
+import { canonical, record } from './analysis.ts';
+import { fetchPrismSchema, runRalplanCheck } from './preHg1Cli.ts';
+import {
+  type IterationView,
+  ROLE_TIMEOUT_MS,
+  summarizeChallengerForDashboard,
+  summarizeCriticForDashboard,
+  summarizePlannerForDashboard,
+} from './preHg1Dashboard.ts';
+import { DEFAULT_REPAIR_FILES, type StepOutcome, loadRepairSchema, recheckBeforeConsensus, runRepairStep } from './preHg1Repair.ts';
+import type { Fields, PreHg1Run, WorkflowResult } from './prismPreHg1.ts';
+import { runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
+
+type RoleId = 'planner' | 'challenger' | 'critic';
+
+/** One Planner -> Challenger -> Critic round and the history it adds to. */
+type Round = {
+  iteration: number;
+  view: IterationView;
+  schemas: Record<RoleId, JsonSchema>;
+  completed: JsonValue[];
+  feedback: JsonValue | null;
+};
+
+type RoleTiming = { startMs: number; durationS: number; retries: number };
+type Reviewed = { payload: Fields; timing: RoleTiming };
+
+const ROLE = {
+  planner: { id: 'pl', role: 'Planner', label: '計画役', stage: 'plan', running: '実行中' },
+  challenger: { id: 'ch', role: 'Challenger', label: '反論役', stage: 'challenge', running: '実行中' },
+  critic: { id: 'cr', role: 'Critic', label: '監査役', stage: 'critic', running: '監査中' },
+} as const;
+
+const SKIPPED_CRITIC = {
+  model: 'skipped/challenger-revise',
+  verdict: 'SKIPPED_CHALLENGER_REVISE',
+};
+
+const modelOf = (run: PreHg1Run, id: RoleId) => (id === 'critic' ? run.reviewer : run.architect);
+const listLength = (value: JsonValue | undefined) => (Array.isArray(value) ? value.length : 0);
+
+/** Dashboard summary of a round, including the size of the blueprint under review. */
+function roundSummary(run: PreHg1Run, iteration: number, ralplan_status: string, blueprint: Fields = {}, patch: Fields = {}) {
+  return run.preHg1Summary({
+    ralplan_status,
+    ralplan_iteration: iteration,
+    skeleton_status: 'PASS',
+    options_compared: listLength(blueprint.options),
+    pre_mortem_bound: listLength(blueprint.pre_mortem),
+    pre_mortem_total: listLength(blueprint.pre_mortem),
+    ...patch,
+  });
+}
+
+/** Live row of a consensus role while the walking skeleton is green. */
+function emitRole(run: PreHg1Run, id: RoleId, row: Omit<Parameters<PreHg1Run['emitLive']>[0], 'role'>) {
+  run.emitLive({
+    role: ROLE[id].role,
+    model: modelOf(run, id).name,
+    node: 'ralplan',
+    skeleton: 'DryRunPass',
+    hg1: 'plan_incomplete',
+    budget: run.budgetVerdict,
+    ...row,
+  });
+}
+
+function startRole(run: PreHg1Run, id: RoleId, iteration: number, summary: string, timeoutMs: number, blueprint?: Fields): number {
+  const { role, label, stage, running } = ROLE[id];
+  const who = modelOf(run, id);
+  const startMs = Date.now();
+  run.activeRole = {
+    role: id,
+    role_label: id === 'critic' ? '監査役（別ベンダー）' : label,
+    model: who.name,
+    vendor: who.vendor,
+    iteration,
+    started_at_ms: startMs,
+    timeout_ms: timeoutMs,
+    repair_retries: 0,
+  };
+  run.setStage(stage, { status: 'running', started_at_ms: startMs, timeout_ms: timeoutMs, detail: `${iteration} 周目 ${running}` });
+  run.upsertWorker(`${ROLE[id].id}-${iteration}`, role.toLowerCase(), 'running', who);
+  emitRole(run, id, {
+    action: `${label} · ${iteration} 周目 開始`,
+    outcome: 'RUNNING',
+    summary,
+    startMs,
+    durationS: null,
+    preHg1: roundSummary(run, iteration, 'RUNNING', blueprint),
+  });
+  return startMs;
+}
+
+function endRole(run: PreHg1Run, id: RoleId, iteration: number) {
+  run.upsertWorker(`${ROLE[id].id}-${iteration}`, id, 'completed', modelOf(run, id));
+  run.activeRole = null;
+}
+
+/** Close the stage of a role with its duration and schema-repair retries. */
+function closeStage(run: PreHg1Run, id: RoleId, status: 'done' | 'revised', { durationS, retries }: RoleTiming, detail: string) {
+  run.setStage(ROLE[id].stage, { status, elapsed_s: durationS, started_at_ms: undefined, repair_retries: retries, detail });
+}
+
+const timingOf = (run: PreHg1Run, startMs: number, attemptsUsed: number): RoleTiming => ({
+  startMs, durationS: run.secondsSince(startMs), retries: Math.max(0, attemptsUsed - 1),
+});
+
+/** Reviews must echo the evidence snapshot before the CLI validates their meaning. */
+const validateReview = (run: PreHg1Run, schemaName: string) => async (payload: Fields) => {
+  if (run.snapshotSha && payload.snapshot_sha256 !== run.snapshotSha) {
+    return { valid: false, errors: ['$.snapshot_sha256 [snapshot_mismatch]: must match evidence snapshot_sha256'] };
+  }
+  return validateWithPrismCli(run.ctx, schemaName, payload, { root: '.' });
+};
+
+/** Stage 2: Planner blueprint (E-02 explicit start & end events; V-18 total-step timebox). */
+async function runPlanner(run: PreHg1Run, round: Round): Promise<{ blueprint: Fields } | { outcome: StepOutcome }> {
+  const { iteration, view } = round;
+  run.ctx.phase(`Pre-HG1 · iter ${iteration}/${run.maxIterations} · 2/4 Planner blueprint`);
+  const { name, vendor } = run.architect;
+  const startMs = startRole(
+    run, 'planner', iteration, `計画役（${name}）が ${iteration} 周目の設計計画と前提仮定を作成中`, run.stepTimeoutMs,
+  );
+  const reply = await runStructuredSubagent(run.ctx, {
+    role: 'prism-architect',
+    mode: 'pre_hg1_plan',
+    label: `Pre-HG1 Planner · iter-${iteration}`,
+    schemaName: 'planner_blueprint',
+    outputSchema: round.schemas.planner,
+    timeoutMs: run.stepTimeoutMs,
+    wrapUpMs: run.stepWrapUpMs,
+    allowTimeoutHandoff: true,
+    task:
+      'Produce a canonical PRISM planner_blueprint JSON grounded in the provided intent, governance files, ' +
+      'compiled_graph, and deterministic feasibility/walking-skeleton evidence. Every pre_mortem mitigation_ref ' +
+      'must target an existing check/corner/plot_plan/dut_equivalence/write_scope_lock.',
+    data: {
+      stage: 'pre_hg1_plan',
+      iteration,
+      min_reserve_permille: run.effectiveMinReserve,
+      snapshot_sha256: run.snapshotSha,
+      interview_check: run.interview,
+      ...run.chipContext,
+      compiled_graph: run.compiledGraph,
+      evidence: run.evidence,
+      prior_feedback: round.feedback,
+      ...(run.lastHandoff ? { prior_handoff: run.lastHandoff } : {}),
+      ...(run.lastConditionDiff ? { condition_diff: run.lastConditionDiff } : {}),
+    },
+    validateSemantic: payload => validateWithPrismCli(run.ctx, 'planner_blueprint', payload, { root: '.' }),
+  });
+  if (reply.timedOut) return { outcome: handOffPlanner(run, round) };
+  run.consecutiveTimeouts.__planner__ = 0;
+  const timing = timingOf(run, startMs, reply.attemptsUsed);
+  const blueprint = reply.payload;
+  run.lastBlueprintSha = reply.payloadSha256;
+  await run.save('PreHg1Blueprint.json', blueprint);
+
+  view.planner = summarizePlannerForDashboard(blueprint, name, vendor, timing.durationS, timing.retries);
+  closeStage(run, 'planner', 'done', timing, `${iteration} 周目 完了`);
+  endRole(run, 'planner', iteration);
+  emitRole(run, 'planner', {
+    action: `計画役 · ${iteration} 周目 完了`,
+    outcome: 'DONE',
+    summary: `採用案 ${String(view.planner.adopted_option || '—')}（${listLength(blueprint.options)} 案比較、再試行 ${timing.retries} 回）`,
+    startMs,
+    durationS: timing.durationS,
+    preHg1: roundSummary(run, iteration, 'RUNNING', blueprint),
+  });
+  return { blueprint };
+}
+
+function handOffPlanner(run: PreHg1Run, { iteration, view }: Round): StepOutcome {
+  run.timeoutHandoffs += 1;
+  const timeouts = run.consecutiveTimeouts.__planner__ = (run.consecutiveTimeouts.__planner__ ?? 0) + 1;
+  run.lastHandoff = {
+    timed_out: true,
+    finding_id: 'planner_blueprint',
+    step: iteration,
+    done: [],
+    remaining: ['Complete planner_blueprint within step timebox'],
+    next: 'Resume planner_blueprint from committed HEAD state',
+    completed: false,
+  };
+  run.activeRole = null;
+  view.status = 'REVISED';
+  if (timeouts < 2 && iteration < run.maxIterations) return 'next';
+  return run.finishStep(timeouts >= 2 ? 'STEP_TIMEOUT_ESCALATION' : 'MAX_STEPS_REACHED', 'planner_timeout', iteration);
+}
+
+/** Stage 3: Challenger stress-tests blueprint against deterministic evidence (E-02 explicit start & end). */
+async function runChallenger(run: PreHg1Run, round: Round, blueprint: Fields): Promise<Reviewed> {
+  const { iteration, view } = round;
+  const { name, alias, vendor } = run.architect;
+  run.ctx.phase(`Pre-HG1 · iter ${iteration}/${run.maxIterations} · 3/4 Challenger review`);
+  const startMs = startRole(run, 'challenger', iteration, `反論役（${name}）が前提仮定と抜け穴を精査中`, ROLE_TIMEOUT_MS, blueprint);
+  const expectedModel = alias || name;
+  const reply = await runStructuredSubagent(run.ctx, {
+    role: 'prism-architect',
+    mode: 'pre_hg1_challenge',
+    label: `Pre-HG1 Challenger · iter-${iteration}`,
+    schemaName: 'challenger_review',
+    outputSchema: round.schemas.challenger,
+    timeoutMs: run.stepTimeoutMs,
+    wrapUpMs: run.stepWrapUpMs,
+    task:
+      'Challenge the planner_blueprint against the deterministic Feasibility Study, Walking Skeleton evidence, ' +
+      `and governance files. Set "model" strictly to the exact literal string ${JSON.stringify(expectedModel)} ` +
+      'and echo the exact snapshot_sha256. ' +
+      'Return REVISE if any assumption or binding is unsupported. ' +
+      'Set requires_repo_edit=true ONLY if fixing the issue requires modifying committed governance/* or verify/* files; ' +
+      'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
+    data: {
+      iteration,
+      assigned_model: expectedModel,
+      snapshot_sha256: run.snapshotSha,
+      interview_check: run.interview,
+      ...run.chipContext,
+      compiled_graph: run.compiledGraph,
+      blueprint,
+      evidence: run.evidence,
+      ...(run.lastConditionDiff ? { condition_diff: run.lastConditionDiff } : {}),
+    },
+    normalizeBeforeValidate: alias ? payload => ({ ...payload, model: alias }) : undefined,
+    validateSemantic: validateReview(run, 'challenger_review'),
+  });
+  const timing = timingOf(run, startMs, reply.attemptsUsed);
+  run.lastChallengeVerdict = String(reply.payload.verdict);
+  await run.save('PreHg1Challenge.json', reply.payload);
+  view.challenger = summarizeChallengerForDashboard(reply.payload, name, vendor, timing.durationS, timing.retries);
+  endRole(run, 'challenger', iteration);
+  return { payload: reply.payload, timing };
+}
+
+function recordRound(run: PreHg1Run, round: Round, blueprint: Fields, challenger_review: Fields, critic_review: Fields) {
+  round.completed.push({
+    iteration: round.completed.length + 1,
+    snapshot_sha256: run.snapshotSha,
+    planner_blueprint: blueprint,
+    feasibility_evidence: run.evidence.feasibility_evidence ?? {},
+    walking_skeleton_evidence: run.evidence.walking_skeleton_evidence ?? {},
+    challenger_review,
+    critic_review,
+  });
+}
+
+/** Challenger REVISE: skip the Critic, then revise the blueprint or queue a scoped repository repair. */
+function reviseAfterChallenge(run: PreHg1Run, round: Round, blueprint: Fields, { payload: challenge, timing }: Reviewed): StepOutcome {
+  const { iteration, view } = round;
+  const repoEdit = challenge.requires_repo_edit === true;
+  view.status = 'REVISED';
+  view.critic = {
+    model: SKIPPED_CRITIC.model,
+    vendor: '',
+    verdict: SKIPPED_CRITIC.verdict,
+    requires_repo_edit: false,
+    p0_loopholes: [],
+    p1_findings: [],
+    rationale: '反論役による差し戻しのため、この周の別ベンダー監査は省略されました。',
+  };
+  closeStage(run, 'challenger', 'revised', timing, `${iteration} 周目 差し戻し`);
+  run.setStage('critic', { status: 'skipped', detail: `${iteration} 周目 省略（反論差戻）` });
+  recordRound(run, round, blueprint, challenge, {
+    model: SKIPPED_CRITIC.model,
+    snapshot_sha256: run.snapshotSha,
+    verdict: SKIPPED_CRITIC.verdict,
+    requires_repo_edit: false,
+    p0_loopholes: [],
+    p1_findings: [],
+    macro_guards_verified: false,
+    rationale: 'Cross-vendor critic skipped because challenger requested revision.',
+  });
+  const concerns = Array.isArray(view.challenger?.concerns) ? view.challenger.concerns : [];
+  emitRole(run, 'challenger', {
+    action: `反論役 · ${iteration} 周目 差し戻し`,
+    outcome: 'REVISE',
+    summary: String(concerns[0] ?? view.challenger?.rationale ?? 'REVISE'),
+    startMs: timing.startMs,
+    durationS: timing.durationS,
+    ralplanState: 'revised',
+    preHg1: roundSummary(run, iteration, repoEdit ? 'COMMIT_REVISION_REQUIRED' : 'REVISE_REQUIRED', blueprint),
+  });
+  round.feedback = { stage: 'challenger', iteration, report: challenge };
+  if (iteration < run.maxIterations && (!repoEdit || run.opts.autoRepairSteps)) {
+    if (repoEdit) {
+      const reported = Array.isArray(challenge.concerns) ? challenge.concerns.map(String) : [];
+      run.findingQueue.push({
+        id: `CH-ITER${iteration}`,
+        summary: String(reported[0] || challenge.steelman_summary || 'Challenger repo fix required').slice(0, 300),
+        priority: 1,
+        files: [...DEFAULT_REPAIR_FILES],
+      });
+    }
+    return 'next';
+  }
+  const critic = SKIPPED_CRITIC.verdict;
+  return repoEdit
+    ? run.finish('COMMIT_REVISION_REQUIRED', 'challenger_repo_fix', { used: iteration, interview: false, repoEdit: true, reserve: true, critic })
+    : run.finish('REVISE_REQUIRED', 'challenger', { used: iteration, interview: false, critic });
+}
+
+/** Stage 4: Cross-vendor Reviewer independent Critic audit (E-02 explicit start & end; E-04 node='ralplan' NEVER 'hg2'). */
+async function runCritic(run: PreHg1Run, round: Round, blueprint: Fields, challenge: Fields): Promise<Reviewed> {
+  const { iteration, view } = round;
+  const { name, alias, vendor } = run.reviewer;
+  run.ctx.phase(`Pre-HG1 · iter ${iteration}/${run.maxIterations} · 4/4 Cross-vendor critic`);
+  const startMs = startRole(
+    run, 'critic', iteration, `別ベンダー監査役（${name}）が抜け穴と採点基準を独立監査中`, run.stepTimeoutMs, blueprint,
+  );
+  const expectedModel = alias || name;
+  const reply = await runStructuredSubagent(run.ctx, {
+    role: 'prism-reviewer',
+    mode: 'pre_hg1_critic',
+    label: `Pre-HG1 Critic · iter-${iteration}`,
+    schemaName: 'critic_review',
+    outputSchema: round.schemas.critic,
+    timeoutMs: run.stepTimeoutMs,
+    wrapUpMs: run.stepWrapUpMs,
+    task:
+      'Independently audit the planner_blueprint, deterministic evidence, governance files, and challenger_review. ' +
+      `Set "model" strictly to the exact literal string ${JSON.stringify(expectedModel)} ` +
+      '(never copy challenger_review.model or prism-architect/prism-builder models) and echo the exact snapshot_sha256. ' +
+      'Return REJECT if any P0 loophole, reward-hacking gap, or missing macro guard exists. ' +
+      'Set requires_repo_edit=true ONLY if fixing the defect requires modifying committed governance/* or verify/* files; ' +
+      'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
+    data: {
+      iteration,
+      assigned_model: expectedModel,
+      snapshot_sha256: run.snapshotSha,
+      interview_check: run.interview,
+      ...run.chipContext,
+      compiled_graph: run.compiledGraph,
+      blueprint,
+      evidence: run.evidence,
+      challenge,
+      ...(run.lastConditionDiff ? { condition_diff: run.lastConditionDiff } : {}),
+    },
+    // Host-authoritative model attribution: prismGuardHooks locks dispatch to HEAD:prism.json prism-reviewer,
+    // preventing LLMs (e.g. Gemini) from triggering spurious same_vendor_critic retries by echoing challenge.model.
+    // Cross-vendor enforcement stays 100% fail-closed because the alias comes from committed HEAD:prism.json.
+    normalizeBeforeValidate: alias ? payload => ({ ...payload, model: alias }) : undefined,
+    validateSemantic: validateReview(run, 'critic_review'),
+  });
+  const timing = timingOf(run, startMs, reply.attemptsUsed);
+  run.lastCriticVerdict = String(reply.payload.verdict);
+  await run.save('PreHg1Critic.json', reply.payload);
+  view.critic = summarizeCriticForDashboard(reply.payload, name, vendor, timing.durationS, timing.retries);
+  endRole(run, 'critic', iteration);
+  recordRound(run, round, blueprint, challenge, reply.payload);
+  return { payload: reply.payload, timing };
+}
+
+/** Critic APPROVE: only the mechanical ralplan-check can turn the consensus into a dossier-ready result. */
+async function settleConsensus(run: PreHg1Run, round: Round, blueprint: Fields, { timing }: Reviewed): Promise<StepOutcome> {
+  const { iteration, view } = round;
+  const { interview, evidence, opts } = run;
+  closeStage(run, 'critic', 'done', timing, `${iteration} 周目 APPROVE`);
+  emitRole(run, 'critic', {
+    model: String(view.critic?.model || run.reviewer.name),
+    action: `監査役 · ${iteration} 周目 APPROVE`,
+    outcome: 'APPROVE',
+    summary: String(view.critic?.rationale || '別ベンダー監査役が承認しました'),
+    startMs: timing.startMs,
+    durationS: timing.durationS,
+  });
+
+  const ralplanDoc: Fields = {
+    schema: 'prism.ralplan/v1',
+    project: run.projectName,
+    epoch: typeof interview.epoch === 'number' && Number.isSafeInteger(interview.epoch) ? interview.epoch : 1,
+    intent_sha256: typeof interview.intent_sha256 === 'string' ? interview.intent_sha256 : '',
+    interview_skipped: opts.interviewSkipped,
+    ...(record(interview.scored_by) ? { interview_scored_by: interview.scored_by } : {}),
+    ...(typeof interview.interview_policy_sha256 === 'string' && interview.interview_policy_sha256
+      ? { interview_policy_sha256: interview.interview_policy_sha256 }
+      : {}),
+    min_reserve_permille: run.effectiveMinReserve,
+    ...(record(evidence.reserve_policy) ? { reserve_policy: evidence.reserve_policy } : {}),
+    max_iterations: run.maxIterations,
+    status: 'CONSENSUS_APPROVED',
+    iterations: round.completed,
+  };
+  const ralplanSha = createHash('sha256').update(canonical(ralplanDoc)).digest('hex');
+  await run.save('Ralplan.json', ralplanDoc);
+
+  const startMs = Date.now();
+  const live = {
+    role: 'Pre-HG1', model: 'prism.ralplan-check/v1', node: 'ralplan', startMs,
+    skeleton: 'DryRunPass', hg1: 'plan_incomplete', budget: run.budgetVerdict,
+  };
+  run.setStage('consensus', { status: 'running', started_at_ms: startMs, timeout_ms: 120_000, detail: 'ralplan-check 実行中' });
+  run.emitLive({
+    ...live,
+    action: `ralplan-check · ${iteration} 周目 開始`,
+    outcome: 'RUNNING',
+    summary: '機械ゲート ralplan-check で合意・モデル独立性・事前制約を照合中',
+    durationS: null,
+  });
+  const gate = await runRalplanCheck(run.ctx, opts.rawIntentPath, ralplanDoc, opts.cliMinReservePermille);
+  const durationS = run.secondsSince(startMs);
+  await run.save('RalplanCheck.json', gate);
+
+  if (gate.freeze_allowed === true) {
+    view.status = 'CONSENSUS';
+    run.setStage('consensus', { status: 'done', elapsed_s: durationS, started_at_ms: undefined, detail: `${iteration} 周目で合意` });
+    run.emitLive({
+      ...live,
+      action: `合意完了 (Iter ${iteration})`,
+      outcome: 'PASS',
+      summary: '計画役・反論役・別ベンダー監査役の合意と ralplan-check を通過。HG1 資料生成が可能です',
+      node: 'hg1',
+      durationS,
+      ralplanState: 'done',
+      hg1: 'READY_TO_FREEZE',
+      preHg1: roundSummary(run, iteration, 'CONSENSUS_APPROVED', blueprint, { freeze_allowed: true }),
+    });
+    return run.finish('READY_FOR_HG1_DOSSIER', null, { used: iteration, ralplanSha, reserve: true, freeze: true });
+  }
+
+  view.status = 'STOPPED';
+  run.setStage('consensus', { status: 'stopped', elapsed_s: durationS, started_at_ms: undefined, detail: 'ralplan-check ブロック' });
+  run.emitLive({
+    ...live,
+    action: `ralplan-check · ${iteration} 周目 ブロック`,
+    outcome: 'BLOCKED',
+    summary: 'ralplan-check が freeze_allowed=false を返しました',
+    durationS,
+    ralplanState: 'stopped',
+    preHg1: roundSummary(run, iteration, 'RALPLAN_CHECK_BLOCKED'),
+  });
+  round.feedback = { stage: 'ralplan_check', iteration, gate };
+  if (iteration < run.maxIterations) return 'next';
+  return run.finish('RALPLAN_CHECK_BLOCKED', 'ralplan_check', { used: iteration, interview: false, ralplanSha, reserve: true });
+}
+
+/** Critic REJECT (E-02 & E-03: emit live update and preserve full P0/P1 findings!). */
+function reviseAfterRejection(run: PreHg1Run, round: Round, blueprint: Fields, { payload: critic, timing }: Reviewed): StepOutcome {
+  const { iteration, view } = round;
+  const { findingQueue } = run;
+  view.status = 'REJECTED';
+  closeStage(run, 'critic', 'revised', timing, `${iteration} 周目 REJECT`);
+  const p0List = Array.isArray(view.critic?.p0_loopholes) ? view.critic.p0_loopholes : [];
+  emitRole(run, 'critic', {
+    model: String(view.critic?.model || run.reviewer.name),
+    action: `監査役 · ${iteration} 周目 REJECT`,
+    outcome: 'REJECT',
+    summary: String(p0List[0] ?? view.critic?.rationale ?? '監査役が P0 指摘で差し戻しました'),
+    startMs: timing.startMs,
+    durationS: timing.durationS,
+    ralplanState: 'revised',
+    preHg1: roundSummary(run, iteration, critic.requires_repo_edit === true ? 'COMMIT_REVISION_REQUIRED' : 'CRITIC_REJECTED', blueprint),
+  });
+  round.feedback = { stage: 'critic', iteration, report: critic };
+  const last = iteration >= run.maxIterations;
+  if (critic.verdict === 'REJECT' && critic.requires_repo_edit === true) {
+    if (!run.opts.autoRepairSteps || last) {
+      return run.finish('COMMIT_REVISION_REQUIRED', 'critic_repo_fix', { used: iteration, interview: false, repoEdit: true, reserve: true });
+    }
+    const loopholes = Array.isArray(critic.p0_loopholes) ? critic.p0_loopholes.filter(record) : [];
+    const found = loopholes.length > 0
+      ? loopholes.map(item => ({ id: item.id ?? `CR-P0-${iteration}`, summary: item.summary ?? 'Critic P0 repo fix required' }))
+      : [{ id: `CR-ITER${iteration}`, summary: critic.rationale ?? 'Critic repo fix required' }];
+    for (const { id, summary } of found) {
+      findingQueue.push({ id: String(id).slice(0, 64), summary: String(summary).slice(0, 300), priority: 0, files: [...DEFAULT_REPAIR_FILES] });
+    }
+    findingQueue.sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+    return 'next';
+  }
+  return last ? run.finish('CRITIC_REJECTED', null, { used: iteration, interview: false, reserve: true }) : 'next';
+}
+
+async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
+  const planned = await runPlanner(run, round);
+  if ('outcome' in planned) return planned.outcome;
+  const { blueprint } = planned;
+
+  const challenged = await runChallenger(run, round, blueprint);
+  if (challenged.payload.verdict === 'REVISE') return reviseAfterChallenge(run, round, blueprint, challenged);
+  closeStage(run, 'challenger', 'done', challenged.timing, `${round.iteration} 周目 PASS`);
+  emitRole(run, 'challenger', {
+    action: `反論役 · ${round.iteration} 周目 PASS`,
+    outcome: 'PASS',
+    summary: String(round.view.challenger?.rationale || '反論チェックを通過しました'),
+    startMs: challenged.timing.startMs,
+    durationS: challenged.timing.durationS,
+    preHg1: roundSummary(run, round.iteration, 'RUNNING', blueprint),
+  });
+
+  const stopped = await recheckBeforeConsensus(run, round.iteration);
+  if (stopped) return stopped;
+  const audited = await runCritic(run, round, blueprint, challenged.payload);
+  return audited.payload.verdict === 'APPROVE' && audited.payload.macro_guards_verified === true
+    ? settleConsensus(run, round, blueprint, audited)
+    : reviseAfterRejection(run, round, blueprint, audited);
+}
+
+/** Timeboxed steps: at most one scoped repair per step, then Planner -> Challenger -> cross-vendor Critic. */
+export async function runConsensusLoop(run: PreHg1Run): Promise<WorkflowResult> {
+  // Export canonical chip-bound JSON Schemas directly from `prism schema --name ... --root .`.
+  const schemas = {
+    planner: await fetchPrismSchema(run.ctx, 'planner_blueprint'),
+    challenger: await fetchPrismSchema(run.ctx, 'challenger_review'),
+    critic: await fetchPrismSchema(run.ctx, 'critic_review'),
+  };
+  const repairSchema = run.opts.autoRepairSteps ? await loadRepairSchema(run) : null;
+  const completed: JsonValue[] = [];
+  let feedback: JsonValue | null = null;
+
+  for (let iteration = 1; iteration <= run.maxIterations; iteration++) {
+    run.currentStepIndex = iteration;
+    run.currentStepStartMs = Date.now();
+    // V-19: Enforce total wall-time cap cleanly between steps.
+    if ((run.currentStepStartMs - run.runStartMs) / 1000 >= run.totalSec && iteration > 1) {
+      return run.finishStep('TOTAL_TIME_EXCEEDED', 'total_time_cap', iteration - 1);
+    }
+    let outcome: StepOutcome = 'proceed';
+    if (repairSchema && run.findingQueue.length > 0) outcome = await runRepairStep(run, iteration, repairSchema);
+    if (outcome === 'proceed') {
+      const view: IterationView = { iteration, status: 'RUNNING' };
+      run.iterationViews.push(view);
+      const round: Round = { iteration, view, schemas, completed, feedback };
+      outcome = await runRound(run, round);
+      feedback = round.feedback;
+    }
+    if (typeof outcome === 'object') return outcome;
+  }
+  return run.finish('CRITIC_REJECTED', null, { used: run.maxIterations, interview: false });
+}

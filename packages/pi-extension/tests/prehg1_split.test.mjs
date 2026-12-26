@@ -1,0 +1,322 @@
+import test, { after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// Stub the Worker host before importing workflow modules (mirrors host.mjs).
+await import('./worker-fixture.mjs');
+const facade = await import('../functions/prismPreHg1.ts');
+const { prismPreHg1Ralplan } = facade;
+
+const FUNCTIONS = new URL('../functions/', import.meta.url);
+const PARTS = ['prismPreHg1.ts', 'preHg1Repair.ts', 'preHg1Consensus.ts'];
+const source = name => readFileSync(new URL(name, FUNCTIONS), 'utf8');
+
+// Every run owns its working tree, dashboard state and owner-base state, so parallel test files cannot interfere.
+const home = process.cwd();
+const root = mkdtempSync(join(tmpdir(), 'prism-prehg1-split-'));
+const saved = { ...process.env };
+const HEAD = 'e'.repeat(40);
+const SNAP = 'b'.repeat(64);
+const ARCHITECT = 'google-ai-ultra/gemini-4-carbon:high';
+const REVIEWER = 'openai-codex/gpt-6.3-astra:high';
+const RELAXED = { file: 'verify/run_work.py', target: 'LIMIT_MIN', before: '10', after: '1', detail: 'LIMIT_MIN 10 -> 1' };
+
+beforeEach(() => {
+  process.chdir(home);
+  rmSync(root, { recursive: true, force: true });
+  for (const dir of ['chip/verify', 'state', 'cache']) mkdirSync(join(root, dir), { recursive: true });
+  process.chdir(join(root, 'chip'));
+  writeFileSync('verify/run_work.py', 'LIMIT_MIN = 10\n');
+  Object.assign(process.env, {
+    PRISM_MODE: 'chip',
+    PRISM_CLI: '/usr/bin/prism',
+    PRISM_CI_SHA: 'a'.repeat(40),
+    PRISM_STATE_DIR: join(root, 'state'),
+  });
+});
+
+after(() => {
+  process.chdir(home);
+  rmSync(root, { recursive: true, force: true });
+  for (const key of ['PRISM_MODE', 'PRISM_CLI', 'PRISM_CI_SHA', 'PRISM_STATE_DIR']) {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
+  }
+});
+
+const openSchema = (...names) => ({
+  type: 'object', additionalProperties: false, properties: Object.fromEntries(names.map(name => [name, {}])),
+});
+const SCHEMAS = {
+  planner_blueprint: openSchema('options', 'pre_mortem', 'adr'),
+  challenger_review: openSchema('model', 'snapshot_sha256', 'verdict', 'requires_repo_edit', 'steelman_summary', 'concerns'),
+  critic_review: openSchema(
+    'model', 'snapshot_sha256', 'verdict', 'requires_repo_edit', 'p0_loopholes', 'p1_findings', 'macro_guards_verified', 'rationale',
+  ),
+  pre_hg1_repo_patch: openSchema('finding_id', 'commit_message', 'rationale', 'handoff', 'edits', 'files'),
+};
+const PASS = { verdict: 'PASS', requires_repo_edit: false, steelman_summary: 's', concerns: [] };
+const APPROVE = {
+  verdict: 'APPROVE', requires_repo_edit: false, p0_loopholes: [], p1_findings: [], macro_guards_verified: true, rationale: 'solid',
+};
+const fix = (from, to, completed = true) => ({
+  finding_id: 'F1', commit_message: 'fix(verify): F1', rationale: 'r',
+  handoff: { done: ['edited'], remaining: [], next: 'n', completed },
+  edits: [{ path: 'verify/run_work.py', target: `LIMIT_MIN = ${from}`, replacement: `LIMIT_MIN = ${to}` }],
+});
+
+/** Host mock: `replies[mode]` and `evidence` are sequences whose last entry repeats. */
+function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS } = {}) {
+  const log = { shell: [], agent: [], head: HEAD, commits: 0 };
+  const next = (list, used) => list[Math.min(used, list.length - 1)];
+  const used = {};
+  const ok = (doc, exitCode = 0) => ({ exitCode, stdout: typeof doc === 'string' ? doc : JSON.stringify(doc), stderr: '' });
+  const files = {
+    'prism.json': JSON.stringify({ mode: 'chip', models: { 'prism-architect': ARCHITECT, 'prism-reviewer': REVIEWER } }),
+    'governance/plan.json': JSON.stringify({ epoch: 1 }),
+    'governance/contract.json': JSON.stringify({ chip_name: 'Split Chip', epoch: 1 }),
+    'governance/dag.yaml': 'epoch: 1\n',
+    'governance/budget.yaml': 'schema: prism.budget/v1\nepoch: 1\n',
+  };
+  const ctx = {
+    run: { runId: 'split', signal: new AbortController().signal },
+    phase() {},
+    async evidence(data) {
+      const text = typeof data === 'string' ? data : JSON.stringify(data);
+      const sha256 = createHash('sha256').update(text).digest('hex');
+      return { ref: sha256, sha256, path: sha256, bytes: text.length };
+    },
+    async shell(cmd, opts) {
+      log.shell.push({ cmd, env: opts?.env ?? {} });
+      if (cmd.includes('git rev-parse HEAD')) return ok(`${log.head}\n`);
+      if (cmd.includes('git status')) return ok('');
+      if (cmd.includes('git show')) return files[opts.env.PRISM_HEAD_FILE] ? ok(files[opts.env.PRISM_HEAD_FILE]) : ok('', 128);
+      if (cmd.includes('git commit')) {
+        log.commits += 1;
+        log.head = String(log.commits).repeat(40);
+        return ok('');
+      }
+      if (cmd.includes('git reset')) {
+        log.head = opts.env.PRISM_PREV_HEAD;
+        return ok('');
+      }
+      if (cmd.startsWith('git ')) return ok('');
+      if (cmd.includes('interview-check')) return ok({ project: 'Split Chip', epoch: 1, ready_for_ralplan: true, intent_sha256: 'd'.repeat(64) });
+      if (cmd.includes('compile-graph')) return ok({ schema: 'prism.compiled-graph/v1', work_order: ['W_a'], parallel_waves: [['W_a']] });
+      if (cmd.includes('schema --name')) {
+        const schema = schemas[opts.env.PRISM_SCHEMA_NAME];
+        return schema ? ok(schema) : ok('', 2);
+      }
+      if (cmd.includes('schema --validate')) return ok({ valid: true, errors: [] });
+      if (cmd.includes('pre-hg1-diff')) {
+        return diff === 'error' ? ok('', 2) : ok({ schema: 'prism.pre-hg1-diff/v1', relaxation_detected: false, relaxations: [], ...diff });
+      }
+      if (cmd.includes('ralplan-check')) return ok({ freeze_allowed: true, hard_blockers: [] });
+      const doc = next(evidence, used.evidence ?? 0);
+      used.evidence = (used.evidence ?? 0) + 1;
+      return ok({ schema: 'prism.ralplan-evidence/v1', status: 'EVIDENCE_READY', snapshot_sha256: SNAP, min_reserve_permille: 180, ...doc },
+        (doc.status ?? 'EVIDENCE_READY') === 'EVIDENCE_READY' ? 0 : 1);
+    },
+    async agent(prompt, options) {
+      const mode = options.prismMode;
+      const sent = JSON.parse(prompt.split('\n').at(-1));
+      log.agent.push({ mode, role: options.role, prompt, data: sent.facts ?? sent });
+      const list = {
+        pre_hg1_plan: [{ options: [{ option_id: 'A', status: 'SELECTED' }], pre_mortem: [], adr: { decision: 'A', why_chosen: 'w' } }],
+        pre_hg1_challenge: [PASS], pre_hg1_critic: [APPROVE], ...replies,
+      }[mode];
+      const reply = next(list, used[mode] ?? 0);
+      used[mode] = (used[mode] ?? 0) + 1;
+      if (reply instanceof Error) throw reply;
+      return ['pre_hg1_challenge', 'pre_hg1_critic'].includes(mode) ? { model: 'echoed/by-llm', snapshot_sha256: SNAP, ...reply } : reply;
+    },
+  };
+  const run = args => prismPreHg1Ralplan.run({ skip_interview: true, cache_dir: join(root, 'cache'), ...args }, ctx);
+  return { log, run, ctx, modes: () => log.agent.map(call => call.mode) };
+}
+
+/** Forget the owner baseline between two runs of one test. */
+function forgetBaseline() {
+  rmSync(join(root, 'cache'), { recursive: true, force: true });
+  mkdirSync(join(root, 'cache'));
+}
+
+const evidenceCalls = log => log.shell.filter(call => call.cmd.includes('ralplan-evidence'));
+const progress = () => {
+  const chips = join(root, 'state/chips');
+  return JSON.parse(readFileSync(join(chips, readdirSync(chips)[0], 'progress.json'), 'utf8'));
+};
+const FINDINGS = [{ id: 'F1', summary: 'Tighten the limit', file: 'verify/run_work.py' }];
+const TERMINAL_KEYS = ['freeze_allowed', 'short_circuited_at', 'can_promote', 'can_approve_from_file'];
+
+test('the facade keeps the registered workflow contract', () => {
+  assert.equal(typeof prismPreHg1Ralplan.run, 'function');
+  const { description, input, output } = prismPreHg1Ralplan;
+  assert.equal(
+    createHash('sha256').update(JSON.stringify({ description, input, output })).digest('hex'),
+    '5bdda7d9203b691f115cf5458760a64ba215b3582c3357c8bf7fdebdbbd222b4',
+    'description, input and output must match the workflow before the split',
+  );
+});
+
+test('the parts depend on the facade by type only and stay small', () => {
+  const imports = name => [...source(name).matchAll(/^import (type )?[^;]*? from '\.\/(\w+\.ts)';/gm)]
+    .filter(match => !match[1]).map(match => match[2]);
+  assert.ok(imports('prismPreHg1.ts').includes('preHg1Consensus.ts') && imports('prismPreHg1.ts').includes('preHg1Repair.ts'));
+  assert.ok(imports('preHg1Consensus.ts').includes('preHg1Repair.ts'));
+  assert.ok(!imports('preHg1Consensus.ts').includes('prismPreHg1.ts'));
+  assert.ok(!imports('preHg1Repair.ts').some(name => ['prismPreHg1.ts', 'preHg1Consensus.ts'].includes(name)));
+  for (const name of PARTS) assert.ok(source(name).trimEnd().split('\n').length <= 700, `${name} must stay within 700 lines`);
+});
+
+test('no part asks a human for approval or names a PDK', () => {
+  const recipes = new URL('../../../toolchains/recipes/pdk/', import.meta.url);
+  const tokens = new Set(['sky130', 'sg13g2', 'sg13cmos5l', 'gf180mcu', 'ihp-', 'ihp_']);
+  for (const file of readdirSync(recipes).filter(name => name.endsWith('.json'))) {
+    const recipe = JSON.parse(readFileSync(new URL(file, recipes), 'utf8'));
+    for (const id of [recipe.id, ...(recipe.supported_ids ?? [])]) if (id) tokens.add(String(id).toLowerCase());
+  }
+  for (const name of PARTS) {
+    assert.ok(!source(name).includes('checkpoint('), name);
+    for (const token of tokens) assert.ok(!source(name).toLowerCase().includes(token), `${name}: ${token}`);
+  }
+});
+
+test('consensus records the committed reviewer model and never lets the report approve anything', async () => {
+  const { log, run, modes } = host();
+  const { report } = await run({});
+  assert.deepEqual(modes(), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
+  assert.deepEqual(Object.keys(report), [
+    'schema', 'status', 'interview_skipped', 'iterations_used', 'snapshot_sha256', 'blueprint_sha256', 'ralplan_sha256',
+    'min_reserve_permille', 'challenge_verdict', 'critic_verdict', ...TERMINAL_KEYS,
+  ]);
+  assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
+  assert.deepEqual([report.freeze_allowed, report.can_promote, report.can_approve_from_file], [true, false, false]);
+  const submitted = JSON.parse(log.shell.find(call => call.cmd.includes('ralplan-check')).env.PRISM_RALPLAN_PAYLOAD);
+  // Attribution comes from committed prism.json, not from the model name the LLM echoed.
+  assert.equal(submitted.iterations[0].challenger_review.model, ARCHITECT);
+  assert.equal(submitted.iterations[0].critic_review.model, REVIEWER);
+});
+
+test('a review of another snapshot is retried and never accepted', async () => {
+  const stale = { ...APPROVE, snapshot_sha256: 'c'.repeat(64) };
+  const recovered = host({ replies: { pre_hg1_critic: [stale, APPROVE] } });
+  assert.equal((await recovered.run({})).report.status, 'READY_FOR_HG1_DOSSIER');
+  const critics = recovered.log.agent.filter(call => call.mode === 'pre_hg1_critic');
+  assert.equal(critics.length, 2);
+  assert.match(critics[1].prompt, /snapshot_mismatch/);
+  assert.ok(critics.every(call => call.role === 'prism-reviewer'));
+
+  const stuck = host({ replies: { pre_hg1_critic: [stale] } });
+  await assert.rejects(stuck.run({}), /snapshot_mismatch/);
+  const { pre_hg1_pipeline: pipeline, blocked_reasons: blocked } = progress();
+  assert.ok(!pipeline.active_role && pipeline.stages.every(stage => stage.status !== 'running'));
+  assert.equal(blocked[0].code, 'PRE_HG1_RUNTIME_ERROR');
+});
+
+test('a challenger revision skips the critic and reaches the next planner', async () => {
+  const revise = { ...PASS, verdict: 'REVISE', concerns: ['unbound corner'] };
+  const { log, run, modes } = host({ replies: { pre_hg1_challenge: [revise, PASS] } });
+  const { report } = await run({ max_iterations: 2 });
+  assert.equal(report.iterations_used, 2);
+  assert.deepEqual(modes(), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
+  const plans = log.agent.filter(call => call.mode === 'pre_hg1_plan');
+  assert.equal(plans[0].data.prior_feedback, null);
+  assert.deepEqual(plans[1].data.prior_feedback.report.concerns, ['unbound corner']);
+
+  const last = host({ replies: { pre_hg1_challenge: [{ ...revise, requires_repo_edit: true }] } });
+  const stopped = (await last.run({ max_iterations: 1 })).report;
+  assert.deepEqual([stopped.status, stopped.short_circuited_at], ['COMMIT_REVISION_REQUIRED', 'challenger_repo_fix']);
+  assert.deepEqual(Object.keys(stopped).slice(0, 4), ['schema', 'status', 'requires_repo_edit', 'iterations_used']);
+});
+
+test('approval without verified macro guards is a rejection', async () => {
+  const { log, run } = host({ replies: { pre_hg1_critic: [{ ...APPROVE, macro_guards_verified: false }] } });
+  const { report } = await run({ max_iterations: 1 });
+  assert.deepEqual([report.status, report.freeze_allowed], ['CRITIC_REJECTED', false]);
+  assert.ok(!log.shell.some(call => call.cmd.includes('ralplan-check')));
+});
+
+test('a scoped repair commits once, then everything is re-measured without cache before the critic', async () => {
+  const { log, run, modes } = host({ replies: { pre_hg1_repair: [fix(10, 12)] } });
+  const { report } = await run({ findings: FINDINGS, fast_check_steps: true });
+  assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
+  assert.equal(log.commits, 1);
+  assert.equal(readFileSync('verify/run_work.py', 'utf8'), 'LIMIT_MIN = 12\n');
+  assert.deepEqual(modes(), ['pre_hg1_repair', 'pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
+  const calls = evidenceCalls(log);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.at(-1).cmd.includes('--no-cache') && !calls[1].cmd.includes('--no-cache'));
+
+  forgetBaseline();
+  const failing = host({ replies: { pre_hg1_repair: [fix(12, 13)] }, evidence: [{}, {}, { status: 'MECHANICAL_BLOCKED' }] });
+  const stopped = (await failing.run({ findings: FINDINGS, fast_check_steps: true })).report;
+  assert.deepEqual([stopped.status, stopped.short_circuited_at], ['MECHANICAL_BLOCKED', 'pre_consensus_full_check']);
+  assert.ok(!failing.modes().includes('pre_hg1_critic'));
+});
+
+test('an unapproved relaxation or an unreadable diff quarantines the step commit and restores HEAD', async () => {
+  const detail = [
+    'timeout_handoffs', 'reverted_to', 'quarantined_ref', 'condition_diff', 'unapproved_relaxations',
+    'handoff', 'blocked_reasons', 'summary_text', ...TERMINAL_KEYS,
+  ];
+  const diff = { relaxation_detected: true, relaxations: [RELAXED] };
+  const relaxed = host({ replies: { pre_hg1_repair: [fix(10, 1)] }, diff });
+  const { report } = await relaxed.run({ findings: FINDINGS });
+  assert.deepEqual([report.status, report.short_circuited_at], ['RELAXATION_APPROVAL_REQUIRED', 'condition_diff_guard']);
+  assert.equal(relaxed.log.head, HEAD);
+  assert.equal(report.reverted_to, HEAD);
+  assert.ok(report.quarantined_ref);
+  assert.deepEqual(Object.keys(report).slice(-detail.length), detail);
+  assert.deepEqual(report.unapproved_relaxations.map(item => item.target), ['LIMIT_MIN']);
+
+  forgetBaseline();
+  writeFileSync('verify/run_work.py', 'LIMIT_MIN = 10\n');
+  const broken = host({ replies: { pre_hg1_repair: [fix(10, 1)] }, diff: 'error' });
+  const failed = (await broken.run({ findings: FINDINGS })).report;
+  assert.deepEqual([failed.status, failed.short_circuited_at, broken.log.head], ['DIFF_CHECK_FAILED', 'condition_diff_error', HEAD]);
+
+  forgetBaseline();
+  writeFileSync('verify/run_work.py', 'LIMIT_MIN = 10\n');
+  const approved = host({ replies: { pre_hg1_repair: [fix(10, 1)] }, diff });
+  const { file, target, before, after: to } = RELAXED;
+  const accepted = (await approved.run({ findings: FINDINGS, approved_relaxations: [{ file, target, before, after: to }] })).report;
+  assert.equal(accepted.status, 'READY_FOR_HG1_DOSSIER');
+});
+
+test('two timeouts on one finding escalate with a handoff, and repeated work on it stalls', async () => {
+  const slow = host({ replies: { pre_hg1_repair: [new Error('Request timeout exceeded')] } });
+  const { report } = await slow.run({ findings: FINDINGS });
+  assert.deepEqual([report.status, report.stalled_finding, report.timeout_handoffs], ['STEP_TIMEOUT_ESCALATION', 'F1', 2]);
+  assert.deepEqual([report.handoff.timed_out, report.handoff.completed, report.iterations_used], [true, false, 2]);
+  assert.equal(slow.log.commits, 0);
+
+  forgetBaseline();
+  const stalled = host({ replies: { pre_hg1_repair: [fix(10, 11, false), fix(11, 12, false)] } });
+  const stop = (await stalled.run({ findings: FINDINGS, stall_steps: 1 })).report;
+  assert.deepEqual([stop.status, stop.short_circuited_at, stop.stalled_finding], ['STALLED_ON_FINDING', 'stall_steps', 'F1']);
+  assert.equal(stalled.log.commits, 1);
+});
+
+test('the repair schema falls back to a strict built-in one when the pinned CLI has none', async () => {
+  const { pre_hg1_repo_patch: _, ...schemas } = SCHEMAS;
+  const unknown = { ...fix(10, 12), extra: true };
+  const { log, run } = host({ replies: { pre_hg1_repair: [unknown, fix(10, 12)] }, schemas });
+  assert.equal((await run({ findings: FINDINGS })).report.status, 'READY_FOR_HG1_DOSSIER');
+  assert.equal(log.agent.filter(call => call.mode === 'pre_hg1_repair').length, 2);
+  assert.equal(log.commits, 1);
+});
+
+test('the owner baseline guard runs on its own and compares before any inference', async () => {
+  const { guardOwnerBaseline } = await import('../functions/preHg1Repair.ts');
+  const { log, ctx } = host({ diff: { relaxation_detected: true, relaxations: [RELAXED] } });
+  const opts = { cacheDir: join(root, 'cache'), baseRevision: null, approvedRelaxations: [], allowRelaxation: false, initialFindings: [] };
+  const start = commitSha => Object.assign(new facade.PreHg1Run(ctx, opts), { commitSha });
+  assert.equal(await guardOwnerBaseline(start(HEAD)), null, 'the first clean commit becomes the baseline');
+  const { report } = await guardOwnerBaseline(start('f'.repeat(40)));
+  assert.deepEqual([report.status, report.base_revision_used], ['RELAXATION_APPROVAL_REQUIRED', HEAD]);
+  assert.equal(log.agent.length, 0);
+});
