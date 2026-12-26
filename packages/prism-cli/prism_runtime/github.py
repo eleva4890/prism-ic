@@ -118,6 +118,23 @@ def inspect_remote_repo(
 def diagnose_origin(root, *, mode, role=None, expected_repo=None, allowed_owners=None):
     """Shared offline origin diagnosis used by init, doctor --strict, launch, and HG1 registration."""
     eff_role = role or ('mock_dev' if mode == 'mock' else ('undine_dev' if mode == 'undine' else 'chip_dev'))
+    if expected_repo is not None:
+        pre_name = validate_repo_name(
+            expected_repo,
+            mode=mode,
+            role=eff_role,
+            default_owner=OWNER,
+            allowed_owners=allowed_owners,
+        )
+        if not pre_name['ok']:
+            return {**pre_name, 'github_verified': False, 'remote_configured': False}
+        if pre_name['is_local']:
+            try:
+                has_remote = bool(git(root, 'config', '--get-all', 'remote.origin.url').decode().strip())
+            except ValueError:
+                has_remote = False
+            return {**pre_name, 'github_verified': False, 'remote_configured': has_remote}
+
     try:
         raw_lines = [
             line.strip()
@@ -126,10 +143,6 @@ def diagnose_origin(root, *, mode, role=None, expected_repo=None, allowed_owners
         ]
     except ValueError:
         raw_lines = []
-
-    if mode == 'chip' and eff_role == 'chip_dev' and expected_repo and expected_repo.startswith('local/'):
-        res = validate_repo_name(expected_repo, mode='chip', role='chip_dev', default_owner=OWNER)
-        return {**res, 'github_verified': False, 'remote_configured': bool(raw_lines)}
 
     if not raw_lines:
         if mode == 'chip' and eff_role == 'chip_dev' and expected_repo is None:
