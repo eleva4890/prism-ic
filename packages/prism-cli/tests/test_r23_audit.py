@@ -66,6 +66,15 @@ def _run_cli(argv: list[str]) -> tuple[int, dict]:
     return rc, json.loads(buf.getvalue())
 
 
+def _gds_rec(tag: int, payload: bytes = b'') -> bytes:
+    """One raw GDSII record (payload padded to an even length)."""
+    payload += b'\x00' * (len(payload) % 2)
+    return struct.pack('>HH', 4 + len(payload), tag) + payload
+
+
+_GDS_BGNLIB = _gds_rec(0x0102, b'\x00' * 24)
+
+
 def _minimal_gds(top_cell: str, *, subcells: tuple[str, ...] = (), extra_tops: tuple[str, ...] = ()) -> bytes:
     def _rec(tag: int, payload: bytes = b'') -> bytes:
         return struct.pack('>HH', 4 + len(payload), tag) + payload
@@ -469,6 +478,94 @@ class R23AuditTests(unittest.TestCase):
             self.assertEqual(rc3, 0, out3)
             self.assertTrue(out3['all_can_tapeout'])
 
+    def test_p0_01_work_gds_never_substitutes_for_missing_pex(self):
+        with TemporaryDirectory(prefix='prism-p001b-', dir='/tmp') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            repo.mkdir()
+            head = _make_chip_repo(repo, emit_artifacts=True)['head']
+            art_dir = base / 'artifacts'
+            archived = oracle_runner.run_chip_dag(
+                repo, head, head, allow_unfrozen_dry_run=True, artifacts_out=art_dir,
+            )
+            archived['freeze_verified'] = True  # isolate P0-01 artifact classification
+            dag_p, hg1_p = base / 'dag.json', base / 'hg1.json'
+            hg1_p.write_bytes(canonical({
+                'schema': 'prism.hg1-manifest/v1', 'project': 'r23-audit', 'epoch': 1,
+                'commit_sha': head, 'plan_sha256': archived['plan_sha256'],
+            }))
+
+            def _layer0(report: dict, artifacts_dir: Path | None = None) -> dict:
+                dag_p.write_bytes(canonical(report))
+                out = hg2_chip.build_layer0_from_dag(repo, dag_p, hg1_p, artifacts_dir=artifacts_dir)
+                self.assertIs(out['can_tapeout'], False)
+                return out['layer0']
+
+            def _assert_pex_missing(layer0: dict) -> None:
+                self.assertFalse(layer0['all_can_tapeout'])
+                self.assertEqual(layer0['tapeout_artifacts']['extracted_netlist_sha256'], 'MISSING')
+                self.assertEqual(layer0['missing_artifacts'], ['extracted_netlist'])
+                self.assertTrue(any('missing_required_artifact:extracted_netlist' in b for b in layer0['hard_blockers']))
+
+            # Measurement-only report (no archive binding). The Work publishes its GDS digest as `dut` and `dut.gds`.
+            measured = json.loads(canonical(archived))
+            del measured['artifact_manifest_sha256']
+            work_arts = measured['work_results']['W_digital']['measurement']['artifacts']
+            top_arts = measured['integration_results']['I_top']['measurement']['artifacts']
+            self.assertEqual(work_arts['dut'], work_arts['dut.gds'])
+            pex_sha = top_arts['extracted_netlist']
+
+            # Normal controls: complete evidence still passes and selects the real top PEX.
+            for label, ok in (('measured', _layer0(measured)), ('archived', _layer0(archived, art_dir))):
+                with self.subTest(control=label):
+                    self.assertTrue(ok['all_can_tapeout'], ok['hard_blockers'])
+                    self.assertEqual(ok['tapeout_artifacts']['extracted_netlist_sha256'], pex_sha)
+                    self.assertNotIn('missing_artifacts', ok)
+
+            # F3 reproduction: drop only the top PEX and keep the Work evidence untouched.
+            del top_arts['extracted_netlist']
+            _assert_pex_missing(_layer0(measured))
+
+            # An explicit netlist key that carries GDS bytes is contradictory evidence, not a PEX.
+            for label, gds_sha in (('own final_gds', top_arts['final_gds']), ('work dut.gds', work_arts['dut.gds'])):
+                with self.subTest(collision=label):
+                    top_arts['extracted_netlist'] = gds_sha
+                    collided = _layer0(measured)
+                    _assert_pex_missing(collided)
+                    self.assertTrue(any('artifact_class_collision' in b for b in collided['hard_blockers']))
+
+            # Archive path: file extensions decide the class, so only a netlist file can supply the PEX.
+            manifest_p = art_dir / 'artifact_manifest.json'
+            pristine = json.loads(manifest_p.read_text(encoding='utf-8'))
+            no_pex = json.loads(canonical(archived))
+            del no_pex['integration_results']['I_top']['measurement']['artifacts']['extracted_netlist']
+            body = b'* archived evidence\n.subckt top vdd vss\n.ends\n'
+            for name, accepted in (
+                (None, False),
+                ('extracted_netlist.gds', False), ('extracted_netlist.oas', False),
+                ('extracted_netlist.txt', False), ('dut.spice', False),
+                ('extracted_netlist.cdl', True), ('extracted_netlist.nl.v', True), ('top_pex.PEX', True),
+            ):
+                with self.subTest(archived_file=name):
+                    doc = json.loads(canonical(pristine))
+                    files = doc['nodes']['I_top']['files']
+                    del files['extracted_netlist.spice']
+                    if name is not None:
+                        (art_dir / 'I_top' / name).write_bytes(body)
+                        files[name] = {
+                            'sha256': sha256(body).hexdigest(), 'bytes': len(body), 'relpath': f'I_top/{name}',
+                        }
+                    manifest_p.write_bytes(canonical(doc) + b'\n')
+                    no_pex['artifact_manifest_sha256'] = digest(doc)
+                    layer0 = _layer0(no_pex, art_dir)
+                    if accepted:
+                        self.assertTrue(layer0['all_can_tapeout'], layer0['hard_blockers'])
+                        self.assertEqual(
+                            layer0['tapeout_artifacts']['extracted_netlist_sha256'], sha256(body).hexdigest(),
+                        )
+                    else:
+                        _assert_pex_missing(layer0)
+
     # =========================================================================
     # P0-02: Swapped artifact archive with re-generated internal manifest MUST FAIL
     # =========================================================================
@@ -800,6 +897,85 @@ class R23AuditTests(unittest.TestCase):
             self.assertEqual(doc_ok['interface_check']['gds_verification_status'], 'VERIFIED')
             self.assertEqual(doc_ok['interface_check']['observed_gds_top_cell'], top)
 
+            # 6. No BGNLIB, or a stray SNAME hiding a second top cell -> INVALID & FAIL (both import and stage)
+            two_tops = _minimal_gds(top, extra_tops=('orphan',))
+            for label, broken in (
+                ('no_bgnlib', _minimal_gds(top).replace(_GDS_BGNLIB, b'', 1)),
+                ('stray_sname', two_tops[:-4] + _gds_rec(0x1206, b'orphan') + two_tops[-4:]),
+            ):
+                with self.subTest(broken_stream=label):
+                    gds_p.write_bytes(broken)
+                    rc_brk, doc_brk = _run_cli([
+                        'tt-chip-import', '--source', str(repo), '--shuttle', 'ttsky26e', '--flow', 'custom_gds', '--json',
+                    ])
+                    self.assertEqual(rc_brk, 1, doc_brk)
+                    self.assertEqual(doc_brk['interface_check']['gds_verification_status'], 'INVALID')
+                    self.assertFalse(doc_brk['interface_check']['gds_verified'])
+                    self.assertFalse(doc_brk['ready_for_submission'])
+                    self.assertIs(doc_brk['can_tapeout'], False)
+                    rc_stg_brk, _ = _run_cli([
+                        'tt-chip-stage', '--source', str(repo), '--output', str(base / f'stg_{label}'),
+                        '--shuttle', 'ttsky26e', '--flow', 'custom_gds', '--json',
+                    ])
+                    self.assertEqual(rc_stg_brk, 2)
+
+    def test_p0_05_gds_library_framing_and_reference_elements(self):
+        top = 'tt_um_p005_stream'
+        two_tops = _minimal_gds(top, extra_tops=('orphan',))
+        single = _minimal_gds(top)
+        endstr, endlib = _gds_rec(0x0700), _gds_rec(0x0400)
+        sref, aref, boundary, endel = (_gds_rec(t) for t in (0x0A00, 0x0B00, 0x0800, 0x1100))
+        sname = _gds_rec(0x1206, b'orphan')
+        self.assertEqual((single.count(_GDS_BGNLIB), single.count(endstr), two_tops.count(endstr)), (1, 1, 2))
+
+        def in_top(records: bytes) -> bytes:
+            """Insert records at the end of the first (real top) structure."""
+            return two_tops.replace(endstr, records + endstr, 1)
+
+        def before_endlib(records: bytes) -> bytes:
+            return two_tops[:-len(endlib)] + records + endlib
+
+        no_lib = single.replace(_GDS_BGNLIB, b'', 1)
+        cases = {
+            # Normal controls: a real reference inside an SREF/AREF element makes `orphan` a child cell.
+            'plain_single_top': (single, 'VERIFIED'),
+            'sref': (in_top(sref + sname + endel), 'VERIFIED'),
+            'aref': (in_top(aref + sname + endel), 'VERIFIED'),
+            'boundary_then_sref': (in_top(boundary + endel + sref + sname + endel), 'VERIFIED'),
+            'nul_tape_padding': (single + b'\x00' * 64, 'VERIFIED'),
+            'unreferenced_second_top': (two_tops, 'AMBIGUOUS'),
+            # BGNLIB must be present once, 28 bytes long, and precede every structure.
+            'no_bgnlib': (no_lib, 'INVALID'),
+            'short_bgnlib': (single.replace(_GDS_BGNLIB, _gds_rec(0x0102, b'\x00' * 22), 1), 'INVALID'),
+            'duplicate_bgnlib': (single.replace(_GDS_BGNLIB, _GDS_BGNLIB * 2, 1), 'INVALID'),
+            'bgnlib_in_structure': (single.replace(endstr, _GDS_BGNLIB + endstr, 1), 'INVALID'),
+            'bgnlib_after_structure': (no_lib[:-len(endlib)] + _GDS_BGNLIB + endlib, 'INVALID'),
+            # SNAME counts only inside an SREF/AREF element of a structure.
+            'sname_outside_structure': (before_endlib(sname), 'INVALID'),
+            'sref_outside_structure': (before_endlib(sref + sname + endel), 'INVALID'),
+            'aref_outside_structure': (before_endlib(aref + sname + endel), 'INVALID'),
+            'endel_outside_structure': (before_endlib(endel), 'INVALID'),
+            'sname_without_element': (in_top(sname), 'INVALID'),
+            'sname_after_endel': (in_top(boundary + endel + sname), 'INVALID'),
+            'sname_in_boundary': (in_top(boundary + sname + endel), 'INVALID'),
+            'second_sname_in_sref': (in_top(sref + _gds_rec(0x1206, b'leaf') + sname + endel), 'INVALID'),
+            'sref_without_sname': (in_top(sref + endel), 'INVALID'),
+            'unclosed_sref': (in_top(sref + sname), 'INVALID'),
+            'sref_in_open_boundary': (in_top(boundary + sref + sname + endel), 'INVALID'),
+            'non_ascii_sname': (in_top(sref + _gds_rec(0x1206, b'orph\xe4n') + endel), 'INVALID'),
+            'empty_sname': (in_top(sref + _gds_rec(0x1206, b'\x00\x00') + endel), 'INVALID'),
+        }
+        with TemporaryDirectory(prefix='prism-p005b-', dir='/tmp') as td:
+            gds_p = Path(td) / 'stream.gds'
+            for label, (stream, expected) in cases.items():
+                with self.subTest(stream=label):
+                    gds_p.write_bytes(stream)
+                    res = inspect_gds_top_cells(gds_p)
+                    self.assertEqual(res['status'], expected, res['detail'])
+                    self.assertEqual(res['observed_top_cell'], top if expected == 'VERIFIED' else None)
+                    if expected == 'INVALID':
+                        self.assertEqual(res['top_cells'], [])
+
     # =========================================================================
     # P0-06: Mixed-signal top integration cannot be bypassed by node names or partial I_sub
     # =========================================================================
@@ -901,6 +1077,82 @@ class R23AuditTests(unittest.TestCase):
             dag_states={'I_top': {'status': 'Valid', 'reasons': []}},
         )
         self.assertTrue(v4['tapeout_allowed'], v4['falsify'])
+
+    def test_p0_06_zero_coverage_integration_cannot_satisfy_top_requirement(self):
+        works = ['W_mac', 'W_rx']
+        absent = object()
+
+        def _node(nid: str, node_type: str) -> dict:
+            return {
+                'id': nid, 'node_type': node_type, 'formal': 'PASS', 'pre_sim': 'PASS', 'drc': 'PASS',
+                'lvs': 'PASS', 'pex_post_sim': 'PASS', 'can_tapeout': True,
+            }
+
+        def _eval(top_id: str, *, node_cov: object, policy_cov: object, declared: bool = True,
+                  work_ids: list[str] = works, design_kind: str = 'mixed_signal') -> dict:
+            integ = _node(top_id, 'integration')
+            if node_cov is not absent:
+                integ['covered_works'] = node_cov
+            policy = {'design_kind': design_kind, 'required_work_ids': work_ids}
+            if declared:
+                policy['top_integration_node'] = top_id
+            if policy_cov is not absent:
+                policy['top_integration_covered_works'] = policy_cov
+            graph = compile_evidence_graph(
+                project='p006-zero', epoch=1, candidate_id='cand_1',
+                dag_states={top_id: {'status': 'Valid', 'reasons': []}},
+                requirements=[{
+                    'block': 'Top', 'name': 'Gain', 'limit': 10, 'measured': 12, 'direction': 'min', 'unit': 'dB',
+                    'corner': 'tt', 'margin_text': '+2 dB', 'tone': 'pass',
+                }],
+                layer0_ci={
+                    'all_can_tapeout': True, 'hg1_freeze_intact': True, 'hard_blockers': [],
+                    'integration_policy': policy,
+                    'nodes': [*(_node(w, 'work') for w in work_ids), integ],
+                    'must_checks': [{'contract_id': top_id, 'metric': 'top_lvs', 'passed': True}],
+                    'budget_accounting': {
+                        'hard_cap_usd_cents': 1000, 'spent_usd_cents': 100, 'max_cpu_minutes': 120,
+                        'spent_cpu_minutes': 10, 'attempts_used': 1, 'max_attempts': 4,
+                    },
+                },
+                layer1_reviewer={
+                    'model_id': 'openai-codex/gpt-6.3-astra:high', 'verdict': 'PASS_TO_HUMAN',
+                    'p0_count': 0, 'p1_count': 0, 'p0_ids': [],
+                },
+            )
+            return project_view(graph, 'hg2_trr')
+
+        blocked = {
+            'f3_zero_edges_i_sub': ('I_sub', {'node_cov': [], 'policy_cov': []}),
+            'neutral_name_zero': ('I_join', {'node_cov': [], 'policy_cov': []}),
+            'policy_only_zero': ('I_join', {'node_cov': absent, 'policy_cov': []}),
+            'node_only_zero': ('I_join', {'node_cov': [], 'policy_cov': absent}),
+            'undeclared_node_zero': ('I_join', {'node_cov': [], 'policy_cov': absent, 'declared': False}),
+            'declared_without_coverage_record': ('I_join', {'node_cov': absent, 'policy_cov': absent}),
+            'node_zero_policy_full': ('I_join', {'node_cov': [], 'policy_cov': works}),
+            'node_full_policy_zero': ('I_join', {'node_cov': works, 'policy_cov': []}),
+            'one_of_two': ('I_join', {'node_cov': ['W_rx'], 'policy_cov': ['W_rx']}),
+        }
+        for label, (top_id, kwargs) in blocked.items():
+            with self.subTest(blocked=label):
+                view = _eval(top_id, **kwargs)
+                self.assertFalse(view['tapeout_allowed'])
+                self.assertEqual(view['overall_status'], 'TAPEOUT_BLOCKED')
+                self.assertIn('PND-TOP-MIXED-SIGNAL', [p['id'] for p in view['falsify']['pending_checks']])
+
+        allowed = {
+            'full_node_and_policy': {'node_cov': works, 'policy_cov': works},
+            'full_policy_only': {'node_cov': absent, 'policy_cov': works},
+            'full_node_only': {'node_cov': works, 'policy_cov': absent},
+            'digital_single_work': {
+                'node_cov': ['W_fsm'], 'policy_cov': ['W_fsm'], 'work_ids': ['W_fsm'], 'design_kind': 'digital_only',
+            },
+        }
+        for label, kwargs in allowed.items():
+            with self.subTest(allowed=label):
+                view = _eval('I_top', **kwargs)
+                self.assertTrue(view['tapeout_allowed'], view['falsify'])
+                self.assertEqual(view['overall_status'], 'READY_FOR_SIGNOFF')
 
     # =========================================================================
     # P1-01: Gate-signed Freeze Attestation works without touching Gate HOME

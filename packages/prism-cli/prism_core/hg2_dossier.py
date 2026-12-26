@@ -509,6 +509,24 @@ def _collect_artifact_shas(preferred_keys, sources):
     return found
 
 
+# P0-01: Artifact class is decided by an explicit key or by the file extension, never by a bare stem like `dut`.
+_GDS_KEYS = ('final_gds', 'top_gds', 'gds', 'layout_gds')
+_NETLIST_KEYS = ('extracted_netlist', 'pex_netlist', 'top_pex', 'dut_netlist', 'netlist')
+_ARTIFACT_SUFFIXES = {
+    'gds': ('.gds', '.gds2', '.oas', '.oasis'),
+    'netlist': ('.nl.v', '.pnl.v', '.spice', '.sp', '.pex', '.cdl', '.cir', '.v', '.sv'),
+}
+
+
+def _classify_artifact_file(name):
+    """Return (class, stem) from the file extension, or (None, name) for a missing or unlisted extension."""
+    for kind, suffixes in _ARTIFACT_SUFFIXES.items():
+        for suffix in suffixes:
+            if name.lower().endswith(suffix):
+                return kind, name[:-len(suffix)]
+    return None, name
+
+
 def build_chip_layer0_signoff(
     *,
     dag_report,
@@ -706,27 +724,44 @@ def build_chip_layer0_signoff(
         labeled_sources.append((f'integration:{iid}', (integ_results[iid].get('measurement') or {}).get('artifacts') or {}))
     for wid in sorted(work_results):
         labeled_sources.append((f'work:{wid}', (work_results[wid].get('measurement') or {}).get('artifacts') or {}))
-    flat_manifest = {}
+    gds_file_shas = {
+        val for _, mapping in labeled_sources if isinstance(mapping, dict)
+        for key, val in mapping.items() if isinstance(val, str) and _classify_artifact_file(key)[0] == 'gds'
+    }
+    gds_sources = list(labeled_sources)
+    netlist_sources = list(labeled_sources)
     if isinstance(artifact_manifest, dict) and isinstance(artifact_manifest.get('nodes'), dict):
+        archived: dict[str, dict[str, str]] = {'gds': {}, 'netlist': {}}
         for _nid, n_entry in sorted(artifact_manifest['nodes'].items()):
             for rel, meta in sorted((n_entry.get('files') or {}).items()):
                 if isinstance(meta, dict) and isinstance(meta.get('sha256'), str):
-                    flat_manifest[rel] = meta['sha256']
-                    if '.' in rel:
-                        flat_manifest[rel.rsplit('.', 1)[0]] = meta['sha256']
-        labeled_sources.append(('artifact_manifest', flat_manifest))
+                    kind, stem = _classify_artifact_file(rel)
+                    if kind == 'gds':
+                        gds_file_shas.add(meta['sha256'])
+                    # Without a listed extension only a file named exactly like an explicit key can match.
+                    for target in archived if kind is None else (kind,):
+                        archived[target][stem] = meta['sha256']
+        gds_sources.append(('artifact_manifest', archived['gds']))
+        netlist_sources.append(('artifact_manifest', archived['netlist']))
 
-    art_sources = [m for _, m in labeled_sources]
-    gds_keys = ('final_gds', 'top_gds', 'gds', 'layout_gds')
-    netlist_keys = ('extracted_netlist', 'pex_netlist', 'top_pex', 'dut_netlist', 'netlist', 'dut')
-
-    final_gds_sha = _resolve_artifact_sha(gds_keys, art_sources)
-    extracted_netlist_sha = _resolve_artifact_sha(netlist_keys, art_sources)
+    final_gds_sha = _resolve_artifact_sha(_GDS_KEYS, [m for _, m in gds_sources])
+    extracted_netlist_sha = _resolve_artifact_sha(_NETLIST_KEYS, [m for _, m in netlist_sources])
     ci_signoff_sha = digest(dag_report)
 
+    # P0-01: The same bytes cannot be both GDSII and a netlist, so a shared digest never counts as PEX evidence.
+    gds_class_shas = gds_file_shas | {h[2] for h in _collect_artifact_shas(_GDS_KEYS, gds_sources)}
+    if any(h[2] in gds_class_shas for h in _collect_artifact_shas(_NETLIST_KEYS, netlist_sources)):
+        extracted_netlist_sha = None
+        hard_blockers.append(
+            'artifact_class_collision:extracted_netlist (netlist evidence reuses a GDS SHA-256)'
+        )
+
     # Cross-check measurement vs archive consistency when both supply a digest for the same artifact class
-    for label_kind, keys in (('final_gds', gds_keys), ('extracted_netlist', netlist_keys)):
-        hits = _collect_artifact_shas(keys, labeled_sources)
+    for label_kind, keys, class_sources in (
+        ('final_gds', _GDS_KEYS, gds_sources),
+        ('extracted_netlist', _NETLIST_KEYS, netlist_sources),
+    ):
+        hits = _collect_artifact_shas(keys, class_sources)
         meas_shas = {h[2] for h in hits if h[0] != 'artifact_manifest'}
         arch_shas = {h[2] for h in hits if h[0] == 'artifact_manifest'}
         if meas_shas and arch_shas and not (meas_shas & arch_shas):

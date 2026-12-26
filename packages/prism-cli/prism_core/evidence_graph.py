@@ -600,13 +600,15 @@ def compile_evidence_graph(
                     return False, f'{tid} は宣言された最終トップ統合ノード {explicit_top_id} ではありません'
                 if not explicit_top_id and _partial_re.search(tid):
                     return False, f'{tid} は部分統合ノードであり最終トップ統合を代替できません'
+                # An empty coverage list is a known result (zero Works covered), not absent information.
+                # The declared top must prove coverage: with no record at all it covers nothing.
+                known_coverage: list[list[str]] = []
                 covered_raw = tn.get('covered_works')
-                covered = (
-                    [str(x) for x in covered_raw if str(x)]
-                    if isinstance(covered_raw, list) and covered_raw
-                    else (top_covered_policy if (explicit_top_id and tid == explicit_top_id and top_covered_policy) else [])
-                )
-                if covered and eff_req_works:
+                if isinstance(covered_raw, list):
+                    known_coverage.append([str(x) for x in covered_raw if str(x)])
+                if explicit_top_id and (not known_coverage or 'top_integration_covered_works' in ipol):
+                    known_coverage.append(top_covered_policy)
+                for covered in known_coverage:
                     missing_cov = sorted(set(eff_req_works) - set(covered))
                     if missing_cov:
                         return False, f'{tid} の依存範囲に必須ブロック {missing_cov} が含まれていません（部分統合）'

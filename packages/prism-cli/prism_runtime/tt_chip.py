@@ -44,14 +44,27 @@ from .tt_archive import pack
 
 _MAX_ZIP_ENTRY_BYTES = 16 * 1024 * 1024
 _MAX_ZIP_TOTAL_BYTES = 64 * 1024 * 1024
+_GDS_REF_ELEMENTS = (0x0A00, 0x0B00)  # SREF, AREF
+_GDS_ELEMENTS = (*_GDS_REF_ELEMENTS, 0x0800, 0x0900, 0x0C00, 0x1500, 0x2D00)  # + BOUNDARY, PATH, TEXT, NODE, BOX
 
 
 def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
     """Inspect a real GDSII binary stream file to extract its actual top-level cell name(s) (P0-05).
 
     Pure-Python GDSII record parser: validates HEADER/BGNLIB/BGNSTR/STRNAME/SNAME/ENDSTR/ENDLIB
-    framing and never falls back to a declared or CLI-supplied name.
+    framing and never falls back to a declared or CLI-supplied name. Only an SNAME inside an
+    SREF/AREF element of a structure counts as a reference; any other SNAME is a corrupt stream.
     """
+    def _invalid(detail: str) -> dict[str, Any]:
+        return {
+            'status': 'INVALID',
+            'path': str(gds_path),
+            'top_cells': [],
+            'defined_cells': [],
+            'observed_top_cell': None,
+            'detail': detail,
+        }
+
     if not gds_path.is_file():
         return {
             'status': 'MISSING',
@@ -84,8 +97,11 @@ def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
 
     offset = 0
     saw_header = False
+    saw_bgnlib = False
     saw_endlib = False
     in_struct = False
+    open_element: int | None = None
+    ref_named = False
     defined: list[str] = []
     defined_set: set[str] = set()
     referenced: set[str] = set()
@@ -123,6 +139,14 @@ def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
                     'detail': 'file does not begin with valid GDSII HEADER (0x0002) record',
                 }
             saw_header = True
+        elif tag == 0x0102:  # BGNLIB
+            if saw_bgnlib:
+                return _invalid('duplicate BGNLIB in GDSII stream')
+            if rec_len != 28:
+                return _invalid(f'invalid BGNLIB record length {rec_len} (expected 28)')
+            saw_bgnlib = True
+        elif not saw_bgnlib:
+            return _invalid('missing BGNLIB (0x0102) record directly after HEADER')
         elif tag == 0x0502:  # BGNSTR
             if in_struct:
                 return {
@@ -167,13 +191,32 @@ def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
             if name not in defined_set:
                 defined_set.add(name)
                 defined.append(name)
+        elif tag in _GDS_ELEMENTS:
+            if not in_struct:
+                return _invalid('GDSII element outside structure')
+            if open_element is not None:
+                return _invalid('GDSII element started before ENDEL of the previous element')
+            open_element = tag
+            ref_named = False
         elif tag == 0x1206:  # SNAME (SREF / AREF target)
+            if not in_struct or open_element not in _GDS_REF_ELEMENTS:
+                return _invalid('SNAME outside SREF/AREF element')
+            if ref_named:
+                return _invalid('duplicate SNAME in SREF/AREF element')
             try:
                 ref_name = payload.rstrip(b'\x00').decode('ascii')
             except UnicodeDecodeError:
-                ref_name = ''
-            if ref_name:
-                referenced.add(ref_name)
+                return _invalid('non-ASCII SNAME in GDSII stream')
+            if not ref_name:
+                return _invalid('empty SNAME in GDSII stream')
+            ref_named = True
+            referenced.add(ref_name)
+        elif tag == 0x1100:  # ENDEL
+            if not in_struct:
+                return _invalid('ENDEL outside structure')
+            if open_element in _GDS_REF_ELEMENTS and not ref_named:
+                return _invalid('SREF/AREF element without SNAME')
+            open_element = None
         elif tag == 0x0700:  # ENDSTR
             if not in_struct:
                 return {
@@ -184,6 +227,8 @@ def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
                     'observed_top_cell': None,
                     'detail': 'ENDSTR without BGNSTR',
                 }
+            if open_element is not None:
+                return _invalid('ENDSTR before ENDEL of the open element')
             in_struct = False
         elif tag == 0x0400:  # ENDLIB
             saw_endlib = True
