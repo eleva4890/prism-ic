@@ -32,12 +32,34 @@ launch() {
   names+=("$label")
 }
 
+run_mypy_main() {
+  local cache_dir="$1"
+  cd packages/prism-cli
+  python3 -I -m mypy --cache-dir "$cache_dir" --check-untyped-defs --ignore-missing-imports --explicit-package-bases \
+    prism_core prism_runtime adapters ../../ci/uid_handoff.py ../../tools/yubikey/*.py ../../tools/hg1_postmerge/build.py ../../tools/run_tests_parallel.py ../../formal/prover.py
+}
+
+run_mypy_pkg() {
+  local cache_dir="$1"
+  local pkg="$2"
+  cd packages/prism-cli
+  MYPYPATH=../../formal python3 -I -m mypy --cache-dir "$cache_dir" --check-untyped-defs --ignore-missing-imports --explicit-package-bases \
+    "../../formal/$pkg/check.py"
+}
+
+run_lint_shell() {
+  actionlint .github/workflows/*.yml
+  shellcheck tools/check-static.sh tools/hg1_postmerge/run.sh.in tools/worker/*.sh packages/pi-extension/start.sh ci/undine/guest-hook ci/undine/guest-hg2 ci/undine/guest-bank ci/undine/guest-init ci/undine/guest-network
+  node --check tools/worker/accept.mjs
+  node --check packages/pi-extension/tests/live.mjs
+}
+
 launch ruff ruff check packages/prism-cli ci/undine ci/uid_handoff.py tools/yubikey tools/hg1_postmerge tools/run_tests_parallel.py formal
-launch mypy-main bash -c 'cd packages/prism-cli && python3 -I -m mypy --cache-dir "$1" --check-untyped-defs --ignore-missing-imports --explicit-package-bases prism_core prism_runtime adapters ../../ci/uid_handoff.py ../../tools/yubikey/*.py ../../tools/hg1_postmerge/build.py ../../tools/run_tests_parallel.py ../../formal/prover.py' _ "$log_dir/mypy-main"
+launch mypy-main run_mypy_main "$log_dir/mypy-main"
 for package in hg1 hg2 budget dag; do
-  launch "mypy-$package" bash -c 'cd packages/prism-cli && MYPYPATH=../../formal python3 -I -m mypy --cache-dir "$1" --check-untyped-defs --ignore-missing-imports --explicit-package-bases "../../formal/$2/check.py"' _ "$log_dir/mypy-$package" "$package"
+  launch "mypy-$package" run_mypy_pkg "$log_dir/mypy-$package" "$package"
 done
-launch lint-shell bash -c 'set -euo pipefail; actionlint .github/workflows/*.yml; shellcheck tools/check-static.sh tools/hg1_postmerge/run.sh.in tools/worker/*.sh packages/pi-extension/start.sh ci/undine/guest-hook ci/undine/guest-hg2 ci/undine/guest-bank ci/undine/guest-init ci/undine/guest-network; node --check tools/worker/accept.mjs; node --check packages/pi-extension/tests/live.mjs'
+launch lint-shell run_lint_shell
 
 failed=0
 for i in "${!pids[@]}"; do
