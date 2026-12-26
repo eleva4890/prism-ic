@@ -33,6 +33,118 @@ from .scaffold import (
 )
 
 ERRORS = (OSError, ValueError, yaml.YAMLError, RecursionError, subprocess.TimeoutExpired, metadata.PackageNotFoundError)
+_TRUST_REQUIRING_PI_ENTRIES = (
+    'settings.json', 'mcp.json', 'extensions', 'skills', 'prompts', 'themes', 'SYSTEM.md', 'APPEND_SYSTEM.md',
+)
+
+
+def _pi_agent_dir() -> Path:
+    env_dir = os.environ.get('PI_CODING_AGENT_DIR', '').strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path.home() / '.pi' / 'agent').resolve()
+
+
+def _has_trust_requiring_project_resources(root: Path) -> bool:
+    """Mirror Pi's `hasTrustRequiringProjectResources(cwd)` (read-only)."""
+    home_dir = Path(os.environ.get('HOME') or str(Path.home())).expanduser().resolve()
+    user_agents_skills = (home_dir / '.agents' / 'skills').resolve()
+    current = root.resolve()
+    pi_dir = current / '.pi'
+    if any((pi_dir / entry).exists() for entry in _TRUST_REQUIRING_PI_ENTRIES):
+        return True
+    while True:
+        agents_skills = current / '.agents' / 'skills'
+        if agents_skills.exists() and agents_skills.resolve() != user_agents_skills:
+            return True
+        if current.parent == current:
+            return False
+        current = current.parent
+
+
+def _parse_pi_trust_override(args: list[str] | tuple[str, ...]) -> bool | None:
+    """Mirror Pi CLI `--approve`/`-a` and `--no-approve`/`-na` parsing."""
+    override: bool | None = None
+    for arg in args:
+        if arg in ('--approve', '-a'):
+            override = True
+        elif arg in ('--no-approve', '-na'):
+            override = False
+    return override
+
+
+def _check_pi_project_trust(root: Path, *, trust_override: bool | None = None) -> tuple[bool, str, bool]:
+    """Read-only check mirroring Pi's `resolveProjectTrusted` so `doctor --strict` catches untrusted repos (PHY-007)."""
+    if trust_override is True:
+        return True, 'trusted for this launch via --approve (-a)', True
+    if trust_override is False:
+        return False, 'project trust disabled via --no-approve (-na); PRISM subagents require a trusted project', False
+
+    agent_dir = _pi_agent_dir()
+    trust_path = agent_dir / 'trust.json'
+    settings_path = agent_dir / 'settings.json'
+
+    saved_decision: bool | None = None
+    matched_path: str | None = None
+    if trust_path.is_file():
+        try:
+            raw = json.loads(trust_path.read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError) as exc:
+            return False, f'invalid Pi trust store {trust_path} ({type(exc).__name__})', False
+        if not isinstance(raw, dict):
+            return False, f'invalid Pi trust store {trust_path} (expected JSON object)', False
+        norm_entries: dict[Path, tuple[str, bool]] = {}
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, bool):
+                try:
+                    norm_entries[Path(k).expanduser().resolve()] = (k, v)
+                except OSError:
+                    continue
+        cur = root.resolve()
+        while True:
+            hit = norm_entries.get(cur)
+            if hit is not None:
+                matched_path, saved_decision = hit
+                break
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+    if saved_decision is False:
+        return (
+            False,
+            f'Pi project trust explicitly denied ({matched_path}); run /trust in interactive Pi or pass -- --approve (-a) to prism launch',
+            False,
+        )
+    if saved_decision is True:
+        return True, f'Pi project trusted ({matched_path})', True
+
+    if not _has_trust_requiring_project_resources(root):
+        return True, 'no trust-requiring project resources; trusted by default', True
+
+    default_trust = 'ask'
+    if settings_path.is_file():
+        try:
+            gset = json.loads(settings_path.read_text(encoding='utf-8-sig'))
+            if isinstance(gset, dict) and gset.get('defaultProjectTrust') in ('always', 'never', 'ask'):
+                default_trust = str(gset['defaultProjectTrust'])
+        except (OSError, ValueError):
+            pass
+
+    if default_trust == 'always':
+        return True, 'Pi defaultProjectTrust=always', True
+    if default_trust == 'never':
+        return (
+            False,
+            'Pi defaultProjectTrust=never blocks PRISM subagents; approve this repo via /trust in Pi or pass -- --approve (-a)',
+            False,
+        )
+    return (
+        False,
+        f'project has trust-requiring resources (.agents/skills or .pi/*) but is not trusted in {trust_path}; '
+        'approve via /trust in interactive Pi or pass -- --approve (-a) to prism launch',
+        True,
+    )
 
 
 def _toolchain():
@@ -153,7 +265,8 @@ def launch(root, engine, engine_sha, ci_sha, args, *, mode):
         raise ValueError('additional Pi extensions are not permitted')
     with TemporaryDirectory(prefix='prism-pi-deps-') as folder:
         report, paths = _diagnose(root, Path(folder), mode=mode, strict=True, expected_ci=ci_sha,
-                                  engine=engine, engine_sha=engine_sha)
+                                  engine=engine, engine_sha=engine_sha,
+                                  trust_override=_parse_pi_trust_override(args))
         if not report['ok'] or not paths:
             failures = ', '.join(c['name'] for c in report['checks'] if c['status'] == 'FAIL')
             raise ValueError(f'strict launch check failed: {failures}; run doctor --strict')
@@ -188,7 +301,7 @@ def review_preflight(root, config, engine, revision, ci, bench, *, resume):
 
 
 def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=None, engine_sha=None,
-              measuring=False):
+              measuring=False, trust_override=None):
     root = resolve_root(root)
     engine = (engine or Path(__file__).resolve().parents[3]).resolve()
     expected_ci = expected_ci or os.environ.get('PRISM_CI_SHA')
@@ -291,6 +404,8 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
     except ERRORS:
         available, registered, live = set(), set(), False
     check('pi', live, 'offline Pi RPC', 'Pi RPC startup failed', prerequisite=True)
+    trust_ok, trust_detail, trust_prereq = _check_pi_project_trust(root, trust_override=trust_override)
+    check('project_trust', trust_ok, trust_detail, trust_detail, prerequisite=trust_prereq)
     check('workflow_host', live and bool(paths), 'workflow + roles loaded',
           host_error, prerequisite=True)
     loaded = bool(paths and registered)

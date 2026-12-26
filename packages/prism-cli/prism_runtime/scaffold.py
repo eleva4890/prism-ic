@@ -297,8 +297,8 @@ def chip_inputs():
         'verify/run_feasibility.py': feas_py,
         'verify/run_l1.py': l1_py,
         'verify/run_work.py': work_py,
-        'workspace/cells/W_analog/design.json': canonical({'area_um2': 18000, 'drc_clean': True, 'headroom_uv': 6500, 'idd_ua': 24, 'lvs_clean': True}) + b'\n',
-        'workspace/cells/W_digital/design.json': canonical({'area_um2': 14000, 'cell_count': 320, 'drc_clean': True, 'functional_pass': True, 'idd_ua': 12, 'lvs_clean': True}) + b'\n',
+        'workspace/cells/W_analog/design.json': canonical({'area_um2': 18000, 'headroom_uv': 6500, 'idd_ua': 24}) + b'\n',
+        'workspace/cells/W_digital/design.json': canonical({'area_um2': 14000, 'cell_count': 320, 'idd_ua': 12}) + b'\n',
         '.gitignore': b'# Keep scratch files and evidence outside the chip worktree.\n',
     }
 

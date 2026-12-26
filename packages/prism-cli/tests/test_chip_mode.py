@@ -236,7 +236,54 @@ class ChipModeTests(unittest.TestCase):
         self.assertEqual(by_name['chip'], 'PASS')
         self.assertEqual(by_name['pdk'], 'PASS')
         self.assertEqual(by_name['eda'], 'PASS')
+        self.assertEqual(by_name['project_trust'], 'PASS')
         self.assertEqual(by_name['entrypoints'], 'PASS')
+
+        # PHY-007: When the chip contains trust-requiring resources (.agents/skills),
+        # doctor --strict MUST catch untrusted status before Planner ever runs.
+        skill_file = self.root / '.agents/skills/prism-pre-hg1/SKILL.md'
+        skill_file.parent.mkdir(parents=True, exist_ok=True)
+        skill_file.write_text('# skill\n', encoding='utf-8')
+        agent_dir = self.folder / 'pi-agent'
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        with patch.dict(os.environ, {
+            'PRISM_TOOLS_BASE': str(tools_base),
+            'PRISM_PDK_BASE': str(pdk_base),
+            'PI_CODING_AGENT_DIR': str(agent_dir),
+        }), patch('prism_runtime.doctor._toolchain'), \
+            patch('prism_runtime.release.extensions', return_value=[engine / EXT]), \
+            patch('prism_runtime.doctor._pi_rpc', return_value=AVAILABLE):
+            diag_untrusted = doctor(self.root, mode='chip', strict=True, expected_ci=ci_sha, engine=engine, engine_sha=engine_sha)
+            untrusted_by = {c['name']: c for c in diag_untrusted['checks']}
+            self.assertFalse(diag_untrusted['ok'])
+            self.assertEqual(untrusted_by['project_trust']['status'], 'FAIL')
+            self.assertIn('--approve', untrusted_by['project_trust']['detail'])
+
+            # Explicitly denying trust fails even in non-strict mode.
+            (agent_dir / 'trust.json').write_text(json.dumps({str(self.root.resolve()): False}), encoding='utf-8')
+            diag_denied = doctor(self.root, mode='chip', strict=False, expected_ci=ci_sha, engine=engine, engine_sha=engine_sha)
+            self.assertEqual({c['name']: c['status'] for c in diag_denied['checks']}['project_trust'], 'FAIL')
+
+            # Trusting the project (or parent directory) passes doctor --strict cleanly.
+            (agent_dir / 'trust.json').write_text(json.dumps({str(self.root.resolve()): True}), encoding='utf-8')
+            diag_trusted = doctor(self.root, mode='chip', strict=True, expected_ci=ci_sha, engine=engine, engine_sha=engine_sha)
+            self.assertTrue(diag_trusted['ok'], diag_trusted['checks'])
+            self.assertEqual({c['name']: c['status'] for c in diag_trusted['checks']}['project_trust'], 'PASS')
+
+        from prism_runtime.doctor import _check_pi_project_trust, _parse_pi_trust_override
+        self.assertIs(_parse_pi_trust_override(['--approve', '-p', 'hi']), True)
+        self.assertIs(_parse_pi_trust_override(['-a']), True)
+        self.assertIs(_parse_pi_trust_override(['--approve', '--no-approve']), False)
+        self.assertTrue(_check_pi_project_trust(self.root, trust_override=True)[0])
+        self.assertFalse(_check_pi_project_trust(self.root, trust_override=False)[0])
+
+    def test_phy009_chip_inputs_contain_no_foreign_project_or_approved_records(self):
+        from prism_runtime.scaffold import chip_inputs
+        files = chip_inputs()
+        for rel, raw in files.items():
+            self.assertNotIn('rc_filter', rel)
+            self.assertNotIn('prism-rc', rel)
+            self.assertNotIn(b'reviewApproved', raw)
 
     def test_prism_json_ssot_and_legacy_conflict_fails_closed(self):
         initialize(self.root, 'chip', PIN, CROSS_MODELS)

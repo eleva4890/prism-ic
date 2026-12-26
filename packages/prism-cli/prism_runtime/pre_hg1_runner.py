@@ -790,13 +790,33 @@ def run_ralplan_evidence_pass(
                 output_path.write_bytes(canonical(tc_payload) + b'\n')
             return tc_payload
 
-    feas = run_feasibility_oracle(
-        root_path,
-        commit,
-        oracle_cmd=feasibility_cmd,
-        min_reserve_permille=min_reserve_permille,
-        timeout=timeout,
-    )
+    try:
+        feas = run_feasibility_oracle(
+            root_path,
+            commit,
+            oracle_cmd=feasibility_cmd,
+            min_reserve_permille=min_reserve_permille,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        if emitter is not None:
+            emitter.update_pre_hg1_stage(
+                stage_action='Feasibility Study',
+                outcome='ERROR',
+                summary=f'Feasibility Study error: {exc}',
+                skeleton_status='Fail',
+                hg1_state='pre_hg1',
+                blocked_reasons=[{
+                    'code': 'FEASIBILITY_ERROR',
+                    'target': feasibility_cmd,
+                    'node': 'skeleton',
+                    'actual': str(exc)[:120],
+                    'threshold': '正常終了',
+                    'next_action': 'verify/run_feasibility.py とツール環境を確認してください',
+                    'owner': 'ai',
+                }],
+            )
+        raise
     feas_ev = {
         'snapshot_sha256': snap_sha,
         'report_sha256': feas['report_sha256'],

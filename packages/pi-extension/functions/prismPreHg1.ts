@@ -878,6 +878,90 @@ async function runPreHg1Workflow(
     });
   };
 
+  // PHY-008: Ensure any unhandled error (e.g. untrusted project, timeout, schema/CLI failure)
+  // immediately clears activeRole and transitions every RUNNING stage/worker/trajectory row to ERROR/stopped.
+  const emitFatalError = (err: unknown) => {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const errMsg = rawMsg.replace(/\s+/g, ' ').trim().slice(0, 220) || 'Unexpected Pre-HG1 error';
+    const failedRole = activeRole;
+    activeRole = null;
+    const nowMs = Date.now();
+    for (const st of pipelineStages) {
+      if (st.status === 'running') {
+        st.status = 'stopped';
+        st.elapsed_s = Math.max(1, Math.round((nowMs - (st.started_at_ms ?? runStartMs)) / 1000));
+        st.started_at_ms = undefined;
+        st.detail = 'エラー停止';
+      }
+    }
+    for (const w of workerSnapshots) {
+      if (record(w) && w.state === 'running') {
+        w.state = 'failed';
+      }
+    }
+    for (const it of iterationViews) {
+      if (it.status === 'RUNNING') {
+        it.status = 'STOPPED';
+      }
+    }
+    const isUntrusted = /trusted launch project|project.*untrusted/i.test(errMsg);
+    const roleLabel = failedRole
+      ? (failedRole.role === 'planner' ? 'Planner' : failedRole.role === 'challenger' ? 'Challenger' : 'Critic')
+      : 'Pre-HG1';
+    const roleModel = failedRole?.model || 'prism.pre-hg1/v1';
+    const roleStartMs = failedRole?.started_at_ms ?? runStartMs;
+    const roleDurS = Math.max(1, Math.round((nowMs - roleStartMs) / 1000));
+    const actionLabel = failedRole
+      ? `${failedRole.role_label} · ${failedRole.iteration} 周目 エラー停止`
+      : 'Pre-HG1 エラー停止';
+    const errBlocked: BlockedReason = isUntrusted
+      ? {
+          code: 'PROJECT_UNTRUSTED',
+          target: failedRole?.role_label || 'Pi Project Trust',
+          node: 'ralplan',
+          actual: errMsg.slice(0, 120),
+          threshold: 'Pi で信頼済みプロジェクト',
+          next_action: '対話モードの Pi で /trust を承認するか、prism launch ... -- --approve (-a) で再起動してください',
+          owner: 'human',
+        }
+      : {
+          code: 'PRE_HG1_RUNTIME_ERROR',
+          target: failedRole?.role_label || 'Pre-HG1',
+          node: 'ralplan',
+          actual: errMsg.slice(0, 120),
+          threshold: '正常終了',
+          next_action: 'エラー内容と実行環境を確認して再実行してください',
+          owner: 'human',
+        };
+    // Close any lingering RUNNING trajectory entries before emitting the terminal ERROR row.
+    for (let idx = 0; idx < trajLog.length; idx++) {
+      const prev = trajLog[idx];
+      if (record(prev) && prev.outcome === 'RUNNING' && prev.role !== roleLabel) {
+        const startS = typeof prev.start_s === 'number' ? prev.start_s : 0;
+        const elapsedTotal = Math.max(1, Math.floor((nowMs - runStartMs) / 1000) - startS);
+        trajLog[idx] = { ...prev, outcome: 'ERROR', duration_s: elapsedTotal };
+      }
+    }
+    try {
+      emitLive({
+        role: roleLabel,
+        model: roleModel,
+        action: actionLabel,
+        outcome: 'ERROR',
+        summary: errMsg,
+        node: 'ralplan',
+        startMs: roleStartMs,
+        durationS: roleDurS,
+        ralplanState: 'stopped',
+        hg1: 'plan_incomplete',
+        blocked: [errBlocked],
+      });
+    } catch {
+      // Never mask the original workflow exception if telemetry persistence fails.
+    }
+  };
+
+  try {
   // PHY-006: Resolve real HEAD commit SHA before any early-stop checks (worktree or interview).
   const initialHeadSha = await resolveHeadCommitSha(ctx);
   if (initialHeadSha) commitSha = initialHeadSha;
@@ -1893,4 +1977,8 @@ async function runPreHg1Workflow(
     },
     archive,
   };
+  } catch (err) {
+    emitFatalError(err);
+    throw err;
+  }
 }

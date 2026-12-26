@@ -875,6 +875,27 @@ test('H-10, H-12a, PHY-005, PHY-006: interview stop uses real HEAD SHA, compares
       assert.ok(Array.isArray(progOk.trajectory) && progOk.trajectory.length >= 4);
       const leftoverRunning = progOk.trajectory.filter(row => row.outcome === 'RUNNING');
       assert.deepEqual(leftoverRunning, []);
+
+      // 3. PHY-008: When Planner throws an error (e.g. untrusted project), dashboard MUST NOT remain stuck in RUNNING!
+      const { ctx: errCtx } = makeCtx({ interviewReady: true });
+      errCtx.agent = async () => {
+        throw new Error('PRISM requires a trusted launch project');
+      };
+      await assert.rejects(
+        () => prismPreHg1Ralplan.run({ intent_path: intentFile }, errCtx),
+        /PRISM requires a trusted launch project/,
+      );
+      const progErr = JSON.parse(readFileSync(join(chipsDir, slug, 'progress.json'), 'utf8'));
+      assert.equal(progErr.pre_hg1_pipeline.active_role, undefined);
+      const planStage = progErr.pre_hg1_pipeline.stages.find(s => s.id === 'plan');
+      assert.equal(planStage.status, 'stopped');
+      assert.equal(progErr.states.ralplan, 'stopped');
+      assert.deepEqual(progErr.workers.filter(w => w.state === 'running'), []);
+      assert.deepEqual(progErr.ralplan_iterations.filter(it => it.status === 'RUNNING'), []);
+      assert.deepEqual(progErr.trajectory.filter(row => row.outcome === 'RUNNING'), []);
+      assert.equal(progErr.trajectory.at(-1).outcome, 'ERROR');
+      assert.equal(progErr.blocked_reasons[0].code, 'PROJECT_UNTRUSTED');
+      assert.match(progErr.blocked_reasons[0].next_action, /--approve/);
     } finally {
       if (savedState === undefined) delete process.env.PRISM_STATE_DIR;
       else process.env.PRISM_STATE_DIR = savedState;

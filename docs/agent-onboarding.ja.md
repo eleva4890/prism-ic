@@ -108,6 +108,7 @@ pi --offline --list-models
 2. `prism.json` に起動ユーザー環境の `pi --offline --list-models` から選んだ異ベンダー `models` と、40 桁固定の `PRISM_CI_SHA` を記入する。
 3. `"$PRISM_CLI" sync --root "$CHIP"` を実行し、`.pi/pi-extensible-workflows/settings.json`（`modelAliases`）・5 本の `workflows/*.js`・SHA 固定版 `.github/workflows/prism-ci.yml` を生成する。
 4. `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode chip --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` を **実際に Pi を起動するユーザー** で確認して初回コミットする（専用環境への固定版配置には管理者スクリプト `tools/worker/provision-release.sh` を使用）。
+   - `project_trust` が `FAIL` になる場合（`.agents/skills/` や `.pi/*` を含む未信頼リポジトリ）：対話モードの Pi を一度このリポジトリで起動して `/trust` を承認するか、1 回限りの実行では `prism launch ... -- --approve`（`-a`）を明示指定する。
 
 **同梱 `mock` / `undine` を新規初期化する場合**のみ、[Bootstrap](../BOOTSTRAP.ja.md) の §2〜6 に従って `prism init` → `prism sync --check` → `prism doctor --strict` → 初回コミット（`bootstrap/prism-v031`）を実行する。
 

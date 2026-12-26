@@ -108,6 +108,7 @@ For the **recommended generic `prism-chip-template` path** (`mode: "chip"`):
 2. Edit `prism.json` with your authenticated cross-vendor `models` (verified as the actual Pi launch user via `pi --offline --list-models`) and your pinned 40-char `PRISM_CI_SHA`.
 3. Run `"$PRISM_CLI" sync --root "$CHIP"` to generate `.pi/pi-extensible-workflows/settings.json` (`modelAliases`), 5 `workflows/*.js`, and pinned `.github/workflows/prism-ci.yml`.
 4. Verify with `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode chip --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` as the launch user (use `tools/worker/provision-release.sh` to deploy pinned read-only releases on dedicated hosts), then commit the baseline.
+   - If `project_trust` fails (a repository with `.agents/skills/` or `.pi/*` not yet trusted in Pi): run interactive Pi once in this repository and approve `/trust`, or pass `-- --approve` (`-a`) explicitly to `prism launch` for a single run.
 
 For **built-in `mock` / `undine` scaffolding** only, follow [Bootstrap](../BOOTSTRAP.md) sections 2–6 to run `prism init`, `prism sync --check`, `prism doctor --strict`, and create the initial bootstrap commit (`bootstrap/prism-v031`).
 
