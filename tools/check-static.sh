@@ -24,42 +24,37 @@ trap 'rm -rf "$log_dir"' EXIT
 declare -a pids=()
 declare -a names=()
 
-launch() {
-  local label="$1"
-  shift
-  "$@" >"$log_dir/$label.log" 2>&1 &
-  pids+=("$!")
-  names+=("$label")
-}
+ruff check packages/prism-cli ci/undine ci/uid_handoff.py tools/yubikey tools/hg1_postmerge tools/run_tests_parallel.py formal \
+  >"$log_dir/ruff.log" 2>&1 &
+pids+=("$!")
+names+=(ruff)
 
-run_mypy_main() {
-  local cache_dir="$1"
+(
   cd packages/prism-cli
-  python3 -I -m mypy --cache-dir "$cache_dir" --check-untyped-defs --ignore-missing-imports --explicit-package-bases \
+  python3 -I -m mypy --cache-dir "$log_dir/mypy-main" --check-untyped-defs --ignore-missing-imports --explicit-package-bases \
     prism_core prism_runtime adapters ../../ci/uid_handoff.py ../../tools/yubikey/*.py ../../tools/hg1_postmerge/build.py ../../tools/run_tests_parallel.py ../../formal/prover.py
-}
+) >"$log_dir/mypy-main.log" 2>&1 &
+pids+=("$!")
+names+=(mypy-main)
 
-run_mypy_pkg() {
-  local cache_dir="$1"
-  local pkg="$2"
-  cd packages/prism-cli
-  MYPYPATH=../../formal python3 -I -m mypy --cache-dir "$cache_dir" --check-untyped-defs --ignore-missing-imports --explicit-package-bases \
-    "../../formal/$pkg/check.py"
-}
+for package in hg1 hg2 budget dag; do
+  (
+    cd packages/prism-cli
+    MYPYPATH=../../formal python3 -I -m mypy --cache-dir "$log_dir/mypy-$package" --check-untyped-defs --ignore-missing-imports --explicit-package-bases \
+      "../../formal/$package/check.py"
+  ) >"$log_dir/mypy-$package.log" 2>&1 &
+  pids+=("$!")
+  names+=("mypy-$package")
+done
 
-run_lint_shell() {
+(
   actionlint .github/workflows/*.yml
   shellcheck tools/check-static.sh tools/hg1_postmerge/run.sh.in tools/worker/*.sh packages/pi-extension/start.sh ci/undine/guest-hook ci/undine/guest-hg2 ci/undine/guest-bank ci/undine/guest-init ci/undine/guest-network
   node --check tools/worker/accept.mjs
   node --check packages/pi-extension/tests/live.mjs
-}
-
-launch ruff ruff check packages/prism-cli ci/undine ci/uid_handoff.py tools/yubikey tools/hg1_postmerge tools/run_tests_parallel.py formal
-launch mypy-main run_mypy_main "$log_dir/mypy-main"
-for package in hg1 hg2 budget dag; do
-  launch "mypy-$package" run_mypy_pkg "$log_dir/mypy-$package" "$package"
-done
-launch lint-shell run_lint_shell
+) >"$log_dir/lint-shell.log" 2>&1 &
+pids+=("$!")
+names+=(lint-shell)
 
 failed=0
 for i in "${!pids[@]}"; do
