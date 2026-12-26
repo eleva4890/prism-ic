@@ -21,7 +21,7 @@ jobs:
       - name: Remeasure frozen DAC
         id: measure
         env:
-          PRISM_ENGINE_SHA: 55ca89b56c69deb27b274c616d87b359a266cf45
+          PRISM_ENGINE_SHA: e9d3f443943b8c47ab4de485dab6dbf0bf06ee37
           PRISM_REQUEST_SHA256: ${{ inputs.request_sha256 }}
           PRISM_UNDINE_ROOT: /opt/prism/undine
           PRISM_PDK_ROOT: /opt/prism/pdk
