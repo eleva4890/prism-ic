@@ -12,7 +12,7 @@ This guide is for users opening PRISM through a **host coding agent** (such as *
 |---|---|---|
 | **Host Coding Agent** (Claude Code / Codex / Antigravity) | Onboarding assistant | Check prerequisites, list your authenticated Pi models, scaffold the chip repo (`prism init` / `sync` / `doctor`), and launch the local dashboard. **Never** edit PRISM Core or bypass HG1/HG2 to edit chip designs directly. |
 | **PRISM CLI** (`prism`) | Deterministic verifier | Computes pass/fail, budgets, DAG state, HG1/HG2 Dossiers, and executes frozen `verify/` chip oracles strictly from Git-pinned inputs. |
-| **Chip Repository** (`prism-chip-template`) | Chip-specific workspace | Owns target PDK, `governance/{dag,contract,budget,floorplan,plan.json}`, `verify/` oracles (`prism.l1-measurement/v1` & `prism.work-measurement/v1`), and `workspace/cells/<WorkID>/` DUTs. |
+| **Chip Repository** (`prism-chip-template-public`) | Chip-specific workspace | Owns target PDK, `governance/{dag,contract,budget,floorplan,plan.json}`, `verify/` oracles (`prism.l1-measurement/v1` & `prism.work-measurement/v1`), and `workspace/cells/<WorkID>/` DUTs. |
 | **Pi + PRISM Extension** | Governed design workspace | Runs `Architect`, `Builder`, and cross-vendor `Reviewer` inside isolated worktrees and Rootless Docker workers to produce verifiable review briefs and evidence. |
 
 ## Recommended Workflow: Engine + Chip Template Separation
@@ -77,7 +77,7 @@ pi --offline --list-models
 Before running `prism init`, confirm these three items with the user in one turn:
 
 1. **Mode**:
-   - `chip` — Generic mixed-signal chip template (`prism-chip-template` derived, custom `governance/` + `verify/` oracles + `prism.json`).
+   - `chip` — Generic mixed-signal chip template (`prism-chip-template-public` derived, custom `governance/` + `verify/` oracles + `prism.json`).
    - `mock` — Synthetic 2-cell / 6-node benchmark (no PDK needed; fastest way to try the full Pi + Dashboard + Budget/ECO flow).
    - `undine` — Real EDA measurements (`Stage 0` SKY130A 4-bit DAC or `Stage 1` SG13G2 Temperature Sensor; requires `PRISM_UNDINE_ROOT`, `PRISM_PDK_ROOT`, and `PRISM_SPEC`).
 2. **Target Directory (`CHIP`)**:
@@ -104,7 +104,7 @@ Floating router aliases (`openrouter/auto`, `-latest`, etc.) and unrecognized br
 
 ## Step 3: Sync, Verify, and Open the Dashboard
 
-For the **recommended generic `prism-chip-template` path** (`mode: "chip"`):
+For the **recommended generic `prism-chip-template-public` path** (`mode: "chip"`):
 1. Clone `https://github.com/eleva4890/prism-chip-template-public.git` into `$CHIP`.
 2. Edit `prism.json` with your authenticated cross-vendor `models` (verified as the actual Pi launch user via `pi --offline --list-models`) and your pinned 40-char `PRISM_CI_SHA`.
 3. Run `"$PRISM_CLI" sync --root "$CHIP"` to generate `.pi/pi-extensible-workflows/settings.json` (`modelAliases`), 5 `workflows/*.js`, and pinned `.github/workflows/prism-ci.yml`.

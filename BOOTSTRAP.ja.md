@@ -1,6 +1,6 @@
 [English](BOOTSTRAP.md) · **日本語**
 
-# PRISM v0.3.1.dev22 — 非公開 Bootstrap（M7 検証用、運用 HG1 の変更なし）
+# PRISM v0.3.1.dev22 — 公開版 Bootstrap（M7 検証用、運用 HG1 の変更なし）
 
 本体の信頼済み checkout で、外部から受け取った `RUNBOOK_SHA` の本文を使う。[配布手順](CONTRIBUTING.ja.md#release)に従って検証されたコミットを取得できない場合は停止する。
 **新規の空ディレクトリ専用。** 既存チップの更新は[運用前提](docs/undine-hg1.ja.md#準備と信頼境界)を確認する。ここでは模擬 Freeze、HG1 の承認、設計変更、推論、リモート登録、push、PR、マージを行わない。

@@ -49,6 +49,8 @@ Pass `scriptPath` (chip-root relative) and `args` to the `workflow` tool. Wrappe
 
 `prismPreHg1Ralplan` supports `1–50` bounded steps (`max_iterations`) with wall-time caps (`step_sec`, `total_sec`, `wrap_up_sec`, `stall_steps`), 1-finding-per-step scoped `governance/`/`verify/` repair patches (`edits` search/replace hunks or `files`), cached/fast intermediate checks (`cache_dir`, `fast_check_steps`), and fail-closed relaxation diff guards (`base_revision`, `approved_relaxations`, `allow_relaxation`). When `auto_repair_steps: true` (or `findings` is non-empty) and initial `ralplan-evidence` reports AI-fixable `MECHANICAL_BLOCKED`, the workflow enters the repair loop directly instead of short-circuiting. Any unapproved relaxation commit is quarantined under `refs/prism-rejected-relaxation/<sha>` and `HEAD` is reset to the previous commit.
 
+[preHg1Repair.ts](functions/preHg1Repair.ts) orchestrates scoped repair; [preHg1Consensus.ts](functions/preHg1Consensus.ts) coordinates Planner, Challenger, and Critic. The CLI owns mechanical validation and gate decisions.
+
 Example 10-step × 10-minute invocation:
 
 ```json
@@ -82,9 +84,15 @@ Invoke Pi `workflow` with `name=tapeout-gate`, `scriptPath=workflows/tapeout-gat
 - In per-corner diagnostics, the measurement layer verifies contracts, corners, and cached samples and dispatches only remaining corners; diagnostic output carries no promotion authority.
 - In Mock candidate search, 3 verified strategies run in isolated worktrees. Results arriving after abort are ignored (already-sent provider charges cannot be guaranteed cancelled).
 
+## Work Refinement by Mode
+
+[prismRefineBlock.ts](functions/prismRefineBlock.ts) dispatches to [chipRefineBlock.ts](functions/chipRefineBlock.ts) for chip-mode oracle verification and bounded patch attempts, or to [mockRefineBlock.ts](functions/mockRefineBlock.ts) for Mock Type A search. Pi does not recalculate CLI verdicts. A chip compute-budget stop ends refinement with `budget_stopped`; it does not trigger a Mock fallback.
+
+Chip refinement automatically reuses its external trial ledger for consecutive oracle calls in the same workflow session. For separate invocations that continue the same exploration, pass the same external `trial_ledger` path. For direct command usage, see [CLI compute accounting](../prism-cli/README.md#chip-compute-budget-and-layer-0-migration).
+
 ## Mock Type A Search
 
-1. [prismRefineBlock](functions/prismRefineBlock.ts) measures the unchanged circuit across all corners in a verification worktree. If Pass with no budget warnings, it confirms launch-base match and exits with zero inference. Locked nodes, invalid inputs, tool failures, or snapshot changes stop without redesign.
+1. The Mock handler measures the unchanged circuit across all corners in a verification worktree. If Pass with no budget warnings, it confirms launch-base match and exits with zero inference. Locked nodes, invalid inputs, tool failures, or snapshot changes stop without redesign.
 2. Only on full-corner Fail does Architect propose a `SearchCharter` assigning `direct`, `buffered`, and `split` once each to min-current, min-area, and max-margin, with distinct rationales and at least one contrarian lane.
 3. `parallel` + `withWorktree` isolate 3 lanes (concurrency 2). Each lane feeds measurements back to the same Builder up to **3 total attempts** (`max_attempts`). `forbidden_space` forbids values below `below` or above `above`; `max_fast_value` caps `fast_metric` (currently tt current µA). Retries reuse prior failure traces host-side using CLI `schemas`. `split` fingers are per side; load is fixed. Assumptions, tradeoffs, and handoffs must be disclosed, or `infeasible_report` returned.
 4. CLI aborts early if tt Fast Check exceeds the cutoff threshold, running full corners only on Fast Pass. After [full candidate replay and selection](../prism-cli/README.md), a separate Reviewer audits. Total failure returns `exhausted` (saving one replan if no budget event applies; no auto-rerun).

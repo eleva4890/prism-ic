@@ -116,7 +116,7 @@ flowchart LR
 ## 基本的な使い方
 
 1. **ローカルで最小デモを動かす**: 下記「[最初に試す](#最初に試す)」のコマンドで、チップ・Pi・EDA・モデル認証なしに Atomic Gate の検出〜再測定を体験する。
-2. **`prism-chip-template` から新規チップリポジトリを作る**: チップ固有の PDK・検証オラクル（`verify/`）・契約（`governance/`）・設計対象（`workspace/cells/<WorkID>/`）はすべてチップ側リポジトリへ置き、PRISM 本体はチップ非依存に保つ（[エージェント起点ガイド](docs/agent-onboarding.ja.md)・[Bootstrap](BOOTSTRAP.ja.md)）。
+2. **`prism-chip-template-public` から新規チップリポジトリを作る**: チップ固有の PDK・検証オラクル（`verify/`）・契約（`governance/`）・設計対象（`workspace/cells/<WorkID>/`）はすべてチップ側リポジトリへ置き、PRISM 本体はチップ非依存に保つ（[エージェント起点ガイド](docs/agent-onboarding.ja.md)・[Bootstrap](BOOTSTRAP.ja.md)）。
 3. **Pre-HG1（`prism-interview` → `prism-ralplan`）と HG1 着工・凍結決裁**: 6 次元の IC 仕様明確度検査（`prism interview-check`、曖昧度 `<= 15%`）を通過後、**Feasibility Study**（物理余白 `>= 15%`）・**Walking Skeleton**（1 バイト改ざん拒否テスト含む `prism ralplan-evidence`）・Pre-Mortem 抜け穴対策のテストベンチ機械束縛・異ベンダー Critic 監査を一体化した合意ループを回し、PDR 形式の着工決裁シート（`prism hg1-dossier`）を確認して [trustful](docs/trustful-hg1.ja.md) または [Strict](docs/yubikey-hg1.ja.md)（YubiKey）で凍結・着工権限を付与する。
 4. **Micro / Meso ループと 3 層 HG2**: Builder は `write_scope` 内のみを編集し、PRISM が HG1 凍結コミットの `verify/` オラクルを隔離実行して Atomic Gate・[Budget / Level 1 ECO](packages/prism-cli/examples/atomic/BUDGET.ja.md) を判定する。最終段階では 3 層 [HG2](docs/hg2.ja.md)（決定論的 CI → 異ベンダー Reviewer Veto → 人間ハードウェア署名）で最終裁定を行う。
 
@@ -165,7 +165,7 @@ Stage 0 と Stage 1 は設計題材、Phase 0 は初期の骨格審査を指す�
 
 開発版の Personal HG1 では、登録時に **Strict**（YubiKey）または **trustful**（Gatekeeper の対話確認と専用ソフトウェア鍵）を選ぶ。裁定は Gatekeeper の[ローカル台帳](docs/personal.ja.md#対象と前提)だけに記録する。古い状態への復元は検出できず、取り消した承認が再び有効になり得る。配布済みの固定版で使えるコマンドは、その版の `prism --help` で確認する。
 
-**[M7 本体の完了判定](docs/roadmap.ja.md#完了の判定)は本人の実機受入待ち。** 採用版は Engine `3b75940`、CI `2249f10`、手順書 `31366e9`（M7-1〜9 の本体試験、共通回帰、M9 A 層・B 層ローカル実測に合格）。判定の対象は 1 Epoch の審査から提出直前検査まで。
+**[M7 本体の完了判定](docs/roadmap.ja.md#完了の判定)は本人の実機受入待ち。** 配布時の Engine・CI の固定値と手順書の取得方法は [BOOTSTRAP.md](BOOTSTRAP.md#0-pin-trust-roots) を参照。判定の対象は 1 Epoch の審査から提出直前検査まで。
 
 - **参照設計での停止**　26e の生成と独立再測定を別々の非公開 Actions で実施。発行側と Gatekeeper は[凍結した検査一覧](docs/hg2.ja.md#独立再測定の照合)のうち実測 6 件で一致し、17 件を未検証とした。実モデルの独立監査は VETO。原本から再確認した結果、`W_dac` は Fail、予算と統合は Blocked、Ship は選択不可。
 - **隔離試験での成立**　適格候補と試験鍵で HG1 → Freeze → HG2 Ship → 直前検査を確認。署名だけでは提出できず、5 回の照合と 3 ZIP の検査を要する。合成した適格条件には製造上の効力がない。
@@ -187,4 +187,4 @@ Stage 0 と Stage 1 は設計題材、Phase 0 は初期の骨格審査を指す�
 | 新規 Mock | HG1 骨格審査と検査依頼、テストマージの照合 | 外部の宣言発行元が未接続。G1 は未凍結。Work、知見抽出（EDV）、HG2 は進めない |
 | 隔離した Mock 試験 | 試験用の宣言を使う Type A 並列探索、再測定、受領証更新、Level 1 ECO、HG2 資料 | 試験履歴を運用に持ち込まない。Type B 投機、本番 ECO、正式 HG2、Epoch 遷移・Champion 更新は未実装 |
 
-この表はソフトウェアの対応範囲を示す。特定のチップの状態は対象 SHA、測定原本、最新の CI と本人の台帳で確認する。汎用 Mixed-Signal チップの新規開始は `eleva4890/prism-chip-template` を複製し、[エージェント起点の立ち上げガイド](docs/agent-onboarding.ja.md)（`clone → モデル選択 → sync → doctor → launch → Pre-HG1`）に従う。旧 Mock/Undine 固定版 Bootstrap は [BOOTSTRAP.ja.md](BOOTSTRAP.ja.md) を参照。
+この表はソフトウェアの対応範囲を示す。特定のチップの状態は対象 SHA、測定原本、最新の CI と本人の台帳で確認する。汎用 Mixed-Signal チップの新規開始は [`eleva4890/prism-chip-template-public`](https://github.com/eleva4890/prism-chip-template-public) を複製し、[エージェント起点の立ち上げガイド](docs/agent-onboarding.ja.md)（`clone → モデル選択 → sync → doctor → launch → Pre-HG1`）に従う。旧 Mock/Undine 固定版 Bootstrap は [BOOTSTRAP.ja.md](BOOTSTRAP.ja.md) を参照。

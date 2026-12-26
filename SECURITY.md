@@ -14,7 +14,7 @@ PRISM is research-stage alpha software designed to enforce fail-closed verificat
 Please **do not** open a public GitHub issue for security vulnerabilities.
 
 Report vulnerabilities privately through GitHub Security Advisories:
-**Security → Report a vulnerability** on <https://github.com/eleva4890/prism/security/advisories/new>.
+**Security → Report a vulnerability** on <https://github.com/eleva4890/prism-ic/security/advisories/new>.
 
 Please include:
 1. The exact component and commit SHA affected (`prism_core`, `prism_runtime`, `adapters`, `packages/pi-extension`, `ci/undine`, `tools/yubikey`, or `formal`).

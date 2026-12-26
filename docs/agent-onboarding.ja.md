@@ -12,14 +12,14 @@
 |---|---|---|
 | **ホストエージェント**（Claude Code / Codex / Antigravity） | 導入・環境整備アシスタント | 環境確認、Pi の認証済みモデル確認、チップ雛形の生成（`prism init` / `sync` / `doctor`）、ダッシュボード起動までを担当。**PRISM 本体の改変や、HG1/HG2 を迂回した設計の直接編集は行わない。** |
 | **PRISM CLI**（`prism`） | 決定論的検証器 | Git 固定された原本だけから合否・予算・DAG 状態・HG1/HG2 Dossier を再現し、HG1 凍結済みのチップ側 `verify/` オラクルを隔離実行する。 |
-| **チップリポジトリ**（`prism-chip-template` 派生） | チップ固有の開発環境 | 対象 PDK・`governance/{dag,contract,budget,floorplan,plan.json}`・`verify/` オラクル（`prism.l1-measurement/v1`, `prism.work-measurement/v1`）・`workspace/cells/<WorkID>/` DUT を所有する。 |
+| **チップリポジトリ**（`prism-chip-template-public` 派生） | チップ固有の開発環境 | 対象 PDK・`governance/{dag,contract,budget,floorplan,plan.json}`・`verify/` オラクル（`prism.l1-measurement/v1`, `prism.work-measurement/v1`）・`workspace/cells/<WorkID>/` DUT を所有する。 |
 | **Pi + PRISM 拡張** | ガバナンス付き設計環境 | 隔離された Worktree と Rootless Docker Worker 上で `Architect` / `Builder` / 異種ベンダー `Reviewer` を動かし、監査可能な資料と証跡を生成する。 |
 
 ## 推奨ワークフロー：PRISM 本体とチップテンプレートの分離
 
 PRISM 本体は **チップ・PDK 非依存** のガバナンスエンジンです。チップ固有の PDK 設定やテストベンチは PRISM 本体へ入れず、必ずテンプレート派生のチップリポジトリ側へ置きます：
 
-1. **チップリポジトリ作成**: ネイティブ Linux 領域に `prism-chip-template` から独立したチップリポジトリを作成する。
+1. **チップリポジトリ作成**: ネイティブ Linux 領域に `prism-chip-template-public` から独立したチップリポジトリを作成する。
 2. **Pre-HG1 準備**: `governance/{dag.yaml, contract.json, budget.yaml, floorplan.yaml, plan.json}`（`compute_budget`・`abort_policy`・各 Work の `oracle_cmd` を含む）と `prism.json`（異ベンダーモデル）を定義し、`verify/run_l1.py` / `verify/run_work.py` に対象 PDK/EDA を接続する。
 3. **HG1 審査と凍結**: 決定論的に生成された `HG1_DOSSIER.md` と `hg1_manifest.json` を確認し、チャット承認 `trustful`（`prism hg1-trustful --mode chip --decision Approve --confirm-subject <subject_sha256>` → `prism hg1-trustful --mode chip --activate`）または YubiKey `Strict` で署名後、`prism hg1-decision --mode chip --activate` で `governance/` と `verify/` を凍結する。
 4. **Micro / Meso ループ**: Pi の `workflows/refine-block.js`（`{"node":"<WorkID>","base":"<HG1凍結SHA>","repo_id":<REPO_ID>}`）または `prism oracle-work` / `prism oracle-dag` で反復改良する。Builder は `workspace/cells/<WorkID>/` のみ編集可能で、PRISM 本体は HG1 凍結コミットの `verify/` だけを読出専用で隔離実行して Atomic Gate・予算保存則・別ベンダー Reviewer 監査・Level 1 ECO を判定する（`verify/` や `governance/` への変更は実行前に fail-closed 拒否）。
@@ -77,7 +77,7 @@ pi --offline --list-models
 `prism init` の前に、ホストエージェントは次の 3 点を 1 ターンで確認する：
 
 1. **モード**：
-   - `chip` — 汎用 Mixed-Signal チップテンプレート（`prism-chip-template` 派生。任意の `governance/`・`verify/` オラクル・`prism.json`）。
+   - `chip` — 汎用 Mixed-Signal チップテンプレート（`prism-chip-template-public` 派生。任意の `governance/`・`verify/` オラクル・`prism.json`）。
    - `mock` — 合成 2 セル／6 ノード（PDK 不要。Pi・ダッシュボード・予算／ECO の流れを最短で試せる）。
    - `undine` — 実 EDA 測定（`Stage 0` SKY130A 4-bit DAC または `Stage 1` SG13G2 温度センサー。`PRISM_UNDINE_ROOT`・`PRISM_PDK_ROOT`・`PRISM_SPEC` が必要）。
 2. **作成先ディレクトリ（`CHIP`）**：
@@ -104,7 +104,7 @@ pi --offline --list-models
 
 ## Step 3: 同期・厳格診断・ダッシュボード起動
 
-**推奨の汎用テンプレート経路（`prism-chip-template`、`mode: "chip"`）**：
+**推奨の汎用テンプレート経路（`prism-chip-template-public`、`mode: "chip"`）**：
 1. `https://github.com/eleva4890/prism-chip-template-public.git` を `$CHIP` に clone する。
 2. `prism.json` に起動ユーザー環境の `pi --offline --list-models` から選んだ異ベンダー `models` と、40 桁固定の `PRISM_CI_SHA` を記入する。
 3. `"$PRISM_CLI" sync --root "$CHIP"` を実行し、`.pi/pi-extensible-workflows/settings.json`（`modelAliases`）・5 本の `workflows/*.js`・SHA 固定版 `.github/workflows/prism-ci.yml` を生成する。
