@@ -30,6 +30,11 @@
 | `tt-origin` | — | 必須 | [参照便の生成元照合](adapters/undine/README.ja.md#参照便の提出準備と生成元照合) | GitHub の GET と手元の ZIP を照合。Git 外に再検査用の値を保存。起動・送信・承認なし |
 | `tt-rebuild` | — | 必須 | [設計原本からの再生成](adapters/undine/README.ja.md#設計原本からの再生成) | 設計幅と固定 DEF から参照 ZIP・独立 LVS・両ストリームの検査・テスト ZIP を再生成。昇格・出荷権限なし |
 | `tt-inspect` | — | 必須 | [参照便の再検査](adapters/undine/README.ja.md#参照便の再検査) | 参照 ZIP に対し、任意の提出 ZIP・独立 LVS 証跡を照合。チップ外に XML・比較結果・[テスト ZIP](adapters/undine/README.ja.md#テスト-zip) を保存。昇格・出荷権限なし |
+| `tt-repo-check` | chip / undine / mock | 必須 | 役割別のリポジトリ識別・origin 診断（既定オフライン、`--online` で読取専用照合） | `chip`/TT では `prism-` 接頭辞を強制せず大小文字・記号を許容。PRISM 本体・テンプレート・Mock・トークン入り URL は拒否 |
+| `tt-rename-check` | chip / undine | 必須 | リポジトリ改名後の同一 ID・所有者・SHA 照合と確認付き追記エイリアス記録 | `owner.json` と既存署名は一切改変せず保持。開発元改名と TT 提出元改名の影響（再提出要否）を区別 |
+| `tt-chip-import` | — | 必須 | 既存 Tiny Tapeout リポジトリを改名せず読取専用で取込検証 | シャトル固定プロファイルに対し `info.yaml` v6・`uses_vapwr`/`uses_3v3` 矛盾・デジタル端子・アナログ 3.3 V / `ua[0..5]` を照合 |
+| `tt-chip-stage` | — | 必須 | シャトル固定の Tiny Tapeout プレビュー ZIP（`preview_zip`）と固定ワークフローをチップ外へ生成 | `digital` / `custom_gds` 両対応。`uses_vapwr` 正規化・push 起因 Actions/Pages の副作用警告を表示。push・公開なし |
+| `tt-chip-verify` | — | 必須 | `tt_submission` ZIP（`digital` / `custom_gds`）・公式 precheck `results.xml`・任意シャトル収録記録をオフライン検証 | 未知 precheck 版・異シャトル流用・パストラバーサル・PR merge SHA 代用を拒否。`can_tapeout: false`（独立 LVS/PEX 別途必須） |
 | `undine-work` | undine | 必須 | [Personal DAC Work](../../docs/undine-work.ja.md) の着手確認、測定、受領証・最新 CI の照合 | 設計は読取のみ。チップ外に保存。公称結果のみ、L3 合格なし |
 | `hg1-decision` | undine / chip | 必須 | [Personal の状態と効力](../../docs/personal.ja.md) | `undine` は既定でカード準備、`chip` は `--activate`・`--status`・`--latest` で v1 HG1 Freeze を有効化・照合 |
 | `hg1-trustful` | undine / chip | 必須 | [trustful の端末操作](../../docs/trustful-hg1.ja.md) | 登録（`chip` は `local/<name>` または GitHub origin）・`--inspect`・`--decision`・`--activate`・`--latest`・`--revoke`。既存 Strict 登録には使えない |
@@ -54,7 +59,7 @@
 | `compile-graph` | — | 任意 | `dag.yaml`・`plan.json`・`budget.yaml` を静的コンパイルし、推移的 `write_scope`・爆発半径・クリティカルパス（`prism.compiled-graph/v1`）を出力 | 読み取りのみ（`--revision` または作業ツリー）。`write_scope` 重複や不整合で即停止 |
 | `pre-hg1-diff` | — | 任意 | 2 コミット間の `governance/`・`verify/` の上限・コーナー・検証定数の差分を機械抽出し緩和を検知（`prism.pre-hg1-diff/v1`） | 読取専用。`--fail-on-relaxation` 指定時は緩和検知で終了コード 2 |
 | `spice-check` | — | 任意 | 回路ファイル（`.spice`/`.cdl`）のドット命令注入・負値・非許可素子を検査（`prism.spice-guard/v1`） | 読取専用。適合で 0、違反で 1 |
-| `schema` | — | 任意 | 全 10 種 AI 出力の構造化 JSON Schema 一覧（`--list`）・出力（`--name`）・二段階検疫（`--validate`） | `--root`/`--work` 指定時は `plan.json` の `write_scope` や割当モデルを動的 `enum` 束縛。`--validate` は合格 0、違反時は修復指示付きで 1 |
+| `schema` | — | 任意 | 全 11 種 AI 出力の構造化 JSON Schema 一覧（`--list`）・出力（`--name`）・二段階検疫（`--validate`） | `--root`/`--work` 指定時は `plan.json` の `write_scope` や割当モデルを動的 `enum` 束縛。`--validate` は合格 0、違反時は修復指示付きで 1 |
 | `toolchain` | — | 任意 | チップ宣言の PDK・EDA 版に対する導入計画（`plan`：`toolchain.lock.json` 生成）および実環境・最小動作検証（`check`）（[ツール導入ガイド](../../docs/toolchain.ja.md)） | チップ内は読取専用。`plan` はチップ外へ lock を出力。`check` は全一致で 0、不足・版不一致で 1 |
 
 Undine の `review` は Epoch 1 の `hg1_skeleton` のみ。`--dac-numerics` は DAC 限定で `--json` が必要。`hg1-request` と `ci-verify` の追加引数は各モードの手順に従う。DAC Work の外部照合は `undine-work --receipt` を使う。

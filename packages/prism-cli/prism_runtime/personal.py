@@ -23,7 +23,7 @@ from prism_core.canonical import canonical, commit_sha, digest, fields, hex_dige
 
 from .documents import load_json, read_file, safe_path
 from .git_snapshot import require_external
-from .github import require_origin
+from .github import diagnose_origin, require_origin
 
 NAMESPACE = 'prism-personal-hg1-v1'
 TRUSTFUL_NAMESPACE = 'prism-trustful-hg1-v1'
@@ -109,6 +109,59 @@ def check_yubikey(owner):
         raise ValueError('invalid Personal YubiKey registration')
 
 
+def record_rename_alias(root, repo_id, *, new_repo, owner_id, verified_sha, confirmed_by, mode='chip'):
+    """Record an append-only rename alias after human confirmation without modifying owner.json or old signatures."""
+    folder = directory(root, repo_id)
+    if not folder.is_dir() or folder.stat().st_uid != os.geteuid() or folder.stat().st_mode & 0o077:
+        raise ValueError('expected an existing private Personal registration directory')
+    owner = load_json(safe_path(folder, 'owner.json'))
+    if positive_id(owner['repo_id']) != positive_id(repo_id):
+        raise ValueError('wrong Personal registration')
+    require_origin(root, new_repo, mode=mode)
+    alias_path = safe_path(folder, 'origin-alias.json')
+    if alias_path.exists():
+        raise FileExistsError('origin alias already recorded for this repository')
+    record = {
+        'schema': 'prism.personal-origin-alias/v1',
+        'repo_id': positive_id(repo_id),
+        'owner_id': positive_id(owner_id),
+        'old_repo': owner['repo'],
+        'new_repo': new_repo,
+        'verified_sha': commit_sha(verified_sha),
+        'confirmed_by': str(confirmed_by).strip() or owner['approver'],
+        'preserves_owner_and_signatures': True,
+    }
+    store(alias_path, record)
+    return record
+
+
+def _check_origin_or_alias(root, folder, owner, eff_mode):
+    try:
+        require_origin(root, owner['repo'], mode=eff_mode)
+        return
+    except ValueError:
+        alias_path = folder / 'origin-alias.json'
+        if not alias_path.is_file():
+            raise
+        alias = load_json(safe_path(folder, 'origin-alias.json'))
+        fields(
+            alias,
+            {'schema', 'repo_id', 'owner_id', 'old_repo', 'new_repo', 'verified_sha', 'confirmed_by',
+             'preserves_owner_and_signatures'},
+            'Personal origin alias',
+        )
+        if (
+            alias['schema'] != 'prism.personal-origin-alias/v1'
+            or positive_id(alias['repo_id']) != positive_id(owner['repo_id'])
+            or alias['old_repo'] != owner['repo']
+            or alias['preserves_owner_and_signatures'] is not True
+        ):
+            raise ValueError('invalid Personal origin alias') from None
+        diag = diagnose_origin(root, mode=eff_mode, expected_repo=alias['new_repo'])
+        if not diag['ok']:
+            raise ValueError(f'GitHub check failed: origin alias mismatch ({diag["reason"]})') from None
+
+
 @contextmanager
 def locked(root, repo_id, *, mode=None):
     folder = directory(root, repo_id)
@@ -140,7 +193,7 @@ def locked(root, repo_id, *, mode=None):
         else:
             raise ValueError('unknown Personal registration')
         eff_mode = mode if mode is not None else ('chip' if str(owner.get('repo', '')).startswith('local/') else 'undine')
-        require_origin(root, owner['repo'], mode=eff_mode)
+        _check_origin_or_alias(root, folder, owner, eff_mode)
         yield folder, owner
     finally:
         os.close(fd)

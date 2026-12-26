@@ -6,6 +6,11 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from prism_core.canonical import canonical
+from prism_core.repo_identity import (
+    evaluate_github_repo_metadata,
+    parse_origin_url,
+    validate_repo_name,
+)
 from .git_snapshot import git
 from .scaffold import OWNER
 
@@ -66,32 +71,180 @@ def _require_ref(repo, name, revision, response=None):
              and data['object'].get('type') == 'commit' and data['object'].get('sha') == revision, 'branch SHA')
 
 
-def require_origin(root, repo, *, mode):
+def inspect_remote_repo(
+    repo,
+    *,
+    role='chip_dev',
+    mode='chip',
+    expected_repo_id=None,
+    expected_owner_id=None,
+    allowed_owners=None,
+    expected_branch=None,
+    expected_sha=None,
+    require_private=None,
+    allow_fork=False,
+    allow_archived=False,
+    dev_repo_id=None,
+    dev_full_name=None,
+):
+    """Read-only GitHub API inspection via `gh api` using role-based identity checks."""
+    data = _api(f'repos/{repo}')
+    _require(isinstance(data, dict), 'expected an API object')
+    branch_sha = None
+    branch = expected_branch or (data.get('default_branch') if isinstance(data.get('default_branch'), str) else None)
+    if expected_sha is not None and branch:
+        ref_data = _api(f'repos/{repo}/git/ref/heads/{branch}')
+        if isinstance(ref_data, dict) and isinstance(ref_data.get('object'), dict):
+            branch_sha = ref_data['object'].get('sha')
+    return evaluate_github_repo_metadata(
+        data,
+        role=role,
+        mode=mode,
+        expected_full_name=repo,
+        expected_repo_id=expected_repo_id,
+        expected_owner_id=expected_owner_id,
+        allowed_owners=allowed_owners,
+        expected_branch=expected_branch,
+        expected_sha=expected_sha,
+        branch_sha=branch_sha,
+        require_private=require_private,
+        allow_fork=allow_fork,
+        allow_archived=allow_archived,
+        dev_repo_id=dev_repo_id,
+        dev_full_name=dev_full_name,
+    )
+
+
+def diagnose_origin(root, *, mode, role=None, expected_repo=None, allowed_owners=None):
+    """Shared offline origin diagnosis used by init, doctor --strict, launch, and HG1 registration."""
+    eff_role = role or ('mock_dev' if mode == 'mock' else ('undine_dev' if mode == 'undine' else 'chip_dev'))
+    try:
+        raw_lines = [
+            line.strip()
+            for line in git(root, 'config', '--get-all', 'remote.origin.url').decode().splitlines()
+            if line.strip()
+        ]
+    except ValueError:
+        raw_lines = []
+
+    if mode == 'chip' and eff_role == 'chip_dev' and expected_repo and expected_repo.startswith('local/'):
+        res = validate_repo_name(expected_repo, mode='chip', role='chip_dev', default_owner=OWNER)
+        return {**res, 'github_verified': False, 'remote_configured': bool(raw_lines)}
+
+    if not raw_lines:
+        if mode == 'chip' and eff_role == 'chip_dev' and expected_repo is None:
+            return {
+                'ok': True,
+                'role': eff_role,
+                'mode': mode,
+                'full_name': '',
+                'is_local': True,
+                'github_verified': False,
+                'remote_configured': False,
+                'code': 'local_only_unverified',
+                'rule': 'no remote.origin.url configured',
+                'reason': 'local-only chip repository (GitHub origin unverified; use local/<name> for local HG1 or configure origin)',
+                'affected_stages': [],
+                'fix_hint': 'Optional: git remote add origin https://github.com/<owner>/<repo>.git',
+            }
+        return {
+            'ok': False,
+            'role': eff_role,
+            'mode': mode,
+            'full_name': expected_repo or '',
+            'is_local': False,
+            'github_verified': False,
+            'remote_configured': False,
+            'code': 'missing_origin',
+            'rule': 'remote.origin.url must match the registered GitHub repository',
+            'reason': 'remote.origin.url is not configured',
+            'affected_stages': ['doctor', 'hg1_register'],
+            'fix_hint': 'git remote add origin https://github.com/<owner>/<repo>.git',
+        }
+
+    if len(raw_lines) != 1:
+        return {
+            'ok': False,
+            'role': eff_role,
+            'mode': mode,
+            'full_name': expected_repo or '',
+            'is_local': False,
+            'github_verified': False,
+            'remote_configured': True,
+            'code': 'multiple_origins',
+            'rule': 'exactly one remote.origin.url entry is allowed',
+            'reason': f'found {len(raw_lines)} remote.origin.url entries',
+            'affected_stages': ['doctor', 'hg1_register'],
+            'fix_hint': 'Keep a single remote.origin.url via git remote set-url origin <url>',
+        }
+
+    parsed = parse_origin_url(raw_lines[0])
+    if not parsed['ok']:
+        return {
+            'ok': False,
+            'role': eff_role,
+            'mode': mode,
+            'full_name': expected_repo or '',
+            'is_local': False,
+            'github_verified': False,
+            'remote_configured': True,
+            'code': parsed['code'],
+            'rule': 'plain github.com HTTPS or SSH origin without embedded credentials',
+            'reason': parsed['reason'],
+            'affected_stages': ['doctor', 'launch', 'hg1_register'],
+            'fix_hint': parsed['fix_hint'],
+        }
+
+    target_repo = expected_repo if expected_repo is not None else parsed['full_name']
+    name_res = validate_repo_name(
+        target_repo,
+        mode=mode,
+        role=eff_role,
+        default_owner=OWNER,
+        allowed_owners=allowed_owners,
+    )
+    if not name_res['ok']:
+        return {**name_res, 'github_verified': False, 'remote_configured': True, 'origin_full_name': parsed['full_name']}
+
+    if parsed['full_name'] != target_repo:
+        return {
+            'ok': False,
+            'role': eff_role,
+            'mode': mode,
+            'full_name': target_repo,
+            'origin_full_name': parsed['full_name'],
+            'is_local': False,
+            'github_verified': False,
+            'remote_configured': True,
+            'code': 'origin_mismatch',
+            'rule': 'remote.origin.url must exactly match target <owner>/<repo>',
+            'reason': f'origin {parsed["full_name"]!r} does not match expected {target_repo!r}',
+            'affected_stages': ['doctor', 'hg1_register'],
+            'fix_hint': f'git remote set-url origin https://github.com/{target_repo}.git (or run tt-rename-check after a repo rename)',
+        }
+
+    return {
+        **name_res,
+        'host': parsed['host'],
+        'origin_full_name': parsed['full_name'],
+        'normalized_url': parsed['normalized_url'],
+        'github_verified': False,
+        'remote_configured': True,
+    }
+
+
+def require_origin(root, repo, *, mode, allowed_owners=None, role=None):
     # Publication is Mock-only. Native and generic chip observation is read-only.
-    if mode == 'chip':
-        if isinstance(repo, str) and repo.startswith('local/'):
-            _require(bool(re.fullmatch(r'local/[a-z0-9][a-z0-9_-]{0,63}', repo)), 'local chip repository')
-            return
-        _require(
-            isinstance(repo, str)
-            and bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,63}', repo))
-            and repo not in (f'{OWNER}/prism', f'{OWNER}/prism-ic',
-                             f'{OWNER}/prism-chip-template', f'{OWNER}/prism-chip-template-public'),
-            'dedicated chip repository',
-        )
-        origin = git(root, 'config', '--get-all', 'remote.origin.url').decode().strip().removesuffix('.git')
-        _require(origin in (f'https://github.com/{repo}', f'git@github.com:{repo}', f'ssh://git@github.com/{repo}'), 'origin')
-        return
-    if mode == 'undine':
-        _require(bool(re.fullmatch(re.escape(OWNER) + r'/prism-(?!mock-)[a-z0-9][a-z0-9-]{0,63}', repo))
-                 and repo not in (f'{OWNER}/prism', f'{OWNER}/prism-ic',
-                                  f'{OWNER}/prism-chip-template', f'{OWNER}/prism-chip-template-public'),
-                 'dedicated chip repository')
-    else:
-        _require(mode == 'mock' and re.fullmatch(re.escape(OWNER) + r'/prism-mock-[a-z0-9][a-z0-9-]{0,63}', repo),
-                 'dedicated Mock repository')
-    origin = git(root, 'config', '--get-all', 'remote.origin.url').decode().strip().removesuffix('.git')
-    _require(origin in (f'https://github.com/{repo}', f'git@github.com:{repo}', f'ssh://git@github.com/{repo}'), 'origin')
+    diag = diagnose_origin(root, mode=mode, role=role, expected_repo=repo, allowed_owners=allowed_owners)
+    if not diag['ok']:
+        code = diag.get('code', '')
+        if code in ('origin_mismatch', 'missing_origin', 'multiple_origins', 'unexpected_host', 'unsupported_origin_format'):
+            raise ValueError(f'GitHub check failed: origin ({diag["reason"]})')
+        if code == 'token_in_origin_url':
+            raise ValueError('GitHub check failed: embedded credentials in origin URL are forbidden')
+        if mode == 'mock':
+            raise ValueError(f'GitHub check failed: dedicated Mock repository ({diag["reason"]})')
+        raise ValueError(f'GitHub check failed: dedicated chip repository ({diag["reason"]})')
 
 
 def create_pr(source, repo, name, revision, path, body, brief):

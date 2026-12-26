@@ -14,7 +14,7 @@ from adapters import mock
 from prism_core.dag import compile_dag
 from prism_core.plan import PLAN_PATH, validate_plan
 from prism_core.review import DISTILL, HG1
-from . import release
+from . import github, release
 from .documents import parse_dag, parse_json, parse_quantities, read_file, resolve_root, safe_path
 from .gate import DAG, HISTORY, project
 from .git_snapshot import git, working_paths
@@ -343,6 +343,17 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
     probe('toolchain', _toolchain, 'Python 3.11+, uv >=0.10.12,<0.11 and installed prism-eda',
           'install pinned uv (e.g. pip install uv==0.10.12) and installed prism-eda CLI', prerequisite=True)
     probe('worktree', lambda: _worktree(root), 'Git root and isolated add/remove OK', 'Git worktree unavailable')
+    origin_diag = github.diagnose_origin(root, mode=config['mode'])
+    if origin_diag.get('remote_configured'):
+        ok_detail = f'{origin_diag["reason"]} [GitHub API unverified offline]'
+        fail_detail = (
+            f'{origin_diag["reason"]} | rule: {origin_diag["rule"]} | '
+            f'affects: {", ".join(origin_diag.get("affected_stages") or [])} | '
+            f'fix: {origin_diag.get("fix_hint") or "check remote.origin.url"}'
+        )
+        check('origin_hg1', bool(origin_diag['ok']), ok_detail, fail_detail)
+    elif config['mode'] == 'chip':
+        check('origin_hg1', True, origin_diag['reason'], '')
     if matching and config['mode'] == 'undine' and not measuring:
         from .undine_phase0 import diagnose
         probe('undine', lambda: diagnose(root, config, engine_sha), 'PDK lock, tools, TB export and Phase 0 contracts match',

@@ -1,0 +1,453 @@
+"""Chip-mode Tiny Tapeout intake, staging, and offline evidence verification (P1-A/B/C).
+
+Strictly offline and non-destructive by default: never pushes, never publishes, never
+dispatches GitHub Actions, never changes repository visibility, and never approves HG2.
+Existing `undine` DAC paths (`tt-stage`, `tt-origin`, `tt-inspect`, `tt-rebuild`) stay untouched.
+"""
+from __future__ import annotations
+
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from stat import S_IFMT, S_IFREG
+import struct
+from typing import Any
+from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
+import zlib
+
+import yaml
+
+from prism_core.canonical import canonical, commit_sha, hex_digest
+from prism_core.repo_identity import evaluate_repo_rename
+from prism_core.tt_evidence import (
+    build_tt_evidence_bundle,
+    validate_archive_paths,
+    validate_custom_gds_commit_id,
+    validate_precheck_xml,
+    validate_shuttle_recorded_commit_id,
+)
+from prism_core.tt_shuttle import (
+    PRE_PUSH_SIDE_EFFECT_WARNINGS,
+    get_shuttle_profile,
+    normalize_info_yaml_doc,
+    render_tt_workflow_yaml,
+    shuttle_pin_summary,
+    validate_analog_interface,
+    validate_digital_verilog,
+    validate_tt_info_yaml,
+)
+from . import github, personal
+from .documents import file_hashes, load_json, parse_json, publish, read_file
+from .git_snapshot import git
+from .scaffold import outside_git
+from .tt_archive import pack
+
+_MAX_ZIP_ENTRY_BYTES = 16 * 1024 * 1024
+_MAX_ZIP_TOTAL_BYTES = 64 * 1024 * 1024
+
+
+def _load_yaml_file(path: Path) -> dict[str, Any]:
+    raw = read_file(path)
+    doc = yaml.safe_load(raw.decode('utf-8'))
+    if not isinstance(doc, dict):
+        raise ValueError(f'expected YAML mapping: {path.name}')
+    return doc
+
+
+def _read_tt_zip(data: bytes, *, expected_sha256: str | None = None) -> tuple[str, dict[str, bytes]]:
+    actual_sha = sha256(data).hexdigest()
+    if expected_sha256 is not None and actual_sha != hex_digest(expected_sha256, 'archive SHA-256'):
+        raise ValueError('archive SHA-256 mismatch')
+    try:
+        with ZipFile(BytesIO(data)) as archive:
+            if archive.comment:
+                raise ValueError('unexpected archive comment')
+            raw_names = archive.namelist()
+            if len(raw_names) != len(set(raw_names)):
+                raise ValueError('duplicate archive entry')
+            files: dict[str, bytes] = {}
+            total = 0
+            for item in archive.infolist():
+                if item.is_dir():
+                    continue
+                if (
+                    item.orig_filename != item.filename
+                    or item.flag_bits & ~0x808
+                    or S_IFMT(item.external_attr >> 16) not in (0, S_IFREG)
+                    or item.external_attr & 0x10
+                    or item.comment
+                    or item.compress_type not in (ZIP_STORED, ZIP_DEFLATED)
+                    or not 0 <= item.file_size <= _MAX_ZIP_ENTRY_BYTES
+                ):
+                    raise ValueError(f'unexpected entry type, encoding, or size: {item.filename}')
+                total += item.file_size
+                if total > _MAX_ZIP_TOTAL_BYTES:
+                    raise ValueError('archive uncompressed total exceeds 64 MiB limit')
+                with archive.open(item) as stream:
+                    payload = stream.read(item.file_size + 1)
+                if len(payload) != item.file_size:
+                    raise ValueError(f'incomplete archive member: {item.filename}')
+                files[item.filename] = payload
+            return actual_sha, files
+    except (BadZipFile, NotImplementedError, EOFError, zlib.error, struct.error) as exc:
+        raise ValueError('invalid Tiny Tapeout ZIP archive') from exc
+
+
+def repo_check(args) -> dict[str, Any]:
+    """Run offline (or opt-in read-only `--online`) role-based repository identity check."""
+    allowed = tuple(args.allow_owner) if getattr(args, 'allow_owner', None) else None
+    offline = github.diagnose_origin(
+        args.root,
+        mode=args.mode,
+        role=args.role,
+        expected_repo=args.repo,
+        allowed_owners=allowed,
+    )
+    remote = None
+    if args.online:
+        target = args.repo or offline.get('origin_full_name')
+        if not target:
+            raise ValueError('--online requires --repo <owner/name> or a configured GitHub origin')
+        remote = github.inspect_remote_repo(
+            target,
+            role=args.role,
+            mode=args.mode,
+            expected_repo_id=args.repo_id,
+            expected_owner_id=args.owner_id,
+            allowed_owners=allowed,
+            expected_branch=args.branch,
+            expected_sha=args.sha,
+            require_private=True if args.require_private else None,
+            allow_fork=bool(args.allow_fork),
+            allow_archived=bool(args.allow_archived),
+            dev_repo_id=args.dev_repo_id,
+            dev_full_name=args.dev_repo,
+        )
+    ok = bool(offline['ok']) and (remote is None or bool(remote['ok']))
+    return {
+        'schema': 'prism.tt-repo-check/v1',
+        'ok': ok,
+        'offline': offline,
+        'remote': remote,
+        'github_verified': bool(remote is not None and remote['ok']),
+        'can_promote': False,
+        'can_publish': False,
+    }
+
+
+def rename_check(args) -> dict[str, Any]:
+    """Verify a GitHub repository rename and optionally record an append-only Personal alias."""
+    meta = load_json(args.meta)
+    report = evaluate_repo_rename(
+        old_repo=args.old_repo,
+        old_repo_id=args.repo_id,
+        old_owner_id=args.owner_id,
+        old_origin_url=args.old_origin or f'https://github.com/{args.old_repo}.git',
+        new_origin_url=args.new_origin or f'https://github.com/{args.new_repo}.git',
+        new_meta=meta,
+        target_sha=args.sha,
+        current_branch_sha=args.branch_sha or args.sha,
+        mode=args.mode,
+        is_submission_repo=bool(args.submission_renamed),
+        allowed_owners=tuple(args.allow_owner) if args.allow_owner else None,
+    )
+    if args.apply_alias:
+        if not report['ok']:
+            raise ValueError('cannot apply rename alias: rename verification failed')
+        if not args.confirm_alias:
+            raise ValueError('--apply-alias requires explicit --confirm-alias human confirmation')
+        alias = personal.record_rename_alias(
+            args.root,
+            args.repo_id,
+            new_repo=report['new_repo'],
+            owner_id=args.owner_id,
+            verified_sha=report['verified_sha'],
+            confirmed_by=args.confirmed_by or 'operator',
+            mode=args.mode,
+        )
+        report['alias_recorded'] = alias
+    return report
+
+
+def chip_import(args) -> dict[str, Any]:
+    """Read-only non-destructive intake check of an existing Tiny Tapeout repository."""
+    src_root = args.source.resolve(strict=True)
+    info_path = src_root / 'info.yaml'
+    if not info_path.is_file():
+        raise ValueError(f'missing info.yaml in {src_root}')
+    info_doc = _load_yaml_file(info_path)
+    docs_md = (src_root / 'docs/info.md').read_text(encoding='utf-8') if (src_root / 'docs/info.md').is_file() else ''
+    lic_txt = (src_root / 'LICENSE').read_text(encoding='utf-8') if (src_root / 'LICENSE').is_file() else ''
+    def_binding = load_json(args.def_binding) if args.def_binding is not None else None
+    registry_tops = None
+    if args.registry_tops is not None:
+        reg_doc = load_json(args.registry_tops)
+        if isinstance(reg_doc, list):
+            registry_tops = {str(x) for x in reg_doc}
+
+    info_res = validate_tt_info_yaml(
+        info_doc,
+        shuttle=args.shuttle,
+        flow=args.flow,
+        docs_info_md=docs_md,
+        license_text=lic_txt,
+        shuttle_registry_tops=registry_tops,
+        def_binding=def_binding,
+    )
+    top = info_res['top_module']
+    iface_res: dict[str, Any] = {'ok': False, 'errors': []}
+    if args.flow == 'digital':
+        src_files = (info_doc.get('project') or {}).get('source_files') or []
+        combined_v = '\n'.join(
+            (src_root / 'src' / rel).read_text(encoding='utf-8')
+            for rel in src_files
+            if isinstance(rel, str) and (src_root / 'src' / rel).is_file()
+        )
+        iface_res = validate_digital_verilog(combined_v, expected_top=top)
+    else:
+        v_path = src_root / 'src/project.v'
+        lef_path = src_root / f'lef/{top}.lef' if top else src_root / 'lef/missing.lef'
+        v_txt = v_path.read_text(encoding='utf-8') if v_path.is_file() else ''
+        lef_txt = lef_path.read_text(encoding='utf-8') if lef_path.is_file() else ''
+        gds_top = args.gds_top or top
+        iface_res = validate_analog_interface(
+            shuttle=args.shuttle,
+            expected_top=top,
+            uses_vapwr=bool(info_res['uses_vapwr']),
+            declared_analog_pins=int(info_res['declared_analog_pins']),
+            verilog_stub=v_txt,
+            lef_text=lef_txt,
+            gds_top_cell=gds_top,
+        )
+
+    origin_res = github.diagnose_origin(src_root, mode='chip', role='tt_read_import')
+    pins = shuttle_pin_summary(
+        args.shuttle,
+        flow=args.flow,
+        tools_sha=args.tools_sha,
+        action_sha=args.action_sha,
+        def_sha256=(def_binding or {}).get('def_sha256'),
+    )
+    return {
+        'schema': 'prism.tt-chip-import/v1',
+        'ok': bool(info_res['ok'] and iface_res['ok']),
+        'read_only': True,
+        'source_renamed': False,
+        'origin': origin_res,
+        'shuttle_pins': pins,
+        'info_check': info_res,
+        'interface_check': iface_res,
+        'pre_push_warnings': list(PRE_PUSH_SIDE_EFFECT_WARNINGS),
+        'can_promote': False,
+        'can_publish': False,
+        'can_tapeout': False,
+    }
+
+
+def chip_stage(args) -> dict[str, Any]:
+    """Generate a shuttle-pinned Tiny Tapeout preview bundle (`preview_zip`) outside the chip repo."""
+    src_root = args.source.resolve(strict=True)
+    out_dir, _ = outside_git(args.output)
+    prof = get_shuttle_profile(args.shuttle, flow=args.flow)
+    info_doc = _load_yaml_file(src_root / 'info.yaml')
+    docs_md = (src_root / 'docs/info.md').read_text(encoding='utf-8')
+    lic_bytes = read_file(src_root / 'LICENSE')
+    def_binding = load_json(args.def_binding) if args.def_binding is not None else None
+
+    info_res = validate_tt_info_yaml(
+        info_doc,
+        shuttle=args.shuttle,
+        flow=args.flow,
+        docs_info_md=docs_md,
+        license_text=lic_bytes.decode('utf-8', errors='replace'),
+        def_binding=def_binding,
+    )
+    if not info_res['ok']:
+        first = info_res['errors'][0]['detail'] if info_res['errors'] else 'invalid info.yaml'
+        raise ValueError(f'Tiny Tapeout info.yaml validation failed: {first}')
+    top = info_res['top_module']
+
+    norm_info = normalize_info_yaml_doc(info_doc, shuttle=args.shuttle, flow=args.flow)
+    tree: dict[str, bytes] = {
+        'info.yaml': yaml.safe_dump(norm_info, sort_keys=False, allow_unicode=True).encode('utf-8'),
+        'docs/info.md': read_file(src_root / 'docs/info.md'),
+        'LICENSE': lic_bytes,
+        '.github/workflows/gds.yaml': render_tt_workflow_yaml(
+            shuttle=args.shuttle,
+            flow=args.flow,
+            top_module=top,
+            action_sha=args.action_sha,
+            tools_sha=args.tools_sha,
+        ),
+    }
+
+    if args.flow == 'digital':
+        src_files = list((info_doc.get('project') or {}).get('source_files') or [])
+        combined_v = []
+        for rel in src_files:
+            p = src_root / 'src' / rel
+            if not p.is_file():
+                raise ValueError(f'missing digital source file: src/{rel}')
+            data = read_file(p)
+            tree[f'src/{rel}'] = data
+            combined_v.append(data.decode('utf-8', errors='replace'))
+        iface = validate_digital_verilog('\n'.join(combined_v), expected_top=top)
+        if not iface['ok']:
+            raise ValueError(f'digital interface check failed: {iface["errors"][0]["detail"]}')
+    else:
+        v_bytes = read_file(src_root / 'src/project.v')
+        lef_bytes = read_file(src_root / f'lef/{top}.lef')
+        gds_bytes = read_file(src_root / f'gds/{top}.gds')
+        iface = validate_analog_interface(
+            shuttle=args.shuttle,
+            expected_top=top,
+            uses_vapwr=bool(info_res['uses_vapwr']),
+            declared_analog_pins=int(info_res['declared_analog_pins']),
+            verilog_stub=v_bytes.decode('utf-8', errors='replace'),
+            lef_text=lef_bytes.decode('utf-8', errors='replace'),
+            gds_top_cell=args.gds_top or top,
+        )
+        if not iface['ok']:
+            raise ValueError(f'analog interface check failed: {iface["errors"][0]["detail"]}')
+        tree['src/project.v'] = v_bytes
+        tree[f'lef/{top}.lef'] = lef_bytes
+        tree[f'gds/{top}.gds'] = gds_bytes
+
+    preview_zip = pack(tree)
+    design_sha = args.design_sha or git(src_root, 'rev-parse', 'HEAD').decode().strip()
+    pins = shuttle_pin_summary(
+        args.shuttle,
+        flow=args.flow,
+        tools_sha=args.tools_sha,
+        action_sha=args.action_sha,
+        def_sha256=(def_binding or {}).get('def_sha256'),
+    )
+    manifest = {
+        'schema': 'prism.tt-chip-stage/v1',
+        'state': 'preview_zip',
+        'shuttle': args.shuttle,
+        'pdk': prof['pdk'],
+        'flow': args.flow,
+        'top_module': top,
+        'design_sha': commit_sha(design_sha),
+        'shuttle_pins': pins,
+        'info_check': info_res,
+        'interface_check': iface,
+        'files': file_hashes(tree),
+        'preview_zip_sha256': sha256(preview_zip).hexdigest(),
+        'github_verified': False,
+        'pre_push_warnings': list(PRE_PUSH_SIDE_EFFECT_WARNINGS),
+        'can_promote': False,
+        'can_publish': False,
+        'can_tapeout': False,
+    }
+    publish(out_dir, {
+        'preview_sources.zip': preview_zip,
+        'gds.yaml': tree['.github/workflows/gds.yaml'],
+        'info.canonical.yaml': tree['info.yaml'],
+        'stage.json': canonical(manifest),
+    })
+    return manifest
+
+
+def chip_verify(args) -> dict[str, Any]:
+    """Verify a `tt_submission` ZIP + official precheck XML + optional shuttle record offline."""
+    prof = get_shuttle_profile(args.shuttle, flow=args.flow)
+    zip_bytes = read_file(args.submission)
+    zip_sha, files = _read_tt_zip(zip_bytes, expected_sha256=args.artifact_sha256)
+
+    info_bytes = files.get('info.yaml')
+    if not info_bytes:
+        raise ValueError('submission archive missing info.yaml')
+    info_doc = yaml.safe_load(info_bytes.decode('utf-8'))
+    top = str(((info_doc or {}).get('project') or {}).get('top_module') or '')
+    if args.top and top != args.top:
+        raise ValueError(f'archive info.yaml top_module {top!r} differs from expected {args.top!r}')
+
+    layout_chk = validate_archive_paths(list(files.keys()), top_module=top, flow=args.flow)
+    if not layout_chk['ok']:
+        raise ValueError(f'submission archive layout invalid: {layout_chk["errors"][0]["detail"]}')
+
+    pdk_doc = parse_json(files['tt_submission/pdk.json'])
+    if not isinstance(pdk_doc, dict) or pdk_doc.get('PDK') != prof['pdk']:
+        raise ValueError(f'tt_submission/pdk.json mismatch: expected PDK={prof["pdk"]!r}')
+
+    commit_doc = parse_json(files['tt_submission/commit_id.json'])
+    commit_chk = validate_custom_gds_commit_id(
+        commit_doc,
+        expected_repo=args.repo,
+        expected_submission_sha=args.submission_sha,
+        expected_run_id=args.run_id,
+        design_sha=args.design_sha,
+        pr_merge_sha=args.pr_merge_sha,
+    )
+    if not commit_chk['ok']:
+        raise ValueError(f'commit_id.json verification failed: {commit_chk["errors"][0]["detail"]}')
+
+    prefix = f'tt_submission/{top}'
+    mask_hashes = {
+        'gds': sha256(files[f'{prefix}.gds']).hexdigest(),
+        'oas': sha256(files[f'{prefix}.oas']).hexdigest(),
+        'lef': sha256(files[f'{prefix}.lef']).hexdigest(),
+        'verilog': sha256(files[f'{prefix}.v']).hexdigest(),
+    }
+
+    precheck_res = None
+    if args.precheck_xml is not None:
+        xml_text = read_file(args.precheck_xml).decode('utf-8')
+        md_text = read_file(args.precheck_md).decode('utf-8') if args.precheck_md is not None else None
+        precheck_res = validate_precheck_xml(
+            xml_text,
+            shuttle=args.shuttle,
+            tools_sha=args.tools_sha or prof['default_tools_sha'],
+            action_sha=args.action_sha,
+            exit_code=args.precheck_exit_code,
+            input_gds_sha256=args.precheck_gds_sha256 or mask_hashes['gds'],
+            expected_gds_sha256=mask_hashes['gds'],
+            results_md_text=md_text,
+        )
+        if not precheck_res['ok']:
+            raise ValueError(f'official precheck XML verification failed: {precheck_res["errors"][0]["detail"]}')
+
+    shuttle_rec_res = None
+    state = 'official_actions_artifact'
+    if args.shuttle_record is not None:
+        if args.project_id is None or not args.shuttle_commit_sha:
+            raise ValueError('--shuttle-record requires --project-id and --shuttle-commit-sha')
+        s_doc = load_json(args.shuttle_record)
+        shuttle_rec_res = validate_shuttle_recorded_commit_id(
+            s_doc,
+            expected_repo=args.repo,
+            expected_submission_sha=args.submission_sha,
+            expected_project_id=args.project_id,
+            shuttle_commit_sha=args.shuttle_commit_sha,
+            expected_run_id=args.run_id,
+        )
+        if not shuttle_rec_res['ok']:
+            raise ValueError(f'shuttle record verification failed: {shuttle_rec_res["errors"][0]["detail"]}')
+        state = 'shuttle_recorded'
+
+    bundle = build_tt_evidence_bundle(
+        shuttle=args.shuttle,
+        flow=args.flow,
+        state=state,
+        top_module=top,
+        design_sha=args.design_sha,
+        submission_sha=args.submission_sha,
+        tools_sha=args.tools_sha or prof['default_tools_sha'],
+        action_sha=args.action_sha,
+        def_sha256=args.def_sha256,
+        run_id=args.run_id,
+        run_attempt=args.run_attempt,
+        artifact_id=args.artifact_id,
+        artifact_sha256=zip_sha,
+        mask_hashes=mask_hashes,
+        official_precheck=precheck_res,
+        prism_extra_checks={'status': 'not_run', 'note': 'OASIS recheck / layer XOR / label match run separately'},
+        shuttle_record=shuttle_rec_res,
+    )
+    bundle['archive_layout'] = layout_chk
+    if args.output is not None:
+        out_dir, _ = outside_git(args.output)
+        publish(out_dir, {'tt_evidence.json': canonical(bundle)})
+    return bundle

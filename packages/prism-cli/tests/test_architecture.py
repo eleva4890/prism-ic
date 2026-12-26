@@ -84,8 +84,11 @@ class ArchitectureTests(unittest.TestCase):
             '__init__', '_hg1_table', 'analysis', 'assurance', 'atomic', 'bayesian_loop',
             'budget', 'canonical', 'chip_dag', 'dag', 'decision', 'evidence_graph', 'floorplan', 'gates',
             'graph_compiler', 'hg1', 'hg2_dossier', 'knowledge', 'merkle', 'meso', 'plan', 'pre_hg1',
-            'pre_hg1_diff', 'review', 'schemas', 'search', 'spice_guard', 'toolchain', 'work_contract',
+            'pre_hg1_diff', 'repo_identity', 'review', 'schemas', 'search', 'spice_guard', 'toolchain',
+            'work_contract',
         }
+        # Shuttle-specific pure verification modules (Tiny Tapeout SKY profiles & precheck evidence).
+        shuttle_core = {'tt_shuttle', 'tt_evidence'}
         # Two bridge modules still reference legacy DAC/buffer_bank helpers until external extraction.
         legacy_bridge_core = {'attestation', 'epoch'}
         # Frozen legacy reference modules kept only until extracted to an external reference-chips repo.
@@ -97,7 +100,7 @@ class ArchitectureTests(unittest.TestCase):
             'dac_test', 'dac_work', 'hg2', 'hg2_ci', 'l1', 'sensor', 'tt_origin',
         }
         actual_core = {p.stem for p in (PACKAGE / 'prism_core').glob('*.py')}
-        self.assertEqual(actual_core, generic_core | legacy_bridge_core | legacy_reference_core)
+        self.assertEqual(actual_core, generic_core | shuttle_core | legacy_bridge_core | legacy_reference_core)
 
         forbidden = ('dac', 'sensor', 'bank', 'buffer_bank', 'sky130', 'sg13g2', 'tt_', 'adapters')
         checked = [PACKAGE / 'prism_core' / f'{name}.py' for name in sorted(generic_core)]
