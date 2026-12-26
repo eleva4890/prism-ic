@@ -265,7 +265,7 @@ export async function runStructuredSubagent(
 
   for (let attempt = 0; attempt <= maxRepairs; attempt++) {
     ctx.run.signal.throwIfAborted();
-    const remainingMs = deadlineMs - nowFn();
+    const remainingMs = attempt === 0 ? totalTimeoutMs : deadlineMs - nowFn();
     if (remainingMs <= 0) {
       if (spec.allowTimeoutHandoff) {
         return {
