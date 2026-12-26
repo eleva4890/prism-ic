@@ -425,7 +425,8 @@ test('E-09: simulated-model pre-hg1 connected to real chip dashboard across all 
     const { origin, hash } = new URL(url);
     const headers = { 'X-Prism-Session': hash.slice(1) };
 
-    const res = await prismPreHg1Ralplan.run(args, makeScenarioCtx(sessionId, scenarioOpts));
+    // Keep the owner baseline out of the /tmp file shared with other test files.
+    const res = await prismPreHg1Ralplan.run({ cache_dir: join(tmpDir, 'cache', sessionId), ...args }, makeScenarioCtx(sessionId, scenarioOpts));
     await pause(120);
     const snap = await (await fetch(origin + '/api/state', { headers })).json();
     await command('stop', uiCtx);
