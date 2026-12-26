@@ -916,10 +916,16 @@ def compile_hg1_evidence_graph(
     axis_reserves = list(gate['ralplan']['feasibility'].get('axis_reserves') or [])
     req_res_permille = int(rp_policy['min_reserve_permille'])
     unimpl_works = list(ws_ev.get('unimplemented_works') or [])
+    neg_only_works = dict(ws_ev.get('negative_only_works') or {})
     if ws_ev.get('oracle_controls_passed') is True:
         plumbing_detail = (
             f'正負フィクスチャ検証 PASS（{len(ws_ev["executed_works"])} Work）'
             + (f' ／ 未実装 Work: {", ".join(unimpl_works)}' if unimpl_works else '')
+            + (
+                f' ／ ⚠️ 良品未確認 (negative_only): {", ".join(sorted(neg_only_works))}'
+                if neg_only_works
+                else ''
+            )
         )
     else:
         plumbing_detail = f'疎通確認済 Work: {", ".join(ws_ev["executed_works"]) or "未実行"}'

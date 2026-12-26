@@ -84,7 +84,7 @@ class ArchitectureTests(unittest.TestCase):
             '__init__', '_hg1_table', 'analysis', 'assurance', 'atomic', 'bayesian_loop',
             'budget', 'canonical', 'chip_dag', 'dag', 'decision', 'evidence_graph', 'floorplan', 'gates',
             'graph_compiler', 'hg1', 'hg2_dossier', 'knowledge', 'merkle', 'meso', 'plan', 'pre_hg1',
-            'review', 'schemas', 'search', 'toolchain', 'work_contract',
+            'pre_hg1_diff', 'review', 'schemas', 'search', 'spice_guard', 'toolchain', 'work_contract',
         }
         # Two bridge modules still reference legacy DAC/buffer_bank helpers until external extraction.
         legacy_bridge_core = {'attestation', 'epoch'}

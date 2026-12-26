@@ -67,6 +67,23 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
         e_sec = _int_range(tm['evidence_sec'], 'timeouts.evidence_sec', 60, 7200)
         if e_sec < o_sec:
             raise ValueError('timeouts.evidence_sec must be >= timeouts.oracle_sec')
+    if isinstance(plan, dict) and 'ralplan' in plan:
+        allowed_top.add('ralplan')
+        rp = plan['ralplan']
+        allowed_rp = {'step_sec', 'max_steps', 'total_sec', 'stall_steps'}
+        if isinstance(rp, dict) and 'wrap_up_sec' in rp:
+            allowed_rp.add('wrap_up_sec')
+        fields(rp, allowed_rp, 'ralplan')
+        step_sec = _int_range(rp['step_sec'], 'ralplan.step_sec', 60, 3600)
+        _int_range(rp['max_steps'], 'ralplan.max_steps', 1, 50)
+        total_sec = _int_range(rp['total_sec'], 'ralplan.total_sec', 300, 86_400)
+        _int_range(rp['stall_steps'], 'ralplan.stall_steps', 1, 10)
+        if total_sec < step_sec:
+            raise ValueError('ralplan.total_sec must be >= ralplan.step_sec')
+        if 'wrap_up_sec' in rp:
+            wrap_sec = _int_range(rp['wrap_up_sec'], 'ralplan.wrap_up_sec', 15, 600)
+            if wrap_sec >= step_sec:
+                raise ValueError('ralplan.wrap_up_sec must be less than ralplan.step_sec')
     fields(plan, allowed_top, 'development plan')
     if plan['schema'] != SCHEMA or type(plan['epoch']) is not int or plan['epoch'] != epoch:
         raise ValueError('unsupported development plan schema or epoch')
@@ -90,13 +107,38 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
     fields(tasks, works.keys(), 'subagent_tasks')
 
     allocations = budget.get('allocations') if isinstance(budget, dict) else None
+    work_id_set = set(works.keys())
     for work_id, node in works.items():
         gate = gates[work_id]
         allowed_gate_keys = {'recipe', 'testbench', 'corners', 'required_checks', 'budget_axes'}
         if 'oracle_cmd' in gate:
             allowed_gate_keys.add('oracle_cmd')
             validate_oracle_path(gate['oracle_cmd'])
+        if 'pre_hg1_control_mode' in gate:
+            allowed_gate_keys.add('pre_hg1_control_mode')
+        if 'pre_hg1_negative_only_reason' in gate:
+            allowed_gate_keys.add('pre_hg1_negative_only_reason')
+        if 'fast_check_supported' in gate:
+            allowed_gate_keys.add('fast_check_supported')
         fields(gate, allowed_gate_keys, f'atomic_gates.{work_id}')
+        ctrl_mode = gate.get('pre_hg1_control_mode', 'full')
+        if ctrl_mode not in ('full', 'negative_only'):
+            raise ValueError(f'atomic_gates.{work_id}.pre_hg1_control_mode must be full or negative_only')
+        if ctrl_mode == 'negative_only':
+            upstream_works = {src for src, _port in node.binds if src in work_id_set}
+            if not upstream_works:
+                raise ValueError(
+                    f'atomic_gates.{work_id}: negative_only requires at least one bind edge from an upstream Work'
+                )
+            if 'pre_hg1_negative_only_reason' not in gate:
+                raise ValueError(
+                    f'atomic_gates.{work_id}: negative_only requires pre_hg1_negative_only_reason'
+                )
+            text(gate['pre_hg1_negative_only_reason'], f'atomic_gates.{work_id}.pre_hg1_negative_only_reason')
+        elif 'pre_hg1_negative_only_reason' in gate:
+            text(gate['pre_hg1_negative_only_reason'], f'atomic_gates.{work_id}.pre_hg1_negative_only_reason')
+        if 'fast_check_supported' in gate and type(gate['fast_check_supported']) is not bool:
+            raise ValueError(f'atomic_gates.{work_id}.fast_check_supported must be bool')
         text(gate['recipe'], f'atomic_gates.{work_id}.recipe')
         text(gate['testbench'], f'atomic_gates.{work_id}.testbench')
         _unique_strings(gate['corners'], f'atomic_gates.{work_id}.corners')

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import type { JsonSchema, JsonValue, WorkflowFunction, WorkflowFunctionContext } from 'pi-extensible-workflows/types';
 import { canonical, record } from './analysis.ts';
 import { cliEnvironment } from './cli.ts';
@@ -614,6 +614,7 @@ async function runDeterministicEvidence(
   minReservePermille: number | null,
   maxWorkers: number,
   timeouts: { oracleSec: number; evidenceMs: number },
+  opts?: { checkMode?: 'full' | 'fast'; cacheDir?: string | null; noCache?: boolean },
 ): Promise<Record<string, JsonValue>> {
   const baseEnv = cliEnvironment();
   const env: Record<string, string> = {
@@ -628,6 +629,16 @@ async function runDeterministicEvidence(
     env.PRISM_MIN_RESERVE_PERMILLE = String(minReservePermille);
     cmd += ' --min-reserve-permille "$PRISM_MIN_RESERVE_PERMILLE"';
   }
+  if (opts?.checkMode === 'fast') {
+    cmd += ' --check-mode fast';
+  }
+  if (opts?.cacheDir) {
+    env.PRISM_CACHE_DIR = opts.cacheDir;
+    cmd += ' --cache-dir "$PRISM_CACHE_DIR"';
+  }
+  if (opts?.noCache) {
+    cmd += ' --no-cache';
+  }
   const res = await ctx.shell(cmd, { timeoutMs: timeouts.evidenceMs, env });
   if (res.exitCode !== 0 && res.exitCode !== 1) {
     throw new Error(`ralplan-evidence blocked (exit ${res.exitCode})`);
@@ -640,6 +651,97 @@ async function runDeterministicEvidence(
     throw new Error(`Unexpected ralplan-evidence status: ${parsed.status}`);
   }
   return parsed;
+}
+
+async function runPreHg1Diff(
+  ctx: Context,
+  baseRev: string,
+  headRev: string,
+): Promise<Record<string, JsonValue> | null> {
+  if (!baseRev || !headRev || baseRev === headRev) return null;
+  const env: Record<string, string> = {
+    ...cliEnvironment(),
+    PRISM_DIFF_BASE: baseRev,
+    PRISM_DIFF_HEAD: headRev,
+  };
+  try {
+    const res = await ctx.shell(
+      '"$PRISM_CLI" pre-hg1-diff --root . --base "$PRISM_DIFF_BASE" --head "$PRISM_DIFF_HEAD" --json',
+      { timeoutMs: 60_000, env },
+    );
+    if (res.exitCode !== 0) return null;
+    const parsed: unknown = JSON.parse(res.stdout);
+    if (record(parsed) && parsed.schema === 'prism.pre-hg1-diff/v1') return parsed;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+type FindingItem = {
+  id: string;
+  summary: string;
+  priority: number;
+  files: string[];
+};
+
+function validateScopedPreHg1Path(rel: string): void {
+  if (
+    typeof rel !== 'string' ||
+    !rel ||
+    rel.length > 220 ||
+    !/^(governance|verify)\/[A-Za-z0-9_./-]+$/.test(rel) ||
+    rel.includes('..') ||
+    rel.includes('//') ||
+    rel.split('/').includes('.') ||
+    rel.includes('\x00')
+  ) {
+    throw new Error(`Pre-HG1 repair patch path out of governance/verify scope: ${rel}`);
+  }
+}
+
+async function applyScopedPreHg1Patch(
+  ctx: Context,
+  files: unknown,
+  commitMessage: string,
+): Promise<{ applied: string[]; committed: boolean; newHead: string | null }> {
+  const arr = Array.isArray(files) ? files : [];
+  const applied: string[] = [];
+  const rootAbs = resolve('.');
+  for (const item of arr) {
+    if (!record(item) || typeof item.path !== 'string' || typeof item.content !== 'string') {
+      throw new Error('Malformed file entry in pre_hg1_repo_patch');
+    }
+    validateScopedPreHg1Path(item.path);
+    const abs = resolve(rootAbs, item.path);
+    if (!abs.startsWith(rootAbs)) {
+      throw new Error(`Resolved path escaped chip root: ${item.path}`);
+    }
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, item.content, 'utf8');
+    applied.push(item.path);
+  }
+  if (applied.length === 0) {
+    return { applied, committed: false, newHead: await resolveHeadCommitSha(ctx) };
+  }
+  const addRes = await ctx.shell('git add -- governance verify', { timeoutMs: 30_000 });
+  if (addRes.exitCode !== 0) {
+    throw new Error(`git add failed after pre_hg1_repair patch (exit ${addRes.exitCode})`);
+  }
+  const msgClean = (commitMessage || 'fix(pre-hg1): scoped repair step').replace(/[\r\n\x00]+/g, ' ').trim().slice(0, 160);
+  const cmRes = await ctx.shell('git commit -m "$PRISM_STEP_MSG"', {
+    timeoutMs: 30_000,
+    env: { PRISM_STEP_MSG: msgClean },
+  });
+  if (cmRes.exitCode !== 0) {
+    // Allow no-op diff without failing if identical content was written
+    const dirty = await checkCleanWorktree(ctx);
+    if (dirty.length > 0) {
+      throw new Error(`git commit failed after pre_hg1_repair patch (exit ${cmRes.exitCode})`);
+    }
+    return { applied, committed: false, newHead: await resolveHeadCommitSha(ctx) };
+  }
+  return { applied, committed: true, newHead: await resolveHeadCommitSha(ctx) };
 }
 
 async function runRalplanCheck(
@@ -674,16 +776,40 @@ async function runRalplanCheck(
 
 export const prismPreHg1Ralplan: WorkflowFunction = {
   description:
-    'Pre-HG1 ralplan (1-5 iterations): clean-worktree guard -> mandatory intent_path or explicit skip_interview: true -> HEAD compile-graph & ralplan-evidence -> CLI-schema Planner/Challenger/Critic -> prism.ralplan/v1 & ralplan-check. No HG1 freeze or approval.',
+    'Pre-HG1 ralplan (1-50 timeboxed steps): clean-worktree guard -> mandatory intent_path or explicit skip_interview: true -> HEAD compile-graph & cached/full ralplan-evidence -> optional 1-finding-per-step scoped repair & relaxation diff guard -> CLI-schema Planner/Challenger/Critic -> prism.ralplan/v1 & ralplan-check. No HG1 freeze or approval.',
   input: {
     type: 'object',
     additionalProperties: false,
     properties: {
       intent_path: { type: 'string', minLength: 1, maxLength: 512 },
       skip_interview: { type: 'boolean' },
-      max_iterations: { type: 'integer', minimum: 1, maximum: 5 },
+      max_iterations: { type: 'integer', minimum: 1, maximum: 50 },
+      step_sec: { type: 'integer', minimum: 1, maximum: 3600 },
+      total_sec: { type: 'integer', minimum: 1, maximum: 86400 },
+      stall_steps: { type: 'integer', minimum: 1, maximum: 10 },
+      wrap_up_sec: { type: 'integer', minimum: 1, maximum: 600 },
       min_reserve_permille: { type: 'integer', minimum: 150, maximum: 500 },
       max_workers: { type: 'integer', minimum: 1, maximum: 8 },
+      base_revision: { type: 'string', minLength: 1, maxLength: 120 },
+      allow_relaxation: { type: 'boolean' },
+      auto_repair_steps: { type: 'boolean' },
+      fast_check_steps: { type: 'boolean' },
+      cache_dir: { type: 'string', minLength: 1, maxLength: 512 },
+      findings: {
+        type: 'array',
+        maxItems: 50,
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['id', 'summary'],
+          properties: {
+            id: { type: 'string', minLength: 1, maxLength: 64 },
+            summary: { type: 'string', minLength: 1, maxLength: 300 },
+            priority: { type: 'integer', minimum: 0, maximum: 10 },
+            files: { type: 'array', maxItems: 16, items: { type: 'string', minLength: 1, maxLength: 220 } },
+          },
+        },
+      },
     },
   },
   output: {
@@ -703,18 +829,41 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
     const interviewUnspecified = !hasIntentArg && !explicitSkip;
     const cliMinReservePermille = typeof args.min_reserve_permille === 'number' ? args.min_reserve_permille : null;
     const maxWorkers = typeof args.max_workers === 'number' ? args.max_workers : 4;
-    const maxIterations = typeof args.max_iterations === 'number' ? args.max_iterations : 5;
+    const argMaxIterations = typeof args.max_iterations === 'number' ? args.max_iterations : null;
+    const argStepSec = typeof args.step_sec === 'number' ? args.step_sec : null;
+    const argTotalSec = typeof args.total_sec === 'number' ? args.total_sec : null;
+    const argStallSteps = typeof args.stall_steps === 'number' ? args.stall_steps : null;
+    const argWrapUpSec = typeof args.wrap_up_sec === 'number' ? args.wrap_up_sec : null;
+    const baseRevision = typeof args.base_revision === 'string' && args.base_revision.trim() ? args.base_revision.trim() : null;
+    const allowRelaxation = args.allow_relaxation === true;
+    const fastCheckSteps = args.fast_check_steps === true;
+    const cacheDir = typeof args.cache_dir === 'string' && args.cache_dir.trim() ? args.cache_dir.trim() : null;
+    const rawFindings = Array.isArray(args.findings) ? args.findings : [];
+    const initialFindings: FindingItem[] = rawFindings
+      .filter((f): f is Record<string, JsonValue> => record(f) && typeof f.id === 'string' && typeof f.summary === 'string')
+      .map(f => ({
+        id: String(f.id).slice(0, 64),
+        summary: String(f.summary).slice(0, 300),
+        priority: typeof f.priority === 'number' && Number.isSafeInteger(f.priority) ? f.priority : 1,
+        files: Array.isArray(f.files) ? f.files.filter((x): x is string => typeof x === 'string').slice(0, 16) : [],
+      }))
+      .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+    const autoRepairSteps = args.auto_repair_steps === true || initialFindings.length > 0;
+
     if (
       (cliMinReservePermille !== null && (!Number.isSafeInteger(cliMinReservePermille) || cliMinReservePermille < 150 || cliMinReservePermille > 500)) ||
       !Number.isSafeInteger(maxWorkers) ||
       maxWorkers < 1 ||
       maxWorkers > 8 ||
-      !Number.isSafeInteger(maxIterations) ||
-      maxIterations < 1 ||
-      maxIterations > 5
+      (argMaxIterations !== null && (!Number.isSafeInteger(argMaxIterations) || argMaxIterations < 1 || argMaxIterations > 50)) ||
+      (argStepSec !== null && (!Number.isSafeInteger(argStepSec) || argStepSec < 1 || argStepSec > 3600)) ||
+      (argTotalSec !== null && (!Number.isSafeInteger(argTotalSec) || argTotalSec < 1 || argTotalSec > 86400)) ||
+      (argStallSteps !== null && (!Number.isSafeInteger(argStallSteps) || argStallSteps < 1 || argStallSteps > 10)) ||
+      (argWrapUpSec !== null && (!Number.isSafeInteger(argWrapUpSec) || argWrapUpSec < 1 || argWrapUpSec > 600))
     ) {
       throw new Error(
-        'Pre-HG1 arguments invalid: max_iterations in 1..5, max_workers in 1..8, ' +
+        'Pre-HG1 arguments invalid: max_iterations in 1..50, max_workers in 1..8, ' +
+        'step_sec in 1..3600, total_sec in 1..86400, stall_steps in 1..10, ' +
         'and min_reserve_permille (if provided) in 150..500 (lower reserve must be frozen in governance/budget.yaml)',
       );
     }
@@ -727,7 +876,17 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
         interviewUnspecified,
         cliMinReservePermille,
         maxWorkers,
-        maxIterations,
+        argMaxIterations,
+        argStepSec,
+        argTotalSec,
+        argStallSteps,
+        argWrapUpSec,
+        baseRevision,
+        allowRelaxation,
+        autoRepairSteps,
+        fastCheckSteps,
+        cacheDir,
+        initialFindings,
       });
     } finally {
       setPreHg1WorkflowActive(ctx, false);
@@ -743,10 +902,53 @@ async function runPreHg1Workflow(
     interviewUnspecified: boolean;
     cliMinReservePermille: number | null;
     maxWorkers: number;
-    maxIterations: number;
+    argMaxIterations: number | null;
+    argStepSec: number | null;
+    argTotalSec: number | null;
+    argStallSteps: number | null;
+    argWrapUpSec: number | null;
+    baseRevision: string | null;
+    allowRelaxation: boolean;
+    autoRepairSteps: boolean;
+    fastCheckSteps: boolean;
+    cacheDir: string | null;
+    initialFindings: FindingItem[];
   },
 ) {
-  const { rawIntentPath, interviewSkipped, interviewUnspecified, cliMinReservePermille, maxWorkers, maxIterations } = opts;
+  const {
+    rawIntentPath,
+    interviewSkipped,
+    interviewUnspecified,
+    cliMinReservePermille,
+    maxWorkers,
+    argMaxIterations,
+    argStepSec,
+    argTotalSec,
+    argStallSteps,
+    argWrapUpSec,
+    baseRevision,
+    allowRelaxation,
+    autoRepairSteps,
+    fastCheckSteps,
+    cacheDir,
+    initialFindings,
+  } = opts;
+  let maxIterations = argMaxIterations ?? 5;
+  let stepSec = argStepSec ?? 600;
+  let totalSec = argTotalSec ?? 14_400;
+  let stallSteps = argStallSteps ?? 3;
+  let wrapUpSec = argWrapUpSec ?? Math.min(120, Math.max(1, Math.floor(stepSec / 3)));
+  const findingQueue: FindingItem[] = initialFindings.map(f => ({ ...f, files: [...f.files] }));
+  let currentFindingLabel = '';
+  let timeoutHandoffs = 0;
+  let lastHandoff: Record<string, JsonValue> | null = null;
+  let lastConditionDiff: Record<string, JsonValue> | null = null;
+  let lastCacheHits: string[] = [];
+  let lastCheckMode: 'full' | 'fast' = 'full';
+  let currentStepIndex = 0;
+  let currentStepStartMs = Date.now();
+  const consecutiveTimeouts: Record<string, number> = {};
+  const findingRepeatCounts: Record<string, number> = {};
   const archive: Record<string, JsonValue> = {};
   const domain = cliEnvironment().PRISM_MODE;
   const runStartMs = Date.now();
@@ -884,6 +1086,19 @@ async function runPreHg1Workflow(
       pre_hg1_pipeline: {
         stages: pipelineStages.map(s => ({ ...s })),
         ...(activeRole ? { active_role: { ...activeRole } } : {}),
+      },
+      ralplan_timebox: {
+        current_finding: currentFindingLabel,
+        step_index: currentStepIndex,
+        max_steps: maxIterations,
+        step_sec: stepSec,
+        step_remaining_s: Math.max(0, Math.round(stepSec - (Date.now() - currentStepStartMs) / 1000)),
+        total_sec: totalSec,
+        total_remaining_s: Math.max(0, Math.round(totalSec - (Date.now() - runStartMs) / 1000)),
+        remaining_findings_count: findingQueue.length,
+        timeout_handoffs: timeoutHandoffs,
+        cache_hits: lastCacheHits.slice(0, 16),
+        check_mode: lastCheckMode,
       },
       ...(roleModelsDoc ? { role_models: roleModelsDoc } : {}),
       ...(interviewDetail ? { interview_detail: interviewDetail } : {}),
@@ -1172,13 +1387,37 @@ async function runPreHg1Workflow(
 
   // Stage 1: Deterministic HEAD context + compile-graph + Feasibility Study + Walking Skeleton BEFORE spending LLM tokens.
   ctx.phase('Pre-HG1 · 1/4 Deterministic compile-graph & ralplan-evidence');
-  const chipContext = await readCommittedChipContext(ctx, rawIntentPath);
-  const gov = record(chipContext.governance) ? chipContext.governance : null;
+  let chipContext = await readCommittedChipContext(ctx, rawIntentPath);
+  let gov = record(chipContext.governance) ? chipContext.governance : null;
   const contractDoc = gov && record(gov['governance/contract.json']) ? gov['governance/contract.json'] : null;
   if (contractDoc) {
     const cn = contractDoc.chip_name ?? contractDoc.project;
     if (typeof cn === 'string' && cn.trim()) projectName = cn.trim().slice(0, 120);
   }
+  const planDoc = gov && record(gov['governance/plan.json']) ? gov['governance/plan.json'] : null;
+  const planRalplan = planDoc && record(planDoc.ralplan) ? planDoc.ralplan : null;
+  if (planRalplan) {
+    if (argMaxIterations === null && typeof planRalplan.max_steps === 'number' && Number.isSafeInteger(planRalplan.max_steps)) {
+      maxIterations = Math.max(1, Math.min(50, planRalplan.max_steps));
+    }
+    if (argStepSec === null && typeof planRalplan.step_sec === 'number' && Number.isSafeInteger(planRalplan.step_sec)) {
+      stepSec = Math.max(1, Math.min(3600, planRalplan.step_sec));
+    }
+    if (argTotalSec === null && typeof planRalplan.total_sec === 'number' && Number.isSafeInteger(planRalplan.total_sec)) {
+      totalSec = Math.max(1, Math.min(86400, planRalplan.total_sec));
+    }
+    if (argStallSteps === null && typeof planRalplan.stall_steps === 'number' && Number.isSafeInteger(planRalplan.stall_steps)) {
+      stallSteps = Math.max(1, Math.min(10, planRalplan.stall_steps));
+    }
+    if (argWrapUpSec === null && typeof planRalplan.wrap_up_sec === 'number' && Number.isSafeInteger(planRalplan.wrap_up_sec)) {
+      wrapUpSec = Math.max(1, Math.min(600, planRalplan.wrap_up_sec));
+    } else if (argWrapUpSec === null) {
+      wrapUpSec = Math.min(120, Math.max(1, Math.floor(stepSec / 3)));
+    }
+  }
+  const stepTimeoutMs = stepSec * 1000;
+  const stepWrapUpMs = Math.min(wrapUpSec * 1000, Math.max(1000, Math.floor(stepTimeoutMs / 2)));
+
   if (gov && typeof gov['governance/budget.yaml'] === 'string') {
     budgetCharts = parseBudgetChartsFromYaml(gov['governance/budget.yaml']);
   }
@@ -1192,7 +1431,7 @@ async function runPreHg1Workflow(
   roleModelsDoc = rmInfo.roleModelsDoc;
 
   const timeouts = resolvePlanTimeouts(chipContext);
-  const compiledGraph = await runCompileGraph(ctx);
+  let compiledGraph = await runCompileGraph(ctx);
   const cgRef = await archiveJson(ctx, compiledGraph);
   if (cgRef) archive['CompiledGraph.json'] = { ...cgRef };
   if (Array.isArray(compiledGraph.work_order) && compiledGraph.work_order.length > 0) {
@@ -1207,6 +1446,61 @@ async function runPreHg1Workflow(
     integrationLabel = `${compiledGraph.integration_node} · 統合`;
   }
 
+  // V-15 / V-21: If base_revision was supplied, mechanically diff governance/verify conditions right away.
+  if (baseRevision && commitSha && commitSha !== '0'.repeat(40)) {
+    lastConditionDiff = await runPreHg1Diff(ctx, baseRevision, commitSha);
+    if (lastConditionDiff) {
+      const dRef = await archiveJson(ctx, lastConditionDiff);
+      if (dRef) archive['PreHg1ConditionDiff.json'] = { ...dRef };
+      if (lastConditionDiff.relaxation_detected === true && !allowRelaxation) {
+        const rels = Array.isArray(lastConditionDiff.relaxations) ? lastConditionDiff.relaxations.filter(record) : [];
+        const blocked: BlockedReason[] = rels.slice(0, 8).map(r => ({
+          code: 'CONDITION_RELAXED',
+          target: String(r.target ?? r.file ?? 'verify/').slice(0, 64),
+          node: 'ralplan',
+          actual: String(r.detail ?? 'condition relaxed').slice(0, 120),
+          threshold: '条件・上限の緩和にはオーナー承認が必要',
+          next_action: '緩和を元に戻すか、オーナー確認後に allow_relaxation: true で再実行してください',
+          owner: 'human' as const,
+        }));
+        const summaryText = formatBlockedSummary('Pre-HG1 は検査条件・上限の緩和差分を検出したため停止しました（推論 0 回）', blocked);
+        emitLive({
+          role: 'Pre-HG1',
+          model: 'prism.pre-hg1-diff/v1',
+          action: 'Condition Diff Relaxation Guard',
+          outcome: 'BLOCKED',
+          summary: summaryText,
+          node: 'ralplan',
+          ralplanState: 'stopped',
+          blocked,
+        });
+        return {
+          report: {
+            schema: 'prism.pre-hg1-ralplan/v1',
+            status: 'RELAXATION_APPROVAL_REQUIRED',
+            interview_skipped: interviewSkipped,
+            iterations_used: 0,
+            snapshot_sha256: '',
+            blueprint_sha256: '',
+            ralplan_sha256: '',
+            challenge_verdict: null,
+            critic_verdict: null,
+            freeze_allowed: false,
+            short_circuited_at: 'condition_diff_guard',
+            condition_diff: lastConditionDiff,
+            blocked_reasons: blocked,
+            summary_text: summaryText,
+            can_promote: false,
+            can_approve_from_file: false,
+          },
+          archive,
+        };
+      }
+    }
+  }
+
+  const initialCheckMode: 'full' | 'fast' = fastCheckSteps && findingQueue.length > 0 ? 'fast' : 'full';
+  lastCheckMode = initialCheckMode;
   const evStartMs = Date.now();
   setStage('evidence', { status: 'running', started_at_ms: evStartMs, timeout_ms: timeouts.evidenceMs, detail: 'Feasibility & L1' });
   emitLive({
@@ -1220,13 +1514,19 @@ async function runPreHg1Workflow(
     durationS: null,
   });
 
-  const evidence = await runDeterministicEvidence(ctx, cliMinReservePermille, maxWorkers, timeouts);
+  let evidence = await runDeterministicEvidence(ctx, cliMinReservePermille, maxWorkers, timeouts, {
+    checkMode: initialCheckMode,
+    cacheDir,
+    noCache: initialCheckMode === 'full' && !cacheDir,
+  });
   const evDurS = Math.max(1, Math.round((Date.now() - evStartMs) / 1000));
   if (typeof evidence.commit_sha === 'string' && /^[a-f0-9]{40}$/.test(evidence.commit_sha)) {
     commitSha = evidence.commit_sha;
   }
   budgetCharts = buildChartsFromEvidence(evidence, budgetCharts);
-  const snapshotSha = typeof evidence.snapshot_sha256 === 'string' ? evidence.snapshot_sha256 : '';
+  let snapshotSha = typeof evidence.snapshot_sha256 === 'string' ? evidence.snapshot_sha256 : '';
+  const initWsEv = record(evidence.walking_skeleton_evidence) ? evidence.walking_skeleton_evidence : {};
+  lastCacheHits = Array.isArray(initWsEv.cache_hits) ? initWsEv.cache_hits.map(String) : [];
   const effectiveMinReserve =
     typeof evidence.min_reserve_permille === 'number' && Number.isSafeInteger(evidence.min_reserve_permille)
       ? evidence.min_reserve_permille
@@ -1395,6 +1695,47 @@ async function runPreHg1Workflow(
   const plannerSchema = await fetchPrismSchema(ctx, 'planner_blueprint');
   const challengerSchema = await fetchPrismSchema(ctx, 'challenger_review');
   const criticSchema = await fetchPrismSchema(ctx, 'critic_review');
+  let repairSchema: JsonSchema | null = null;
+  if (autoRepairSteps) {
+    try {
+      repairSchema = await fetchPrismSchema(ctx, 'pre_hg1_repo_patch');
+    } catch {
+      repairSchema = {
+        type: 'object',
+        additionalProperties: false,
+        required: ['finding_id', 'files', 'commit_message', 'handoff', 'rationale'],
+        properties: {
+          finding_id: { type: 'string', minLength: 1, maxLength: 64 },
+          files: {
+            type: 'array',
+            maxItems: 16,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['path', 'content'],
+              properties: {
+                path: { type: 'string', minLength: 1, maxLength: 220 },
+                content: { type: 'string', maxLength: 131072 },
+              },
+            },
+          },
+          commit_message: { type: 'string', minLength: 1, maxLength: 160 },
+          handoff: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['done', 'remaining', 'next', 'completed'],
+            properties: {
+              done: { type: 'array', maxItems: 12, items: { type: 'string' } },
+              remaining: { type: 'array', maxItems: 12, items: { type: 'string' } },
+              next: { type: 'string', minLength: 1, maxLength: 240 },
+              completed: { type: 'boolean' },
+            },
+          },
+          rationale: { type: 'string', minLength: 1, maxLength: 300 },
+        },
+      };
+    }
+  }
 
   const completedIterations: JsonValue[] = [];
   let priorFeedback: JsonValue | null = null;
@@ -1410,10 +1751,348 @@ async function runPreHg1Workflow(
   };
 
   for (let iteration = 1; iteration <= maxIterations; iteration++) {
+    currentStepIndex = iteration;
+    currentStepStartMs = Date.now();
+
+    // V-19: Enforce total wall-time cap cleanly between steps.
+    if ((currentStepStartMs - runStartMs) / 1000 >= totalSec && iteration > 1) {
+      return {
+        report: {
+          schema: 'prism.pre-hg1-ralplan/v1',
+          status: 'TOTAL_TIME_EXCEEDED',
+          interview_skipped: interviewSkipped,
+          iterations_used: iteration - 1,
+          snapshot_sha256: snapshotSha,
+          blueprint_sha256: lastBlueprintSha,
+          ralplan_sha256: '',
+          min_reserve_permille: effectiveMinReserve,
+          challenge_verdict: lastChallengeVerdict,
+          critic_verdict: lastCriticVerdict,
+          timeout_handoffs: timeoutHandoffs,
+          handoff: lastHandoff,
+          freeze_allowed: false,
+          short_circuited_at: 'total_time_cap',
+          can_promote: false,
+          can_approve_from_file: false,
+        },
+        archive,
+      };
+    }
+
+    // V-17 / V-18 / V-20 / V-21: Single-finding scoped governance/verify repair step (1 step = 1 commit).
+    if (autoRepairSteps && findingQueue.length > 0 && repairSchema) {
+      const currentFinding = findingQueue[0];
+      currentFindingLabel = `${currentFinding.id}: ${currentFinding.summary.slice(0, 80)}`;
+      findingRepeatCounts[currentFinding.id] = (findingRepeatCounts[currentFinding.id] ?? 0) + 1;
+      if (findingRepeatCounts[currentFinding.id] > stallSteps) {
+        return {
+          report: {
+            schema: 'prism.pre-hg1-ralplan/v1',
+            status: 'STALLED_ON_FINDING',
+            interview_skipped: interviewSkipped,
+            iterations_used: iteration - 1,
+            stalled_finding: currentFinding.id,
+            snapshot_sha256: snapshotSha,
+            blueprint_sha256: lastBlueprintSha,
+            ralplan_sha256: '',
+            min_reserve_permille: effectiveMinReserve,
+            challenge_verdict: lastChallengeVerdict,
+            critic_verdict: lastCriticVerdict,
+            timeout_handoffs: timeoutHandoffs,
+            handoff: lastHandoff,
+            freeze_allowed: false,
+            short_circuited_at: 'stall_steps',
+            can_promote: false,
+            can_approve_from_file: false,
+          },
+          archive,
+        };
+      }
+
+      ctx.phase(`Pre-HG1 · step ${iteration}/${maxIterations} · Repair ${currentFinding.id}`);
+      const repStartMs = Date.now();
+      activeRole = {
+        role: 'planner',
+        role_label: `修正ステップ (${currentFinding.id})`,
+        model: archModel || 'prism-architect',
+        vendor: archVendor,
+        iteration,
+        started_at_ms: repStartMs,
+        timeout_ms: stepTimeoutMs,
+        repair_retries: 0,
+      };
+      setStage('plan', { status: 'running', started_at_ms: repStartMs, timeout_ms: stepTimeoutMs, detail: `${currentFinding.id} 修正中` });
+      emitLive({
+        role: 'Planner',
+        model: archModel || 'prism-architect',
+        action: `修正ステップ ${iteration}/${maxIterations} · ${currentFinding.id}`,
+        outcome: 'RUNNING',
+        summary: currentFinding.summary,
+        node: 'ralplan',
+        startMs: repStartMs,
+        durationS: null,
+        skeleton: 'DryRunPass',
+        hg1: 'plan_incomplete',
+        budget: evBudgetVerdict,
+      });
+
+      const relevantFiles: Record<string, JsonValue> = {};
+      for (const rel of currentFinding.files) {
+        try {
+          validateScopedPreHg1Path(rel);
+          const content = await readHeadFile(ctx, rel, false);
+          if (content !== null) relevantFiles[rel] = content;
+        } catch {
+          // Ignore non-scoped path hints
+        }
+      }
+
+      const repairRes = await runStructuredSubagent(ctx, {
+        role: 'prism-architect',
+        mode: 'pre_hg1_repair',
+        label: `Pre-HG1 Repair · ${currentFinding.id} · step-${iteration}`,
+        schemaName: 'pre_hg1_repo_patch',
+        outputSchema: repairSchema,
+        timeoutMs: stepTimeoutMs,
+        wrapUpMs: stepWrapUpMs,
+        allowTimeoutHandoff: true,
+        task:
+          `Fix ONLY finding ${currentFinding.id} strictly inside governance/ or verify/. ` +
+          'Never silently relax verification limits, worst-case corners, or stress constants. ' +
+          'Return a canonical pre_hg1_repo_patch with concise handoff (done, remaining, next, completed).',
+        data: {
+          step: iteration,
+          max_steps: maxIterations,
+          finding: {
+            id: currentFinding.id,
+            summary: currentFinding.summary,
+            files: currentFinding.files,
+          },
+          prior_handoff: lastHandoff,
+          relevant_files: relevantFiles,
+          governance: chipContext.governance ?? {},
+          evidence_summary: {
+            status: evidence.status ?? '',
+            snapshot_sha256: snapshotSha,
+            blocked_reasons: evidence.blocked_reasons ?? [],
+          },
+        },
+        validateSemantic: payload => validateWithPrismCli(ctx, 'pre_hg1_repo_patch', payload, { root: '.' }),
+      });
+
+      activeRole = null;
+      const repDurS = Math.max(1, Math.round((Date.now() - repStartMs) / 1000));
+      if (repairRes.timedOut) {
+        timeoutHandoffs += 1;
+        consecutiveTimeouts[currentFinding.id] = (consecutiveTimeouts[currentFinding.id] ?? 0) + 1;
+        lastHandoff = {
+          timed_out: true,
+          finding_id: currentFinding.id,
+          step: iteration,
+          done: [],
+          remaining: [currentFinding.summary],
+          next: `Continue remaining work for ${currentFinding.id} within ${stepSec}s timebox`,
+          completed: false,
+        };
+        emitLive({
+          role: 'Planner',
+          model: archModel || 'prism-architect',
+          action: `修正ステップ ${iteration} 時間切れ引継 (${currentFinding.id})`,
+          outcome: 'REVISE',
+          summary: `時間上限（${stepSec}s）到達のため未完のまま引き継ぎ（連続 ${consecutiveTimeouts[currentFinding.id]} 回）`,
+          node: 'ralplan',
+          startMs: repStartMs,
+          durationS: repDurS,
+          ralplanState: 'revised',
+          skeleton: 'Pending',
+          hg1: 'plan_incomplete',
+          budget: evBudgetVerdict,
+        });
+        if (consecutiveTimeouts[currentFinding.id] >= 2) {
+          return {
+            report: {
+              schema: 'prism.pre-hg1-ralplan/v1',
+              status: 'STEP_TIMEOUT_ESCALATION',
+              interview_skipped: interviewSkipped,
+              iterations_used: iteration,
+              stalled_finding: currentFinding.id,
+              snapshot_sha256: snapshotSha,
+              blueprint_sha256: lastBlueprintSha,
+              ralplan_sha256: '',
+              min_reserve_permille: effectiveMinReserve,
+              challenge_verdict: lastChallengeVerdict,
+              critic_verdict: lastCriticVerdict,
+              timeout_handoffs: timeoutHandoffs,
+              handoff: lastHandoff,
+              freeze_allowed: false,
+              short_circuited_at: 'step_timeout_escalation',
+              can_promote: false,
+              can_approve_from_file: false,
+            },
+            archive,
+          };
+        }
+        if (iteration < maxIterations) continue;
+        return {
+          report: {
+            schema: 'prism.pre-hg1-ralplan/v1',
+            status: 'MAX_STEPS_REACHED',
+            interview_skipped: interviewSkipped,
+            iterations_used: iteration,
+            snapshot_sha256: snapshotSha,
+            blueprint_sha256: lastBlueprintSha,
+            ralplan_sha256: '',
+            min_reserve_permille: effectiveMinReserve,
+            challenge_verdict: lastChallengeVerdict,
+            critic_verdict: lastCriticVerdict,
+            timeout_handoffs: timeoutHandoffs,
+            handoff: lastHandoff,
+            freeze_allowed: false,
+            short_circuited_at: 'max_steps',
+            can_promote: false,
+            can_approve_from_file: false,
+          },
+          archive,
+        };
+      }
+
+      consecutiveTimeouts[currentFinding.id] = 0;
+      const patchPayload = repairRes.payload;
+      const prevHead = commitSha;
+      const applied = await applyScopedPreHg1Patch(
+        ctx,
+        patchPayload.files,
+        typeof patchPayload.commit_message === 'string' ? patchPayload.commit_message : `fix(pre-hg1): ${currentFinding.id}`,
+      );
+      if (applied.newHead) commitSha = applied.newHead;
+      lastHandoff = record(patchPayload.handoff) ? patchPayload.handoff : null;
+
+      // V-15 / V-21: Mechanically inspect diff of governance/verify after every step commit.
+      if (applied.committed && prevHead && commitSha && prevHead !== commitSha) {
+        const stepDiff = await runPreHg1Diff(ctx, prevHead, commitSha);
+        if (stepDiff) {
+          lastConditionDiff = stepDiff;
+          const dRef = await archiveJson(ctx, stepDiff);
+          if (dRef) archive[`PreHg1ConditionDiff-step${iteration}.json`] = { ...dRef };
+          if (stepDiff.relaxation_detected === true && !allowRelaxation) {
+            const rels = Array.isArray(stepDiff.relaxations) ? stepDiff.relaxations.filter(record) : [];
+            const blocked: BlockedReason[] = rels.slice(0, 8).map(r => ({
+              code: 'CONDITION_RELAXED',
+              target: String(r.target ?? r.file ?? 'verify/').slice(0, 64),
+              node: 'ralplan',
+              actual: String(r.detail ?? 'condition relaxed').slice(0, 120),
+              threshold: '条件・上限の緩和にはオーナー承認が必要',
+              next_action: '緩和を元に戻すか、オーナー確認後に allow_relaxation: true で再実行してください',
+              owner: 'human' as const,
+            }));
+            const summaryText = formatBlockedSummary(
+              `Step ${iteration}（${currentFinding.id}）で検査条件・上限の緩和差分を検出したため停止しました`,
+              blocked,
+            );
+            emitLive({
+              role: 'Pre-HG1',
+              model: 'prism.pre-hg1-diff/v1',
+              action: `Step ${iteration} Relaxation Guard`,
+              outcome: 'BLOCKED',
+              summary: summaryText,
+              node: 'ralplan',
+              ralplanState: 'stopped',
+              blocked,
+            });
+            return {
+              report: {
+                schema: 'prism.pre-hg1-ralplan/v1',
+                status: 'RELAXATION_APPROVAL_REQUIRED',
+                interview_skipped: interviewSkipped,
+                iterations_used: iteration,
+                snapshot_sha256: snapshotSha,
+                blueprint_sha256: lastBlueprintSha,
+                ralplan_sha256: '',
+                min_reserve_permille: effectiveMinReserve,
+                challenge_verdict: lastChallengeVerdict,
+                critic_verdict: lastCriticVerdict,
+                timeout_handoffs: timeoutHandoffs,
+                condition_diff: stepDiff,
+                handoff: lastHandoff,
+                blocked_reasons: blocked,
+                summary_text: summaryText,
+                freeze_allowed: false,
+                short_circuited_at: 'condition_diff_guard',
+                can_promote: false,
+                can_approve_from_file: false,
+              },
+              archive,
+            };
+          }
+        }
+      }
+
+      // V-20: Re-run mechanical evidence OUTSIDE step_sec using per-Work cache (and optional fast mode during steps).
+      chipContext = await readCommittedChipContext(ctx, rawIntentPath);
+      gov = record(chipContext.governance) ? chipContext.governance : null;
+      compiledGraph = await runCompileGraph(ctx);
+      const stepCheckMode: 'full' | 'fast' = fastCheckSteps ? 'fast' : 'full';
+      lastCheckMode = stepCheckMode;
+      evidence = await runDeterministicEvidence(ctx, cliMinReservePermille, maxWorkers, timeouts, {
+        checkMode: stepCheckMode,
+        cacheDir,
+        noCache: false,
+      });
+      snapshotSha = typeof evidence.snapshot_sha256 === 'string' ? evidence.snapshot_sha256 : snapshotSha;
+      const stepWsEv = record(evidence.walking_skeleton_evidence) ? evidence.walking_skeleton_evidence : {};
+      lastCacheHits = Array.isArray(stepWsEv.cache_hits) ? stepWsEv.cache_hits.map(String) : [];
+      const hCompleted = record(patchPayload.handoff) && patchPayload.handoff.completed === true;
+      if (hCompleted && evidence.status === 'EVIDENCE_READY') {
+        findingQueue.shift();
+        currentFindingLabel = findingQueue.length > 0 ? `${findingQueue[0].id}: ${findingQueue[0].summary.slice(0, 80)}` : '';
+      }
+      emitLive({
+        role: 'Planner',
+        model: archModel || 'prism-architect',
+        action: `修正ステップ ${iteration} 完了 (${currentFinding.id})`,
+        outcome: evidence.status === 'EVIDENCE_READY' ? 'DONE' : 'REVISE',
+        summary: `適用 ${applied.applied.length} ファイル · 機械検査=${String(evidence.status)} · 残指摘 ${findingQueue.length} 件`,
+        node: 'ralplan',
+        startMs: repStartMs,
+        durationS: repDurS,
+        skeleton: evidence.status === 'EVIDENCE_READY' ? 'DryRunPass' : 'Fail',
+        hg1: 'plan_incomplete',
+        budget: evBudgetVerdict,
+      });
+      if (findingQueue.length > 0 || evidence.status !== 'EVIDENCE_READY') {
+        if (iteration < maxIterations) continue;
+        return {
+          report: {
+            schema: 'prism.pre-hg1-ralplan/v1',
+            status: evidence.status === 'EVIDENCE_READY' ? 'MAX_STEPS_REACHED' : 'MECHANICAL_BLOCKED',
+            interview_skipped: interviewSkipped,
+            iterations_used: iteration,
+            snapshot_sha256: snapshotSha,
+            blueprint_sha256: lastBlueprintSha,
+            ralplan_sha256: '',
+            min_reserve_permille: effectiveMinReserve,
+            challenge_verdict: lastChallengeVerdict,
+            critic_verdict: lastCriticVerdict,
+            timeout_handoffs: timeoutHandoffs,
+            handoff: lastHandoff,
+            cache_hits: lastCacheHits,
+            check_mode: lastCheckMode,
+            freeze_allowed: false,
+            short_circuited_at: 'repair_steps',
+            can_promote: false,
+            can_approve_from_file: false,
+          },
+          archive,
+        };
+      }
+      // All queued findings completed and evidence ready; proceed to Blueprint/Challenger/Critic!
+      currentFindingLabel = '';
+    }
+
     const iterView: IterationView = { iteration, status: 'RUNNING' };
     iterationViews.push(iterView);
 
-    // Stage 2: Planner blueprint (E-02 explicit start & end events).
+    // Stage 2: Planner blueprint (E-02 explicit start & end events; V-18 total-step timebox).
     ctx.phase(`Pre-HG1 · iter ${iteration}/${maxIterations} · 2/4 Planner blueprint`);
     const plStartMs = Date.now();
     activeRole = {
@@ -1423,10 +2102,10 @@ async function runPreHg1Workflow(
       vendor: archVendor,
       iteration,
       started_at_ms: plStartMs,
-      timeout_ms: ROLE_TIMEOUT_MS,
+      timeout_ms: stepTimeoutMs,
       repair_retries: 0,
     };
-    setStage('plan', { status: 'running', started_at_ms: plStartMs, timeout_ms: ROLE_TIMEOUT_MS, detail: `${iteration} 周目 実行中` });
+    setStage('plan', { status: 'running', started_at_ms: plStartMs, timeout_ms: stepTimeoutMs, detail: `${iteration} 周目 実行中` });
     upsertWorker(`pl-${iteration}`, 'planner', 'running', archModel || 'prism-architect', archVendor);
     emitLive({
       role: 'Planner',
@@ -1449,6 +2128,9 @@ async function runPreHg1Workflow(
       label: `Pre-HG1 Planner · iter-${iteration}`,
       schemaName: 'planner_blueprint',
       outputSchema: plannerSchema,
+      timeoutMs: stepTimeoutMs,
+      wrapUpMs: stepWrapUpMs,
+      allowTimeoutHandoff: true,
       task:
         'Produce a canonical PRISM planner_blueprint JSON grounded in the provided intent, governance files, ' +
         'compiled_graph, and deterministic feasibility/walking-skeleton evidence. Every pre_mortem mitigation_ref ' +
@@ -1463,9 +2145,51 @@ async function runPreHg1Workflow(
         compiled_graph: compiledGraph,
         evidence,
         prior_feedback: priorFeedback,
+        ...(lastHandoff ? { prior_handoff: lastHandoff } : {}),
+        ...(lastConditionDiff ? { condition_diff: lastConditionDiff } : {}),
       },
       validateSemantic: payload => validateWithPrismCli(ctx, 'planner_blueprint', payload, { root: '.' }),
     });
+    if (planRes.timedOut) {
+      timeoutHandoffs += 1;
+      consecutiveTimeouts.__planner__ = (consecutiveTimeouts.__planner__ ?? 0) + 1;
+      lastHandoff = {
+        timed_out: true,
+        finding_id: 'planner_blueprint',
+        step: iteration,
+        done: [],
+        remaining: ['Complete planner_blueprint within step timebox'],
+        next: 'Resume planner_blueprint from committed HEAD state',
+        completed: false,
+      };
+      activeRole = null;
+      iterView.status = 'REVISED';
+      if (consecutiveTimeouts.__planner__ >= 2 || iteration >= maxIterations) {
+        return {
+          report: {
+            schema: 'prism.pre-hg1-ralplan/v1',
+            status: consecutiveTimeouts.__planner__ >= 2 ? 'STEP_TIMEOUT_ESCALATION' : 'MAX_STEPS_REACHED',
+            interview_skipped: interviewSkipped,
+            iterations_used: iteration,
+            snapshot_sha256: snapshotSha,
+            blueprint_sha256: lastBlueprintSha,
+            ralplan_sha256: '',
+            min_reserve_permille: effectiveMinReserve,
+            challenge_verdict: lastChallengeVerdict,
+            critic_verdict: lastCriticVerdict,
+            timeout_handoffs: timeoutHandoffs,
+            handoff: lastHandoff,
+            freeze_allowed: false,
+            short_circuited_at: 'planner_timeout',
+            can_promote: false,
+            can_approve_from_file: false,
+          },
+          archive,
+        };
+      }
+      continue;
+    }
+    consecutiveTimeouts.__planner__ = 0;
     const plDurS = Math.max(1, Math.round((Date.now() - plStartMs) / 1000));
     const plRetries = Math.max(0, planRes.attemptsUsed - 1);
     const blueprint = planRes.payload;
@@ -1548,6 +2272,8 @@ async function runPreHg1Workflow(
       label: `Pre-HG1 Challenger · iter-${iteration}`,
       schemaName: 'challenger_review',
       outputSchema: challengerSchema,
+      timeoutMs: stepTimeoutMs,
+      wrapUpMs: stepWrapUpMs,
       task:
         'Challenge the planner_blueprint against the deterministic Feasibility Study, Walking Skeleton evidence, ' +
         'and governance files. Set model to your exact assigned_model and echo the exact snapshot_sha256. ' +
@@ -1563,6 +2289,7 @@ async function runPreHg1Workflow(
         compiled_graph: compiledGraph,
         blueprint,
         evidence,
+        ...(lastConditionDiff ? { condition_diff: lastConditionDiff } : {}),
       },
       async validateSemantic(payload) {
         if (snapshotSha && payload.snapshot_sha256 !== snapshotSha) {
@@ -1643,6 +2370,17 @@ async function runPreHg1Workflow(
         }),
       });
       if (challenge.requires_repo_edit === true) {
+        if (autoRepairSteps && iteration < maxIterations) {
+          const chConcernList = Array.isArray(challenge.concerns) ? challenge.concerns.map(String) : [];
+          findingQueue.push({
+            id: `CH-ITER${iteration}`,
+            summary: String(chConcernList[0] || challenge.steelman_summary || 'Challenger repo fix required').slice(0, 300),
+            priority: 1,
+            files: ['governance/plan.json', 'governance/contract.json', 'verify/run_work.py'],
+          });
+          priorFeedback = { stage: 'challenger', iteration, report: challenge };
+          continue;
+        }
         return {
           report: {
             schema: 'prism.pre-hg1-ralplan/v1',
@@ -1713,6 +2451,50 @@ async function runPreHg1Workflow(
       }),
     });
 
+    // V-20: Mandatory full uncached re-verification across ALL Works right before Cross-Vendor Critic / Consensus!
+    if (lastCheckMode === 'fast' || lastCacheHits.length > 0) {
+      ctx.phase(`Pre-HG1 · iter ${iteration}/${maxIterations} · Full uncached verification before consensus`);
+      const fullStartMs = Date.now();
+      setStage('evidence', { status: 'running', started_at_ms: fullStartMs, timeout_ms: timeouts.evidenceMs, detail: '合意前の全件再検証' });
+      evidence = await runDeterministicEvidence(ctx, cliMinReservePermille, maxWorkers, timeouts, {
+        checkMode: 'full',
+        cacheDir,
+        noCache: true,
+      });
+      const fullDurS = Math.max(1, Math.round((Date.now() - fullStartMs) / 1000));
+      snapshotSha = typeof evidence.snapshot_sha256 === 'string' ? evidence.snapshot_sha256 : snapshotSha;
+      lastCheckMode = 'full';
+      lastCacheHits = [];
+      setStage('evidence', {
+        status: evidence.status === 'EVIDENCE_READY' ? 'done' : 'stopped',
+        elapsed_s: fullDurS,
+        started_at_ms: undefined,
+        detail: evidence.status === 'EVIDENCE_READY' ? '全件再検証 PASS' : '全件再検証 FAIL',
+      });
+      if (evidence.status !== 'EVIDENCE_READY') {
+        return {
+          report: {
+            schema: 'prism.pre-hg1-ralplan/v1',
+            status: evidence.status === 'ESCALATED_INFEASIBLE' ? 'ESCALATED_INFEASIBLE' : 'MECHANICAL_BLOCKED',
+            interview_skipped: interviewSkipped,
+            iterations_used: iteration,
+            snapshot_sha256: snapshotSha,
+            blueprint_sha256: lastBlueprintSha,
+            ralplan_sha256: '',
+            min_reserve_permille: effectiveMinReserve,
+            challenge_verdict: lastChallengeVerdict,
+            critic_verdict: null,
+            timeout_handoffs: timeoutHandoffs,
+            freeze_allowed: false,
+            short_circuited_at: 'pre_consensus_full_check',
+            can_promote: false,
+            can_approve_from_file: false,
+          },
+          archive,
+        };
+      }
+    }
+
     // Stage 4: Cross-vendor Reviewer independent Critic audit (E-02 explicit start & end; E-04 node='ralplan' NEVER 'hg2').
     ctx.phase(`Pre-HG1 · iter ${iteration}/${maxIterations} · 4/4 Cross-vendor critic`);
     const crStartMs = Date.now();
@@ -1723,10 +2505,10 @@ async function runPreHg1Workflow(
       vendor: revVendor,
       iteration,
       started_at_ms: crStartMs,
-      timeout_ms: ROLE_TIMEOUT_MS,
+      timeout_ms: stepTimeoutMs,
       repair_retries: 0,
     };
-    setStage('critic', { status: 'running', started_at_ms: crStartMs, timeout_ms: ROLE_TIMEOUT_MS, detail: `${iteration} 周目 監査中` });
+    setStage('critic', { status: 'running', started_at_ms: crStartMs, timeout_ms: stepTimeoutMs, detail: `${iteration} 周目 監査中` });
     upsertWorker(`cr-${iteration}`, 'critic', 'running', revModel || 'prism-reviewer', revVendor);
     emitLive({
       role: 'Critic',
@@ -1756,6 +2538,8 @@ async function runPreHg1Workflow(
       label: `Pre-HG1 Critic · iter-${iteration}`,
       schemaName: 'critic_review',
       outputSchema: criticSchema,
+      timeoutMs: stepTimeoutMs,
+      wrapUpMs: stepWrapUpMs,
       task:
         'Independently audit the planner_blueprint, deterministic evidence, governance files, and challenger_review. ' +
         'Set model to your exact assigned_model and echo the exact snapshot_sha256. ' +
@@ -1772,6 +2556,7 @@ async function runPreHg1Workflow(
         blueprint,
         evidence,
         challenge,
+        ...(lastConditionDiff ? { condition_diff: lastConditionDiff } : {}),
       },
       async validateSemantic(payload) {
         if (snapshotSha && payload.snapshot_sha256 !== snapshotSha) {
@@ -1985,6 +2770,29 @@ async function runPreHg1Workflow(
     });
 
     if (critic.verdict === 'REJECT' && critic.requires_repo_edit === true) {
+      if (autoRepairSteps && iteration < maxIterations) {
+        const rawP0 = Array.isArray(critic.p0_loopholes) ? critic.p0_loopholes.filter(record) : [];
+        if (rawP0.length > 0) {
+          for (const item of rawP0) {
+            findingQueue.push({
+              id: String(item.id ?? `CR-P0-${iteration}`).slice(0, 64),
+              summary: String(item.summary ?? 'Critic P0 repo fix required').slice(0, 300),
+              priority: 0,
+              files: ['governance/plan.json', 'governance/contract.json', 'verify/run_work.py'],
+            });
+          }
+        } else {
+          findingQueue.push({
+            id: `CR-ITER${iteration}`,
+            summary: String(critic.rationale ?? 'Critic repo fix required').slice(0, 300),
+            priority: 0,
+            files: ['governance/plan.json', 'governance/contract.json', 'verify/run_work.py'],
+          });
+        }
+        findingQueue.sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+        priorFeedback = { stage: 'critic', iteration, report: critic };
+        continue;
+      }
       return {
         report: {
           schema: 'prism.pre-hg1-ralplan/v1',

@@ -61,8 +61,8 @@ SAMPLE_MODELS = {
 
 
 class StructuredOutputSchemaTests(unittest.TestCase):
-    def test_all_nine_schemas_are_strict_closed_objects_and_canonical(self):
-        self.assertEqual(len(SCHEMA_NAMES), 9)
+    def test_all_ten_schemas_are_strict_closed_objects_and_canonical(self):
+        self.assertEqual(len(SCHEMA_NAMES), 10)
         for name in SCHEMA_NAMES:
             sch = export_json_schema(name, plan=SAMPLE_PLAN, work_id='W_analog', eligible_donors=['W_digital'])
             self.assertEqual(sch['type'], 'object', name)
@@ -202,7 +202,7 @@ class StructuredOutputSchemaTests(unittest.TestCase):
             b_list = StringIO()
             with redirect_stdout(b_list):
                 self.assertEqual(main(['schema', '--list', '--json']), 0)
-            self.assertEqual(len(json.loads(b_list.getvalue())['schemas']), 9)
+            self.assertEqual(len(json.loads(b_list.getvalue())['schemas']), 10)
 
             b_exp = StringIO()
             with redirect_stdout(b_exp):
@@ -282,6 +282,27 @@ class StructuredOutputSchemaTests(unittest.TestCase):
             models=google_rev_models,
         )
         self.assertTrue(res_ok['valid'])
+
+        # 4. V-17 pre_hg1_repo_patch restricts paths strictly to governance/ or verify/
+        bad_patch = {
+            'finding_id': 'I2-01',
+            'files': [{'path': 'workspace/cells/W_analog/design.json', 'content': '{}'}],
+            'commit_message': 'bad scope',
+            'handoff': {'done': [], 'remaining': ['fix'], 'next': 'fix', 'completed': False},
+            'rationale': 'Out of scope test',
+        }
+        res_bp = validate_structured_output('pre_hg1_repo_patch', bad_patch)
+        self.assertFalse(res_bp['valid'])
+
+        ok_patch = {
+            'finding_id': 'I2-01',
+            'files': [{'path': 'verify/run_work.py', 'content': '# clean\n'}],
+            'commit_message': 'fix(pre-hg1): restore res_bcs corner',
+            'handoff': {'done': ['restored res_bcs'], 'remaining': [], 'next': 'verify', 'completed': True},
+            'rationale': 'Restored worst-case resistor corner',
+        }
+        res_okp = validate_structured_output('pre_hg1_repo_patch', ok_patch)
+        self.assertTrue(res_okp['valid'], res_okp)
 
 
 if __name__ == '__main__':

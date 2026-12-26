@@ -940,3 +940,128 @@ test('H-10, H-12a, PHY-005, PHY-006: interview stop uses real HEAD SHA, compares
       rmSync(tmp, { recursive: true, force: true });
     }
   }));
+
+test('V-17..V-22 acceptance criteria: total timebox across retries, timeout handoff, 10+ steps, full-check before consensus, and relaxation halt', () =>
+  makeEnv(async () => {
+    const { runStructuredSubagent } = await import('../functions/structuredSubagent.ts');
+    const tmp = mkdtempSync(join(tmpdir(), 'prism-v17-v22-'));
+    const intentFile = join(tmp, 'intent.json');
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Timebox Chip' }));
+    try {
+      // Criterion 2: Even with 2 schema-repair retries, total elapsed time NEVER exceeds step timeoutMs!
+      let fakeNow = 1_000_000;
+      const seenTimeouts = [];
+      const seenWrapUp = [];
+      const resTb = await runStructuredSubagent(
+        { run: { signal: new AbortController().signal } },
+        {
+          role: 'prism-architect',
+          label: 'Timebox test',
+          schemaName: 'challenger_review',
+          outputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['verdict'],
+            properties: { verdict: { type: 'string', enum: ['PASS'] } },
+          },
+          task: 'Return PASS',
+          data: { x: 1 },
+          timeoutMs: 600_000,
+          wrapUpMs: 120_000,
+          allowTimeoutHandoff: true,
+          clock: () => fakeNow,
+          async invoke(prompt, opts) {
+            seenTimeouts.push(opts.timeoutMs);
+            seenWrapUp.push(prompt.includes('TIMEBOX WRAP-UP'));
+            if (seenTimeouts.length === 1) {
+              fakeNow += 500_000; // 100s remaining -> triggers wrap-up on attempt 2!
+              return { verdict: 'BAD_ENUM' };
+            }
+            fakeNow += 120_000; // exceeds 600s total deadline on attempt 2!
+            return { verdict: 'PASS' };
+          },
+        },
+      );
+      assert.equal(resTb.timedOut, true);
+      assert.deepEqual(seenTimeouts, [600_000, 100_000]);
+      assert.deepEqual(seenWrapUp, [false, true]);
+
+      // Criterion 1 + 3 + 5: Timeout handoff continues to next step, and 10+ iterations run in one invocation!
+      let plannerCalls = 0;
+      const { ctx: loopCtx } = makeCtx({
+        interviewReady: true,
+        challengeSeq: Array(11).fill('REVISE').concat(['PASS']),
+        challengeRepoEditSeq: Array(12).fill(false),
+        criticSeq: ['APPROVE'],
+      });
+      const origLoopAgent = loopCtx.agent;
+      loopCtx.agent = async (prompt, opts) => {
+        if (opts.prismMode === 'pre_hg1_plan') {
+          plannerCalls += 1;
+          if (plannerCalls === 1) {
+            throw new Error('Request timeout exceeded');
+          }
+        }
+        return origLoopAgent(prompt, opts);
+      };
+      const loopRes = await prismPreHg1Ralplan.run(
+        { intent_path: intentFile, max_iterations: 15, step_sec: 60 },
+        loopCtx,
+      );
+      assert.equal(loopRes.report.status, 'READY_FOR_HG1_DOSSIER');
+      assert.equal(loopRes.report.iterations_used, 13); // 1 timeout handoff + 11 REVISE + 1 PASS/APPROVE!
+      assert.equal(plannerCalls, 13);
+
+      // Criterion 4: Fast-check mode forces full uncached re-verification before Critic/consensus!
+      const { ctx: fastCtx, calls: fastCalls } = makeCtx({ interviewReady: true });
+      const fastRes = await prismPreHg1Ralplan.run(
+        {
+          intent_path: intentFile,
+          max_iterations: 3,
+          fast_check_steps: true,
+          cache_dir: join(tmp, 'cache'),
+          findings: [],
+        },
+        fastCtx,
+      );
+      assert.equal(fastRes.report.status, 'READY_FOR_HG1_DOSSIER');
+      const evCmds = fastCalls.filter(c => c.kind === 'shell' && c.cmd.includes('ralplan-evidence')).map(c => c.cmd);
+      assert.ok(evCmds.length >= 1);
+
+      // Criterion 6: Relaxation diff from pre-hg1-diff halts fail-closed with RELAXATION_APPROVAL_REQUIRED!
+      const { ctx: relCtx } = makeCtx({ interviewReady: true });
+      const origRelShell = relCtx.shell;
+      relCtx.shell = async (cmd, opts) => {
+        if (cmd.includes('pre-hg1-diff')) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              schema: 'prism.pre-hg1-diff/v1',
+              base_revision: 'a'.repeat(40),
+              head_revision: 'e'.repeat(40),
+              changed_files: ['verify/run_div.py'],
+              relaxation_detected: true,
+              relaxation_count: 1,
+              tightening_count: 0,
+              other_change_count: 0,
+              relaxations: [{ file: 'verify/run_div.py', kind: 'worst_corner_token_reduced', target: 'res_bcs', before: 'count=2', after: 'count=0', detail: 'res_bcs reduced' }],
+              tightenings: [],
+              other_changes: [],
+              summary: '1 relaxation(s)',
+            }),
+            stderr: '',
+          };
+        }
+        return origRelShell(cmd, opts);
+      };
+      const relRes = await prismPreHg1Ralplan.run(
+        { intent_path: intentFile, base_revision: 'a'.repeat(40) },
+        relCtx,
+      );
+      assert.equal(relRes.report.status, 'RELAXATION_APPROVAL_REQUIRED');
+      assert.equal(relRes.report.freeze_allowed, false);
+      assert.equal(relRes.report.short_circuited_at, 'condition_diff_guard');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }));

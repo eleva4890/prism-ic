@@ -762,8 +762,19 @@ function renderPreHg1Pipeline(data) {
   }
   if (retryBadge) {
     const retries = ar && typeof ar.repair_retries === 'number' ? ar.repair_retries : 0;
-    retryBadge.hidden = retries <= 0;
-    if (retries > 0) retryBadge.textContent = `形式再試行 ${retries} 回`;
+    const tb = data && typeof data.ralplan_timebox === 'object' ? data.ralplan_timebox : null;
+    const parts = [];
+    if (tb && tb.step_index > 0) {
+      parts.push(`Step ${tb.step_index}/${tb.max_steps}`);
+      if (tb.current_finding) parts.push(tb.current_finding.slice(0, 48));
+      parts.push(`残 ${fmtMinSec(tb.step_remaining_s)} / 全体残 ${fmtMinSec(tb.total_remaining_s)}`);
+      if (tb.remaining_findings_count > 0) parts.push(`残指摘 ${tb.remaining_findings_count} 件`);
+      if (tb.timeout_handoffs > 0) parts.push(`時間切引継 ${tb.timeout_handoffs} 回`);
+      if (tb.check_mode === 'fast') parts.push('短縮検査');
+    }
+    if (retries > 0) parts.push(`形式再試行 ${retries} 回`);
+    retryBadge.hidden = parts.length === 0;
+    if (parts.length > 0) retryBadge.textContent = parts.join(' · ');
   }
   box.replaceChildren();
   const stLabel = { not_run: '未実行', running: '実行中', revised: '差し戻し', stopped: '停止', done: '完了', skipped: '省略' };

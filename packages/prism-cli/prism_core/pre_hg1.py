@@ -1342,8 +1342,12 @@ def validate_ralplan_record(
             'l1_controls_passed',
             'unimplemented_works',
             'unimplemented_work_details',
+            'negative_only_works',
             'budget_check_verdict',
             'budget_check_reasons',
+            'check_mode',
+            'consensus_eligible',
+            'cache_hits',
         ):
             if isinstance(ws, dict) and opt_ws in ws:
                 ws_allowed.add(opt_ws)
@@ -1362,6 +1366,18 @@ def validate_ralplan_record(
             uwd = ws['unimplemented_work_details']
             if not isinstance(uwd, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in uwd.items()):
                 raise ValueError('walking_skeleton_evidence.unimplemented_work_details must be a str->str map')
+        if 'negative_only_works' in ws:
+            now = ws['negative_only_works']
+            if not isinstance(now, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in now.items()
+            ):
+                raise ValueError('walking_skeleton_evidence.negative_only_works must be a non-empty str->str map')
+        if 'check_mode' in ws and ws['check_mode'] not in ('full', 'fast'):
+            raise ValueError('walking_skeleton_evidence.check_mode must be full or fast')
+        if 'consensus_eligible' in ws and type(ws['consensus_eligible']) is not bool:
+            raise ValueError('walking_skeleton_evidence.consensus_eligible must be bool')
+        if 'cache_hits' in ws:
+            _string_list(ws['cache_hits'], 'skeleton.cache_hits', allow_empty=True)
         if 'budget_check_verdict' in ws:
             _clean_line(ws['budget_check_verdict'], 'skeleton.budget_check_verdict', 32)
         if 'budget_check_reasons' in ws:
@@ -1553,6 +1569,22 @@ def validate_ralplan_record(
                 'category': 'Write-Scope Protection Failure',
                 'summary': 'テストベンチ保護領域（verify/）への 1 バイト改ざん拒否テストが通過していません。',
                 'resolution': 'write_scope 境界保護が Fail-Closed で機能することを確認してください（免除不可）。',
+            })
+        if ws.get('check_mode') == 'fast' or ws.get('consensus_eligible') is False:
+            pending_checks.append({
+                'code': 'PND-FULL-CHECK-REQUIRED',
+                'scope': 'WalkingSkeleton',
+                'category': 'Fast Check Only (Full Re-Run Required)',
+                'summary': '直近の機械検査は短縮検査（fast mode）のため、HG1 合意・凍結には全検査（full mode）の再実行が必須です。',
+                'resolution': '合意直前に全 Work をキャッシュ無しの full mode で再実行してください。',
+            })
+        for neg_wid, neg_reason in sorted((ws.get('negative_only_works') or {}).items()):
+            waivable_risks.append({
+                'code': f'RISK-NEG-ONLY-{neg_wid[:24]}',
+                'scope': neg_wid,
+                'category': 'Positive Fixture Unverified Before HG1',
+                'summary': f'{neg_wid}: 良品は未確認（HG1 後に初回良品で検証必須） — 理由: {_opt_line(neg_reason, 180)}',
+                'impact': 'HG1 時点では不良品の不合格（bad=Fail）のみ実証済み。最初の良品が全検査に合格するまでこの部品は合格扱いになりません。',
             })
 
     # 3. Plot Plan & Executable Pre-Mortem Bindings

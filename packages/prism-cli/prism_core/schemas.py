@@ -37,6 +37,7 @@ SCHEMA_NAMES = (
     'planner_blueprint',
     'challenger_review',
     'critic_review',
+    'pre_hg1_repo_patch',
     'work_design_patch',
     'meso_donor_proposal',
     'hg2_reviewer_audit',
@@ -331,6 +332,30 @@ def export_json_schema(
                 'rationale': _str(1, 300),
             },
             title='PRISM Stage-2 Cross-Vendor CriticReview',
+        )
+
+    elif schema_name == 'pre_hg1_repo_patch':
+        root = _obj(
+            {
+                'finding_id': _str(1, 64),
+                'files': _arr(
+                    _obj({
+                        'path': _str(1, 220, pattern=r'^(governance|verify)/[A-Za-z0-9_./-]+$'),
+                        'content': _str(0, 131072),
+                    }),
+                    0,
+                    16,
+                ),
+                'commit_message': _str(1, 160),
+                'handoff': _obj({
+                    'done': _arr(_str(1, 240), 0, 12),
+                    'remaining': _arr(_str(1, 240), 0, 12),
+                    'next': _str(1, 240),
+                    'completed': {'type': 'boolean'},
+                }),
+                'rationale': _str(1, 300),
+            },
+            title='PRISM Pre-HG1 Scoped Governance/Verify Repair Patch (V-17)',
         )
 
     elif schema_name == 'work_design_patch':
@@ -638,18 +663,44 @@ def validate_structured_output(
                         ),
                     })
 
-        elif schema_name == 'work_design_patch':
+        elif schema_name == 'pre_hg1_repo_patch':
             files = payload.get('files') or []
             seen_paths: set[str] = set()
             for idx, f_item in enumerate(files):
                 p_str = str(f_item.get('path') or '')
-                if p_str in seen_paths:
+                parts = p_str.split('/')
+                if (
+                    not p_str.startswith(('governance/', 'verify/'))
+                    or '..' in parts
+                    or '.' in parts
+                    or '//' in p_str
+                    or '\x00' in p_str
+                ):
+                    errors.append({
+                        'path': f'$.files[{idx}].path',
+                        'code': 'out_of_pre_hg1_scope',
+                        'message': f'path must stay strictly inside governance/ or verify/ without traversal: {p_str!r}',
+                    })
+                elif p_str in seen_paths:
                     errors.append({
                         'path': f'$.files[{idx}].path',
                         'code': 'duplicate_patch_path',
                         'message': f'duplicate file path in patch: {p_str}',
                     })
                 seen_paths.add(p_str)
+
+        elif schema_name == 'work_design_patch':
+            files = payload.get('files') or []
+            seen_paths_wd: set[str] = set()
+            for idx, f_item in enumerate(files):
+                p_str = str(f_item.get('path') or '')
+                if p_str in seen_paths_wd:
+                    errors.append({
+                        'path': f'$.files[{idx}].path',
+                        'code': 'duplicate_patch_path',
+                        'message': f'duplicate file path in patch: {p_str}',
+                    })
+                seen_paths_wd.add(p_str)
 
         elif schema_name == 'hg2_reviewer_audit':
             findings = payload.get('findings') or []

@@ -270,6 +270,9 @@ def _ralplan_evidence(args):
         timeout=args.timeout,
         output_path=args.output,
         progress_out=args.progress_out,
+        check_mode=args.check_mode,
+        cache_dir=args.cache_dir,
+        use_cache=bool(args.cache_dir is not None and not args.no_cache),
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
@@ -412,6 +415,54 @@ def _hg1_dossier(args):
             f'{ssot["overall_status"]} · freeze_allowed={ssot["freeze_allowed"]}'
         )
     return 0 if ssot['freeze_allowed'] else 1
+
+
+def _pre_hg1_diff(args):
+    from prism_core.pre_hg1_diff import compute_pre_hg1_condition_diff
+    from .git_snapshot import Revision, git
+    base_rev = git(args.root, 'rev-parse', args.base).decode().strip()
+    head_rev = git(args.root, 'rev-parse', args.head or 'HEAD').decode().strip()
+    base_files = Revision.at(args.root, base_rev).read_head()
+    head_files = Revision.at(args.root, head_rev).read_head()
+    report = compute_pre_hg1_condition_diff(
+        base_files,
+        head_files,
+        base_revision=base_rev,
+        head_revision=head_rev,
+    )
+    payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    else:
+        print(f'PRE-HG1 DIFF · {base_rev[:8]}..{head_rev[:8]} · {report["summary"]}')
+        for rel in report['relaxations']:
+            print(f'  [RELAXATION] {rel["file"]} · {rel["target"]}: {rel["detail"]}')
+    if args.fail_on_relaxation and report['relaxation_detected']:
+        return 2
+    return 0
+
+
+def _spice_check(args):
+    from prism_core.spice_guard import validate_spice_subckt
+    raw = read_file(args.file)
+    report = validate_spice_subckt(
+        raw.decode('utf-8', errors='replace'),
+        expected_subckt=args.subckt,
+        allowed_subckt_prefixes=tuple(args.allow_prefix or ()),
+        allowed_models=tuple(args.allow_model or ()),
+        allowed_ideal_elements=tuple(args.allow_ideal or ()),
+        allow_multiple_subckts=bool(args.allow_multiple_subckts),
+    )
+    payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
+    if args.json:
+        print(canonical(payload).decode('utf-8'))
+    elif report['ok']:
+        print(f'SPICE GUARD PASS · subckt={report["subckt_name"]} · instances={report["instance_count"]}')
+    else:
+        print(f'SPICE GUARD FAIL · {report["violation_count"]} violation(s)')
+        for v in report['violations'][:16]:
+            print(f'  L{v["line"]} [{v["code"]}]: {v["message"]}')
+    return 0 if report['ok'] else 1
 
 
 def _compile_graph(args):
@@ -1179,6 +1230,10 @@ def main(argv=None):
     )
     rp_ev.add_argument('--workers', type=int, default=4)
     rp_ev.add_argument('--timeout', type=int, default=None, help='override oracle timeout in seconds (defaults to plan.json timeouts.oracle_sec or 120)')
+    rp_ev.add_argument('--check-mode', choices=('full', 'fast'), default='full',
+                       help='fast for intermediate steps (cannot reach consensus) or full (mandatory before consensus)')
+    rp_ev.add_argument('--cache-dir', type=Path, help='optional external cache directory for unchanged per-Work controls (V-20)')
+    rp_ev.add_argument('--no-cache', action='store_true', help='force full re-execution ignoring --cache-dir')
     rp_ev.add_argument('--output', type=Path, help='external output path for ralplan_evidence.json')
     rp_ev.add_argument('--progress-out', type=Path,
                        help='external JSON path updated atomically during Feasibility, L1, and DAG dry-run stages')
@@ -1239,6 +1294,28 @@ def main(argv=None):
     cg_cmd.add_argument('--revision', help='optional Git commit SHA (defaults to working tree or HEAD)')
     cg_cmd.add_argument('--json', action='store_true')
     cg_cmd.set_defaults(handler=_compile_graph)
+    diff_cmd = commands.add_parser(
+        'pre-hg1-diff',
+        help='mechanically diff Pre-HG1 governance/verify limits, corners, and constants between commits (V-15/V-21)',
+    )
+    diff_cmd.add_argument('--root', type=Path, default=Path.cwd())
+    diff_cmd.add_argument('--base', required=True, help='base Git revision (e.g. HEAD~1 or start commit)')
+    diff_cmd.add_argument('--head', default='HEAD', help='head Git revision (default: HEAD)')
+    diff_cmd.add_argument('--fail-on-relaxation', action='store_true', help='exit 2 if any limit/corner/check relaxation is detected')
+    diff_cmd.add_argument('--json', action='store_true')
+    diff_cmd.set_defaults(handler=_pre_hg1_diff)
+    sp_cmd = commands.add_parser(
+        'spice-check',
+        help='validate a SPICE subcircuit file against injection, negative values, and PDK allowlists (V-16)',
+    )
+    sp_cmd.add_argument('file', type=Path, help='path to SPICE .spice/.cdl subcircuit file')
+    sp_cmd.add_argument('--subckt', help='expected .subckt name')
+    sp_cmd.add_argument('--allow-prefix', action='append', help='allowed PDK subcircuit/model prefix (repeatable)')
+    sp_cmd.add_argument('--allow-model', action='append', help='exact allowed model/subckt name (repeatable)')
+    sp_cmd.add_argument('--allow-ideal', action='append', help='allowed primitive element letter e.g. M, C (repeatable; X always allowed)')
+    sp_cmd.add_argument('--allow-multiple-subckts', action='store_true', help='permit helper .subckt definitions in the same file')
+    sp_cmd.add_argument('--json', action='store_true')
+    sp_cmd.set_defaults(handler=_spice_check)
     from prism_core.schemas import SCHEMA_NAMES
     sc_cmd = commands.add_parser(
         'schema',

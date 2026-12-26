@@ -600,6 +600,23 @@ def _chip_progress(view, report):
             pipe_out['active_role'] = ar_out
         if stages_out:
             view['pre_hg1_pipeline'] = pipe_out
+    # V-22: Timebox, finding queue, and step handoff telemetry
+    raw_tb = report.get('ralplan_timebox')
+    if isinstance(raw_tb, dict):
+        tb_hits = [str(x)[:48] for x in (raw_tb.get('cache_hits') or []) if isinstance(x, str)][:16]
+        view['ralplan_timebox'] = {
+            'current_finding': str(raw_tb.get('current_finding') or '')[:160],
+            'step_index': _number(raw_tb.get('step_index', 0)),
+            'max_steps': _number(raw_tb.get('max_steps', 5)),
+            'step_sec': _number(raw_tb.get('step_sec', 600)),
+            'step_remaining_s': _number(raw_tb.get('step_remaining_s', 0)),
+            'total_sec': _number(raw_tb.get('total_sec', 14400)),
+            'total_remaining_s': _number(raw_tb.get('total_remaining_s', 0)),
+            'remaining_findings_count': _number(raw_tb.get('remaining_findings_count', 0)),
+            'timeout_handoffs': _number(raw_tb.get('timeout_handoffs', 0)),
+            'cache_hits': tb_hits,
+            'check_mode': 'fast' if raw_tb.get('check_mode') == 'fast' else 'full',
+        }
     # E-03: Per-iteration ralplan history (never erases prior revised/rejected iterations).
     raw_iters = report.get('ralplan_iterations')
     if isinstance(raw_iters, list):

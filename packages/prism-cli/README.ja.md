@@ -49,7 +49,9 @@
 | `ralplan-check` | — | 任意 | Stage 2 `prism.ralplan/v1` の合意記録・Pre-Mortem 機械束縛・異ベンダー Critic・前世代ガード引継ぎを検証 | コミットスナップショットと照合。`freeze_allowed: true` は 0、阻害ありは 1 |
 | `hg1-dossier` | — | 任意 | Evidence Graph SSOT（`hg1_pdr`）から `[HG1]` PDR 着工決裁 HTML・`HG1_REVIEW.md`・`hg1_manifest.json` を生成 | 承認権限を持たない純粋投影。`freeze_allowed: true` は 0、着工不可は 1 |
 | `compile-graph` | — | 任意 | `dag.yaml`・`plan.json`・`budget.yaml` を静的コンパイルし、推移的 `write_scope`・爆発半径・クリティカルパス（`prism.compiled-graph/v1`）を出力 | 読み取りのみ（`--revision` または作業ツリー）。`write_scope` 重複や不整合で即停止 |
-| `schema` | — | 任意 | 全 9 種 AI 出力の構造化 JSON Schema 一覧（`--list`）・出力（`--name`）・二段階検疫（`--validate`） | `--root`/`--work` 指定時は `plan.json` の `write_scope` 等を動的 `enum` 束縛。`--validate` は合格 0、違反時は修復指示付きで 1 |
+| `pre-hg1-diff` | — | 任意 | 2 コミット間の `governance/`・`verify/` の上限・コーナー・検証定数の差分を機械抽出し緩和を検知（`prism.pre-hg1-diff/v1`） | 読取専用。`--fail-on-relaxation` 指定時は緩和検知で終了コード 2 |
+| `spice-check` | — | 任意 | 回路ファイル（`.spice`/`.cdl`）のドット命令注入・負値・非許可素子を検査（`prism.spice-guard/v1`） | 読取専用。適合で 0、違反で 1 |
+| `schema` | — | 任意 | 全 10 種 AI 出力の構造化 JSON Schema 一覧（`--list`）・出力（`--name`）・二段階検疫（`--validate`） | `--root`/`--work` 指定時は `plan.json` の `write_scope` や割当モデルを動的 `enum` 束縛。`--validate` は合格 0、違反時は修復指示付きで 1 |
 | `toolchain` | — | 任意 | チップ宣言の PDK・EDA 版に対する導入計画（`plan`：`toolchain.lock.json` 生成）および実環境・最小動作検証（`check`）（[ツール導入ガイド](../../docs/toolchain.ja.md)） | チップ内は読取専用。`plan` はチップ外へ lock を出力。`check` は全一致で 0、不足・版不一致で 1 |
 
 Undine の `review` は Epoch 1 の `hg1_skeleton` のみ。`--dac-numerics` は DAC 限定で `--json` が必要。`hg1-request` と `ci-verify` の追加引数は各モードの手順に従う。DAC Work の外部照合は `undine-work --receipt` を使う。
