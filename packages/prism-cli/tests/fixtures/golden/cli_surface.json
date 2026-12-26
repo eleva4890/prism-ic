@@ -208,7 +208,7 @@
    "defaults": {},
    "mutually_exclusive_groups": [
     {
-     "actions": ["serve_card", "request_card", "activate", "status", "latest", "export_response", "export_freeze_attestation"],
+     "actions": ["serve_card", "request_card", "activate", "status", "latest", "export_response", "prepare_freeze_attestation", "export_freeze_attestation"],
      "required": false
     }
    ],
@@ -220,9 +220,13 @@
     ["_StoreTrueAction", null, true, false, "status", null, 0, ["--status"], false, null],
     ["_StoreTrueAction", null, true, false, "latest", null, 0, ["--latest"], false, null],
     ["_StoreAction", null, null, null, "export_response", null, null, ["--export-response"], false, "Path"],
+    ["_StoreAction", null, null, null, "prepare_freeze_attestation", null, null, ["--prepare-freeze-attestation"], false, "Path"],
     ["_StoreAction", null, null, null, "export_freeze_attestation", null, null, ["--export-freeze-attestation"], false, "Path"],
     ["_StoreAction", null, null, null, "commit", null, null, ["--commit"], false, null],
     ["_StoreAction", null, null, null, "freeze_attestation_out", null, null, ["--freeze-attestation-out"], false, "Path"],
+    ["_StoreAction", null, null, null, "strict_attestation_assertion", null, null, ["--strict-attestation-assertion"], false, "Path"],
+    ["_StoreAction", null, null, null, "attestation_issued_at", null, null, ["--attestation-issued-at"], false, "int"],
+    ["_StoreAction", null, null, 604800, "attestation_ttl_sec", null, null, ["--attestation-ttl-sec"], false, "int"],
     ["_StoreAction", null, null, null, "root", null, null, ["--root"], true, "Path"],
     ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
     ["_StoreAction", ["undine", "chip"], null, null, "mode", null, null, ["--mode"], true, null],
@@ -394,9 +398,11 @@
     ["_StoreAction", null, null, null, "hg2_manifest", null, null, ["--hg2-manifest"], true, "Path"],
     ["_StoreAction", null, null, null, "hg1_commit", null, null, ["--hg1-commit"], false, null],
     ["_StoreAction", null, null, null, "artifacts_dir", null, null, ["--artifacts-dir"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "verify_fresh", null, 0, ["--verify-fresh"], false, null],
     ["_StoreAction", null, null, null, "dag_report", null, null, ["--dag-report"], false, "Path"],
     ["_StoreAction", null, null, null, "hg1_manifest", null, null, ["--hg1-manifest"], false, "Path"],
-    ["_StoreTrueAction", null, true, false, "allow_reused_receipts", null, 0, ["--allow-reused-receipts"], false, null],
+    ["_StoreAction", null, null, null, "budget_ledger", null, null, ["--budget-ledger"], false, "Path"],
+    ["_StoreAction", null, null, null, "trial_ledger", null, null, ["--trial-ledger"], false, "Path"],
     ["_StoreAction", null, null, null, "confirm_subject", null, null, ["--confirm-subject"], false, null],
     ["_AppendAction", null, null, null, "accept_waiver", null, null, ["--accept-waiver"], false, null],
     ["_StoreTrueAction", null, true, false, "override_reviewer_block", null, 0, ["--override-reviewer-block"], false, null],

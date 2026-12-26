@@ -1900,6 +1900,7 @@ class R23AuditTests(unittest.TestCase):
                         repo, repo_id, base, engine_sha, ci_sha,
                         layer0_path=l0_p, audit_path=audit_p, models_path=models_p,
                         hg2_manifest_path=hg2_m_p, hg1_commit=head, artifacts_dir=art_dir,
+                        dag_report_path=dag_p, hg1_manifest_path=hg1_p,
                     )
                     sub_sha = insp['subject_sha256']
 
@@ -1910,6 +1911,7 @@ class R23AuditTests(unittest.TestCase):
                             layer0_path=l0_p, audit_path=audit_p, models_path=models_p,
                             hg2_manifest_path=hg2_m_p, human_decision='APPROVE_TAPEOUT',
                             confirm_subject=sub_sha, hg1_commit=head, artifacts_dir=art_dir,
+                            dag_report_path=dag_p, hg1_manifest_path=hg1_p,
                             webauthn_assertion_path=assertion_p,
                         )
 
@@ -1919,6 +1921,7 @@ class R23AuditTests(unittest.TestCase):
                         layer0_path=l0_p, audit_path=audit_p, models_path=models_p,
                         hg2_manifest_path=hg2_m_p, human_decision='APPROVE_TAPEOUT',
                         confirm_subject=sub_sha, hg1_commit=head, artifacts_dir=art_dir,
+                        dag_report_path=dag_p, hg1_manifest_path=hg1_p,
                         ttl_sec=60, now_override=1000,
                     )
                     ch_hex = prep['challenge_sha256']
@@ -1930,6 +1933,7 @@ class R23AuditTests(unittest.TestCase):
                             layer0_path=l0_p, audit_path=audit_p, models_path=models_p,
                             hg2_manifest_path=hg2_m_p, human_decision='APPROVE_TAPEOUT',
                             confirm_subject=sub_sha, hg1_commit=head, artifacts_dir=art_dir,
+                            dag_report_path=dag_p, hg1_manifest_path=hg1_p,
                             webauthn_assertion_path=assertion_p, challenge_sha256=ch_hex,
                             now_override=1061,
                         )
@@ -1941,6 +1945,7 @@ class R23AuditTests(unittest.TestCase):
                         layer0_path=l0_p, audit_path=audit_p, models_path=models_p,
                         hg2_manifest_path=hg2_m_p, human_decision='APPROVE_TAPEOUT',
                         confirm_subject=sub_sha, hg1_commit=head, artifacts_dir=art_dir,
+                        dag_report_path=dag_p, hg1_manifest_path=hg1_p,
                         webauthn_assertion_path=assertion_p, challenge_sha256=ch_hex,
                         now_override=1045,
                     )
@@ -1954,6 +1959,7 @@ class R23AuditTests(unittest.TestCase):
                             layer0_path=l0_p, audit_path=audit_p, models_path=models_p,
                             hg2_manifest_path=hg2_m_p, human_decision='APPROVE_TAPEOUT',
                             confirm_subject=sub_sha, hg1_commit=head, artifacts_dir=art_dir,
+                            dag_report_path=dag_p, hg1_manifest_path=hg1_p,
                             webauthn_assertion_path=assertion_p, challenge_sha256=ch_hex,
                             now_override=1050,
                         )

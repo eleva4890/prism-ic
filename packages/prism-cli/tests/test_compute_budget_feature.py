@@ -44,6 +44,7 @@ def _make_multi_work_budget_repo(
     hard_cap_usd_cents: int = 0,
     sleep_ms: int = 0,
     epoch: int = 1,
+    with_integration_gate: bool = False,
 ) -> tuple[str, dict, dict]:
     root.mkdir(parents=True, exist_ok=True)
     _git(root, 'init', '-q', '-b', 'main')
@@ -142,6 +143,27 @@ def _make_multi_work_budget_repo(
         },
         'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
     }
+    if with_integration_gate:
+        plan['integration_gate'] = {
+            'node': 'I_top',
+            'recipe': 'generic-top/v1',
+            'oracle_cmd': 'verify/run_integration.py',
+            'corners': ['tt'],
+            'required_checks': ['top_lvs'],
+        }
+        (root / 'verify/run_integration.py').write_text(
+            'import json\n'
+            'print(json.dumps({\n'
+            '    "schema": "prism.integration-measurement/v1",\n'
+            '    "node": "I_top",\n'
+            '    "recipe": "generic-top/v1",\n'
+            '    "corners": ["tt"],\n'
+            '    "checks": {"top_lvs": "Pass"},\n'
+            '    "metrics": {"top_area_um2": 10000},\n'
+            '    "artifacts": {"final_gds": "c" * 64, "extracted_netlist": "d" * 64},\n'
+            '}))\n',
+            encoding='utf-8',
+        )
     (root / 'governance/plan.json').write_bytes(canonical(plan))
     (root / 'governance/contract.json').write_bytes(
         canonical({'schema': 'prism.contract/v1', 'chip_name': 'budget-feature-chip'})
@@ -532,6 +554,7 @@ class F3VerificationRegressionTests(unittest.TestCase):
                 repo = Path(td) / 'chip'
                 base_sha, _plan, _bud = _make_multi_work_budget_repo(
                     repo, works=('W_a', 'W_b', 'W_c'), max_cpu_minutes=1, stop_pct=85, max_attempts=3,
+                    with_integration_gate=True,
                 )
                 _git(repo, 'checkout', '-q', '-b', 'cand')
                 (repo / 'workspace/cells/W_a/design.json').write_text(

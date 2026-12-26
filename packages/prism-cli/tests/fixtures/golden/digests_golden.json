@@ -9,12 +9,12 @@
   "evidence_graph": {
    "flags": {
     "all_can_tapeout": false,
-    "edge_count": 9,
-    "node_count": 10
+    "edge_count": 11,
+    "node_count": 12
    },
    "input_sha256": "8935d0fbc275f54a994808b22bfc6b857add5e6c90259ef9d35aedc01acfc1e0",
    "output_keys": ["candidate_id", "edges", "epoch", "meta", "nodes", "project", "schema", "tables"],
-   "output_sha256": "08042312da526fd666242e99748f29d1c4d5cd71f11f46c9cb9a342f766f260a"
+   "output_sha256": "6646c2b570a84d3459332088cc296d212bd06f4f2a138910d328e11b81ae1dd1"
   },
   "freeze_attestation_shape": {
    "can_tapeout_in_export_summary": true,

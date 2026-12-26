@@ -63,7 +63,20 @@ def _commit(root: Path, msg: str) -> str:
     return _git(root, 'rev-parse', 'HEAD')
 
 
-def _build_multi_work_chip(root: Path) -> str:
+INTEGRATION_SCRIPT = """import json
+print(json.dumps({
+    "schema": "prism.integration-measurement/v1",
+    "node": "I_top",
+    "recipe": "generic-top/v1",
+    "corners": ["tt"],
+    "checks": {"top_lvs": "Pass"},
+    "metrics": {"top_area_um2": 60000},
+    "artifacts": {"final_gds": "c" * 64, "extracted_netlist": "d" * 64},
+}))
+"""
+
+
+def _build_multi_work_chip(root: Path, *, with_integration_gate: bool = True) -> str:
     root.mkdir(parents=True, exist_ok=True)
     _git(root, 'init', '-q', '-b', 'main')
     (root / 'governance').mkdir()
@@ -185,6 +198,15 @@ def _build_multi_work_chip(root: Path) -> str:
         },
         'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
     }
+    if with_integration_gate:
+        plan['integration_gate'] = {
+            'node': 'I_top',
+            'recipe': 'generic-top/v1',
+            'oracle_cmd': 'verify/run_integration.py',
+            'corners': ['tt'],
+            'required_checks': ['top_lvs'],
+        }
+        (root / 'verify/run_integration.py').write_text(INTEGRATION_SCRIPT, encoding='utf-8')
     (root / 'governance/plan.json').write_bytes(canonical(plan))
     (root / 'verify/run_l1.py').write_text(L1_SCRIPT, encoding='utf-8')
     (root / 'verify/run_work.py').write_text(WORK_SCRIPT, encoding='utf-8')
