@@ -489,6 +489,9 @@ def _collect_artifact_shas(preferred_keys, sources):
 # P0-01: Artifact class is decided by an explicit key or by the file extension, never by a bare stem like `dut`.
 _GDS_KEYS = ('final_gds', 'top_gds', 'gds', 'layout_gds')
 _NETLIST_KEYS = ('extracted_netlist', 'pex_netlist', 'top_pex', 'dut_netlist', 'netlist')
+# R3: Without a top Integration, several Works may offer only artifacts explicitly named as chip-level.
+_CHIP_GDS_KEYS = ('final_gds', 'top_gds')
+_CHIP_NETLIST_KEYS = ('extracted_netlist', 'pex_netlist', 'top_pex')
 _ARTIFACT_SUFFIXES = {
     'gds': ('.gds', '.gds2', '.oas', '.oasis'),
     'netlist': ('.nl.v', '.pnl.v', '.spice', '.sp', '.pex', '.cdl', '.cir', '.v', '.sv'),
@@ -502,6 +505,17 @@ def _classify_artifact_file(name):
             if name.lower().endswith(suffix):
                 return kind, name[:-len(suffix)]
     return None, name
+
+
+def _archived_files(artifact_manifest):
+    """List every archived file as (node, class, stem, sha256). Files of different nodes never replace each other."""
+    nodes = artifact_manifest.get('nodes') if isinstance(artifact_manifest, dict) else None
+    return [
+        (nid, *_classify_artifact_file(rel), meta['sha256'])
+        for nid, entry in sorted((nodes if isinstance(nodes, dict) else {}).items())
+        for rel, meta in sorted((entry.get('files') or {}).items())
+        if isinstance(meta, dict) and isinstance(meta.get('sha256'), str)
+    ]
 
 
 def build_chip_layer0_signoff(
@@ -695,6 +709,19 @@ def build_chip_layer0_signoff(
                 'can_tapeout': False,
             })
 
+    all_work_ids = sorted(plan['atomic_gates'].keys())
+    integ_nodes_declared = list((plan.get('dag') or {}).get('integration_nodes') or [])
+    top_integ_node = (
+        str(ig_cfg.get('node'))
+        if isinstance(ig_cfg, dict) and ig_cfg.get('node')
+        else (integ_nodes_declared[-1] if integ_nodes_declared else '')
+    )
+    # R3: A declared top Integration is the only source of tapeout artifacts. Block-level files never stand in for it.
+    # Without one, a single Work is the chip, and several Works may offer only chip-level keys that agree.
+    chip_nodes = [('integration', top_integ_node)] if top_integ_node else [('work', wid) for wid in all_work_ids]
+    adopted = {f'{kind}:{nid}' for kind, nid in chip_nodes} | {f'artifact_manifest:{nid}' for _, nid in chip_nodes}
+    chip_keys_only = len(chip_nodes) > 1
+
     # P0-01: Collect artifact SHA-256 digests strictly from verified measurements and archived manifest (no fallback!).
     labeled_sources = []
     for iid in sorted(integ_results):
@@ -705,27 +732,28 @@ def build_chip_layer0_signoff(
         val for _, mapping in labeled_sources if isinstance(mapping, dict)
         for key, val in mapping.items() if isinstance(val, str) and _classify_artifact_file(key)[0] == 'gds'
     }
-    gds_sources = list(labeled_sources)
-    netlist_sources = list(labeled_sources)
-    if isinstance(artifact_manifest, dict) and isinstance(artifact_manifest.get('nodes'), dict):
-        archived: dict[str, dict[str, str]] = {'gds': {}, 'netlist': {}}
-        for _nid, n_entry in sorted(artifact_manifest['nodes'].items()):
-            for rel, meta in sorted((n_entry.get('files') or {}).items()):
-                if isinstance(meta, dict) and isinstance(meta.get('sha256'), str):
-                    kind, stem = _classify_artifact_file(rel)
-                    if kind == 'gds':
-                        gds_file_shas.add(meta['sha256'])
-                    # Without a listed extension only a file named exactly like an explicit key can match.
-                    for target in archived if kind is None else (kind,):
-                        archived[target][stem] = meta['sha256']
-        gds_sources.append(('artifact_manifest', archived['gds']))
-        netlist_sources.append(('artifact_manifest', archived['netlist']))
+    archived = _archived_files(artifact_manifest)
+    gds_file_shas |= {sha for _, kind, _, sha in archived if kind == 'gds'}
 
-    final_gds_sha = _resolve_artifact_sha(_GDS_KEYS, [m for _, m in gds_sources])
-    extracted_netlist_sha = _resolve_artifact_sha(_NETLIST_KEYS, [m for _, m in netlist_sources])
+    def _class_sources(artifact_class):
+        # Without a listed extension only a file named exactly like an explicit key can match.
+        by_node: dict[str, dict[str, str]] = {}
+        for nid, kind, stem, sha in archived:
+            if kind in (None, artifact_class):
+                by_node.setdefault(nid, {})[stem] = sha
+        return [*labeled_sources, *((f'artifact_manifest:{nid}', files) for nid, files in by_node.items())]
+
+    gds_sources, netlist_sources = _class_sources('gds'), _class_sources('netlist')
+    gds_keys = _CHIP_GDS_KEYS if chip_keys_only else _GDS_KEYS
+    netlist_keys = _CHIP_NETLIST_KEYS if chip_keys_only else _NETLIST_KEYS
+    chip_gds_sources = [source for source in gds_sources if source[0] in adopted]
+    chip_netlist_sources = [source for source in netlist_sources if source[0] in adopted]
+    final_gds_sha = _resolve_artifact_sha(gds_keys, [m for _, m in chip_gds_sources])
+    extracted_netlist_sha = _resolve_artifact_sha(netlist_keys, [m for _, m in chip_netlist_sources])
     ci_signoff_sha = digest(dag_report)
 
     # P0-01: The same bytes cannot be both GDSII and a netlist, so a shared digest never counts as PEX evidence.
+    # This check spans every node, not only the adopted ones.
     gds_class_shas = gds_file_shas | {h[2] for h in _collect_artifact_shas(_GDS_KEYS, gds_sources)}
     if any(h[2] in gds_class_shas for h in _collect_artifact_shas(_NETLIST_KEYS, netlist_sources)):
         extracted_netlist_sha = None
@@ -734,13 +762,22 @@ def build_chip_layer0_signoff(
         )
 
     # Cross-check measurement vs archive consistency when both supply a digest for the same artifact class
-    for label_kind, keys, class_sources in (
-        ('final_gds', _GDS_KEYS, gds_sources),
-        ('extracted_netlist', _NETLIST_KEYS, netlist_sources),
+    for label_kind, artifact_class, keys, class_sources in (
+        ('final_gds', 'gds', gds_keys, chip_gds_sources),
+        ('extracted_netlist', 'netlist', netlist_keys, chip_netlist_sources),
     ):
         hits = _collect_artifact_shas(keys, class_sources)
-        meas_shas = {h[2] for h in hits if h[0] != 'artifact_manifest'}
-        arch_shas = {h[2] for h in hits if h[0] == 'artifact_manifest'}
+        meas_shas = {h[2] for h in hits if not h[0].startswith('artifact_manifest:')}
+        arch_shas = {h[2] for h in hits if h[0].startswith('artifact_manifest:')}
+        # One file per source, so two formats of the same name in one node cannot hide each other either.
+        offered = [
+            (nid, {stem: sha}) for nid, kind, stem, sha in archived
+            if kind in (None, artifact_class) and f'artifact_manifest:{nid}' in adopted
+        ]
+        if chip_keys_only and len(meas_shas | {h[2] for h in _collect_artifact_shas(keys, offered)}) > 1:
+            hard_blockers.append(
+                f'ambiguous_top_artifact:{label_kind} (no top Integration and the Works offer different chip-level files)'
+            )
         if meas_shas and arch_shas and not (meas_shas & arch_shas):
             hard_blockers.append(
                 f'artifact_hash_mismatch:{label_kind} (oracle measurement disagrees with archived file SHA-256)'
@@ -765,13 +802,6 @@ def build_chip_layer0_signoff(
         )
 
     # P0-06: Record structural integration coverage from frozen DAG + plan (not node-name substrings!)
-    all_work_ids = sorted(plan['atomic_gates'].keys())
-    integ_nodes_declared = list((plan.get('dag') or {}).get('integration_nodes') or [])
-    top_integ_node = (
-        str(ig_cfg.get('node'))
-        if isinstance(ig_cfg, dict) and ig_cfg.get('node')
-        else (integ_nodes_declared[-1] if integ_nodes_declared else '')
-    )
     covered_by_top: list[str] = []
     if dag_nodes_def and top_integ_node:
         # Only Work and Integration predecessors carry physical coverage. A Check such as A_budget_check

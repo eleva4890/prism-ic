@@ -859,7 +859,7 @@ class SignoffAcceptance(OfflineCase):
             states[wid] = {'status': 'Valid'}
             results[wid] = {'measurement': {'checks': {'drc_clean': 'Pass'},
                                             'budget_usage': {'area_um2': 110}, 'artifacts': {}}}
-        results[works[0]]['measurement']['artifacts'] = self.artifacts if artifacts is None else artifacts
+        chip_artifacts = self.artifacts if artifacts is None else artifacts
         if top:
             declarations.append({'id': top, 'kind': 'Integration', 'ports': ['assembled']})
             edges.extend({'from': wid, 'to': top, 'kind': 'bind', 'port': 'out'} for wid in bound)
@@ -873,9 +873,13 @@ class SignoffAcceptance(OfflineCase):
             plan['integration_gate'].update(node=top, required_checks=['top_lvs'])
             states[top] = {'status': 'Valid'}
             if measured:
-                integrations[top] = {'gate': {'result': 'Pass'}, 'measurement': {'checks': {'top_lvs': 'Pass'}}}
+                integrations[top] = {
+                    'gate': {'result': 'Pass'},
+                    'measurement': {'checks': {'top_lvs': 'Pass'}, 'artifacts': chip_artifacts},
+                }
         else:
             del plan['integration_gate']
+            results[works[0]]['measurement']['artifacts'] = chip_artifacts
         nodes = compile_dag({'schema': 'prism.dag/v1', 'nodes': declarations, 'edges': edges})
         plan_sha = validate_plan(plan, nodes, budget, epoch=1)
         report = {'frozen_commit': self.head, 'candidate_commit': self.head, 'freeze_verified': True,
