@@ -37,21 +37,50 @@ def amendment_signer_fingerprint(folder: Path) -> str:
     return _pub_fingerprint(pub_key)
 
 
+def _write_genesis_ledger_if_missing(folder: Path, key_path: Path) -> None:
+    """RA2-04: Create a signed genesis ledger immediately when provisioning the signer key."""
+    lpath = _ledger_path(folder)
+    if lpath.is_file():
+        return
+    entries: list[dict[str, Any]] = []
+    ledger_sha = digest(entries)
+    ledger_head = {
+        'entry_count': 0,
+        'tail_sha256': GENESIS_CHAIN_SHA,
+        'ledger_sha256': ledger_sha,
+    }
+    head_sig = _sign_bytes(key_path, canonical(ledger_head))
+    ledger_doc = {
+        'schema': AMENDMENT_LEDGER_SCHEMA,
+        'entries': entries,
+        'ledger_sha256': ledger_sha,
+        'ledger_head': ledger_head,
+        'head_signature': head_sig,
+    }
+    tmp = lpath.with_suffix('.tmp')
+    tmp.write_bytes(canonical(ledger_doc) + b'\n')
+    tmp.replace(lpath)
+
+
 def _ensure_amendment_signer(folder: Path) -> tuple[Path, str]:
     folder.mkdir(parents=True, exist_ok=True)
     key_path = folder / 'oracle-amendment-signer'
     pub_path = folder / 'oracle-amendment-signer.pub'
+    newly_provisioned = False
     if not key_path.is_file() or not pub_path.is_file():
         subprocess.run(
             ['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', AMENDMENT_PRINCIPAL, '-f', str(key_path)],
             check=True,
             capture_output=True,
         )
+        newly_provisioned = True
         try:
             os.chmod(key_path, 0o600)
             os.chmod(pub_path, 0o644)
         except OSError:
             pass
+    if newly_provisioned:
+        _write_genesis_ledger_if_missing(folder, key_path)
     parts = pub_path.read_text(encoding='utf-8').strip().split()
     return key_path, f'{parts[0]} {parts[1]}'
 
@@ -108,9 +137,13 @@ def load_verified_amendments(
     - RA1-05: Optional external `expected_signer_fingerprint` binding to reject swapped `.pub` keys.
     """
     lpath = _ledger_path(folder)
-    if not lpath.is_file():
-        return []
     pub_path = folder / 'oracle-amendment-signer.pub'
+    key_path = folder / 'oracle-amendment-signer'
+    if not lpath.is_file():
+        # RA2-04: If the signer key was already provisioned, a missing ledger means deletion/reset -> fail closed!
+        if pub_path.is_file() or key_path.is_file():
+            raise ValueError('oracle amendment ledger missing for provisioned signer (possible ledger deletion)')
+        return []
     if not pub_path.is_file():
         raise ValueError('missing oracle-amendment-signer.pub for existing amendment ledger')
     parts = pub_path.read_text(encoding='utf-8').strip().split()
@@ -162,6 +195,14 @@ def load_verified_amendments(
     return verified
 
 
+def _assert_human_owner_operator() -> None:
+    """K-51: Reject root, untrusted HOME, or AI worker sandbox from approving oracle amendments."""
+    if os.environ.get('PRISM_WORKER_SANDBOX') or os.environ.get('PRISM_ROLE'):
+        raise ValueError('AI worker sandbox cannot approve post-HG1 oracle amendments (owner only)')
+    if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        raise ValueError('oracle amendment approval cannot run as root')
+
+
 def approve_oracle_amendment(
     folder: Path,
     amendment: dict[str, Any],
@@ -179,6 +220,7 @@ def approve_oracle_amendment(
     - RA1-03: Enforces per-Epoch cap across ALL commits in that Epoch (never resets on commit change),
       and reads `max_oracle_amendments` from frozen `plan` when supplied.
     """
+    _assert_human_owner_operator()
     eff_epoch = amendment.get('epoch') if type(amendment.get('epoch')) is int else None
     all_verified = load_verified_amendments(
         folder,

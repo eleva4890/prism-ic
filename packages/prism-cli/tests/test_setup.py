@@ -526,7 +526,7 @@ class ScaffoldTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'blob header'):
             read_blobs(repo, [head.encode()])
         oid = tree['empty.bin']
-        with patch('prism_runtime.git_snapshot.git', return_value=oid + b' blob 4194305\n\n'):
+        with patch('prism_runtime.git_snapshot.git', return_value=oid + b' blob 67108865\n\n'):
             with self.assertRaisesRegex(ValueError, 'oversized'):
                 read_blobs(repo, [oid])
         with patch('prism_runtime.git_snapshot.git', return_value=oid + b' blob 5\nabc\n'):

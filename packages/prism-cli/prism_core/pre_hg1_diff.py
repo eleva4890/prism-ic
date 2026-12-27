@@ -542,7 +542,16 @@ def compute_pre_hg1_condition_diff(
             if ck in cb_base and ck not in cb_head:
                 _add(relaxations, 'governance/plan.json', f'compute_budget_{ck}_removed', f'compute_budget.{ck}', str(cb_base[ck]), '<removed>', f'compute_budget.{ck} removed (fail-closed relaxation)')
             elif ck not in cb_base and ck in cb_head:
-                bkt = tightenings if ck == 'pre_hg1_max_cpu_minutes' else needs_review
+                # RB2-01: Adding pre_hg1_max_cpu_minutes above implicit default max(15, max_cpu//10)
+                # or adding billing_mode=subscription/included (implicit base is metered) is a relaxation!
+                if ck == 'pre_hg1_max_cpu_minutes' and type(cb_head[ck]) is int:
+                    base_max_cpu = int(cb_base['max_cpu_minutes']) if type(cb_base.get('max_cpu_minutes')) is int else 60
+                    implicit_default = max(15, base_max_cpu // 10)
+                    bkt = relaxations if int(cb_head[ck]) > implicit_default else tightenings
+                elif ck == 'billing_mode' and str(cb_head[ck]) in ('subscription', 'included'):
+                    bkt = relaxations
+                else:
+                    bkt = needs_review
                 _add(bkt, 'governance/plan.json', f'compute_budget_{ck}_added', f'compute_budget.{ck}', '<absent>', str(cb_head[ck]), f'compute_budget.{ck} added ({cb_head[ck]})')
             elif cb_base[ck] != cb_head[ck]:
                 if ck == 'billing_mode':

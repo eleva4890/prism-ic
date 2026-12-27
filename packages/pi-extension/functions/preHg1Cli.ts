@@ -97,6 +97,31 @@ export async function readHeadFile(ctx: Context, rel: string, required: boolean)
   return res.stdout;
 }
 
+export async function readCommittedVerifySources(
+  ctx: Context,
+): Promise<{ sources: Record<string, string>; truncated_files: string[] }> {
+  // K-47: Read committed verify/ scripts (excluding binary/large fixtures) for read-only Oracle Audit
+  const ls = await ctx.shell('git ls-tree -r --name-only HEAD verify', { timeoutMs: 15_000 });
+  if (ls.exitCode !== 0) return { sources: {}, truncated_files: [] };
+  const paths = ls.stdout.split('\n').map(s => s.trim()).filter(p => p && !p.startsWith('verify/fixtures/'));
+  const sources: Record<string, string> = {};
+  const truncated_files: string[] = [];
+  let totalBytes = 0;
+  const MAX_TOTAL = 131_072;
+  for (const rel of paths.sort()) {
+    const content = await readHeadFile(ctx, rel, false);
+    if (content === null) continue;
+    const sz = Buffer.byteLength(content, 'utf8');
+    if (totalBytes + sz > MAX_TOTAL) {
+      truncated_files.push(rel);
+      continue;
+    }
+    sources[rel] = content;
+    totalBytes += sz;
+  }
+  return { sources, truncated_files };
+}
+
 export async function readCommittedChipContext(ctx: Context, intentPath: string | null): Promise<Record<string, JsonValue>> {
   const out: Record<string, JsonValue> = {};
   if (intentPath !== null) {

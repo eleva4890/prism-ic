@@ -13,6 +13,7 @@ import re
 from typing import Any
 
 from .canonical import canonical, commit_sha, digest, fields, hex_digest
+from .work_contract import validate_oracle_path
 
 AMENDMENT_SCHEMA = 'prism.oracle-amendment/v1'
 AMENDMENT_RECORD_SCHEMA = 'prism.oracle-amendment-record/v1'
@@ -93,6 +94,8 @@ def validate_amendment_plan_diff(base_plan: dict[str, Any], new_plan: dict[str, 
             raise ValueError(f'invalid atomic_gates.{wid} in plan diff')
         for gk in sorted(set(b_gate.keys()) | set(n_gate.keys())):
             if gk in ALLOWED_PLAN_AMENDMENT_GATE_KEYS:
+                if gk == 'oracle_cmd' and n_gate.get(gk) is not None:
+                    validate_oracle_path(n_gate[gk])
                 continue
             if b_gate.get(gk) != n_gate.get(gk):
                 raise ValueError(
@@ -106,6 +109,8 @@ def validate_amendment_plan_diff(base_plan: dict[str, Any], new_plan: dict[str, 
             raise ValueError('oracle amendment cannot add or remove integration_gate')
         for ik in sorted(set(bi.keys()) | set(ni.keys())):
             if ik in ALLOWED_PLAN_AMENDMENT_IG_KEYS:
+                if ik == 'oracle_cmd' and ni.get(ik) is not None:
+                    validate_oracle_path(ni[ik])
                 continue
             if bi.get(ik) != ni.get(ik):
                 raise ValueError(
@@ -254,9 +259,12 @@ def validate_oracle_amendment(
     if base_sha == new_sha:
         raise ValueError('oracle amendment new_oracle_tree_sha256 must differ from base_oracle_tree_sha256')
     changed = validate_amendment_paths(amendment['changed_files'])
-    # RA1-01: Any edit touching governance/plan.json MUST pass strict verification-only JSON diff!
+    # RA1-01 / RA2-01: Any edit touching governance/plan.json MUST pass strict verification-only JSON diff
+    # and bind new_plan_sha256 into the signed amendment record!
+    new_plan_sha: str | None = None
     if 'governance/plan.json' in changed:
         validate_amendment_plan_diff(base_plan or {}, new_plan or {})
+        new_plan_sha = digest(new_plan)
     # RA1-12: Union caller-reported affected_works with works mechanically derived from changed_files
     # (shared verify/ utilities conservatively invalidate ALL Works).
     derived_works = derive_affected_works_from_files(changed, dag_nodes=dag_nodes, plan=plan or base_plan)
@@ -283,6 +291,7 @@ def validate_oracle_amendment(
         'estimated_reverify_cpu_minutes': est_cpu,
         'direction': direction,
         'reason': reason,
+        **({'new_plan_sha256': new_plan_sha} if new_plan_sha is not None else {}),
         'amendment_sha256': digest(amendment),
     }
     canonical(out)

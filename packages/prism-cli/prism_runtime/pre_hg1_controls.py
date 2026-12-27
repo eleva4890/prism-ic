@@ -8,13 +8,16 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from hashlib import sha256
+import hmac
 import json
+import os
 from pathlib import Path
+import secrets
 from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple
 
-from prism_core.canonical import digest
+from prism_core.canonical import canonical, digest
 from prism_core.work_contract import (
     evaluate_integration_gate,
     evaluate_work_gate,
@@ -195,12 +198,27 @@ def _compute_work_control_cache_key(
         'write_scope': list(sub_task.get('write_scope') or []),
         'timeouts': plan.get('timeouts'),
     }
-    if 'governance/toolchain.json' in files:
-        relevant['governance/toolchain.json'] = sha256(files['governance/toolchain.json']).hexdigest()
+    # K-46: Hash ALL remaining governance/* files (connections.json, rf_wiring.json, floorplan.yaml,
+    # dag.yaml, connectivity.yaml, assumptions.yaml, toolchain.json, etc.) so changing ANY governance
+    # file invalidates affected Work caches while stripping YAML comment-only lines.
+    _handled_gov = {'governance/contract.json', 'governance/budget.yaml', 'governance/plan.json'}
+    for k, v in sorted(files.items()):
+        if not k.startswith(GOVERNANCE_PREFIX) or k in _handled_gov:
+            continue
+        if k.endswith(('.yaml', '.yml')):
+            norm_lines = [
+                ln.split('#', 1)[0].rstrip()
+                for ln in v.decode('utf-8', errors='replace').splitlines()
+            ]
+            cleaned = '\n'.join(ln for ln in norm_lines if ln.strip()).encode('utf-8')
+            relevant[k] = sha256(cleaned).hexdigest()
+        else:
+            relevant[k] = sha256(v).hexdigest()
     if 'governance/contract.json' in files:
         try:
             c_doc = parse_json(files['governance/contract.json'])
-            sem_gov['contract'] = {'pdk': c_doc.get('pdk'), 'must': c_doc.get('must')}
+            # RA2-05: Hash full parsed contract (top-level prose only stripped), not just pdk/must
+            sem_gov['contract'] = _strip_top_prose_keys(c_doc)
         except ValueError:
             relevant['governance/contract.json'] = sha256(files['governance/contract.json']).hexdigest()
     if 'governance/budget.yaml' in files:
@@ -236,6 +254,38 @@ def select_spot_check_work(work_ids: list[str], *, seed: str) -> str:
     return ordered[idx]
 
 
+def _resolve_cache_hmac_key() -> bytes:
+    """RA2-03: Keyed HMAC secret stored outside any chip repo (~/.prism/runtime-hmac.key, 0600)."""
+    env_key = os.environ.get('PRISM_CACHE_HMAC_KEY', '').strip()
+    if env_key:
+        return env_key.encode('utf-8')
+    key_path = Path.home() / '.prism' / 'runtime-hmac.key'
+    if key_path.is_file() and not key_path.is_symlink():
+        try:
+            raw = key_path.read_bytes().strip()
+            if len(raw) >= 32:
+                return raw
+        except OSError:
+            pass
+    try:
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        new_key = secrets.token_hex(32).encode('ascii')
+        tmp = key_path.with_suffix('.tmp')
+        tmp.write_bytes(new_key + b'\n')
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        tmp.replace(key_path)
+        return new_key
+    except OSError:
+        return f'prism-ephemeral-pid-{os.getpid()}'.encode('utf-8')
+
+
+def _compute_cache_hmac(body: dict[str, Any]) -> str:
+    return hmac.new(_resolve_cache_hmac_key(), b'prism-work-cache-v2:' + canonical(body), sha256).hexdigest()
+
+
 def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str) -> dict[str, Any] | None:
     if cache_dir is None:
         return None
@@ -246,9 +296,9 @@ def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str) -> dict[s
         doc = json.loads(p.read_text(encoding='utf-8'))
         if not isinstance(doc, dict) or doc.get('cache_key') != cache_key or doc.get('work') != wid:
             return None
-        entry_sha = doc.get('entry_sha256')
-        body = {k: v for k, v in doc.items() if k != 'entry_sha256'}
-        if entry_sha != digest(body):
+        entry_hmac = doc.get('entry_hmac_sha256')
+        body = {k: v for k, v in doc.items() if k != 'entry_hmac_sha256'}
+        if not isinstance(entry_hmac, str) or not hmac.compare_digest(entry_hmac, _compute_cache_hmac(body)):
             return None
         return doc
     except (OSError, ValueError):
@@ -263,7 +313,7 @@ def _write_work_cache(cache_dir: Path | None, wid: str, cache_key: str, entry: d
         p = cache_dir / f'{wid}-{cache_key[:24]}.json'
         tmp = cache_dir / f'.{wid}-{cache_key[:24]}.tmp'
         body = {'work': wid, 'cache_key': cache_key, **entry}
-        doc = {**body, 'entry_sha256': digest(body)}
+        doc = {**body, 'entry_hmac_sha256': _compute_cache_hmac(body)}
         tmp.write_text(json.dumps(doc, sort_keys=True), encoding='utf-8')
         tmp.replace(p)
     except OSError:
@@ -639,8 +689,12 @@ def probe_work_oracle_controls(
         return {'present': False, 'passed': False, 'results': {}, 'failures': [], 'negative_only_works': {}, 'cache_hits': []}
 
     run = _Controls(files, plan, budget, compiled_graph, commit, timeout, check_mode)
+    # RC1-06 (H-5): When cache is enabled across multiple Works, deterministically spot-check 1 Work without cache
+    # Seeded by content-addressed tree digest (independent of Git commit timestamps for full determinism).
+    spot_seed = digest({k: sha256(v).hexdigest() for k, v in sorted(files.items())})
+    spot_wid = select_spot_check_work(work_ids, seed=spot_seed) if (use_cache and len(work_ids) > 1) else ''
     for wid in work_ids:
-        _load_fixtures(run, wid, cache_dir=cache_dir, use_cache=use_cache)
+        _load_fixtures(run, wid, cache_dir=cache_dir, use_cache=(use_cache and wid != spot_wid))
     jobs: list[_Job] = []
     for wid in work_ids:
         if wid not in run.failures and wid not in run.cache_hits:
@@ -732,6 +786,7 @@ def probe_work_oracle_controls(
         'negative_only_works': run.negative_only,
         'cache_hits': sorted(run.cache_hits),
         'cache_keys': run.cache_keys,
+        **({'spot_checked_work': spot_wid} if spot_wid else {}),
         'execution_stats': {
             'total_jobs': total_jobs,
             'unique_oracle_runs': unique_runs,

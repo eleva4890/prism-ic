@@ -380,12 +380,78 @@ class Round1FreshReceiptAndHg2CoreTests(unittest.TestCase):
             cdir = Path(td)
             _write_work_cache(cdir, 'W_a', k1, {'control_passed': True})
             self.assertIsNotNone(_read_work_cache(cdir, 'W_a', k1))
-            # Tamper cache entry without updating entry_sha256 -> rejected
+            # RA2-03: Tamper cache entry AND try to forge plain SHA-256 without HMAC key -> rejected
             p = cdir / f'W_a-{k1[:24]}.json'
             doc = json.loads(p.read_text(encoding='utf-8'))
             doc['control_passed'] = False
+            doc['entry_hmac_sha256'] = digest({k: v for k, v in doc.items() if k != 'entry_hmac_sha256'})
             p.write_text(json.dumps(doc), encoding='utf-8')
             self.assertIsNone(_read_work_cache(cdir, 'W_a', k1))
+
+    def test_k46_governance_extra_files_invalidate_cache_and_yaml_comments_do_not(self) -> None:
+        plan = _sample_plan()
+        cg = {'works': {'W_a': {'bind_upstream_works': []}}}
+        base = {
+            'governance/connections.json': b'{"coil_l_nh": 10}\n',
+            'governance/floorplan.yaml': b'die_um: 500\n# comment 1\n',
+        }
+        k_base = _compute_work_control_cache_key('W_a', base, plan, cg, check_mode='full')
+        # Comment-only change in floorplan.yaml keeps cache key identical
+        k_comment = _compute_work_control_cache_key(
+            'W_a',
+            {**base, 'governance/floorplan.yaml': b'die_um: 500\n# edited prose comment\n'},
+            plan, cg, check_mode='full',
+        )
+        self.assertEqual(k_base, k_comment)
+        # Real change in connections.json or floorplan.yaml MUST invalidate cache key
+        k_conn = _compute_work_control_cache_key(
+            'W_a',
+            {**base, 'governance/connections.json': b'{"coil_l_nh": 12}\n'},
+            plan, cg, check_mode='full',
+        )
+        self.assertNotEqual(k_base, k_conn)
+        k_fp = _compute_work_control_cache_key(
+            'W_a',
+            {**base, 'governance/floorplan.yaml': b'die_um: 600\n'},
+            plan, cg, check_mode='full',
+        )
+        self.assertNotEqual(k_base, k_fp)
+
+    def test_rb2_01_02_03_and_ra2_04_round2_fixes(self) -> None:
+        # RB2-01: Adding pre_hg1_max_cpu_minutes above implicit default (max(15, 60//10)=15) is relaxation
+        p1 = _sample_plan()
+        p2 = json.loads(json.dumps(p1))
+        p2['compute_budget']['pre_hg1_max_cpu_minutes'] = 50
+        d = compute_pre_hg1_condition_diff(
+            {'governance/plan.json': canonical(p1)},
+            {'governance/plan.json': canonical(p2)},
+        )
+        self.assertTrue(d['relaxation_detected'])
+
+        # RA2-04: Deleting oracle_amendments.json after signer provisioning MUST fail closed
+        dag = _sample_dag()
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td) / 'personal'
+            fp = amendment_signer_fingerprint(folder)
+            (folder / 'oracle_amendments.json').unlink()
+            with self.assertRaisesRegex(ValueError, 'ledger missing'):
+                load_verified_amendments(folder, expected_signer_fingerprint=fp)
+            # K-51: AI worker sandbox cannot approve oracle amendments
+            import os
+            from unittest.mock import patch
+            with patch.dict(os.environ, {'PRISM_WORKER_SANDBOX': '1'}):
+                with self.assertRaisesRegex(ValueError, 'AI worker sandbox'):
+                    approve_oracle_amendment(
+                        folder,
+                        {
+                            'schema': AMENDMENT_SCHEMA, 'amendment_id': 'A1', 'epoch': 1,
+                            'frozen_commit': 'a' * 40, 'base_oracle_tree_sha256': '1' * 64,
+                            'new_oracle_tree_sha256': '2' * 64, 'changed_files': ['verify/run_a.py'],
+                            'affected_works': ['W_a'], 'estimated_reverify_cpu_minutes': 5,
+                            'direction': 'bugfix', 'reason': 'fix',
+                        },
+                        dag_nodes=dag,
+                    )
 
     def test_rc1_12_17_headless_clears_stale_report_and_in_progress_exit_4(self) -> None:
         with tempfile.TemporaryDirectory() as td:

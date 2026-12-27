@@ -476,6 +476,7 @@ def run_ralplan_evidence_pass(
     check_mode: str = 'full',
     cache_dir: Path | None = None,
     use_cache: bool = False,
+    pre_hg1_budget_ledger: Path | None = None,
 ) -> dict[str, Any]:
     """Run deterministic Feasibility Study + Walking Skeleton + Write-Scope Tamper Probe for one ralplan iteration."""
     if check_mode not in ('full', 'fast'):
@@ -603,6 +604,38 @@ def run_ralplan_evidence_pass(
         skeleton_status='Running',
     )
 
+    work_ids = [n.id for n in nodes if n.kind == 'Work']
+    # K-50: Pre-check cumulative Pre-HG1 CPU budget BEFORE running expensive L1/Work controls!
+    prior_pre_hg1_ms = 0
+    if pre_hg1_budget_ledger is not None:
+        require_external(root_path, pre_hg1_budget_ledger)
+        if pre_hg1_budget_ledger.is_file() and not pre_hg1_budget_ledger.is_symlink():
+            try:
+                prev_bud = parse_json(pre_hg1_budget_ledger.read_bytes())
+                if isinstance(prev_bud, dict) and type(prev_bud.get('spent_cpu_ms')) is int and prev_bud['spent_cpu_ms'] >= 0:
+                    prior_pre_hg1_ms = int(prev_bud['spent_cpu_ms'])
+            except (OSError, ValueError):
+                prior_pre_hg1_ms = 0
+        cb_pre = plan.get('compute_budget') if isinstance(plan.get('compute_budget'), dict) else {}
+        if cb_pre and prior_pre_hg1_ms > 0:
+            pre_check_bud = evaluate_pre_hg1_budget(cb_pre, spent_pre_hg1_cpu_ms=prior_pre_hg1_ms)
+            if pre_check_bud.get('budget_reached'):
+                return ctx.halt(
+                    'Pre-HG1 CPU Budget Check',
+                    f'Pre-HG1 CPU cap already reached ({pre_check_bud["spent_cpu_minutes"]}/{pre_check_bud["pre_hg1_max_cpu_minutes"]} min)',
+                    [{
+                        'code': 'PRE_HG1_BUDGET_REACHED',
+                        'target': 'compute_budget.pre_hg1_max_cpu_minutes',
+                        'node': 'budget',
+                        'actual': f'{pre_check_bud["spent_cpu_minutes"]} min (unverified: {", ".join(work_ids)})'[:180],
+                        'threshold': f'<= {pre_check_bud["pre_hg1_max_cpu_minutes"]} min',
+                        'next_action': 'Pre-HG1 CPU 予算上限に到達したため検査開始前に停止しました。計画を見直すか上限を確認してください',
+                        'owner': 'human',
+                    }],
+                    'pre_hg1_budget_reached',
+                    f'Pre-HG1 CPU cap already reached ({pre_check_bud["spent_cpu_minutes"]}/{pre_check_bud["pre_hg1_max_cpu_minutes"]} min); unverified works: {work_ids}',
+                )
+
     eff_timeout = _resolve_oracle_timeout(files, timeout)
     l1_res = run_l1_oracle(root_path, commit, oracle_cmd=l1_cmd, timeout=eff_timeout)
     l1_blockers = list(l1_res['measurement']['blockers'])
@@ -611,7 +644,6 @@ def run_ralplan_evidence_pass(
         l1_blockers.append(f'l1_controls_failed:{l1_ctrl["detail"]}')
     l1_ok = len(l1_blockers) == 0
 
-    work_ids = [n.id for n in nodes if n.kind == 'Work']
     controls = probe_work_oracle_controls(
         files, plan, budget, compiled_graph, commit, work_ids,
         max_workers=max_workers, timeout=eff_timeout, check_mode=check_mode, cache_dir=cache_dir, use_cache=use_cache,
@@ -688,10 +720,28 @@ def run_ralplan_evidence_pass(
     contract_doc = parse_json(files[CONTRACT_PATH]) if CONTRACT_PATH in files else None
     budget_text = files[BUDGET_PATH].decode('utf-8', errors='replace') if BUDGET_PATH in files else ''
     plan_lint = lint_unreferenced_numeric_prose(plan=plan, budget_text=budget_text, contract=contract_doc)
-    # RC1-03 (H-1): Evaluate Pre-HG1 CPU budget ceiling independently of post-HG1 exploration budget
-    elapsed_ms = max(1, int((monotonic() - _pass_start_mono) * 1000))
-    cb_policy = plan.get('compute_budget') if isinstance(plan.get('compute_budget'), dict) else {}
-    pre_hg1_budget = evaluate_pre_hg1_budget(cb_policy, spent_pre_hg1_cpu_ms=elapsed_ms) if cb_policy else None
+    # RC1-03 / RB2-05 / RB2-07 (H-1): Accumulate Pre-HG1 CPU budget across passes in an external ledger
+    # when provided; omit wall-clock ms from payload when unconfigured so ralplan-evidence stays deterministic.
+    pre_hg1_budget: dict[str, Any] | None = None
+    if pre_hg1_budget_ledger is not None:
+        require_external(root_path, pre_hg1_budget_ledger)
+        elapsed_ms = max(1, int((monotonic() - _pass_start_mono) * 1000))
+        prior_ms = 0
+        if pre_hg1_budget_ledger.is_file() and not pre_hg1_budget_ledger.is_symlink():
+            try:
+                prev_bud = parse_json(pre_hg1_budget_ledger.read_bytes())
+                if isinstance(prev_bud, dict) and type(prev_bud.get('spent_cpu_ms')) is int and prev_bud['spent_cpu_ms'] >= 0:
+                    prior_ms = int(prev_bud['spent_cpu_ms'])
+            except (OSError, ValueError):
+                prior_ms = 0
+        total_ms = prior_ms + elapsed_ms
+        pre_hg1_budget_ledger.parent.mkdir(parents=True, exist_ok=True)
+        tmp_bud = pre_hg1_budget_ledger.with_suffix('.tmp')
+        tmp_bud.write_bytes(canonical({'schema': 'prism.pre-hg1-cpu-ledger/v1', 'spent_cpu_ms': total_ms}) + b'\n')
+        tmp_bud.replace(pre_hg1_budget_ledger)
+        cb_policy = plan.get('compute_budget') if isinstance(plan.get('compute_budget'), dict) else {}
+        if cb_policy:
+            pre_hg1_budget = evaluate_pre_hg1_budget(cb_policy, spent_pre_hg1_cpu_ms=total_ms)
     budget_ok = not bool(pre_hg1_budget and pre_hg1_budget.get('budget_reached'))
 
     status = 'EVIDENCE_READY' if feas['evaluation']['reserve_ok'] and skeleton_ok and budget_ok else 'MECHANICAL_BLOCKED'

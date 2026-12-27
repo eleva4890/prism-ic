@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
 import { canonical, record } from './analysis.ts';
-import { fetchPrismSchema, runRalplanCheck } from './preHg1Cli.ts';
+import { fetchPrismSchema, readCommittedVerifySources, runRalplanCheck } from './preHg1Cli.ts';
 import {
   type IterationView,
   ROLE_TIMEOUT_MS,
@@ -390,7 +390,13 @@ function reviseAfterChallenge(run: PreHg1Run, round: Round, blueprint: Fields, {
 }
 
 /** Stage 4: Cross-vendor Reviewer independent Critic audit (E-02 explicit start & end; E-04 node='ralplan' NEVER 'hg2'). */
-async function runCritic(run: PreHg1Run, round: Round, blueprint: Fields, challenge: Fields): Promise<Reviewed> {
+async function runCritic(
+  run: PreHg1Run,
+  round: Round,
+  blueprint: Fields,
+  challenge: Fields,
+  oracleAudit?: Fields,
+): Promise<Reviewed> {
   const { iteration, view } = round;
   const { name, alias, vendor } = run.reviewer;
   run.ctx.phase(`Pre-HG1 · iter ${iteration}/${run.maxIterations} · 4/4 Cross-vendor critic`);
@@ -409,12 +415,11 @@ async function runCritic(run: PreHg1Run, round: Round, blueprint: Fields, challe
     task:
       'Independently audit the planner_blueprint, deterministic evidence, governance files, and challenger_review. ' +
       'HG1 is kickoff authorization (4 questions: unambiguous spec, oracle discriminates good/bad, realistic budget, bounded loss). ' +
-      'Use p0_loopholes ONLY for kickoff blockers (ambiguous spec, unguarded reward-hacking, impossible budget, or wasted exploration). ' +
-      'Record post-layout / statistical / full-corner items that must close before tapeout in hg2_closure_items (each bound to node + check) without blocking HG1 kickoff. ' +
+      'Use p0_loopholes and return REJECT ONLY for kickoff blockers (ambiguous spec, unguarded reward-hacking, impossible budget, or wasted exploration). ' +
+      'Defer post-layout / statistical / full-corner / follow-up items to hg2_closure_items (each bound to node + check + rationale) WITHOUT rejecting HG1 kickoff. ' +
       `Set "model" strictly to the exact literal string ${JSON.stringify(expectedModel)} ` +
       '(never copy challenger_review.model or prism-architect/prism-builder models) and echo the exact snapshot_sha256. ' +
-      'Return REJECT if any P0 loophole, reward-hacking gap, or missing macro guard exists. ' +
-      'Set requires_repo_edit=true ONLY if fixing the defect requires modifying committed governance/* or verify/* files; ' +
+      'Set requires_repo_edit=true ONLY if fixing a kickoff P0 defect requires modifying committed governance/* or verify/* files; ' +
       'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
     data: {
       iteration,
@@ -427,6 +432,7 @@ async function runCritic(run: PreHg1Run, round: Round, blueprint: Fields, challe
       blueprint,
       evidence: run.evidence,
       challenge,
+      ...(oracleAudit ? { oracle_audit_review: oracleAudit } : {}),
       ...(run.lastConditionDiff ? { condition_diff: run.lastConditionDiff } : {}),
     },
     // Host-authoritative model attribution: prismGuardHooks locks dispatch to HEAD:prism.json prism-reviewer,
@@ -585,14 +591,21 @@ async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
 
   const stopped = await recheckBeforeConsensus(run, round.iteration);
   if (stopped) return stopped;
-  // RC1-09 (A-2): Optional cross-vendor Oracle Audit bound to committed verify/ tree SHA-256
+  // RC1-09 / K-47 (A-2): Optional cross-vendor Oracle Audit bound to committed verify/ tree SHA-256 + real sources
   let oracleAudit: Fields | undefined;
   if (run.opts.auditOracles) {
     const ws = record(run.evidence.walking_skeleton_evidence) ? run.evidence.walking_skeleton_evidence : null;
     const oSha = ws && typeof ws.oracle_tree_sha256 === 'string' ? ws.oracle_tree_sha256 : '';
-    if (oSha) oracleAudit = await runOracleAudit(run, round.iteration, oSha, {});
+    const { sources, truncated_files } = await readCommittedVerifySources(run.ctx);
+    if (!oSha || Object.keys(sources).length === 0 || truncated_files.length > 0) {
+      throw new Error(
+        `Oracle Audit blocked (fail-closed): missing oracle_tree_sha256 or empty/truncated verify/ sources ` +
+        `(files=${Object.keys(sources).length}, truncated=${truncated_files.length})`,
+      );
+    }
+    oracleAudit = await runOracleAudit(run, round.iteration, oSha, sources);
   }
-  const audited = await runCritic(run, round, blueprint, challenged.payload);
+  const audited = await runCritic(run, round, blueprint, challenged.payload, oracleAudit);
   if (oracleAudit && round.completed.length > 0) {
     const lastRec = round.completed[round.completed.length - 1];
     if (record(lastRec)) lastRec.oracle_audit_review = oracleAudit;

@@ -204,6 +204,8 @@ def _hg2_decision(args: Any) -> Any:
         'trial_ledger': args.trial_ledger,
         'fresh_receipt_path': args.fresh_receipt,
         'write_fresh_receipt_path': args.write_fresh_receipt,
+        'expected_signer_fingerprint': args.expected_signer_fingerprint,
+        'amendments_folder': args.amendments_folder,
     }
     if args.inspect:
         return hg2_chip.inspect_hg2(
@@ -402,12 +404,17 @@ def _oracle_amend(args: Any) -> int:
             dag_nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
         if PLAN_PATH in files:
             frozen_plan = parse_json(files[PLAN_PATH])
+    new_plan_doc = None
+    if args.new_plan is not None:
+        require_external(root_path, args.new_plan)
+        new_plan_doc = load_json(args.new_plan)
     rec = approve_oracle_amendment(
         args.folder,
         proposal,
         dag_nodes=dag_nodes,
         plan=frozen_plan,
         base_plan=frozen_plan,
+        new_plan=new_plan_doc,
         expected_signer_fingerprint=args.expected_signer_fingerprint,
     )
     out_app: dict[str, Any] = {
@@ -662,6 +669,8 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_dec.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path for Layer-0 rebuild/fresh verification')
     h2_dec.add_argument('--fresh-receipt', type=Path, help='external Gate-signed short-TTL fresh verification receipt JSON (C-2)')
     h2_dec.add_argument('--write-fresh-receipt', type=Path, help='write Gate-signed short-TTL fresh verification receipt to external path after fresh run (C-2)')
+    h2_dec.add_argument('--expected-signer-fingerprint', help='pinned SHA-256 fingerprint of Gate fresh-receipt signer key (required with --fresh-receipt)')
+    h2_dec.add_argument('--amendments-folder', type=Path, help='optional external folder with owner-signed oracle_amendments.json ledger')
     h2_dec.add_argument('--confirm-subject', help='expected HG2 subject_sha256 (required with --decision)')
     h2_dec.add_argument('--accept-waiver', action='append', help='waiver ID explicitly accepted by human (repeatable)')
     h2_dec.add_argument('--override-reviewer-block', action='store_true', help='override Layer-1 Reviewer P0 block when Layer-0 passed')
@@ -692,6 +701,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     o_amend.add_argument('--folder', type=Path, required=True, help='external owner ledger folder outside chip repository')
     o_amend.add_argument('--root', type=Path, default=Path.cwd(), help='chip repository root')
     o_amend.add_argument('--amendment', type=Path, help='JSON file with oracle amendment proposal (required for approve)')
+    o_amend.add_argument('--new-plan', type=Path, help='external JSON file with proposed governance/plan.json (required if amendment touches governance/plan.json)')
     o_amend.add_argument('--frozen-commit', help='filter list by frozen commit SHA')
     o_amend.add_argument('--epoch', type=int, help='filter list by Epoch')
     o_amend.add_argument('--expected-signer-fingerprint', help='optional pinned SHA-256 fingerprint of amendment signer key')

@@ -1,5 +1,6 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
 import { canonical, record } from './analysis.ts';
@@ -72,8 +73,38 @@ export function bindingsEqual(a: ResumeBinding, b: ResumeBinding): boolean {
 
 const VALID_SECTION_IDS = new Set<string>(PLANNER_SECTIONS.map(s => s.id));
 
+function resolveCheckpointHmacKey(): Buffer {
+  // RA2-03: Keyed HMAC secret outside chip repo (~/.prism/runtime-hmac.key, 0600)
+  const envKey = (process.env.PRISM_CHECKPOINT_KEY ?? '').trim();
+  if (envKey) return Buffer.from(envKey, 'utf8');
+  const keyDir = join(homedir(), '.prism');
+  const keyPath = join(keyDir, 'runtime-hmac.key');
+  try {
+    if (existsSync(keyPath)) {
+      const raw = readFileSync(keyPath, 'utf8').trim();
+      if (raw.length >= 32) return Buffer.from(raw, 'utf8');
+    }
+    mkdirSync(keyDir, { recursive: true });
+    const fresh = randomBytes(32).toString('hex');
+    const tmp = `${keyPath}.tmp.${process.pid}`;
+    writeFileSync(tmp, fresh + '\n', { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmp, keyPath);
+    return Buffer.from(fresh, 'utf8');
+  } catch {
+    return Buffer.from(`prism-ephemeral-cp-${process.pid}`, 'utf8');
+  }
+}
+
 function computeCheckpointIntegrity(body: Record<string, JsonValue>): string {
-  return createHash('sha256').update('prism-pre-hg1-checkpoint-v1:').update(canonical(body)).digest('hex');
+  return createHmac('sha256', resolveCheckpointHmacKey())
+    .update('prism-pre-hg1-checkpoint-v1:')
+    .update(canonical(body))
+    .digest('hex');
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length === 0) return false;
+  return timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
 }
 
 export function loadValidCheckpoint(resumeDir: string | null, expected: ResumeBinding): PreHg1Checkpoint | null {
@@ -84,13 +115,13 @@ export function loadValidCheckpoint(resumeDir: string | null, expected: ResumeBi
   try {
     const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
     if (!record(parsed) || parsed.schema !== PRE_HG1_CHECKPOINT_SCHEMA || !record(parsed.binding)) return null;
-    // RA1-07: Verify integrity digest over stored checkpoint payload
-    const storedIntegrity = typeof parsed.integrity_sha256 === 'string' ? parsed.integrity_sha256 : '';
+    // RA1-07 / RA2-03: Verify keyed HMAC-SHA256 over stored checkpoint payload
+    const storedIntegrity = typeof parsed.integrity_hmac_sha256 === 'string' ? parsed.integrity_hmac_sha256 : '';
     const bodyWithoutIntegrity: Record<string, JsonValue> = {};
     for (const [k, v] of Object.entries(parsed)) {
-      if (k !== 'integrity_sha256') bodyWithoutIntegrity[k] = v;
+      if (k !== 'integrity_hmac_sha256') bodyWithoutIntegrity[k] = v;
     }
-    if (!storedIntegrity || storedIntegrity !== computeCheckpointIntegrity(bodyWithoutIntegrity)) return null;
+    if (!storedIntegrity || !timingSafeHexEqual(storedIntegrity, computeCheckpointIntegrity(bodyWithoutIntegrity))) return null;
 
     const b = parsed.binding;
     const stored: ResumeBinding = {
@@ -102,11 +133,11 @@ export function loadValidCheckpoint(resumeDir: string | null, expected: ResumeBi
       toolchain_sha256: String(b.toolchain_sha256 ?? ''),
     };
     if (!bindingsEqual(stored, expected)) return null;
-    // RC1-13: Validate completed_sections strictly against known PLANNER_SECTIONS
+    // RC1-13 / RA2-03: Validate completed_sections strictly against known PLANNER_SECTIONS with zero duplicates
     let completedSections: string[] | undefined;
     if (Array.isArray(parsed.completed_sections)) {
       const valid = parsed.completed_sections.filter((s): s is string => typeof s === 'string' && VALID_SECTION_IDS.has(s));
-      if (valid.length !== parsed.completed_sections.length) return null;
+      if (valid.length !== parsed.completed_sections.length || new Set(valid).size !== valid.length) return null;
       completedSections = valid;
     }
     return {
@@ -154,7 +185,7 @@ export function saveCheckpoint(
     };
     const merged: Record<string, JsonValue> = {
       ...body,
-      integrity_sha256: computeCheckpointIntegrity(body),
+      integrity_hmac_sha256: computeCheckpointIntegrity(body),
     };
     const dst = join(resumeDir, 'checkpoint.json');
     const tmp = `${dst}.tmp.${process.pid}`;
@@ -190,4 +221,33 @@ export function mergePartialBlueprint(
   sectionData: Record<string, JsonValue>,
 ): Record<string, JsonValue> {
   return { ...existing, ...sectionData };
+}
+
+/** K-49: Read PRISM_RALPLAN_ARGS_FILE when workflow args are omitted in headless Pi 1.10.0 runs. */
+export function resolveHeadlessArgs(args: Record<string, JsonValue>): Record<string, JsonValue> {
+  if (Object.keys(args).length > 0) return args;
+  const argsFile = (process.env.PRISM_RALPLAN_ARGS_FILE ?? '').trim();
+  if (!argsFile || !existsSync(argsFile)) return args;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(argsFile, 'utf8'));
+    if (record(parsed)) return parsed;
+  } catch {
+    // fall back to original args
+  }
+  return args;
+}
+
+/** K-49: Persist terminal report.json into PRISM_RALPLAN_OUT_DIR when invoked via `prism ralplan run`. */
+export function persistHeadlessReport(result: { report: Record<string, JsonValue> }): void {
+  const outDir = (process.env.PRISM_RALPLAN_OUT_DIR ?? '').trim();
+  if (!outDir) return;
+  try {
+    mkdirSync(outDir, { recursive: true });
+    const dst = join(outDir, 'report.json');
+    const tmp = `${dst}.tmp.${process.pid}`;
+    writeFileSync(tmp, canonical(result.report) + '\n', { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmp, dst);
+  } catch {
+    // non-fatal
+  }
 }

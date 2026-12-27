@@ -5,6 +5,7 @@
   "planner_blueprint",
   "challenger_review",
   "critic_review",
+  "oracle_audit_review",
   "pre_hg1_repo_patch",
   "work_design_patch",
   "work_audit",
@@ -15,7 +16,7 @@
  ],
  "registry_version": "prism.schema-registry/v1",
  "schema": "prism.w1-l2-schemas-golden/v1",
- "schema_count": 11,
+ "schema_count": 12,
  "schemas": {
   "challenger_review": {
    "bound": {
@@ -70,14 +71,51 @@
   },
   "critic_review": {
    "bound": {
-    "properties": ["macro_guards_verified", "model", "p0_loopholes", "p1_findings", "rationale", "requires_repo_edit", "snapshot_sha256", "verdict"],
+    "properties": ["hg2_closure_items", "macro_guards_verified", "model", "p0_loopholes", "p1_findings", "rationale", "requires_repo_edit", "snapshot_sha256", "verdict"],
     "required": ["model", "snapshot_sha256", "verdict", "requires_repo_edit", "p0_loopholes", "p1_findings", "macro_guards_verified", "rationale"],
-    "sha256": "b85ad9019f77b2722d5938b0be7f2dab73ea7ff63670c37cf3885a7f5c95f4fe"
+    "sha256": "276b54c5214f7ad6e16c78efdba76e2295d86d343f630b560a220c7189655cea"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,
     "properties": {
+     "hg2_closure_items": {
+      "items": {
+       "additionalProperties": false,
+       "properties": {
+        "check": {
+         "maxLength": 64,
+         "minLength": 1,
+         "type": "string"
+        },
+        "id": {
+         "maxLength": 48,
+         "minLength": 1,
+         "type": "string"
+        },
+        "node": {
+         "maxLength": 64,
+         "minLength": 1,
+         "type": "string"
+        },
+        "rationale": {
+         "maxLength": 240,
+         "minLength": 1,
+         "type": "string"
+        },
+        "summary": {
+         "maxLength": 240,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": ["id", "node", "check", "summary", "rationale"],
+       "type": "object"
+      },
+      "maxItems": 32,
+      "minItems": 0,
+      "type": "array"
+     },
      "macro_guards_verified": {
       "type": "boolean"
      },
@@ -161,7 +199,7 @@
     "title": "PRISM Stage-2 Cross-Vendor CriticReview",
     "type": "object"
    },
-   "sha256": "746fde24824705869e256805e89710db9d3440e692b829724b946df08d1ea684"
+   "sha256": "64120e5122c748471b0dca9c7fb78106168898a91afbcb6ffedae9c24b372942"
   },
   "edv_ballot": {
    "bound": {
@@ -1501,6 +1539,87 @@
     "type": "object"
    },
    "sha256": "1f90484e70d86613b14baf2000d2e4c7c200dd72b9d991fda4e57623dfb249ac"
+  },
+  "oracle_audit_review": {
+   "bound": {
+    "properties": ["adversarial_checks_summary", "findings", "model", "rationale", "snapshot_sha256", "verdict", "verify_tree_sha256"],
+    "required": ["model", "snapshot_sha256", "verify_tree_sha256", "verdict", "findings", "adversarial_checks_summary", "rationale"],
+    "sha256": "61f5a2c12e5cdefc0a995589b936c49748b0f1cc0e5551b55ad599952a50ebf6"
+   },
+   "json": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+     "adversarial_checks_summary": {
+      "maxLength": 300,
+      "minLength": 1,
+      "type": "string"
+     },
+     "findings": {
+      "items": {
+       "additionalProperties": false,
+       "properties": {
+        "id": {
+         "maxLength": 48,
+         "minLength": 1,
+         "type": "string"
+        },
+        "loophole": {
+         "maxLength": 240,
+         "minLength": 1,
+         "type": "string"
+        },
+        "required_bad_fixture": {
+         "maxLength": 240,
+         "minLength": 1,
+         "type": "string"
+        },
+        "severity": {
+         "enum": ["P0", "P1", "P2"],
+         "type": "string"
+        },
+        "target_file": {
+         "maxLength": 220,
+         "minLength": 1,
+         "pattern": "^verify/[A-Za-z0-9_./-]+$",
+         "type": "string"
+        }
+       },
+       "required": ["id", "severity", "target_file", "loophole", "required_bad_fixture"],
+       "type": "object"
+      },
+      "maxItems": 24,
+      "minItems": 0,
+      "type": "array"
+     },
+     "model": {
+      "maxLength": 120,
+      "minLength": 1,
+      "type": "string"
+     },
+     "rationale": {
+      "maxLength": 300,
+      "minLength": 1,
+      "type": "string"
+     },
+     "snapshot_sha256": {
+      "pattern": "^[a-f0-9]{64}$",
+      "type": "string"
+     },
+     "verdict": {
+      "enum": ["PASS", "FINDINGS"],
+      "type": "string"
+     },
+     "verify_tree_sha256": {
+      "pattern": "^[a-f0-9]{64}$",
+      "type": "string"
+     }
+    },
+    "required": ["model", "snapshot_sha256", "verify_tree_sha256", "verdict", "findings", "adversarial_checks_summary", "rationale"],
+    "title": "PRISM Stage-2 Cross-Vendor OracleAuditReview (A-2)",
+    "type": "object"
+   },
+   "sha256": "b187d5f76434a5bb4b8f9722105c8d8d4c08e4f4a1a6aba9c664dddf82946c09"
   },
   "planner_blueprint": {
    "bound": {

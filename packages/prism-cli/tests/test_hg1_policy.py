@@ -74,8 +74,8 @@ class HG1PolicyTests(unittest.TestCase):
             ci-verify hg1-intake hg1-decision hg1-trustful undine-work tt-stage tt-origin tt-inspect tt-rebuild
             tt-repo-check tt-rename-check tt-chip-import tt-chip-stage tt-chip-verify
             budget-audit eco prepare try-design select-winner
-            work-pr review distill epoch-init oracle-l1 oracle-work oracle-dag hg2-layer0 hg2-decision hg2-dossier
-            interview interview-check ralplan-evidence ralplan-check hg1-dossier compile-graph pre-hg1-diff spice-check schema toolchain""".split())
+            work-pr review distill epoch-init oracle-l1 oracle-work oracle-dag oracle-amend hg2-layer0 hg2-decision hg2-dossier
+            interview interview-check ralplan ralplan-evidence ralplan-check hg1-dossier compile-graph pre-hg1-diff spice-check schema toolchain""".split())
 
     def test_aliases_and_dynamic_outputs_are_counted(self):
         for line in ('from .personal import append as save; save()', 'from .personal import append; append()',

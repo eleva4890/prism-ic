@@ -160,7 +160,7 @@ test('the facade keeps the registered workflow contract', () => {
   const { description, input, output } = prismPreHg1Ralplan;
   assert.equal(
     createHash('sha256').update(JSON.stringify({ description, input, output })).digest('hex'),
-    '78b7c21f3ace5329b73260e0b136b6196755c68d25d8d623a8e7269922c11a7b',
+    '3b16ba434a514a85a3c25cce891fc82981cb63121bcaae7d8a4b6c948029d1a8',
     'description, input and output must match the workflow contract',
   );
 });
@@ -412,9 +412,11 @@ test('E-3 (K-28, K-37) + RA1-07/08/RC1-13/14: checkpoint resume requires non-emp
     writeFileSync(cpPath, JSON.stringify(tampered), 'utf8');
     assert.equal(loadValidCheckpoint(resumeDir, binding), null, 'tampered checkpoint must fail integrity check');
 
-    // RC1-13: Unknown section ID in completed_sections MUST be rejected
+    // RC1-13 / RA2-03: Unknown or duplicate section ID in completed_sections MUST be rejected
     saveCheckpoint(resumeDir, binding, { completed_sections: ['section_99_bogus'] });
     assert.equal(loadValidCheckpoint(resumeDir, binding), null, 'unknown section ID must be rejected');
+    saveCheckpoint(resumeDir, binding, { completed_sections: ['section_1_architecture', 'section_1_architecture'] });
+    assert.equal(loadValidCheckpoint(resumeDir, binding), null, 'duplicate section ID must be rejected');
 
     // RC1-14: Path traversal in resume_dir / cache_dir / approved_relaxations_path MUST throw
     await assert.rejects(() => host().run({ resume_dir: '../escape' }), /parent-directory traversal/);

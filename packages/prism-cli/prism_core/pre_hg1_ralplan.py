@@ -280,15 +280,20 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
     if 'requires_repo_edit' in cr and type(cr['requires_repo_edit']) is not bool:
         raise ValueError('critic.requires_repo_edit must be bool')
     if 'hg2_closure_items' in cr:
-        # RB1-02 / H-4: Validate structured HG2 closure items deferred from HG1 Critic review
+        # RB1-02 / RB2-03 / H-4: Validate structured HG2 closure items matching schemas.py (rationale optional/allowed)
         if not isinstance(cr['hg2_closure_items'], list):
             raise ValueError('critic.hg2_closure_items must be a list')
         for c_item in cr['hg2_closure_items']:
-            fields(c_item, {'id', 'node', 'check', 'summary'}, 'hg2_closure_item')
+            c_allowed = {'id', 'node', 'check', 'summary'}
+            if isinstance(c_item, dict) and 'rationale' in c_item:
+                c_allowed.add('rationale')
+            fields(c_item, c_allowed, 'hg2_closure_item')
             _clean_line(c_item['id'], 'hg2_closure_item.id', 48)
             _clean_line(c_item['node'], 'hg2_closure_item.node', 64)
             _clean_line(c_item['check'], 'hg2_closure_item.check', 80)
             _clean_line(c_item['summary'], 'hg2_closure_item.summary', 240)
+            if 'rationale' in c_item:
+                _clean_line(c_item['rationale'], 'hg2_closure_item.rationale', 240)
     _clean_line(cr['model'], 'critic.model', 120)
     if hex_digest(cr['snapshot_sha256'], 'critic.snapshot_sha256') != snap:
         raise ValueError(f'iterations[{idx}].critic_review snapshot_sha256 mismatch')
@@ -332,17 +337,23 @@ def _validate_iteration(it: dict[str, Any], idx: int, policy: dict[str, Any]) ->
         oa = it['oracle_audit_review']
         if not isinstance(oa, dict):
             raise ValueError(f'iterations[{idx}].oracle_audit_review must be an object')
-        # RB1-08: Validate full oracle_audit_review structure when present
+        # RB1-08 / RB2-02 / RC2-02: Validate full oracle_audit_review matching schemas.py (PASS | FINDINGS)
         oa_allowed = {'model', 'verify_tree_sha256', 'verdict', 'findings', 'rationale'}
-        if 'snapshot_sha256' in oa:
-            oa_allowed.add('snapshot_sha256')
+        for opt_oa in ('snapshot_sha256', 'adversarial_checks_summary'):
+            if opt_oa in oa:
+                oa_allowed.add(opt_oa)
         fields(oa, oa_allowed, f'iterations[{idx}].oracle_audit_review')
         _clean_line(oa['model'], f'iterations[{idx}].oracle_audit_review.model', 120)
         hex_digest(oa['verify_tree_sha256'], f'iterations[{idx}].oracle_audit_review.verify_tree_sha256')
-        if oa['verdict'] not in ('PASS', 'FAIL'):
-            raise ValueError(f'iterations[{idx}].oracle_audit_review.verdict must be PASS or FAIL')
+        if 'snapshot_sha256' in oa:
+            if hex_digest(oa['snapshot_sha256'], f'iterations[{idx}].oracle_audit_review.snapshot_sha256') != snap:
+                raise ValueError(f'iterations[{idx}].oracle_audit_review snapshot_sha256 mismatch')
+        if oa['verdict'] not in ('PASS', 'FINDINGS'):
+            raise ValueError(f'iterations[{idx}].oracle_audit_review.verdict must be PASS or FINDINGS')
         if not isinstance(oa['findings'], list):
             raise ValueError(f'iterations[{idx}].oracle_audit_review.findings must be a list')
+        if 'adversarial_checks_summary' in oa:
+            _clean_line(oa['adversarial_checks_summary'], f'iterations[{idx}].oracle_audit_review.adversarial_checks_summary', 400)
         _clean_line(oa['rationale'], f'iterations[{idx}].oracle_audit_review.rationale', 300)
         if oa['verdict'] == 'PASS' and any(
             isinstance(f, dict) and f.get('severity') in ('P0', 'P1') for f in oa['findings']

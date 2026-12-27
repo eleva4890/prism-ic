@@ -726,6 +726,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     sc_cmd.set_defaults(handler=_schema_cmd)
 
     rp_cmd = parsers['ralplan']
+    rp_cmd.set_defaults(handler=_ralplan_cmd)
     rp_sub = rp_cmd.add_subparsers(dest='ralplan_action', required=True)
     rp_run = rp_sub.add_parser('run', help='execute Pre-HG1 ralplan headlessly from a JSON args file')
     rp_run.add_argument('--root', type=Path, default=Path.cwd())

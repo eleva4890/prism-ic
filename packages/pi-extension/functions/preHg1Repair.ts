@@ -346,9 +346,14 @@ function stopOrRepair(run: PreHg1Run, reported: BlockedReason[], startMs: number
   return run.finish('MECHANICAL_BLOCKED', 'walking_skeleton', { tail: { blocked_reasons: blocked, summary_text: summary } });
 }
 
-/** V-20: mandatory full uncached re-verification across ALL Works right before Cross-Vendor Critic / Consensus! */
+/** V-20 / H-5 / K-48: mandatory re-verification before Cross-Vendor Critic (uses H-5 spot-check when full cached pass already spot-checked 1 Work on an unchanged commit). */
 export async function recheckBeforeConsensus(run: PreHg1Run, iteration: number): Promise<WorkflowResult | null> {
   if (run.lastCheckMode !== 'fast' && run.lastCacheHits.length === 0) return null;
+  // K-48 (H-5): If a full-mode cached pass ALREADY ran a deterministic uncached spot-check Work
+  // on this unchanged commit (no repair step ran), proceed directly to Critic without re-running all Works.
+  const oc = record(run.evidence.oracle_controls) ? run.evidence.oracle_controls : null;
+  const spotChecked = oc && typeof oc.spot_checked_work === 'string' && oc.spot_checked_work.length > 0;
+  if (run.lastCheckMode === 'full' && spotChecked && !run.lastConditionDiff) return null;
   run.ctx.phase(`Pre-HG1 · iter ${iteration}/${run.maxIterations} · Full uncached verification before consensus`);
   const startMs = Date.now();
   run.setStage('evidence', { status: 'running', started_at_ms: startMs, timeout_ms: run.timeouts.evidenceMs, detail: '合意前の全件再検証' });

@@ -28,6 +28,7 @@ import {
   parseBudgetChartsFromYaml,
 } from './preHg1Dashboard.ts';
 import { collectInitialEvidence, guardOwnerBaseline } from './preHg1Repair.ts';
+import { persistHeadlessReport, resolveHeadlessArgs } from './preHg1Resume.ts';
 
 export type Fields = Record<string, JsonValue>;
 export type WorkflowResult = { report: Fields; archive: Fields };
@@ -92,6 +93,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       cache_dir: { type: 'string', minLength: 1, maxLength: 512 },
       resume_dir: { type: 'string', minLength: 1, maxLength: 512 },
       sectional_planner: { type: 'boolean' },
+      audit_oracles: { type: 'boolean' },
       findings: {
         type: 'array',
         maxItems: 50,
@@ -112,20 +114,11 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       },
     },
   },
-  output: {
-    type: 'object',
-    additionalProperties: false,
-    required: ['report', 'archive'],
-    properties: { report: { type: 'object' }, archive: { type: 'object' } },
-  },
+  output: { type: 'object', additionalProperties: false, required: ['report', 'archive'], properties: { report: { type: 'object' }, archive: { type: 'object' } } },
   async run(args, ctx) {
-    const opts = parseOptions(args);
+    const opts = parseOptions(resolveHeadlessArgs(args));
     setPreHg1WorkflowActive(ctx, true);
-    try {
-      return await runPreHg1Workflow(new PreHg1Run(ctx, opts));
-    } finally {
-      setPreHg1WorkflowActive(ctx, false);
-    }
+    try { return await runPreHg1Workflow(new PreHg1Run(ctx, opts)); } finally { setPreHg1WorkflowActive(ctx, false); }
   },
 };
 
@@ -691,7 +684,9 @@ async function runPreHg1Workflow(run: PreHg1Run): Promise<WorkflowResult> {
     const stopped = await guardCleanWorktree(run) ?? await runInterviewGate(run);
     if (stopped) return stopped;
     await loadChipContext(run);
-    return await guardOwnerBaseline(run) ?? await collectInitialEvidence(run) ?? await runConsensusLoop(run);
+    const res = await guardOwnerBaseline(run) ?? await collectInitialEvidence(run) ?? await runConsensusLoop(run);
+    persistHeadlessReport(res);
+    return res;
   } catch (err) {
     run.emitFatalError(err);
     throw err;

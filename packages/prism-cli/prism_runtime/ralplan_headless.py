@@ -207,15 +207,16 @@ def run_ralplan_headless(
     require_external(root, out_dir)
     args_doc = load_ralplan_args_file(args_path)
     out_dir.mkdir(parents=True, exist_ok=True)
-    # RC1-12: Remove stale report files before spawning runner so an aborted/silent runner
-    # can NEVER inherit a previous READY_FOR_HG1_DOSSIER report.
-    for stale_name in ('report.json', 'PreHg1Report.json'):
-        stale_p = out_dir / stale_name
-        if stale_p.is_file() or stale_p.is_symlink():
-            try:
-                stale_p.unlink()
-            except OSError:
-                pass
+    # RC1-12 / RC2-05: Remove ALL stale canonical artifact files before spawning runner so an
+    # aborted/silent runner can NEVER inherit a previous READY_FOR_HG1_DOSSIER report or stale artifacts.
+    for cands in CANONICAL_ARTIFACT_MAP.values():
+        for stale_name in cands:
+            stale_p = out_dir / stale_name
+            if stale_p.is_file() or stale_p.is_symlink():
+                try:
+                    stale_p.unlink()
+                except OSError:
+                    pass
     resolved_args = out_dir / 'args_resolved.json'
     resolved_args.write_bytes(canonical(args_doc) + b'\n')
     try:
@@ -227,8 +228,11 @@ def run_ralplan_headless(
     env['PRISM_RALPLAN_ARGS_FILE'] = str(resolved_args)
     env['PRISM_RALPLAN_OUT_DIR'] = str(out_dir)
 
+    # K-49: Use real Pi 1.10.0 CLI flags (`-p --no-session`) and pass args/out_dir via env vars
+    # read directly by prismPreHg1.ts (instead of unsupported --no-tty/--workflow/--args-file).
     cmd = list(runner_cmd) if runner_cmd else [
-        'pi', '--no-tty', '--workflow', 'workflows/pre-hg1.js', '--args-file', str(resolved_args),
+        'pi', '-p', '--no-session',
+        'Execute the registered workflow prism_pre_hg1_ralplan (workflows/pre-hg1.js) using PRISM_RALPLAN_ARGS_FILE and PRISM_RALPLAN_OUT_DIR.',
     ]
     proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True)
 

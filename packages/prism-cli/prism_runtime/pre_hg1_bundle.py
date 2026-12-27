@@ -243,6 +243,63 @@ def _auto_block_diagram_spec(
     }
 
 
+def _build_kickoff_card(
+    intent_spec: dict[str, Any],
+    plan: dict[str, Any] | None,
+    last_iter: dict[str, Any],
+    hg2_closure_items: list[Any],
+    pre_hg1_budget_ledger: Path | None,
+) -> str:
+    """Render the H-6 5-item Kickoff Authorization Card (extracted to keep bundle complexity <= 60)."""
+    from .hg1_review_sheet import _budget_units, render_kickoff_authorization_card
+    cb_plan = (plan or {}).get('compute_budget') if isinstance(plan, dict) else {}
+    ap_plan = (plan or {}).get('abort_policy') if isinstance(plan, dict) else {}
+    exp_cpu = int(cb_plan.get('max_cpu_minutes', 60)) if isinstance(cb_plan, dict) else 60
+    pre_cap = int(cb_plan.get('pre_hg1_max_cpu_minutes', max(15, exp_cpu // 10))) if isinstance(cb_plan, dict) else 15
+    hard_cap_cents = int(cb_plan.get('hard_cap_usd_cents', 0)) if isinstance(cb_plan, dict) else 0
+    spent_min: int | None = None
+    if pre_hg1_budget_ledger is not None and pre_hg1_budget_ledger.is_file() and not pre_hg1_budget_ledger.is_symlink():
+        try:
+            doc = parse_json(pre_hg1_budget_ledger.read_bytes())
+            if isinstance(doc, dict) and type(doc.get('spent_cpu_ms')) is int and doc['spent_cpu_ms'] >= 0:
+                spent_min = (int(doc['spent_cpu_ms']) + 59_999) // 60_000 if doc['spent_cpu_ms'] > 0 else 0
+        except (OSError, ValueError):
+            spent_min = None
+    unv_items: list[str] = [
+        f'{c.get("id")}: {c.get("node")}.{c.get("check")} ({c.get("summary")})'
+        for c in hg2_closure_items
+        if isinstance(c, dict)
+    ]
+    ws_ev = last_iter.get('walking_skeleton_evidence') if isinstance(last_iter, dict) else {}
+    if isinstance(ws_ev, dict) and isinstance(ws_ev.get('negative_only_works'), dict):
+        for n_wid, n_reason in sorted(ws_ev['negative_only_works'].items()):
+            unv_items.append(f'negative_only ({n_wid}): {str(n_reason)[:120]}（HG2 までに実設計で検証）')
+    if isinstance(plan, dict) and isinstance(plan.get('atomic_gates'), dict):
+        for g_wid, g_cfg in sorted(plan['atomic_gates'].items()):
+            if isinstance(g_cfg, dict) and isinstance(g_cfg.get('check_tiers'), dict):
+                t2_chks = [k for k, v in sorted(g_cfg['check_tiers'].items()) if v == 'T2']
+                if t2_chks:
+                    unv_items.append(f'T2 signoff ({g_wid}): {", ".join(t2_chks)}（HG2 で全コーナー実測）')
+    abort_conds = (
+        [
+            f'停滞上限: {ap_plan.get("stagnation_limit")} 回',
+            f'物理到達不能閾値: {ap_plan.get("physical_impossibility_pct")}%',
+            f'Oracle 連続失敗上限: {ap_plan.get("max_oracle_failures")} 回',
+        ]
+        if isinstance(ap_plan, dict) and ap_plan
+        else []
+    )
+    return render_kickoff_authorization_card(
+        frozen_summary=f'{intent_spec["project"]} (Epoch {intent_spec["epoch"]}, {intent_spec["process_pdk"]})',
+        exploration_cpu_minutes=exp_cpu,
+        ai_spend_label=_budget_units(hard_cap_cents),
+        unverified_items=unv_items,
+        abort_conditions=abort_conds,
+        pre_hg1_spent_cpu_minutes=spent_min,
+        pre_hg1_cap_cpu_minutes=pre_cap,
+    )
+
+
 def compile_hg1_pdr_bundle(
     *,
     root: Path | str,
@@ -259,6 +316,7 @@ def compile_hg1_pdr_bundle(
     min_reserve_permille: int | None = None,
     skip_interview: bool = False,
     progress_out: Path | None = None,
+    pre_hg1_budget_ledger: Path | None = None,
 ) -> dict[str, Any]:
     """Compile SSOT-verified HG1 PDR Manifest, Evidence Graph, Markdown, SVGs, and standalone HTML."""
     root_path = Path(root)
@@ -408,35 +466,7 @@ def compile_hg1_pdr_bundle(
     }
     canonical(manifest)
 
-    from .hg1_review_sheet import _budget_units, render_kickoff_authorization_card
-    cb_plan = (plan or {}).get('compute_budget') if isinstance(plan, dict) else {}
-    ap_plan = (plan or {}).get('abort_policy') if isinstance(plan, dict) else {}
-    exp_cpu = int(cb_plan.get('max_cpu_minutes', 60)) if isinstance(cb_plan, dict) else 60
-    pre_cap = int(cb_plan.get('pre_hg1_max_cpu_minutes', max(15, exp_cpu // 10))) if isinstance(cb_plan, dict) else 15
-    hard_cap_cents = int(cb_plan.get('hard_cap_usd_cents', 0)) if isinstance(cb_plan, dict) else 0
-    unv_items = [
-        f'{c.get("id")}: {c.get("node")}.{c.get("check")} ({c.get("summary")})'
-        for c in hg2_closure_items
-        if isinstance(c, dict)
-    ]
-    abort_conds = (
-        [
-            f'停滞上限: {ap_plan.get("stagnation_limit")} 回',
-            f'物理到達不能閾値: {ap_plan.get("physical_impossibility_pct")}%',
-            f'Oracle 連続失敗上限: {ap_plan.get("max_oracle_failures")} 回',
-        ]
-        if isinstance(ap_plan, dict) and ap_plan
-        else []
-    )
-    kickoff_card_md = render_kickoff_authorization_card(
-        frozen_summary=f'{intent_spec["project"]} (Epoch {intent_spec["epoch"]}, {intent_spec["process_pdk"]})',
-        exploration_cpu_minutes=exp_cpu,
-        ai_spend_label=_budget_units(hard_cap_cents),
-        unverified_items=unv_items,
-        abort_conditions=abort_conds,
-        pre_hg1_spent_cpu_minutes=0,
-        pre_hg1_cap_cpu_minutes=pre_cap,
-    )
+    kickoff_card_md = _build_kickoff_card(intent_spec, plan, last_iter, hg2_closure_items, pre_hg1_budget_ledger)
     review_md = kickoff_card_md.rstrip() + '\n\n---\n\n' + hg1_pdr_review_md(ssot, manifest_link='./hg1_manifest.json')
     review_html = compile_review_html(
         f'[HG1] Architecture & Spec Freeze Review · {intent_spec["project"]}',
