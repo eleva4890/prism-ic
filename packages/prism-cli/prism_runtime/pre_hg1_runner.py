@@ -483,7 +483,7 @@ def _check_model_policy(ctx: _EvidencePass) -> dict[str, Any] | None:
             raise ValueError('prism.json must be a JSON object')
         models = cfg.get('models')
         if not isinstance(models, dict):
-            return None
+            raise ValueError('prism.json models must be a JSON object')
         allowed = set(REQUIRED_MODEL_ROLES) | set(OPTIONAL_MODEL_ROLES)
         missing = sorted(set(REQUIRED_MODEL_ROLES) - set(models))
         extra = sorted(set(models) - allowed)

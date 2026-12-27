@@ -763,8 +763,23 @@ def probe_work_oracle_controls(
                     for wid, needed in work_needed_sigs.items():
                         if wid not in done_works and needed.issubset(meas_by_sig.keys()):
                             done_works.add(wid)
-                            has_err = any(meas_by_sig[s][1] is not None for s in needed)
-                            live_states[wid] = 'ControlsFail' if has_err else 'ControlsPass'
+                            # RB-01: Evaluate real _judge() verdicts on each completed job before reporting ControlsPass/Fail.
+                            work_ok = True
+                            for job, jsig in zip(jobs, job_sigs):
+                                if job.wid != wid:
+                                    continue
+                                m_doc, e_txt = meas_by_sig[jsig]
+                                if e_txt is not None or m_doc is None:
+                                    work_ok = False
+                                    break
+                                try:
+                                    if not _judge(run, job, m_doc).ok:
+                                        work_ok = False
+                                        break
+                                except ValueError:
+                                    work_ok = False
+                                    break
+                            live_states[wid] = 'ControlsPass' if work_ok else 'ControlsFail'
                             newly_done.append(wid)
                     if newly_done:
                         elapsed = int(monotonic() - start_mono)

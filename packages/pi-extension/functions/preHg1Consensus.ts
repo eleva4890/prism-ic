@@ -281,12 +281,13 @@ async function runChallenger(run: PreHg1Run, round: Round, blueprint: Fields): P
     timeoutMs: run.stepTimeoutMs,
     wrapUpMs: run.stepWrapUpMs,
     task:
-      'Challenge the planner_blueprint against the deterministic Feasibility Study, Walking Skeleton evidence, ' +
-      `and governance files. Set "model" strictly to the exact literal string ${JSON.stringify(expectedModel)} ` +
-      'and echo the exact snapshot_sha256. ' +
-      'Return REVISE if any assumption or binding is unsupported. ' +
-      'Set requires_repo_edit=true ONLY if fixing the issue requires modifying committed governance/* or verify/* files; ' +
-      'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
+      'Challenge the planner_blueprint against the deterministic Feasibility Study, Walking Skeleton evidence, and governance files. ' +
+      'HG1 is kickoff authorization (4 questions: unambiguous spec, oracle discriminates good/bad, realistic budget, bounded loss). ' +
+      'Classify every finding into: (1) kickoff_blockers (stops HG1 kickoff), (2) blueprint_revisions (planner_blueprint wording/version fix only; never requires_repo_edit=true), ' +
+      '(3) hg2_closure_items (post-layout/statistical/full-corner/follow-up items bound to node + check + rationale, deferred to HG2). ' +
+      'Return REVISE ONLY when kickoff_blockers is non-empty; if kickoff_blockers is empty, return PASS with requires_repo_edit=false so the independent Critic can audit. ' +
+      `Set "model" strictly to the exact literal string ${JSON.stringify(expectedModel)} and echo the exact snapshot_sha256. ` +
+      'Set requires_repo_edit=true ONLY if a kickoff_blocker requires modifying committed governance/* or verify/* files.',
     data: {
       iteration,
       ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
@@ -373,7 +374,8 @@ function reviseAfterChallenge(run: PreHg1Run, round: Round, blueprint: Fields, {
     run.completedSections = [];
     run.partialBlueprint = {};
     if (repoEdit) {
-      const reported = Array.isArray(challenge.concerns) ? challenge.concerns.map(String) : [];
+      const blockers = Array.isArray(challenge.kickoff_blockers) ? challenge.kickoff_blockers.map(String) : [];
+      const reported = blockers.length > 0 ? blockers : (Array.isArray(challenge.concerns) ? challenge.concerns.map(String) : []);
       run.findingQueue.push({
         id: `CH-ITER${iteration}`,
         summary: String(reported[0] || challenge.steelman_summary || 'Challenger repo fix required').slice(0, 300),

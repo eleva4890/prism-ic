@@ -26,7 +26,7 @@ SPLIT = [f'prism_core/{name}.py' for name in CORE] + [f'prism_runtime/{name}.py'
 PINNED = {
     'evidence_ready': 'f7b260c867ad5c7de8c364b2711381d60eab2779595aadf38251e8680ac7193d',
     'gate_ready': '9fa7630090cf661050b903762341b852377620e3965f33151e5b1013370efc46',
-    'gate_blocked': '0c72eb10766460aeb089efab19eea17ab7c42d89ccdb95a7d19a5ee3a074eb4a',
+    'gate_blocked': 'c2ae0299ce9cfba36dbc26fef1b77e1564095344fcc9721e66d692889e17f7b4',
     'manifest': '092c508d336d0ecbfaa07744d2867d3801faf53e3bc0e7955a6a30269b38f920',
     'visuals': 'd74562deace8ad0503be548af2f823fa180a36a1c2f1c5a05a74470b62dfdf32',
     'controls_cold': '9189b40560d40491db5678c6dd8327e45128c880769e0b102d9e32c217607ac6',

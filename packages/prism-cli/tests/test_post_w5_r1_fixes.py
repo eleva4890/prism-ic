@@ -1002,6 +1002,102 @@ class Round3AndRetest8SecurityTests(unittest.TestCase):
             self.assertIn('0/', emitter.events[0]['summary'])
             self.assertIn(f'{len(work_ids)}/{len(work_ids)}', emitter.events[-1]['summary'])
 
+    def test_k59_challenger_hg1_kickoff_classification(self) -> None:
+        from prism_core.schemas import export_json_schema, validate_structured_output
+        from prism_runtime.pre_hg1_bundle import compile_hg1_pdr_bundle
+        from tests.test_pre_hg1 import _build_ralplan_from_evidence, _init_chip_repo, _sample_intent
+        from prism_runtime.pre_hg1_runner import run_ralplan_evidence_pass
+
+        schema = export_json_schema('challenger_review')
+        for opt_field in ('kickoff_blockers', 'blueprint_revisions', 'hg2_closure_items'):
+            self.assertIn(opt_field, schema['properties'])
+            self.assertNotIn(opt_field, schema['required'])
+
+        base_payload = {
+            'model': 'openrouter/deepseek/deepseek-v4.1-flash:high',
+            'snapshot_sha256': 'a' * 64,
+            'verdict': 'PASS',
+            'requires_repo_edit': False,
+            'steelman_summary': 'Kickoff criteria satisfied; minor blueprint wording and HG2 items noted.',
+            'work_convergence_ok': True,
+            'concerns': ['Yosys version wording in blueprint'],
+            'kickoff_blockers': [],
+            'blueprint_revisions': ['Correct Yosys version in blueprint prose to 0.33'],
+            'hg2_closure_items': [{
+                'id': 'HG2-PEX-01',
+                'node': 'W_analog',
+                'check': 'post_layout_pex',
+                'summary': 'Verify post-layout extracted parasitics before HG2',
+                'rationale': 'Deferred to post-HG1 layout phase',
+            }],
+        }
+        # PASS with empty kickoff_blockers + blueprint_revisions + hg2_closure_items -> VALID
+        v_ok = validate_structured_output('challenger_review', base_payload)
+        self.assertTrue(v_ok['valid'], v_ok)
+
+        # REVISE with empty kickoff_blockers -> INVALID (must PASS to Critic)
+        v_bad_rev = validate_structured_output('challenger_review', {**base_payload, 'verdict': 'REVISE'})
+        self.assertFalse(v_bad_rev['valid'])
+        self.assertTrue(any(e['code'] == 'contradictory_revise_without_kickoff_blockers' for e in v_bad_rev['errors']))
+
+        # PASS with non-empty kickoff_blockers -> INVALID
+        v_bad_pass = validate_structured_output(
+            'challenger_review', {**base_payload, 'verdict': 'PASS', 'kickoff_blockers': ['Spec limit ambiguous']}
+        )
+        self.assertFalse(v_bad_pass['valid'])
+        self.assertTrue(any(e['code'] == 'contradictory_pass_with_kickoff_blockers' for e in v_bad_pass['errors']))
+
+        # REVISE with non-empty kickoff_blockers -> VALID
+        v_rev_ok = validate_structured_output(
+            'challenger_review', {**base_payload, 'verdict': 'REVISE', 'kickoff_blockers': ['Spec limit ambiguous']}
+        )
+        self.assertTrue(v_rev_ok['valid'], v_rev_ok)
+
+        # Challenger hg2_closure_items are carried into hg1_manifest.json alongside Critic items
+        with tempfile.TemporaryDirectory(prefix='prism-k59-', dir='/tmp') as td:
+            root = Path(td) / 'chip'
+            out_dir = Path(td) / 'bundle'
+            _init_chip_repo(root)
+            ev = run_ralplan_evidence_pass(root)
+            intent = _sample_intent()
+            ralplan = _build_ralplan_from_evidence(intent, ev)
+            ralplan['iterations'][-1]['challenger_review']['kickoff_blockers'] = []
+            ralplan['iterations'][-1]['challenger_review']['blueprint_revisions'] = ['Fix Yosys version to 0.33']
+            ralplan['iterations'][-1]['challenger_review']['hg2_closure_items'] = base_payload['hg2_closure_items']
+            bundle = compile_hg1_pdr_bundle(root=root, intent_spec=intent, ralplan=ralplan, output_dir=out_dir)
+            manifest = bundle['manifest']
+            self.assertIn('hg2_closure_items', manifest)
+            self.assertEqual(manifest['hg2_closure_items'][0]['id'], 'HG2-PEX-01')
+
+    def test_r1_review_fixes_ra03_ra04_rb01(self) -> None:
+        from prism_core.pre_hg1 import evaluate_pre_hg1_gate
+        from prism_runtime.pre_hg1_runner import run_ralplan_evidence_pass
+        from tests.test_pre_hg1 import _build_ralplan_from_evidence, _init_chip_repo, _sample_intent
+
+        with tempfile.TemporaryDirectory(prefix='prism-r1fix-', dir='/tmp') as td:
+            root = Path(td) / 'chip'
+            _init_chip_repo(root)
+            ev = run_ralplan_evidence_pass(root)
+            intent = _sample_intent()
+            ralplan = _build_ralplan_from_evidence(intent, ev)
+
+            # RA-03: Omitting `:thinking` on a floating/unknown model MUST NOT bypass independent_reviewer()
+            bad_models = {
+                'prism-architect': 'openai/gpt-5-latest',
+                'prism-builder': 'openai/gpt-5-latest',
+                'prism-challenger': 'unregistered/foo',
+                'prism-reviewer': 'anthropic/claude-3-7-sonnet:high',
+            }
+            gate = evaluate_pre_hg1_gate(intent_spec=intent, ralplan=ralplan, models=bad_models)
+            self.assertFalse(gate['freeze_allowed'])
+            self.assertTrue(any(b['code'] == 'BLK-MODEL-ROLES' for b in gate['hard_blockers']))
+
+            # RA-04: ralplan-check rejects REVISE with empty kickoff_blockers: []
+            ralplan['iterations'][-1]['challenger_review']['verdict'] = 'REVISE'
+            ralplan['iterations'][-1]['challenger_review']['kickoff_blockers'] = []
+            with self.assertRaisesRegex(ValueError, 'empty kickoff_blockers'):
+                evaluate_pre_hg1_gate(intent_spec=intent, ralplan=ralplan)
+
 
 if __name__ == '__main__':
     unittest.main()
