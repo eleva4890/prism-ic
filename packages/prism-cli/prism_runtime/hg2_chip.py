@@ -22,6 +22,7 @@ from prism_core.hg2_dossier import (
     build_chip_layer0_signoff,
     build_manifest,
     chip_hg2_challenge_sha256,
+    compare_must_checks_with_tolerance,
     evaluate_human_decision,
 )
 from prism_core.plan import PLAN_PATH, validate_plan
@@ -381,17 +382,23 @@ def _assert_fresh_layer0_matches(
     fresh_l0: dict[str, Any],
     *,
     strict_budget_exact: bool = False,
+    tolerances: dict[str, int] | None = None,
 ) -> None:
-    """Verify every authoritative field of layer0.json against Gate's fresh oracle-dag re-execution (Option D1/RB3-01/RB3-03/RB3-04/RC3-01)."""
+    """Verify every authoritative field of layer0.json against Gate's fresh oracle-dag re-execution (Option D1/RB3-01/RB3-03/RB3-04/RC3-01/C-3)."""
     if layer0.get('diagnostic_reused_receipts'):
         raise ValueError('diagnostic Layer-0 built with --allow-reused-receipts cannot enter official HG2 decision')
     for key in (
         'project', 'parent_hg1', 'candidate_id', 'worktree_ref', 'official_ci_run_id',
         'fallback_archive_refs', 'visuals',
-        'all_can_tapeout', 'hg1_freeze_intact', 'nodes', 'must_checks', 'hard_blockers',
+        'all_can_tapeout', 'hg1_freeze_intact', 'nodes', 'hard_blockers',
     ):
         if canonical(layer0.get(key)) != canonical(fresh_l0.get(key)):
             raise ValueError(f'layer0.{key} does not match fresh Gate oracle-dag verification')
+    mc_errors = compare_must_checks_with_tolerance(
+        layer0.get('must_checks'), fresh_l0.get('must_checks'), tolerances=tolerances,
+    )
+    if mc_errors:
+        raise ValueError(f'layer0.must_checks does not match fresh Gate oracle-dag verification: {"; ".join(mc_errors[:4])}')
     if canonical(layer0.get('missing_artifacts')) != canonical(fresh_l0.get('missing_artifacts')):
         raise ValueError('layer0.missing_artifacts does not match fresh Gate oracle-dag verification')
     if canonical(layer0.get('integration_policy')) != canonical(fresh_l0.get('integration_policy')):

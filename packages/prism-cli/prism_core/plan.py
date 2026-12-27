@@ -114,6 +114,15 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
                 raise ValueError('ralplan.wrap_up_sec must be less than ralplan.step_sec')
     if isinstance(plan, dict) and 'integration_gate' in plan:
         allowed_top.add('integration_gate')
+    if isinstance(plan, dict) and 'measurement_tolerances' in plan:
+        allowed_top.add('measurement_tolerances')
+        mt = plan['measurement_tolerances']
+        if not isinstance(mt, dict):
+            raise ValueError('measurement_tolerances must be an object mapping metric keys to nonnegative integers')
+        for mk, mv in mt.items():
+            text(mk, 'measurement_tolerances')
+            if type(mv) is not int or mv < 0:
+                raise ValueError(f'measurement_tolerances.{mk} must be a nonnegative integer')
     fields(plan, allowed_top, 'development plan')
     if plan['schema'] != SCHEMA or type(plan['epoch']) is not int or plan['epoch'] != epoch:
         raise ValueError('unsupported development plan schema or epoch')

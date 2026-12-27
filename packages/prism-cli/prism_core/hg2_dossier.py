@@ -450,6 +450,55 @@ _STAGE_TO_BUCKET = {
 _TOP_REQUIRED_STAGES = ('drc', 'lvs', 'pex_post_sim')
 
 
+def _parse_int_str(val):
+    s = str(val).strip()
+    if not s:
+        return None
+    if s[0] in ('+', '-'):
+        return int(s) if s[1:].isdigit() else None
+    return int(s) if s.isdigit() else None
+
+
+def compare_must_checks_with_tolerance(l0_checks, fresh_checks, *, tolerances=None):
+    """Compare Layer-0 must_checks against fresh Gate verification (C-3 / K-36).
+
+    - Pass/fail (`passed`), ordering, IDs, limits, corners, and CI refs MUST match exactly.
+    - Numeric integer `worst_measured` values may differ by at most `tolerances[cid.metric]`
+      (default 0 = strict exact match). Every mismatch reports both values and the tolerance.
+    """
+    if not isinstance(l0_checks, list) or not isinstance(fresh_checks, list):
+        return ['must_checks must be lists']
+    if len(l0_checks) != len(fresh_checks):
+        return [f'must_checks length mismatch: initial={len(l0_checks)} vs fresh={len(fresh_checks)}']
+    tols = tolerances if isinstance(tolerances, dict) else {}
+    errors = []
+    for idx, (c1, c2) in enumerate(zip(l0_checks, fresh_checks)):
+        if not isinstance(c1, dict) or not isinstance(c2, dict):
+            errors.append(f'must_checks[{idx}] must be objects')
+            continue
+        for exact_key in ('contract_id', 'metric', 'must_limit', 'worst_corner', 'ci_ref', 'passed'):
+            if c1.get(exact_key) != c2.get(exact_key):
+                errors.append(
+                    f'must_checks[{idx}].{exact_key} mismatch: initial={c1.get(exact_key)!r} vs fresh={c2.get(exact_key)!r}'
+                )
+        if c1.get('worst_measured') == c2.get('worst_measured') and c1.get('margin') == c2.get('margin'):
+            continue
+        cid = str(c1.get('contract_id') or '')
+        metric = str(c1.get('metric') or '')
+        raw_tol = tols.get(f'{cid}.{metric}', tols.get(metric, 0))
+        tol = raw_tol if type(raw_tol) is int and raw_tol >= 0 else 0
+        v1 = _parse_int_str(c1.get('worst_measured'))
+        v2 = _parse_int_str(c2.get('worst_measured'))
+        if tol > 0 and v1 is not None and v2 is not None and abs(v1 - v2) <= tol:
+            continue
+        diff_str = str(abs(v1 - v2)) if (v1 is not None and v2 is not None) else 'non-integer'
+        errors.append(
+            f'{cid}.{metric}: initial={c1.get("worst_measured")!r} vs fresh={c2.get("worst_measured")!r} '
+            f'(diff={diff_str}, tolerance={tol})'
+        )
+    return errors
+
+
 def _classify_check_stage(check_name, check_stages=None):
     """Map a check ID to one of the 5 Layer-0 signoff stages (B-1 / K-09).
 
