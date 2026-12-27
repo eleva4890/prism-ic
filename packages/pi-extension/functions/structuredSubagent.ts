@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import { isAbsolute } from 'node:path';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import type { AgentOptions, JsonSchema, JsonValue, WorkflowFunctionContext } from 'pi-extensible-workflows/types';
 import { canonical, record } from './analysis.ts';
 import { work } from './worker.ts';
@@ -191,40 +193,47 @@ export async function validateWithPrismCli(
   const cli = process.env.PRISM_CLI;
   if (!cli || !isAbsolute(cli)) throw new Error('External PRISM_CLI path required');
   if (!VALID_SCHEMA_NAME.test(schemaName)) throw new Error('Invalid PRISM schema name');
-  const env: Record<string, string> = {
-    PRISM_CLI: cli,
-    PRISM_SCHEMA_NAME: schemaName,
-    PRISM_SCHEMA_PAYLOAD: canonical(payload),
-  };
-  let cmd = 'printf "%s" "$PRISM_SCHEMA_PAYLOAD" | "$PRISM_CLI" schema --validate "$PRISM_SCHEMA_NAME" --input - --json';
-  if (opts?.root) {
-    env.PRISM_CHIP_ROOT = opts.root;
-    cmd += ' --root "$PRISM_CHIP_ROOT"';
+  const tmpDir = mkdtempSync(join(tmpdir(), 'prism-schema-'));
+  const payloadFile = join(tmpDir, 'payload.json');
+  try {
+    writeFileSync(payloadFile, canonical(payload), { encoding: 'utf8', mode: 0o600 });
+    const env: Record<string, string> = {
+      PRISM_CLI: cli,
+      PRISM_SCHEMA_NAME: schemaName,
+      PRISM_SCHEMA_FILE: payloadFile,
+    };
+    let cmd = '"$PRISM_CLI" schema --validate "$PRISM_SCHEMA_NAME" --input - --json < "$PRISM_SCHEMA_FILE"';
+    if (opts?.root) {
+      env.PRISM_CHIP_ROOT = opts.root;
+      cmd += ' --root "$PRISM_CHIP_ROOT"';
+    }
+    if (opts?.workId) {
+      env.PRISM_WORK_ID = opts.workId;
+      cmd += ' --work "$PRISM_WORK_ID"';
+    }
+    if (opts?.donors?.length) {
+      env.PRISM_DONORS = opts.donors.join(',');
+      cmd += ' --donors "$PRISM_DONORS"';
+    }
+    const res = await ctx.shell(cmd, { env });
+    if (res.exitCode !== 0 && res.exitCode !== 1) {
+      throw new Error('PRISM schema validator blocked');
+    }
+    const parsed: unknown = JSON.parse(res.stdout);
+    if (!record(parsed) || typeof parsed.valid !== 'boolean') {
+      throw new Error('Malformed PRISM schema validation report');
+    }
+    const errs = Array.isArray(parsed.errors)
+      ? parsed.errors.map(e => (record(e) ? `${e.path ?? '$'} [${e.code ?? 'err'}]: ${e.message ?? ''}` : String(e)))
+      : [];
+    return {
+      valid: parsed.valid,
+      errors: errs,
+      repairInstruction: typeof parsed.repair_instruction === 'string' ? parsed.repair_instruction : undefined,
+    };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
   }
-  if (opts?.workId) {
-    env.PRISM_WORK_ID = opts.workId;
-    cmd += ' --work "$PRISM_WORK_ID"';
-  }
-  if (opts?.donors?.length) {
-    env.PRISM_DONORS = opts.donors.join(',');
-    cmd += ' --donors "$PRISM_DONORS"';
-  }
-  const res = await ctx.shell(cmd, { env });
-  if (res.exitCode !== 0 && res.exitCode !== 1) {
-    throw new Error('PRISM schema validator blocked');
-  }
-  const parsed: unknown = JSON.parse(res.stdout);
-  if (!record(parsed) || typeof parsed.valid !== 'boolean') {
-    throw new Error('Malformed PRISM schema validation report');
-  }
-  const errs = Array.isArray(parsed.errors)
-    ? parsed.errors.map(e => (record(e) ? `${e.path ?? '$'} [${e.code ?? 'err'}]: ${e.message ?? ''}` : String(e)))
-    : [];
-  return {
-    valid: parsed.valid,
-    errors: errs,
-    repairInstruction: typeof parsed.repair_instruction === 'string' ? parsed.repair_instruction : undefined,
-  };
 }
 
 // Oh-My-Pi style terminating structured subagent runner localized to PRISM's narrowing-only zero-trust hooks.

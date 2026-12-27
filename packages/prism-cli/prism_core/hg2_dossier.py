@@ -63,7 +63,7 @@ def stage_status(value):
         return 'PENDING'
     if s.startswith(('FAIL', 'BLOCK', 'ERROR')) or 'FAILED' in s or 'VIOLATION' in s:
         return 'FAIL'
-    if s in ('N/A', 'NA', '0') or s.startswith(('PASS', 'CLEAN', 'MATCH', 'OK')):
+    if s in ('N/A', 'NA', '0') or s.startswith(('PASS', 'CLEAN', 'MATCH', 'OK', 'WAIVED')):
         return 'PASS'
     return 'PENDING'
 
@@ -437,28 +437,60 @@ def evaluate_human_decision(
     }
 
 
-def _classify_check_stage(check_name):
-    """Deterministically bucket a check ID into one of the 5 Layer-0 node signoff stages."""
-    low = str(check_name).lower()
-    if 'drc' in low:
+_STAGE_TOKEN_RE = re.compile(r'[^a-z0-9]+')
+_STAGE_TO_BUCKET = {
+    'formal': 'formal',
+    'pre_sim': 'pre_sim',
+    'drc': 'drc',
+    'lvs': 'lvs',
+    'pex_post_sim': 'pex_post_sim',
+    'connectivity': 'formal',
+    'shuttle_precheck': 'drc',
+}
+_TOP_REQUIRED_STAGES = ('drc', 'lvs', 'pex_post_sim')
+
+
+def _classify_check_stage(check_name, check_stages=None):
+    """Map a check ID to one of the 5 Layer-0 signoff stages (B-1 / K-09).
+
+    Prefers explicit `check_stages` from `governance/plan.json`. When omitted on
+    legacy plans, uses exact token-boundary matching (never substring `'sta' in low`
+    which misclassified `startup` as `pex_post_sim`).
+    """
+    if isinstance(check_stages, dict) and check_name in check_stages:
+        declared = str(check_stages[check_name])
+        if declared in _STAGE_TO_BUCKET:
+            return _STAGE_TO_BUCKET[declared]
+    tokens = {tok for tok in _STAGE_TOKEN_RE.split(str(check_name).lower()) if tok}
+    if 'drc' in tokens:
         return 'drc'
-    if 'lvs' in low:
+    if 'lvs' in tokens:
         return 'lvs'
-    if any(tok in low for tok in ('pex', 'post', 'sta', 'timing', 'em', 'ir', 'signoff')):
+    if tokens & {'pex', 'post', 'sta', 'timing', 'em', 'ir', 'signoff'}:
         return 'pex_post_sim'
-    if any(tok in low for tok in ('formal', 'lint', 'erc', 'lec')):
+    if tokens & {'formal', 'lint', 'erc', 'lec'}:
         return 'formal'
     return 'pre_sim'
 
 
-def _summarize_stage_buckets(required_checks, measured_checks):
+def _summarize_stage_buckets(required_checks, measured_checks, *, check_stages=None, require_top_stages=False, waived_stages=None):
     buckets: dict[str, list[str]] = {'formal': [], 'pre_sim': [], 'drc': [], 'lvs': [], 'pex_post_sim': []}
     for chk in required_checks:
-        buckets[_classify_check_stage(chk)].append(chk)
+        buckets[_classify_check_stage(chk, check_stages=check_stages)].append(chk)
+    waived = waived_stages if isinstance(waived_stages, dict) else {}
     out = {}
+    missing_top: list[str] = []
     for stage, names in buckets.items():
         if not names:
-            out[stage] = 'N/A'
+            if require_top_stages and stage in _TOP_REQUIRED_STAGES:
+                reason = str(waived.get(stage) or '').strip()
+                if reason:
+                    out[stage] = f'WAIVED ({reason[:60]})'
+                else:
+                    out[stage] = f'MISSING ({stage} required for top integration)'
+                    missing_top.append(stage)
+            else:
+                out[stage] = 'N/A'
             continue
         failed = [n for n in names if measured_checks.get(n) == 'Fail']
         missing = [n for n in names if n not in measured_checks]
@@ -468,7 +500,7 @@ def _summarize_stage_buckets(required_checks, measured_checks):
             out[stage] = f'PENDING ({", ".join(missing)})'
         else:
             out[stage] = 'PASS'
-    return out
+    return out, missing_top
 
 
 def _resolve_artifact_sha(preferred_keys, sources):
@@ -669,7 +701,11 @@ def build_chip_layer0_signoff(
         corners = list(meas.get('corners') or gate_cfg.get('corners') or ['tt'])
         corner_label = ','.join(str(c) for c in corners)
 
-        stages = _summarize_stage_buckets(gate_cfg['required_checks'], measured_checks)
+        stages, _ = _summarize_stage_buckets(
+            gate_cfg['required_checks'],
+            measured_checks,
+            check_stages=gate_cfg.get('check_stages'),
+        )
         node_valid = d_node.get('status') == 'Valid' and wid not in failed_works
         can_to = bool(node_valid and all(stage_status(stages[k]) == 'PASS' for k in stages))
         layer0_nodes.append({
@@ -745,6 +781,7 @@ def build_chip_layer0_signoff(
     for mcid in chk_eval['missing_checks']:
         hard_blockers.append(f'missing_budget_check_node: {mcid} declared in frozen DAG is missing from dag_report')
 
+    top_integ_node = resolve_top_integration_node(plan, require_unambiguous=True) or ''
     ig_cfg = plan.get('integration_gate') if isinstance(plan.get('integration_gate'), dict) else None
     for iid in list((plan.get('dag') or {}).get('integration_nodes') or []):
         d_node = dag_nodes.get(iid) or {}
@@ -754,9 +791,20 @@ def build_chip_layer0_signoff(
             raw_i_checks = i_meas.get('checks')
             i_checks: dict = raw_i_checks if isinstance(raw_i_checks, dict) else {}
             i_corners = ','.join(str(c) for c in (i_meas.get('corners') or ig_cfg['corners']))
-            stages = _summarize_stage_buckets(ig_cfg['required_checks'], i_checks)
+            stages, missing_top_stages = _summarize_stage_buckets(
+                ig_cfg['required_checks'],
+                i_checks,
+                check_stages=ig_cfg.get('check_stages'),
+                require_top_stages=(iid == top_integ_node or not top_integ_node),
+                waived_stages=ig_cfg.get('waived_stages'),
+            )
             i_ok = d_node.get('status') == 'Valid' and (i_res.get('gate') or {}).get('result') == 'Pass'
-            can_to = bool(i_ok and all(stage_status(stages[k]) == 'PASS' for k in stages))
+            can_to = bool(i_ok and not missing_top_stages and all(stage_status(stages[k]) == 'PASS' for k in stages))
+            for st in missing_top_stages:
+                hard_blockers.append(
+                    f'missing_top_integration_stage:{iid}.{st} '
+                    f'(declare a check with check_stages[{st!r}] or explicit integration_gate.waived_stages[{st!r}])'
+                )
             layer0_nodes.append({
                 'id': iid,
                 'node_type': 'integration',
@@ -795,7 +843,6 @@ def build_chip_layer0_signoff(
                 'can_tapeout': False,
             })
 
-    top_integ_node = resolve_top_integration_node(plan, require_unambiguous=True) or ''
     # R3: A declared top Integration is the only source of tapeout artifacts. Block-level files never stand in for it.
     # Without one, a single Work is the chip, and several Works may offer only chip-level keys that agree.
     chip_nodes = [('integration', top_integ_node)] if top_integ_node else [('work', wid) for wid in all_work_ids]

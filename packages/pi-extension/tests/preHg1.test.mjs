@@ -227,7 +227,8 @@ function makeCtx({
         return { exitCode: 0, stdout: JSON.stringify({ valid: true, errors: [] }), stderr: '' };
       }
       if (cmd.includes('ralplan-check')) {
-        lastRalplanSubmitted = JSON.parse(opts?.env?.PRISM_RALPLAN_PAYLOAD ?? '{}');
+        const raw = opts?.env?.PRISM_RALPLAN_FILE ? readFileSync(opts.env.PRISM_RALPLAN_FILE, 'utf8') : '{}';
+        lastRalplanSubmitted = JSON.parse(raw);
         return {
           exitCode: ralplanFreezeAllowed ? 0 : 1,
           stdout: JSON.stringify({
@@ -1102,7 +1103,8 @@ test('r17: host-authoritative critic model prevents Gemini same_vendor_critic re
           };
         }
         if (cmd.includes('schema --validate') && opts?.env?.PRISM_SCHEMA_NAME === 'critic_review') {
-          const payload = JSON.parse(opts?.env?.PRISM_SCHEMA_PAYLOAD ?? '{}');
+          const raw = opts?.env?.PRISM_SCHEMA_FILE ? readFileSync(opts.env.PRISM_SCHEMA_FILE, 'utf8') : '{}';
+          const payload = JSON.parse(raw);
           criticValidatedModels.push(payload.model);
           const sameVendor = String(payload.model || '').startsWith('openai-codex/');
           return {

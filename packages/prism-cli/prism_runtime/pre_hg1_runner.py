@@ -26,7 +26,7 @@ from prism_core.pre_hg1 import resolve_reserve_policy, validate_feasibility_stud
 from prism_core.work_contract import validate_oracle_path
 
 from .documents import parse_dag, parse_json, parse_quantities
-from .git_snapshot import Revision, git, require_external
+from .git_snapshot import Revision, check_snapshot_capacity, git, require_external
 from .interview_session import (
     build_starter_intent_spec,
     format_interview_report_text,
@@ -483,6 +483,30 @@ def run_ralplan_evidence_pass(
     halted = _check_contract(ctx)
     if halted is not None:
         return halted
+    plan_for_cap = parse_json(files[PLAN_PATH]) if PLAN_PATH in files else {}
+    ws_count = sum(
+        len(t.get('write_scope') or [])
+        for t in (plan_for_cap.get('subagent_tasks') or {}).values()
+        if isinstance(t, dict)
+    )
+    cap = check_snapshot_capacity(root_path, commit, planned_write_scope_count=ws_count)
+    if not cap['ok']:
+        return ctx.halt(
+            'Snapshot Capacity Pre-Check',
+            f'Repository snapshot capacity exceeded: {"; ".join(cap["blockers"])}',
+            [{
+                'code': 'SNAPSHOT_CAPACITY_EXCEEDED',
+                'target': 'repository',
+                'node': 'skeleton',
+                'actual': f'{cap["projected_files"]} files / {cap["total_bytes"]} bytes',
+                'threshold': 'snapshot limits',
+                'next_action': '不要な大容量ファイルを .gitignore または外部成果物ディレクトリへ移し、コミット後に再実行してください',
+                'owner': 'human',
+            }],
+            'snapshot_capacity_exceeded',
+            '; '.join(cap['blockers']),
+            snapshot_capacity=cap,
+        )
     toolchain_provenance, halted = _check_toolchain(ctx)
     if halted is not None:
         return halted
@@ -599,6 +623,7 @@ def run_ralplan_evidence_pass(
         'compiled_graph_sha256': compiled_graph['compiled_graph_sha256'],
         'critical_path_works': compiled_graph['critical_path_works'],
         'max_parallelism': compiled_graph['max_parallelism'],
+        'snapshot_capacity': cap,
         **({'oracle_controls': controls} if controls['present'] else {}),
         **({'l1_controls': l1_ctrl} if l1_ctrl['present'] else {}),
         **({'toolchain_provenance': toolchain_provenance} if toolchain_provenance is not None else {}),

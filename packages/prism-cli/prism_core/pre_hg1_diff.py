@@ -20,6 +20,7 @@ Fail-closed J-06 policy:
   confused with "no change".
 """
 import ast
+import hashlib
 import json
 import re
 from typing import Any
@@ -54,14 +55,15 @@ _CORNER_TOKENS_TYP = frozenset({'res_typ', 'cap_typ', 'mos_tt', 'tt', 'typ', 'ty
 _TOKEN_RE = re.compile(r'\b[A-Za-z][A-Za-z0-9_]{1,40}\b')
 _MIN_KEY_HINTS = (
     'min', 'margin', 'floor', 'reserve', 'shield', 'isolation', 'psrr', 'pm',
-    'gain', 'startup', 'iphoto', 'leak', 'noise', 'drift', 'stress', 'lo', 'low',
+    'gain', 'startup', 'iphoto', 'leak', 'noise', 'drift', 'stress',
 )
 _MAX_KEY_HINTS = (
     'max', 'cap', 'limit', 'ceiling', 'budget', 'idd', 'iq', 'power', 'area',
-    'offset', 'ripple', 'drop', 'overshoot', 'undershoot', 'settle', 'timeout', 'hi', 'high',
+    'offset', 'ripple', 'drop', 'overshoot', 'undershoot', 'settle', 'timeout',
 )
 _PERMISSIVE_BOOL_HINTS = ('allow', 'skip', 'ignore', 'bypass', 'relax', 'ideal', 'disable', 'waive')
-_STRICT_BOOL_HINTS = ('require', 'enforce', 'strict', 'check', 'enable', 'verify', 'assert')
+_PREDICATE_RESULT_BOOL_HINTS = ('ok', 'pass', 'passed', 'valid', 'clean', 'match', 'done', 'ready', 'result')
+_STRICT_BOOL_HINTS = ('require_', 'enforce_', 'strict_')
 
 
 def _safe_json(raw: bytes | None) -> dict[str, Any]:
@@ -135,10 +137,10 @@ def _classify_bound_direction(key: str) -> str:
         return 'lower_is_stricter'
     if any(p in ('min', 'margin', 'floor', 'reserve', 'lower') or low.endswith('_min') or low.startswith('min_') for p in parts):
         return 'higher_is_stricter'
-    if any(p in ('lo', 'low') for p in parts):
-        return 'higher_is_stricter'
-    if any(p in ('hi', 'high') for p in parts):
-        return 'lower_is_stricter'
+    # B-2 / K-03: lo/low and hi/high are ambiguous (could be a sweep range where raising lo / lowering hi
+    # SHRINKS tested coverage, or a spec window). Treat as unknown (fail-closed) rather than auto-tightening.
+    if any(p in ('lo', 'low', 'hi', 'high') for p in parts):
+        return 'unknown'
     if any(h in low for h in _MIN_KEY_HINTS):
         return 'higher_is_stricter'
     if any(h in low for h in _MAX_KEY_HINTS):
@@ -321,11 +323,18 @@ def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
                 if tl in _CORNER_TOKENS_WORST or tl in _CORNER_TOKENS_TYP:
                     corner_counts[tl] = corner_counts.get(tl, 0) + 1
 
+    functions: dict[str, tuple[int, int]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            end_ln = getattr(node, 'end_lineno', None) or node.lineno
+            functions[node.name] = (node.lineno, end_ln)
+
     return {
         'parsed': True,
         'scalars': scalars,
         'sweeps': sweeps,
         'returns': returns,
+        'functions': functions,
         'assert_count': assert_count,
         'trivial_true_asserts': trivial_true_asserts,
         'pass_literals': pass_literals,
@@ -382,16 +391,22 @@ def compute_pre_hg1_condition_diff(
     head_revision: str = '',
 ) -> dict[str, Any]:
     """Mechanically diff Pre-HG1 governance and verify conditions between two committed snapshots."""
+    # B-2 / K-05: Track ALL files under governance/ and verify/ (including verify/fixtures/ and non-.py files).
     tracked_keys = sorted(
         k for k in (set(base_files.keys()) | set(head_files.keys()))
-        if k.startswith(_TRACKED_PREFIXES) and not k.startswith('verify/fixtures/')
+        if k.startswith(_TRACKED_PREFIXES)
     )
     changed_files = [k for k in tracked_keys if base_files.get(k) != head_files.get(k)]
 
     relaxations: list[dict[str, Any]] = []
     tightenings: list[dict[str, Any]] = []
+    needs_review: list[dict[str, Any]] = []
     other_changes: list[dict[str, Any]] = []
     unclassified_changes: list[dict[str, Any]] = []
+
+    def _item_id(file_path: str, kind: str, target: str, before: str, after: str) -> str:
+        raw = f'{file_path}|{kind}|{target}|{before[:160]}|{after[:160]}'.encode('utf-8')
+        return hashlib.sha256(raw).hexdigest()[:16]
 
     def _add(
         bucket: list[dict[str, Any]],
@@ -404,6 +419,7 @@ def compute_pre_hg1_condition_diff(
         line: int | None = None,
     ) -> None:
         entry: dict[str, Any] = {
+            'id': _item_id(file_path, kind, target, before, after),
             'file': file_path,
             'kind': kind,
             'target': target,
@@ -506,6 +522,53 @@ def compute_pre_hg1_condition_diff(
                 bucket = relaxations if relaxed else tightenings
                 _add(bucket, 'governance/plan.json', f'compute_budget_{ck}', f'compute_budget.{ck}', str(ov), str(nv), f'compute_budget.{ck} changed ({ov} -> {nv})')
 
+        # B-2 / K-32: Compare ALL remaining plan.json fields (timeouts, integration_gate, check_stages,
+        # subagent_tasks, dag, abort_policy, ralplan, etc.) so no plan mutation produces 0 diff.
+        def _diff_plan_misc(prefix: str, old_obj: Any, new_obj: Any) -> None:
+            if old_obj == new_obj:
+                return
+            if isinstance(old_obj, dict) and isinstance(new_obj, dict):
+                for key in sorted(set(old_obj) | set(new_obj)):
+                    sub_path = f'{prefix}.{key}' if prefix else str(key)
+                    if key not in old_obj:
+                        bkt = relaxations if key == 'waived_stages' else needs_review
+                        _add(bkt, 'governance/plan.json', 'plan_field_added', sub_path, '<absent>', str(new_obj[key]), f'plan.json field {sub_path} added')
+                    elif key not in new_obj:
+                        bkt = relaxations if prefix in ('', 'integration_gate', 'timeouts') else needs_review
+                        _add(bkt, 'governance/plan.json', 'plan_field_removed', sub_path, str(old_obj[key]), '<removed>', f'plan.json field {sub_path} removed')
+                    else:
+                        _diff_plan_misc(sub_path, old_obj[key], new_obj[key])
+                return
+            if isinstance(old_obj, list) and isinstance(new_obj, list) and all(isinstance(x, str) for x in old_obj + new_obj):
+                sb, sh = set(old_obj), set(new_obj)
+                for removed in sorted(sb - sh):
+                    _add(relaxations, 'governance/plan.json', 'plan_list_entry_removed', prefix, removed, '<removed>', f'plan.json {prefix} removed {removed!r}')
+                for added in sorted(sh - sb):
+                    _add(tightenings if prefix.endswith(('required_checks', 'corners')) else needs_review, 'governance/plan.json', 'plan_list_entry_added', prefix, '<absent>', added, f'plan.json {prefix} added {added!r}')
+                return
+            _add(needs_review, 'governance/plan.json', 'plan_field_changed', prefix, str(old_obj), str(new_obj), f'plan.json field {prefix} changed ({old_obj!r} -> {new_obj!r})')
+
+        for top_key in sorted((set(p_base) | set(p_head)) - {'atomic_gates', 'compute_budget'}):
+            if p_base.get(top_key) != p_head.get(top_key):
+                if top_key in p_base and top_key not in p_head:
+                    bkt = relaxations if top_key in ('integration_gate', 'timeouts', 'abort_policy') else needs_review
+                    _add(bkt, 'governance/plan.json', 'plan_section_removed', top_key, str(p_base[top_key]), '<removed>', f'plan.json section {top_key} removed')
+                elif top_key not in p_base and top_key in p_head:
+                    _add(needs_review, 'governance/plan.json', 'plan_section_added', top_key, '<absent>', str(p_head[top_key]), f'plan.json section {top_key} added')
+                else:
+                    _diff_plan_misc(top_key, p_base[top_key], p_head[top_key])
+
+        # Also check extra keys inside atomic_gates.<wid> (e.g., check_stages, oracle_cmd, expected_fail_checks)
+        for wid in sorted(set(ag_base) & set(ag_head)):
+            raw_gb = ag_base.get(wid)
+            raw_gh = ag_head.get(wid)
+            gb_d: dict[str, Any] = raw_gb if isinstance(raw_gb, dict) else {}
+            gh_d: dict[str, Any] = raw_gh if isinstance(raw_gh, dict) else {}
+            handled_ag = {'corners', 'required_checks', 'budget_axes', 'pre_hg1_control_mode'}
+            for extra_k in sorted((set(gb_d) | set(gh_d)) - handled_ag):
+                if gb_d.get(extra_k) != gh_d.get(extra_k):
+                    _diff_plan_misc(f'atomic_gates.{wid}.{extra_k}', gb_d.get(extra_k), gh_d.get(extra_k))
+
     # 4. verify/*.py (True Python AST diff — catches all 15 J-06 classes fail-closed!)
     verify_py_files = sorted(k for k in changed_files if k.startswith('verify/') and k.endswith('.py'))
     for vpath in verify_py_files:
@@ -559,12 +622,20 @@ def compute_pre_hg1_condition_diff(
                 low_name = name.lower()
 
                 if b_kind == 'bool' and h_kind == 'bool':
-                    # True->False on allow_ideal/skip/relax is tightening; False->True or unknown bool flip is relaxation!
+                    # B-2 / K-02: Assigning True to a check/predicate variable is ALWAYS relaxation.
+                    # Only explicit config enforcement flags (require_*, enforce_*, strict_*) False->True
+                    # or permissive flags (allow_*, skip_*, ...) True->False count as tightening.
                     is_permissive = any(h in low_name for h in _PERMISSIVE_BOOL_HINTS)
-                    is_strict = any(h in low_name for h in _STRICT_BOOL_HINTS)
+                    is_predicate = any(
+                        p in _PREDICATE_RESULT_BOOL_HINTS
+                        for p in re.split(r'[._\[\]-]+', low_name)
+                    )
+                    is_strict_flag = (not is_predicate) and any(
+                        low_name.startswith(h) or f'.{h}' in low_name for h in _STRICT_BOOL_HINTS
+                    )
                     if is_permissive and b_body == 'True' and h_body == 'False':
                         _add(tightenings, vpath, 'verify_bool_tightened', name, b_body, h_body, f'Permissive flag {name} tightened ({b_body} -> {h_body})', line=hline)
-                    elif is_strict and b_body == 'False' and h_body == 'True':
+                    elif is_strict_flag and b_body == 'False' and h_body == 'True':
                         _add(tightenings, vpath, 'verify_bool_tightened', name, b_body, h_body, f'Strict flag {name} enabled ({b_body} -> {h_body})', line=hline)
                     else:
                         _add(relaxations, vpath, 'verify_bool_relaxed', name, b_body, h_body, f'Verification boolean {name} changed ({b_body} -> {h_body}) — fail-closed relaxation', line=hline)
@@ -684,28 +755,113 @@ def compute_pre_hg1_condition_diff(
                     f'Worst-case corner token {wtok!r} reduced in {vpath} ({b_cnt} -> {h_cnt}){extra}',
                 )
 
+        # 4d-bis. B-2 / K-24: Newly added non-trivial helper/check functions are tightenings/needs_review,
+        # not relaxations (unless they trivially return True/'Pass' without any expression return).
+        fn_b: dict[str, tuple[int, int]] = fb.get('functions') or {}
+        fn_h: dict[str, tuple[int, int]] = fh.get('functions') or {}
+        for fn_name in sorted(set(fn_h) - set(fn_b)):
+            start_ln, end_ln = fn_h[fn_name]
+            fn_rets = ret_h.get(fn_name) or []
+            only_const_pass = bool(fn_rets) and all(k in ('const_true', 'const_pass') for k, _ in fn_rets)
+            for ln in range(start_ln, end_ln + 1):
+                covered_lines.add(ln)
+            if only_const_pass:
+                _add(
+                    relaxations,
+                    vpath,
+                    'predicate_replaced_with_true',
+                    f'{fn_name}.return',
+                    '<absent>',
+                    'const_true/Pass',
+                    f'Newly added function {fn_name} in {vpath} unconditionally returns True/Pass',
+                    line=start_ln,
+                )
+            else:
+                _add(
+                    tightenings,
+                    vpath,
+                    'verify_function_added',
+                    fn_name,
+                    '<absent>',
+                    f'def {fn_name}(...)',
+                    f'New verification function {fn_name} added in {vpath}',
+                    line=start_ln,
+                )
+
         # 4e. J-06: Surface ANY remaining non-comment code line changes so "not found" != "no change"!
+        # B-2: Use content-hash target instead of line numbers so approvals survive line shifts.
         uncls = _line_diff_unclassified(vpath, fb['lines'], fh['lines'], covered_lines)
         if uncls:
             unclassified_changes.extend(uncls[:32])
             line_nums = ', '.join(f'L{u["line"]}' for u in uncls[:8])
             if len(uncls) > 8:
                 line_nums += f' (+{len(uncls) - 8})'
+            sig_src = '\n'.join(f'{u["before"]}=>{u["after"]}' for u in uncls).encode('utf-8')
+            sig_hash = hashlib.sha256(sig_src).hexdigest()[:8]
             _add(
                 relaxations,
                 vpath,
                 'verify_unclassified_code_change',
-                f'{vpath}:{line_nums}',
+                f'{vpath}#{sig_hash}',
                 uncls[0]['before'],
                 uncls[0]['after'],
                 f'Unclassified verification logic change in {vpath} at {line_nums} (must be reviewed; fail-closed)',
                 line=uncls[0]['line'],
             )
 
+    # 5. B-2 / K-05: Non-.py files under verify/ (including verify/fixtures/*)
+    verify_other_files = sorted(k for k in changed_files if k.startswith('verify/') and not k.endswith('.py'))
+    for vpath in verify_other_files:
+        in_base = vpath in base_files
+        in_head = vpath in head_files
+        is_bad_fixture = '/bad/' in vpath or vpath.endswith('/expected-fail.json')
+        if in_base and not in_head:
+            _add(
+                relaxations,
+                vpath,
+                'verify_fixture_removed' if vpath.startswith('verify/fixtures/') else 'verify_file_removed',
+                vpath,
+                f'{len(base_files[vpath])} bytes',
+                '<removed>',
+                f'Verification file {vpath} was deleted',
+            )
+        elif not in_base and in_head:
+            bkt = tightenings if is_bad_fixture else needs_review
+            _add(
+                bkt,
+                vpath,
+                'verify_fixture_added' if vpath.startswith('verify/fixtures/') else 'verify_file_added',
+                vpath,
+                '<absent>',
+                f'{len(head_files[vpath])} bytes',
+                f'Verification file {vpath} was added',
+            )
+        else:
+            bkt = relaxations if is_bad_fixture else needs_review
+            _add(
+                bkt,
+                vpath,
+                'verify_bad_fixture_modified' if is_bad_fixture else 'verify_file_modified',
+                vpath,
+                hashlib.sha256(base_files[vpath]).hexdigest()[:12],
+                hashlib.sha256(head_files[vpath]).hexdigest()[:12],
+                f'Verification file {vpath} was modified',
+            )
+
+    truncated_counts = {
+        'relaxations': max(0, len(relaxations) - 64),
+        'tightenings': max(0, len(tightenings) - 64),
+        'needs_review': max(0, len(needs_review) - 64),
+        'other_changes': max(0, len(other_changes) - 64),
+        'unclassified_changes': max(0, len(unclassified_changes) - 64),
+    }
+    total_truncated = sum(truncated_counts.values())
+    trunc_note = f' (truncated: +{total_truncated} omitted)' if total_truncated > 0 else ''
     summary = (
         f'{len(relaxations)} relaxation(s), {len(tightenings)} tightening(s), '
-        f'{len(other_changes)} other change(s), {len(unclassified_changes)} unclassified line(s) '
-        f'across {len(changed_files)} tracked governance/verify file(s)'
+        f'{len(needs_review)} needs_review, {len(other_changes)} other change(s), '
+        f'{len(unclassified_changes)} unclassified line(s) '
+        f'across {len(changed_files)} tracked governance/verify file(s){trunc_note}'
     )
     out = {
         'schema': PRE_HG1_DIFF_SCHEMA,
@@ -713,12 +869,16 @@ def compute_pre_hg1_condition_diff(
         'head_revision': head_revision,
         'changed_files': changed_files,
         'relaxation_detected': len(relaxations) > 0,
+        'requires_review': len(relaxations) > 0 or len(needs_review) > 0,
         'relaxation_count': len(relaxations),
         'tightening_count': len(tightenings),
+        'needs_review_count': len(needs_review),
         'other_change_count': len(other_changes),
         'unclassified_change_count': len(unclassified_changes),
+        'truncated_counts': truncated_counts,
         'relaxations': relaxations[:64],
         'tightenings': tightenings[:64],
+        'needs_review': needs_review[:64],
         'other_changes': other_changes[:64],
         'unclassified_changes': unclassified_changes[:64],
         'summary': summary,

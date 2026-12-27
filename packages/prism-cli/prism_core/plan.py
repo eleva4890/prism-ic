@@ -7,6 +7,34 @@ from .work_contract import validate_oracle_path
 
 SCHEMA = 'prism.development-plan/v1'
 PLAN_PATH = 'governance/plan.json'
+VALID_CHECK_STAGES = ('formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim', 'connectivity', 'shuttle_precheck')
+TOP_REQUIRED_STAGES = ('drc', 'lvs', 'pex_post_sim')
+
+
+def _validate_check_stages(raw, required_checks, label):
+    if not isinstance(raw, dict):
+        raise ValueError(f'{label} must be an object mapping check IDs to stages')
+    req_set = set(required_checks)
+    seen = set()
+    for chk, st in raw.items():
+        chk_clean = text(chk, label)
+        if chk_clean != chk or chk_clean not in req_set:
+            raise ValueError(f'{label} references undeclared check: {chk!r}')
+        if st not in VALID_CHECK_STAGES:
+            raise ValueError(f'{label}.{chk_clean} must be one of {VALID_CHECK_STAGES}, got {st!r}')
+        seen.add(chk_clean)
+    missing = sorted(req_set - seen)
+    if missing:
+        raise ValueError(f'{label} must classify every required_check; missing: {missing}')
+
+
+def _validate_waived_stages(raw, label):
+    if not isinstance(raw, dict):
+        raise ValueError(f'{label} must be an object mapping waived stage names to owner reasons')
+    for st, reason in raw.items():
+        if st not in TOP_REQUIRED_STAGES:
+            raise ValueError(f'{label} may only waive top stages {TOP_REQUIRED_STAGES}, got {st!r}')
+        text(reason, f'{label}.{st}')
 
 
 def _unique_strings(value, label, *, allow_empty=False):
@@ -128,6 +156,8 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
             allowed_gate_keys.add('expected_fail_checks')
         if 'reads_allocations_of' in gate:
             allowed_gate_keys.add('reads_allocations_of')
+        if 'check_stages' in gate:
+            allowed_gate_keys.add('check_stages')
         fields(gate, allowed_gate_keys, f'atomic_gates.{work_id}')
         ctrl_mode = gate.get('pre_hg1_control_mode', 'full')
         if ctrl_mode not in ('full', 'negative_only'):
@@ -171,7 +201,9 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
         text(gate['recipe'], f'atomic_gates.{work_id}.recipe')
         text(gate['testbench'], f'atomic_gates.{work_id}.testbench')
         _unique_strings(gate['corners'], f'atomic_gates.{work_id}.corners')
-        _unique_strings(gate['required_checks'], f'atomic_gates.{work_id}.required_checks')
+        req_checks = _unique_strings(gate['required_checks'], f'atomic_gates.{work_id}.required_checks')
+        if 'check_stages' in gate:
+            _validate_check_stages(gate['check_stages'], req_checks, f'atomic_gates.{work_id}.check_stages')
         axes = _unique_strings(gate['budget_axes'], f'atomic_gates.{work_id}.budget_axes')
         if isinstance(allocations, dict) and work_id in allocations:
             allowed_axes = set(allocations[work_id].keys())
@@ -194,7 +226,7 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
         if not isinstance(ig, dict):
             raise ValueError('integration_gate must be an object')
         allowed_ig = {'oracle_cmd', 'recipe', 'corners', 'required_checks'}
-        for opt in ('node', 'testbench'):
+        for opt in ('node', 'testbench', 'check_stages', 'waived_stages'):
             if opt in ig:
                 allowed_ig.add(opt)
         fields(ig, allowed_ig, 'integration_gate')
@@ -203,7 +235,11 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
         if 'testbench' in ig:
             text(ig['testbench'], 'integration_gate.testbench')
         _unique_strings(ig['corners'], 'integration_gate.corners')
-        _unique_strings(ig['required_checks'], 'integration_gate.required_checks')
+        ig_req = _unique_strings(ig['required_checks'], 'integration_gate.required_checks')
+        if 'check_stages' in ig:
+            _validate_check_stages(ig['check_stages'], ig_req, 'integration_gate.check_stages')
+        if 'waived_stages' in ig:
+            _validate_waived_stages(ig['waived_stages'], 'integration_gate.waived_stages')
         if not integrations:
             raise ValueError('integration_gate requires at least one Integration node in DAG')
         if 'node' in ig:

@@ -881,12 +881,12 @@ class SignoffAcceptance(OfflineCase):
                 detail = {'requires': 'Pass'} if budget_edge == 'unlock' else {'port': 'verdict'}
                 edges.append({'from': check, 'to': top, 'kind': budget_edge, **detail})
                 states[check] = {'status': 'Valid', 'verdict': 'Pass'}
-            plan['integration_gate'].update(node=top, required_checks=['top_lvs'])
+            plan['integration_gate'].update(node=top, required_checks=['top_drc', 'top_lvs', 'top_pex'])
             states[top] = {'status': 'Valid'}
             if measured:
                 integrations[top] = {
                     'gate': {'result': 'Pass'},
-                    'measurement': {'checks': {'top_lvs': 'Pass'}, 'artifacts': chip_artifacts},
+                    'measurement': {'checks': {'top_drc': 'Pass', 'top_lvs': 'Pass', 'top_pex': 'Pass'}, 'artifacts': chip_artifacts},
                 }
         else:
             del plan['integration_gate']

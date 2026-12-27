@@ -594,7 +594,11 @@ class R23AuditTests(unittest.TestCase):
                 'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 120},
             }
             if integrations:
-                plan['integration_gate'] = {'node': integrations[-1], 'required_checks': ['top_lvs'], 'corners': ['tt']}
+                plan['integration_gate'] = {
+                    'node': integrations[-1],
+                    'required_checks': ['top_drc', 'top_lvs', 'top_pex'],
+                    'corners': ['tt'],
+                }
             layer0 = build_chip_layer0_signoff(
                 dag_report={
                     'frozen_commit': frozen, 'candidate_commit': frozen, 'plan_sha256': digest(plan), 'freeze_verified': True,
@@ -605,7 +609,7 @@ class R23AuditTests(unittest.TestCase):
                         for w in works
                     },
                     'integration_results': {
-                        i: {'gate': {'result': 'Pass'}, 'measurement': _measurement(i, {'top_lvs': 'Pass'})} for i in integrations
+                        i: {'gate': {'result': 'Pass'}, 'measurement': _measurement(i, {'top_drc': 'Pass', 'top_lvs': 'Pass', 'top_pex': 'Pass'})} for i in integrations
                     },
                 },
                 hg1_manifest={'schema': 'prism.hg1-manifest/v1', 'project': 'r3', 'epoch': 1, 'commit_sha': frozen},
@@ -707,7 +711,11 @@ class R23AuditTests(unittest.TestCase):
                 'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 120},
             }
             if top:
-                plan['integration_gate'] = {'node': top, 'required_checks': ['top_lvs'], 'corners': ['tt']}
+                plan['integration_gate'] = {
+                    'node': top,
+                    'required_checks': ['top_drc', 'top_lvs', 'top_pex'],
+                    'corners': ['tt'],
+                }
             return build_chip_layer0_signoff(
                 dag_report={
                     'frozen_commit': frozen, 'candidate_commit': frozen, 'plan_sha256': digest(plan), 'freeze_verified': True,
@@ -717,7 +725,7 @@ class R23AuditTests(unittest.TestCase):
                         'checks': {'drc_clean': 'Pass'}, 'budget_usage': {'area_um2': 100}, 'artifacts': _artifacts(w),
                     }} for w in works},
                     'integration_results': {top: {
-                        'gate': {'result': 'Pass'}, 'measurement': {'checks': {'top_lvs': 'Pass'}, 'artifacts': _artifacts(top)},
+                        'gate': {'result': 'Pass'}, 'measurement': {'checks': {'top_drc': 'Pass', 'top_lvs': 'Pass', 'top_pex': 'Pass'}, 'artifacts': _artifacts(top)},
                     }} if top else {},
                 },
                 hg1_manifest={'schema': 'prism.hg1-manifest/v1', 'project': 'r3-collision', 'epoch': 1, 'commit_sha': frozen},
@@ -1558,7 +1566,7 @@ class R23AuditTests(unittest.TestCase):
                 'dag': {'work_nodes': works, 'integration_nodes': integrations},
                 'atomic_gates': {w: {'required_checks': ['drc_clean'], 'budget_axes': ['area_um2']} for w in works},
                 'subagent_tasks': {w: {'max_attempts': 4} for w in works},
-                'integration_gate': {'node': 'I_top', 'required_checks': ['top_lvs'], 'corners': ['tt']},
+                'integration_gate': {'node': 'I_top', 'required_checks': ['top_drc', 'top_lvs', 'top_pex'], 'corners': ['tt']},
                 'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 120},
             }
             hg1_manifest = {
@@ -1575,7 +1583,7 @@ class R23AuditTests(unittest.TestCase):
                     },
                     'integration_results': {
                         i: {'gate': {'result': 'Pass'}, 'measurement': {
-                            'checks': {'top_lvs': 'Pass'},
+                            'checks': {'top_drc': 'Pass', 'top_lvs': 'Pass', 'top_pex': 'Pass'},
                             'artifacts': {'final_gds': 'a' * 64, 'extracted_netlist': 'b' * 64},
                         }} for i in integrations
                     },

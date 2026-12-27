@@ -90,7 +90,10 @@ function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS } = 
       return { ref: sha256, sha256, path: sha256, bytes: text.length };
     },
     async shell(cmd, opts) {
-      log.shell.push({ cmd, env: opts?.env ?? {} });
+      const env = opts?.env ?? {};
+      const payloadFile = env.PRISM_RALPLAN_FILE ?? env.PRISM_SCHEMA_FILE;
+      const payloadText = payloadFile ? readFileSync(payloadFile, 'utf8') : undefined;
+      log.shell.push({ cmd, env, ...(payloadText !== undefined ? { payloadText } : {}) });
       if (cmd.includes('git rev-parse HEAD')) return ok(`${log.head}\n`);
       if (cmd.includes('git status')) return ok('');
       if (cmd.includes('git show')) return files[opts.env.PRISM_HEAD_FILE] ? ok(files[opts.env.PRISM_HEAD_FILE]) : ok('', 128);
@@ -157,8 +160,8 @@ test('the facade keeps the registered workflow contract', () => {
   const { description, input, output } = prismPreHg1Ralplan;
   assert.equal(
     createHash('sha256').update(JSON.stringify({ description, input, output })).digest('hex'),
-    '5bdda7d9203b691f115cf5458760a64ba215b3582c3357c8bf7fdebdbbd222b4',
-    'description, input and output must match the workflow before the split',
+    '3a4b251d04db0e040fa8a26c44ac965d35f7116e874ff16fa5d2cf4fad6a6b1e',
+    'description, input and output must match the workflow contract',
   );
 });
 
@@ -195,7 +198,7 @@ test('consensus records the committed reviewer model and never lets the report a
   ]);
   assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
   assert.deepEqual([report.freeze_allowed, report.can_promote, report.can_approve_from_file], [true, false, false]);
-  const submitted = JSON.parse(log.shell.find(call => call.cmd.includes('ralplan-check')).env.PRISM_RALPLAN_PAYLOAD);
+  const submitted = JSON.parse(log.shell.find(call => call.cmd.includes('ralplan-check')).payloadText);
   // Attribution comes from committed prism.json, not from the model name the LLM echoed.
   assert.equal(submitted.iterations[0].challenger_review.model, ARCHITECT);
   assert.equal(submitted.iterations[0].critic_review.model, REVIEWER);
@@ -319,4 +322,24 @@ test('the owner baseline guard runs on its own and compares before any inference
   const { report } = await guardOwnerBaseline(start('f'.repeat(40)));
   assert.deepEqual([report.status, report.base_revision_used], ['RELAXATION_APPROVAL_REQUIRED', HEAD]);
   assert.equal(log.agent.length, 0);
+});
+
+test('C-4 (K-18): ralplan-check passes >200 KiB payloads via temp file instead of env vars', async () => {
+  const { runRalplanCheck } = await import('../functions/preHg1Cli.ts');
+  const huge = { schema: 'prism.ralplan/v1', blob: 'x'.repeat(220_000) };
+  let capturedEnv = null;
+  let capturedBytes = 0;
+  const ctx = {
+    async shell(cmd, opts) {
+      capturedEnv = opts?.env ?? {};
+      assert.ok(!('PRISM_RALPLAN_PAYLOAD' in capturedEnv), 'must not put large payload in env var');
+      assert.ok(typeof capturedEnv.PRISM_RALPLAN_FILE === 'string' && capturedEnv.PRISM_RALPLAN_FILE.length > 0);
+      assert.match(cmd, /< "\$PRISM_RALPLAN_FILE"/);
+      capturedBytes = Buffer.byteLength(readFileSync(capturedEnv.PRISM_RALPLAN_FILE, 'utf8'), 'utf8');
+      return { exitCode: 0, stdout: JSON.stringify({ freeze_allowed: true, hard_blockers: [] }), stderr: '' };
+    },
+  };
+  const out = await runRalplanCheck(ctx, null, huge, null);
+  assert.equal(out.freeze_allowed, true);
+  assert.ok(capturedBytes > 200_000);
 });

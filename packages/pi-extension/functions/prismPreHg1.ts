@@ -8,6 +8,7 @@ import {
   type FindingItem,
   archiveJson,
   checkCleanWorktree,
+  loadApprovedRelaxations,
   readCommittedChipContext,
   resolveHeadCommitSha,
   resolvePlanTimeouts,
@@ -69,6 +70,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       max_workers: { type: 'integer', minimum: 1, maximum: 8 },
       base_revision: { type: 'string', minLength: 1, maxLength: 120 },
       allow_relaxation: { type: 'boolean' },
+      approved_relaxations_path: { type: 'string', minLength: 1, maxLength: 512 },
       approved_relaxations: {
         type: 'array',
         maxItems: 64,
@@ -172,15 +174,7 @@ function parseOptions(args: Readonly<Fields>) {
     wrapUpSec: num(args.wrap_up_sec),
     baseRevision: text(args.base_revision),
     allowRelaxation: args.allow_relaxation === true,
-    approvedRelaxations: (Array.isArray(args.approved_relaxations) ? args.approved_relaxations : [])
-      .filter((r): r is Fields => record(r) && typeof r.file === 'string' && typeof r.target === 'string')
-      .map((r): ApprovedRelaxation => ({
-        file: String(r.file).slice(0, 220),
-        target: String(r.target).slice(0, 120),
-        ...(typeof r.before === 'string' ? { before: r.before.slice(0, 240) } : {}),
-        ...(typeof r.after === 'string' ? { after: r.after.slice(0, 240) } : {}),
-        ...(typeof r.reason === 'string' ? { reason: r.reason.slice(0, 240) } : {}),
-      })),
+    approvedRelaxations: loadApprovedRelaxations(args.approved_relaxations, text(args.approved_relaxations_path)),
     autoRepairSteps: args.auto_repair_steps === true || initialFindings.length > 0,
     fastCheckSteps: args.fast_check_steps === true,
     cacheDir: text(args.cache_dir),
