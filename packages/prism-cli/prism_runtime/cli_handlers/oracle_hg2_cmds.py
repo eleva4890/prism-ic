@@ -189,10 +189,11 @@ def _hg2_layer0(args: Any) -> int:
 
 def _hg2_decision(args: Any) -> Any:
     from .. import hg2_chip
+    # RB3-01 / RC3-01: Official hg2-decision ALWAYS enforces Gate-authoritative fresh verification.
     dag_kw = {
         'dag_report_path': args.dag_report,
         'hg1_manifest_path': args.hg1_manifest,
-        'verify_fresh': bool(args.verify_fresh),
+        'verify_fresh': True,
         'budget_ledger': args.budget_ledger,
         'trial_ledger': args.trial_ledger,
     }
@@ -576,14 +577,15 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_dec.add_argument(
         '--verify-fresh',
         action='store_true',
-        help='Gate-authoritative verification: re-execute oracle-dag freshly from frozen+candidate commits (receipts_in=None) and cross-check layer0.json',
+        default=True,
+        help='Gate-authoritative verification (always enforced): re-execute oracle-dag freshly from frozen+candidate commits (receipts_in=None)',
     )
     h2_dec.add_argument(
         '--dag-report',
         type=Path,
-        help='oracle-dag JSON to deterministically rebuild and cross-verify layer0.json (required unless --verify-fresh is set)',
+        help='optional auxiliary oracle-dag JSON for additional exact Layer-0 cross-check (never replaces mandatory fresh Gate execution)',
     )
-    h2_dec.add_argument('--hg1-manifest', type=Path, help='HG1 manifest JSON paired with --verify-fresh or --dag-report')
+    h2_dec.add_argument('--hg1-manifest', type=Path, help='HG1 manifest JSON required for Gate fresh verification')
     h2_dec.add_argument('--budget-ledger', type=Path, help='external compute budget accounting JSON path for Layer-0 rebuild/fresh verification')
     h2_dec.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path for Layer-0 rebuild/fresh verification')
     h2_dec.add_argument('--confirm-subject', help='expected HG2 subject_sha256 (required with --decision)')

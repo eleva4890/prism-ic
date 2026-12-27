@@ -11,6 +11,7 @@ from typing import Any
 
 from prism_core import hg1
 from prism_core.canonical import canonical, commit_sha, digest, fields, hex_digest
+from prism_core.compute_budget import evaluate_compute_budget_compliance
 from prism_core.dag import compile_dag
 from prism_core.hg2_dossier import (
     HUMAN_TO_LEAN_CHOICE,
@@ -331,10 +332,18 @@ def _verify_trustful_hg2(owner: dict[str, Any], payload: bytes, signature: str) 
         raise ValueError('invalid trustful HG2 signature')
 
 
-def _assert_fresh_layer0_matches(layer0: dict[str, Any], fresh_l0: dict[str, Any]) -> None:
-    """Verify every authoritative field of layer0.json against Gate's fresh oracle-dag re-execution (Option D1)."""
+def _assert_fresh_layer0_matches(
+    layer0: dict[str, Any],
+    fresh_l0: dict[str, Any],
+    *,
+    strict_budget_exact: bool = False,
+) -> None:
+    """Verify every authoritative field of layer0.json against Gate's fresh oracle-dag re-execution (Option D1/RB3-01/RB3-03/RB3-04/RC3-01)."""
+    if layer0.get('diagnostic_reused_receipts'):
+        raise ValueError('diagnostic Layer-0 built with --allow-reused-receipts cannot enter official HG2 decision')
     for key in (
         'project', 'parent_hg1', 'candidate_id', 'worktree_ref', 'official_ci_run_id',
+        'fallback_archive_refs', 'visuals',
         'all_can_tapeout', 'hg1_freeze_intact', 'nodes', 'must_checks', 'hard_blockers',
     ):
         if canonical(layer0.get(key)) != canonical(fresh_l0.get(key)):
@@ -348,23 +357,32 @@ def _assert_fresh_layer0_matches(layer0: dict[str, Any], fresh_l0: dict[str, Any
     for akey in ('final_gds_sha256', 'extracted_netlist_sha256'):
         if l0_arts.get(akey) != f_arts.get(akey):
             raise ValueError(f'layer0.tapeout_artifacts.{akey} does not match fresh Gate oracle-dag verification')
-    if layer0.get('artifact_manifest_sha256') and fresh_l0.get('artifact_manifest_sha256') != layer0['artifact_manifest_sha256']:
+    # RB3-03: Enforce presence AND value equality for artifact_manifest_sha256 (stripping it cannot skip archive verification).
+    if fresh_l0.get('artifact_manifest_sha256') != layer0.get('artifact_manifest_sha256'):
         raise ValueError('layer0.artifact_manifest_sha256 does not match fresh Gate oracle-dag verification')
     l0_bud = layer0.get('budget_accounting') or {}
     f_bud = fresh_l0.get('budget_accounting') or {}
-    for bkey in ('hard_cap_usd_cents', 'max_cpu_minutes', 'max_attempts', 'usage_verified'):
+    if strict_budget_exact:
+        if canonical(l0_bud) != canonical(f_bud):
+            raise ValueError('layer0.budget_accounting does not match fresh Gate ledger verification')
+        return
+    if set(l0_bud.keys()) != set(f_bud.keys()):
+        raise ValueError('layer0.budget_accounting keys do not match fresh Gate verification')
+    for bkey in ('hard_cap_usd_cents', 'max_cpu_minutes', 'max_attempts', 'usage_verified', 'spent_usd_cents'):
         if l0_bud.get(bkey) != f_bud.get(bkey):
             raise ValueError(f'layer0.budget_accounting.{bkey} does not match fresh Gate verification')
     if l0_bud.get('max_tokens') != f_bud.get('max_tokens'):
         raise ValueError('layer0.budget_accounting.max_tokens does not match fresh Gate verification')
-    for mon_key in ('spent_usd_cents', 'spent_cpu_minutes', 'attempts_used'):
+    if l0_bud.get('spent_tokens') != f_bud.get('spent_tokens'):
+        raise ValueError('layer0.budget_accounting.spent_tokens does not match fresh Gate verification')
+    for mon_key in ('spent_cpu_minutes', 'attempts_used'):
         if int(l0_bud.get(mon_key, 0)) < int(f_bud.get(mon_key, 0)):
             raise ValueError(
                 f'layer0.budget_accounting.{mon_key} ({l0_bud.get(mon_key)}) is below fresh/ledger verified '
                 f'minimum ({f_bud.get(mon_key)})'
             )
-    if 'spent_tokens' in f_bud and int(l0_bud.get('spent_tokens', 0)) < int(f_bud['spent_tokens']):
-        raise ValueError('layer0.budget_accounting.spent_tokens is below fresh/ledger verified minimum')
+    if evaluate_compute_budget_compliance(l0_bud) != evaluate_compute_budget_compliance(f_bud):
+        raise ValueError('layer0.budget_accounting compliance disagrees with fresh Gate verification')
 
 
 def _execute_fresh_verification(
@@ -377,9 +395,9 @@ def _execute_fresh_verification(
     budget_ledger: Path | None = None,
     trial_ledger: Path | None = None,
 ) -> dict[str, Any]:
-    """Gate-authoritative fresh oracle-dag execution (receipts_in=None) run outside Personal flock (Option D1)."""
+    """Gate-authoritative fresh oracle-dag execution (receipts_in=None) run outside Personal flock (Option D1/RB3-01/RC3-01)."""
     if hg1_manifest_path is None:
-        raise ValueError('--verify-fresh requires --hg1-manifest')
+        raise ValueError('hg2-decision requires --hg1-manifest for mandatory Gate fresh verification')
     require_external(root_path, layer0_path)
     require_external(root_path, hg1_manifest_path)
     if budget_ledger is not None:
@@ -420,14 +438,27 @@ def _execute_fresh_verification(
             raise ValueError('fresh Gate oracle-dag did not cryptographically verify HG1 Freeze')
         if fresh_dag.get('reused_works'):
             raise ValueError('fresh Gate oracle-dag unexpectedly reported reused_works')
+        fresh_art_arg: Path | None = None
+        art_m_path = fresh_art_dir / 'artifact_manifest.json'
+        if art_m_path.is_file():
+            art_m_doc = load_json(art_m_path)
+            if isinstance(art_m_doc, dict) and bool(art_m_doc.get('nodes')):
+                fresh_art_arg = fresh_art_dir
+            else:
+                fresh_dag.pop('artifact_manifest_sha256', None)
+                fresh_dag.pop('artifact_manifest_path', None)
         fresh_dag_path = scratch_p / 'fresh_dag.json'
         fresh_dag_path.write_bytes(canonical(fresh_dag) + b'\n')
         raw_bud_obj = layer0.get('budget_accounting')
         raw_bud: dict[str, Any] = raw_bud_obj if isinstance(raw_bud_obj, dict) else {}
-        l0_usd = raw_bud.get('spent_usd_cents') if raw_bud.get('usage_verified') is True else None
-        l0_cpu = raw_bud.get('spent_cpu_minutes') if raw_bud.get('usage_verified') is True else None
-        l0_tok = raw_bud.get('spent_tokens') if raw_bud.get('usage_verified') is True else None
-        fresh_art_arg = fresh_art_dir if (fresh_art_dir / 'artifact_manifest.json').is_file() else None
+        if budget_ledger is not None:
+            l0_usd = None
+            l0_cpu = None
+            l0_tok = None
+        else:
+            l0_usd = raw_bud.get('spent_usd_cents') if raw_bud.get('usage_verified') is True else None
+            l0_cpu = raw_bud.get('spent_cpu_minutes') if raw_bud.get('usage_verified') is True else None
+            l0_tok = raw_bud.get('spent_tokens') if raw_bud.get('usage_verified') is True else None
         fresh_l0 = build_layer0_from_dag(
             root_path,
             fresh_dag_path,
@@ -447,6 +478,7 @@ def _execute_fresh_verification(
         'frozen_commit': eff_hg1_commit,
         'candidate_commit': cand_commit,
         'fresh_l0': fresh_l0,
+        'strict_budget_exact': budget_ledger is not None,
     }
 
 
@@ -467,7 +499,7 @@ def _rebuild_and_bind(
     artifacts_dir: Path | None = None,
     dag_report_path: Path | None = None,
     hg1_manifest_path: Path | None = None,
-    verify_fresh: bool = False,
+    verify_fresh: bool = True,
     fresh_verification: dict[str, Any] | None = None,
     budget_ledger: Path | None = None,
     trial_ledger: Path | None = None,
@@ -480,14 +512,15 @@ def _rebuild_and_bind(
     # RB2-01: Diagnostic Layer-0 built with --allow-reused-receipts is NEVER accepted on official HG2 decision paths.
     if isinstance(layer0, dict) and layer0.get('diagnostic_reused_receipts'):
         raise ValueError('diagnostic Layer-0 built with --allow-reused-receipts cannot enter official HG2 decision')
-    # Option D1 / RC-02: Official HG2 decision requires either Gate-authoritative --verify-fresh OR --dag-report + --hg1-manifest.
-    if not verify_fresh and dag_report_path is None:
+    # RB3-01 / RC3-01 (Option D1): Gate-authoritative fresh verification is UNCONDITIONALLY mandatory on official
+    # hg2-decision paths; an unsigned --dag-report alone can NEVER substitute for Gate fresh re-execution!
+    if not verify_fresh:
         raise ValueError(
-            'hg2-decision requires --verify-fresh or --dag-report together with --hg1-manifest '
-            '(unverified layer0.json alone is not accepted)'
+            'hg2-decision requires Gate-authoritative --verify-fresh with --hg1-manifest '
+            '(unsigned --dag-report or layer0.json alone cannot authorize HG2 signoff)'
         )
     if hg1_manifest_path is None:
-        raise ValueError('--verify-fresh and --dag-report require --hg1-manifest')
+        raise ValueError('hg2-decision requires --hg1-manifest for mandatory Gate fresh verification')
     if dag_report_path is not None:
         raw_bud_in = layer0.get('budget_accounting') if isinstance(layer0, dict) else None
         bud_in: dict[str, Any] = raw_bud_in if isinstance(raw_bud_in, dict) else {}
@@ -530,12 +563,19 @@ def _rebuild_and_bind(
     freeze_anchor = approval.verify_oracle_freeze_locked(folder, owner, eff_hg1_commit, work_id=None)
     if freeze_anchor.get('hg1_manifest_sha256') and freeze_anchor['hg1_manifest_sha256'] != layer0['parent_hg1']['manifest_sha256']:
         raise ValueError('layer0 parent_hg1.manifest_sha256 does not match active HG1 Freeze')
-    if verify_fresh:
-        if fresh_verification is None:
-            raise ValueError('--verify-fresh requires fresh Gate oracle-dag verification context')
-        if fresh_verification['frozen_commit'] != eff_hg1_commit or fresh_verification['candidate_commit'] != str(layer0['worktree_ref']):
-            raise ValueError('fresh Gate verification commits disagree with active HG1 Freeze or layer0.worktree_ref')
-        _assert_fresh_layer0_matches(layer0, fresh_verification['fresh_l0'])
+    # RB3-01 / RC3-01: Execute fresh Gate oracle-dag INSIDE the Personal lock (zero TOCTOU window, single enforcement site!).
+    if fresh_verification is None:
+        fresh_verification = _execute_fresh_verification(
+            root, repo_id, layer0_path=layer0_path, hg1_manifest_path=hg1_manifest_path,
+            hg1_commit=eff_hg1_commit, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
+        )
+    if fresh_verification['frozen_commit'] != eff_hg1_commit or fresh_verification['candidate_commit'] != str(layer0['worktree_ref']):
+        raise ValueError('fresh Gate verification commits disagree with active HG1 Freeze or layer0.worktree_ref')
+    _assert_fresh_layer0_matches(
+        layer0,
+        fresh_verification['fresh_l0'],
+        strict_budget_exact=bool(fresh_verification.get('strict_budget_exact')),
+    )
 
     art_manifest_sha: str | None = None
     verified_artifacts = 0
@@ -659,20 +699,13 @@ def inspect_hg2(
     artifacts_dir: Path | None = None,
     dag_report_path: Path | None = None,
     hg1_manifest_path: Path | None = None,
-    verify_fresh: bool = False,
+    verify_fresh: bool = True,
     budget_ledger: Path | None = None,
     trial_ledger: Path | None = None,
 ) -> dict[str, Any]:
-    """Read-only chip/v1 HG2 preflight verifying freeze, manifest rebuild, artifacts, and decision matrix (F-24)."""
+    """Read-only chip/v1 HG2 preflight verifying freeze, fresh Gate oracle-dag, manifest rebuild, artifacts, and decision matrix (F-24/RB3-01)."""
     _operator()
     root_path = root.resolve(strict=True)
-    fresh_ver = (
-        _execute_fresh_verification(
-            root_path, repo_id, layer0_path=layer0_path, hg1_manifest_path=hg1_manifest_path,
-            hg1_commit=hg1_commit, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
-        )
-        if verify_fresh else None
-    )
     with personal.locked(root_path, repo_id, mode='chip') as (folder, owner):
         bound = _rebuild_and_bind(
             root=root_path, folder=folder, owner=owner, repo_id=repo_id,
@@ -681,7 +714,7 @@ def inspect_hg2(
             models_path=models_path, hg2_manifest_path=hg2_manifest_path,
             hg1_commit=hg1_commit, artifacts_dir=artifacts_dir,
             dag_report_path=dag_report_path, hg1_manifest_path=hg1_manifest_path,
-            verify_fresh=verify_fresh, fresh_verification=fresh_ver,
+            verify_fresh=verify_fresh,
             budget_ledger=budget_ledger, trial_ledger=trial_ledger,
         )
         prior_records = _hg2_records(folder, owner)
@@ -725,25 +758,18 @@ def prepare_strict_challenge(
     artifacts_dir: Path | None = None,
     dag_report_path: Path | None = None,
     hg1_manifest_path: Path | None = None,
-    verify_fresh: bool = False,
+    verify_fresh: bool = True,
     budget_ledger: Path | None = None,
     trial_ledger: Path | None = None,
     ttl_sec: int = STRICT_HG2_CHALLENGE_DEFAULT_TTL_SEC,
     now_override: int | None = None,
 ) -> dict[str, Any]:
-    """Phase 1 of Strict YubiKey HG2 ceremony: freeze exact ballot & persist single-use challenge (P1-04)."""
+    """Phase 1 of Strict YubiKey HG2 ceremony: freeze exact ballot & persist single-use challenge (P1-04/RB3-01)."""
     _operator()
     if type(ttl_sec) is not int or not (30 <= ttl_sec <= STRICT_HG2_CHALLENGE_MAX_TTL_SEC):
         raise ValueError(f'ttl_sec must be integer in [30, {STRICT_HG2_CHALLENGE_MAX_TTL_SEC}]')
     root_path = root.resolve(strict=True)
     expected_sub = hex_digest(confirm_subject, 'confirm_subject')
-    fresh_ver = (
-        _execute_fresh_verification(
-            root_path, repo_id, layer0_path=layer0_path, hg1_manifest_path=hg1_manifest_path,
-            hg1_commit=hg1_commit, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
-        )
-        if verify_fresh else None
-    )
 
     with personal.locked(root_path, repo_id, mode='chip') as (folder, owner):
         if owner['schema'] != personal.YUBIKEY:
@@ -755,7 +781,7 @@ def prepare_strict_challenge(
             models_path=models_path, hg2_manifest_path=hg2_manifest_path,
             hg1_commit=hg1_commit, artifacts_dir=artifacts_dir,
             dag_report_path=dag_report_path, hg1_manifest_path=hg1_manifest_path,
-            verify_fresh=verify_fresh, fresh_verification=fresh_ver,
+            verify_fresh=verify_fresh,
             budget_ledger=budget_ledger, trial_ledger=trial_ledger,
         )
         if bound['subject_sha256'] != expected_sub:
@@ -842,26 +868,19 @@ def record(
     artifacts_dir: Path | None = None,
     dag_report_path: Path | None = None,
     hg1_manifest_path: Path | None = None,
-    verify_fresh: bool = False,
+    verify_fresh: bool = True,
     budget_ledger: Path | None = None,
     trial_ledger: Path | None = None,
     webauthn_assertion_path: Path | None = None,
     challenge_sha256: str | None = None,
     now_override: int | None = None,
 ) -> dict[str, Any]:
-    """Sign and immutably record a chip/v1 HG2 decision in the external Personal ledger (F-24/P1-04)."""
+    """Sign and immutably record a chip/v1 HG2 decision in the external Personal ledger (F-24/P1-04/RB3-01)."""
     _operator()
     root_path = root.resolve(strict=True)
     expected_sub = hex_digest(confirm_subject, 'confirm_subject')
     if webauthn_assertion_path is not None:
         require_external(root_path, webauthn_assertion_path)
-    fresh_ver = (
-        _execute_fresh_verification(
-            root_path, repo_id, layer0_path=layer0_path, hg1_manifest_path=hg1_manifest_path,
-            hg1_commit=hg1_commit, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
-        )
-        if verify_fresh else None
-    )
 
     with personal.locked(root_path, repo_id, mode='chip') as (folder, owner):
         if owner['schema'] not in hg1.MODES:
@@ -874,7 +893,7 @@ def record(
             models_path=models_path, hg2_manifest_path=hg2_manifest_path,
             hg1_commit=hg1_commit, artifacts_dir=artifacts_dir,
             dag_report_path=dag_report_path, hg1_manifest_path=hg1_manifest_path,
-            verify_fresh=verify_fresh, fresh_verification=fresh_ver,
+            verify_fresh=verify_fresh,
             budget_ledger=budget_ledger, trial_ledger=trial_ledger,
         )
         if bound['subject_sha256'] != expected_sub:
@@ -1012,20 +1031,13 @@ def verify_preship(
     artifacts_dir: Path | None = None,
     dag_report_path: Path | None = None,
     hg1_manifest_path: Path | None = None,
-    verify_fresh: bool = False,
+    verify_fresh: bool = True,
     budget_ledger: Path | None = None,
     trial_ledger: Path | None = None,
 ) -> dict[str, Any]:
-    """Post-signing pre-ship verification proving freeze, manifest rebuild, artifacts, waivers, and signature (F-24)."""
+    """Post-signing pre-ship verification proving freeze, fresh Gate oracle-dag, manifest rebuild, artifacts, waivers, and signature (F-24/RB3-01)."""
     _operator()
     root_path = root.resolve(strict=True)
-    fresh_ver = (
-        _execute_fresh_verification(
-            root_path, repo_id, layer0_path=layer0_path, hg1_manifest_path=hg1_manifest_path,
-            hg1_commit=hg1_commit, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
-        )
-        if verify_fresh else None
-    )
     with personal.locked(root_path, repo_id, mode='chip') as (folder, owner):
         amode = hg1.MODES.get(owner['schema'], 'legacy')
         bound = _rebuild_and_bind(
@@ -1035,7 +1047,7 @@ def verify_preship(
             models_path=models_path, hg2_manifest_path=hg2_manifest_path,
             hg1_commit=hg1_commit, artifacts_dir=artifacts_dir,
             dag_report_path=dag_report_path, hg1_manifest_path=hg1_manifest_path,
-            verify_fresh=verify_fresh, fresh_verification=fresh_ver,
+            verify_fresh=verify_fresh,
             budget_ledger=budget_ledger, trial_ledger=trial_ledger,
         )
         records = _hg2_records(folder, owner)

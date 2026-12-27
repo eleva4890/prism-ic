@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 from time import monotonic, sleep, time
 
 from prism_core import hg1
@@ -162,11 +163,42 @@ def _check_origin_or_alias(root, folder, owner, eff_mode):
             raise ValueError(f'GitHub check failed: origin alias mismatch ({diag["reason"]})') from None
 
 
+_LOCK_STATE = threading.local()
+
+
+def _validate_locked_owner(root, folder, repo_id, mode):
+    owner = load_json(safe_path(folder, 'owner.json'))
+    if positive_id(owner['repo_id']) != repo_id:
+        raise ValueError('wrong Personal registration')
+    if owner['schema'] == YUBIKEY:
+        check_yubikey(owner)
+    elif owner['schema'] == TRUSTFUL:
+        check_trustful(owner)
+    elif owner['schema'] == LEGACY:
+        fields(owner, {'schema', 'repo', 'repo_id', 'public_key', 'approver', 'fingerprint'}, 'Personal owner')
+        _signer(owner)
+    else:
+        raise ValueError('unknown Personal registration')
+    eff_mode = mode if mode is not None else ('chip' if str(owner.get('repo', '')).startswith('local/') else 'undine')
+    _check_origin_or_alias(root, folder, owner, eff_mode)
+    return owner
+
+
 @contextmanager
 def locked(root, repo_id, *, mode=None):
     folder = directory(root, repo_id)
     if not folder.is_dir() or folder.stat().st_uid != os.geteuid() or folder.stat().st_mode & 0o077:
         raise ValueError('expected a private Personal registration directory')
+    st_folder = folder.lstat()
+    lock_key = (st_folder.st_dev, st_folder.st_ino)
+    held: set[tuple[int, int]] | None = getattr(_LOCK_STATE, 'held', None)
+    if held is None:
+        held = set()
+        _LOCK_STATE.held = held
+    if lock_key in held:
+        owner = _validate_locked_owner(root, folder, repo_id, mode)
+        yield folder, owner
+        return
     fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         deadline = monotonic() + LOCK_WAIT
@@ -180,21 +212,12 @@ def locked(root, repo_id, *, mode=None):
                 sleep(0.05)
         if not os.path.samestat(os.fstat(fd), folder.lstat()):
             raise ValueError('changed Personal registration during lock wait')
-        owner = load_json(safe_path(folder, 'owner.json'))
-        if positive_id(owner['repo_id']) != repo_id:
-            raise ValueError('wrong Personal registration')
-        if owner['schema'] == YUBIKEY:
-            check_yubikey(owner)
-        elif owner['schema'] == TRUSTFUL:
-            check_trustful(owner)
-        elif owner['schema'] == LEGACY:
-            fields(owner, {'schema', 'repo', 'repo_id', 'public_key', 'approver', 'fingerprint'}, 'Personal owner')
-            _signer(owner)
-        else:
-            raise ValueError('unknown Personal registration')
-        eff_mode = mode if mode is not None else ('chip' if str(owner.get('repo', '')).startswith('local/') else 'undine')
-        _check_origin_or_alias(root, folder, owner, eff_mode)
-        yield folder, owner
+        owner = _validate_locked_owner(root, folder, repo_id, mode)
+        held.add(lock_key)
+        try:
+            yield folder, owner
+        finally:
+            held.discard(lock_key)
     finally:
         os.close(fd)
 
