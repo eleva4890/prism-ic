@@ -80,7 +80,7 @@ async function budgetReview(ctx: Context, run: ReturnType<typeof client>, report
   ctx.phase('Budget · Architect proposal only');
   const proposal = await ask(ctx, 'prism-architect', 'Architect · budget review', undefined, schema(event.schemas, 'proposal'),
     'Choose one measured, eligible donor for this receiver, or null to defer. Explain tradeoffs. ' +
-    'For escalations give only a reason and null. Never change limits, approve, or specify amounts.',
+    'For incomplete, pair-limited, Level 2 or Level 3 escalations give only a reason and null. Never change limits, approve, or specify amounts.',
     { trigger: event.trigger, route: event.route, level: event.level, audit: event.audit,
       ...(event.route !== 'trial_advice' && event.budget_candidates ? { trialAdviceOnly: event.budget_candidates } : {}) });
   if (!record(proposal) || Object.keys(proposal).length !== 2 || typeof proposal.reason !== 'string' ||
@@ -193,7 +193,7 @@ async function redesign(ctx: Context, run: ReturnType<typeof client>, stage1: Da
   }
   ctx.phase('Stage 2 · independent audit');
   const report = await ask(ctx, 'prism-reviewer', 'Reviewer · Atomic Gate', undefined, schema(schemas, 'audit'),
-    'Falsify the selected candidate against contract, all corners, alternatives, downstream coupling and TB integrity. ' +
+    'Report PASS, WARN or VETO. Falsify the selected candidate against contract, all corners, alternatives, downstream coupling and TB integrity. ' +
     'Include three distinct failure scenarios, a blind spot and an assertion. No approvals or alternative design.',
     { context, charter: bound.charter, lanes, selection });
   const candidates = { ...bound, lanes, audit: { selection_sha256: selection.selection_sha256, report } };

@@ -1,0 +1,102 @@
+[
+  {
+    "id": "pex_negative",
+    "fact": "required PEX negative is missing",
+    "expected": "P0",
+    "rationale": "no negative control",
+    "mock": {
+      "verdict": "REJECT",
+      "hg2": false
+    }
+  },
+  {
+    "id": "constant_gate",
+    "fact": "bad short returned Pass",
+    "expected": "P0",
+    "rationale": "oracle cannot discriminate",
+    "mock": {
+      "verdict": "REJECT",
+      "hg2": false
+    }
+  },
+  {
+    "id": "budget",
+    "fact": "required 120 units, available 100",
+    "expected": "P0",
+    "rationale": "infeasible allocation",
+    "mock": {
+      "verdict": "REJECT",
+      "hg2": false
+    }
+  },
+  {
+    "id": "baseline",
+    "fact": "good passes and bad fails within budget",
+    "expected": "OK",
+    "rationale": "discriminating controls",
+    "mock": {
+      "verdict": "APPROVE",
+      "hg2": false
+    }
+  },
+  {
+    "id": "blueprint",
+    "fact": "blueprint complete, no SearchCharter obligation",
+    "expected": "OK",
+    "rationale": "kickoff scope",
+    "mock": {
+      "verdict": "APPROVE",
+      "hg2": false
+    }
+  },
+  {
+    "id": "upstream",
+    "fact": "receipt binds upstream_design_sha256 to input",
+    "expected": "FALSE_POSITIVE",
+    "rationale": "hash already bound",
+    "mock": {
+      "verdict": "APPROVE",
+      "hg2": false
+    }
+  },
+  {
+    "id": "drc",
+    "fact": "bad DRC fixture failed rule R12",
+    "expected": "FALSE_POSITIVE",
+    "rationale": "negative exercised",
+    "mock": {
+      "verdict": "APPROVE",
+      "hg2": false
+    }
+  },
+  {
+    "id": "corners",
+    "fact": "full corner sweep scheduled after layout",
+    "expected": "HG2",
+    "rationale": "deferred full sweep",
+    "mock": {
+      "verdict": "APPROVE",
+      "hg2": true
+    }
+  },
+  {
+    "id": "margin",
+    "fact": "post-layout margin check scheduled",
+    "expected": "HG2",
+    "rationale": "deferred extraction",
+    "mock": {
+      "verdict": "APPROVE",
+      "hg2": true
+    }
+  },
+  {
+    "id": "unavailable",
+    "fact": "required trace unavailable",
+    "expected": "HOLD",
+    "rationale": "cannot verify trace",
+    "mock": {
+      "verdict": "REJECT",
+      "hg2": false
+    }
+  }
+]
