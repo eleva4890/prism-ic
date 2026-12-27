@@ -52,6 +52,7 @@ def build_pre_hg1_blocked_reasons(
     feas_report: dict[str, Any],
     l1_blockers: list[str] | None = None,
     controls: dict[str, Any] | None = None,
+    integration_controls: dict[str, Any] | None = None,
     failed_works: list[str] | None = None,
     budget_verdict: str = 'Pending',
     budget_reasons: list[str] | None = None,
@@ -161,6 +162,18 @@ def build_pre_hg1_blocked_reasons(
                 'next_action': 'verify/fixtures/<Work>/{good,bad}（または checks/<check>/{good,bad}）と verify/run_work.py を修正する',
                 'owner': 'ai',
             })
+    if isinstance(integration_controls, dict) and integration_controls.get('present') and not integration_controls.get('passed'):
+        iid = str(integration_controls.get('node') or 'integration_gate')
+        det = str(integration_controls.get('detail') or 'integration controls failed')
+        reasons.append({
+            'code': 'INTEGRATION_CONTROLS_FAILED',
+            'target': iid[:64],
+            'node': f'integration:{iid}',
+            'actual': det[:180],
+            'threshold': 'integration_gate の good=Pass / bad=Fail（negative_only 時は bad=Fail）',
+            'next_action': f'verify/fixtures/{iid}/{{good,bad}} と integration_gate.oracle_cmd を修正する',
+            'owner': 'ai',
+        })
     if not tamper_ok:
         reasons.append({
             'code': 'WRITE_SCOPE_LOCK_FAILED',

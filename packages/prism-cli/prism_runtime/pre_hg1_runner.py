@@ -17,8 +17,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from subprocess import TimeoutExpired
 from typing import Any
+import yaml
 
 from prism_core.canonical import canonical, commit_sha
+from prism_core.connectivity import CONNECTIVITY_PATH, validate_connectivity
 from prism_core.dag import compile_dag
 from prism_core.graph_compiler import compile_execution_graph
 from prism_core.plan import PLAN_PATH
@@ -44,6 +46,7 @@ from .pre_hg1_controls import (
     _read_work_cache,
     _write_work_cache,
     exec_in_sandbox,
+    probe_integration_oracle_controls,
     probe_l1_oracle_controls,
     probe_work_oracle_controls,
     probe_write_scope_tamper_lock,
@@ -519,6 +522,46 @@ def run_ralplan_evidence_pass(
     nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
     budget = parse_quantities(files[BUDGET_PATH])
     plan = parse_json(files[PLAN_PATH])
+    connectivity_report: dict[str, Any] | None = None
+    if CONNECTIVITY_PATH in files:
+        try:
+            raw_conn = yaml.safe_load(files[CONNECTIVITY_PATH].decode('utf-8'))
+            valid_nodes = {n.id for n in nodes}
+            connectivity_report = validate_connectivity(raw_conn, valid_nodes=valid_nodes, epoch=plan.get('epoch'))
+        except (ValueError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            return ctx.halt(
+                'Connectivity Validation',
+                f'{CONNECTIVITY_PATH} validation failed: {str(exc)[:120]}',
+                [{
+                    'code': 'CONNECTIVITY_INVALID',
+                    'target': CONNECTIVITY_PATH,
+                    'node': 'skeleton',
+                    'actual': str(exc)[:160],
+                    'threshold': '正規 prism.connectivity/v1 結線表',
+                    'next_action': f'{CONNECTIVITY_PATH} の構文とネット定義を修正してコミットしてください',
+                    'owner': 'human',
+                }],
+                'connectivity_invalid',
+                str(exc)[:180],
+            )
+        if not connectivity_report['ok']:
+            first_blk = connectivity_report['blockers'][0]
+            return ctx.halt(
+                'Connectivity Validation',
+                f'Connectivity check failed ({connectivity_report["blocker_count"]} blocker(s)): {first_blk["code"]} on {first_blk["net"]}',
+                [{
+                    'code': f'CONNECTIVITY_{blk["code"]}',
+                    'target': blk['net'][:64],
+                    'node': 'skeleton',
+                    'actual': blk['detail'][:160],
+                    'threshold': '全ネットの駆動元・受信先・バス幅整合',
+                    'next_action': f'{CONNECTIVITY_PATH} と各ブロックのインターフェース結線を修正してください',
+                    'owner': 'ai',
+                } for blk in connectivity_report['blockers'][:8]],
+                'connectivity_mismatch',
+                first_blk['detail'][:180],
+                connectivity_report=connectivity_report,
+            )
     prism_cfg = parse_json(files['prism.json']) if 'prism.json' in files else None
     models = prism_cfg.get('models') if isinstance(prism_cfg, dict) else None
     compiled_graph = compile_execution_graph(nodes, plan, budget, models=models if isinstance(models, dict) else None)
@@ -542,6 +585,10 @@ def run_ralplan_evidence_pass(
         files, plan, budget, compiled_graph, commit, work_ids,
         max_workers=max_workers, timeout=eff_timeout, check_mode=check_mode, cache_dir=cache_dir, use_cache=use_cache,
     )
+    integ_ctrl = probe_integration_oracle_controls(
+        files, plan, commit, timeout=eff_timeout, check_mode=check_mode,
+    )
+    ig_ok = (not integ_ctrl['present']) or bool(integ_ctrl['passed'])
     # With controls, only the A_budget_check conservation is evaluated: unimplemented real Works must not crash the pass.
     dag_options: dict[str, Any] = (
         {'status_only': True} if controls['present'] else {'max_workers': max_workers, 'progress_emitter': emitter}
@@ -593,14 +640,22 @@ def run_ralplan_evidence_pass(
         skel_ev['consensus_eligible'] = False
     if controls.get('cache_hits'):
         skel_ev['cache_hits'] = list(controls['cache_hits'])
+    if integ_ctrl['configured']:
+        skel_ev['integration_controls_present'] = bool(integ_ctrl['present'])
+        skel_ev['integration_controls_passed'] = bool(integ_ctrl['passed'])
+        if not integ_ctrl['present']:
+            skel_ev['integration_controls_notice'] = 'トップ統合の対照試験は未実施（verify/fixtures/<TopIntegrationID>/{good,bad} 未配置）'
+        elif integ_ctrl.get('negative_only'):
+            skel_ev['integration_controls_notice'] = str(integ_ctrl.get('positive_unverified_notice') or '')
 
-    skeleton_ok = l1_ok and dag_ok and tamper_ok
+    skeleton_ok = l1_ok and dag_ok and tamper_ok and ig_ok
     status = 'EVIDENCE_READY' if feas['evaluation']['reserve_ok'] and skeleton_ok else 'MECHANICAL_BLOCKED'
     blocked_reasons = build_pre_hg1_blocked_reasons(
         feas_eval=feas['evaluation'],
         feas_report=feas['report'],
         l1_blockers=l1_blockers,
         controls=controls,
+        integration_controls=integ_ctrl,
         failed_works=failed,
         budget_verdict=b_verdict,
         budget_reasons=b_reasons,
@@ -625,6 +680,8 @@ def run_ralplan_evidence_pass(
         'max_parallelism': compiled_graph['max_parallelism'],
         'snapshot_capacity': cap,
         **({'oracle_controls': controls} if controls['present'] else {}),
+        **({'integration_controls': integ_ctrl} if integ_ctrl['configured'] else {}),
+        **({'connectivity_report': connectivity_report} if connectivity_report is not None else {}),
         **({'l1_controls': l1_ctrl} if l1_ctrl['present'] else {}),
         **({'toolchain_provenance': toolchain_provenance} if toolchain_provenance is not None else {}),
     }
@@ -654,6 +711,7 @@ __all__ = [
     'compile_hg1_pdr_bundle',
     'compute_pre_hg1_snapshot_sha256',
     'format_interview_report_text',
+    'probe_integration_oracle_controls',
     'probe_l1_oracle_controls',
     'probe_work_oracle_controls',
     'probe_write_scope_tamper_lock',

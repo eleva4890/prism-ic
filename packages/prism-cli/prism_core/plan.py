@@ -226,7 +226,7 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
         if not isinstance(ig, dict):
             raise ValueError('integration_gate must be an object')
         allowed_ig = {'oracle_cmd', 'recipe', 'corners', 'required_checks'}
-        for opt in ('node', 'testbench', 'check_stages', 'waived_stages'):
+        for opt in ('node', 'testbench', 'check_stages', 'waived_stages', 'pre_hg1_control_mode', 'pre_hg1_negative_only_reason'):
             if opt in ig:
                 allowed_ig.add(opt)
         fields(ig, allowed_ig, 'integration_gate')
@@ -240,6 +240,15 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
             _validate_check_stages(ig['check_stages'], ig_req, 'integration_gate.check_stages')
         if 'waived_stages' in ig:
             _validate_waived_stages(ig['waived_stages'], 'integration_gate.waived_stages')
+        ig_ctrl_mode = ig.get('pre_hg1_control_mode', 'full')
+        if ig_ctrl_mode not in ('full', 'negative_only'):
+            raise ValueError('integration_gate.pre_hg1_control_mode must be full or negative_only')
+        if ig_ctrl_mode == 'negative_only':
+            if 'pre_hg1_negative_only_reason' not in ig:
+                raise ValueError('integration_gate: negative_only requires pre_hg1_negative_only_reason')
+            text(ig['pre_hg1_negative_only_reason'], 'integration_gate.pre_hg1_negative_only_reason')
+        elif 'pre_hg1_negative_only_reason' in ig:
+            text(ig['pre_hg1_negative_only_reason'], 'integration_gate.pre_hg1_negative_only_reason')
         if not integrations:
             raise ValueError('integration_gate requires at least one Integration node in DAG')
         if 'node' in ig:

@@ -15,7 +15,13 @@ from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple
 
 from prism_core.canonical import digest
-from prism_core.work_contract import evaluate_work_gate, validate_l1_measurement, validate_oracle_path
+from prism_core.work_contract import (
+    evaluate_integration_gate,
+    evaluate_work_gate,
+    resolve_top_integration_node,
+    validate_l1_measurement,
+    validate_oracle_path,
+)
 
 from .documents import parse_json
 from .oracle_runner import (
@@ -568,7 +574,8 @@ def probe_work_oracle_controls(
       is explicitly recorded as deferred until post-HG1 implementation.
     - Per-Work content-hash caching (V-20) when `use_cache=True` and `cache_dir` is provided.
     """
-    if not any(k.startswith(FIXTURES_PREFIX) and not k.startswith(f'{FIXTURES_PREFIX}L1/') for k in files):
+    work_prefixes = tuple(f'{FIXTURES_PREFIX}{wid}/' for wid in work_ids)
+    if not any(k.startswith(work_prefixes) for k in files):
         return {'present': False, 'passed': False, 'results': {}, 'failures': [], 'negative_only_works': {}, 'cache_hits': []}
 
     run = _Controls(files, plan, budget, compiled_graph, commit, timeout, check_mode)
@@ -605,4 +612,160 @@ def probe_work_oracle_controls(
         'negative_only_works': run.negative_only,
         'cache_hits': sorted(run.cache_hits),
         'cache_keys': run.cache_keys,
+    }
+
+
+def probe_integration_oracle_controls(
+    files: Files,
+    plan: dict[str, Any],
+    commit: str,
+    *,
+    timeout: int = 120,
+    check_mode: str = 'full',
+) -> dict[str, Any]:
+    """Verify frozen `integration_gate` oracle discriminates `verify/fixtures/<TopIntegrationID>/{good,bad}/` (A-1 / K-11)."""
+    ig = plan.get('integration_gate')
+    if not isinstance(ig, dict):
+        return {
+            'configured': False,
+            'present': False,
+            'passed': False,
+            'node': '',
+            'mode': 'unconfigured',
+            'detail': 'integration_gate not configured in governance/plan.json',
+        }
+    iid = resolve_top_integration_node(plan, require_unambiguous=True) or ''
+    if not iid:
+        return {
+            'configured': True,
+            'present': False,
+            'passed': False,
+            'node': '',
+            'mode': 'ambiguous_node',
+            'detail': 'integration_gate.node is ambiguous or missing from DAG integration_nodes',
+        }
+    ctrl_mode = str(ig.get('pre_hg1_control_mode') or 'full')
+    is_neg_only = ctrl_mode == 'negative_only'
+    neg_reason = str(ig.get('pre_hg1_negative_only_reason') or '').strip()
+    base_prefix = f'{FIXTURES_PREFIX}{iid}/'
+    has_any = any(k.startswith(base_prefix) for k in files)
+    if not has_any:
+        return {
+            'configured': True,
+            'present': False,
+            'passed': False,
+            'node': iid,
+            'mode': 'negative_only' if is_neg_only else 'missing_fixtures',
+            'negative_only': is_neg_only,
+            'detail': f'missing frozen verify/fixtures/{iid}/{{{("bad" if is_neg_only else "good,bad")}}} files',
+            **(
+                {'positive_unverified_notice': 'トップ統合の合格実測は未実施（negative_only）', 'reason': neg_reason}
+                if is_neg_only else {}
+            ),
+        }
+
+    def _fail(detail: str, *, good: str = 'Error', bad: str = 'Error') -> dict[str, Any]:
+        return {
+            'configured': True,
+            'present': True,
+            'passed': False,
+            'node': iid,
+            'mode': 'negative_only' if is_neg_only else 'whole_integration',
+            'negative_only': is_neg_only,
+            'good': good,
+            'bad': bad,
+            'detail': detail,
+            **(
+                {'positive_unverified_notice': 'トップ統合の合格実測は未実施（negative_only）', 'reason': neg_reason}
+                if is_neg_only else {}
+            ),
+        }
+
+    oracle_cmd = str(ig.get('oracle_cmd') or '')
+    if not oracle_cmd or oracle_cmd not in files:
+        return _fail(f'missing integration oracle_cmd: {oracle_cmd!r}')
+    validate_oracle_path(oracle_cmd)
+
+    overlays: dict[str, Files] = {}
+    variants = ('bad',) if is_neg_only else ('good', 'bad')
+    for variant in variants:
+        vp = f'{base_prefix}{variant}/'
+        overlay = {
+            rel[len(vp):]: content
+            for rel, content in sorted(files.items())
+            if rel.startswith(vp) and rel[len(vp):] and not rel.endswith('/')
+        }
+        if not overlay:
+            return _fail(
+                f'missing frozen {vp} files',
+                good='Deferred (negative_only)' if is_neg_only else ('Present' if variant == 'bad' else 'Missing'),
+                bad='Missing' if variant == 'bad' else 'Unrun',
+            )
+        for dst in overlay:
+            if dst.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX)):
+                return _fail(f'integration fixture cannot target protected path: {dst}')
+        if variant == 'bad':
+            trivial = _trivial_fixture_error(overlay)
+            if trivial:
+                return _fail(f'V-24 rejected integration bad fixture: {trivial}', good='Unrun', bad='Invalid')
+        overlays[variant] = overlay
+
+    tc_env = resolve_oracle_toolchain_env(files)
+    observed: dict[str, str] = {
+        'good': 'Deferred (negative_only)' if is_neg_only else 'Unrun',
+        'bad': 'Unrun',
+    }
+    for variant in variants:
+        expected = 'Pass' if variant == 'good' else 'Fail'
+        try:
+            meas = exec_in_sandbox(
+                files,
+                overlays[variant],
+                oracle_cmd,
+                {
+                    'PRISM_STAGE': 'INTEGRATION',
+                    'PRISM_INTEGRATION_ID': iid,
+                    'PRISM_FROZEN_COMMIT': commit,
+                    'PRISM_CANDIDATE_COMMIT': commit,
+                    'PRISM_CHECK_MODE': check_mode,
+                },
+                prefix=f'prism-integ-{iid}-',
+                timeout=timeout,
+                toolchain_env=tc_env,
+            )
+            gate = evaluate_integration_gate(plan, meas)
+            observed[variant] = str(gate['result'])
+            if gate['result'] != expected:
+                reasons = ', '.join(str(r) for r in (gate.get('reasons') or []))
+                return _fail(
+                    f'integration {iid} {variant} fixture expected {expected}, got {gate["result"]} ({reasons})',
+                    good=observed['good'],
+                    bad=observed['bad'],
+                )
+        except (ValueError, TimeoutExpired) as exc:
+            observed[variant] = 'Error'
+            return _fail(
+                f'integration {iid} {variant} fixture error: {exc}',
+                good=observed['good'],
+                bad=observed['bad'],
+            )
+
+    return {
+        'configured': True,
+        'present': True,
+        'passed': True,
+        'node': iid,
+        'mode': 'negative_only' if is_neg_only else 'whole_integration',
+        'negative_only': is_neg_only,
+        'good': observed['good'],
+        'bad': observed['bad'],
+        'detail': (
+            f'integration {iid} negative_only control verified (positive deferred: {neg_reason})'
+            if is_neg_only
+            else f'integration {iid} good/bad controls verified'
+        ),
+        **(
+            {'positive_unverified_notice': 'トップ統合の合格実測は未実施（negative_only）', 'reason': neg_reason}
+            if is_neg_only else {}
+        ),
     }

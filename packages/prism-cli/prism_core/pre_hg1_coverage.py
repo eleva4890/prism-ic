@@ -61,12 +61,29 @@ def _limit_not_weaker(
     return True
 
 
+def _integration_gate_for(plan: dict[str, Any] | None, node_id: str) -> dict[str, Any] | None:
+    """Resolve `plan.integration_gate` if it governs `node_id` (e.g. `I_top`)."""
+    if not isinstance(plan, dict):
+        return None
+    ig = plan.get('integration_gate')
+    if not isinstance(ig, dict):
+        return None
+    ig_node = ig.get('node')
+    if isinstance(ig_node, str) and ig_node == node_id:
+        return ig
+    dag_ig = list((plan.get('dag') or {}).get('integration_nodes') or [])
+    if ig_node is None and node_id in dag_ig:
+        return ig
+    return None
+
+
 def _match_explicit_bindings(
     sp: dict[str, Any],
     *,
     contract: dict[str, Any] | None,
     bounds_by_id: dict[str, dict[str, Any]],
     atomic_gates: dict[str, Any],
+    plan: dict[str, Any] | None = None,
 ) -> tuple[bool, list[str], list[str]]:
     """Validate explicit `verification_bindings` declared on a specification."""
     resolved: list[str] = []
@@ -121,14 +138,15 @@ def _match_explicit_bindings(
                 else:
                     binding_hits.append(f'feasibility:{fb_id}')
 
-        if 'work' in vb:
-            wid = str(vb['work'])
-            if not atomic_gates:
-                errors.append(f'binding[{idx}]: plan.atomic_gates not provided for work {wid!r}')
-            elif wid not in atomic_gates:
-                errors.append(f'binding[{idx}]: work {wid!r} not found in plan.atomic_gates')
+        if 'work' in vb or 'integration' in vb:
+            wid = str(vb.get('integration') if 'integration' in vb else vb['work'])
+            gate = atomic_gates.get(wid) if wid in atomic_gates else _integration_gate_for(plan, wid)
+            if gate is None:
+                if not atomic_gates and _integration_gate_for(plan, wid) is None:
+                    errors.append(f'binding[{idx}]: plan.atomic_gates/integration_gate not provided for {wid!r}')
+                else:
+                    errors.append(f'binding[{idx}]: node {wid!r} not found in plan.atomic_gates or integration_gate')
             else:
-                gate = atomic_gates[wid]
                 ok_work = True
                 if 'check' in vb:
                     chk = str(vb['check'])
@@ -272,6 +290,7 @@ def evaluate_spec_coverage(
                 contract=contract,
                 bounds_by_id=bounds_by_id,
                 atomic_gates=atomic_gates,
+                plan=plan,
             )
             mode = 'explicit'
         else:
@@ -403,18 +422,22 @@ def evaluate_spec_traceability(
                 fb_id = bound_check[len('feasibility:'):]
                 resolved = fb_id in bounds_by_id
                 detail = f'resolved {bound_check}' if resolved else f'feasibility bound not found: {fb_id}'
-            elif '.' in bound_check and bound_check.split('.', 1)[0].startswith('W_'):
-                wid, chk = bound_check.split('.', 1)
-                gate = atomic_gates.get(wid)
+            elif '.' in bound_check and (
+                bound_check.split('.', 1)[0] in atomic_gates
+                or _integration_gate_for(plan, bound_check.split('.', 1)[0]) is not None
+                or bound_check.split('.', 1)[0].startswith(('W_', 'I_'))
+            ):
+                nid, chk = bound_check.split('.', 1)
+                gate = atomic_gates.get(nid) if nid in atomic_gates else _integration_gate_for(plan, nid)
                 if isinstance(gate, dict) and chk in set(gate.get('required_checks') or []):
                     resolved = True
-                    detail = f'resolved plan:{wid}.{chk}'
+                    detail = f'resolved plan:{nid}.{chk}'
                 else:
-                    detail = f'check {chk!r} not in plan.atomic_gates[{wid!r}].required_checks'
+                    detail = f'check {chk!r} not in plan[{nid!r}].required_checks'
             elif bound_check in bounds_by_id:
                 resolved = True
                 detail = f'resolved feasibility:{bound_check}'
-            elif bound_check in atomic_gates:
+            elif bound_check in atomic_gates or _integration_gate_for(plan, bound_check) is not None:
                 resolved = True
                 detail = f'resolved plan:{bound_check}'
             else:

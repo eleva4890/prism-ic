@@ -39,20 +39,33 @@ def verify_pre_mortem_binding(
         return False, f'invalid mitigation_ref ({kind}:{target})'
 
     gates = (plan or {}).get('atomic_gates') if isinstance(plan, dict) else None
+    ig_cfg = (plan or {}).get('integration_gate') if isinstance(plan, dict) else None
+    ig_nodes = list(((plan or {}).get('dag') or {}).get('integration_nodes') or []) if isinstance(plan, dict) else []
+
+    def _resolve_gate(node_id: str) -> dict[str, Any] | None:
+        if isinstance(gates, dict) and node_id in gates and isinstance(gates[node_id], dict):
+            return gates[node_id]
+        if isinstance(ig_cfg, dict):
+            if ig_cfg.get('node') == node_id or (ig_cfg.get('node') is None and node_id in ig_nodes):
+                return ig_cfg
+        return None
+
     if kind == 'work_check':
-        if not isinstance(gates, dict) or work not in gates:
-            return False, f'work {work} not found in plan.atomic_gates'
-        req_checks = set(gates[work].get('required_checks') or [])
+        gate = _resolve_gate(work)
+        if gate is None:
+            return False, f'node {work} not found in plan.atomic_gates or integration_gate'
+        req_checks = set(gate.get('required_checks') or [])
         if target not in req_checks:
-            return False, f'check {target!r} missing from plan.atomic_gates.{work}.required_checks'
+            return False, f'check {target!r} missing from plan.{work}.required_checks'
         return True, f'{work}.required_checks[{target}]'
 
     if kind == 'work_corner':
-        if not isinstance(gates, dict) or work not in gates:
-            return False, f'work {work} not found in plan.atomic_gates'
-        corners = set(gates[work].get('corners') or [])
+        gate = _resolve_gate(work)
+        if gate is None:
+            return False, f'node {work} not found in plan.atomic_gates or integration_gate'
+        corners = set(gate.get('corners') or [])
         if target not in corners:
-            return False, f'corner {target!r} missing from plan.atomic_gates.{work}.corners'
+            return False, f'corner {target!r} missing from plan.{work}.corners'
         return True, f'{work}.corners[{target}]'
 
     if kind == 'plot_plan':
