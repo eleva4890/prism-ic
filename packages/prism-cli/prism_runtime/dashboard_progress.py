@@ -597,3 +597,9 @@ def add_progress_sections(view, report, work_nodes):
         if 'trajectory' not in view and trajectory:
             view['trajectory'] = trajectory
     _apply(view, report, _REVIEW_SECTIONS)
+    reasons = report.get('blocked_reasons')
+    if isinstance(reasons, list) and reasons:
+        total = report.get('blocked_reason_count')
+        count = max(len(reasons), total) if type(total) is int else len(reasons)
+        if count > 16 and view.get('blocked_reasons'):
+            view['blocked_reason_count'] = count

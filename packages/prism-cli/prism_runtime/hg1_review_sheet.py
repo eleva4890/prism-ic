@@ -47,6 +47,8 @@ def render_kickoff_authorization_card(
         *unv_lines,
         '4. **途中で止める条件（早期停止）**:',
         *abt_lines,
+        '   探索予算は停止率を超過した時点、Pre-HG1 CPU は上限到達時に停止します。試行回数は絶対上限です。',
+        '   トークン・実課金の未計測分は不明です。',
         f'5. **HG1 までに使った計算量**: {spent_str}',
         '',
     ])
@@ -170,10 +172,10 @@ def hg1_review_md(
          + (f'トークン枠 `{compute_budget["max_tokens"]:,} tokens` ／ ' if compute_budget.get('max_tokens') else '')
          + f'`{_budget_units(compute_budget["hard_cap_usd_cents"])}`'
          + f'（うち {compute_budget["reserve_pct"]}% はデバッグ・ECO 検討予備枠）'),
-        '  * **自動停止して人間へ相談する条件**:',
-        f'    1. 予算消化が **{compute_budget["warn_pct"]}%** で警告、**{compute_budget["stop_pct"]}%** で強制停止',
-        f'    2. 同一ブロックで **{abort_policy["stagnation_limit"]} 回連続** Spec 違反量が改善しない場合',
-        f'    3. PEX 後シミュレーションで Hard Spec から **{abort_policy["physical_impossibility_pct"]}% 以上** 乖離した場合',
+        '  * **停止条件と人間の撤退判断**',
+        f'    1. 探索予算は **{compute_budget["warn_pct"]}%** 到達で警告、**{compute_budget["stop_pct"]}%** 超過で停止。試行回数は絶対上限。',
+        f'    2. 同一 Work の失敗パターン反復などを **{abort_policy["stagnation_limit"]} 回** で停止',
+        f'    3. PEX 乖離 **{abort_policy["physical_impossibility_pct"]}%** と Oracle 連続失敗は判断目安。自動停止は保証しません。',
         '',
         '---',
         '',
@@ -410,7 +412,7 @@ def hg1_pdr_review_md(
         f'| **Pending Readiness Check（免除不可）** | **`{len(ssot["pending_checks"])} 件`** | ツール未貫通・未束縛 Hard Spec・抜け穴対策未バインド・仕様曖昧度残存 |',
         f'| **Accepted Boundary / Exclusion** | **`{len(ssot["waivable_risks"])} 件`** | 着工時に人間が明示受容するモデル化境界・対象外条件 |',
         f'| **物理バジェット最小予備余白** | {res_val_str} | {res_policy_note} |',
-        f'| **投入許可する最大探索リソース** | **`{bud["remaining_cpu_h"]:.1f} CPU-h`**{tok_seg} · `{_budget_units(bud["hard_cap_usd_cents"])}` | 消化 `{bud["warn_pct"]}%` 警告 ／ `{bud["stop_pct"]}%` 自動強制停止 |',
+        f'| **投入許可する最大探索リソース** | **`{bud["remaining_cpu_h"]:.1f} CPU-h`**{tok_seg} · `{_budget_units(bud["hard_cap_usd_cents"])}` | 消化 `{bud["warn_pct"]}%` 警告 ／ `{bud["stop_pct"]}%` 超過で強制停止 |',
         f'| **Approve Spec Freeze 可否** | **{"🟢 選択可能" if ssot["freeze_allowed"] else "🔴 選択不可（Unavailable）"}** | {_cell_safe(ssot["allowed_actions"]["APPROVE_SPEC_FREEZE"]["reason"])} |',
         '',
     ])
@@ -681,11 +683,11 @@ def hg1_pdr_review_md(
     lines.extend([
         '### 4.2 Exploration Resource Cap & Automatic Stop / Escalation Rules（リソース上限と自動停止ブレーキ）',
         f'* **総探索リソース上限**: 計算資源 **`{bud["remaining_cpu_h"]:.1f} CPU-h`**{tok_seg} ／ `{_budget_units(bud["hard_cap_usd_cents"])}`（うち `{bud["reserve_pct"]}%` は診断・仕様見直し予備枠・PRISM による実通貨課金なし）',
-        '* **自動停止して人間へエスカレーションする条件**:',
-        f'  1. リソース消化率が **`{bud["warn_pct"]}%`** 到達でアラート通知、**`{bud["stop_pct"]}%`** 到達で自律ループを強制停止',
-        f'  2. 同一ブロックで **`{bud["stagnation_limit"]} 回連続`** 仕様違反量が改善しない（局所解停滞）場合',
-        f'  3. レイアウト寄生抽出（Post-PEX）後に Hard Spec から **`{bud["physical_impossibility_pct"]}%` 以上** 乖離した場合',
-        '  4. 期待情報価値（追加試行による欠陥リスク低減指数）が試行コスト指数を下回った場合',
+        '* **自動停止と運用上の目安**',
+        f'  1. 探索は **`{bud["warn_pct"]}%`** 到達で警告、**`{bud["stop_pct"]}%`** 超過で停止。試行回数は絶対上限。Pre-HG1 CPU は到達で停止。',
+        f'  2. 同一ブロックの失敗パターン反復などを **`{bud["stagnation_limit"]} 回`** で停止',
+        f'  3. PEX 乖離 **`{bud["physical_impossibility_pct"]}%`** と Oracle 連続失敗は判断目安。自動停止は保証しません。',
+        '  4. トークン・実課金の未計測分は不明です。',
         '',
     ])
 

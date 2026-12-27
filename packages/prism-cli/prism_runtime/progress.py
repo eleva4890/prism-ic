@@ -529,6 +529,8 @@ class ProgressEmitter:
         if self._pre_hg1 is not None:
             doc['pre_hg1_summary'] = dict(self._pre_hg1)
         if self._blocked_reasons:
+            if len(self._blocked_reasons) > 16:
+                doc['blocked_reason_count'] = len(self._blocked_reasons)
             doc['blocked_reasons'] = list(self._blocked_reasons[:16])
         write_progress_atomic(self.out_path, doc, chip_root=self.chip_root)
 
@@ -702,7 +704,7 @@ class ProgressEmitter:
             if pre_hg1_summary is not None:
                 self._pre_hg1 = dict(pre_hg1_summary)
             if blocked_reasons is not None:
-                self._blocked_reasons = list(blocked_reasons[:16])
+                self._blocked_reasons = list(blocked_reasons)
             self._record_step(
                 role='Pre-HG1',
                 action=stage_action,

@@ -27,7 +27,7 @@ const PROFILE_LABEL = {
   'sensor-dc/v1': 'SG13G2 Sensor DAG · G1 → [W_analog, W_digital] → A_budget_check / I_sensor → HG2',
 };
 const NODE_INFO = {
-  interview: ['Optional', 'Interview', '聞き取り（任意）です。省略時は PDK・タイル境界・必須仕様・支出上限の 4 項目を確認します。クリックすると詳細へ移動します。'],
+  interview: ['Optional', 'Interview', '仕様の聞き取りです。明示省略時も必須条件を確認します。詳細で確認結果を表示します。'],
   ralplan: ['HG1 必須', 'Ralplan', '計画役・機械検査・反論役・別ベンダー監査役による合意形成（1〜5 周）です。HG1 に必須です。クリックすると周別履歴へ移動します。'],
   skeleton: ['G1', 'Walking Skeleton', 'L1 で仕様、入出力、テストベンチと初期予算を確認します。審査資料の生成だけでは HG1 を通過しません。'],
   hg1: ['Gate', 'HG1', '独立 CI の照合、本人の裁定、手動マージが必要です。チャットの指示は承認になりません。'],
@@ -171,7 +171,7 @@ const bases = {
 };
 let view, selected, currentProfile, dagButtons = new Map(), currentDag = null, busy = false, sending = false, activeDossier = 'hg1', selectedTraj = -1, targetRole = 'main', benchMode = 'auto', mountedUndineUrl = '', mountedBenchKey = '';
 const receipts = new Map();
-const statuses = { sending: '送信中', queued: '次のターン待ち', forwarded: 'Pi に引き渡し済み',
+const statuses = { sending: '送信中', queued: '次のターン待ち', forwarded: 'Pi が受領（実行完了は未確認）',
   expired: '期限切れ', rejected: '受信拒否' };
 const agentLabels = { running: '実行中', waiting_for_child: '子タスク待ち', queued: '待機中', failed: '失敗',
   completed: '完了', retrying: '再試行', paused: '一時停止', cancelled: '中止' };
@@ -839,11 +839,11 @@ function renderInterviewDetail(data) {
   const stBadge = $('interviewStatusBadge');
   if (stBadge) {
     if (iv.skipped) {
-      stBadge.textContent = '省略（任意）';
-      stBadge.className = 'tag warn';
+      stBadge.textContent = iv.ready_for_ralplan ? '明示省略・必須条件確認済み' : '明示省略・必須条件不足';
+      stBadge.className = 'tag ' + (iv.ready_for_ralplan ? 'warn' : 'bad');
     } else if (iv.ready_for_ralplan) {
       const pct = typeof iv.clarity_permille === 'number' ? ' · ' + (iv.clarity_permille / 10).toFixed(1) + '%' : '';
-      stBadge.textContent = '合格' + pct;
+      stBadge.textContent = '聞き取り完了' + pct;
       stBadge.className = 'tag active';
     } else {
       stBadge.textContent = '不足（明確化待ち）';
@@ -861,8 +861,10 @@ function renderInterviewDetail(data) {
       scBadge.hidden = true;
     }
   }
+  if (iv.ready_for_ralplan) body.append(make('p', '次の工程は固有の governance・verify・対照例の準備と機械検査です。着工には RALPLAN 合意後の HG1 裁定が必要です。', 'ev-sub'));
   if (iv.skipped) {
-    body.append(make('p', '聞き取り（prism-interview）は省略（任意）されました。代わりに計画に必須の 4 項目を確認しています：', 'ev-sub'));
+    const count = Array.isArray(iv.essentials) ? iv.essentials.length : 0;
+    body.append(make('p', count ? '聞き取りを明示省略。必須条件 ' + count + ' 項目の確認結果' : '聞き取りを明示省略。確認結果は未取得です。', 'ev-sub'));
     const grid = make('div', null, 'iv-dims-grid');
     for (const e of (iv.essentials || [])) {
       const card = make('div', null, 'ev-card' + (e.ok ? ' cur' : ' fail'));
@@ -1013,7 +1015,8 @@ function renderBlocked(data) {
     return;
   }
   panel.hidden = false;
-  if ($('blockedCount')) $('blockedCount').textContent = reasons.length + ' 件';
+  const total = Math.max(reasons.length, Number(data.blocked_reason_count) || 0);
+  if ($('blockedCount')) $('blockedCount').textContent = total + ' 件' + (total > reasons.length ? '（先頭 ' + reasons.length + ' 件を表示）' : '');
   list.replaceChildren();
   reasons.forEach((r, idx) => {
     const card = make('button', null, 'blocked-item ' + (r.owner === 'human' ? 'owner-human' : 'owner-ai'));
@@ -1021,7 +1024,7 @@ function renderBlocked(data) {
     const top = make('div', null, 'blocked-head');
     top.append(
       make('span', (idx + 1) + '.', 'blocked-idx'),
-      make('strong', r.target || r.code),
+      make('strong', [r.target, r.code].filter(Boolean).join(' · ')),
       make('span', r.owner === 'human' ? '人間判断' : 'AI 対応', 'owner-pill ' + (r.owner === 'human' ? 'human' : 'ai'))
     );
     card.append(top);

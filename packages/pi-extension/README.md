@@ -49,6 +49,13 @@ Pass `scriptPath` (chip-root relative) and `args` to the `workflow` tool. Wrappe
 
 `prismPreHg1Ralplan` supports `1–50` bounded steps (`max_iterations`) with wall-time caps (`step_sec`, `total_sec`, `wrap_up_sec`, `stall_steps`), 1-finding-per-step scoped `governance/`/`verify/` repair patches (`edits` search/replace hunks or `files`), cached/fast intermediate checks (`cache_dir`, `fast_check_steps`), and fail-closed relaxation diff guards (`base_revision`, `approved_relaxations`, `allow_relaxation`). When `auto_repair_steps: true` (or `findings` is non-empty) and initial `ralplan-evidence` reports AI-fixable `MECHANICAL_BLOCKED`, the workflow enters the repair loop directly instead of short-circuiting. Any unapproved relaxation commit is quarantined under `refs/prism-rejected-relaxation/<sha>` and `HEAD` is reset to the previous commit.
 
+Autonomous repair (including `findings`) requires `cache_dir` or `resume_dir` outside the chip. Use one persistent directory per exploration. Blanket relaxation is disabled there. Supply exact `file`, `target`, `before` and `after` for each permitted change in `approved_relaxations` or an external JSON array via `approved_relaxations_path`. Use the CLI full report for long values and more than 64 entries.
+
+The Critic records objections in `review_handoff.json` in the external output, resume or cache directory. With none specified, the archive reports `review_handoff_path` in a private run directory outside the chip. To consider a specific previous record, pass `prior_review_path`. No record is discovered automatically. Prior claims never authorize kickoff. Address their IDs in the plan and give the current evidence and reasons in the review. A repeated unresolved P0 goes to the human owner within the existing iteration limits. In Epoch 2 and later pass `prior_guards_path` for the complete prior compiled guards, including a known empty set. Supply that same file as `--prior-guards` for the dossier.
+
+The offline calibration cases in `tests/prehg1_split.test.mjs` check prompt assembly, evidence delivery and mock results. For a separately authorized live comparison, use only synthetic questions and evidence without the answer key. Record three independent runs per case, major misses, false P0s, verdict agreement, measured tokens and cost. Ten cases are a diagnostic sample.
+
+
 [preHg1Repair.ts](functions/preHg1Repair.ts) orchestrates scoped repair; [preHg1Consensus.ts](functions/preHg1Consensus.ts) coordinates Planner, Challenger, and Critic. The CLI owns mechanical validation and gate decisions.
 
 Example 10-step × 10-minute invocation:
@@ -88,7 +95,7 @@ Invoke Pi `workflow` with `name=tapeout-gate`, `scriptPath=workflows/tapeout-gat
 
 [prismRefineBlock.ts](functions/prismRefineBlock.ts) dispatches to [chipRefineBlock.ts](functions/chipRefineBlock.ts) for chip-mode oracle verification and bounded patch attempts, or to [mockRefineBlock.ts](functions/mockRefineBlock.ts) for Mock Type A search. Pi does not recalculate CLI verdicts. A chip compute-budget stop ends refinement with `budget_stopped`; it does not trigger a Mock fallback.
 
-Chip refinement automatically reuses its external trial ledger for consecutive oracle calls in the same workflow session. For separate invocations that continue the same exploration, pass the same external `trial_ledger` path. For direct command usage, see [CLI compute accounting](../prism-cli/README.md#chip-compute-budget-and-layer-0-migration).
+Chip refinement requires an explicit external `trial_ledger`. Reuse it across continuations. A standalone manual `oracle-work` check still accepts an omitted ledger. See [CLI compute accounting](../prism-cli/README.md#chip-compute-budget-and-layer-0-migration). The Builder replaces complete UTF-8 files only, up to 131,072 characters each and 262,144 input bytes in total. Assign binaries and larger inputs to a human or external tool. Scope and Oracle verification still apply.
 
 ## Mock Type A Search
 
