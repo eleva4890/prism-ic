@@ -248,12 +248,31 @@ def _validate_header(ralplan: dict[str, Any]) -> None:
             raise ValueError('ralplan.interview_scored_by.independent must be bool')
 
 
+def _validate_hg2_closure_items(items: Any, label: str) -> None:
+    """RB1-02 / RB2-03 / H-4 / K-59: Validate structured HG2 closure items matching schemas.py."""
+    if not isinstance(items, list):
+        raise ValueError(f'{label}.hg2_closure_items must be a list')
+    for c_item in items:
+        c_allowed = {'id', 'node', 'check', 'summary'}
+        if isinstance(c_item, dict) and 'rationale' in c_item:
+            c_allowed.add('rationale')
+        fields(c_item, c_allowed, 'hg2_closure_item')
+        _clean_line(c_item['id'], 'hg2_closure_item.id', 48)
+        _clean_line(c_item['node'], 'hg2_closure_item.node', 64)
+        _clean_line(c_item['check'], 'hg2_closure_item.check', 80)
+        _clean_line(c_item['summary'], 'hg2_closure_item.summary', 240)
+        if 'rationale' in c_item:
+            _clean_line(c_item['rationale'], 'hg2_closure_item.rationale', 240)
+
+
 def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
     """Both reviews must bind to the iteration snapshot, and an approval cannot carry a P0 loophole."""
     ch = it['challenger_review']
     ch_allowed = {'model', 'snapshot_sha256', 'verdict', 'steelman_summary', 'work_convergence_ok', 'concerns'}
-    if isinstance(ch, dict) and 'requires_repo_edit' in ch:
-        ch_allowed.add('requires_repo_edit')
+    if isinstance(ch, dict):
+        for opt_k in ('requires_repo_edit', 'kickoff_blockers', 'blueprint_revisions', 'hg2_closure_items'):
+            if opt_k in ch:
+                ch_allowed.add(opt_k)
     fields(ch, ch_allowed, f'iterations[{idx}].challenger_review')
     if 'requires_repo_edit' in ch and type(ch['requires_repo_edit']) is not bool:
         raise ValueError('challenger.requires_repo_edit must be bool')
@@ -266,6 +285,14 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
     if type(ch['work_convergence_ok']) is not bool:
         raise ValueError('challenger.work_convergence_ok must be bool')
     _string_list(ch['concerns'], 'challenger.concerns', allow_empty=True, max_items=16)
+    if 'kickoff_blockers' in ch:
+        _string_list(ch['kickoff_blockers'], 'challenger.kickoff_blockers', allow_empty=True, max_items=16)
+        if ch['verdict'] == 'PASS' and ch['kickoff_blockers']:
+            raise ValueError('challenger verdict PASS cannot carry non-empty kickoff_blockers')
+    if 'blueprint_revisions' in ch:
+        _string_list(ch['blueprint_revisions'], 'challenger.blueprint_revisions', allow_empty=True, max_items=16)
+    if 'hg2_closure_items' in ch:
+        _validate_hg2_closure_items(ch['hg2_closure_items'], 'challenger')
 
     cr = it['critic_review']
     cr_allowed = {
@@ -280,20 +307,7 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
     if 'requires_repo_edit' in cr and type(cr['requires_repo_edit']) is not bool:
         raise ValueError('critic.requires_repo_edit must be bool')
     if 'hg2_closure_items' in cr:
-        # RB1-02 / RB2-03 / H-4: Validate structured HG2 closure items matching schemas.py (rationale optional/allowed)
-        if not isinstance(cr['hg2_closure_items'], list):
-            raise ValueError('critic.hg2_closure_items must be a list')
-        for c_item in cr['hg2_closure_items']:
-            c_allowed = {'id', 'node', 'check', 'summary'}
-            if isinstance(c_item, dict) and 'rationale' in c_item:
-                c_allowed.add('rationale')
-            fields(c_item, c_allowed, 'hg2_closure_item')
-            _clean_line(c_item['id'], 'hg2_closure_item.id', 48)
-            _clean_line(c_item['node'], 'hg2_closure_item.node', 64)
-            _clean_line(c_item['check'], 'hg2_closure_item.check', 80)
-            _clean_line(c_item['summary'], 'hg2_closure_item.summary', 240)
-            if 'rationale' in c_item:
-                _clean_line(c_item['rationale'], 'hg2_closure_item.rationale', 240)
+        _validate_hg2_closure_items(cr['hg2_closure_items'], 'critic')
     _clean_line(cr['model'], 'critic.model', 120)
     if hex_digest(cr['snapshot_sha256'], 'critic.snapshot_sha256') != snap:
         raise ValueError(f'iterations[{idx}].critic_review snapshot_sha256 mismatch')

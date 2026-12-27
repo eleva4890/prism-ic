@@ -52,7 +52,10 @@ const openSchema = (...names) => ({
 });
 const SCHEMAS = {
   planner_blueprint: openSchema('options', 'pre_mortem', 'adr'),
-  challenger_review: openSchema('model', 'snapshot_sha256', 'verdict', 'requires_repo_edit', 'steelman_summary', 'concerns'),
+  challenger_review: openSchema(
+    'model', 'snapshot_sha256', 'verdict', 'requires_repo_edit', 'steelman_summary', 'concerns',
+    'kickoff_blockers', 'blueprint_revisions', 'hg2_closure_items',
+  ),
   critic_review: openSchema(
     'model', 'snapshot_sha256', 'verdict', 'requires_repo_edit', 'p0_loopholes', 'p1_findings', 'macro_guards_verified', 'rationale',
   ),
@@ -682,4 +685,73 @@ test('K-57: 429 monthly allowance error halts on pre-evidence model probe with 0
   assert.equal(report.failed_model, bleModels['prism-challenger']);
   assert.equal(evidenceCalls(h.log).length, 0, 'must halt before heavy mechanical evidence');
   assert.equal(h.modes().length, 2, 'must not retry 429 monthly allowance error');
+});
+
+test('K-59: Challenger gets HG1 kickoff criteria and advances to Critic when kickoff_blockers is empty', async () => {
+  const hg2Item = {
+    id: 'HG2-PEX-1',
+    node: 'W_a',
+    check: 'post_layout',
+    summary: 'Verify post-layout parasitics before HG2',
+    rationale: 'Not a kickoff blocker',
+  };
+  // 1. Challenger PASS with empty kickoff_blockers + blueprint_revisions + hg2_closure_items advances to Critic
+  const h = host({
+    replies: {
+      pre_hg1_challenge: [{
+        ...PASS,
+        kickoff_blockers: [],
+        blueprint_revisions: ['Fix Yosys version wording to 0.33'],
+        hg2_closure_items: [hg2Item],
+      }],
+    },
+  });
+  const { report } = await h.run({});
+  assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
+  assert.deepEqual(h.modes(), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
+  const chalPrompt = h.log.agent.find(a => a.mode === 'pre_hg1_challenge')?.prompt ?? '';
+  assert.match(chalPrompt, /HG1 is kickoff authorization/);
+  assert.match(chalPrompt, /kickoff_blockers/);
+  assert.match(chalPrompt, /blueprint_revisions/);
+  assert.match(chalPrompt, /hg2_closure_items/);
+  const criticData = h.log.agent.find(a => a.mode === 'pre_hg1_critic')?.data;
+  assert.deepEqual(criticData?.challenge?.hg2_closure_items, [hg2Item]);
+
+  // 2. Even if model mistakenly emits verdict=REVISE with empty kickoff_blockers:[], workflow still advances to Critic
+  forgetBaseline();
+  const h2 = host({
+    replies: {
+      pre_hg1_challenge: [{
+        verdict: 'REVISE',
+        requires_repo_edit: false,
+        steelman_summary: 'Only HG2 follow-ups',
+        concerns: ['Post-layout check'],
+        kickoff_blockers: [],
+        blueprint_revisions: ['Minor wording fix'],
+        hg2_closure_items: [hg2Item],
+      }],
+    },
+  });
+  const res2 = await h2.run({});
+  assert.equal(res2.report.status, 'READY_FOR_HG1_DOSSIER');
+  assert.deepEqual(h2.modes(), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
+
+  // 3. Non-empty kickoff_blockers with REVISE still stops before Critic
+  forgetBaseline();
+  const h3 = host({
+    replies: {
+      pre_hg1_challenge: [{
+        verdict: 'REVISE',
+        requires_repo_edit: true,
+        steelman_summary: 'Spec limit missing',
+        concerns: ['Spec limit missing'],
+        kickoff_blockers: ['Spec limit missing'],
+        blueprint_revisions: [],
+        hg2_closure_items: [],
+      }],
+    },
+  });
+  const res3 = await h3.run({ max_iterations: 1 });
+  assert.equal(res3.report.status, 'COMMIT_REVISION_REQUIRED');
+  assert.deepEqual(h3.modes(), ['pre_hg1_plan', 'pre_hg1_challenge']);
 });

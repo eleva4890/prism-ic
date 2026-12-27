@@ -415,9 +415,18 @@ def compile_hg1_pdr_bundle(
 
     last_iter = ralplan['iterations'][-1]
     spec_cov = ssot.get('spec_coverage') or {}
-    # RB1-02 / RC1-10 / H-4: Carry critic_review.hg2_closure_items into hg1_manifest.json
-    raw_closure_items = last_iter.get('critic_review', {}).get('hg2_closure_items')
-    hg2_closure_items = list(raw_closure_items) if isinstance(raw_closure_items, list) and raw_closure_items else []
+    # RB1-02 / RC1-10 / H-4 / K-59: Carry critic_review + challenger_review hg2_closure_items into hg1_manifest.json
+    hg2_closure_items: list[Any] = []
+    seen_closure: set[tuple[str, str, str]] = set()
+    for review_key in ('critic_review', 'challenger_review'):
+        raw_items = last_iter.get(review_key, {}).get('hg2_closure_items')
+        if isinstance(raw_items, list):
+            for c_item in raw_items:
+                if isinstance(c_item, dict):
+                    key = (str(c_item.get('id', '')), str(c_item.get('node', '')), str(c_item.get('check', '')))
+                    if key not in seen_closure:
+                        seen_closure.add(key)
+                        hg2_closure_items.append(c_item)
     manifest = {
         'schema': HG1_MANIFEST_SCHEMA,
         'project': intent_spec['project'],

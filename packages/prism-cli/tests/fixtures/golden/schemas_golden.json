@@ -20,15 +20,83 @@
  "schemas": {
   "challenger_review": {
    "bound": {
-    "properties": ["concerns", "model", "requires_repo_edit", "snapshot_sha256", "steelman_summary", "verdict", "work_convergence_ok"],
+    "properties": [
+     "blueprint_revisions",
+     "concerns",
+     "hg2_closure_items",
+     "kickoff_blockers",
+     "model",
+     "requires_repo_edit",
+     "snapshot_sha256",
+     "steelman_summary",
+     "verdict",
+     "work_convergence_ok"
+    ],
     "required": ["model", "snapshot_sha256", "verdict", "requires_repo_edit", "steelman_summary", "work_convergence_ok", "concerns"],
-    "sha256": "ffb6a141e92322e6e36d85e84f7605615b960081366d8b3d8b7182137ef5b267"
+    "sha256": "68d533033f29b9d5233cb2525e55fb44bb989f64ad8c1ea699c7f88aa0311bd6"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,
     "properties": {
+     "blueprint_revisions": {
+      "items": {
+       "maxLength": 240,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 16,
+      "minItems": 0,
+      "type": "array"
+     },
      "concerns": {
+      "items": {
+       "maxLength": 240,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 16,
+      "minItems": 0,
+      "type": "array"
+     },
+     "hg2_closure_items": {
+      "items": {
+       "additionalProperties": false,
+       "properties": {
+        "check": {
+         "maxLength": 64,
+         "minLength": 1,
+         "type": "string"
+        },
+        "id": {
+         "maxLength": 48,
+         "minLength": 1,
+         "type": "string"
+        },
+        "node": {
+         "maxLength": 64,
+         "minLength": 1,
+         "type": "string"
+        },
+        "rationale": {
+         "maxLength": 240,
+         "minLength": 1,
+         "type": "string"
+        },
+        "summary": {
+         "maxLength": 240,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": ["id", "node", "check", "summary", "rationale"],
+       "type": "object"
+      },
+      "maxItems": 32,
+      "minItems": 0,
+      "type": "array"
+     },
+     "kickoff_blockers": {
       "items": {
        "maxLength": 240,
        "minLength": 1,
@@ -67,7 +135,7 @@
     "title": "PRISM Stage-2 ChallengerReview",
     "type": "object"
    },
-   "sha256": "fc56895948fbbb15569ca5ad05d1c62d33bcaa1196fcd8a1505cd98c80197133"
+   "sha256": "582c0b3ade19dddacbcac46c959927e3d3fa0a9a6d77af4ff2d96c1c14a00785"
   },
   "critic_review": {
    "bound": {

@@ -405,6 +405,13 @@ def export_json_schema(
             ch_alias = str(models.get('prism-challenger') or models.get('prism-architect') or '').strip()
             if ch_alias and _resolve_vendor(ch_alias):
                 ch_model_field = _pinned_model_schema(ch_alias, 'challenger')
+        ch_hg2_item = _obj({
+            'id': _str(1, 48),
+            'node': _str(1, 64),
+            'check': _str(1, 64),
+            'summary': _str(1, 240),
+            'rationale': _str(1, 240),
+        })
         root = _obj(
             {
                 'model': ch_model_field,
@@ -414,7 +421,14 @@ def export_json_schema(
                 'steelman_summary': _str(1, 300),
                 'work_convergence_ok': {'type': 'boolean'},
                 'concerns': _arr(_str(1, 240), 0, 16),
+                'kickoff_blockers': _arr(_str(1, 240), 0, 16),
+                'blueprint_revisions': _arr(_str(1, 240), 0, 16),
+                'hg2_closure_items': _arr(ch_hg2_item, 0, 32),
             },
+            required=[
+                'model', 'snapshot_sha256', 'verdict', 'requires_repo_edit',
+                'steelman_summary', 'work_convergence_ok', 'concerns',
+            ],
             title='PRISM Stage-2 ChallengerReview',
         )
 
@@ -822,6 +836,23 @@ def validate_structured_output(
                             'code': 'unbound_mitigation_ref',
                             'message': detail,
                         })
+
+        elif schema_name == 'challenger_review':
+            if payload.get('verdict') == 'PASS' and payload.get('kickoff_blockers'):
+                errors.append({
+                    'path': '$.verdict',
+                    'code': 'contradictory_pass_with_kickoff_blockers',
+                    'message': 'verdict cannot be PASS when kickoff_blockers is non-empty',
+                })
+            if 'kickoff_blockers' in payload and not payload.get('kickoff_blockers') and payload.get('verdict') == 'REVISE':
+                errors.append({
+                    'path': '$.verdict',
+                    'code': 'contradictory_revise_without_kickoff_blockers',
+                    'message': (
+                        'verdict cannot be REVISE when kickoff_blockers is empty; '
+                        'return PASS with requires_repo_edit=false and pass blueprint_revisions / hg2_closure_items to Critic'
+                    ),
+                })
 
         elif schema_name == 'critic_review':
             if payload.get('verdict') == 'APPROVE' and payload.get('p0_loopholes'):

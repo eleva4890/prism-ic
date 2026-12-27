@@ -5,7 +5,7 @@ const modes = {
   plan_charter: ['prism-architect', 'Define distinct topology classes, trade-off anchors and quantitative pruning.'],
   pre_hg1_plan: ['prism-architect', 'Draft a falsifiable Pre-HG1 mixed-signal blueprint, trade-offs, options, and executable pre-mortem bindings.'],
   pre_hg1_repair: ['prism-architect', 'Fix exactly one Pre-HG1 finding strictly inside governance/ or verify/, returning a canonical patch and handoff without silently relaxing limits or corners.'],
-  pre_hg1_challenge: ['prism-challenger', 'Steelman the blueprint, test assumptions against deterministic evidence, and flag any gaps or optimistic estimates.'],
+  pre_hg1_challenge: ['prism-challenger', 'Apply HG1 kickoff criteria (4 questions), classify findings into kickoff_blockers / blueprint_revisions / hg2_closure_items, and return PASS when kickoff_blockers is empty.'],
   pre_hg1_critic: ['prism-reviewer', 'Independently audit the Pre-HG1 blueprint and evidence for P0 loopholes, reward-hacking gaps, and macro guards.'],
   pre_hg1_oracle_audit: ['prism-reviewer', 'Read-only independent audit of verify/ scripts and fixtures for loopholes or reward-hacking; findings close only when a bad fixture fails.'],
   pre_hg1_model_probe: ['*', 'Confirm model availability and quota by returning the exact canonical probe JSON.'],

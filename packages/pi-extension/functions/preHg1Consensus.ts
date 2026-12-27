@@ -281,12 +281,13 @@ async function runChallenger(run: PreHg1Run, round: Round, blueprint: Fields): P
     timeoutMs: run.stepTimeoutMs,
     wrapUpMs: run.stepWrapUpMs,
     task:
-      'Challenge the planner_blueprint against the deterministic Feasibility Study, Walking Skeleton evidence, ' +
-      `and governance files. Set "model" strictly to the exact literal string ${JSON.stringify(expectedModel)} ` +
-      'and echo the exact snapshot_sha256. ' +
-      'Return REVISE if any assumption or binding is unsupported. ' +
-      'Set requires_repo_edit=true ONLY if fixing the issue requires modifying committed governance/* or verify/* files; ' +
-      'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
+      'Challenge the planner_blueprint against the deterministic Feasibility Study, Walking Skeleton evidence, and governance files. ' +
+      'HG1 is kickoff authorization (4 questions: unambiguous spec, oracle discriminates good/bad, realistic budget, bounded loss). ' +
+      'Classify every finding into: (1) kickoff_blockers (stops HG1 kickoff), (2) blueprint_revisions (planner_blueprint wording/version fix only; never requires_repo_edit=true), ' +
+      '(3) hg2_closure_items (post-layout/statistical/full-corner/follow-up items bound to node + check + rationale, deferred to HG2). ' +
+      'Return REVISE ONLY when kickoff_blockers is non-empty; if kickoff_blockers is empty, return PASS with requires_repo_edit=false so the independent Critic can audit. ' +
+      `Set "model" strictly to the exact literal string ${JSON.stringify(expectedModel)} and echo the exact snapshot_sha256. ` +
+      'Set requires_repo_edit=true ONLY if a kickoff_blocker requires modifying committed governance/* or verify/* files.',
     data: {
       iteration,
       ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
@@ -592,7 +593,8 @@ async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
   const { blueprint } = planned;
 
   const challenged = await runChallenger(run, round, blueprint);
-  if (challenged.payload.verdict === 'REVISE') return reviseAfterChallenge(run, round, blueprint, challenged);
+  const hasKickoffBlockers = !Array.isArray(challenged.payload.kickoff_blockers) || challenged.payload.kickoff_blockers.length > 0;
+  if (challenged.payload.verdict === 'REVISE' && hasKickoffBlockers) return reviseAfterChallenge(run, round, blueprint, challenged);
   closeStage(run, 'challenger', 'done', challenged.timing, `${round.iteration} 周目 PASS`);
   emitRole(run, 'challenger', {
     action: `反論役 · ${round.iteration} 周目 PASS`,
