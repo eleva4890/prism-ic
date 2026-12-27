@@ -2,6 +2,10 @@
 
 # PRISM Pi 拡張
 
+前回の未解決 P0 には Critic が `prior_issue_reviews` で1件ずつ回答し、争点 ID、判定、今回の根拠参照、判断理由を記録します。反証の妥当性は Critic が判断します。汎用 chip の Epoch 2 以降は参考審査までです。
+
+自律修正では同じ外部ディレクトリの基準と証拠を保持します。Work 探索の `trial_ledger` は `.budget.json`、`.lock` と一緒に保管します。独立実行で同時使用はできません。記録の破損や中断を検出した場合は検証済みの記録を復元してください。
+
 [本体](../../README.ja.md) · [CLI の機械検査](../prism-cli/README.ja.md) · [開発と結合試験](../../CONTRIBUTING.ja.md#pi)
 
 同梱 DAC の [PVT 並列診断](../prism-cli/adapters/undine/README.ja.md#参照-dac-の-pvt-診断)は開発用の独立した入口。`pi-extensible-workflows` の `parallel` で条件を分配する。推論とチップ側 Workflow の登録は行わない。
