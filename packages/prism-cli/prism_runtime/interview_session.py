@@ -168,7 +168,14 @@ def export_clean_intent(
     active_rows = eff['active_decisions']
 
     if active_rows:
-        prov: list[dict[str, Any]] = []
+        superseded_set = set(eff['superseded_ids'])
+        # D-4 (K-06): Preserve existing non-superseded decision_provenance entries rather than overwriting.
+        prov_by_id: dict[str, dict[str, Any]] = {}
+        for prev in (exported.get('decision_provenance') or []):
+            if isinstance(prev, dict) and prev.get('id'):
+                pid = str(prev['id'])
+                if pid not in superseded_set:
+                    prov_by_id[pid] = prev
         for idx, row in enumerate(active_rows, 1):
             src = str(row.get('decision_source') or row.get('source') or 'human')
             if src not in ('human', 'ai_recommended', 'delegated'):
@@ -188,8 +195,8 @@ def export_clean_intent(
             ts_str = str(row.get('ts') or '').strip()
             if ts_str:
                 item['ts'] = ts_str[:64]
-            prov.append(item)
-        exported['decision_provenance'] = prov
+            prov_by_id[item['id']] = item
+        exported['decision_provenance'] = list(prov_by_id.values())
 
         # Regenerate per-dimension summaries strictly from active decisions when ledger entries exist for that dim.
         for dim_key, dim_rows in eff['active_by_dimension'].items():

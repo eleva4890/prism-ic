@@ -635,13 +635,73 @@ def probe_work_oracle_controls(
             jobs.extend(_queue_jobs(run, wid))
     run.toolchain_env = resolve_oracle_toolchain_env(files)
 
+    total_jobs = len(jobs)
+    unique_runs = 0
     if jobs:
-        failed: dict[tuple[str, str, str], set[str]] = {}
+        # C-4 (K-26/K-28): Deduplicate identical (work, oracle_cmd, upstream_good, fixture, check_mode) runs.
+        sig_to_rep: dict[str, _Job] = {}
+        job_sigs: list[str] = []
+        for job in jobs:
+            sig = digest({
+                'wid': job.wid,
+                'oracle_cmd': job.oracle_cmd,
+                'check_mode': run.check_mode,
+                'upstream_good': {k: sha256(v).hexdigest() for k, v in sorted(job.upstream_good.items())},
+                'fixture': {k: sha256(v).hexdigest() for k, v in sorted(job.fixture.items())},
+            })
+            job_sigs.append(sig)
+            if sig not in sig_to_rep:
+                sig_to_rep[sig] = job
+
+        def _exec_raw(job: _Job) -> tuple[dict[str, Any] | None, str | None]:
+            if job.variant == 'bad':
+                trivial = _trivial_fixture_error(job.fixture)
+                if trivial:
+                    return None, f'V-24 rejected: {trivial}'
+            try:
+                meas = exec_in_sandbox(
+                    run.files,
+                    {**job.upstream_good, **job.fixture},
+                    job.oracle_cmd,
+                    {
+                        'PRISM_STAGE': 'WORK',
+                        'PRISM_WORK_ID': job.wid,
+                        'PRISM_FROZEN_COMMIT': run.commit,
+                        'PRISM_CANDIDATE_COMMIT': run.commit,
+                        'PRISM_CHECK_MODE': run.check_mode,
+                    },
+                    prefix=f'prism-work-{job.wid}-', timeout=run.timeout, toolchain_env=run.toolchain_env,
+                )
+                return meas, None
+            except (ValueError, TimeoutExpired) as exc:
+                return None, str(exc)
+
+        rep_items = list(sig_to_rep.items())
+        unique_runs = len(rep_items)
+        meas_by_sig: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
         with ThreadPoolExecutor(max_workers=max(1, min(8, int(max_workers)))) as pool:
-            for job, outcome in zip(jobs, pool.map(lambda j: _run_job(run, j), jobs)):
-                if job.check_id is not None:
-                    failed[job.wid, job.check_id, job.variant] = set(outcome.failed_checks)
-                _record_outcome(run, job, outcome)
+            for (sig, _rep), res_pair in zip(rep_items, pool.map(lambda it: _exec_raw(it[1]), rep_items)):
+                meas_by_sig[sig] = res_pair
+
+        failed: dict[tuple[str, str, str], set[str]] = {}
+        for job, sig in zip(jobs, job_sigs):
+            meas, err_txt = meas_by_sig[sig]
+            if err_txt is not None:
+                if err_txt.startswith('V-24 rejected:'):
+                    outcome = _Outcome('Invalid', False, err_txt, [])
+                else:
+                    label = f'check {job.check_id} {job.variant}' if job.check_id else job.variant
+                    outcome = _Outcome('Error', False, f'{label} fixture error: {err_txt}', [])
+            else:
+                assert meas is not None
+                try:
+                    outcome = _judge(run, job, meas)
+                except ValueError as exc:
+                    label = f'check {job.check_id} {job.variant}' if job.check_id else job.variant
+                    outcome = _Outcome('Error', False, f'{label} fixture error: {exc}', [])
+            if job.check_id is not None:
+                failed[job.wid, job.check_id, job.variant] = set(outcome.failed_checks)
+            _record_outcome(run, job, outcome)
         _check_coupled_failures(run, failed)
 
     if cache_dir is not None:
@@ -660,6 +720,13 @@ def probe_work_oracle_controls(
         'negative_only_works': run.negative_only,
         'cache_hits': sorted(run.cache_hits),
         'cache_keys': run.cache_keys,
+        'execution_stats': {
+            'total_jobs': total_jobs,
+            'unique_oracle_runs': unique_runs,
+            'deduplicated_runs': max(0, total_jobs - unique_runs),
+            'cache_hits': len(run.cache_hits),
+            'estimated_max_sec': unique_runs * run.timeout,
+        },
     }
 
 
