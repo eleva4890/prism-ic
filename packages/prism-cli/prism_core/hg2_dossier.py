@@ -5,9 +5,13 @@ and delegates final effect evaluation to the Lean-verified `prism_core.decision.
 """
 import re
 
-from . import assurance, decision
+from . import assurance, compute_budget, decision
 from .analysis import text, vendor
 from .canonical import digest, fields, hex_digest
+from .chip_dag import evaluate_dag_check_nodes
+from .work_contract import resolve_top_integration_node
+
+_FAIL_TEXT_RE = re.compile(r'\b(?:FAIL|FAILED|UNVERIFIED|PENDING|STALE|MISSING|ERROR|SKIPPED)\b', re.IGNORECASE)
 
 MANIFEST_SCHEMA = 'prism.hg2-manifest/v1'
 AUDIT_SCHEMA = 'prism.hg2-reviewer-audit/v1'
@@ -65,31 +69,8 @@ def stage_status(value):
 
 
 def evaluate_compute_budget_compliance(budget_accounting):
-    """Enforce frozen compute budget hard caps deterministically (P1-05)."""
-    if not isinstance(budget_accounting, dict):
-        raise ValueError('budget_accounting must be a mapping')
-    hard_cap_usd = _nonneg_int(budget_accounting['hard_cap_usd_cents'], 'budget.hard_cap_usd_cents')
-    spent_usd = _nonneg_int(budget_accounting['spent_usd_cents'], 'budget.spent_usd_cents')
-    max_cpu = _pos_int(budget_accounting['max_cpu_minutes'], 'budget.max_cpu_minutes')
-    spent_cpu = _nonneg_int(budget_accounting['spent_cpu_minutes'], 'budget.spent_cpu_minutes')
-    attempts_used = _nonneg_int(budget_accounting['attempts_used'], 'budget.attempts_used')
-    max_attempts = _pos_int(budget_accounting['max_attempts'], 'budget.max_attempts')
-
-    violations = []
-    if budget_accounting.get('usage_verified') is False:
-        violations.append('compute_budget_unverified: required usage accounting missing')
-    if spent_cpu > max_cpu:
-        violations.append(f'compute_budget_exceeded:cpu_minutes ({spent_cpu} > {max_cpu})')
-    if spent_usd > hard_cap_usd:
-        violations.append(f'compute_budget_exceeded:usd_cents ({spent_usd} > {hard_cap_usd})')
-    if attempts_used > max_attempts:
-        violations.append(f'compute_budget_exceeded:attempts ({attempts_used} > {max_attempts})')
-    if 'max_tokens' in budget_accounting and 'spent_tokens' in budget_accounting:
-        max_tok = _pos_int(budget_accounting['max_tokens'], 'budget.max_tokens')
-        spent_tok = _nonneg_int(budget_accounting['spent_tokens'], 'budget.spent_tokens')
-        if spent_tok > max_tok:
-            violations.append(f'compute_budget_exceeded:tokens ({spent_tok} > {max_tok})')
-    return violations
+    """Enforce frozen compute budget hard caps deterministically via prism_core.compute_budget (P1-05)."""
+    return compute_budget.evaluate_compute_budget_compliance(budget_accounting)
 
 
 def validate_layer0(layer0):
@@ -110,7 +91,7 @@ def validate_layer0(layer0):
         'visuals',
         'hard_blockers',
     }
-    for opt_key in ('missing_artifacts', 'artifact_manifest_sha256', 'integration_policy'):
+    for opt_key in ('missing_artifacts', 'artifact_manifest_sha256', 'integration_policy', 'diagnostic_reused_receipts'):
         if isinstance(layer0, dict) and opt_key in layer0:
             allowed_top.add(opt_key)
     fields(layer0, allowed_top, 'hg2 layer0')
@@ -145,6 +126,10 @@ def validate_layer0(layer0):
             raise ValueError('invalid layer0.missing_artifacts')
         if ma:
             artifacts_complete = False
+    if 'diagnostic_reused_receipts' in layer0:
+        drr = layer0['diagnostic_reused_receipts']
+        if not isinstance(drr, list) or not drr or not all(isinstance(x, str) and text(x, 'diagnostic_reused_receipt') == x for x in drr):
+            raise ValueError('invalid layer0.diagnostic_reused_receipts')
 
     nodes = layer0['nodes']
     if not isinstance(nodes, list) or not nodes:
@@ -188,6 +173,15 @@ def validate_layer0(layer0):
             text(row[key], f'layer0.must_check.{key}')
         if type(row['passed']) is not bool:
             raise ValueError('layer0.must_check.passed must be bool')
+        # RC-02: Reject contradictory self-reported passed=True when measurement or margin declares Fail/Missing/Unverified.
+        if row['passed'] and (
+            _FAIL_TEXT_RE.search(row['worst_measured']) or _FAIL_TEXT_RE.search(row['margin'])
+        ):
+            raise ValueError(
+                f'layer0.must_check {row["contract_id"]}.{row["metric"]} claims passed=True '
+                f'with failing/unverified measurement or margin '
+                f'(worst_measured={row["worst_measured"]!r}, margin={row["margin"]!r})'
+            )
 
     budget = layer0['budget_accounting']
     allowed_bud = {'hard_cap_usd_cents', 'spent_usd_cents', 'max_cpu_minutes', 'spent_cpu_minutes', 'attempts_used', 'max_attempts'}
@@ -363,6 +357,7 @@ def build_manifest(layer0, audit, models):
             **({'missing_artifacts': list(layer0['missing_artifacts'])} if layer0.get('missing_artifacts') else {}),
             **({'artifact_manifest_sha256': layer0['artifact_manifest_sha256']} if layer0.get('artifact_manifest_sha256') else {}),
             **({'integration_policy': dict(layer0['integration_policy'])} if 'integration_policy' in layer0 else {}),
+            **({'diagnostic_reused_receipts': list(layer0['diagnostic_reused_receipts'])} if layer0.get('diagnostic_reused_receipts') else {}),
         },
         'layer1_reviewer': {
             'model_id': audit['reviewer_model'],
@@ -509,6 +504,38 @@ def _collect_artifact_shas(preferred_keys, sources):
     return found
 
 
+# P0-01: Artifact class is decided by an explicit key or by the file extension, never by a bare stem like `dut`.
+_GDS_KEYS = ('final_gds', 'top_gds', 'gds', 'layout_gds')
+_NETLIST_KEYS = ('extracted_netlist', 'pex_netlist', 'top_pex', 'dut_netlist', 'netlist')
+# R3: Without a top Integration, several Works may offer only artifacts explicitly named as chip-level.
+_CHIP_GDS_KEYS = ('final_gds', 'top_gds')
+_CHIP_NETLIST_KEYS = ('extracted_netlist', 'pex_netlist', 'top_pex')
+_ARTIFACT_SUFFIXES = {
+    'gds': ('.gds', '.gds2', '.oas', '.oasis'),
+    'netlist': ('.nl.v', '.pnl.v', '.spice', '.sp', '.pex', '.cdl', '.cir', '.v', '.sv'),
+}
+
+
+def _classify_artifact_file(name):
+    """Return (class, stem) from the file extension, or (None, name) for a missing or unlisted extension."""
+    for kind, suffixes in _ARTIFACT_SUFFIXES.items():
+        for suffix in suffixes:
+            if name.lower().endswith(suffix):
+                return kind, name[:-len(suffix)]
+    return None, name
+
+
+def _archived_files(artifact_manifest):
+    """List every archived file as (node, class, stem, sha256). Files of different nodes never replace each other."""
+    nodes = artifact_manifest.get('nodes') if isinstance(artifact_manifest, dict) else None
+    return [
+        (nid, *_classify_artifact_file(rel), meta['sha256'])
+        for nid, entry in sorted((nodes if isinstance(nodes, dict) else {}).items())
+        for rel, meta in sorted((entry.get('files') or {}).items())
+        if isinstance(meta, dict) and isinstance(meta.get('sha256'), str)
+    ]
+
+
 def build_chip_layer0_signoff(
     *,
     dag_report,
@@ -522,10 +549,11 @@ def build_chip_layer0_signoff(
     archive_verification_error=None,
     contract=None,
     dag_nodes_def=None,
-    spent_usd_cents=0,
-    spent_cpu_minutes=0,
+    spent_usd_cents=None,
+    spent_cpu_minutes=None,
     spent_tokens=None,
     attempts_used=None,
+    allow_reused_receipts=False,
     fallback_archive_refs=(),
     visuals=(),
 ):
@@ -536,11 +564,38 @@ def build_chip_layer0_signoff(
         raise ValueError('expected prism.hg1-manifest/v1 for hg1_manifest')
     _check_id(candidate_id, 'candidate_id')
     text(official_ci_run_id, 'official_ci_run_id')
-    usage_verified = (spent_usd_cents is not None) and (spent_cpu_minutes is not None)
-    eff_spent_usd = 0 if spent_usd_cents is None else _nonneg_int(spent_usd_cents, 'spent_usd_cents')
-    eff_spent_cpu = 0 if spent_cpu_minutes is None else _nonneg_int(spent_cpu_minutes, 'spent_cpu_minutes')
-    if spent_tokens is not None:
-        _nonneg_int(spent_tokens, 'spent_tokens')
+
+    # RA-01 / RB-05 / RC-03: Never default missing usage to verified zero! Inherit monotonically
+    # from dag_report.compute_budget_status when present, else fail closed with usage_verified=False.
+    dag_cbs = dag_report.get('compute_budget_status') if isinstance(dag_report.get('compute_budget_status'), dict) else None
+    raw_dag_usage = dag_cbs.get('usage') if isinstance(dag_cbs, dict) else None
+    dag_usage: dict = raw_dag_usage if isinstance(raw_dag_usage, dict) else {}
+    dag_usage_ok = isinstance(dag_cbs, dict) and dag_cbs.get('usage_verified') is not False
+
+    def _opt_nonneg(val, label):
+        return None if val is None else _nonneg_int(val, label)
+
+    caller_usd = _opt_nonneg(spent_usd_cents, 'spent_usd_cents')
+    caller_cpu = _opt_nonneg(spent_cpu_minutes, 'spent_cpu_minutes')
+    caller_tok = _opt_nonneg(spent_tokens, 'spent_tokens')
+    dag_usd = _opt_nonneg(dag_usage.get('spent_usd_cents'), 'dag_report.compute_budget_status.usage.spent_usd_cents') if dag_usage_ok else None
+    dag_cpu = _opt_nonneg(dag_usage.get('spent_cpu_minutes'), 'dag_report.compute_budget_status.usage.spent_cpu_minutes') if dag_usage_ok else None
+    dag_tok = _opt_nonneg(dag_usage.get('spent_tokens'), 'dag_report.compute_budget_status.usage.spent_tokens') if dag_usage_ok else None
+    dag_att = _opt_nonneg(dag_usage.get('attempts_used'), 'dag_report.compute_budget_status.usage.attempts_used') if dag_usage_ok else None
+
+    usd_vals = [v for v in (caller_usd, dag_usd) if v is not None]
+    cpu_vals = [v for v in (caller_cpu, dag_cpu) if v is not None]
+    tok_vals = [v for v in (caller_tok, dag_tok) if v is not None]
+    # RC-03 / RA-01: Caller (CLI args or verified budget_ledger) MUST explicitly supply both USD and CPU
+    # usage; dag_report.compute_budget_status only supplies monotonic lower bounds and stop flags.
+    usage_verified = (
+        caller_usd is not None
+        and caller_cpu is not None
+        and not (isinstance(dag_cbs, dict) and dag_cbs.get('usage_verified') is False)
+    )
+    eff_spent_usd = max(usd_vals) if usd_vals else 0
+    eff_spent_cpu = max(cpu_vals) if cpu_vals else 0
+    eff_spent_tok = max(tok_vals) if tok_vals else None
 
     frozen_commit = str(dag_report.get('frozen_commit') or '')
     cand_commit = str(dag_report.get('candidate_commit') or '')
@@ -565,6 +620,42 @@ def build_chip_layer0_signoff(
 
     if not hg1_freeze_intact:
         hard_blockers.append('HG1 Freeze was not cryptographically verified during oracle-dag execution')
+
+    # RC-04 / RB2-01 / RC2-01 (Decision B1/D1): Official HG2 signoff blocks reused unsigned receipts
+    # unless explicitly allowed for diagnostics, and cross-checks receipt_sha256 / executed_works consistency.
+    all_work_ids = sorted(plan['atomic_gates'].keys())
+    exec_works_list = [str(w) for w in (dag_report.get('executed_works') or []) if w]
+    invalid_exec = sorted(set(exec_works_list) - set(all_work_ids))
+    if invalid_exec:
+        hard_blockers.append(
+            f'invalid_dag_report: non-work nodes listed in executed_works ({invalid_exec})'
+        )
+    exec_set = set(exec_works_list)
+    reused_nodes = sorted(
+        {str(w) for w in (dag_report.get('reused_works') or []) if w}
+        | {
+            str(w) for w, r in work_results.items()
+            if isinstance(r, dict) and (r.get('reused') or bool(r.get('receipt_sha256')))
+        }
+        | {
+            str(i) for i, r in integ_results.items()
+            if isinstance(r, dict) and (r.get('reused') or bool(r.get('receipt_sha256')))
+        }
+        | {w for w in all_work_ids if w in work_results and w not in exec_set}
+    )
+    if reused_nodes and not allow_reused_receipts:
+        hard_blockers.append(
+            f'unverified_reused_receipts: official HG2 Layer-0 requires fresh execution without --receipts-in (reused={reused_nodes})'
+        )
+
+    # RA-01 / RB-05: Carry forward budget hard-stop / violations recorded on dag_report.
+    if (
+        (isinstance(dag_cbs, dict) and (dag_cbs.get('hard_stop') or dag_cbs.get('status') in ('STOP', 'UNVERIFIED')))
+        or bool(dag_report.get('budget_stopped_works'))
+    ):
+        cbs_viol = [str(v) for v in ((dag_cbs or {}).get('violations') or []) if str(v)]
+        detail = '; '.join(cbs_viol) if cbs_viol else str((dag_cbs or {}).get('status') or 'budget_stopped')
+        hard_blockers.append(f'compute_budget_exceeded:budget_stopped ({detail})')
 
     for wid in sorted(plan['atomic_gates']):
         gate_cfg = plan['atomic_gates'][wid]
@@ -633,22 +724,26 @@ def build_chip_layer0_signoff(
                 'ci_ref': f'{official_ci_run_id}#{wid}.budget.{ax}',
             })
 
-    b_node = dag_nodes.get('A_budget_check')
-    if isinstance(b_node, dict):
-        b_ok = b_node.get('status') == 'Valid' and b_node.get('verdict') == 'Pass'
-        b_reasons = [str(r) for r in (b_node.get('reasons') or [])]
+    # RA-06 / RB2-07: Share single Check-node rule with chip_dag.evaluate_dag_completion.
+    chk_eval = evaluate_dag_check_nodes(dag_nodes, dag_nodes_def=dag_nodes_def)
+    for row in chk_eval['checks']:
+        cid = row['id']
+        b_ok = row['ok']
+        b_reasons = row['reasons']
         must_checks.append({
-            'contract_id': 'A_budget_check',
+            'contract_id': cid,
             'metric': 'chip_budget_conservation',
             'must_limit': 'Pass',
-            'worst_measured': str(b_node.get('verdict') or b_node.get('status') or 'Pending'),
+            'worst_measured': row['verdict'],
             'worst_corner': 'chip_total',
             'margin': 'PASS' if b_ok else (', '.join(b_reasons) or 'PENDING'),
             'passed': b_ok,
-            'ci_ref': f'{official_ci_run_id}#A_budget_check',
+            'ci_ref': f'{official_ci_run_id}#{cid}',
         })
-        if b_node.get('verdict') == 'Fail':
-            hard_blockers.append(f'A_budget_check failed: {", ".join(b_reasons) or "budget_over"}')
+        if not b_ok and (row['verdict'] == 'Fail' or row['has_over']):
+            hard_blockers.append(f'{cid} failed: {", ".join(b_reasons) or "budget_over"}')
+    for mcid in chk_eval['missing_checks']:
+        hard_blockers.append(f'missing_budget_check_node: {mcid} declared in frozen DAG is missing from dag_report')
 
     ig_cfg = plan.get('integration_gate') if isinstance(plan.get('integration_gate'), dict) else None
     for iid in list((plan.get('dag') or {}).get('integration_nodes') or []):
@@ -700,35 +795,72 @@ def build_chip_layer0_signoff(
                 'can_tapeout': False,
             })
 
+    top_integ_node = resolve_top_integration_node(plan, require_unambiguous=True) or ''
+    # R3: A declared top Integration is the only source of tapeout artifacts. Block-level files never stand in for it.
+    # Without one, a single Work is the chip, and several Works may offer only chip-level keys that agree.
+    chip_nodes = [('integration', top_integ_node)] if top_integ_node else [('work', wid) for wid in all_work_ids]
+    adopted = {f'{kind}:{nid}' for kind, nid in chip_nodes} | {f'artifact_manifest:{nid}' for _, nid in chip_nodes}
+    chip_keys_only = len(chip_nodes) > 1
+
     # P0-01: Collect artifact SHA-256 digests strictly from verified measurements and archived manifest (no fallback!).
     labeled_sources = []
     for iid in sorted(integ_results):
         labeled_sources.append((f'integration:{iid}', (integ_results[iid].get('measurement') or {}).get('artifacts') or {}))
     for wid in sorted(work_results):
         labeled_sources.append((f'work:{wid}', (work_results[wid].get('measurement') or {}).get('artifacts') or {}))
-    flat_manifest = {}
-    if isinstance(artifact_manifest, dict) and isinstance(artifact_manifest.get('nodes'), dict):
-        for _nid, n_entry in sorted(artifact_manifest['nodes'].items()):
-            for rel, meta in sorted((n_entry.get('files') or {}).items()):
-                if isinstance(meta, dict) and isinstance(meta.get('sha256'), str):
-                    flat_manifest[rel] = meta['sha256']
-                    if '.' in rel:
-                        flat_manifest[rel.rsplit('.', 1)[0]] = meta['sha256']
-        labeled_sources.append(('artifact_manifest', flat_manifest))
+    archived = _archived_files(artifact_manifest)
 
-    art_sources = [m for _, m in labeled_sources]
-    gds_keys = ('final_gds', 'top_gds', 'gds', 'layout_gds')
-    netlist_keys = ('extracted_netlist', 'pex_netlist', 'top_pex', 'dut_netlist', 'netlist', 'dut')
+    def _class_sources(artifact_class):
+        # Without a listed extension only a file named exactly like an explicit key can match.
+        by_node: dict[str, dict[str, str]] = {}
+        for nid, kind, stem, sha in archived:
+            if kind in (None, artifact_class):
+                by_node.setdefault(nid, {})[stem] = sha
+        return [*labeled_sources, *((f'artifact_manifest:{nid}', files) for nid, files in by_node.items())]
 
-    final_gds_sha = _resolve_artifact_sha(gds_keys, art_sources)
-    extracted_netlist_sha = _resolve_artifact_sha(netlist_keys, art_sources)
+    gds_sources, netlist_sources = _class_sources('gds'), _class_sources('netlist')
+    gds_keys = _CHIP_GDS_KEYS if chip_keys_only else _GDS_KEYS
+    netlist_keys = _CHIP_NETLIST_KEYS if chip_keys_only else _NETLIST_KEYS
+    chip_gds_sources = [source for source in gds_sources if source[0] in adopted]
+    chip_netlist_sources = [source for source in netlist_sources if source[0] in adopted]
+    final_gds_sha = _resolve_artifact_sha(gds_keys, [m for _, m in chip_gds_sources])
+    extracted_netlist_sha = _resolve_artifact_sha(netlist_keys, [m for _, m in chip_netlist_sources])
     ci_signoff_sha = digest(dag_report)
 
+    # P0-01: The same bytes cannot be both GDSII and a netlist, so a shared digest never counts as PEX evidence.
+    # The check is independent of the adopted source. It reads every measured and archived entry of every node on its
+    # own, so another format of the same name (`extracted_netlist.cdl` beside `.spice`) cannot hide a collision.
+    entries = [
+        (*_classify_artifact_file(key), val) for _, mapping in labeled_sources if isinstance(mapping, dict)
+        for key, val in mapping.items() if isinstance(val, str)
+    ] + [(kind, stem, sha) for _, kind, stem, sha in archived]
+    gds_class_shas = {sha for kind, _, sha in entries if kind == 'gds'} | {
+        h[2] for h in _collect_artifact_shas(_GDS_KEYS, [('', {stem: sha}) for kind, stem, sha in entries if kind is None])
+    }
+    netlist_candidates = [('', {stem: sha}) for kind, stem, sha in entries if kind in (None, 'netlist')]
+    if any(h[2] in gds_class_shas for h in _collect_artifact_shas(_NETLIST_KEYS, netlist_candidates)):
+        extracted_netlist_sha = None
+        hard_blockers.append(
+            'artifact_class_collision:extracted_netlist (netlist evidence reuses a GDS SHA-256)'
+        )
+
     # Cross-check measurement vs archive consistency when both supply a digest for the same artifact class
-    for label_kind, keys in (('final_gds', gds_keys), ('extracted_netlist', netlist_keys)):
-        hits = _collect_artifact_shas(keys, labeled_sources)
-        meas_shas = {h[2] for h in hits if h[0] != 'artifact_manifest'}
-        arch_shas = {h[2] for h in hits if h[0] == 'artifact_manifest'}
+    for label_kind, artifact_class, keys, class_sources in (
+        ('final_gds', 'gds', gds_keys, chip_gds_sources),
+        ('extracted_netlist', 'netlist', netlist_keys, chip_netlist_sources),
+    ):
+        hits = _collect_artifact_shas(keys, class_sources)
+        meas_shas = {h[2] for h in hits if not h[0].startswith('artifact_manifest:')}
+        arch_shas = {h[2] for h in hits if h[0].startswith('artifact_manifest:')}
+        # One file per source, so two formats of the same name in one node cannot hide each other either.
+        offered = [
+            (nid, {stem: sha}) for nid, kind, stem, sha in archived
+            if kind in (None, artifact_class) and f'artifact_manifest:{nid}' in adopted
+        ]
+        if chip_keys_only and len(meas_shas | {h[2] for h in _collect_artifact_shas(keys, offered)}) > 1:
+            hard_blockers.append(
+                f'ambiguous_top_artifact:{label_kind} (no top Integration and the Works offer different chip-level files)'
+            )
         if meas_shas and arch_shas and not (meas_shas & arch_shas):
             hard_blockers.append(
                 f'artifact_hash_mismatch:{label_kind} (oracle measurement disagrees with archived file SHA-256)'
@@ -753,18 +885,14 @@ def build_chip_layer0_signoff(
         )
 
     # P0-06: Record structural integration coverage from frozen DAG + plan (not node-name substrings!)
-    all_work_ids = sorted(plan['atomic_gates'].keys())
-    integ_nodes_declared = list((plan.get('dag') or {}).get('integration_nodes') or [])
-    top_integ_node = (
-        str(ig_cfg.get('node'))
-        if isinstance(ig_cfg, dict) and ig_cfg.get('node')
-        else (integ_nodes_declared[-1] if integ_nodes_declared else '')
-    )
     covered_by_top: list[str] = []
     if dag_nodes_def and top_integ_node:
+        # Only Work and Integration predecessors carry physical coverage. A Check such as A_budget_check
+        # depends on every Work without integrating any of them, and a Contract integrates nothing.
+        physical = {dn.id for dn in dag_nodes_def if dn.kind in ('Work', 'Integration')}
         trans_anc: dict[str, set[str]] = {}
         for dn in dag_nodes_def:
-            ps = {src for src, _ in (*dn.binds, *dn.unlocks)}
+            ps = {src for src, _ in (*dn.binds, *dn.unlocks) if src in physical}
             anc = set(ps)
             for p in ps:
                 anc |= trans_anc.get(p, set())
@@ -781,11 +909,8 @@ def build_chip_layer0_signoff(
     }
 
     cb = plan['compute_budget']
-    eff_attempts = int(
-        attempts_used
-        if attempts_used is not None
-        else len(dag_report.get('executed_works') or [])
-    )
+    att_vals = [v for v in (attempts_used, dag_att) if v is not None]
+    eff_attempts = max(att_vals) if att_vals else len(dag_report.get('executed_works') or [])
     max_attempts = max(1, sum(int(t['max_attempts']) for t in plan['subagent_tasks'].values()))
 
     budget_accounting = {
@@ -795,8 +920,8 @@ def build_chip_layer0_signoff(
         'spent_cpu_minutes': eff_spent_cpu,
         'attempts_used': eff_attempts,
         'max_attempts': max_attempts,
-        **({'usage_verified': False} if not usage_verified else {}),
-        **({'max_tokens': int(cb['max_tokens']), 'spent_tokens': int(spent_tokens)} if spent_tokens is not None and 'max_tokens' in cb else {}),
+        'usage_verified': bool(usage_verified),
+        **({'max_tokens': int(cb['max_tokens']), 'spent_tokens': int(eff_spent_tok)} if eff_spent_tok is not None and 'max_tokens' in cb else {}),
     }
     # P1-05: Enforce frozen compute budget hard caps!
     hard_blockers.extend(evaluate_compute_budget_compliance(budget_accounting))
@@ -831,6 +956,7 @@ def build_chip_layer0_signoff(
         },
         **({'missing_artifacts': missing_artifacts} if missing_artifacts else {}),
         **({'artifact_manifest_sha256': eff_art_manifest_sha} if eff_art_manifest_sha else {}),
+        **({'diagnostic_reused_receipts': reused_nodes} if (reused_nodes and allow_reused_receipts) else {}),
         'integration_policy': integration_policy,
         'all_can_tapeout': all_can_tapeout,
         'hg1_freeze_intact': hg1_freeze_intact,

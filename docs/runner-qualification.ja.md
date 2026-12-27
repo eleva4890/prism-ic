@@ -3,7 +3,7 @@
 # SKY130A 専用 runner の資格試験と供給
 
 > [!NOTE]
-> 本ドキュメント中の `eleva4890/prism-*` リポジトリ名は保守者（メンテナー）の非公開リハーサル環境における参照例です。独自に運用する場合はご自身の非公開リポジトリ名・数値 ID に置き換えてください。
+> 公開の PRISM 本体 `eleva4890/prism-ic` を除き、本ドキュメント中の `eleva4890/prism-*` リポジトリ名は保守者（メンテナー）の非公開リハーサル環境における参照例です。独自に運用する場合はご自身の非公開リポジトリ名・数値 ID に置き換えてください。
 
 まず専用の非公開試験 repo で資格を確認し、合格後に限り[Stage 0 の供給](#stage-0-の供給)へ進む。両者のイメージ、登録先、profile は区別する。
 
@@ -70,7 +70,7 @@ runner 2.339.1 の `CheckDiskSpaceAsync` は Linux の `/` を見るため、読
 - [Workflow](../.github/workflows/prism-gate.yml) の `prism-undine-ephemeral-v1` は **専用の使い捨て自己ホスト VM** にだけ割り当てる。Linux x86_64、Ubuntu 24.04、Git、`/usr/bin/python3.12` と venv、`/opt/prism/wheels` に lock の CPython 3.12 PyYAML wheel。`/opt/prism/undine` に固定 Undine と pixi 環境、`/opt/prism/pdk` に固定 Ciel、センサーでは `/opt/prism/store` に OSDI と固定 RTL ツールを別途用意する。各ロックは [DAC](../packages/prism-cli/adapters/undine/fixtures/dac/undine.lock) / [センサー](../packages/prism-cli/adapters/undine/fixtures/sensor/undine.lock)。イメージと依存を管理者が検証し、読取専用にする。
 - **ラベルや YAML だけでは隔離を保証できない**。他の利用者・他の Workflow が汎用 runner として使える構成は禁止。信頼した担当者だけが書き込める専用 repo で、PR 差分・caller・SHA を確認した対象にだけ VM を供給する。非特権・ホストマウントや Docker socket なし、通信先は必要な GitHub endpoints に制限、ジョブ後は VM とディスクを廃棄。Pi 資格情報、人間の鍵、裁定台帳は置かない。確認不能なら runner を登録しない。GitHub のルールが無効なら直接 push 等の防止は管理者責任。
 
-[stage0.py](../ci/undine/stage0.py) は HG1 と [DAC Work](undine-work.ja.md) 用の運用ツール。repo ID と Workflow ID は固定。レビュー済み Runbook の checkout で使用し、外部 profile で各 base と caller を固定する。HG2 は受け付けない。PR を作成せず、自動再試行や代替経路もない。コードはチップや PR から取得しない。`PRISM_ENGINE_TOKEN` は本体 `eleva4890/prism` のみを選んだ Contents: Read-only の Fine-grained PAT を、チップ側 Actions Secret に人間が登録する。スクリプトは Secret の名前しか確認できない。ユーザーの `gh` 認証を渡さない。
+[stage0.py](../ci/undine/stage0.py) は HG1 と [DAC Work](undine-work.ja.md) 用の運用ツール。repo ID と Workflow ID は固定。レビュー済み Runbook の checkout で使用し、外部 profile で各 base と caller を固定する。HG2 は受け付けない。PR を作成せず、自動再試行や代替経路もない。コードはチップや PR から取得しない。`PRISM_ENGINE_TOKEN` は本体 `eleva4890/prism-ic` のみを選んだ Contents: Read-only の Fine-grained PAT を、チップ側 Actions Secret に人間が登録する。スクリプトは Secret の名前しか確認できない。ユーザーの `gh` 認証を渡さない。
 
 1. 上記の資格試験と同じ kernel、root.sqfs、eda.sqfs を外部の別ディレクトリ `VM` に読取専用で用意する。**qualification.sqfs を置かない**。専用イメージは [開始・終了 hook](../ci/undine/guest-hook) を収録した版で再構築・検査する。管理者が検証した `profile.json`（`qemu` と `proxy` は Docker image ID、`images` は上記 3 ファイル名→SHA-256）と、別経路で確認した `PROFILE_SHA256` を用意。profile の `admission` に `gate`（`hg1` または `work`）、`base`（新しい main SHA）、`caller_blob`（その base の生成済み caller の Git blob SHA）、`engine_sha`、`ci_sha` を固定。PR 側から値を取得しない。`netcheck.py --stage0` は QA ディスクを接続せず checkout 用 `codeload.github.com` も確認する。登録はしない。
 2. PR 作成前は `stage0.py` を引数 `--supply` なしで実行。`preflight_only` は読取専用であり、`secret_present: false` のまま PR を送らない。管理者が repo の書込主体・連携アプリ・Actions 設定と Secret の権限を独立に確認し、他の更新を止めてから供給する。

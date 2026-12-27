@@ -35,6 +35,14 @@ def verify_chip_hg2(owner, challenge_bytes, assertion):
     return True
 
 
+def verify_freeze_attestation(owner, challenge_bytes, assertion):
+    """Verify a Strict YubiKey WebAuthn assertion bound to an HG1 Freeze Attestation payload_sha256 (RC-01)."""
+    if not isinstance(challenge_bytes, (bytes, bytearray)) or len(challenge_bytes) != 32:
+        raise ValueError('expected 32-byte HG1 freeze attestation challenge')
+    _verify_assertion(owner, assertion, bytes(challenge_bytes))
+    return True
+
+
 def _verify_assertion(owner, assertion, challenge):
     fields(assertion, {'id', 'rawId', 'type', 'response'}, 'WebAuthn assertion')
     fields(assertion['response'], {'clientDataJSON', 'authenticatorData', 'signature', 'userHandle'},

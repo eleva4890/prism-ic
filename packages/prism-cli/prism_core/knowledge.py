@@ -3,6 +3,7 @@ from .analysis import DELTA, MAX_DELTAS, MAX_TTL, OPERATIONS, VETO_TESTS, VOTE, 
 from .atomic import BUDGET
 from .canonical import digest, fields
 from .dag import name
+from .evidence_types import verify_graph
 
 
 def scope_key(snapshot, state, floorplan):
@@ -184,7 +185,6 @@ def extract_compiled_guards(graph, *, scope_digests=None):
 
     Never auto-mutates frozen testbenches; produces canonical candidates for EDV / next-Epoch HG1 review.
     """
-    from .evidence_graph import verify_graph
     graph_sha = verify_graph(graph)
     scopes = scope_digests or {}
     infeasibilities = []
@@ -218,7 +218,6 @@ def extract_compiled_guards(graph, *, scope_digests=None):
 def extract_bayesian_priors(graph, *, corner_observations=None, scope_digests=None):
     """Extract conjugate Bayesian priors and killer-corner schedules for Macro Loop Epoch N -> N+1."""
     from .bayesian_loop import distill_bayesian_priors
-    from .evidence_graph import verify_graph
     graph_sha = verify_graph(graph)
     priors = distill_bayesian_priors(
         graph,

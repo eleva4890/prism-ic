@@ -643,6 +643,7 @@ class R16FindingsTests(unittest.TestCase):
                     '--dag-report', str(dag_report_path),
                     '--hg1-manifest', str(hg1_manifest_path),
                     '--artifacts-dir', str(art_dir),
+                    '--spent-usd-cents', '0', '--spent-cpu-minutes', '0',
                     '--output', str(layer0_path), '--json',
                 )
                 self.assertEqual(rc, 0, l0_out)
@@ -698,13 +699,14 @@ class R16FindingsTests(unittest.TestCase):
                 self.assertEqual(h2_doc['escalation_state'], 'READY_WITH_WAIVERS')
                 hg2_manifest_path = hg2_dir / 'hg2_manifest.json'
 
-                # F-24: HG2 --inspect preflight
+                # F-24: HG2 --inspect preflight (with mandatory --dag-report + --hg1-manifest)
                 rc, h2_insp = _run_cli(
                     'hg2-decision', '--mode', 'chip', '--root', str(repo),
                     '--repo-id', '77', '--engine-root', str(engine_root),
                     '--engine-sha', engine_sha, '--ci-sha', ci_sha,
                     '--layer0', str(layer0_path), '--audit', str(audit_path),
                     '--models', str(models_path), '--hg2-manifest', str(hg2_manifest_path),
+                    '--dag-report', str(dag_report_path), '--hg1-manifest', str(hg1_manifest_path),
                     '--artifacts-dir', str(art_dir), '--inspect', '--json',
                 )
                 self.assertEqual(rc, 0, h2_insp)
@@ -722,6 +724,7 @@ class R16FindingsTests(unittest.TestCase):
                     '--engine-sha', engine_sha, '--ci-sha', ci_sha,
                     '--layer0', str(layer0_path), '--audit', str(audit_path),
                     '--models', str(models_path), '--hg2-manifest', str(hg2_manifest_path),
+                    '--dag-report', str(dag_report_path), '--hg1-manifest', str(hg1_manifest_path),
                     '--artifacts-dir', str(art_dir),
                     '--decision', 'APPROVE_TAPEOUT', '--confirm-subject', h2_sub_sha, '--json',
                 )
@@ -735,6 +738,7 @@ class R16FindingsTests(unittest.TestCase):
                     '--engine-sha', engine_sha, '--ci-sha', ci_sha,
                     '--layer0', str(layer0_path), '--audit', str(audit_path),
                     '--models', str(models_path), '--hg2-manifest', str(hg2_manifest_path),
+                    '--dag-report', str(dag_report_path), '--hg1-manifest', str(hg1_manifest_path),
                     '--artifacts-dir', str(art_dir),
                     '--decision', 'APPROVE_TAPEOUT', '--accept-waiver', 'W-01',
                     '--confirm-subject', h2_sub_sha, '--json',
@@ -751,6 +755,7 @@ class R16FindingsTests(unittest.TestCase):
                     '--engine-sha', engine_sha, '--ci-sha', ci_sha,
                     '--layer0', str(layer0_path), '--audit', str(audit_path),
                     '--models', str(models_path), '--hg2-manifest', str(hg2_manifest_path),
+                    '--dag-report', str(dag_report_path), '--hg1-manifest', str(hg1_manifest_path),
                     '--artifacts-dir', str(art_dir), '--verify-preship', '--json',
                 )
                 self.assertEqual(rc, 0, preship)
@@ -770,6 +775,7 @@ class R16FindingsTests(unittest.TestCase):
                     '--engine-sha', engine_sha, '--ci-sha', ci_sha,
                     '--layer0', str(layer0_path), '--audit', str(audit_path),
                     '--models', str(models_path), '--hg2-manifest', str(hg2_manifest_path),
+                    '--dag-report', str(dag_report_path), '--hg1-manifest', str(hg1_manifest_path),
                     '--artifacts-dir', str(art_dir), '--verify-preship', '--json',
                 )
                 self.assertEqual(rc, 2)

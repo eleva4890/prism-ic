@@ -295,14 +295,36 @@ def validate_integration_measurement(data):
     return digest(data)
 
 
+def resolve_top_integration_node(plan, *, require_unambiguous=True):
+    """Single source of truth for selecting the designated top Integration node from a frozen plan (RB-02)."""
+    ig = plan.get('integration_gate') if isinstance(plan.get('integration_gate'), dict) else None
+    integ_nodes = list((plan.get('dag') or {}).get('integration_nodes') or [])
+    if ig is not None:
+        explicit = str(ig.get('node') or '').strip()
+        if explicit:
+            return explicit
+        if len(integ_nodes) == 1:
+            return str(integ_nodes[0])
+        if len(integ_nodes) > 1:
+            if require_unambiguous:
+                raise ValueError(
+                    'ambiguous top integration node: multiple dag.integration_nodes declared '
+                    'without explicit plan.integration_gate.node'
+                )
+            return None
+        return 'I_top'
+    if len(integ_nodes) == 1:
+        return str(integ_nodes[0])
+    return None
+
+
 def evaluate_integration_gate(plan, measurement):
     """Evaluate an optional top-level Integration Gate strictly from frozen plan + validated measurement (F-21)."""
     meas_sha = validate_integration_measurement(measurement)
     ig = plan.get('integration_gate')
     if not isinstance(ig, dict):
         raise ValueError('plan does not declare integration_gate')
-    integ_nodes = list((plan.get('dag') or {}).get('integration_nodes') or [])
-    expected_node = ig.get('node') or (integ_nodes[0] if integ_nodes else 'I_top')
+    expected_node = resolve_top_integration_node(plan, require_unambiguous=True)
     if measurement['node'] != expected_node:
         raise ValueError(f'integration oracle returned node {measurement["node"]!r}, expected {expected_node!r}')
 

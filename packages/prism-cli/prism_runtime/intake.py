@@ -13,6 +13,7 @@ from .git_snapshot import Source, require_external
 from .undine_ci import reviewed
 
 RECORDS = ('workflow.js', 'snapshot.json', 'state.json', 'journal.json', 'result.json')
+CONTROLLER = 'prism-worker'
 GATE_CHIPS = Path('/home/prism-gate/prism-chips')
 WORKER_CHIPS = Path('/home/prism-worker/prism-chips')
 
@@ -43,8 +44,11 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
+def controller_uid():
+    return pwd.getpwnam(CONTROLLER).pw_uid
+
+
 def controller():
-    from .gate_card import controller_uid
     uid = controller_uid()
     require(uid > 0 and os.geteuid() not in (0, uid), 'expected a distinct Pi Controller')
     return uid

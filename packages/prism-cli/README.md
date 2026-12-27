@@ -4,7 +4,7 @@
 
 [Overview](../../README.md) · [Bootstrap](../../BOOTSTRAP.md) · [Pi Extension](../pi-extension/README.md) · [Contributing](../../CONTRIBUTING.md)
 
-The [CLI entry point](prism_runtime/cli.py) is `prism_runtime.cli:main`. Run `--help` or `<subcommand> --help` for full flags. During development run `uv run --locked prism` inside `packages/prism-cli`; in pinned operations use `"$PRISM_CLI"` outside the chip repo. `python3 -m prism_runtime` shares the same entry point, but provenance checks require an installed package.
+The [CLI entry point](prism_runtime/cli.py) is `prism_runtime.cli:main`; command registration and dispatch are split by domain in [cli_handlers/](prism_runtime/cli_handlers). Run `--help` or `<subcommand> --help` for full flags. During development run `uv run --locked prism` inside `packages/prism-cli`; in pinned operations use `"$PRISM_CLI"` outside the chip repo. `python3 -m prism_runtime` shares the same entry point, but provenance checks require an installed package.
 
 ## Command Reference
 
@@ -63,6 +63,20 @@ The [CLI entry point](prism_runtime/cli.py) is `prism_runtime.cli:main`. Run `--
 | `toolchain` | — | optional | Plan (`plan`) pinned `toolchain.lock.json` or verify (`check`) chip-declared PDK and EDA tool versions via external recipes ([Toolchain Guide](../../docs/toolchain.md)) | Read-only on chip repo; `plan` writes external `toolchain.lock.json`; `check` exits 0 when PDK/EDA/smoke checks pass, 1 otherwise |
 
 Undine `review` supports Epoch 1 `hg1_skeleton` only. `--dac-numerics` is DAC-only and requires `--json`. Follow mode-specific guides for extra flags on `hg1-request` and `ci-verify`. Use `undine-work --receipt` for external DAC Work verification.
+
+## Chip Compute Budget and Layer 0 Migration
+
+- **Compute accounting:** For consecutive runs in the same exploration, reuse the same external accounting path via `--budget-ledger` (exposed on `oracle-work`, `oracle-dag`, `hg2-layer0`, and `hg2-decision`), `--trial-ledger` (`oracle-work` / `oracle-dag` / `hg2-layer0` / `hg2-decision`), or `--receipts-in` (`oracle-dag`). Exploration commands (`oracle-work`, `oracle-dag`) create or atomically update `--budget-ledger`; read-only verification commands (`hg2-layer0`, `hg2-decision`) fail closed if an explicitly supplied `--budget-ledger` does not exist and enforce frozen `stop_pct` / per-Work attempt limits without mutating the ledger. Keep the accounting sidecar with the trial ledger or receipts. Inspect `oracle-dag` / `oracle-work` JSON's `compute_budget_status` for cumulative usage and stop state; a compute-budget stop exits 2.
+- **Official HG2 decision & R3 migration:** `hg2-decision` unconditionally enforces Gate-authoritative `--verify-fresh` together with `--hg1-manifest` inside the `Personal` lock (`--dag-report` is an auxiliary deterministic cross-check only; `ci_signoff_sha256` is the audit pointer to that original `dag_report`). Previously saved Layer 0 JSON is not recomputed automatically. Rerun `hg2-layer0` with the matching DAG report, HG1 manifest, and verified artifact archive before using the JSON for `hg2-dossier`. If the old inputs lack verified top-level integration artifacts, regenerate the DAG report and archive first; per-Work artifacts do not substitute for final GDS/PEX.
+
+## Implementation Map
+
+| Area | Module responsibilities |
+|---|---|
+| Chip oracles and compute accounting | [oracle_runner.py](prism_runtime/oracle_runner.py) orchestrates runs; [oracle_tree.py](prism_runtime/oracle_tree.py) hashes the frozen `verify/` tree; [oracle_sandbox.py](prism_runtime/oracle_sandbox.py) handles isolated execution and accounting persistence; [oracle_receipts.py](prism_runtime/oracle_receipts.py) handles receipt reuse; [oracle_artifacts.py](prism_runtime/oracle_artifacts.py) archives artifacts and emits progress. [compute_budget.py](prism_core/compute_budget.py) owns compute limits and accounting policy. |
+| Tiny Tapeout evidence | [tt_xml.py](prism_runtime/tt_xml.py) parses precheck XML into types shared by [evidence_types.py](prism_core/evidence_types.py); [gds_reader.py](adapters/gds_reader.py) inspects binary GDSII. |
+| Review and dashboard | [evidence_graph_hg1.py](prism_core/evidence_graph_hg1.py) and [evidence_graph_hg2.py](prism_core/evidence_graph_hg2.py) build the respective graphs; [evidence_projection.py](prism_core/evidence_projection.py) produces review views, and [dashboard_progress.py](prism_runtime/dashboard_progress.py) projects live progress. |
+| Pre-HG1 | Core validates feasibility and consensus in [pre_hg1_feasibility.py](prism_core/pre_hg1_feasibility.py) and [pre_hg1_ralplan.py](prism_core/pre_hg1_ralplan.py); Runtime runs oracle controls in [pre_hg1_controls.py](prism_runtime/pre_hg1_controls.py) and assembles the PDR bundle in [pre_hg1_bundle.py](prism_runtime/pre_hg1_bundle.py). |
 
 ## Configuration and Invalidation
 

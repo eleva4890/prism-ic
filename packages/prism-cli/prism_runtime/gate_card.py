@@ -1,6 +1,5 @@
 """Linux, one foreground request, zero user-supplied paths or commands on the operator side."""
 import os
-import pwd
 from pathlib import Path
 import socket
 import struct
@@ -11,15 +10,11 @@ from prism_core.hg1 import MODES
 from . import approval
 from .documents import parse_json
 from .git_snapshot import head_sha
+from .intake import CONTROLLER as CONTROLLER, controller_uid
 
 LIMIT = 32768
-CONTROLLER = 'prism-worker'
 SOCKET_DIR = Path('/var/lib/prism-hg1/cards')
 WAIT = 180
-
-
-def controller_uid():
-    return pwd.getpwnam(CONTROLLER).pw_uid
 
 
 def _address(args):

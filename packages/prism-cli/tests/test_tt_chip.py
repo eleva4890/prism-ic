@@ -17,11 +17,11 @@ import yaml
 
 from prism_core import dac_submission as policy
 from prism_core.repo_identity import evaluate_github_repo_metadata, evaluate_repo_rename, parse_origin_url, validate_repo_name
-from prism_core.tt_evidence import validate_precheck_xml
 from prism_core.tt_shuttle import get_shuttle_profile, resolve_precheck_revision, validate_analog_interface, validate_tt_info_yaml
 from prism_runtime import cli, personal
 from prism_runtime.github import diagnose_origin, require_origin
 from prism_runtime.tt_archive import pack
+from prism_runtime.tt_xml import validate_precheck_xml
 
 
 def _git(cwd: Path, *args: str) -> str:

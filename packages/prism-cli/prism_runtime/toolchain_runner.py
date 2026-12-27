@@ -1152,32 +1152,60 @@ def resolve_oracle_toolchain_env(
 def verify_measurement_toolchain_provenance(
     measurement: dict[str, Any],
     expected_provenance: dict[str, Any] | None,
+    *,
+    require_provenance: bool = False,
 ) -> None:
-    """Reject results measured with a different PDK revision or tool version than declared (G-06)."""
+    """Reject results measured with a different or incomplete PDK revision / tool version than declared (G-06/RC-05/F3-01)."""
     if expected_provenance is None:
         return
     reported = measurement.get('toolchain_provenance')
     if reported is None:
+        if require_provenance:
+            raise ValueError('measurement missing required toolchain_provenance for active toolchain')
         return
     if not isinstance(reported, dict):
         raise ValueError('oracle measurement toolchain_provenance must be an object')
-    if reported.get('pdk_id') and reported['pdk_id'] != expected_provenance['pdk_id']:
-        raise ValueError(
-            f'measurement PDK id mismatch: {reported["pdk_id"]} != {expected_provenance["pdk_id"]}'
-        )
-    if reported.get('pdk_revision') and reported['pdk_revision'] != expected_provenance['pdk_revision']:
-        raise ValueError(
-            f'measurement PDK revision mismatch: {reported["pdk_revision"]} != {expected_provenance["pdk_revision"]}'
-        )
+    if require_provenance and not reported:
+        raise ValueError('measurement toolchain_provenance must not be empty for active toolchain')
+
+    exp_pdk_id = expected_provenance.get('pdk_id')
+    rep_pdk_id = reported.get('pdk_id')
+    if require_provenance and exp_pdk_id:
+        if not isinstance(rep_pdk_id, str) or not rep_pdk_id.strip():
+            raise ValueError('measurement toolchain_provenance missing required pdk_id')
+    if rep_pdk_id and exp_pdk_id and rep_pdk_id != exp_pdk_id:
+        raise ValueError(f'measurement PDK id mismatch: {rep_pdk_id} != {exp_pdk_id}')
+
+    exp_pdk_rev = expected_provenance.get('pdk_revision')
+    rep_pdk_rev = reported.get('pdk_revision')
+    if require_provenance and exp_pdk_rev:
+        if not isinstance(rep_pdk_rev, str) or not rep_pdk_rev.strip():
+            raise ValueError('measurement toolchain_provenance missing required pdk_revision')
+    if rep_pdk_rev and exp_pdk_rev and rep_pdk_rev != exp_pdk_rev:
+        raise ValueError(f'measurement PDK revision mismatch: {rep_pdk_rev} != {exp_pdk_rev}')
+
+    exp_tools = expected_provenance.get('tools') or {}
     rep_tools = reported.get('tools')
-    if isinstance(rep_tools, dict):
-        exp_tools = expected_provenance.get('tools') or {}
+    if require_provenance and isinstance(exp_tools, dict) and exp_tools:
+        if not isinstance(rep_tools, dict):
+            raise ValueError('measurement toolchain_provenance missing required tools map')
+        for tid, exp_info in exp_tools.items():
+            exp_ver = exp_info.get('version') if isinstance(exp_info, dict) else str(exp_info or '')
+            if not exp_ver:
+                continue
+            if tid not in rep_tools:
+                raise ValueError(f'measurement toolchain_provenance missing required tool: {tid}')
+            info = rep_tools[tid]
+            rep_ver = info.get('version') if isinstance(info, dict) else (info if isinstance(info, str) else '')
+            if not isinstance(rep_ver, str) or not rep_ver.strip():
+                raise ValueError(f'measurement toolchain_provenance missing version for tool: {tid}')
+            if rep_ver != exp_ver:
+                raise ValueError(f'measurement tool version mismatch for {tid}: {rep_ver} != {exp_ver}')
+    elif isinstance(rep_tools, dict):
         for tid, info in rep_tools.items():
             if tid not in exp_tools:
                 continue
             rep_ver = info.get('version') if isinstance(info, dict) else str(info)
-            exp_ver = exp_tools[tid].get('version')
+            exp_ver = exp_tools[tid].get('version') if isinstance(exp_tools[tid], dict) else str(exp_tools[tid])
             if rep_ver and exp_ver and rep_ver != exp_ver:
-                raise ValueError(
-                    f'measurement tool version mismatch for {tid}: {rep_ver} != {exp_ver}'
-                )
+                raise ValueError(f'measurement tool version mismatch for {tid}: {rep_ver} != {exp_ver}')

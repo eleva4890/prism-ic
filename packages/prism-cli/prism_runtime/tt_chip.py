@@ -17,13 +17,13 @@ import zlib
 
 import yaml
 
+from adapters.gds_reader import inspect_gds_top_cells
 from prism_core.canonical import canonical, commit_sha, hex_digest
 from prism_core.repo_identity import evaluate_repo_rename
 from prism_core.tt_evidence import (
     build_tt_evidence_bundle,
     validate_archive_paths,
     validate_custom_gds_commit_id,
-    validate_precheck_xml,
     validate_shuttle_recorded_commit_id,
 )
 from prism_core.tt_shuttle import (
@@ -41,196 +41,10 @@ from .documents import file_hashes, load_json, parse_json, publish, read_file
 from .git_snapshot import git
 from .scaffold import outside_git
 from .tt_archive import pack
+from .tt_xml import validate_precheck_xml
 
 _MAX_ZIP_ENTRY_BYTES = 16 * 1024 * 1024
 _MAX_ZIP_TOTAL_BYTES = 64 * 1024 * 1024
-
-
-def inspect_gds_top_cells(gds_path: Path) -> dict[str, Any]:
-    """Inspect a real GDSII binary stream file to extract its actual top-level cell name(s) (P0-05).
-
-    Pure-Python GDSII record parser: validates HEADER/BGNLIB/BGNSTR/STRNAME/SNAME/ENDSTR/ENDLIB
-    framing and never falls back to a declared or CLI-supplied name.
-    """
-    if not gds_path.is_file():
-        return {
-            'status': 'MISSING',
-            'path': str(gds_path),
-            'top_cells': [],
-            'defined_cells': [],
-            'observed_top_cell': None,
-            'detail': f'GDS file does not exist: {gds_path.name}',
-        }
-    try:
-        data = read_file(gds_path)
-    except (OSError, ValueError) as exc:
-        return {
-            'status': 'INVALID',
-            'path': str(gds_path),
-            'top_cells': [],
-            'defined_cells': [],
-            'observed_top_cell': None,
-            'detail': f'cannot read GDS file: {exc}',
-        }
-    if len(data) < 12:
-        return {
-            'status': 'INVALID',
-            'path': str(gds_path),
-            'top_cells': [],
-            'defined_cells': [],
-            'observed_top_cell': None,
-            'detail': 'GDS file is empty or shorter than minimum GDSII header',
-        }
-
-    offset = 0
-    saw_header = False
-    saw_endlib = False
-    in_struct = False
-    defined: list[str] = []
-    defined_set: set[str] = set()
-    referenced: set[str] = set()
-
-    while offset < len(data):
-        if offset + 4 > len(data):
-            return {
-                'status': 'INVALID',
-                'path': str(gds_path),
-                'top_cells': [],
-                'defined_cells': [],
-                'observed_top_cell': None,
-                'detail': f'truncated GDSII record header at byte {offset}',
-            }
-        rec_len, rec_type, data_type = struct.unpack('>HBB', data[offset:offset + 4])
-        if rec_len < 4 or offset + rec_len > len(data):
-            return {
-                'status': 'INVALID',
-                'path': str(gds_path),
-                'top_cells': [],
-                'defined_cells': [],
-                'observed_top_cell': None,
-                'detail': f'invalid GDSII record length {rec_len} at byte {offset}',
-            }
-        payload = data[offset + 4:offset + rec_len]
-        tag = (rec_type << 8) | data_type
-        if offset == 0:
-            if tag != 0x0002 or rec_len != 6:
-                return {
-                    'status': 'INVALID',
-                    'path': str(gds_path),
-                    'top_cells': [],
-                    'defined_cells': [],
-                    'observed_top_cell': None,
-                    'detail': 'file does not begin with valid GDSII HEADER (0x0002) record',
-                }
-            saw_header = True
-        elif tag == 0x0502:  # BGNSTR
-            if in_struct:
-                return {
-                    'status': 'INVALID',
-                    'path': str(gds_path),
-                    'top_cells': [],
-                    'defined_cells': [],
-                    'observed_top_cell': None,
-                    'detail': 'nested BGNSTR without ENDSTR',
-                }
-            in_struct = True
-        elif tag == 0x0606:  # STRNAME
-            if not in_struct:
-                return {
-                    'status': 'INVALID',
-                    'path': str(gds_path),
-                    'top_cells': [],
-                    'defined_cells': [],
-                    'observed_top_cell': None,
-                    'detail': 'STRNAME outside structure',
-                }
-            try:
-                name = payload.rstrip(b'\x00').decode('ascii')
-            except UnicodeDecodeError:
-                return {
-                    'status': 'INVALID',
-                    'path': str(gds_path),
-                    'top_cells': [],
-                    'defined_cells': [],
-                    'observed_top_cell': None,
-                    'detail': 'non-ASCII STRNAME in GDSII stream',
-                }
-            if not name:
-                return {
-                    'status': 'INVALID',
-                    'path': str(gds_path),
-                    'top_cells': [],
-                    'defined_cells': [],
-                    'observed_top_cell': None,
-                    'detail': 'empty STRNAME in GDSII stream',
-                }
-            if name not in defined_set:
-                defined_set.add(name)
-                defined.append(name)
-        elif tag == 0x1206:  # SNAME (SREF / AREF target)
-            try:
-                ref_name = payload.rstrip(b'\x00').decode('ascii')
-            except UnicodeDecodeError:
-                ref_name = ''
-            if ref_name:
-                referenced.add(ref_name)
-        elif tag == 0x0700:  # ENDSTR
-            if not in_struct:
-                return {
-                    'status': 'INVALID',
-                    'path': str(gds_path),
-                    'top_cells': [],
-                    'defined_cells': [],
-                    'observed_top_cell': None,
-                    'detail': 'ENDSTR without BGNSTR',
-                }
-            in_struct = False
-        elif tag == 0x0400:  # ENDLIB
-            saw_endlib = True
-            offset += rec_len
-            # Allow zero-padding tail (GDSII 2048-byte tape blocks) only if all remaining bytes are NUL.
-            if any(b != 0 for b in data[offset:]):
-                return {
-                    'status': 'INVALID',
-                    'path': str(gds_path),
-                    'top_cells': [],
-                    'defined_cells': [],
-                    'observed_top_cell': None,
-                    'detail': 'unexpected non-zero trailing bytes after GDSII ENDLIB',
-                }
-            break
-        offset += rec_len
-
-    if not saw_header or not saw_endlib or in_struct or not defined:
-        return {
-            'status': 'INVALID',
-            'path': str(gds_path),
-            'top_cells': [],
-            'defined_cells': defined,
-            'observed_top_cell': None,
-            'detail': 'incomplete GDSII library (missing HEADER, ENDLIB, balanced ENDSTR, or structures)',
-        }
-
-    top_cells = [c for c in defined if c not in referenced]
-    if len(top_cells) == 1:
-        return {
-            'status': 'VERIFIED',
-            'path': str(gds_path),
-            'sha256': sha256(data).hexdigest(),
-            'top_cells': top_cells,
-            'defined_cells': defined,
-            'observed_top_cell': top_cells[0],
-            'detail': f'verified GDSII top cell: {top_cells[0]}',
-        }
-    return {
-        'status': 'AMBIGUOUS',
-        'path': str(gds_path),
-        'sha256': sha256(data).hexdigest(),
-        'top_cells': top_cells,
-        'defined_cells': defined,
-        'observed_top_cell': None,
-        'detail': f'ambiguous GDSII top cells: {top_cells}',
-    }
 
 
 def _load_yaml_file(path: Path) -> dict[str, Any]:

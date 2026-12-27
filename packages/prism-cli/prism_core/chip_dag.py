@@ -12,11 +12,15 @@ from .budget import CHECK, PAIR_LIMIT, combine, donor_caps
 from .canonical import canonical, digest, fields, hex_digest, port_digest
 from .dag import G1, Node
 from .plan import validate_plan
-from .work_contract import evaluate_integration_gate, evaluate_work_gate
+from .work_contract import evaluate_integration_gate, evaluate_work_gate, resolve_top_integration_node
 
 DAG_STATUS_SCHEMA = 'prism.chip-dag-status/v1'
 RECEIPT_BUNDLE_SCHEMA = 'prism.chip-work-receipts/v1'
 MESO_TRANSFER_SCHEMA = 'prism.chip-meso-transfer/v1'
+WORK_RECEIPT_SCHEMA = 'prism.chip-work-pass/v1'
+INTEGRATION_RECEIPT_SCHEMA = 'prism.chip-integration-pass/v1'
+RECEIPT_RULE_EPOCH = 'prism-dag-rules/v2'
+RECEIPT_RULE_DIGEST = digest({'schema': RECEIPT_RULE_EPOCH})
 
 
 def _budget_rules(budget_doc: dict[str, Any]) -> dict[str, str]:
@@ -37,12 +41,8 @@ def _budget_rules(budget_doc: dict[str, Any]) -> dict[str, str]:
     return rules
 
 
-def parallel_work_waves(nodes: tuple[Node, ...]) -> list[list[str]]:
-    """Partition DAG Work nodes into deterministic parallel execution waves."""
-    work_ids = {n.id for n in nodes if n.kind == 'Work'}
-    by_id = {n.id: n for n in nodes}
-
-    # Compute transitive Work-to-Work dependencies across intermediate Check/Contract nodes if any.
+def _compute_ancestors(nodes: tuple[Node, ...]) -> dict[str, set[str]]:
+    """Compute transitive ancestor node IDs across both bind and unlock edges."""
     ancestors: dict[str, set[str]] = {}
     for node in nodes:
         parents = {src for src, _ in (*node.binds, *node.unlocks)}
@@ -50,6 +50,36 @@ def parallel_work_waves(nodes: tuple[Node, ...]) -> list[list[str]]:
         for p in parents:
             trans |= ancestors.get(p, set())
         ancestors[node.id] = trans
+    return ancestors
+
+
+def _compute_bind_ancestors(nodes: tuple[Node, ...]) -> dict[str, set[str]]:
+    """Compute transitive ancestor node IDs across bind edges (matching overlay_write_scope)."""
+    bind_anc: dict[str, set[str]] = {}
+    for node in nodes:
+        parents = {src for src, _ in node.binds}
+        trans = set(parents)
+        for p in parents:
+            trans |= bind_anc.get(p, set())
+        bind_anc[node.id] = trans
+    return bind_anc
+
+
+def _locked_by(node: Node, results: dict[str, dict[str, Any]]) -> list[str]:
+    """Return unlock predecessors currently blocking a node."""
+    return [
+        src for src, req in node.unlocks
+        if not results[src]['unlocked']
+        or results[src]['status'] != 'Valid'
+        or (req == 'Frozen' and not results[src]['frozen'])
+    ]
+
+
+def parallel_work_waves(nodes: tuple[Node, ...]) -> list[list[str]]:
+    """Partition DAG Work nodes into deterministic parallel execution waves."""
+    work_ids = {n.id for n in nodes if n.kind == 'Work'}
+    by_id = {n.id: n for n in nodes}
+    ancestors = _compute_ancestors(nodes)
 
     remaining = set(work_ids)
     completed: set[str] = set()
@@ -150,6 +180,14 @@ def evaluate_chip_dag(
         if type(reserve.get(ax, 0)) is not int or reserve.get(ax, 0) < 0:
             raise ValueError(f'invalid budget.reserve.{ax}')
 
+    by_id = {n.id: n for n in nodes}
+    work_ids = [n.id for n in nodes if n.kind == 'Work']
+    design_sha_map = {w: hex_digest(design_digests[w], f'{w}.design_sha256') for w in work_ids}
+    ancestors = _compute_ancestors(nodes)
+    bind_ancestors = _compute_bind_ancestors(nodes)
+    ig_cfg = plan.get('integration_gate') if isinstance(plan.get('integration_gate'), dict) else None
+    top_ig_node = resolve_top_integration_node(plan, require_unambiguous=True) if ig_cfg is not None else None
+
     results: dict[str, dict[str, Any]] = {}
     work_measured: dict[str, dict[str, int] | None] = {}
 
@@ -197,15 +235,15 @@ def evaluate_chip_dag(
                 'inputs': inputs,
             }
         elif node.kind == 'Work':
-            d_sha = hex_digest(design_digests[nid], f'{nid}.design_sha256')
+            d_sha = design_sha_map[nid]
             inputs = {f'{src}.{port}': results[src]['ports'][port] for src, port in node.binds}
+            # Bind engine rule generation + physical design_sha256 of every bind-upstream Work whose
+            # files are mounted into this Work's sandbox via overlay_write_scope (D2/CLUE-03).
+            inputs['@rules'] = RECEIPT_RULE_DIGEST
+            for up_w in sorted(w for w in bind_ancestors[nid] if by_id[w].kind == 'Work'):
+                inputs[f'{up_w}.@design'] = design_sha_map[up_w]
             waiting = sorted({src for src, _ in node.binds if results[src]['status'] != 'Valid'})
-            locked = [
-                src for src, req in node.unlocks
-                if not results[src]['unlocked']
-                or results[src]['status'] != 'Valid'
-                or (req == 'Frozen' and not results[src]['frozen'])
-            ]
+            locked = _locked_by(node, results)
             rec_env = receipts_in.get(nid)
             reasons: list[str] = []
             meas_usage: dict[str, int] | None = None
@@ -219,6 +257,8 @@ def evaluate_chip_dag(
                 rec = rec_env['receipt']
                 if digest(rec) != rec_env['receipt_sha256']:
                     raise ValueError(f'tampered Work receipt digest for {nid}')
+                if rec.get('schema') != WORK_RECEIPT_SCHEMA:
+                    reasons.append('schema_mismatch')
                 if rec.get('epoch') != epoch or rec.get('work') != nid:
                     reasons.append('epoch_or_work_mismatch')
                 if rec.get('oracle_tree_sha256') != oracle_sha:
@@ -271,6 +311,7 @@ def evaluate_chip_dag(
         elif nid == CHECK or node.kind == 'Check':
             inputs = {f'{src}.{port}': results[src]['ports'][port] for src, port in node.binds}
             waiting = sorted({src for src, _ in node.binds if results[src]['status'] != 'Valid'})
+            locked = _locked_by(node, results)
             # Compute chip-wide integer conservation over allocations and effective usage
             alloc_totals = {}
             eff_totals = {}
@@ -315,11 +356,15 @@ def evaluate_chip_dag(
                 'kind': 'Check',
                 'status': st,
                 'verdict': b_verdict,
-                'reasons': flags if flags else ([] if st == 'Valid' else [f'waiting:{w}' for w in waiting]),
-                'unlocked': True,
-                'locked_by': [],
+                'reasons': (
+                    flags
+                    if flags
+                    else ([] if st == 'Valid' else ([f'locked:{u}' for u in locked] + [f'waiting:{w}' for w in waiting]))
+                ),
+                'unlocked': not locked,
+                'locked_by': locked,
                 'waiting_on': waiting,
-                'next': 'keep' if st == 'Valid' else ('wait' if waiting and not flags else 'verify'),
+                'next': 'keep' if st == 'Valid' else ('wait' if (locked or (waiting and not flags)) else 'verify'),
                 'frozen': False,
                 'ports': {p: port_digest(nid, p, b_verdict) for p in node.ports},
                 'inputs': inputs,
@@ -327,15 +372,18 @@ def evaluate_chip_dag(
                 'forecast': eff_totals,
             }
         else:
-            # Integration nodes (e.g. I_top)
+            # Integration nodes (e.g. I_top): physical signoff depends on upstream Work designs,
+            # never early-cutoff published_ports alone. Bind physical design_sha256 into recorded_inputs
+            # under reserved `<work>.@design` keys (`@` is forbidden in DAG port identifiers).
             inputs = {f'{src}.{port}': results[src]['ports'][port] for src, port in node.binds}
+            inputs['@rules'] = RECEIPT_RULE_DIGEST
+            bound_works = {w for w in ancestors[nid] if by_id[w].kind == 'Work'}
+            if nid == top_ig_node:
+                bound_works |= set(work_ids)
+            for wid in sorted(bound_works):
+                inputs[f'{wid}.@design'] = design_sha_map[wid]
             waiting = sorted({src for src, _ in node.binds if results[src]['status'] != 'Valid'})
-            locked = [
-                src for src, req in node.unlocks
-                if not results[src]['unlocked']
-                or results[src]['status'] != 'Valid'
-                or (req == 'Frozen' and not results[src]['frozen'])
-            ]
+            locked = _locked_by(node, results)
             # An Integration node unlocked by A_budget_check requires A_budget_check == Valid (Pass)
             unlocked_now = not locked and not waiting
             st = 'Unverified'
@@ -352,6 +400,8 @@ def evaluate_chip_dag(
                 if digest(i_rec) != i_rec_env['receipt_sha256']:
                     raise ValueError(f'tampered Integration receipt digest for {nid}')
                 stale_reasons: list[str] = []
+                if i_rec.get('schema') != INTEGRATION_RECEIPT_SCHEMA:
+                    stale_reasons.append('schema_mismatch')
                 if i_rec.get('epoch') != epoch or i_rec.get('node') != nid:
                     stale_reasons.append('epoch_or_node_mismatch')
                 if i_rec.get('oracle_tree_sha256') != oracle_sha:
@@ -373,7 +423,7 @@ def evaluate_chip_dag(
                     i_verdict = 'Pass'
                     reasons_i = []
             elif not reasons_i:
-                reasons_i = ['ready_for_top_signoff']
+                reasons_i = ['integration_gate_unverified'] if ig_cfg is not None else ['ready_for_top_signoff']
             results[nid] = {
                 'kind': node.kind,
                 'status': st,
@@ -599,3 +649,139 @@ def propose_chip_meso_transfer(
     }
     canonical(out_l1)
     return out_l1
+
+
+def evaluate_dag_check_nodes(
+    dag_nodes: dict[str, Any],
+    *,
+    dag_nodes_def: tuple[Node, ...] | None = None,
+) -> dict[str, Any]:
+    """Single source of truth for chip Check/budget-conservation nodes across DAG completion and HG2 Layer 0 (RA-06/RB2-07)."""
+    check_nodes = [
+        (nid, info) for nid, info in sorted(dag_nodes.items())
+        if isinstance(info, dict) and (nid == CHECK or info.get('kind') == 'Check')
+    ]
+    present_ids = {nid for nid, _ in check_nodes}
+    declared_ids = (
+        {dn.id for dn in dag_nodes_def if dn.kind == 'Check' or dn.id == CHECK}
+        if dag_nodes_def is not None else present_ids
+    )
+    missing_checks = sorted(declared_ids - present_ids)
+    malformed_check = dag_nodes.get(CHECK) is not None and not isinstance(dag_nodes.get(CHECK), dict)
+    rows: list[dict[str, Any]] = []
+    for cid, info in check_nodes:
+        reasons = [str(r) for r in (info.get('reasons') or [])]
+        has_over = any(r.endswith('_over') or '_over:' in r for r in reasons)
+        ok = info.get('verdict') == 'Pass' and info.get('status') == 'Valid' and not has_over
+        rows.append({
+            'id': cid,
+            'ok': ok,
+            'verdict': str(info.get('verdict') or info.get('status') or 'Pending'),
+            'reasons': reasons,
+            'has_over': has_over,
+        })
+    budget_ok = (not missing_checks) and (not malformed_check) and all(r['ok'] for r in rows)
+    return {'budget_ok': budget_ok, 'missing_checks': missing_checks, 'checks': rows}
+
+
+def _valid_integration_result(res: Any) -> bool:
+    """Validate an Integration execution/restoration result entry without risking AttributeError on malformed types (F3-03)."""
+    if not isinstance(res, dict):
+        return False
+    gate = res.get('gate')
+    if not isinstance(gate, dict) or gate.get('result') != 'Pass':
+        return False
+    meas = res.get('measurement')
+    if not isinstance(meas, dict):
+        return False
+    checks = meas.get('checks')
+    if not isinstance(checks, dict) or not checks:
+        return False
+    return all(v == 'Pass' for v in checks.values())
+
+
+def evaluate_dag_completion(
+    dag_run: dict[str, Any],
+    *,
+    dag_nodes_def: tuple[Node, ...] | None = None,
+    status_only: bool = False,
+) -> dict[str, Any]:
+    """Single source of truth for pass/fail/budget-stop completion across oracle-dag CLI and PR CI (RA-04/RB-03/RA2-01/RB2-07/F3-03)."""
+    if type(status_only) is not bool:
+        raise ValueError('status_only must be a strict boolean')
+    if not isinstance(dag_run, dict):
+        return {
+            'passed': False, 'budget_ok': False, 'compute_budget_stopped': False,
+            'budget_stopped_works': [], 'unverified_works': [], 'unverified_integrations': [],
+            'compute_budget_status': {},
+        }
+    dag_status = dag_run.get('dag_status')
+    raw_nodes = dag_status.get('nodes') if isinstance(dag_status, dict) else None
+    nodes = raw_nodes if isinstance(raw_nodes, dict) else {}
+    chk_eval = evaluate_dag_check_nodes(nodes, dag_nodes_def=dag_nodes_def)
+    budget_ok = bool(nodes) and chk_eval['budget_ok']
+    raw_cbs = dag_run.get('compute_budget_status')
+    cbs = raw_cbs if isinstance(raw_cbs, dict) else {}
+    cbs_malformed = raw_cbs is not None and not isinstance(raw_cbs, dict)
+    raw_bsw = dag_run.get('budget_stopped_works')
+    budget_stopped_works = list(raw_bsw) if isinstance(raw_bsw, list) else []
+    compute_budget_stopped = (
+        cbs_malformed
+        or bool(budget_stopped_works)
+        or bool(cbs.get('hard_stop'))
+        or cbs.get('status') in ('STOP', 'UNVERIFIED')
+    )
+    malformed_nodes = [nid for nid, info in sorted(nodes.items()) if not isinstance(info, dict)]
+    declared_works = {dn.id for dn in dag_nodes_def if dn.kind == 'Work'} if dag_nodes_def is not None else set()
+    present_works = {nid for nid, info in nodes.items() if isinstance(info, dict) and info.get('kind') == 'Work'}
+    unverified_works = [
+        wid for wid in sorted(declared_works | present_works)
+        if not isinstance(nodes.get(wid), dict) or nodes[wid].get('status') != 'Valid'
+    ]
+    raw_failed = dag_run.get('failed_works')
+    failed_works_ok = (raw_failed is None) or (isinstance(raw_failed, dict) and len(raw_failed) == 0)
+    raw_ir = dag_run.get('integration_results')
+    integ_results = raw_ir if isinstance(raw_ir, dict) else None
+    integ_failed = (raw_ir is not None and integ_results is None) or (
+        integ_results is not None and any(not _valid_integration_result(res) for res in integ_results.values())
+    )
+    # RA2-01 / RB2-02 / F3-03: Every declared or present non-G1 Integration must exist as Valid AND
+    # (unless caller explicitly passes strict status_only=True) carry a valid passing integration_results entry;
+    # NEVER trust a self-reported dag_run['status_only'] field to relax completion!
+    declared_integs = (
+        {dn.id for dn in dag_nodes_def if dn.kind == 'Integration' and dn.id != G1}
+        if dag_nodes_def is not None else set()
+    )
+    present_integs = {
+        nid for nid, info in nodes.items()
+        if isinstance(info, dict) and info.get('kind') == 'Integration' and nid != G1
+    }
+    unverified_integrations: list[str] = []
+    for iid in sorted(declared_integs | present_integs):
+        info = nodes.get(iid)
+        if not isinstance(info, dict) or info.get('kind') != 'Integration' or info.get('status') != 'Valid':
+            unverified_integrations.append(iid)
+            continue
+        if not status_only:
+            ires = integ_results.get(iid) if integ_results is not None else None
+            if not _valid_integration_result(ires):
+                unverified_integrations.append(iid)
+    passed = (
+        bool(nodes)
+        and not malformed_nodes
+        and failed_works_ok
+        and budget_ok
+        and not compute_budget_stopped
+        and not unverified_works
+        and not integ_failed
+        and not unverified_integrations
+    )
+    return {
+        'passed': passed,
+        'budget_ok': budget_ok,
+        'compute_budget_stopped': compute_budget_stopped,
+        'budget_stopped_works': budget_stopped_works,
+        'unverified_works': unverified_works,
+        'unverified_integrations': unverified_integrations,
+        'compute_budget_status': cbs,
+    }

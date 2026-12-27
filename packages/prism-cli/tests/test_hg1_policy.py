@@ -151,8 +151,12 @@ class HG1PolicyTests(unittest.TestCase):
             '_save': ['hg2_review.ceremony'],
             'webauthn.verify_hg2': ['hg2_review.ceremony', 'hg2_review.preflight', 'hg2_review.next_epoch'],
             'webauthn.verify_chip_hg2': ['hg2_chip._hg2_records', 'hg2_chip.record'],
+            'webauthn.verify_freeze_attestation': [
+                'approval.export_freeze_attestation_locked', 'approval.verify_freeze_attestation',
+            ],
             'hg2_review.next_epoch': [],
-            '_verify_assertion': ['webauthn.verify', 'webauthn.verify_hg2', 'webauthn.verify_chip_hg2'],
+            '_verify_assertion': ['webauthn.verify', 'webauthn.verify_hg2', 'webauthn.verify_chip_hg2',
+                                  'webauthn.verify_freeze_attestation'],
             'webauthn._verify_assertion': [],
             'can_ship': ['hg2_review.preflight', 'hg2_chip.verify_preship'],
         }
