@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { JsonSchema, JsonValue, WorkflowFunctionContext } from 'pi-extensible-workflows/types';
 import { canonical, record } from './analysis.ts';
 import { cliEnvironment } from './cli.ts';
@@ -22,7 +22,13 @@ export function validateSafeExternalPath(raw: unknown, label: string): string | 
   if (raw.split(/[\\/]+/).includes('..')) {
     throw new Error(`${label} must not contain parent-directory traversal (..)`);
   }
-  return raw.trim();
+  const path = resolve(raw.trim());
+  const rel = relative(process.cwd(), path);
+  if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) throw new Error(label + ' must be outside the chip repository');
+  for (let p = path; p !== dirname(p); p = dirname(p)) {
+    if (lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(label + ' cannot traverse symlinks');
+  }
+  return path;
 }
 
 export function resolvePlanTimeouts(chipContext: Record<string, JsonValue>): { oracleSec: number; evidenceMs: number } {
@@ -316,31 +322,35 @@ export async function runPreHg1Diff(
     throw new Error('pre-hg1-diff requires both base and head revisions');
   }
   if (baseRev === headRev) return null;
-  const env: Record<string, string> = {
-    ...cliEnvironment(),
-    PRISM_DIFF_BASE: baseRev,
-    PRISM_DIFF_HEAD: headRev,
-  };
-  const res = await ctx.shell(
-    '"$PRISM_CLI" pre-hg1-diff --root . --base "$PRISM_DIFF_BASE" --head "$PRISM_DIFF_HEAD" --json',
-    { timeoutMs: 60_000, env },
-  );
-  if (res.exitCode !== 0) {
-    const detail = (res.stderr || res.stdout || '').replace(/\s+/g, ' ').trim().slice(0, 200);
-    throw new Error(
-      `pre-hg1-diff failed for ${baseRev.slice(0, 12)}..${headRev.slice(0, 12)} (exit ${res.exitCode})${detail ? `: ${detail}` : ''}`,
-    );
-  }
-  let parsed: unknown;
+  const dir = mkdtempSync(join(tmpdir(), 'prism-condition-'));
   try {
-    parsed = JSON.parse(res.stdout);
-  } catch (err) {
-    throw new Error(`pre-hg1-diff returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
+    const file = join(dir, 'conditions.json');
+    const env = { ...cliEnvironment(), PRISM_DIFF_BASE: baseRev, PRISM_DIFF_HEAD: headRev, PRISM_DIFF_FULL: file };
+    const res = await ctx.shell(
+      '"$PRISM_CLI" pre-hg1-diff --root . --base "$PRISM_DIFF_BASE" --head "$PRISM_DIFF_HEAD" --full-out "$PRISM_DIFF_FULL" --json',
+      { timeoutMs: 60_000, env },
+    );
+    if (res.exitCode !== 0) throw new Error('pre-hg1-diff failed: ' + (res.stderr || '').slice(0, 200));
+    const preview = JSON.parse(res.stdout);
+    const full = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(file)));
+    if (!record(preview) || !record(full) || full.schema !== 'prism.pre-hg1-diff/v1' ||
+        preview.schema !== full.schema || preview.base_revision !== full.base_revision || preview.head_revision !== full.head_revision ||
+        full.head_revision !== headRev || (/^[a-f0-9]{40}$/.test(baseRev) && full.base_revision !== baseRev) ||
+        !Array.isArray(full.relaxations) || full.relaxation_detected !== (full.relaxations.length > 0) ||
+        preview.relaxation_detected !== full.relaxation_detected ||
+        !full.relaxations.every(item => record(item) && ['file','target','before','after'].every(k => typeof item[k] === 'string'))) {
+      throw new Error('Invalid or mismatched full condition change report');
+    }
+    for (const [list, count] of Object.entries({ relaxations: 'relaxation_count', tightenings: 'tightening_count',
+      needs_review: 'needs_review_count', other_changes: 'other_change_count', unclassified_changes: 'unclassified_change_count' })) {
+      const items = full[list];
+      if (!Array.isArray(items) || items.length !== full[count] || items.length !== preview[count] ||
+          !record(full.truncated_counts) || full.truncated_counts[list] !== 0) throw new Error('Incomplete condition list: ' + list);
+    }
+    return full;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
-  if (!record(parsed) || parsed.schema !== 'prism.pre-hg1-diff/v1') {
-    throw new Error('Malformed prism.pre-hg1-diff/v1 report');
-  }
-  return parsed;
 }
 
 export type ApprovedRelaxation = {
@@ -564,21 +574,21 @@ export function loadApprovedRelaxations(rawList: JsonValue | undefined, filePath
   const fromArg = Array.isArray(rawList) ? rawList : [];
   let fromFile: JsonValue[] = [];
   if (filePath !== null) {
-    const raw = readBoundedUtf8(filePath);
-    if (raw === null) throw new Error(`Unable to read approved_relaxations_path: ${filePath}`);
+    const bytes = readFileSync(filePath);
+    if (bytes.length > 16 * 1024 * 1024) throw new Error('Oversized approved_relaxations_path');
+    const raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) throw new Error(`approved_relaxations_path must contain a JSON array: ${filePath}`);
     fromFile = parsed as JsonValue[];
   }
-  return [...fromArg, ...fromFile]
-    .filter((r): r is Record<string, JsonValue> => record(r) && typeof r.file === 'string' && typeof r.target === 'string')
-    .map((r): ApprovedRelaxation => ({
-      file: String(r.file).slice(0, 220),
-      target: String(r.target).slice(0, 120),
-      ...(typeof r.before === 'string' ? { before: r.before.slice(0, 240) } : {}),
-      ...(typeof r.after === 'string' ? { after: r.after.slice(0, 240) } : {}),
-      ...(typeof r.reason === 'string' ? { reason: r.reason.slice(0, 240) } : {}),
-    }));
+  return [...fromArg, ...fromFile].map(r => {
+    if (!record(r) || typeof r.file !== 'string' || !r.file || typeof r.target !== 'string' || !r.target ||
+        (r.before !== undefined && typeof r.before !== 'string') || (r.after !== undefined && typeof r.after !== 'string')) {
+      throw new Error('Invalid individual relaxation permission');
+    }
+    return { file: r.file, target: r.target, ...(typeof r.before === 'string' ? { before: r.before } : {}),
+      ...(typeof r.after === 'string' ? { after: r.after } : {}), ...(typeof r.reason === 'string' ? { reason: r.reason.slice(0, 240) } : {}) };
+  });
 }
 
 export async function runRalplanCheck(
@@ -586,6 +596,7 @@ export async function runRalplanCheck(
   intentPath: string | null,
   ralplanDoc: Record<string, JsonValue>,
   minReservePermille: number | null,
+  priorGuards: Record<string, JsonValue> | null = null,
 ): Promise<Record<string, JsonValue>> {
   const tmpDir = mkdtempSync(join(tmpdir(), 'prism-ralplan-'));
   const payloadFile = join(tmpDir, 'ralplan.json');
@@ -600,6 +611,12 @@ export async function runRalplanCheck(
       intentPath !== null
         ? '"$PRISM_CLI" ralplan-check --root . --intent "$PRISM_INTENT_PATH" --ralplan - --json < "$PRISM_RALPLAN_FILE"'
         : '"$PRISM_CLI" ralplan-check --root . --skip-interview --ralplan - --json < "$PRISM_RALPLAN_FILE"';
+    if (priorGuards) {
+      // Bind the gate to exactly what the Critic saw, even if the input file changes.
+      env.PRISM_PRIOR_GUARDS = join(tmpDir, 'prior-guards.json');
+      writeFileSync(env.PRISM_PRIOR_GUARDS, canonical(priorGuards), { flag: 'wx', mode: 0o600 });
+      cmd += ' --prior-guards "$PRISM_PRIOR_GUARDS"';
+    }
     if (minReservePermille !== null) {
       env.PRISM_MIN_RESERVE_PERMILLE = String(minReservePermille);
       cmd += ' --min-reserve-permille "$PRISM_MIN_RESERVE_PERMILLE"';

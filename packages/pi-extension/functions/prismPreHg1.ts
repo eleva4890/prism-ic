@@ -28,14 +28,12 @@ import {
   parseBudgetChartsFromYaml,
 } from './preHg1Dashboard.ts';
 import { collectInitialEvidence, guardModelPolicy, guardOwnerBaseline, handleQuotaError, probeRoleModels } from './preHg1Repair.ts';
+import { externalRecord } from './preHg1Review.ts';
 import { persistHeadlessReport, resolveHeadlessArgs } from './preHg1Resume.ts';
 import { isNonRetryableModelError } from './structuredSubagent.ts';
-
 export type Fields = Record<string, JsonValue>;
 export type WorkflowResult = { report: Fields; archive: Fields };
-
 type PreHg1Options = ReturnType<typeof parseOptions>;
-
 type LiveRow = {
   role?: string;
   model?: string;
@@ -53,7 +51,6 @@ type LiveRow = {
   blocked?: BlockedReason[];
   preHg1?: Fields;
 };
-
 export const prismPreHg1Ralplan: WorkflowFunction = {
   description:
     'Pre-HG1 ralplan (1-50 timeboxed steps): clean-worktree guard -> mandatory intent_path or explicit skip_interview: true -> HEAD compile-graph & cached/full ralplan-evidence -> optional 1-finding-per-step scoped repair & relaxation diff guard -> CLI-schema Planner/Challenger/Critic -> prism.ralplan/v1 & ralplan-check. No HG1 freeze or approval.',
@@ -70,6 +67,8 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       wrap_up_sec: { type: 'integer', minimum: 1, maximum: 600 },
       min_reserve_permille: { type: 'integer', minimum: 150, maximum: 500 },
       max_workers: { type: 'integer', minimum: 1, maximum: 8 },
+      prior_review_path: { type: 'string', minLength: 1, maxLength: 512 },
+      prior_guards_path: { type: 'string', minLength: 1, maxLength: 512 },
       base_revision: { type: 'string', minLength: 1, maxLength: 120 },
       allow_relaxation: { type: 'boolean' },
       approved_relaxations_path: { type: 'string', minLength: 1, maxLength: 512 },
@@ -123,7 +122,6 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
     try { return await runPreHg1Workflow(new PreHg1Run(ctx, opts)); } finally { setPreHg1WorkflowActive(ctx, false); }
   },
 };
-
 function parseFindings(raw: JsonValue | undefined): FindingItem[] {
   return (Array.isArray(raw) ? raw : [])
     .filter((f): f is Fields => record(f) && typeof f.id === 'string' && typeof f.summary === 'string')
@@ -148,7 +146,6 @@ function parseFindings(raw: JsonValue | undefined): FindingItem[] {
         a.id.localeCompare(b.id),
     );
 }
-
 function parseOptions(args: Readonly<Fields>) {
   const hasIntentArg = args.intent_path !== undefined && args.intent_path !== null && args.intent_path !== '';
   const explicitSkip = args.skip_interview === true;
@@ -169,6 +166,8 @@ function parseOptions(args: Readonly<Fields>) {
     totalSec: num(args.total_sec),
     stallSteps: num(args.stall_steps),
     wrapUpSec: num(args.wrap_up_sec),
+    priorReviewPath: validateSafeExternalPath(args.prior_review_path, 'prior_review_path'),
+    priorGuardsPath: validateSafeExternalPath(args.prior_guards_path, 'prior_guards_path'),
     baseRevision: text(args.base_revision),
     allowRelaxation: args.allow_relaxation === true,
     approvedRelaxations: loadApprovedRelaxations(args.approved_relaxations, validateSafeExternalPath(args.approved_relaxations_path, 'approved_relaxations_path')),
@@ -181,6 +180,11 @@ function parseOptions(args: Readonly<Fields>) {
     probeModels: args.probe_models !== false,
     initialFindings,
   };
+  if (opts.autoRepairSteps) {
+    if (!opts.cacheDir && !opts.resumeDir) throw new Error('Autonomous repair requires external cache_dir or resume_dir');
+    if (opts.allowRelaxation || opts.approvedRelaxations.some(a => a.before === undefined || a.after === undefined))
+      throw new Error('Autonomous repair requires exact file, target, before, after permissions');
+  }
   const outside = (value: number | null, low: number, high: number) =>
     value !== null && (!Number.isSafeInteger(value) || value < low || value > high);
   if (
@@ -203,14 +207,12 @@ export class PreHg1Run {
   readonly archive: Fields = {};
   readonly domain = cliEnvironment().PRISM_MODE;
   readonly runStartMs = Date.now();
-
   // Limits: an explicit argument wins over governance/plan.json, which wins over the default.
   maxIterations: number;
   stepSec: number;
   totalSec: number;
   stallSteps: number;
   wrapUpSec: number;
-
   // Repair queue and handoff between timeboxed steps.
   readonly findingQueue: FindingItem[];
   readonly consecutiveTimeouts: Record<string, number> = {};
@@ -218,6 +220,10 @@ export class PreHg1Run {
   currentFindingLabel = '';
   timeoutHandoffs = 0;
   lastHandoff: Fields | null = null;
+  review: Fields | null = null;
+  reviewDir: string | null = null;
+  priorGuards: Fields | null = null;
+  planEpoch = 1;
   lastConditionDiff: Fields | null = null;
   repairedInRun = false;
   partialBlueprint: Fields = {};
@@ -226,7 +232,6 @@ export class PreHg1Run {
   currentStepIndex = 0;
   currentStepStartMs = Date.now();
   modelProbeCount = 0;
-
   // Committed chip context and mechanical evidence.
   commitSha = '0'.repeat(40);
   projectName = 'prism-chip';
@@ -244,13 +249,11 @@ export class PreHg1Run {
   budgetVerdict = 'Pending';
   lastCacheHits: string[] = [];
   lastCheckMode: 'full' | 'fast' = 'full';
-
   // Consensus results.
   architect = { name: 'prism-architect', alias: '', vendor: 'unassigned' };
   challenger = { name: 'prism-challenger', alias: '', vendor: 'unassigned' };
   reviewer = { name: 'prism-reviewer', alias: '', vendor: 'unassigned' };
   lastBlueprintSha = ''; lastChallengeVerdict: string | null = null; lastCriticVerdict: string | null = null;
-
   // Dashboard view.
   budgetCharts: JsonValue[] = [];
   roleModelsDoc: Fields | null = null;
@@ -268,7 +271,6 @@ export class PreHg1Run {
     { id: 'consensus', label: '合意', status: 'not_run' },
     { id: 'hg1_dossier', label: 'HG1 の資料', status: 'not_run' },
   ];
-
   constructor(ctx: Context, opts: PreHg1Options) {
     this.ctx = ctx;
     this.opts = opts;
@@ -279,36 +281,29 @@ export class PreHg1Run {
     this.wrapUpSec = opts.wrapUpSec ?? Math.min(120, Math.max(1, Math.floor(this.stepSec / 3)));
     this.findingQueue = opts.initialFindings.map(f => ({ ...f, files: [...f.files] }));
   }
-
   get stepTimeoutMs() {
     return this.stepSec * 1000;
   }
-
   get stepWrapUpMs() {
     return Math.min(this.wrapUpSec * 1000, Math.max(1000, Math.floor(this.stepTimeoutMs / 2)));
   }
-
   secondsSince(startMs: number) {
     return Math.max(1, Math.round((Date.now() - startMs) / 1000));
   }
-
   async save(name: string, payload: JsonValue) {
     const ref = await archiveJson(this.ctx, payload);
     if (ref) this.archive[name] = { ...ref };
   }
-
   setStage(id: string, patch: Partial<PipelineStage>) {
     const st = this.pipelineStages.find(s => s.id === id);
     if (st) Object.assign(st, patch);
   }
-
   upsertWorker(id: string, role: string, state: string, who: { name: string; vendor: string }) {
     const entry: Fields = { id, role, state, node: 'ralplan', model: who.name, vendor: who.vendor };
     const idx = this.workerSnapshots.findIndex(w => record(w) && w.id === id);
     if (idx >= 0) this.workerSnapshots[idx] = entry;
     else this.workerSnapshots.push(entry);
   }
-
   /** Build the terminal workflow result. The authority flags are fixed here: no stage can promote or approve. */
   finish(status: string, shortCircuitedAt: string | null, parts: {
     used?: number;
@@ -346,7 +341,6 @@ export class PreHg1Run {
       archive: this.archive,
     };
   }
-
   /** `finish` for an interrupted timeboxed step: always reports how the work was handed off. */
   finishStep(status: string, shortCircuitedAt: string, used: number, stalled?: string, detail: Fields = {}) {
     return this.finish(status, shortCircuitedAt, {
@@ -354,7 +348,6 @@ export class PreHg1Run {
       detail: { timeout_handoffs: this.timeoutHandoffs, handoff: this.lastHandoff, ...detail },
     });
   }
-
   preHg1Summary(patch: Fields): Fields {
     const { interview, minRawReservePermille: raw } = this;
     const clarity = !this.opts.interviewSkipped && typeof interview.weighted_clarity_permille === 'number'
@@ -381,7 +374,6 @@ export class PreHg1Run {
       ...patch,
     };
   }
-
   private recordTrajectory(row: LiveRow) {
     const entry: Fields = {
       ts: new Date().toISOString().slice(11, 19) + ' UTC',
@@ -401,7 +393,6 @@ export class PreHg1Run {
     if (open >= 0) this.trajLog[open] = entry;
     else this.trajLog.push(entry);
   }
-
   emitLive(row: LiveRow) {
     this.recordTrajectory(row);
     const { pipelineStages: stages, workNodes, activeRole } = this;
@@ -456,12 +447,11 @@ export class PreHg1Run {
       ...(this.roleModelsDoc ? { role_models: this.roleModelsDoc } : {}),
       ...(this.interviewDetail ? { interview_detail: this.interviewDetail } : {}),
       ...(this.iterationViews.length > 0 ? { ralplan_iterations: this.iterationViews.map(it => ({ ...it })) } : {}),
-      ...(row.blocked?.length ? { blocked_reasons: row.blocked } : {}),
+      ...(row.blocked?.length ? { ...(row.blocked.length > 16 ? { blocked_reason_count: row.blocked.length } : {}), blocked_reasons: row.blocked.slice(0, 16) } : {}),
       ...(row.preHg1 ? { pre_hg1_summary: row.preHg1 } : {}),
       trajectory: this.trajLog.slice(-24),
     });
   }
-
   // PHY-008: Ensure any unhandled error (e.g. untrusted project, timeout, schema/CLI failure)
   // immediately clears activeRole and transitions every RUNNING stage/worker/trajectory row to ERROR/stopped.
   emitFatalError(err: unknown) {
@@ -567,7 +557,6 @@ async function guardCleanWorktree(run: PreHg1Run): Promise<WorkflowResult | null
     tail: { dirty_files: dirtyFiles, blocked_reasons: blocked, summary_text: summary },
   });
 }
-
 function interviewBlockers(interview: Fields, skipped: boolean): BlockedReason[] {
   const missing = Array.isArray(interview.missing_essentials) ? interview.missing_essentials : [];
   if (skipped && missing.length > 0) {
@@ -614,7 +603,7 @@ async function runInterviewGate(run: PreHg1Run): Promise<WorkflowResult | null> 
     run.setStage('interview', {
       status: skipped ? 'skipped' : 'done',
       elapsed_s: durationS,
-      detail: skipped ? '明示省略（6 必須項目・簡易曖昧度確認済）' : '明確度合格',
+      detail: skipped ? '明示省略・必須条件確認済み' : '聞き取り完了。固有 governance・verify・対照例の機械検査へ',
     });
     return null;
   }
@@ -657,6 +646,7 @@ async function loadChipContext(run: PreHg1Run) {
   const chipName = record(contract) ? contract.chip_name ?? contract.project : null;
   if (typeof chipName === 'string' && chipName.trim()) run.projectName = chipName.trim().slice(0, 120);
   const plan = gov['governance/plan.json'];
+  if (record(plan) && typeof plan.epoch === 'number' && Number.isSafeInteger(plan.epoch)) run.planEpoch = plan.epoch;
   if (record(plan) && record(plan.ralplan)) applyPlanLimits(run, plan.ralplan);
   if (typeof gov['governance/budget.yaml'] === 'string') {
     run.budgetCharts = parseBudgetChartsFromYaml(gov['governance/budget.yaml']);
@@ -667,7 +657,6 @@ async function loadChipContext(run: PreHg1Run) {
   run.reviewer = { name: models.reviewerModel || 'prism-reviewer', alias: models.reviewerModelAlias, vendor: models.reviewerVendor };
   run.roleModelsDoc = models.roleModelsDoc;
   run.timeouts = resolvePlanTimeouts(run.chipContext);
-
   const graph = run.compiledGraph = await runCompileGraph(run.ctx);
   await run.save('CompiledGraph.json', graph);
   const works = (list: JsonValue) =>
@@ -688,7 +677,13 @@ async function runPreHg1Workflow(run: PreHg1Run): Promise<WorkflowResult> {
     const stopped = await guardCleanWorktree(run) ?? await runInterviewGate(run);
     if (stopped) return stopped;
     await loadChipContext(run);
-    const res = await guardModelPolicy(run) ?? await probeRoleModels(run) ?? await guardOwnerBaseline(run) ?? await collectInitialEvidence(run) ?? await runConsensusLoop(run);
+    if (run.opts.priorGuardsPath) {
+      try { run.priorGuards = externalRecord(run.opts.priorGuardsPath); }
+      catch { run.priorGuards = null; } // Core reports PND-MACRO-SOURCE for an unavailable prior Epoch.
+    }
+    const res = await guardModelPolicy(run) ?? await guardOwnerBaseline(run) ??
+      (run.opts.autoRepairSteps ? await collectInitialEvidence(run) ?? await probeRoleModels(run)
+        : await probeRoleModels(run) ?? await collectInitialEvidence(run)) ?? await runConsensusLoop(run);
     persistHeadlessReport(res);
     return res;
   } catch (err) {

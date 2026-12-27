@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
 import { record } from './analysis.ts';
@@ -29,11 +30,9 @@ export type StepOutcome = 'next' | 'proceed' | WorkflowResult;
 
 /** Scope hint for findings that come from a blocker or a reviewer without naming files. */
 export const DEFAULT_REPAIR_FILES = ['governance/plan.json', 'governance/contract.json', 'verify/run_work.py'];
-
 const NO_COMMIT = '0'.repeat(40);
 const DIFF_MODEL = { role: 'Pre-HG1', model: 'prism.pre-hg1-diff/v1', node: 'ralplan', ralplanState: 'stopped' };
 const ORACLE = { role: 'Oracle', model: 'prism.ralplan-evidence/v1', node: 'skeleton' };
-
 const FALLBACK_REPAIR_SCHEMA: JsonSchema = {
   type: 'object',
   additionalProperties: false,
@@ -82,7 +81,6 @@ const FALLBACK_REPAIR_SCHEMA: JsonSchema = {
     rationale: { type: 'string', minLength: 1, maxLength: 300 },
   },
 };
-
 export async function loadRepairSchema(run: PreHg1Run): Promise<JsonSchema> {
   try {
     return await fetchPrismSchema(run.ctx, 'pre_hg1_repo_patch');
@@ -90,16 +88,12 @@ export async function loadRepairSchema(run: PreHg1Run): Promise<JsonSchema> {
     return FALLBACK_REPAIR_SCHEMA;
   }
 }
-
 const findingLabel = (finding: FindingItem) => `${finding.id}: ${finding.summary.slice(0, 80)}`;
-
 const cacheHits = (evidence: Fields) => {
   const skeleton = record(evidence.walking_skeleton_evidence) ? evidence.walking_skeleton_evidence : {};
   return Array.isArray(skeleton.cache_hits) ? skeleton.cache_hits.map(String) : [];
 };
-
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
-
 function diffFailure(target: string, err: unknown, next_action: string): BlockedReason[] {
   return [{
     code: 'DIFF_CHECK_FAILED',
@@ -118,7 +112,6 @@ function unapprovedRelaxations(run: PreHg1Run, diff: Fields): Fields[] {
   const found = Array.isArray(diff.relaxations) ? diff.relaxations.filter(record) : [];
   return filterUnapprovedRelaxations(found, run.opts.approvedRelaxations, run.opts.allowRelaxation).unapproved;
 }
-
 function relaxationBlockers(unapproved: Fields[], next_action: string): BlockedReason[] {
   return unapproved.slice(0, 8).map(r => ({
     code: 'CONDITION_RELAXED',
@@ -135,7 +128,7 @@ function relaxationBlockers(unapproved: Fields[], next_action: string): BlockedR
 export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult | null> {
   const { ctx, opts, commitSha } = run;
   if (!commitSha || commitSha === NO_COMMIT) return null;
-  const baseFile = resolveOwnerBaseStateFile(opts.cacheDir);
+  const baseFile = resolveOwnerBaseStateFile(opts.cacheDir ?? opts.resumeDir);
   const base = opts.baseRevision ?? await readPersistedOwnerBase(ctx, baseFile, commitSha);
   if (!base) {
     // First observed clean commit -> establish owner baseline externally
@@ -208,7 +201,6 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
     startMs,
     durationS: null,
   });
-
   const verifyTreeSha = opts.resumeDir ? await resolveVerifyTreeSha(run.ctx) : '';
   const gov = record(run.chipContext.governance) ? run.chipContext.governance : {};
   const binding = opts.resumeDir
@@ -223,7 +215,11 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
     : null;
   const ckpt = binding ? loadValidCheckpoint(opts.resumeDir, binding) : null;
   let evidence: Fields;
-  if (ckpt?.evidence && ckpt.evidence.status === 'EVIDENCE_READY') {
+  // A cached success never substitutes for a fresh check of the cumulative cap.
+  const ledger = join(opts.cacheDir ?? opts.resumeDir ?? '', 'pre_hg1_cpu_ledger.json');
+  const mustRecheck = opts.autoRepairSteps || !!ckpt?.evidence?.pre_hg1_budget || existsSync(ledger);
+  if (ckpt?.evidence && mustRecheck && !existsSync(ledger)) throw new Error('Cannot resume without pre_hg1_cpu_ledger.json');
+  if (!mustRecheck && ckpt?.evidence && ckpt.evidence.status === 'EVIDENCE_READY') {
     evidence = run.evidence = ckpt.evidence;
     if (typeof evidence.snapshot_sha256 === 'string') run.snapshotSha = evidence.snapshot_sha256;
     run.lastCacheHits = cacheHits(evidence);
@@ -233,6 +229,8 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
   } else {
     evidence = await measureEvidence(run, checkMode, checkMode === 'full' && !opts.cacheDir);
     if (binding && evidence.status === 'EVIDENCE_READY') {
+      if (ckpt?.partial_blueprint) run.partialBlueprint = { ...ckpt.partial_blueprint };
+      if (ckpt?.completed_sections) run.completedSections = [...ckpt.completed_sections];
       saveCheckpoint(opts.resumeDir, binding, { evidence });
     }
   }
@@ -249,7 +247,6 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
   if (reserves.length > 0) {
     run.minRawReservePermille = Math.min(...reserves.map(r => (typeof r.raw_reserve_permille === 'number' ? r.raw_reserve_permille : 0)));
   }
-
   const reported = extractBlockedReasons(evidence.blocked_reasons);
   if (evidence.status === 'ESCALATED_INFEASIBLE') return stopInfeasible(run, reported, startMs, durationS);
   if (evidence.status === 'MECHANICAL_BLOCKED') return stopOrRepair(run, reported, startMs, durationS);
@@ -268,7 +265,6 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
   });
   return null;
 }
-
 function stopInfeasible(run: PreHg1Run, reported: BlockedReason[], startMs: number, durationS: number): WorkflowResult {
   run.setStage('evidence', { status: 'stopped', elapsed_s: durationS, started_at_ms: undefined, detail: '物理不成立' });
   const blocked: BlockedReason[] = reported.length > 0 ? reported : [{
@@ -295,7 +291,8 @@ function stopInfeasible(run: PreHg1Run, reported: BlockedReason[], startMs: numb
   });
   return run.finish('ESCALATED_INFEASIBLE', 'feasibility_study', { tail: { blocked_reasons: blocked, summary_text: summary } });
 }
-
+const isHardStop = (b: BlockedReason) =>
+  ['FEASIBILITY_INFEASIBLE', 'RESERVE_BELOW_THRESHOLD', 'BUDGET_ALLOCATION_OVER', 'PRE_HG1_BUDGET_REACHED'].includes(b.code);
 function stopOrRepair(run: PreHg1Run, reported: BlockedReason[], startMs: number, durationS: number): WorkflowResult | null {
   const { findingQueue } = run;
   const blocked: BlockedReason[] = reported.length > 0 ? reported : [{
@@ -308,11 +305,7 @@ function stopOrRepair(run: PreHg1Run, reported: BlockedReason[], startMs: number
     owner: 'ai',
   }];
   const live = { ...ORACLE, startMs, durationS, skeleton: 'Fail', hg1: 'plan_incomplete', budget: run.budgetVerdict, blocked };
-  const humanOnly = blocked.some(
-    b => b.owner === 'human' && ['FEASIBILITY_INFEASIBLE', 'RESERVE_BELOW_THRESHOLD', 'BUDGET_OVERCOMMIT'].includes(b.code),
-  );
-  // J-03: When auto_repair_steps / findings are provided and blockers are AI-fixable (not human budget/feasibility),
-  // enter the scoped repair step loop directly instead of short-circuiting at iterations_used=0!
+  const humanOnly = blocked.some(isHardStop);
   if (run.opts.autoRepairSteps && !humanOnly && (findingQueue.length > 0 || blocked.some(b => b.owner === 'ai'))) {
     if (findingQueue.length === 0) {
       blocked.forEach((b, idx) => {
@@ -336,7 +329,6 @@ function stopOrRepair(run: PreHg1Run, reported: BlockedReason[], startMs: number
     });
     return null;
   }
-
   run.setStage('evidence', { status: 'stopped', elapsed_s: durationS, started_at_ms: undefined, detail: '機械検査で停止' });
   const summary = formatBlockedSummary(`Pre-HG1 は機械検査で止まりました（${inferenceNote(run)}）`, blocked);
   const skeleton = record(run.evidence.walking_skeleton_evidence) ? run.evidence.walking_skeleton_evidence : {};
@@ -389,7 +381,6 @@ export async function runRepairStep(run: PreHg1Run, iteration: number, schema: J
   if (run.findingRepeatCounts[finding.id] > run.stallSteps) {
     return run.finishStep('STALLED_ON_FINDING', 'stall_steps', iteration - 1, finding.id);
   }
-
   run.ctx.phase(`Pre-HG1 · step ${iteration}/${run.maxIterations} · Repair ${finding.id}`);
   const startMs = Date.now();
   const live = { role: 'Planner', model: architect.name, node: 'ralplan', startMs, hg1: 'plan_incomplete', budget: run.budgetVerdict };
@@ -412,7 +403,6 @@ export async function runRepairStep(run: PreHg1Run, iteration: number, schema: J
     durationS: null,
     skeleton: 'DryRunPass',
   });
-
   const reply = await requestRepair(run, iteration, finding, schema, startMs);
   run.activeRole = null;
   const durationS = run.secondsSince(startMs);
@@ -431,7 +421,6 @@ export async function runRepairStep(run: PreHg1Run, iteration: number, schema: J
     if (timeouts >= 2) return run.finishStep('STEP_TIMEOUT_ESCALATION', 'step_timeout_escalation', iteration, finding.id);
     return iteration < run.maxIterations ? 'next' : run.finishStep('MAX_STEPS_REACHED', 'max_steps', iteration);
   }
-
   run.consecutiveTimeouts[finding.id] = 0;
   const patch = reply.payload;
   const prevHead = run.commitSha;
@@ -448,11 +437,14 @@ export async function runRepairStep(run: PreHg1Run, iteration: number, schema: J
     if (rejected) return rejected;
     run.repairedInRun = true;
   }
-
   // V-20: Re-run mechanical evidence OUTSIDE step_sec using per-Work cache (and optional fast mode during steps).
   run.chipContext = await readCommittedChipContext(run.ctx, run.opts.rawIntentPath);
   run.compiledGraph = await runCompileGraph(run.ctx);
   const evidence = await measureEvidence(run, run.opts.fastCheckSteps ? 'fast' : 'full', false);
+  const reasons = extractBlockedReasons(evidence.blocked_reasons);
+  if (reasons.some(isHardStop) || evidence.status === 'ESCALATED_INFEASIBLE')
+    return run.finish(evidence.status === 'ESCALATED_INFEASIBLE' ? 'ESCALATED_INFEASIBLE' : 'MECHANICAL_BLOCKED',
+      'repair_budget', { used: iteration, tail: { blocked_reasons: reasons } });
   const ready = evidence.status === 'EVIDENCE_READY';
   advanceFindings(run, iteration, record(patch.handoff) && patch.handoff.completed === true, ready);
   run.emitLive({
@@ -526,7 +518,6 @@ async function requestRepair(run: PreHg1Run, iteration: number, finding: Finding
     validateSemantic: payload => validateWithPrismCli(ctx, 'pre_hg1_repo_patch', payload, { root: '.' }),
   });
 }
-
 function recordRepairTimeout(
   run: PreHg1Run, iteration: number, finding: FindingItem,
   reply: Awaited<ReturnType<typeof runStructuredSubagent>>, elapsed_s: number,
@@ -602,10 +593,9 @@ async function guardStepCommit(run: PreHg1Run, iteration: number, finding: Findi
     });
   }
   // Step commit passed diff guard -> advance persisted owner baseline
-  writePersistedOwnerBase(resolveOwnerBaseStateFile(run.opts.cacheDir), run.commitSha);
+  writePersistedOwnerBase(resolveOwnerBaseStateFile(run.opts.cacheDir ?? run.opts.resumeDir), run.commitSha);
   return null;
 }
-
 const MODEL_PROBE_SCHEMA: JsonSchema = {
   type: 'object',
   additionalProperties: false,
@@ -621,7 +611,6 @@ export async function guardModelPolicy(run: PreHg1Run): Promise<WorkflowResult |
   run.emitLive({ role: 'Pre-HG1', model: 'model-policy', action: 'Model Policy Pre-Check', outcome: 'BLOCKED', summary, node: 'models', blocked });
   return run.finish('MODEL_POLICY_INVALID', 'model_policy_check', { tail: { blocked_reasons: blocked, summary_text: summary } });
 }
-
 const inferenceNote = (run: PreHg1Run) => (run.modelProbeCount > 0 ? `本推論 0 回・モデル確認 ${run.modelProbeCount} 回` : '推論 0 回');
 
 /** RB-02: Convert a pre-evidence or mid-run ModelQuotaError into a clean WorkflowResult preserving run.archive. */
