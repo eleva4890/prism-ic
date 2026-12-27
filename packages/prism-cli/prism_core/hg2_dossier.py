@@ -966,6 +966,28 @@ def build_chip_layer0_signoff(
     if archive_verification_error:
         hard_blockers.append(str(archive_verification_error))
 
+    # H-4: Enforce any HG2 closure items deferred from HG1 Critic review.
+    closure_items = hg1_manifest.get('hg2_closure_items') if isinstance(hg1_manifest, dict) else None
+    if isinstance(closure_items, list):
+        passed_checks_by_node: dict[str, set[str]] = {}
+        for wid, w_res in work_results.items():
+            chk_map = ((w_res.get('measurement') or {}).get('checks') or {}) if isinstance(w_res, dict) else {}
+            passed_checks_by_node[wid] = {k for k, v in chk_map.items() if str(v) == 'Pass'}
+        for iid, i_res in integ_results.items():
+            chk_map = ((i_res.get('measurement') or {}).get('checks') or {}) if isinstance(i_res, dict) else {}
+            passed_checks_by_node[iid] = {k for k, v in chk_map.items() if str(v) == 'Pass'}
+        for item in closure_items:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get('id') or 'HG2_ITEM')
+            c_node = str(item.get('node') or '')
+            c_chk = str(item.get('check') or '')
+            if c_chk not in passed_checks_by_node.get(c_node, set()):
+                hard_blockers.append(
+                    f'unclosed_hg2_closure_item:{cid}:{c_node}.{c_chk} '
+                    f'({str(item.get("summary") or "deferred from HG1")[:120]})'
+                )
+
     assumptions_eval = None
     if isinstance(assumptions, dict):
         assumptions_eval = assumptions_mod.evaluate_assumptions_against_measurements(

@@ -128,7 +128,7 @@ class ArchitectureTests(unittest.TestCase):
             'budget', 'canonical', 'chip_dag', 'compute_budget', 'connectivity', 'dag', 'decision', 'evidence_graph',
             'evidence_graph_hg1', 'evidence_graph_hg2', 'evidence_projection', 'evidence_types',
             'floorplan', 'gates',
-            'graph_compiler', 'hg1', 'hg2_dossier', 'knowledge', 'merkle', 'meso', 'plan', 'pre_hg1',
+            'graph_compiler', 'hg1', 'hg2_dossier', 'knowledge', 'merkle', 'meso', 'oracle_amendment', 'plan', 'pre_hg1',
             'pre_hg1_coverage', 'pre_hg1_diff', 'pre_hg1_feasibility', 'pre_hg1_interview', 'pre_hg1_ralplan',
             'repo_identity', 'review', 'schemas',
             'search', 'spice_guard', 'toolchain', 'work_contract',

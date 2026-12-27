@@ -97,10 +97,11 @@ class PreHg1V14ToV22Tests(unittest.TestCase):
             budget = parse_quantities((chip / 'governance/budget.yaml').read_bytes())
             self.assertEqual(len(validate_plan(plan_doc, nodes, budget)), 64)
 
+            # H-2: root Work MAY use negative_only, but MUST supply non-empty pre_hg1_negative_only_reason.
             bad_root_plan = json.loads(json.dumps(plan_doc))
             bad_root_plan['atomic_gates']['W_analog']['pre_hg1_control_mode'] = 'negative_only'
-            bad_root_plan['atomic_gates']['W_analog']['pre_hg1_negative_only_reason'] = 'Not allowed on root'
-            with self.assertRaisesRegex(ValueError, 'requires at least one bind edge'):
+            bad_root_plan['atomic_gates']['W_analog'].pop('pre_hg1_negative_only_reason', None)
+            with self.assertRaisesRegex(ValueError, 'requires pre_hg1_negative_only_reason'):
                 validate_plan(bad_root_plan, nodes, budget)
 
             # Set up fixtures: good+bad for W_analog/W_digital, ONLY bad/ (no good/!) for W_layout

@@ -397,6 +397,9 @@ async function runCritic(run: PreHg1Run, round: Round, blueprint: Fields, challe
     wrapUpMs: run.stepWrapUpMs,
     task:
       'Independently audit the planner_blueprint, deterministic evidence, governance files, and challenger_review. ' +
+      'HG1 is kickoff authorization (4 questions: unambiguous spec, oracle discriminates good/bad, realistic budget, bounded loss). ' +
+      'Use p0_loopholes ONLY for kickoff blockers (ambiguous spec, unguarded reward-hacking, impossible budget, or wasted exploration). ' +
+      'Record post-layout / statistical / full-corner items that must close before tapeout in hg2_closure_items (each bound to node + check) without blocking HG1 kickoff. ' +
       `Set "model" strictly to the exact literal string ${JSON.stringify(expectedModel)} ` +
       '(never copy challenger_review.model or prism-architect/prism-builder models) and echo the exact snapshot_sha256. ' +
       'Return REJECT if any P0 loophole, reward-hacking gap, or missing macro guard exists. ' +

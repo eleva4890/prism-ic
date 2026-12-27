@@ -9,6 +9,8 @@ SCHEMA = 'prism.development-plan/v1'
 PLAN_PATH = 'governance/plan.json'
 VALID_CHECK_STAGES = ('formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim', 'connectivity', 'shuttle_precheck')
 TOP_REQUIRED_STAGES = ('drc', 'lvs', 'pex_post_sim')
+VALID_CHECK_TIERS = ('T0', 'T1', 'T2')
+VALID_CALIBRATION_EVIDENCE = ('full_good', 't1_worst_corner', 'small_reference', 'predicate_unit', 'negative_only')
 
 
 def _validate_check_stages(raw, required_checks, label):
@@ -60,6 +62,8 @@ def _validate_compute_and_abort(plan):
     allowed_cb = {'hard_cap_usd_cents', 'max_tokens', 'max_cpu_minutes', 'reserve_pct', 'warn_pct', 'stop_pct'}
     if isinstance(cb, dict) and 'billing_mode' in cb:
         allowed_cb.add('billing_mode')
+    if isinstance(cb, dict) and 'pre_hg1_max_cpu_minutes' in cb:
+        allowed_cb.add('pre_hg1_max_cpu_minutes')
     fields(cb, allowed_cb, 'compute_budget')
     billing_mode = cb.get('billing_mode', 'metered')
     if billing_mode not in ('metered', 'subscription', 'included'):
@@ -67,7 +71,9 @@ def _validate_compute_and_abort(plan):
     min_usd = 0 if billing_mode in ('subscription', 'included') else 1
     _int_range(cb['hard_cap_usd_cents'], 'compute_budget.hard_cap_usd_cents', min_usd, 100_000_000)
     _int_range(cb['max_tokens'], 'compute_budget.max_tokens', 1000, 10_000_000_000)
-    _int_range(cb['max_cpu_minutes'], 'compute_budget.max_cpu_minutes', 1, 1_000_000)
+    max_cpu = _int_range(cb['max_cpu_minutes'], 'compute_budget.max_cpu_minutes', 1, 1_000_000)
+    if 'pre_hg1_max_cpu_minutes' in cb:
+        _int_range(cb['pre_hg1_max_cpu_minutes'], 'compute_budget.pre_hg1_max_cpu_minutes', 1, max_cpu)
     _int_range(cb['reserve_pct'], 'compute_budget.reserve_pct', 5, 40)
     warn = _int_range(cb['warn_pct'], 'compute_budget.warn_pct', 10, 99)
     stop = _int_range(cb['stop_pct'], 'compute_budget.stop_pct', 50, 100)
@@ -114,6 +120,9 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
                 raise ValueError('ralplan.wrap_up_sec must be less than ralplan.step_sec')
     if isinstance(plan, dict) and 'integration_gate' in plan:
         allowed_top.add('integration_gate')
+    if isinstance(plan, dict) and 'max_oracle_amendments' in plan:
+        allowed_top.add('max_oracle_amendments')
+        _int_range(plan['max_oracle_amendments'], 'max_oracle_amendments', 0, 5)
     if isinstance(plan, dict) and 'measurement_tolerances' in plan:
         allowed_top.add('measurement_tolerances')
         mt = plan['measurement_tolerances']
@@ -167,16 +176,16 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
             allowed_gate_keys.add('reads_allocations_of')
         if 'check_stages' in gate:
             allowed_gate_keys.add('check_stages')
+        if 'check_tiers' in gate:
+            allowed_gate_keys.add('check_tiers')
+        if 'pre_hg1_calibration_evidence' in gate:
+            allowed_gate_keys.add('pre_hg1_calibration_evidence')
         fields(gate, allowed_gate_keys, f'atomic_gates.{work_id}')
         ctrl_mode = gate.get('pre_hg1_control_mode', 'full')
         if ctrl_mode not in ('full', 'negative_only'):
             raise ValueError(f'atomic_gates.{work_id}.pre_hg1_control_mode must be full or negative_only')
         if ctrl_mode == 'negative_only':
-            upstream_works = {src for src, _port in node.binds if src in work_id_set}
-            if not upstream_works:
-                raise ValueError(
-                    f'atomic_gates.{work_id}: negative_only requires at least one bind edge from an upstream Work'
-                )
+            # H-2: Root/upstream-less Works (e.g. oscillators) are also permitted negative_only with explicit reason.
             if 'pre_hg1_negative_only_reason' not in gate:
                 raise ValueError(
                     f'atomic_gates.{work_id}: negative_only requires pre_hg1_negative_only_reason'
@@ -184,6 +193,19 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
             text(gate['pre_hg1_negative_only_reason'], f'atomic_gates.{work_id}.pre_hg1_negative_only_reason')
         elif 'pre_hg1_negative_only_reason' in gate:
             text(gate['pre_hg1_negative_only_reason'], f'atomic_gates.{work_id}.pre_hg1_negative_only_reason')
+        if 'pre_hg1_calibration_evidence' in gate:
+            if gate['pre_hg1_calibration_evidence'] not in VALID_CALIBRATION_EVIDENCE:
+                raise ValueError(
+                    f'atomic_gates.{work_id}.pre_hg1_calibration_evidence must be one of {VALID_CALIBRATION_EVIDENCE}'
+                )
+        if 'check_tiers' in gate:
+            ct = gate['check_tiers']
+            if not isinstance(ct, dict):
+                raise ValueError(f'atomic_gates.{work_id}.check_tiers must be an object')
+            for tk, tv in ct.items():
+                text(tk, f'atomic_gates.{work_id}.check_tiers')
+                if tv not in VALID_CHECK_TIERS:
+                    raise ValueError(f'atomic_gates.{work_id}.check_tiers.{tk} must be one of {VALID_CHECK_TIERS}')
         if 'fast_check_supported' in gate and type(gate['fast_check_supported']) is not bool:
             raise ValueError(f'atomic_gates.{work_id}.fast_check_supported must be bool')
         if 'require_area_estimate' in gate and type(gate['require_area_estimate']) is not bool:

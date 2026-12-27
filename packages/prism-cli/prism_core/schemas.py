@@ -428,6 +428,13 @@ def export_json_schema(
             bld_v = _resolve_vendor(str(models.get('prism-builder') or ''))
             if rev_alias and rev_v and rev_v not in (arch_v, bld_v):
                 cr_model_field = _pinned_model_schema(rev_alias, 'reviewer')
+        hg2_item = _obj({
+            'id': _str(1, 48),
+            'node': _str(1, 64),
+            'check': _str(1, 64),
+            'summary': _str(1, 240),
+            'rationale': _str(1, 240),
+        })
         root = _obj(
             {
                 'model': cr_model_field,
@@ -436,9 +443,14 @@ def export_json_schema(
                 'requires_repo_edit': {'type': 'boolean'},
                 'p0_loopholes': _arr(finding, 0, 24),
                 'p1_findings': _arr(finding, 0, 24),
+                'hg2_closure_items': _arr(hg2_item, 0, 32),
                 'macro_guards_verified': {'type': 'boolean'},
                 'rationale': _str(1, 300),
             },
+            required=[
+                'model', 'snapshot_sha256', 'verdict', 'requires_repo_edit',
+                'p0_loopholes', 'p1_findings', 'macro_guards_verified', 'rationale',
+            ],
             title='PRISM Stage-2 Cross-Vendor CriticReview',
         )
 

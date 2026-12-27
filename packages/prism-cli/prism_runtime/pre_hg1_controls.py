@@ -23,7 +23,7 @@ from prism_core.work_contract import (
     validate_oracle_path,
 )
 
-from .documents import parse_json
+from .documents import parse_json, parse_quantities
 from .oracle_runner import (
     FIXTURES_PREFIX,
     GOVERNANCE_PREFIX,
@@ -150,6 +150,17 @@ def _map_fixture_overlay(
     return overlay
 
 
+_PROSE_ONLY_KEYS = frozenset({'description', 'note', 'notes', 'comment', 'comments', 'rationale', 'summary', 'title'})
+
+
+def _strip_prose_keys(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_prose_keys(v) for k, v in obj.items() if k not in _PROSE_ONLY_KEYS}
+    if isinstance(obj, list):
+        return [_strip_prose_keys(v) for v in obj]
+    return obj
+
+
 def _compute_work_control_cache_key(
     wid: str,
     files: Files,
@@ -158,10 +169,15 @@ def _compute_work_control_cache_key(
     *,
     check_mode: str,
 ) -> str:
-    """Content hash for per-Work Pre-HG1 control/probe caching (V-20)."""
+    """Semantic content hash for per-Work Pre-HG1 control/probe caching (V-20 / H-5).
+
+    Excludes prose/comments in `governance/budget.yaml`, `governance/plan.json`, and
+    `governance/contract.json` so editing descriptions never invalidates Work caches,
+    and scopes budget allocations strictly to `wid` (plus `reads_allocations_of`).
+    """
     up_works = list((compiled_graph['works'][wid].get('bind_upstream_works') or []))
+    gate_cfg = plan['atomic_gates'][wid]
     prefixes = [
-        GOVERNANCE_PREFIX,
         f'{FIXTURES_PREFIX}{wid}/',
         f'workspace/cells/{wid}/',
     ] + [f'{FIXTURES_PREFIX}{up}/' for up in up_works]
@@ -172,13 +188,46 @@ def _compute_work_control_cache_key(
     for k, v in sorted(files.items()):
         if any(k.startswith(pref) for pref in prefixes):
             relevant[k] = sha256(v).hexdigest()
+
+    # Semantic governance slice (prose/comments excluded; other Works' allocations excluded)
+    sem_gov: dict[str, Any] = {}
+    if 'governance/toolchain.json' in files:
+        relevant['governance/toolchain.json'] = sha256(files['governance/toolchain.json']).hexdigest()
+    if 'governance/contract.json' in files:
+        try:
+            c_doc = parse_json(files['governance/contract.json'])
+            sem_gov['contract'] = {'pdk': c_doc.get('pdk'), 'must': _strip_prose_keys(c_doc.get('must'))}
+        except ValueError:
+            relevant['governance/contract.json'] = sha256(files['governance/contract.json']).hexdigest()
+    if 'governance/budget.yaml' in files:
+        try:
+            b_doc = parse_quantities(files['governance/budget.yaml'])
+            allocs = b_doc.get('allocations') if isinstance(b_doc.get('allocations'), dict) else {}
+            watched_works = [wid, *(str(r) for r in (gate_cfg.get('reads_allocations_of') or []))]
+            sem_gov['budget'] = {
+                'total': b_doc.get('total'),
+                'allocations': {w: allocs.get(w) for w in sorted(set(watched_works)) if w in allocs},
+            }
+        except ValueError:
+            relevant['governance/budget.yaml'] = sha256(files['governance/budget.yaml']).hexdigest()
+
     return digest({
-        'schema': 'prism.pre-hg1-work-cache-key/v1',
+        'schema': 'prism.pre-hg1-work-cache-key/v2',
         'work': wid,
         'check_mode': check_mode,
-        'gate': plan['atomic_gates'][wid],
+        'gate': _strip_prose_keys(gate_cfg),
+        'governance_semantic': sem_gov,
         'files': relevant,
     })
+
+
+def select_spot_check_work(work_ids: list[str], *, seed: str) -> str:
+    """Deterministically select 1 Work for H-5 pre-Critic spot re-verification."""
+    if not work_ids:
+        return ''
+    ordered = sorted(work_ids)
+    idx = int(sha256(seed.encode('utf-8')).hexdigest()[:8], 16) % len(ordered)
+    return ordered[idx]
 
 
 def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str) -> dict[str, Any] | None:
@@ -268,14 +317,13 @@ def _load_fixtures(run: _Controls, wid: str, *, cache_dir: Path | None, use_cach
     """Resolve the fixtures of one Work, or its cached result. Incomplete fixtures fail the Work here."""
     gate = run.plan['atomic_gates'][wid]
     neg_reason = str(gate.get('pre_hg1_negative_only_reason') or '').strip()
-    upstream = run.upstream(wid)
     is_neg_only = str(gate.get('pre_hg1_control_mode') or 'full') == 'negative_only'
-    if is_neg_only and (not upstream or not neg_reason):
+    if is_neg_only and not neg_reason:
         run.fail(wid, {
             'mode': 'negative_only',
             'good': 'Error',
             'bad': 'Error',
-            'detail': f'{wid}: negative_only requires upstream bind edge and non-empty pre_hg1_negative_only_reason',
+            'detail': f'{wid}: negative_only requires non-empty pre_hg1_negative_only_reason',
         })
         return
 

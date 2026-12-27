@@ -18,6 +18,33 @@ def _cell_safe(text: object) -> str:
     return str(text).replace('|', r'\|').replace('\n', ' ')
 
 
+def render_kickoff_authorization_card(
+    *,
+    frozen_summary: str,
+    exploration_cpu_minutes: int,
+    ai_spend_label: str,
+    unverified_items: list[str],
+    abort_conditions: list[str],
+    pre_hg1_spent_cpu_minutes: int,
+    pre_hg1_cap_cpu_minutes: int,
+) -> str:
+    """Render the H-6 single-screen HG1 Kickoff Authorization Card (5 owner questions, zero raw SHA-256)."""
+    unv_lines = [f'  - {_cell_safe(item)}' for item in unverified_items] or ['  - なし（全項目確認済み）']
+    abt_lines = [f'  - {_cell_safe(item)}' for item in abort_conditions] or ['  - 既定の abort_policy に従う']
+    return '\n'.join([
+        '## [HG1] 着工の許可証（Kickoff Authorization Card）',
+        '',
+        f'1. **凍結する仕様・検査・予算**: {_cell_safe(frozen_summary)}',
+        f'2. **許可する探索計算量と利用上限**: 探索 CPU 上限 `{exploration_cpu_minutes} min` ／ {ai_spend_label}',
+        '3. **まだ確かめていないことと確認時期**:',
+        *unv_lines,
+        '4. **途中で止める条件（早期停止）**:',
+        *abt_lines,
+        f'5. **HG1 までに使った計算量**: `{pre_hg1_spent_cpu_minutes} / {pre_hg1_cap_cpu_minutes} CPU min`（探索枠は未消費）',
+        '',
+    ])
+
+
 def hg1_review_md(
     *,
     project: str,

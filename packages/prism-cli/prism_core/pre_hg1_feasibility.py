@@ -406,6 +406,10 @@ def validate_iteration_evidence(it: dict[str, Any], idx: int, snap: str, policy:
         'check_mode',
         'consensus_eligible',
         'cache_hits',
+        'layout_unverified_notices',
+        'integration_controls_present',
+        'integration_controls_passed',
+        'integration_controls_notice',
     ):
         if isinstance(ws, dict) and opt_ws in ws:
             ws_allowed.add(opt_ws)
