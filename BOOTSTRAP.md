@@ -16,8 +16,8 @@ git --no-replace-objects show "$RUNBOOK_SHA:BOOTSTRAP.md"
 - `PRISM_ENGINE_TOKEN` is for GitHub Actions only—never prompt, display, or store it locally.
 - Tokenized URLs, `curl | sh`, reading credential files, and exfiltrating transcripts are forbidden.
 ```bash
-export PRISM_ENGINE_SHA=1e42f8935832cc55dd2ff63b291210be294dd56c
-export PRISM_CI_SHA=9f016d1653295bc8b81c2f885c4cdf55e9b83f2b
+export PRISM_ENGINE_SHA=513bc7414b549adc89b88098f91cf78c0108af4f
+export PRISM_CI_SHA=8f46430e2ff93aeabd608f2d88c4691c641139fe
 ```
 
 ## 1 Check Environment
