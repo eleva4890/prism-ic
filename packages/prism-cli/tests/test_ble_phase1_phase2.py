@@ -252,10 +252,10 @@ class Phase2B2PreHg1DiffTests(unittest.TestCase):
             {'governance/plan.json': json.dumps(p2).encode()},
         )
         self.assertTrue(diff['requires_review'])
-        self.assertGreaterEqual(diff['needs_review_count'], 1)
-        self.assertTrue(any('timeouts.oracle_sec' in item['target'] for item in diff['needs_review']))
+        self.assertTrue(diff['relaxation_detected'])
+        self.assertTrue(any('timeouts.oracle_sec' in item['target'] for item in diff['relaxations']))
         # Stable content-hash ID exists on every item
-        self.assertEqual(len(diff['needs_review'][0]['id']), 16)
+        self.assertEqual(len(diff['relaxations'][0]['id']), 16)
 
         # Truncation count reported when >64 relaxations
         many_base = {'verify/run_work.py': '\n'.join(f'LIM_{i}_MAX = 10' for i in range(70)).encode()}

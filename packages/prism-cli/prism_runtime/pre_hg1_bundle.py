@@ -360,6 +360,9 @@ def compile_hg1_pdr_bundle(
 
     last_iter = ralplan['iterations'][-1]
     spec_cov = ssot.get('spec_coverage') or {}
+    # RB1-02 / RC1-10 / H-4: Carry critic_review.hg2_closure_items into hg1_manifest.json
+    raw_closure_items = last_iter.get('critic_review', {}).get('hg2_closure_items')
+    hg2_closure_items = list(raw_closure_items) if isinstance(raw_closure_items, list) and raw_closure_items else []
     manifest = {
         'schema': HG1_MANIFEST_SCHEMA,
         'project': intent_spec['project'],
@@ -398,13 +401,43 @@ def compile_hg1_pdr_bundle(
         'ralplan_iterations': len(ralplan['iterations']),
         'interview_skipped': bool(ssot.get('interview_skipped')),
         'interview_scored_by': ssot.get('interview_scored_by') or {'role': 'unspecified', 'agent': 'unspecified', 'independent': False},
+        **({'hg2_closure_items': hg2_closure_items} if hg2_closure_items else {}),
         'approval_authority': 'external_hg1_hardware_or_trustful_ledger',
         'can_promote': False,
         'can_approve_from_file': False,
     }
     canonical(manifest)
 
-    review_md = hg1_pdr_review_md(ssot, manifest_link='./hg1_manifest.json')
+    from .hg1_review_sheet import _budget_units, render_kickoff_authorization_card
+    cb_plan = (plan or {}).get('compute_budget') if isinstance(plan, dict) else {}
+    ap_plan = (plan or {}).get('abort_policy') if isinstance(plan, dict) else {}
+    exp_cpu = int(cb_plan.get('max_cpu_minutes', 60)) if isinstance(cb_plan, dict) else 60
+    pre_cap = int(cb_plan.get('pre_hg1_max_cpu_minutes', max(15, exp_cpu // 10))) if isinstance(cb_plan, dict) else 15
+    hard_cap_cents = int(cb_plan.get('hard_cap_usd_cents', 0)) if isinstance(cb_plan, dict) else 0
+    unv_items = [
+        f'{c.get("id")}: {c.get("node")}.{c.get("check")} ({c.get("summary")})'
+        for c in hg2_closure_items
+        if isinstance(c, dict)
+    ]
+    abort_conds = (
+        [
+            f'停滞上限: {ap_plan.get("stagnation_limit")} 回',
+            f'物理到達不能閾値: {ap_plan.get("physical_impossibility_pct")}%',
+            f'Oracle 連続失敗上限: {ap_plan.get("max_oracle_failures")} 回',
+        ]
+        if isinstance(ap_plan, dict) and ap_plan
+        else []
+    )
+    kickoff_card_md = render_kickoff_authorization_card(
+        frozen_summary=f'{intent_spec["project"]} (Epoch {intent_spec["epoch"]}, {intent_spec["process_pdk"]})',
+        exploration_cpu_minutes=exp_cpu,
+        ai_spend_label=_budget_units(hard_cap_cents),
+        unverified_items=unv_items,
+        abort_conditions=abort_conds,
+        pre_hg1_spent_cpu_minutes=0,
+        pre_hg1_cap_cpu_minutes=pre_cap,
+    )
+    review_md = kickoff_card_md.rstrip() + '\n\n---\n\n' + hg1_pdr_review_md(ssot, manifest_link='./hg1_manifest.json')
     review_html = compile_review_html(
         f'[HG1] Architecture & Spec Freeze Review · {intent_spec["project"]}',
         review_md,

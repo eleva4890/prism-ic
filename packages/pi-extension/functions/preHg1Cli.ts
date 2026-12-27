@@ -10,8 +10,20 @@ export type Context = Readonly<WorkflowFunctionContext>;
 
 export const MAX_READ_BYTES = 262_144;
 export const REQUIRED_HEAD_JSON_FILES = ['prism.json', 'governance/contract.json', 'governance/plan.json'] as const;
+export const OPTIONAL_HEAD_JSON_FILES = ['governance/toolchain.json'] as const;
 export const REQUIRED_HEAD_TEXT_FILES = ['governance/dag.yaml', 'governance/budget.yaml'] as const;
 export const OPTIONAL_HEAD_TEXT_FILES = ['governance/floorplan.yaml'] as const;
+
+export function validateSafeExternalPath(raw: unknown, label: string): string | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > 512 || /[\x00-\x1f\x7f]/.test(raw)) {
+    throw new Error(`${label} must be a clean path without control characters`);
+  }
+  if (raw.split(/[\\/]+/).includes('..')) {
+    throw new Error(`${label} must not contain parent-directory traversal (..)`);
+  }
+  return raw.trim();
+}
 
 export function resolvePlanTimeouts(chipContext: Record<string, JsonValue>): { oracleSec: number; evidenceMs: number } {
   const gov = record(chipContext.governance) ? chipContext.governance : null;
@@ -110,6 +122,13 @@ export async function readCommittedChipContext(ctx: Context, intentPath: string 
       throw new Error(`Committed JSON file in HEAD must be an object: ${rel}`);
     }
     gov[rel] = parsed;
+  }
+  for (const rel of OPTIONAL_HEAD_JSON_FILES) {
+    const raw = await readHeadFile(ctx, rel, false);
+    if (raw !== null) {
+      const parsed: unknown = JSON.parse(raw);
+      if (record(parsed)) gov[rel] = parsed;
+    }
   }
   for (const rel of REQUIRED_HEAD_TEXT_FILES) {
     const raw = await readHeadFile(ctx, rel, true);

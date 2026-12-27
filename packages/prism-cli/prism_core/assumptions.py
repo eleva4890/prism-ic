@@ -97,9 +97,15 @@ def evaluate_assumptions_against_measurements(
     *,
     work_results: dict[str, Any],
     integration_results: dict[str, Any],
+    valid_works: set[str] | frozenset[str] | None = None,
+    valid_nodes: set[str] | frozenset[str] | None = None,
+    epoch: int | None = None,
 ) -> dict[str, Any]:
-    """Compare registered physical assumptions against measured metrics and flag violated Works as Stale."""
-    validated = validate_assumptions(doc)
+    """Compare registered physical assumptions against measured metrics and flag violated Works as Stale.
+
+    RB1-03: Unverified (unmeasured or non-integer) assumptions are fail-closed (`ok=False`).
+    """
+    validated = validate_assumptions(doc, valid_works=valid_works, valid_nodes=valid_nodes, epoch=epoch)
     stale_works: set[str] = set()
     violations: list[dict[str, Any]] = []
     verified: list[dict[str, Any]] = []
@@ -138,7 +144,7 @@ def evaluate_assumptions_against_measurements(
 
     out: dict[str, Any] = {
         'schema': ASSUMPTIONS_REPORT_SCHEMA,
-        'ok': len(violations) == 0,
+        'ok': len(violations) == 0 and len(unverified) == 0,
         'stale_works': sorted(stale_works),
         'verified_count': len(verified),
         'unverified_count': len(unverified),

@@ -366,38 +366,64 @@ test('E-1 (K-38): worker timeout propagates step_sec + 60s and throws TimeoutErr
   );
 });
 
-test('E-3 (K-28, K-37): checkpoint resume skips initial ralplan-evidence on identical verify/ and invalidates on 1-byte verify/ drift', async () => {
+test('E-3 (K-28, K-37) + RA1-07/08/RC1-13/14: checkpoint resume requires non-empty engine_sha, integrity, valid sections, and safe paths', async () => {
   const { loadValidCheckpoint, saveCheckpoint } = await import('../functions/preHg1Resume.ts');
   const resumeDir = join(root, 'resume-e3');
-  const binding = {
-    commit_sha: HEAD,
-    engine_sha: '',
-    verify_tree_sha: '1'.repeat(40),
-    intent_sha256: 'd'.repeat(64),
-    min_reserve_permille: null,
-    toolchain_sha256: createHash('sha256').update('null').digest('hex'),
-  };
-  saveCheckpoint(resumeDir, binding, {
-    evidence: { schema: 'prism.ralplan-evidence/v1', status: 'EVIDENCE_READY', snapshot_sha256: SNAP, min_reserve_permille: 180 },
-  });
-  assert.ok(loadValidCheckpoint(resumeDir, binding)?.evidence);
-  assert.equal(loadValidCheckpoint(resumeDir, { ...binding, verify_tree_sha: '2'.repeat(40) }), null, 'verify/ drift must invalidate resume');
+  const prevEngineSha = process.env.PRISM_ENGINE_SHA;
+  process.env.PRISM_ENGINE_SHA = 'e'.repeat(40);
+  try {
+    const binding = {
+      commit_sha: HEAD,
+      engine_sha: 'e'.repeat(40),
+      verify_tree_sha: '1'.repeat(40),
+      intent_sha256: 'd'.repeat(64),
+      min_reserve_permille: null,
+      toolchain_sha256: createHash('sha256').update('null').digest('hex'),
+    };
+    // RA1-08: empty engine_sha MUST be refused
+    assert.equal(loadValidCheckpoint(resumeDir, { ...binding, engine_sha: '' }), null, 'empty engine_sha must refuse resume');
 
-  // Host with matching HEAD:verify -> skips initial ralplan-evidence (0 evidence calls!)
-  const h1 = host();
-  const origShell = h1.ctx.shell;
-  h1.ctx.shell = async (cmd, opts) => cmd.includes('HEAD:verify') ? { exitCode: 0, stdout: `${'1'.repeat(40)}\n`, stderr: '' } : origShell(cmd, opts);
-  const res1 = await h1.run({ resume_dir: resumeDir });
-  assert.equal(res1.report.status, 'READY_FOR_HG1_DOSSIER');
-  assert.equal(evidenceCalls(h1.log).length, 0, 'resumed run must skip initial ralplan-evidence');
+    saveCheckpoint(resumeDir, binding, {
+      evidence: { schema: 'prism.ralplan-evidence/v1', status: 'EVIDENCE_READY', snapshot_sha256: SNAP, min_reserve_permille: 180 },
+    });
+    assert.ok(loadValidCheckpoint(resumeDir, binding)?.evidence);
+    assert.equal(loadValidCheckpoint(resumeDir, { ...binding, verify_tree_sha: '2'.repeat(40) }), null, 'verify/ drift must invalidate resume');
 
-  // Host with drifted HEAD:verify -> refuses checkpoint and runs ralplan-evidence
-  const h2 = host();
-  const origShell2 = h2.ctx.shell;
-  h2.ctx.shell = async (cmd, opts) => cmd.includes('HEAD:verify') ? { exitCode: 0, stdout: `${'9'.repeat(40)}\n`, stderr: '' } : origShell2(cmd, opts);
-  const res2 = await h2.run({ resume_dir: resumeDir });
-  assert.equal(res2.report.status, 'READY_FOR_HG1_DOSSIER');
-  assert.equal(evidenceCalls(h2.log).length, 1, 'drifted verify/ must re-run ralplan-evidence');
+    // Host with matching HEAD:verify -> skips initial ralplan-evidence (0 evidence calls!)
+    const h1 = host();
+    const origShell = h1.ctx.shell;
+    h1.ctx.shell = async (cmd, opts) => cmd.includes('HEAD:verify') ? { exitCode: 0, stdout: `${'1'.repeat(40)}\n`, stderr: '' } : origShell(cmd, opts);
+    const res1 = await h1.run({ resume_dir: resumeDir });
+    assert.equal(res1.report.status, 'READY_FOR_HG1_DOSSIER');
+    assert.equal(evidenceCalls(h1.log).length, 0, 'resumed run must skip initial ralplan-evidence');
+
+    // Host with drifted HEAD:verify -> refuses checkpoint and runs ralplan-evidence
+    const h2 = host();
+    const origShell2 = h2.ctx.shell;
+    h2.ctx.shell = async (cmd, opts) => cmd.includes('HEAD:verify') ? { exitCode: 0, stdout: `${'9'.repeat(40)}\n`, stderr: '' } : origShell2(cmd, opts);
+    const res2 = await h2.run({ resume_dir: resumeDir });
+    assert.equal(res2.report.status, 'READY_FOR_HG1_DOSSIER');
+    assert.equal(evidenceCalls(h2.log).length, 1, 'drifted verify/ must re-run ralplan-evidence');
+
+    // RA1-07: Tampered checkpoint JSON without recomputing integrity_sha256 MUST be rejected
+    const cpPath = join(resumeDir, 'checkpoint.json');
+    const tampered = JSON.parse(readFileSync(cpPath, 'utf8'));
+    tampered.evidence.status = 'FORGED';
+    writeFileSync(cpPath, JSON.stringify(tampered), 'utf8');
+    assert.equal(loadValidCheckpoint(resumeDir, binding), null, 'tampered checkpoint must fail integrity check');
+
+    // RC1-13: Unknown section ID in completed_sections MUST be rejected
+    saveCheckpoint(resumeDir, binding, { completed_sections: ['section_99_bogus'] });
+    assert.equal(loadValidCheckpoint(resumeDir, binding), null, 'unknown section ID must be rejected');
+
+    // RC1-14: Path traversal in resume_dir / cache_dir / approved_relaxations_path MUST throw
+    await assert.rejects(() => host().run({ resume_dir: '../escape' }), /parent-directory traversal/);
+    await assert.rejects(() => host().run({ cache_dir: '../escape' }), /parent-directory traversal/);
+    await assert.rejects(() => host().run({ approved_relaxations_path: '../escape.json' }), /parent-directory traversal/);
+  } finally {
+    if (prevEngineSha === undefined) delete process.env.PRISM_ENGINE_SHA;
+    else process.env.PRISM_ENGINE_SHA = prevEngineSha;
+  }
 });
 
 test('E-2 (K-17, K-37): sectional planner saves completed section on timeout and finishes remaining sections on next iteration', async () => {

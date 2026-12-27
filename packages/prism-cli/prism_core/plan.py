@@ -235,6 +235,13 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
         req_checks = _unique_strings(gate['required_checks'], f'atomic_gates.{work_id}.required_checks')
         if 'check_stages' in gate:
             _validate_check_stages(gate['check_stages'], req_checks, f'atomic_gates.{work_id}.check_stages')
+        if 'check_tiers' in gate:
+            # RB1-09: check_tiers keys must be declared in required_checks
+            unknown_tier_keys = sorted(set(gate['check_tiers'].keys()) - req_checks)
+            if unknown_tier_keys:
+                raise ValueError(
+                    f'atomic_gates.{work_id}.check_tiers references undeclared check(s): {unknown_tier_keys}'
+                )
         axes = _unique_strings(gate['budget_axes'], f'atomic_gates.{work_id}.budget_axes')
         if isinstance(allocations, dict) and work_id in allocations:
             allowed_axes = set(allocations[work_id].keys())

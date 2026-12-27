@@ -311,7 +311,14 @@ async function runChallenger(run: PreHg1Run, round: Round, blueprint: Fields): P
   return { payload: reply.payload, timing };
 }
 
-function recordRound(run: PreHg1Run, round: Round, blueprint: Fields, challenger_review: Fields, critic_review: Fields) {
+function recordRound(
+  run: PreHg1Run,
+  round: Round,
+  blueprint: Fields,
+  challenger_review: Fields,
+  critic_review: Fields,
+  oracle_audit_review?: Fields,
+) {
   round.completed.push({
     iteration: round.completed.length + 1,
     snapshot_sha256: run.snapshotSha,
@@ -320,6 +327,7 @@ function recordRound(run: PreHg1Run, round: Round, blueprint: Fields, challenger
     walking_skeleton_evidence: run.evidence.walking_skeleton_evidence ?? {},
     challenger_review,
     critic_review,
+    ...(oracle_audit_review ? { oracle_audit_review } : {}),
   });
 }
 
@@ -361,6 +369,9 @@ function reviseAfterChallenge(run: PreHg1Run, round: Round, blueprint: Fields, {
   });
   round.feedback = { stage: 'challenger', iteration, report: challenge };
   if (iteration < run.maxIterations && (!repoEdit || run.opts.autoRepairSteps)) {
+    // RC1-11: Reset sectional planner progress so the next revision round regenerates sections with feedback
+    run.completedSections = [];
+    run.partialBlueprint = {};
     if (repoEdit) {
       const reported = Array.isArray(challenge.concerns) ? challenge.concerns.map(String) : [];
       run.findingQueue.push({
@@ -534,6 +545,9 @@ function reviseAfterRejection(run: PreHg1Run, round: Round, blueprint: Fields, {
     preHg1: roundSummary(run, iteration, critic.requires_repo_edit === true ? 'COMMIT_REVISION_REQUIRED' : 'CRITIC_REJECTED', blueprint),
   });
   round.feedback = { stage: 'critic', iteration, report: critic };
+  // RC1-11: Reset sectional planner progress on Critic rejection before starting next revision
+  run.completedSections = [];
+  run.partialBlueprint = {};
   const last = iteration >= run.maxIterations;
   if (critic.verdict === 'REJECT' && critic.requires_repo_edit === true) {
     if (!run.opts.autoRepairSteps || last) {
@@ -571,7 +585,18 @@ async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
 
   const stopped = await recheckBeforeConsensus(run, round.iteration);
   if (stopped) return stopped;
+  // RC1-09 (A-2): Optional cross-vendor Oracle Audit bound to committed verify/ tree SHA-256
+  let oracleAudit: Fields | undefined;
+  if (run.opts.auditOracles) {
+    const ws = record(run.evidence.walking_skeleton_evidence) ? run.evidence.walking_skeleton_evidence : null;
+    const oSha = ws && typeof ws.oracle_tree_sha256 === 'string' ? ws.oracle_tree_sha256 : '';
+    if (oSha) oracleAudit = await runOracleAudit(run, round.iteration, oSha, {});
+  }
   const audited = await runCritic(run, round, blueprint, challenged.payload);
+  if (oracleAudit && round.completed.length > 0) {
+    const lastRec = round.completed[round.completed.length - 1];
+    if (record(lastRec)) lastRec.oracle_audit_review = oracleAudit;
+  }
   return audited.payload.verdict === 'APPROVE' && audited.payload.macro_guards_verified === true
     ? settleConsensus(run, round, blueprint, audited)
     : reviseAfterRejection(run, round, blueprint, audited);

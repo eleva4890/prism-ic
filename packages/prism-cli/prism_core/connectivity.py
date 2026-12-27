@@ -111,13 +111,21 @@ def validate_connectivity(
             if ep_w != width:
                 _block('BUS_WIDTH_MISMATCH', net_name, f'receiver {node}.{pin} width={ep_w} != net width={width}')
 
+        driver_eps = {(n, p) for n, p, _ in drivers}
+        for r_node, r_pin, _ in receivers:
+            if (r_node, r_pin) in driver_eps:
+                _block('SELF_LOOP_NET', net_name, f'net {net_name!r} drives and receives on the same endpoint {r_node}.{r_pin}')
+
         if not drivers:
             _block('UNDRIVEN_NET', net_name, f'net {net_name!r} has 0 drivers')
         elif len(drivers) > 1 and driver_kind == 'single':
             drv_list = ', '.join(f'{n}.{p}' for n, p, _ in drivers)
             _block('MULTI_DRIVER_NET', net_name, f'net {net_name!r} has {len(drivers)} drivers ({drv_list}) with driver_kind=single')
 
-        unconnected_ok = bool(net.get('unconnected_ok', False))
+        raw_unconnected = net.get('unconnected_ok', False)
+        if type(raw_unconnected) is not bool:
+            raise ValueError(f'connectivity.nets[{net_name}].unconnected_ok must be a boolean')
+        unconnected_ok = raw_unconnected
         rationale = str(net.get('rationale') or '').strip()
         if not receivers and not (unconnected_ok and rationale):
             _block('NO_RECEIVER', net_name, f'net {net_name!r} has 0 receivers (declare receivers or unconnected_ok: true with rationale)')

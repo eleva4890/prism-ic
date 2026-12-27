@@ -70,13 +70,28 @@ export function bindingsEqual(a: ResumeBinding, b: ResumeBinding): boolean {
   );
 }
 
+const VALID_SECTION_IDS = new Set<string>(PLANNER_SECTIONS.map(s => s.id));
+
+function computeCheckpointIntegrity(body: Record<string, JsonValue>): string {
+  return createHash('sha256').update('prism-pre-hg1-checkpoint-v1:').update(canonical(body)).digest('hex');
+}
+
 export function loadValidCheckpoint(resumeDir: string | null, expected: ResumeBinding): PreHg1Checkpoint | null {
-  if (!resumeDir || !expected.commit_sha || !expected.verify_tree_sha) return null;
+  // RA1-08: Require non-empty commit_sha, engine_sha, and verify_tree_sha for safe resume
+  if (!resumeDir || !expected.commit_sha || !expected.engine_sha || !expected.verify_tree_sha) return null;
   const file = join(resumeDir, 'checkpoint.json');
   if (!existsSync(file)) return null;
   try {
     const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
     if (!record(parsed) || parsed.schema !== PRE_HG1_CHECKPOINT_SCHEMA || !record(parsed.binding)) return null;
+    // RA1-07: Verify integrity digest over stored checkpoint payload
+    const storedIntegrity = typeof parsed.integrity_sha256 === 'string' ? parsed.integrity_sha256 : '';
+    const bodyWithoutIntegrity: Record<string, JsonValue> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (k !== 'integrity_sha256') bodyWithoutIntegrity[k] = v;
+    }
+    if (!storedIntegrity || storedIntegrity !== computeCheckpointIntegrity(bodyWithoutIntegrity)) return null;
+
     const b = parsed.binding;
     const stored: ResumeBinding = {
       commit_sha: String(b.commit_sha ?? ''),
@@ -87,14 +102,19 @@ export function loadValidCheckpoint(resumeDir: string | null, expected: ResumeBi
       toolchain_sha256: String(b.toolchain_sha256 ?? ''),
     };
     if (!bindingsEqual(stored, expected)) return null;
+    // RC1-13: Validate completed_sections strictly against known PLANNER_SECTIONS
+    let completedSections: string[] | undefined;
+    if (Array.isArray(parsed.completed_sections)) {
+      const valid = parsed.completed_sections.filter((s): s is string => typeof s === 'string' && VALID_SECTION_IDS.has(s));
+      if (valid.length !== parsed.completed_sections.length) return null;
+      completedSections = valid;
+    }
     return {
       schema: PRE_HG1_CHECKPOINT_SCHEMA,
       binding: stored,
       ...(record(parsed.evidence) ? { evidence: parsed.evidence } : {}),
       ...(record(parsed.partial_blueprint) ? { partial_blueprint: parsed.partial_blueprint } : {}),
-      ...(Array.isArray(parsed.completed_sections)
-        ? { completed_sections: parsed.completed_sections.filter((s): s is string => typeof s === 'string') }
-        : {}),
+      ...(completedSections ? { completed_sections: completedSections } : {}),
     };
   } catch {
     return null;
@@ -110,11 +130,11 @@ export function saveCheckpoint(
     completed_sections?: string[];
   },
 ): void {
-  if (!resumeDir || !binding.commit_sha) return;
+  if (!resumeDir || !binding.commit_sha || !binding.engine_sha) return;
   try {
     mkdirSync(resumeDir, { recursive: true });
     const existing = loadValidCheckpoint(resumeDir, binding);
-    const merged: Record<string, JsonValue> = {
+    const body: Record<string, JsonValue> = {
       schema: PRE_HG1_CHECKPOINT_SCHEMA,
       binding: {
         commit_sha: binding.commit_sha,
@@ -131,6 +151,10 @@ export function saveCheckpoint(
       ...(patch.completed_sections ?? existing?.completed_sections
         ? { completed_sections: (patch.completed_sections ?? existing?.completed_sections)! }
         : {}),
+    };
+    const merged: Record<string, JsonValue> = {
+      ...body,
+      integrity_sha256: computeCheckpointIntegrity(body),
     };
     const dst = join(resumeDir, 'checkpoint.json');
     const tmp = `${dst}.tmp.${process.pid}`;

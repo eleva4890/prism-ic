@@ -153,11 +153,10 @@ def _map_fixture_overlay(
 _PROSE_ONLY_KEYS = frozenset({'description', 'note', 'notes', 'comment', 'comments', 'rationale', 'summary', 'title'})
 
 
-def _strip_prose_keys(obj: Any) -> Any:
+def _strip_top_prose_keys(obj: Any) -> Any:
+    """RA1-11: Strip prose-only keys ONLY at the top level of an object (never inside must/checks/fixtures)."""
     if isinstance(obj, dict):
-        return {k: _strip_prose_keys(v) for k, v in obj.items() if k not in _PROSE_ONLY_KEYS}
-    if isinstance(obj, list):
-        return [_strip_prose_keys(v) for v in obj]
+        return {k: v for k, v in obj.items() if k not in _PROSE_ONLY_KEYS}
     return obj
 
 
@@ -171,16 +170,18 @@ def _compute_work_control_cache_key(
 ) -> str:
     """Semantic content hash for per-Work Pre-HG1 control/probe caching (V-20 / H-5).
 
-    Excludes prose/comments in `governance/budget.yaml`, `governance/plan.json`, and
-    `governance/contract.json` so editing descriptions never invalidates Work caches,
-    and scopes budget allocations strictly to `wid` (plus `reads_allocations_of`).
+    Excludes top-level prose/comments in `governance/budget.yaml`, `governance/plan.json`, and
+    `governance/contract.json` so editing descriptions never invalidates Work caches, while
+    binding full semantic governance (must, reserve, reserve_policy, write_scope, timeouts,
+    upstream workspace/fixtures) so any functional edit always invalidates the cache (RA1-10/RA1-11).
     """
     up_works = list((compiled_graph['works'][wid].get('bind_upstream_works') or []))
     gate_cfg = plan['atomic_gates'][wid]
+    sub_task = (plan.get('subagent_tasks') or {}).get(wid) or {}
     prefixes = [
         f'{FIXTURES_PREFIX}{wid}/',
         f'workspace/cells/{wid}/',
-    ] + [f'{FIXTURES_PREFIX}{up}/' for up in up_works]
+    ] + [f'{FIXTURES_PREFIX}{up}/' for up in up_works] + [f'workspace/cells/{up}/' for up in up_works]
     oracle_runtime = _oracle_runtime_files(files)
     relevant: dict[str, str] = {}
     for k, v in sorted(oracle_runtime.items()):
@@ -189,14 +190,17 @@ def _compute_work_control_cache_key(
         if any(k.startswith(pref) for pref in prefixes):
             relevant[k] = sha256(v).hexdigest()
 
-    # Semantic governance slice (prose/comments excluded; other Works' allocations excluded)
-    sem_gov: dict[str, Any] = {}
+    # Semantic governance slice (top-level prose/comments excluded; other Works' allocations excluded)
+    sem_gov: dict[str, Any] = {
+        'write_scope': list(sub_task.get('write_scope') or []),
+        'timeouts': plan.get('timeouts'),
+    }
     if 'governance/toolchain.json' in files:
         relevant['governance/toolchain.json'] = sha256(files['governance/toolchain.json']).hexdigest()
     if 'governance/contract.json' in files:
         try:
             c_doc = parse_json(files['governance/contract.json'])
-            sem_gov['contract'] = {'pdk': c_doc.get('pdk'), 'must': _strip_prose_keys(c_doc.get('must'))}
+            sem_gov['contract'] = {'pdk': c_doc.get('pdk'), 'must': c_doc.get('must')}
         except ValueError:
             relevant['governance/contract.json'] = sha256(files['governance/contract.json']).hexdigest()
     if 'governance/budget.yaml' in files:
@@ -206,6 +210,8 @@ def _compute_work_control_cache_key(
             watched_works = [wid, *(str(r) for r in (gate_cfg.get('reads_allocations_of') or []))]
             sem_gov['budget'] = {
                 'total': b_doc.get('total'),
+                'reserve': b_doc.get('reserve'),
+                'reserve_policy': b_doc.get('reserve_policy'),
                 'allocations': {w: allocs.get(w) for w in sorted(set(watched_works)) if w in allocs},
             }
         except ValueError:
@@ -215,7 +221,7 @@ def _compute_work_control_cache_key(
         'schema': 'prism.pre-hg1-work-cache-key/v2',
         'work': wid,
         'check_mode': check_mode,
-        'gate': _strip_prose_keys(gate_cfg),
+        'gate': _strip_top_prose_keys(gate_cfg),
         'governance_semantic': sem_gov,
         'files': relevant,
     })
@@ -234,15 +240,19 @@ def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str) -> dict[s
     if cache_dir is None:
         return None
     p = cache_dir / f'{wid}-{cache_key[:24]}.json'
-    if not p.is_file():
+    if not p.is_file() or p.is_symlink():
         return None
     try:
         doc = json.loads(p.read_text(encoding='utf-8'))
-        if isinstance(doc, dict) and doc.get('cache_key') == cache_key and doc.get('work') == wid:
-            return doc
+        if not isinstance(doc, dict) or doc.get('cache_key') != cache_key or doc.get('work') != wid:
+            return None
+        entry_sha = doc.get('entry_sha256')
+        body = {k: v for k, v in doc.items() if k != 'entry_sha256'}
+        if entry_sha != digest(body):
+            return None
+        return doc
     except (OSError, ValueError):
         return None
-    return None
 
 
 def _write_work_cache(cache_dir: Path | None, wid: str, cache_key: str, entry: dict[str, Any]) -> None:
@@ -252,7 +262,9 @@ def _write_work_cache(cache_dir: Path | None, wid: str, cache_key: str, entry: d
         cache_dir.mkdir(parents=True, exist_ok=True)
         p = cache_dir / f'{wid}-{cache_key[:24]}.json'
         tmp = cache_dir / f'.{wid}-{cache_key[:24]}.tmp'
-        tmp.write_text(json.dumps({'work': wid, 'cache_key': cache_key, **entry}, sort_keys=True), encoding='utf-8')
+        body = {'work': wid, 'cache_key': cache_key, **entry}
+        doc = {**body, 'entry_sha256': digest(body)}
+        tmp.write_text(json.dumps(doc, sort_keys=True), encoding='utf-8')
         tmp.replace(p)
     except OSError:
         return

@@ -20,6 +20,7 @@ Fail-closed J-06 policy:
   confused with "no change".
 """
 import ast
+from collections import Counter
 import hashlib
 import json
 import re
@@ -349,15 +350,22 @@ def _line_diff_unclassified(
     head_lines: list[str],
     covered_lines: set[int],
 ) -> list[dict[str, Any]]:
-    """Surface changed non-comment lines in verify/*.py not already explained by an AST finding."""
+    """Surface changed non-comment lines in verify/*.py not already explained by an AST finding.
+
+    RB1-10: Uses multiset (Counter) comparison so deleting one duplicate copy of a guard line
+    cannot hide behind another identical line elsewhere in the file.
+    """
     def _norm(ln: str) -> str:
         code = ln.split('#', 1)[0].strip()
         return ' '.join(code.split())
 
     b_norm = [_norm(x) for x in base_lines]
     h_norm = [_norm(x) for x in head_lines]
-    b_set = set(x for x in b_norm if x)
-    h_set = set(x for x in h_norm if x)
+    b_counts = Counter(x for x in b_norm if x)
+    h_counts = Counter(x for x in h_norm if x)
+    # Lines whose net count changed (removed or added copies)
+    removed_deficit = b_counts - h_counts
+    added_surplus = h_counts - b_counts
     unclassified: list[dict[str, Any]] = []
 
     max_len = max(len(base_lines), len(head_lines))
@@ -371,9 +379,19 @@ def _line_diff_unclassified(
             continue
         if not bl and not hl:
             continue
-        # Skip pure line shifts where the exact normalized line still exists in both versions
-        if (not bl or bl in h_set) and (not hl or hl in b_set):
+        # Only skip pure line shifts when neither the old nor new normalized line changed multiplicity
+        bl_shifted = (not bl) or (bl not in removed_deficit)
+        hl_shifted = (not hl) or (hl not in added_surplus)
+        if bl_shifted and hl_shifted:
             continue
+        if bl and bl in removed_deficit:
+            removed_deficit[bl] -= 1
+            if removed_deficit[bl] <= 0:
+                del removed_deficit[bl]
+        if hl and hl in added_surplus:
+            added_surplus[hl] -= 1
+            if added_surplus[hl] <= 0:
+                del added_surplus[hl]
         unclassified.append({
             'file': vpath,
             'line': lineno,
@@ -515,15 +533,51 @@ def compute_pre_hg1_condition_diff(
         raw_cb_head = p_head.get('compute_budget')
         cb_base: dict[str, Any] = raw_cb_base if isinstance(raw_cb_base, dict) else {}
         cb_head: dict[str, Any] = raw_cb_head if isinstance(raw_cb_head, dict) else {}
-        for ck in ('hard_cap_usd_cents', 'max_cpu_minutes', 'stop_pct', 'reserve_pct'):
-            if ck in cb_base and ck in cb_head and cb_base[ck] != cb_head[ck]:
-                ov, nv = int(cb_base[ck]), int(cb_head[ck])
-                relaxed = (nv < ov) if ck == 'reserve_pct' else (nv > ov)
-                bucket = relaxations if relaxed else tightenings
-                _add(bucket, 'governance/plan.json', f'compute_budget_{ck}', f'compute_budget.{ck}', str(ov), str(nv), f'compute_budget.{ck} changed ({ov} -> {nv})')
+        # RB1-06: Diff ALL compute_budget keys including pre_hg1_max_cpu_minutes, max_tokens, billing_mode, and removals.
+        _cb_numeric_keys = (
+            'hard_cap_usd_cents', 'max_cpu_minutes', 'pre_hg1_max_cpu_minutes',
+            'max_tokens', 'stop_pct', 'warn_pct', 'reserve_pct',
+        )
+        for ck in sorted(set(cb_base) | set(cb_head)):
+            if ck in cb_base and ck not in cb_head:
+                _add(relaxations, 'governance/plan.json', f'compute_budget_{ck}_removed', f'compute_budget.{ck}', str(cb_base[ck]), '<removed>', f'compute_budget.{ck} removed (fail-closed relaxation)')
+            elif ck not in cb_base and ck in cb_head:
+                bkt = tightenings if ck == 'pre_hg1_max_cpu_minutes' else needs_review
+                _add(bkt, 'governance/plan.json', f'compute_budget_{ck}_added', f'compute_budget.{ck}', '<absent>', str(cb_head[ck]), f'compute_budget.{ck} added ({cb_head[ck]})')
+            elif cb_base[ck] != cb_head[ck]:
+                if ck == 'billing_mode':
+                    bm_old, bm_new = str(cb_base[ck]), str(cb_head[ck])
+                    bkt = relaxations if (bm_old == 'metered' and bm_new in ('subscription', 'included')) else needs_review
+                    _add(bkt, 'governance/plan.json', 'compute_budget_billing_mode', 'compute_budget.billing_mode', bm_old, bm_new, f'compute_budget.billing_mode changed ({bm_old} -> {bm_new})')
+                elif ck in _cb_numeric_keys and type(cb_base[ck]) is int and type(cb_head[ck]) is int:
+                    ov, nv = int(cb_base[ck]), int(cb_head[ck])
+                    relaxed = (nv < ov) if ck == 'reserve_pct' else (nv > ov)
+                    bucket = relaxations if relaxed else tightenings
+                    _add(bucket, 'governance/plan.json', f'compute_budget_{ck}', f'compute_budget.{ck}', str(ov), str(nv), f'compute_budget.{ck} changed ({ov} -> {nv})')
+                else:
+                    _add(relaxations, 'governance/plan.json', f'compute_budget_{ck}', f'compute_budget.{ck}', str(cb_base[ck]), str(cb_head[ck]), f'compute_budget.{ck} changed ({cb_base[ck]} -> {cb_head[ck]})')
 
-        # B-2 / K-32: Compare ALL remaining plan.json fields (timeouts, integration_gate, check_stages,
-        # subagent_tasks, dag, abort_policy, ralplan, etc.) so no plan mutation produces 0 diff.
+        # B-2 / K-32 + RB1-07: Compare ALL remaining plan.json fields; classify security-sensitive
+        # weakenings (tolerances, max_oracle_amendments, check_stages, check_tiers, waived_stages, timeouts)
+        # as relaxations so --fail-on-relaxation and Pi guard catch them fail-closed.
+        _TIER_RANK = {'T0': 0, 'T1': 1, 'T2': 2}
+        _TOP_STAGES_SET = frozenset({'drc', 'lvs', 'pex_post_sim'})
+
+        def _is_sensitive_plan_relaxation(path: str, old_val: Any, new_val: Any) -> bool:
+            if path.startswith('measurement_tolerances'):
+                return (type(new_val) is int and (type(old_val) is not int or new_val > old_val))
+            if path == 'max_oracle_amendments':
+                return type(new_val) is int and (type(old_val) is not int or new_val > old_val)
+            if '.waived_stages' in path or path.endswith('waived_stages'):
+                return True
+            if '.check_stages.' in path:
+                return str(old_val) in _TOP_STAGES_SET and str(new_val) not in _TOP_STAGES_SET
+            if '.check_tiers.' in path:
+                return _TIER_RANK.get(str(new_val), 0) < _TIER_RANK.get(str(old_val), 0)
+            if path.startswith('timeouts.') and type(old_val) is int and type(new_val) is int:
+                return new_val > old_val
+            return False
+
         def _diff_plan_misc(prefix: str, old_obj: Any, new_obj: Any) -> None:
             if old_obj == new_obj:
                 return
@@ -531,7 +585,7 @@ def compute_pre_hg1_condition_diff(
                 for key in sorted(set(old_obj) | set(new_obj)):
                     sub_path = f'{prefix}.{key}' if prefix else str(key)
                     if key not in old_obj:
-                        bkt = relaxations if key == 'waived_stages' else needs_review
+                        bkt = relaxations if (key == 'waived_stages' or _is_sensitive_plan_relaxation(sub_path, None, new_obj[key])) else needs_review
                         _add(bkt, 'governance/plan.json', 'plan_field_added', sub_path, '<absent>', str(new_obj[key]), f'plan.json field {sub_path} added')
                     elif key not in new_obj:
                         bkt = relaxations if prefix in ('', 'integration_gate', 'timeouts') else needs_review
@@ -546,7 +600,8 @@ def compute_pre_hg1_condition_diff(
                 for added in sorted(sh - sb):
                     _add(tightenings if prefix.endswith(('required_checks', 'corners')) else needs_review, 'governance/plan.json', 'plan_list_entry_added', prefix, '<absent>', added, f'plan.json {prefix} added {added!r}')
                 return
-            _add(needs_review, 'governance/plan.json', 'plan_field_changed', prefix, str(old_obj), str(new_obj), f'plan.json field {prefix} changed ({old_obj!r} -> {new_obj!r})')
+            bkt = relaxations if _is_sensitive_plan_relaxation(prefix, old_obj, new_obj) else needs_review
+            _add(bkt, 'governance/plan.json', 'plan_field_changed', prefix, str(old_obj), str(new_obj), f'plan.json field {prefix} changed ({old_obj!r} -> {new_obj!r})')
 
         for top_key in sorted((set(p_base) | set(p_head)) - {'atomic_gates', 'compute_budget'}):
             if p_base.get(top_key) != p_head.get(top_key):
@@ -554,7 +609,8 @@ def compute_pre_hg1_condition_diff(
                     bkt = relaxations if top_key in ('integration_gate', 'timeouts', 'abort_policy') else needs_review
                     _add(bkt, 'governance/plan.json', 'plan_section_removed', top_key, str(p_base[top_key]), '<removed>', f'plan.json section {top_key} removed')
                 elif top_key not in p_base and top_key in p_head:
-                    _add(needs_review, 'governance/plan.json', 'plan_section_added', top_key, '<absent>', str(p_head[top_key]), f'plan.json section {top_key} added')
+                    bkt = relaxations if top_key in ('measurement_tolerances', 'max_oracle_amendments') else needs_review
+                    _add(bkt, 'governance/plan.json', 'plan_section_added', top_key, '<absent>', str(p_head[top_key]), f'plan.json section {top_key} added')
                 else:
                     _diff_plan_misc(top_key, p_base[top_key], p_head[top_key])
 
@@ -837,7 +893,9 @@ def compute_pre_hg1_condition_diff(
                 f'Verification file {vpath} was added',
             )
         else:
-            bkt = relaxations if is_bad_fixture else needs_review
+            # RB1-11: Modifying non-.py verification scripts/oracles/testbenches outside good fixtures is fail-closed relaxation!
+            is_good_fixture = vpath.startswith('verify/fixtures/') and '/good/' in vpath
+            bkt = needs_review if is_good_fixture else relaxations
             _add(
                 bkt,
                 vpath,

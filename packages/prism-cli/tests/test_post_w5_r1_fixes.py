@@ -1,0 +1,416 @@
+"""Adversarial & E2E regression tests for Post-Wave5 Round 1 Review fixes (RA1, RB1, RC1)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from prism_core.assumptions import ASSUMPTIONS_SCHEMA, evaluate_assumptions_against_measurements
+from prism_core.canonical import canonical, digest
+from prism_core.connectivity import CONNECTIVITY_SCHEMA, validate_connectivity
+from prism_core.dag import compile_dag
+from prism_core.hg2_dossier import (
+    build_chip_layer0_signoff,
+    build_manifest,
+    compare_must_checks_with_tolerance,
+    evaluate_human_decision,
+    validate_layer0,
+)
+from prism_core.oracle_amendment import (
+    AMENDMENT_SCHEMA,
+    validate_amendment_paths,
+    validate_oracle_amendment,
+)
+from prism_core.plan import validate_plan
+from prism_core.pre_hg1_diff import compute_pre_hg1_condition_diff
+from prism_runtime.hg2_fresh_receipt import (
+    fresh_receipt_signer_fingerprint,
+    issue_fresh_verification_receipt,
+    verify_fresh_verification_receipt,
+)
+from prism_runtime.oracle_amendment_runner import (
+    amendment_signer_fingerprint,
+    approve_oracle_amendment,
+    load_verified_amendments,
+)
+from prism_runtime.pre_hg1_controls import _compute_work_control_cache_key, _read_work_cache, _write_work_cache
+from prism_runtime.ralplan_headless import (
+    EXIT_IN_PROGRESS,
+    EXIT_INTERNAL_ERROR,
+    inspect_ralplan_status,
+    run_ralplan_headless,
+)
+
+
+def _sample_dag():
+    return compile_dag({
+        'schema': 'prism.dag/v1',
+        'nodes': [
+            {'id': 'G1_walking_skeleton', 'kind': 'Integration', 'ports': ['ok']},
+            {'id': 'W_a', 'kind': 'Work', 'level': 'L2', 'write_scope': ['workspace/cells/W_a/dut.sp'], 'ports': ['p']},
+            {'id': 'W_b', 'kind': 'Work', 'level': 'L2', 'write_scope': ['workspace/cells/W_b/dut.sp'], 'ports': ['q']},
+            {'id': 'I_top', 'kind': 'Integration', 'ports': ['top']},
+        ],
+        'edges': [
+            {'from': 'G1_walking_skeleton', 'to': 'W_a', 'kind': 'unlock', 'requires': 'Frozen'},
+            {'from': 'G1_walking_skeleton', 'to': 'W_b', 'kind': 'unlock', 'requires': 'Frozen'},
+            {'from': 'W_a', 'to': 'I_top', 'kind': 'bind', 'port': 'p'},
+            {'from': 'W_b', 'to': 'I_top', 'kind': 'bind', 'port': 'q'},
+        ],
+    })
+
+
+def _sample_plan():
+    return {
+        'schema': 'prism.development-plan/v1',
+        'epoch': 1,
+        'dag': {'work_nodes': ['W_a', 'W_b'], 'integration_nodes': ['I_top']},
+        'atomic_gates': {
+            'W_a': {
+                'recipe': 'r', 'testbench': 'verify/tb_a.py', 'oracle_cmd': 'verify/run_a.py',
+                'corners': ['tt'], 'required_checks': ['chk_a'], 'budget_axes': ['area_um2'],
+            },
+            'W_b': {
+                'recipe': 'r', 'testbench': 'verify/tb_b.py', 'oracle_cmd': 'verify/run_b.py',
+                'corners': ['tt'], 'required_checks': ['chk_b'], 'budget_axes': ['area_um2'],
+            },
+        },
+        'subagent_tasks': {
+            'W_a': {'write_scope': ['workspace/cells/W_a/dut.sp'], 'architect': 'a', 'builder': 'b', 'reviewer': 'r', 'max_attempts': 2, 'escalation': 'e'},
+            'W_b': {'write_scope': ['workspace/cells/W_b/dut.sp'], 'architect': 'a', 'builder': 'b', 'reviewer': 'r', 'max_attempts': 2, 'escalation': 'e'},
+        },
+        'compute_budget': {
+            'hard_cap_usd_cents': 1000, 'max_tokens': 100000, 'max_cpu_minutes': 60,
+            'reserve_pct': 15, 'warn_pct': 70, 'stop_pct': 90,
+        },
+        'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 20, 'max_oracle_failures': 2},
+        'max_oracle_amendments': 2,
+    }
+
+
+class Round1OracleAmendmentSecurityTests(unittest.TestCase):
+    def test_ra1_01_plan_json_mutation_outside_verification_keys_rejected(self) -> None:
+        dag = _sample_dag()
+        base_plan = _sample_plan()
+        mutated = json.loads(json.dumps(base_plan))
+        mutated['compute_budget']['hard_cap_usd_cents'] = 99_999_999
+        amend = {
+            'schema': AMENDMENT_SCHEMA,
+            'amendment_id': 'AMD-PLAN-1',
+            'epoch': 1,
+            'frozen_commit': 'a' * 40,
+            'base_oracle_tree_sha256': '1' * 64,
+            'new_oracle_tree_sha256': '2' * 64,
+            'changed_files': ['governance/plan.json'],
+            'affected_works': ['W_a'],
+            'estimated_reverify_cpu_minutes': 5,
+            'direction': 'bugfix',
+            'reason': 'Attempt to raise compute budget via oracle amendment',
+        }
+        with self.assertRaisesRegex(ValueError, 'cannot modify governance/plan.json top-level key'):
+            validate_oracle_amendment(amend, dag_nodes=dag, base_plan=base_plan, new_plan=mutated)
+
+        # Missing base_plan/new_plan when touching governance/plan.json also fails closed
+        with self.assertRaises(ValueError):
+            validate_oracle_amendment(amend, dag_nodes=dag)
+
+    def test_ra1_02_windows_backslash_traversal_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, 'unsafe path'):
+            validate_amendment_paths([r'verify\..\..\governance\contract.json'])
+        with self.assertRaisesRegex(ValueError, 'unsafe path'):
+            validate_amendment_paths(['verify/a/../contract.json'])
+
+    def test_ra1_03_04_05_12_epoch_cap_hash_chain_fingerprint_and_shared_verify_stale(self) -> None:
+        dag = _sample_dag()
+        plan = _sample_plan()
+        base = {
+            'schema': AMENDMENT_SCHEMA,
+            'amendment_id': 'AMD-1',
+            'epoch': 1,
+            'frozen_commit': 'a' * 40,
+            'base_oracle_tree_sha256': '1' * 64,
+            'new_oracle_tree_sha256': '2' * 64,
+            'changed_files': ['verify/common.py'],
+            'affected_works': ['W_a'],
+            'estimated_reverify_cpu_minutes': 10,
+            'direction': 'bugfix',
+            'reason': 'Fix shared helper',
+        }
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td) / 'personal'
+            fp = amendment_signer_fingerprint(folder)
+            # RA1-12: shared verify/common.py must mark ALL works (W_a AND W_b) + I_top stale!
+            rec1 = approve_oracle_amendment(folder, base, dag_nodes=dag, plan=plan, expected_signer_fingerprint=fp)
+            self.assertEqual(rec1['stale_nodes'], ['I_top', 'W_a', 'W_b'])
+
+            # RA1-03: Changing frozen_commit in same Epoch MUST NOT reset cap (plan.max_oracle_amendments == 2)
+            rec2 = approve_oracle_amendment(
+                folder,
+                {**base, 'amendment_id': 'AMD-2', 'frozen_commit': 'b' * 40, 'new_oracle_tree_sha256': '3' * 64},
+                dag_nodes=dag, plan=plan, expected_signer_fingerprint=fp,
+            )
+            self.assertEqual(rec2['sequence'], 2)
+            with self.assertRaisesRegex(ValueError, 'cap reached'):
+                approve_oracle_amendment(
+                    folder,
+                    {**base, 'amendment_id': 'AMD-3', 'frozen_commit': 'c' * 40, 'new_oracle_tree_sha256': '4' * 64},
+                    dag_nodes=dag, plan=plan, expected_signer_fingerprint=fp,
+                )
+
+            # RA1-05: Wrong signer fingerprint MUST fail closed
+            with self.assertRaisesRegex(ValueError, 'fingerprint mismatch'):
+                load_verified_amendments(folder, expected_signer_fingerprint='0' * 64)
+
+            # RA1-04: Deleting an entry from oracle_amendments.json MUST break hash chain / signed head
+            lpath = folder / 'oracle_amendments.json'
+            doc = json.loads(lpath.read_text(encoding='utf-8'))
+            doc['entries'] = doc['entries'][1:]
+            lpath.write_text(json.dumps(doc), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                load_verified_amendments(folder, expected_signer_fingerprint=fp)
+
+
+class Round1FreshReceiptAndHg2CoreTests(unittest.TestCase):
+    def test_ra1_05_06_fresh_receipt_requires_non_empty_engine_and_owner_and_pins_fp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td) / 'gate'
+            base_kw = dict(
+                frozen_commit='a' * 40, candidate_commit='b' * 40,
+                plan_sha256='1' * 64, oracle_tree_sha256='2' * 64,
+                toolchain_provenance_sha256='3' * 64, budget_ledger_sha256='4' * 64,
+                layer0_sha256='5' * 64, owner_fingerprint='SHA256:owner',
+                fresh_l0={'all_can_tapeout': True}, engine_sha='c' * 40, now=1_000_000,
+            )
+            with self.assertRaisesRegex(ValueError, 'non-empty engine_sha'):
+                issue_fresh_verification_receipt(folder, **{**base_kw, 'engine_sha': ''})
+            with self.assertRaisesRegex(ValueError, 'non-empty owner_fingerprint'):
+                issue_fresh_verification_receipt(folder, **{**base_kw, 'owner_fingerprint': ''})
+
+            fp = fresh_receipt_signer_fingerprint(folder)
+            rec = issue_fresh_verification_receipt(folder, expected_signer_fingerprint=fp, **base_kw)
+            ver = verify_fresh_verification_receipt(
+                folder, rec,
+                expected_frozen_commit='a' * 40, expected_candidate_commit='b' * 40,
+                expected_plan_sha256='1' * 64, expected_oracle_tree_sha256='2' * 64,
+                expected_toolchain_provenance_sha256='3' * 64, expected_budget_ledger_sha256='4' * 64,
+                expected_layer0_sha256='5' * 64, expected_owner_fingerprint='SHA256:owner',
+                expected_engine_sha='c' * 40, expected_signer_fingerprint=fp, now=1_000_100,
+            )
+            self.assertEqual(ver, {'all_can_tapeout': True})
+            with self.assertRaisesRegex(ValueError, 'fingerprint mismatch'):
+                verify_fresh_verification_receipt(
+                    folder, rec,
+                    expected_frozen_commit='a' * 40, expected_candidate_commit='b' * 40,
+                    expected_plan_sha256='1' * 64, expected_oracle_tree_sha256='2' * 64,
+                    expected_toolchain_provenance_sha256='3' * 64, expected_budget_ledger_sha256='4' * 64,
+                    expected_layer0_sha256='5' * 64, expected_owner_fingerprint='SHA256:owner',
+                    expected_engine_sha='c' * 40, expected_signer_fingerprint='f' * 64, now=1_000_100,
+                )
+
+    def test_rb1_01_waived_stages_require_layer2_human_waiver_acceptance(self) -> None:
+        dag = _sample_dag()
+        plan = _sample_plan()
+        plan['integration_gate'] = {
+            'node': 'I_top', 'oracle_cmd': 'verify/run_top.py', 'recipe': 'r',
+            'corners': ['tt'], 'required_checks': ['top_conn'],
+            'check_stages': {'top_conn': 'connectivity'},
+            'waived_stages': {'drc': 'external foundry drc', 'lvs': 'external lvs', 'pex_post_sim': 'behavioral'},
+        }
+        budget = {'total': {'area_um2': 1000}, 'allocations': {'W_a': {'area_um2': 400}, 'W_b': {'area_um2': 400}}}
+        p_sha = digest(plan)
+        dag_report = {
+            'frozen_commit': 'a' * 40, 'candidate_commit': 'b' * 40,
+            'freeze_verified': True, 'plan_sha256': p_sha,
+            'executed_works': ['W_a', 'W_b'],
+            'dag_status': {'nodes': {
+                'W_a': {'status': 'Valid'}, 'W_b': {'status': 'Valid'},
+                'I_top': {'status': 'Valid'}, 'A_budget_check': {'status': 'Valid', 'verdict': 'Pass'},
+            }},
+            'work_results': {
+                'W_a': {'measurement': {'checks': {'chk_a': 'Pass'}, 'budget_usage': {'area_um2': 100}, 'corners': ['tt']}},
+                'W_b': {'measurement': {'checks': {'chk_b': 'Pass'}, 'budget_usage': {'area_um2': 100}, 'corners': ['tt']}},
+            },
+            'integration_results': {
+                'I_top': {
+                    'gate': {'result': 'Pass'},
+                    'measurement': {
+                        'checks': {'top_conn': 'Pass'}, 'corners': ['tt'],
+                        'artifacts': {'final_gds': 'a' * 64, 'extracted_netlist': 'b' * 64},
+                    },
+                },
+            },
+        }
+        l0 = build_chip_layer0_signoff(
+            dag_report=dag_report,
+            hg1_manifest={'schema': 'prism.hg1-manifest/v1', 'project': 'p', 'epoch': 1, 'commit_sha': 'a' * 40, 'plan_sha256': p_sha},
+            plan=plan, budget=budget, candidate_id='cand_1', official_ci_run_id='ci-1',
+            spent_usd_cents=0, spent_cpu_minutes=0, dag_nodes_def=dag,
+        )
+        self.assertTrue(l0['all_can_tapeout'], (l0['hard_blockers'], l0['nodes'], l0['must_checks']))
+        self.assertEqual(
+            l0['stage_waiver_ids'],
+            ['WAIVER-STAGE-I_top-drc', 'WAIVER-STAGE-I_top-lvs', 'WAIVER-STAGE-I_top-pex_post_sim'],
+        )
+        models = {
+            'prism-architect': 'google-ai-ultra/gemini-3.1-pro:high',
+            'prism-builder': 'google-ai-ultra/gemini-3.1-pro:medium',
+            'prism-reviewer': 'anthropic/claude-opus-4-6:high',
+        }
+        audit = {
+            'schema': 'prism.hg2-reviewer-audit/v1',
+            'candidate_id': 'cand_1',
+            'reviewer_model': 'anthropic/claude-opus-4-6:high',
+            'verdict': 'PASS_TO_HUMAN',
+            'integrity_checks': {
+                'hg1_oracle_intact': True, 'test_conditions_valid': True,
+                'physical_sanity_ok': True, 'no_margin_cliff': True,
+            },
+            'findings': [], 'waivers': [], 'recommendation': 'APPROVE_TAPEOUT', 'rationale': 'ok',
+        }
+        manifest = build_manifest(l0, audit, models)
+        self.assertEqual(manifest['escalation_state'], 'READY_WITH_WAIVERS')
+        self.assertEqual(manifest['required_waiver_ids'], l0['stage_waiver_ids'])
+        # Without explicit human acceptance of stage waivers, Ship MUST be rejected!
+        res_no = evaluate_human_decision(manifest, 'APPROVE_TAPEOUT', accepted_waiver_ids=(), verified_hardware_signature=True)
+        self.assertFalse(res_no['allowed'])
+        # With explicit human acceptance of all stage waivers + hardware signature, Ship succeeds
+        res_yes = evaluate_human_decision(
+            manifest, 'APPROVE_TAPEOUT', accepted_waiver_ids=l0['stage_waiver_ids'], verified_hardware_signature=True,
+        )
+        self.assertTrue(res_yes['allowed'])
+
+        # Forged WAIVED label without stage_waiver_ids fails validate_layer0
+        forged_l0 = json.loads(json.dumps(l0))
+        forged_l0.pop('stage_waiver_ids', None)
+        with self.assertRaisesRegex(ValueError, 'UNTRACKED_WAIVER'):
+            validate_layer0(forged_l0)
+
+    def test_rb1_03_unverified_assumption_blocks_hg2(self) -> None:
+        asm = {
+            'schema': ASSUMPTIONS_SCHEMA, 'epoch': 1,
+            'assumptions': [{
+                'id': 'ASM-1', 'work': 'W_a', 'parameter': 'c_par', 'assumed_value': 50,
+                'bound': 'max', 'rationale': 'est', 'verified_by_node': 'I_top', 'verified_metric': 'c_par_ff',
+            }],
+        }
+        ev = evaluate_assumptions_against_measurements(asm, work_results={}, integration_results={})
+        self.assertFalse(ev['ok'])
+        self.assertEqual(ev['unverified_count'], 1)
+
+    def test_rb1_05_tolerance_re_evaluates_must_limit_and_scopes_key(self) -> None:
+        c1 = [{'contract_id': 'W_a', 'metric': 'budget.idd_ua', 'must_limit': '<= 100', 'worst_measured': '99', 'worst_corner': 'tt', 'margin': '+1', 'passed': True, 'ci_ref': 'ci#1'}]
+        c2 = [{'contract_id': 'W_a', 'metric': 'budget.idd_ua', 'must_limit': '<= 100', 'worst_measured': '102', 'worst_corner': 'tt', 'margin': '-2', 'passed': True, 'ci_ref': 'ci#1'}]
+        # Even with tolerance=5, 102 violates must_limit <= 100!
+        errs = compare_must_checks_with_tolerance(c1, c2, tolerances={'W_a.budget.idd_ua': 5})
+        self.assertTrue(any('violates must_limit' in e for e in errs))
+        # Bare unscoped metric key must NOT apply tolerance
+        c3 = [{'contract_id': 'W_a', 'metric': 'budget.idd_ua', 'must_limit': '<= 100', 'worst_measured': '97', 'worst_corner': 'tt', 'margin': '+3', 'passed': True, 'ci_ref': 'ci#1'}]
+        errs_unscoped = compare_must_checks_with_tolerance(c1, c3, tolerances={'budget.idd_ua': 5})
+        self.assertTrue(len(errs_unscoped) >= 1)
+
+    def test_rb1_06_07_10_11_diff_catches_budget_tolerance_duplicate_line_and_non_py(self) -> None:
+        p1 = _sample_plan()
+        p2 = json.loads(json.dumps(p1))
+        p2['compute_budget']['pre_hg1_max_cpu_minutes'] = 30
+        p3 = json.loads(json.dumps(p2))
+        p3['compute_budget']['pre_hg1_max_cpu_minutes'] = 60
+        p3['max_oracle_amendments'] = 5
+        d_bud = compute_pre_hg1_condition_diff(
+            {'governance/plan.json': canonical(p2)},
+            {'governance/plan.json': canonical(p3)},
+        )
+        self.assertTrue(d_bud['relaxation_detected'])
+        self.assertTrue(any('pre_hg1_max_cpu_minutes' in r['target'] for r in d_bud['relaxations']))
+        self.assertTrue(any('max_oracle_amendments' in r['target'] for r in d_bud['relaxations']))
+
+        # RB1-10: deleting one copy of a duplicate guard line is detected
+        d_dup = compute_pre_hg1_condition_diff(
+            {'verify/check.py': b'check_guard(x)\ncheck_guard(x)\n'},
+            {'verify/check.py': b'check_guard(x)\n'},
+        )
+        self.assertTrue(d_dup['relaxation_detected'])
+
+        # RB1-11: modifying non-.py verify script is relaxation
+        d_tcl = compute_pre_hg1_condition_diff(
+            {'verify/run_drc.tcl': b'drc check\n'},
+            {'verify/run_drc.tcl': b'puts ok\n'},
+        )
+        self.assertTrue(d_tcl['relaxation_detected'])
+
+    def test_rb1_09_plan_rejects_undeclared_check_tiers_key(self) -> None:
+        dag = _sample_dag()
+        plan = _sample_plan()
+        plan['atomic_gates']['W_a']['check_tiers'] = {'undeclared_chk': 'T2'}
+        with self.assertRaisesRegex(ValueError, 'undeclared check'):
+            validate_plan(plan, dag)
+
+    def test_rb1_16_connectivity_rejects_self_loop_and_string_unconnected_ok(self) -> None:
+        rep = validate_connectivity({
+            'schema': CONNECTIVITY_SCHEMA, 'epoch': 1,
+            'nets': [{
+                'name': 'loop_net', 'width': 1,
+                'driver': {'node': 'W_a', 'pin': 'p'},
+                'receivers': [{'node': 'W_a', 'pin': 'p'}],
+            }],
+        })
+        self.assertFalse(rep['ok'])
+        self.assertTrue(any(b['code'] == 'SELF_LOOP_NET' for b in rep['blockers']))
+        with self.assertRaisesRegex(ValueError, 'boolean'):
+            validate_connectivity({
+                'schema': CONNECTIVITY_SCHEMA, 'epoch': 1,
+                'nets': [{
+                    'name': 'n1', 'width': 1, 'driver': {'node': 'W_a', 'pin': 'p'},
+                    'receivers': [], 'unconnected_ok': 'false', 'rationale': 'x',
+                }],
+            })
+
+    def test_ra1_10_11_cache_key_preserves_must_note_and_detects_tamper(self) -> None:
+        plan = _sample_plan()
+        cg = {'works': {'W_a': {'bind_upstream_works': []}}}
+        f1 = {'governance/contract.json': json.dumps({'pdk': 'sky', 'must': {'note': 10}}).encode()}
+        f2 = {'governance/contract.json': json.dumps({'pdk': 'sky', 'must': {'note': 20}}).encode()}
+        k1 = _compute_work_control_cache_key('W_a', f1, plan, cg, check_mode='full')
+        k2 = _compute_work_control_cache_key('W_a', f2, plan, cg, check_mode='full')
+        self.assertNotEqual(k1, k2)
+
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            _write_work_cache(cdir, 'W_a', k1, {'control_passed': True})
+            self.assertIsNotNone(_read_work_cache(cdir, 'W_a', k1))
+            # Tamper cache entry without updating entry_sha256 -> rejected
+            p = cdir / f'W_a-{k1[:24]}.json'
+            doc = json.loads(p.read_text(encoding='utf-8'))
+            doc['control_passed'] = False
+            p.write_text(json.dumps(doc), encoding='utf-8')
+            self.assertIsNone(_read_work_cache(cdir, 'W_a', k1))
+
+    def test_rc1_12_17_headless_clears_stale_report_and_in_progress_exit_4(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / 'chip'
+            root.mkdir()
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            out_dir = Path(td) / 'out'
+            out_dir.mkdir()
+            args_f = Path(td) / 'args.json'
+            args_f.write_text('{}', encoding='utf-8')
+
+            # RC1-17: checkpoint.json without report.json -> EXIT_IN_PROGRESS (4)
+            (out_dir / 'checkpoint.json').write_text('{}', encoding='utf-8')
+            st = inspect_ralplan_status(out_dir)
+            self.assertEqual(st['status'], 'IN_PROGRESS')
+            self.assertEqual(st['exit_code'], EXIT_IN_PROGRESS)
+
+            # RC1-12: Stale READY_FOR_HG1_DOSSIER report.json MUST be cleared before spawning runner
+            (out_dir / 'report.json').write_text(json.dumps({'status': 'READY_FOR_HG1_DOSSIER'}), encoding='utf-8')
+            code, summary = run_ralplan_headless(
+                root, args_f, out_dir, runner_cmd=[sys.executable, '-c', 'pass'],
+            )
+            self.assertEqual(code, EXIT_INTERNAL_ERROR)
+            self.assertEqual(summary['status'], 'INTERNAL_ERROR')
+
+
+if __name__ == '__main__':
+    unittest.main()

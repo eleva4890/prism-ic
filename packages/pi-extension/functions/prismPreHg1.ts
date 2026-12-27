@@ -14,7 +14,7 @@ import {
   resolvePlanTimeouts,
   runCompileGraph,
   runInterviewCheck,
-  validateOptionalIntentPath,
+  validateOptionalIntentPath, validateSafeExternalPath,
 } from './preHg1Cli.ts';
 import { runConsensusLoop } from './preHg1Consensus.ts';
 import {
@@ -176,12 +176,13 @@ function parseOptions(args: Readonly<Fields>) {
     wrapUpSec: num(args.wrap_up_sec),
     baseRevision: text(args.base_revision),
     allowRelaxation: args.allow_relaxation === true,
-    approvedRelaxations: loadApprovedRelaxations(args.approved_relaxations, text(args.approved_relaxations_path)),
+    approvedRelaxations: loadApprovedRelaxations(args.approved_relaxations, validateSafeExternalPath(args.approved_relaxations_path, 'approved_relaxations_path')),
     autoRepairSteps: args.auto_repair_steps === true || initialFindings.length > 0,
     fastCheckSteps: args.fast_check_steps === true,
-    cacheDir: text(args.cache_dir),
-    resumeDir: text(args.resume_dir),
+    cacheDir: validateSafeExternalPath(args.cache_dir, 'cache_dir'),
+    resumeDir: validateSafeExternalPath(args.resume_dir, 'resume_dir'),
     sectionalPlanner: args.sectional_planner === true,
+    auditOracles: args.audit_oracles === true,
     initialFindings,
   };
   const outside = (value: number | null, low: number, high: number) =>

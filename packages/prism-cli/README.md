@@ -62,6 +62,7 @@ The [CLI entry point](prism_runtime/cli.py) is `prism_runtime.cli:main`; command
 | `spice-check` | — | optional | Validate a Builder-supplied SPICE subcircuit against injection, directives, negative values, and PDK model allowlists (`prism.spice-guard/v1`) | Read-only. Exits 0 when clean, 1 on any violation |
 | `schema` | — | optional | List (`--list`), export (`--name`), or two-stage validate (`--validate`) canonical JSON Schemas for all 11 PRISM AI deliverables | Dynamically binds `plan.json` `write_scope` / `Work` / assigned model enums when `--root`/`--work` is given. `--validate` exits 0 if valid, 1 with `repair_instruction` if invalid |
 | `toolchain` | — | optional | Plan (`plan`) pinned `toolchain.lock.json` or verify (`check`) chip-declared PDK and EDA tool versions via external recipes ([Toolchain Guide](../../docs/toolchain.md)) | Read-only on chip repo; `plan` writes external `toolchain.lock.json`; `check` exits 0 when PDK/EDA/smoke checks pass, 1 otherwise |
+| `oracle-amend` | — | optional | Approve (`approve`) or list (`list`) owner-signed post-HG1 Oracle Amendments (`verify/*` bugfixes within per-Epoch cap, H-3) | External signed hash-chained ledger; spec/budget/contract edits rejected |
 
 Undine `review` supports Epoch 1 `hg1_skeleton` only. `--dac-numerics` is DAC-only and requires `--json`. Follow mode-specific guides for extra flags on `hg1-request` and `ci-verify`. Use `undine-work --receipt` for external DAC Work verification.
 

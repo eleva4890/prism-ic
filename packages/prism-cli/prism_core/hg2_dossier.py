@@ -91,7 +91,14 @@ def validate_layer0(layer0):
         'visuals',
         'hard_blockers',
     }
-    for opt_key in ('missing_artifacts', 'artifact_manifest_sha256', 'integration_policy', 'diagnostic_reused_receipts'):
+    for opt_key in (
+        'missing_artifacts',
+        'artifact_manifest_sha256',
+        'integration_policy',
+        'diagnostic_reused_receipts',
+        'stage_waiver_ids',
+        'oracle_amendments',
+    ):
         if isinstance(layer0, dict) and opt_key in layer0:
             allowed_top.add(opt_key)
     fields(layer0, allowed_top, 'hg2 layer0')
@@ -131,6 +138,17 @@ def validate_layer0(layer0):
         if not isinstance(drr, list) or not drr or not all(isinstance(x, str) and text(x, 'diagnostic_reused_receipt') == x for x in drr):
             raise ValueError('invalid layer0.diagnostic_reused_receipts')
 
+    stage_waiver_ids = layer0.get('stage_waiver_ids')
+    if stage_waiver_ids is not None:
+        if not isinstance(stage_waiver_ids, list) or not all(
+            isinstance(x, str) and text(x, 'stage_waiver_id') == x for x in stage_waiver_ids
+        ):
+            raise ValueError('invalid layer0.stage_waiver_ids')
+    stage_waiver_set = set(stage_waiver_ids or ())
+    if 'oracle_amendments' in layer0:
+        if not isinstance(layer0['oracle_amendments'], list):
+            raise ValueError('invalid layer0.oracle_amendments')
+
     nodes = layer0['nodes']
     if not isinstance(nodes, list) or not nodes:
         raise ValueError('layer0.nodes must be a non-empty list')
@@ -155,6 +173,13 @@ def validate_layer0(layer0):
                 for k in ('formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim')
                 if stage_status(row[k]) != 'PASS'
             ]
+            # RB1-01: A WAIVED stage requires HG1 Freeze + explicit stage_waiver_ids entry
+            # so it is always surfaced to Layer-2 human waiver acceptance.
+            for k in ('formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim'):
+                if str(row[k]).strip().upper().startswith('WAIVED'):
+                    expected_wid = f'WAIVER-STAGE-{nid}-{k}'
+                    if not layer0.get('hg1_freeze_intact') or expected_wid not in stage_waiver_set:
+                        bad.append(f'{k}=UNTRACKED_WAIVER({expected_wid})')
             if bad:
                 raise ValueError(
                     f'layer0.node {nid} cannot claim can_tapeout=True with incomplete/failed stages: {", ".join(bad)}'
@@ -315,6 +340,8 @@ def build_manifest(layer0, audit, models):
     summary = validate_reviewer_audit(audit, models, layer0)
     excluded = sorted({v for v in (vendor(models['prism-architect']), vendor(models['prism-builder'])) if v})
 
+    merged_waiver_ids = sorted(set(summary['waiver_ids']) | set(layer0.get('stage_waiver_ids') or ()))
+
     if not layer0_ok:
         has_hard_fail = (
             (not layer0['hg1_freeze_intact'])
@@ -329,7 +356,7 @@ def build_manifest(layer0, audit, models):
         escalation_state = 'BLOCKED_LAYER0' if has_hard_fail else 'BLOCKED_PENDING_CHECKS'
     elif audit['verdict'] == 'BLOCK':
         escalation_state = 'BLOCKED_REVIEWER'
-    elif audit['verdict'] == 'ESCALATE_WITH_WAIVERS':
+    elif audit['verdict'] == 'ESCALATE_WITH_WAIVERS' or merged_waiver_ids:
         escalation_state = 'READY_WITH_WAIVERS'
     else:
         escalation_state = 'READY_FOR_HUMAN'
@@ -358,6 +385,8 @@ def build_manifest(layer0, audit, models):
             **({'artifact_manifest_sha256': layer0['artifact_manifest_sha256']} if layer0.get('artifact_manifest_sha256') else {}),
             **({'integration_policy': dict(layer0['integration_policy'])} if 'integration_policy' in layer0 else {}),
             **({'diagnostic_reused_receipts': list(layer0['diagnostic_reused_receipts'])} if layer0.get('diagnostic_reused_receipts') else {}),
+            **({'stage_waiver_ids': list(layer0['stage_waiver_ids'])} if layer0.get('stage_waiver_ids') else {}),
+            **({'oracle_amendments': list(layer0['oracle_amendments'])} if layer0.get('oracle_amendments') else {}),
         },
         'layer1_reviewer': {
             'model_id': audit['reviewer_model'],
@@ -369,7 +398,7 @@ def build_manifest(layer0, audit, models):
             'p0_ids': summary['p0_ids'],
             'audit_sha256': summary['audit_sha256'],
         },
-        'required_waiver_ids': summary['waiver_ids'],
+        'required_waiver_ids': merged_waiver_ids,
         'escalation_state': escalation_state,
     }
 
@@ -459,10 +488,36 @@ def _parse_int_str(val):
     return int(s) if s.isdigit() else None
 
 
+def _eval_must_limit(must_limit, measured):
+    """RB1-05: Independently verify that `measured` satisfies `must_limit` (e.g. `<= 100`, `>= 50`, `Pass`)."""
+    lim = str(must_limit or '').strip()
+    m_str = str(measured or '').strip()
+    if lim == 'Pass':
+        return m_str == 'Pass'
+    m = re.fullmatch(r'(<=|>=|<|>|==)\s*([+-]?\d+)', lim)
+    if not m:
+        return None
+    val = _parse_int_str(m_str)
+    if val is None:
+        return False
+    op, bound = m.group(1), int(m.group(2))
+    if op == '<=':
+        return val <= bound
+    if op == '>=':
+        return val >= bound
+    if op == '<':
+        return val < bound
+    if op == '>':
+        return val > bound
+    return val == bound
+
+
 def compare_must_checks_with_tolerance(l0_checks, fresh_checks, *, tolerances=None):
     """Compare Layer-0 must_checks against fresh Gate verification (C-3 / K-36).
 
     - Pass/fail (`passed`), ordering, IDs, limits, corners, and CI refs MUST match exactly.
+    - RB1-05: Independently re-verifies `fresh` `worst_measured` against `must_limit` and uses
+      strictly contract-scoped `f'{cid}.{metric}'` tolerance keys (no bare `metric` fallback).
     - Numeric integer `worst_measured` values may differ by at most `tolerances[cid.metric]`
       (default 0 = strict exact match). Every mismatch reports both values and the tolerance.
     """
@@ -481,15 +536,32 @@ def compare_must_checks_with_tolerance(l0_checks, fresh_checks, *, tolerances=No
                 errors.append(
                     f'must_checks[{idx}].{exact_key} mismatch: initial={c1.get(exact_key)!r} vs fresh={c2.get(exact_key)!r}'
                 )
+        # RB1-05: Re-verify fresh measurement against must_limit when passed=True
+        if c2.get('passed') is True:
+            lim_ok = _eval_must_limit(c2.get('must_limit'), c2.get('worst_measured'))
+            if lim_ok is False:
+                errors.append(
+                    f'must_checks[{idx}] ({c2.get("contract_id")}.{c2.get("metric")}) fresh measurement '
+                    f'{c2.get("worst_measured")!r} violates must_limit {c2.get("must_limit")!r}'
+                )
         if c1.get('worst_measured') == c2.get('worst_measured') and c1.get('margin') == c2.get('margin'):
             continue
         cid = str(c1.get('contract_id') or '')
         metric = str(c1.get('metric') or '')
-        raw_tol = tols.get(f'{cid}.{metric}', tols.get(metric, 0))
+        raw_tol = tols.get(f'{cid}.{metric}', 0)
         tol = raw_tol if type(raw_tol) is int and raw_tol >= 0 else 0
         v1 = _parse_int_str(c1.get('worst_measured'))
         v2 = _parse_int_str(c2.get('worst_measured'))
         if tol > 0 and v1 is not None and v2 is not None and abs(v1 - v2) <= tol:
+            if v1 == v2 and c1.get('margin') != c2.get('margin'):
+                errors.append(
+                    f'must_checks[{idx}] ({cid}.{metric}) margin mismatch with identical measurements: '
+                    f'initial={c1.get("margin")!r} vs fresh={c2.get("margin")!r}'
+                )
+            elif c2.get('passed') is True and _FAIL_TEXT_RE.search(str(c2.get('margin') or '')):
+                errors.append(
+                    f'must_checks[{idx}] ({cid}.{metric}) fresh margin indicates failure: {c2.get("margin")!r}'
+                )
             continue
         diff_str = str(abs(v1 - v2)) if (v1 is not None and v2 is not None) else 'non-integer'
         errors.append(
@@ -502,14 +574,15 @@ def compare_must_checks_with_tolerance(l0_checks, fresh_checks, *, tolerances=No
 def _classify_check_stage(check_name, check_stages=None):
     """Map a check ID to one of the 5 Layer-0 signoff stages (B-1 / K-09).
 
-    Prefers explicit `check_stages` from `governance/plan.json`. When omitted on
-    legacy plans, uses exact token-boundary matching (never substring `'sta' in low`
-    which misclassified `startup` as `pex_post_sim`).
+    Prefers explicit `check_stages` from `governance/plan.json` (RB1-13: raises ValueError
+    on unknown declared stage). When omitted on legacy plans, uses exact token-boundary
+    matching (never substring `'sta' in low` which misclassified `startup` as `pex_post_sim`).
     """
     if isinstance(check_stages, dict) and check_name in check_stages:
         declared = str(check_stages[check_name])
-        if declared in _STAGE_TO_BUCKET:
-            return _STAGE_TO_BUCKET[declared]
+        if declared not in _STAGE_TO_BUCKET:
+            raise ValueError(f'unknown check_stage {declared!r} for check {check_name!r}')
+        return _STAGE_TO_BUCKET[declared]
     tokens = {tok for tok in _STAGE_TOKEN_RE.split(str(check_name).lower()) if tok}
     if 'drc' in tokens:
         return 'drc'
@@ -529,27 +602,30 @@ def _summarize_stage_buckets(required_checks, measured_checks, *, check_stages=N
     waived = waived_stages if isinstance(waived_stages, dict) else {}
     out = {}
     missing_top: list[str] = []
+    waived_top: list[str] = []
     for stage, names in buckets.items():
         if not names:
             if require_top_stages and stage in _TOP_REQUIRED_STAGES:
                 reason = str(waived.get(stage) or '').strip()
                 if reason:
                     out[stage] = f'WAIVED ({reason[:60]})'
+                    waived_top.append(stage)
                 else:
                     out[stage] = f'MISSING ({stage} required for top integration)'
                     missing_top.append(stage)
             else:
                 out[stage] = 'N/A'
             continue
-        failed = [n for n in names if measured_checks.get(n) == 'Fail']
         missing = [n for n in names if n not in measured_checks]
+        # RB1-14: Any non-'Pass' value (Fail, FAIL, Error, Timeout, etc.) is a failure, never PASS.
+        failed = [n for n in names if n in measured_checks and measured_checks.get(n) != 'Pass']
         if failed:
             out[stage] = f'FAIL ({", ".join(failed)})'
         elif missing:
             out[stage] = f'PENDING ({", ".join(missing)})'
         else:
             out[stage] = 'PASS'
-    return out, missing_top
+    return out, missing_top, waived_top
 
 
 def _resolve_artifact_sha(preferred_keys, sources):
@@ -631,6 +707,7 @@ def build_chip_layer0_signoff(
     contract=None,
     dag_nodes_def=None,
     assumptions=None,
+    oracle_amendments=None,
     spent_usd_cents=None,
     spent_cpu_minutes=None,
     spent_tokens=None,
@@ -751,11 +828,20 @@ def build_chip_layer0_signoff(
         corners = list(meas.get('corners') or gate_cfg.get('corners') or ['tt'])
         corner_label = ','.join(str(c) for c in corners)
 
-        stages, _ = _summarize_stage_buckets(
+        stages, _, _ = _summarize_stage_buckets(
             gate_cfg['required_checks'],
             measured_checks,
             check_stages=gate_cfg.get('check_stages'),
         )
+        # RB1-09: Enforce T2 signoff checks declared in check_tiers at HG2
+        check_tiers = gate_cfg.get('check_tiers')
+        if isinstance(check_tiers, dict):
+            for t_chk, t_lvl in sorted(check_tiers.items()):
+                if t_lvl == 'T2' and measured_checks.get(t_chk) != 'Pass':
+                    hard_blockers.append(
+                        f'missing_t2_signoff_check:{wid}.{t_chk} '
+                        f'(declared T2 signoff check measured={measured_checks.get(t_chk, "Missing")!r})'
+                    )
         node_valid = d_node.get('status') == 'Valid' and wid not in failed_works
         can_to = bool(node_valid and all(stage_status(stages[k]) == 'PASS' for k in stages))
         layer0_nodes.append({
@@ -833,6 +919,7 @@ def build_chip_layer0_signoff(
 
     top_integ_node = resolve_top_integration_node(plan, require_unambiguous=True) or ''
     ig_cfg = plan.get('integration_gate') if isinstance(plan.get('integration_gate'), dict) else None
+    stage_waiver_ids: list[str] = []
     for iid in list((plan.get('dag') or {}).get('integration_nodes') or []):
         d_node = dag_nodes.get(iid) or {}
         i_res = integ_results.get(iid) or {}
@@ -841,15 +928,27 @@ def build_chip_layer0_signoff(
             raw_i_checks = i_meas.get('checks')
             i_checks: dict = raw_i_checks if isinstance(raw_i_checks, dict) else {}
             i_corners = ','.join(str(c) for c in (i_meas.get('corners') or ig_cfg['corners']))
-            stages, missing_top_stages = _summarize_stage_buckets(
+            stages, missing_top_stages, waived_top_stages = _summarize_stage_buckets(
                 ig_cfg['required_checks'],
                 i_checks,
                 check_stages=ig_cfg.get('check_stages'),
                 require_top_stages=(iid == top_integ_node or not top_integ_node),
                 waived_stages=ig_cfg.get('waived_stages'),
             )
+            for wst in waived_top_stages:
+                stage_waiver_ids.append(f'WAIVER-STAGE-{iid}-{wst}')
+            if waived_top_stages and not hg1_freeze_intact:
+                hard_blockers.append(
+                    f'unverified_stage_waiver:{iid} '
+                    f'(waived_stages={waived_top_stages} requires intact HG1 Freeze)'
+                )
             i_ok = d_node.get('status') == 'Valid' and (i_res.get('gate') or {}).get('result') == 'Pass'
-            can_to = bool(i_ok and not missing_top_stages and all(stage_status(stages[k]) == 'PASS' for k in stages))
+            can_to = bool(
+                i_ok
+                and not missing_top_stages
+                and (not waived_top_stages or hg1_freeze_intact)
+                and all(stage_status(stages[k]) == 'PASS' for k in stages)
+            )
             for st in missing_top_stages:
                 hard_blockers.append(
                     f'missing_top_integration_stage:{iid}.{st} '
@@ -966,34 +1065,56 @@ def build_chip_layer0_signoff(
     if archive_verification_error:
         hard_blockers.append(str(archive_verification_error))
 
-    # H-4: Enforce any HG2 closure items deferred from HG1 Critic review.
-    closure_items = hg1_manifest.get('hg2_closure_items') if isinstance(hg1_manifest, dict) else None
-    if isinstance(closure_items, list):
-        passed_checks_by_node: dict[str, set[str]] = {}
-        for wid, w_res in work_results.items():
-            chk_map = ((w_res.get('measurement') or {}).get('checks') or {}) if isinstance(w_res, dict) else {}
-            passed_checks_by_node[wid] = {k for k, v in chk_map.items() if str(v) == 'Pass'}
-        for iid, i_res in integ_results.items():
-            chk_map = ((i_res.get('measurement') or {}).get('checks') or {}) if isinstance(i_res, dict) else {}
-            passed_checks_by_node[iid] = {k for k, v in chk_map.items() if str(v) == 'Pass'}
-        for item in closure_items:
-            if not isinstance(item, dict):
-                continue
-            cid = str(item.get('id') or 'HG2_ITEM')
-            c_node = str(item.get('node') or '')
-            c_chk = str(item.get('check') or '')
-            if c_chk not in passed_checks_by_node.get(c_node, set()):
-                hard_blockers.append(
-                    f'unclosed_hg2_closure_item:{cid}:{c_node}.{c_chk} '
-                    f'({str(item.get("summary") or "deferred from HG1")[:120]})'
-                )
+    # H-4 + RB1-02 / RB1-15: Enforce any HG2 closure items deferred from HG1 Critic review.
+    if isinstance(hg1_manifest, dict) and 'hg2_closure_items' in hg1_manifest:
+        closure_items = hg1_manifest['hg2_closure_items']
+        if not isinstance(closure_items, list):
+            hard_blockers.append('invalid_hg2_closure_items: hg1_manifest.hg2_closure_items must be a list')
+        else:
+            passed_checks_by_node: dict[str, set[str]] = {}
+            declared_checks_by_node: dict[str, set[str]] = {}
+            for wid, gate_c in plan['atomic_gates'].items():
+                declared_checks_by_node[wid] = set(gate_c.get('required_checks') or ())
+            if isinstance(ig_cfg, dict):
+                for iid in list((plan.get('dag') or {}).get('integration_nodes') or []):
+                    declared_checks_by_node[iid] = set(ig_cfg.get('required_checks') or ())
+            for wid, w_res in work_results.items():
+                chk_map = ((w_res.get('measurement') or {}).get('checks') or {}) if isinstance(w_res, dict) else {}
+                passed_checks_by_node[wid] = {k for k, v in chk_map.items() if str(v) == 'Pass'}
+            for iid, i_res in integ_results.items():
+                chk_map = ((i_res.get('measurement') or {}).get('checks') or {}) if isinstance(i_res, dict) else {}
+                passed_checks_by_node[iid] = {k for k, v in chk_map.items() if str(v) == 'Pass'}
+            for idx_c, item in enumerate(closure_items, 1):
+                if not isinstance(item, dict):
+                    hard_blockers.append(f'invalid_hg2_closure_item:{idx_c} (closure item must be an object)')
+                    continue
+                cid = str(item.get('id') or '').strip()
+                c_node = str(item.get('node') or '').strip()
+                c_chk = str(item.get('check') or '').strip()
+                if not cid or not c_node or not c_chk:
+                    hard_blockers.append(f'invalid_hg2_closure_item:{idx_c} (missing id, node, or check)')
+                    continue
+                if c_chk not in declared_checks_by_node.get(c_node, set()):
+                    hard_blockers.append(
+                        f'unclosed_hg2_closure_item:{cid}:{c_node}.{c_chk} '
+                        f'(check {c_chk!r} is not declared in plan required_checks for {c_node})'
+                    )
+                elif c_chk not in passed_checks_by_node.get(c_node, set()):
+                    hard_blockers.append(
+                        f'unclosed_hg2_closure_item:{cid}:{c_node}.{c_chk} '
+                        f'({str(item.get("summary") or "deferred from HG1")[:120]})'
+                    )
 
     assumptions_eval = None
     if isinstance(assumptions, dict):
+        all_dag_nodes = set(all_work_ids) | set((plan.get('dag') or {}).get('integration_nodes') or [])
         assumptions_eval = assumptions_mod.evaluate_assumptions_against_measurements(
             assumptions,
             work_results=work_results,
             integration_results=integ_results,
+            valid_works=set(all_work_ids),
+            valid_nodes=all_dag_nodes,
+            epoch=int(plan['epoch']),
         )
         stale_set = set(assumptions_eval['stale_works'])
         if stale_set:
@@ -1005,6 +1126,12 @@ def build_chip_layer0_signoff(
                     node_row['pre_sim'] = f'STALE (assumption {viol_by_work[nid]} violated)'
             for viol in assumptions_eval['violations']:
                 hard_blockers.append(f'assumption_violated_stale_work:{viol["work"]}:{viol["id"]} ({viol["detail"]})')
+        # RB1-03: Unverified (unmeasured) physical assumptions MUST block HG2 fail-closed!
+        for unv in assumptions_eval['unverified']:
+            hard_blockers.append(
+                f'assumption_unverified:{unv["work"]}:{unv["id"]} '
+                f'({unv["verified_by_node"]}.{unv["verified_metric"]} not measured as integer)'
+            )
 
     design_kind_cfg = str((contract or {}).get('design_kind') or plan.get('design_kind') or '').strip().lower()
     require_gds = design_kind_cfg != 'schematic_only'
@@ -1094,6 +1221,8 @@ def build_chip_layer0_signoff(
         **({'missing_artifacts': missing_artifacts} if missing_artifacts else {}),
         **({'artifact_manifest_sha256': eff_art_manifest_sha} if eff_art_manifest_sha else {}),
         **({'diagnostic_reused_receipts': reused_nodes} if (reused_nodes and allow_reused_receipts) else {}),
+        **({'stage_waiver_ids': sorted(set(stage_waiver_ids))} if stage_waiver_ids else {}),
+        **({'oracle_amendments': list(oracle_amendments)} if oracle_amendments else {}),
         'integration_policy': integration_policy,
         'all_can_tapeout': all_can_tapeout,
         'hg1_freeze_intact': hg1_freeze_intact,

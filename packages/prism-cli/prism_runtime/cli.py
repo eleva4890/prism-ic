@@ -83,6 +83,10 @@ def _build_parser() -> argparse.ArgumentParser:
             'oracle-dag',
             help='evaluate generic chip Merkle DAG, run parallel Work waves with Early Cutoff, and propose Meso transfers',
         ),
+        'oracle-amend': commands.add_parser(
+            'oracle-amend',
+            help='approve or list owner-signed post-HG1 Oracle Amendments (H-3)',
+        ),
         'hg2-layer0': commands.add_parser(
             'hg2-layer0',
             help='deterministically convert verified oracle-dag output (+ archived artifacts) into HG2 Layer-0 signoff JSON',

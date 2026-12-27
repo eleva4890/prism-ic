@@ -9,6 +9,7 @@ Eliminates redundant 35-minute full `oracle-dag` re-runs across `inspect` / `pre
 """
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -24,6 +25,16 @@ FRESH_RECEIPT_PRINCIPAL = 'prism-gate-fresh-receipt'
 FRESH_RECEIPT_DEFAULT_TTL_SEC = 7200
 FRESH_RECEIPT_MAX_TTL_SEC = 86400
 FRESH_RECEIPT_MIN_TTL_SEC = 60
+
+
+def _pub_fp(pub_key: str) -> str:
+    return hashlib.sha256(pub_key.strip().encode('utf-8')).hexdigest()
+
+
+def fresh_receipt_signer_fingerprint(folder: Path) -> str:
+    """Return SHA-256 fingerprint of the Gate fresh-receipt signer public key for external pinning (RA1-05)."""
+    _, pub_key = _ensure_gate_signer(folder)
+    return _pub_fp(pub_key)
 
 
 def _ensure_gate_signer(folder: Path) -> tuple[Path, str]:
@@ -93,15 +104,26 @@ def issue_fresh_verification_receipt(
     layer0_sha256: str,
     owner_fingerprint: str,
     fresh_l0: dict[str, Any],
-    engine_sha: str = '',
+    engine_sha: str,
     ttl_sec: int = FRESH_RECEIPT_DEFAULT_TTL_SEC,
+    expected_signer_fingerprint: str | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
     """Issue a Gate Ed25519-signed short-TTL fresh verification receipt for reuse across HG2 steps."""
     if type(ttl_sec) is not int or not (FRESH_RECEIPT_MIN_TTL_SEC <= ttl_sec <= FRESH_RECEIPT_MAX_TTL_SEC):
         raise ValueError(f'ttl_sec must be an integer in [{FRESH_RECEIPT_MIN_TTL_SEC}, {FRESH_RECEIPT_MAX_TTL_SEC}]')
+    # RA1-06: Require non-empty owner_fingerprint and engine_sha (never allow empty string bypass)
+    owner_fp = str(owner_fingerprint or '').strip()
+    eng_sha = str(engine_sha or '').strip()
+    if not owner_fp:
+        raise ValueError('fresh verification receipt requires non-empty owner_fingerprint')
+    if not eng_sha:
+        raise ValueError('fresh verification receipt requires non-empty engine_sha')
     ts = int(time()) if now is None else int(now)
     key_path, pub_key = _ensure_gate_signer(folder)
+    if expected_signer_fingerprint is not None:
+        if _pub_fp(pub_key) != expected_signer_fingerprint.strip().lower():
+            raise ValueError('fresh verification receipt signer public key fingerprint mismatch')
     payload: dict[str, Any] = {
         'schema': FRESH_RECEIPT_SCHEMA,
         'frozen_commit': commit_sha(frozen_commit),
@@ -112,8 +134,8 @@ def issue_fresh_verification_receipt(
         'budget_ledger_sha256': hex_digest(budget_ledger_sha256, 'budget_ledger_sha256'),
         'layer0_sha256': hex_digest(layer0_sha256, 'layer0_sha256'),
         'fresh_l0_sha256': digest(fresh_l0),
-        'owner_fingerprint': str(owner_fingerprint).strip(),
-        'engine_sha': str(engine_sha).strip(),
+        'owner_fingerprint': owner_fp,
+        'engine_sha': eng_sha,
         'issued_at': ts,
         'expires_at': ts + ttl_sec,
     }
@@ -139,7 +161,8 @@ def verify_fresh_verification_receipt(
     expected_budget_ledger_sha256: str,
     expected_layer0_sha256: str,
     expected_owner_fingerprint: str,
-    expected_engine_sha: str = '',
+    expected_engine_sha: str,
+    expected_signer_fingerprint: str | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
     """Fail-closed verification of a Gate-signed fresh verification receipt. Returns `fresh_l0` if valid."""
@@ -152,6 +175,22 @@ def verify_fresh_verification_receipt(
     fresh_l0 = receipt['fresh_l0']
     if not isinstance(payload, dict) or not isinstance(fresh_l0, dict):
         raise ValueError('malformed fresh verification receipt payload')
+    fields(
+        payload,
+        {
+            'schema', 'frozen_commit', 'candidate_commit', 'plan_sha256',
+            'oracle_tree_sha256', 'toolchain_provenance_sha256', 'budget_ledger_sha256',
+            'layer0_sha256', 'fresh_l0_sha256', 'owner_fingerprint', 'engine_sha',
+            'issued_at', 'expires_at',
+        },
+        'fresh_receipt.payload',
+    )
+    exp_owner_fp = str(expected_owner_fingerprint or '').strip()
+    exp_eng_sha = str(expected_engine_sha or '').strip()
+    if not exp_owner_fp:
+        raise ValueError('expected_owner_fingerprint must be non-empty')
+    if not exp_eng_sha:
+        raise ValueError('expected_engine_sha must be non-empty')
 
     pub_path = folder / 'fresh-receipt-signer.pub'
     if not pub_path.is_file():
@@ -160,6 +199,9 @@ def verify_fresh_verification_receipt(
     if len(pub_parts) < 2 or pub_parts[0] != 'ssh-ed25519':
         raise ValueError('corrupted Gate fresh-receipt-signer.pub')
     expected_pub = f'{pub_parts[0]} {pub_parts[1]}'
+    if expected_signer_fingerprint is not None:
+        if _pub_fp(expected_pub) != expected_signer_fingerprint.strip().lower():
+            raise ValueError('fresh verification receipt signer public key fingerprint mismatch')
     if receipt['signer_public_key'] != expected_pub:
         raise ValueError('fresh verification receipt signed by untrusted key')
 
@@ -186,8 +228,8 @@ def verify_fresh_verification_receipt(
         ('toolchain_provenance_sha256', expected_toolchain_provenance_sha256),
         ('budget_ledger_sha256', expected_budget_ledger_sha256),
         ('layer0_sha256', expected_layer0_sha256),
-        ('owner_fingerprint', expected_owner_fingerprint),
-        ('engine_sha', expected_engine_sha),
+        ('owner_fingerprint', exp_owner_fp),
+        ('engine_sha', exp_eng_sha),
     )
     for key, exp in checks:
         if payload.get(key) != exp:

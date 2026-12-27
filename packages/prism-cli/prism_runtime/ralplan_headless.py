@@ -26,6 +26,8 @@ EXIT_CONSENSUS = 0
 EXIT_BLOCKED_OR_REJECTED = 1
 EXIT_TIMEOUT_OR_STALL = 2
 EXIT_INTERNAL_ERROR = 3
+EXIT_IN_PROGRESS = 4
+_MAX_COLLECT_BYTES = 16 * 1024**2
 
 _CONSENSUS_STATUSES = frozenset({'READY_FOR_HG1_DOSSIER'})
 _BLOCKED_OR_REJECTED_STATUSES = frozenset({
@@ -107,28 +109,35 @@ def collect_ralplan_artifacts(run_dir: Path, out_dir: Path) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     collected: dict[str, str] = {}
 
-    # 1. Exact/known filenames first (preferring direct files in run_dir)
+    # 1. Exact/known filenames first (preferring direct non-symlink files in run_dir)
     for target_name, candidates in CANONICAL_ARTIFACT_MAP.items():
         for cand in candidates:
             src = run_dir / cand
-            if src.is_file():
-                dst = out_dir / target_name
-                if src.resolve() != dst.resolve():
-                    shutil.copy2(src, dst)
-                collected[target_name] = str(dst)
-                break
+            if src.is_symlink() or not src.is_file():
+                continue
+            try:
+                if src.stat().st_size > _MAX_COLLECT_BYTES:
+                    continue
+            except OSError:
+                continue
+            dst = out_dir / target_name
+            if src.resolve() != dst.resolve():
+                shutil.copy2(src, dst)
+            collected[target_name] = str(dst)
+            break
 
     # 2. Fallback: scan hashed/arbitrary .json files in run_dir (and run_dir/evidence)
     if len(collected) < len(CANONICAL_ARTIFACT_MAP):
         scan_roots = [run_dir]
         ev_dir = run_dir / 'evidence'
-        if ev_dir.is_dir():
+        if ev_dir.is_dir() and not ev_dir.is_symlink():
             scan_roots.append(ev_dir)
         for sroot in scan_roots:
-            for item in sorted(sroot.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-                if not item.is_file() or item.suffix.lower() not in ('.json', ''):
+            entries = [p for p in sroot.iterdir() if not p.is_symlink() and p.is_file()]
+            for item in sorted(entries, key=lambda p: p.stat().st_mtime, reverse=True):
+                if item.suffix.lower() not in ('.json', ''):
                     continue
-                if item.stat().st_size > 16 * 1024**2:
+                if item.stat().st_size > _MAX_COLLECT_BYTES:
                     continue
                 try:
                     doc = json.loads(item.read_text(encoding='utf-8'))
@@ -169,7 +178,11 @@ def inspect_ralplan_status(run_dir: Path) -> dict[str, Any]:
     status = str(report_doc.get('status')) if isinstance(report_doc, dict) and report_doc.get('status') else (
         'IN_PROGRESS' if checkpoint_present else 'UNKNOWN'
     )
-    exit_code = classify_ralplan_exit_code(report_doc) if report_doc is not None else EXIT_INTERNAL_ERROR
+    exit_code = (
+        classify_ralplan_exit_code(report_doc)
+        if report_doc is not None
+        else (EXIT_IN_PROGRESS if checkpoint_present else EXIT_INTERNAL_ERROR)
+    )
     present = sorted(
         k for k, cands in CANONICAL_ARTIFACT_MAP.items() if any((run_dir / c).is_file() for c in cands)
     )
@@ -194,6 +207,15 @@ def run_ralplan_headless(
     require_external(root, out_dir)
     args_doc = load_ralplan_args_file(args_path)
     out_dir.mkdir(parents=True, exist_ok=True)
+    # RC1-12: Remove stale report files before spawning runner so an aborted/silent runner
+    # can NEVER inherit a previous READY_FOR_HG1_DOSSIER report.
+    for stale_name in ('report.json', 'PreHg1Report.json'):
+        stale_p = out_dir / stale_name
+        if stale_p.is_file() or stale_p.is_symlink():
+            try:
+                stale_p.unlink()
+            except OSError:
+                pass
     resolved_args = out_dir / 'args_resolved.json'
     resolved_args.write_bytes(canonical(args_doc) + b'\n')
     try:

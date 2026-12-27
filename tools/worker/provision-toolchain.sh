@@ -301,9 +301,9 @@ else
       HFILE="${WORK_TMP}/${HNAME}"
       fetch_verified_archive "${PDK_ID}-helper" "$HNAME" "$HURL" "$HSHA" "$HFILE"
       # Support both root-level bin/lib archives (OpenVAF 23.5.0 + libLLVM 16) and 1-level wrapper archives (openvaf-r).
-      # Capture tar listing before grep to avoid SIGPIPE (exit 141) under set -euo pipefail (D-1 / K-01).
+      # Capture tar listing before grep to avoid SIGPIPE (exit 141) under set -euo pipefail (D-1 / K-01 / RC1-19).
       TAR_LIST="$(tar -tzf "$HFILE")"
-      if printf '%s\n' "$TAR_LIST" | grep -qE '^(\./)?(bin|lib)/'; then
+      if grep -qE '^(\./)?(bin|lib)/' <<<"$TAR_LIST"; then
         tar -xzf "$HFILE" -C "$HELPER_BIN_DIR"
       else
         tar -xzf "$HFILE" -C "$HELPER_BIN_DIR" --strip-components=1

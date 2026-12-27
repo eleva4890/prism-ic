@@ -6,6 +6,7 @@ and HG2 Dossier surfaces the complete amendment history.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,17 @@ from prism_core.oracle_amendment import (
 AMENDMENT_LEDGER_SCHEMA = 'prism.oracle-amendment-ledger/v1'
 AMENDMENT_NAMESPACE = 'prism-oracle-amendment-v1'
 AMENDMENT_PRINCIPAL = 'prism-owner-oracle-amendment'
+GENESIS_CHAIN_SHA = '0' * 64
+
+
+def _pub_fingerprint(pub_key: str) -> str:
+    return hashlib.sha256(pub_key.strip().encode('utf-8')).hexdigest()
+
+
+def amendment_signer_fingerprint(folder: Path) -> str:
+    """Return the SHA-256 fingerprint of the amendment signer public key for external pinning (RA1-05)."""
+    _, pub_key = _ensure_amendment_signer(folder)
+    return _pub_fingerprint(pub_key)
 
 
 def _ensure_amendment_signer(folder: Path) -> tuple[Path, str]:
@@ -86,8 +98,15 @@ def load_verified_amendments(
     *,
     frozen_commit: str | None = None,
     epoch: int | None = None,
+    expected_signer_fingerprint: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Load and cryptographically verify all owner-approved oracle amendments in `folder`."""
+    """Load and cryptographically verify all owner-approved oracle amendments in `folder`.
+
+    Enforces:
+    - RA1-04: Hash-chained `prev_entry_sha256`, strictly monotonic `ledger_seq`, `ledger_sha256`,
+      and owner-signed `ledger_head` (`head_signature`) so deletion/reordering/truncation fails closed.
+    - RA1-05: Optional external `expected_signer_fingerprint` binding to reject swapped `.pub` keys.
+    """
     lpath = _ledger_path(folder)
     if not lpath.is_file():
         return []
@@ -96,24 +115,50 @@ def load_verified_amendments(
         raise ValueError('missing oracle-amendment-signer.pub for existing amendment ledger')
     parts = pub_path.read_text(encoding='utf-8').strip().split()
     expected_pub = f'{parts[0]} {parts[1]}'
+    if expected_signer_fingerprint is not None:
+        actual_fp = _pub_fingerprint(expected_pub)
+        if actual_fp != expected_signer_fingerprint.strip().lower():
+            raise ValueError('oracle amendment signer public key fingerprint mismatch')
     doc = json.loads(lpath.read_text(encoding='utf-8'))
     if not isinstance(doc, dict) or doc.get('schema') != AMENDMENT_LEDGER_SCHEMA:
         raise ValueError('corrupted oracle amendment ledger schema')
     entries = doc.get('entries')
     if not isinstance(entries, list):
         raise ValueError('corrupted oracle amendment ledger entries')
+    if doc.get('ledger_sha256') != digest(entries):
+        raise ValueError('oracle amendment ledger_sha256 mismatch (entries tampered)')
 
+    prev_sha = GENESIS_CHAIN_SHA
     verified: list[dict[str, Any]] = []
-    for entry in entries:
+    for idx, entry in enumerate(entries, 1):
         if not isinstance(entry, dict) or not isinstance(entry.get('record'), dict):
             raise ValueError('malformed oracle amendment ledger entry')
         rec = entry['record']
+        if rec.get('ledger_seq') != idx:
+            raise ValueError(f'oracle amendment ledger sequence gap at index {idx}')
+        if rec.get('prev_entry_sha256') != prev_sha:
+            raise ValueError(f'oracle amendment ledger hash chain broken at index {idx}')
         _verify_bytes(expected_pub, canonical(rec), str(entry.get('signature') or ''))
+        prev_sha = digest(rec)
         if frozen_commit and rec.get('frozen_commit') != frozen_commit:
             continue
         if epoch is not None and rec.get('epoch') != epoch:
             continue
         verified.append(rec)
+
+    # Verify owner-signed ledger head (binds total entry count + tail hash + ledger_sha256)
+    head = doc.get('ledger_head')
+    head_sig = doc.get('head_signature')
+    if not isinstance(head, dict) or not isinstance(head_sig, str) or not head_sig:
+        raise ValueError('missing signed ledger_head in oracle amendment ledger')
+    expected_head = {
+        'entry_count': len(entries),
+        'tail_sha256': prev_sha,
+        'ledger_sha256': doc['ledger_sha256'],
+    }
+    if head != expected_head:
+        raise ValueError('oracle amendment ledger_head does not match ledger entries')
+    _verify_bytes(expected_pub, canonical(head), head_sig)
     return verified
 
 
@@ -122,24 +167,50 @@ def approve_oracle_amendment(
     amendment: dict[str, Any],
     *,
     dag_nodes: Any = None,
-    max_amendments: int = DEFAULT_MAX_AMENDMENTS_PER_EPOCH,
+    plan: dict[str, Any] | None = None,
+    base_plan: dict[str, Any] | None = None,
+    new_plan: dict[str, Any] | None = None,
+    max_amendments: int | None = None,
+    expected_signer_fingerprint: str | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """Validate, sign with owner key, and atomically append an Oracle Amendment record."""
-    existing = load_verified_amendments(
+    """Validate, sign with owner key, hash-chain, and atomically append an Oracle Amendment record.
+
+    - RA1-03: Enforces per-Epoch cap across ALL commits in that Epoch (never resets on commit change),
+      and reads `max_oracle_amendments` from frozen `plan` when supplied.
+    """
+    eff_epoch = amendment.get('epoch') if type(amendment.get('epoch')) is int else None
+    all_verified = load_verified_amendments(
         folder,
-        frozen_commit=str(amendment.get('frozen_commit') or ''),
-        epoch=amendment.get('epoch') if type(amendment.get('epoch')) is int else None,
+        expected_signer_fingerprint=expected_signer_fingerprint,
     )
+    epoch_existing = [r for r in all_verified if eff_epoch is not None and r.get('epoch') == eff_epoch]
+    if isinstance(plan, dict) and 'max_oracle_amendments' in plan:
+        eff_max = int(plan['max_oracle_amendments'])
+    elif max_amendments is not None:
+        eff_max = int(max_amendments)
+    else:
+        eff_max = DEFAULT_MAX_AMENDMENTS_PER_EPOCH
+
     record = validate_oracle_amendment(
         amendment,
-        existing_count=len(existing),
-        max_amendments=max_amendments,
+        existing_count=len(epoch_existing),
+        max_amendments=eff_max,
         dag_nodes=dag_nodes,
+        plan=plan or base_plan,
+        base_plan=base_plan,
+        new_plan=new_plan,
     )
+    prev_sha = digest(all_verified[-1]) if all_verified else GENESIS_CHAIN_SHA
     record['approved_at'] = int(time()) if now is None else int(now)
-    record['sequence'] = len(existing) + 1
+    record['sequence'] = len(epoch_existing) + 1
+    record['ledger_seq'] = len(all_verified) + 1
+    record['prev_entry_sha256'] = prev_sha
+
     key_path, pub_key = _ensure_amendment_signer(folder)
+    if expected_signer_fingerprint is not None:
+        if _pub_fingerprint(pub_key) != expected_signer_fingerprint.strip().lower():
+            raise ValueError('oracle amendment signer public key fingerprint mismatch')
     sig = _sign_bytes(key_path, canonical(record))
 
     lpath = _ledger_path(folder)
@@ -149,10 +220,19 @@ def approve_oracle_amendment(
         if isinstance(prev_doc, dict) and isinstance(prev_doc.get('entries'), list):
             all_entries = list(prev_doc['entries'])
     all_entries.append({'record': record, 'signature': sig, 'signer_public_key': pub_key})
+    ledger_sha = digest(all_entries)
+    ledger_head = {
+        'entry_count': len(all_entries),
+        'tail_sha256': digest(record),
+        'ledger_sha256': ledger_sha,
+    }
+    head_sig = _sign_bytes(key_path, canonical(ledger_head))
     ledger_doc = {
         'schema': AMENDMENT_LEDGER_SCHEMA,
         'entries': all_entries,
-        'ledger_sha256': digest(all_entries),
+        'ledger_sha256': ledger_sha,
+        'ledger_head': ledger_head,
+        'head_signature': head_sig,
     }
     tmp = lpath.with_suffix('.tmp')
     tmp.write_bytes(canonical(ledger_doc) + b'\n')

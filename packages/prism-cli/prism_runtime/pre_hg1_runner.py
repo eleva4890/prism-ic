@@ -16,15 +16,18 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from subprocess import TimeoutExpired
+from time import monotonic
 from typing import Any
 import yaml
 
 from prism_core.assumptions import ASSUMPTIONS_PATH, validate_assumptions
 from prism_core.canonical import canonical, commit_sha
+from prism_core.compute_budget import evaluate_pre_hg1_budget
 from prism_core.connectivity import CONNECTIVITY_PATH, validate_connectivity
 from prism_core.dag import compile_dag
 from prism_core.graph_compiler import compile_execution_graph
 from prism_core.plan import PLAN_PATH
+from prism_core.plan_lint import lint_unreferenced_numeric_prose
 from prism_core.pre_hg1 import resolve_reserve_policy, validate_feasibility_study
 from prism_core.work_contract import validate_oracle_path
 
@@ -477,6 +480,7 @@ def run_ralplan_evidence_pass(
     """Run deterministic Feasibility Study + Walking Skeleton + Write-Scope Tamper Probe for one ralplan iteration."""
     if check_mode not in ('full', 'fast'):
         raise ValueError('check_mode must be full or fast')
+    _pass_start_mono = monotonic()
     root_path = Path(root)
     commit = _resolve_commit(root_path, revision)
     files = Revision.at(root_path, commit).read_head()
@@ -680,7 +684,17 @@ def run_ralplan_evidence_pass(
             skel_ev['integration_controls_notice'] = str(integ_ctrl.get('positive_unverified_notice') or '')
 
     skeleton_ok = l1_ok and dag_ok and tamper_ok and ig_ok
-    status = 'EVIDENCE_READY' if feas['evaluation']['reserve_ok'] and skeleton_ok else 'MECHANICAL_BLOCKED'
+    # RC1-04 (F-1): Non-blocking numeric prose lint for governance/plan.json, contract.json, budget.yaml
+    contract_doc = parse_json(files[CONTRACT_PATH]) if CONTRACT_PATH in files else None
+    budget_text = files[BUDGET_PATH].decode('utf-8', errors='replace') if BUDGET_PATH in files else ''
+    plan_lint = lint_unreferenced_numeric_prose(plan=plan, budget_text=budget_text, contract=contract_doc)
+    # RC1-03 (H-1): Evaluate Pre-HG1 CPU budget ceiling independently of post-HG1 exploration budget
+    elapsed_ms = max(1, int((monotonic() - _pass_start_mono) * 1000))
+    cb_policy = plan.get('compute_budget') if isinstance(plan.get('compute_budget'), dict) else {}
+    pre_hg1_budget = evaluate_pre_hg1_budget(cb_policy, spent_pre_hg1_cpu_ms=elapsed_ms) if cb_policy else None
+    budget_ok = not bool(pre_hg1_budget and pre_hg1_budget.get('budget_reached'))
+
+    status = 'EVIDENCE_READY' if feas['evaluation']['reserve_ok'] and skeleton_ok and budget_ok else 'MECHANICAL_BLOCKED'
     blocked_reasons = build_pre_hg1_blocked_reasons(
         feas_eval=feas['evaluation'],
         feas_report=feas['report'],
@@ -694,6 +708,16 @@ def run_ralplan_evidence_pass(
         budget_doc=budget,
         tamper_ok=tamper_ok,
     )
+    if not budget_ok and pre_hg1_budget is not None:
+        blocked_reasons.append({
+            'code': 'PRE_HG1_BUDGET_REACHED',
+            'target': 'compute_budget.pre_hg1_max_cpu_minutes',
+            'node': 'budget',
+            'actual': f'{pre_hg1_budget["spent_cpu_minutes"]} min',
+            'threshold': f'<= {pre_hg1_budget["pre_hg1_max_cpu_minutes"]} min',
+            'next_action': 'Pre-HG1 CPU 予算上限に到達しました。計画を見直すか pre_hg1_max_cpu_minutes を確認してください',
+            'owner': 'human',
+        })
     payload = {
         **ctx.header(),
         'min_reserve_permille': feas['min_reserve_permille'],
@@ -710,6 +734,8 @@ def run_ralplan_evidence_pass(
         'critical_path_works': compiled_graph['critical_path_works'],
         'max_parallelism': compiled_graph['max_parallelism'],
         'snapshot_capacity': cap,
+        'plan_lint': plan_lint,
+        **({'pre_hg1_budget': pre_hg1_budget} if pre_hg1_budget is not None else {}),
         **({'oracle_controls': controls} if controls['present'] else {}),
         **({'integration_controls': integ_ctrl} if integ_ctrl['configured'] else {}),
         **({'connectivity_report': connectivity_report} if connectivity_report is not None else {}),

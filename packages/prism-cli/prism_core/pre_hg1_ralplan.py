@@ -274,9 +274,21 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
     }
     if isinstance(cr, dict) and 'requires_repo_edit' in cr:
         cr_allowed.add('requires_repo_edit')
+    if isinstance(cr, dict) and 'hg2_closure_items' in cr:
+        cr_allowed.add('hg2_closure_items')
     fields(cr, cr_allowed, f'iterations[{idx}].critic_review')
     if 'requires_repo_edit' in cr and type(cr['requires_repo_edit']) is not bool:
         raise ValueError('critic.requires_repo_edit must be bool')
+    if 'hg2_closure_items' in cr:
+        # RB1-02 / H-4: Validate structured HG2 closure items deferred from HG1 Critic review
+        if not isinstance(cr['hg2_closure_items'], list):
+            raise ValueError('critic.hg2_closure_items must be a list')
+        for c_item in cr['hg2_closure_items']:
+            fields(c_item, {'id', 'node', 'check', 'summary'}, 'hg2_closure_item')
+            _clean_line(c_item['id'], 'hg2_closure_item.id', 48)
+            _clean_line(c_item['node'], 'hg2_closure_item.node', 64)
+            _clean_line(c_item['check'], 'hg2_closure_item.check', 80)
+            _clean_line(c_item['summary'], 'hg2_closure_item.summary', 240)
     _clean_line(cr['model'], 'critic.model', 120)
     if hex_digest(cr['snapshot_sha256'], 'critic.snapshot_sha256') != snap:
         raise ValueError(f'iterations[{idx}].critic_review snapshot_sha256 mismatch')
@@ -320,7 +332,22 @@ def _validate_iteration(it: dict[str, Any], idx: int, policy: dict[str, Any]) ->
         oa = it['oracle_audit_review']
         if not isinstance(oa, dict):
             raise ValueError(f'iterations[{idx}].oracle_audit_review must be an object')
-        hex_digest(oa.get('verify_tree_sha256'), f'iterations[{idx}].oracle_audit_review.verify_tree_sha256')
+        # RB1-08: Validate full oracle_audit_review structure when present
+        oa_allowed = {'model', 'verify_tree_sha256', 'verdict', 'findings', 'rationale'}
+        if 'snapshot_sha256' in oa:
+            oa_allowed.add('snapshot_sha256')
+        fields(oa, oa_allowed, f'iterations[{idx}].oracle_audit_review')
+        _clean_line(oa['model'], f'iterations[{idx}].oracle_audit_review.model', 120)
+        hex_digest(oa['verify_tree_sha256'], f'iterations[{idx}].oracle_audit_review.verify_tree_sha256')
+        if oa['verdict'] not in ('PASS', 'FAIL'):
+            raise ValueError(f'iterations[{idx}].oracle_audit_review.verdict must be PASS or FAIL')
+        if not isinstance(oa['findings'], list):
+            raise ValueError(f'iterations[{idx}].oracle_audit_review.findings must be a list')
+        _clean_line(oa['rationale'], f'iterations[{idx}].oracle_audit_review.rationale', 300)
+        if oa['verdict'] == 'PASS' and any(
+            isinstance(f, dict) and f.get('severity') in ('P0', 'P1') for f in oa['findings']
+        ):
+            raise ValueError(f'iterations[{idx}].oracle_audit_review cannot PASS with P0/P1 findings')
     return fe_eval
 
 
@@ -364,18 +391,18 @@ def _classify_drift(
                 'resolution': '現在のコミットスナップショットに対して Feasibility・Walking Skeleton・独立監査を再実行してください。',
             })
 
-    # A-2 (K-23): Bind oracle_audit_review.verify_tree_sha256 to walking_skeleton_evidence.oracle_tree_sha256.
+    # A-2 (K-23) + RB1-08: Bind oracle_audit_review.verify_tree_sha256 fail-closed to walking_skeleton_evidence.oracle_tree_sha256.
     last_it = ralplan['iterations'][-1]
     oa = last_it.get('oracle_audit_review')
     if isinstance(oa, dict):
         ws_oracle_sha = str((last_it.get('walking_skeleton_evidence') or {}).get('oracle_tree_sha256') or '')
         oa_sha = str(oa.get('verify_tree_sha256') or '')
-        if ws_oracle_sha and oa_sha != ws_oracle_sha:
+        if not ws_oracle_sha or oa_sha != ws_oracle_sha:
             hard_blockers.append({
                 'code': 'BLK-ORACLE-AUDIT-DRIFT',
                 'scope': 'verify/',
                 'category': 'Stale Oracle Audit (A-2)',
-                'summary': 'Oracle 監査後の verify/ ツリー変更を検出しました（verify_tree_sha256 不一致）。',
+                'summary': 'Oracle 監査後の verify/ ツリー変更または oracle_tree_sha256 欠落を検出しました。',
                 'resolution': '変更後の verify/ に対して Oracle 監査を再実行してください（免除不可）。',
             })
         if oa.get('verdict') != 'PASS' or any(
@@ -544,6 +571,29 @@ def _classify_reviews(
             'category': 'Peer Review Advisory',
             'summary': p1['summary'],
         })
+    # RB1-08: When oracle_audit_review is present, enforce cross-vendor model independence too.
+    oa = last.get('oracle_audit_review')
+    if isinstance(oa, dict):
+        oa_vendor = _resolve_vendor(str(oa.get('model') or ''))
+        if models is not None:
+            arch_v = _resolve_vendor(str(models.get('prism-architect') or ''))
+            bld_v = _resolve_vendor(str(models.get('prism-builder') or ''))
+            if not oa_vendor or oa_vendor in (arch_v, bld_v):
+                hard_blockers.append({
+                    'code': 'BLK-ORACLE-AUDIT-VENDOR',
+                    'scope': 'verify/',
+                    'category': 'Same-Vendor Oracle Audit Blocked',
+                    'summary': f'Oracle 監査 ({oa.get("model")}) が設計担当と同一または不明ベンダーです。',
+                    'resolution': 'Architect / Builder と異なるベンダーのモデルで Oracle 監査を実行してください。',
+                })
+        elif oa_vendor is None:
+            hard_blockers.append({
+                'code': 'BLK-ORACLE-AUDIT-VENDOR',
+                'scope': 'verify/',
+                'category': 'Unrecognized Oracle Audit Vendor',
+                'summary': f'Oracle 監査モデル ({oa.get("model")}) のベンダーを特定できません。',
+                'resolution': '検証可能な既知プロバイダ／モデルファミリを指定してください。',
+            })
 
 
 def _classify_assumptions(risks: RiskTiers, bp: dict[str, Any]) -> None:

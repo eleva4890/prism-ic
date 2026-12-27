@@ -9,6 +9,7 @@ Pure functional core module (zero I/O, zero floats, 100% chip/PDK-agnostic):
 - Computes the exact transitive `Stale` set (`affected_works` + downstream dependents) so
   unrelated Works retain their valid verification receipts.
 """
+import re
 from typing import Any
 
 from .canonical import canonical, commit_sha, digest, fields, hex_digest
@@ -16,6 +17,12 @@ from .canonical import canonical, commit_sha, digest, fields, hex_digest
 AMENDMENT_SCHEMA = 'prism.oracle-amendment/v1'
 AMENDMENT_RECORD_SCHEMA = 'prism.oracle-amendment-record/v1'
 DEFAULT_MAX_AMENDMENTS_PER_EPOCH = 3
+_SAFE_POSIX_PATH_RE = re.compile(r'^[A-Za-z0-9._/-]+$')
+# RA1-01: When governance/plan.json is touched by an oracle amendment, ONLY these
+# verification-wiring keys may change; budgets, scopes, corners, required_checks,
+# tolerances, waivers, and amendment caps are strictly immutable post-HG1.
+ALLOWED_PLAN_AMENDMENT_GATE_KEYS = frozenset({'oracle_cmd', 'testbench', 'check_stages', 'check_tiers'})
+ALLOWED_PLAN_AMENDMENT_IG_KEYS = frozenset({'oracle_cmd', 'testbench', 'check_stages'})
 FORBIDDEN_AMENDMENT_PATHS = frozenset({
     'governance/contract.json',
     'governance/budget.yaml',
@@ -33,13 +40,21 @@ def _clean_text(val: Any, label: str, max_len: int = 240) -> str:
 
 
 def validate_amendment_paths(changed_files: list[str]) -> list[str]:
-    """Ensure an oracle amendment modifies ONLY `verify/` and/or `governance/plan.json`."""
+    """Ensure an oracle amendment modifies ONLY `verify/` and/or `governance/plan.json` (POSIX-safe)."""
     if not isinstance(changed_files, list) or not changed_files:
         raise ValueError('oracle amendment changed_files must be a non-empty list')
     cleaned: list[str] = []
     for raw in changed_files:
         p = _clean_text(raw, 'changed_files', 220)
-        if '..' in p.split('/') or p.startswith('/'):
+        # RA1-02: Reject backslashes, control chars, traversal segments, leading/trailing/double slashes.
+        if (
+            '\\' in p
+            or not _SAFE_POSIX_PATH_RE.fullmatch(p)
+            or p.startswith('/')
+            or p.endswith('/')
+            or '//' in p
+            or any(seg in ('', '.', '..') for seg in p.split('/'))
+        ):
             raise ValueError(f'unsafe path in oracle amendment: {p!r}')
         if p in FORBIDDEN_AMENDMENT_PATHS:
             raise ValueError(
@@ -52,6 +67,101 @@ def validate_amendment_paths(changed_files: list[str]) -> list[str]:
             )
         cleaned.append(p)
     return sorted(set(cleaned))
+
+
+def validate_amendment_plan_diff(base_plan: dict[str, Any], new_plan: dict[str, Any]) -> None:
+    """RA1-01: Reject any governance/plan.json edit outside verification-wiring keys."""
+    if not isinstance(base_plan, dict) or not isinstance(new_plan, dict):
+        raise ValueError('oracle amendment touching governance/plan.json requires base_plan and new_plan objects')
+    top_keys = set(base_plan.keys()) | set(new_plan.keys())
+    for k in sorted(top_keys):
+        if k in ('atomic_gates', 'integration_gate'):
+            continue
+        if base_plan.get(k) != new_plan.get(k):
+            raise ValueError(
+                f'oracle amendment cannot modify governance/plan.json top-level key {k!r} '
+                '(requires a new HG1 / Epoch)'
+            )
+    bg = base_plan.get('atomic_gates')
+    ng = new_plan.get('atomic_gates')
+    if not isinstance(bg, dict) or not isinstance(ng, dict) or set(bg.keys()) != set(ng.keys()):
+        raise ValueError('oracle amendment cannot add or remove atomic_gates Work entries')
+    for wid in sorted(bg.keys()):
+        b_gate = bg[wid]
+        n_gate = ng[wid]
+        if not isinstance(b_gate, dict) or not isinstance(n_gate, dict):
+            raise ValueError(f'invalid atomic_gates.{wid} in plan diff')
+        for gk in sorted(set(b_gate.keys()) | set(n_gate.keys())):
+            if gk in ALLOWED_PLAN_AMENDMENT_GATE_KEYS:
+                continue
+            if b_gate.get(gk) != n_gate.get(gk):
+                raise ValueError(
+                    f'oracle amendment cannot modify atomic_gates.{wid}.{gk} '
+                    '(requires a new HG1 / Epoch)'
+                )
+    bi = base_plan.get('integration_gate')
+    ni = new_plan.get('integration_gate')
+    if bi != ni:
+        if not isinstance(bi, dict) or not isinstance(ni, dict):
+            raise ValueError('oracle amendment cannot add or remove integration_gate')
+        for ik in sorted(set(bi.keys()) | set(ni.keys())):
+            if ik in ALLOWED_PLAN_AMENDMENT_IG_KEYS:
+                continue
+            if bi.get(ik) != ni.get(ik):
+                raise ValueError(
+                    f'oracle amendment cannot modify integration_gate.{ik} '
+                    '(requires a new HG1 / Epoch)'
+                )
+
+
+def derive_affected_works_from_files(
+    changed_files: list[str],
+    *,
+    dag_nodes: Any = None,
+    plan: dict[str, Any] | None = None,
+) -> list[str]:
+    """RA1-12: Deterministically derive affected Works from changed_files (shared verify/* -> ALL Works)."""
+    all_works: set[str] = set()
+    for node in (dag_nodes or ()):
+        kind = getattr(node, 'kind', None) or (node.get('kind') if isinstance(node, dict) else '')
+        nid = str(getattr(node, 'id', None) or (node.get('id') if isinstance(node, dict) else ''))
+        if kind == 'Work' and nid:
+            all_works.add(nid)
+    gates = (plan.get('atomic_gates') or {}) if isinstance(plan, dict) else {}
+    if isinstance(gates, dict):
+        all_works.update(str(w) for w in gates.keys())
+    if not all_works:
+        return []
+
+    derived: set[str] = set()
+    for fpath in changed_files:
+        if fpath == 'governance/plan.json':
+            return sorted(all_works)
+        matched_works: set[str] = set()
+        # Match against declared atomic_gates.<wid>.oracle_cmd / testbench or verify/fixtures/<wid>/
+        for wid in sorted(all_works):
+            gate = gates.get(wid) if isinstance(gates, dict) else None
+            if isinstance(gate, dict):
+                ocmd = str(gate.get('oracle_cmd') or '').strip()
+                tb = str(gate.get('testbench') or '').strip()
+                if ocmd and (fpath == ocmd or fpath.endswith('/' + ocmd)):
+                    matched_works.add(wid)
+                if tb and (fpath == tb or fpath.endswith('/' + tb)):
+                    matched_works.add(wid)
+            if fpath.startswith(f'verify/fixtures/{wid}/'):
+                matched_works.add(wid)
+            # Also match explicit Work ID token in filename (e.g. verify/run_osc.py for W_osc)
+            wid_short = wid[2:].lower() if wid.startswith('W_') else wid.lower()
+            base_name = fpath.rsplit('/', 1)[-1].lower()
+            tokens = [t for t in re.split(r'[^a-z0-9]+', base_name) if t]
+            if wid.lower() in tokens or (len(wid_short) >= 2 and wid_short in tokens):
+                matched_works.add(wid)
+        if matched_works:
+            derived.update(matched_works)
+        else:
+            # Shared verify/ utility (e.g. verify/common.py) -> conservatively mark ALL Works stale!
+            return sorted(all_works)
+    return sorted(derived)
 
 
 def compute_amended_stale_works(dag_nodes: Any, affected_works: list[str]) -> list[str]:
@@ -105,6 +215,9 @@ def validate_oracle_amendment(
     existing_count: int = 0,
     max_amendments: int = DEFAULT_MAX_AMENDMENTS_PER_EPOCH,
     dag_nodes: Any = None,
+    plan: dict[str, Any] | None = None,
+    base_plan: dict[str, Any] | None = None,
+    new_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate a proposed or approved post-HG1 Oracle Amendment and return canonical summary."""
     if not isinstance(amendment, dict):
@@ -141,7 +254,14 @@ def validate_oracle_amendment(
     if base_sha == new_sha:
         raise ValueError('oracle amendment new_oracle_tree_sha256 must differ from base_oracle_tree_sha256')
     changed = validate_amendment_paths(amendment['changed_files'])
-    stale_nodes = compute_amended_stale_works(dag_nodes, amendment['affected_works'])
+    # RA1-01: Any edit touching governance/plan.json MUST pass strict verification-only JSON diff!
+    if 'governance/plan.json' in changed:
+        validate_amendment_plan_diff(base_plan or {}, new_plan or {})
+    # RA1-12: Union caller-reported affected_works with works mechanically derived from changed_files
+    # (shared verify/ utilities conservatively invalidate ALL Works).
+    derived_works = derive_affected_works_from_files(changed, dag_nodes=dag_nodes, plan=plan or base_plan)
+    combined_affected = sorted({str(w).strip() for w in amendment['affected_works'] if str(w).strip()} | set(derived_works))
+    stale_nodes = compute_amended_stale_works(dag_nodes, combined_affected)
     est_cpu = amendment['estimated_reverify_cpu_minutes']
     if type(est_cpu) is not int or est_cpu < 0 or est_cpu > 100_000:
         raise ValueError('estimated_reverify_cpu_minutes must be a nonnegative integer')
@@ -158,7 +278,7 @@ def validate_oracle_amendment(
         'base_oracle_tree_sha256': base_sha,
         'new_oracle_tree_sha256': new_sha,
         'changed_files': changed,
-        'affected_works': sorted({str(w).strip() for w in amendment['affected_works']}),
+        'affected_works': combined_affected,
         'stale_nodes': stale_nodes,
         'estimated_reverify_cpu_minutes': est_cpu,
         'direction': direction,
