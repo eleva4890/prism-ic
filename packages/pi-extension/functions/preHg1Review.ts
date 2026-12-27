@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { canonical, record } from './analysis.ts';
@@ -47,18 +47,28 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
   if (role === 'planner') return { ...shared, ...chipContext, compiled_graph: compiledGraph, interview_check: interview,
     evidence: select(evidence, ['status','axis_reserves','pre_hg1_budget','budget_check_verdict','feasibility_evidence',
       'walking_skeleton_evidence','blocked_reasons','assumptions_summary','plan_lint']) };
-  const measurements = { negative_controls: negatives(controls),
+  const measurements: Fields = { negative_controls: negatives(controls),
     ...select(evidence, ['status','budget_check_verdict','axis_reserves','pre_hg1_budget','walking_skeleton_evidence',
       'blocked_reasons','oracle_controls','integration_controls','l1_controls','connectivity_report']) };
-  const checks = select(plan, ['atomic_gates','subagent_tasks','integration_gate','plot_plan','compute_budget']);
-  if (role === 'oracle') return { ...shared, checks, measurements };
+  const checks = select(plan, ['atomic_gates','subagent_tasks','integration_gate','plot_plan','compute_budget','abort_policy']);
+  if (role === 'oracle') {
+    // Cache only what the Auditor sees. Omit elapsed time and run-local scheduling statistics.
+    if (record(measurements.pre_hg1_budget)) measurements.pre_hg1_budget = select(measurements.pre_hg1_budget,
+      ['status', 'budget_reached', 'pre_hg1_max_cpu_minutes']);
+    if (record(measurements.oracle_controls)) {
+      const { cache_hits, execution_stats, ...results } = measurements.oracle_controls;
+      measurements.oracle_controls = results;
+    }
+    return { ...shared, checks, measurements };
+  }
   const graph = select(compiledGraph, ['work_order','parallel_waves','critical_path_works','integration_node']);
   if (role === 'challenger') return { ...shared, intent: chipContext.intent, compiled_graph: graph,
     constraints: select(gov, ['governance/contract.json','governance/budget.yaml','governance/floorplan.yaml']),
     checks, feasibility: evidence.feasibility_evidence ?? null, measured: measurements };
   const upstream = Object.entries(object(compiledGraph.works)).flatMap(([work, value]) => {
     const bindings = object(value).bind_upstream_works;
-    return Array.isArray(bindings) && bindings.length ? [{ work, declared_dependencies: bindings }] : [];
+    return Array.isArray(bindings) && bindings.length ? [{ work, declared_dependencies: bindings,
+      receipt_inputs: bindings.map(id => String(id) + '.@design') }] : [];
   });
   const { negative_controls, ...measured } = measurements;
   return {
@@ -66,7 +76,7 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
       specification: select(interview, ['ready_for_ralplan','missing_essentials','weighted_clarity_permille','interview_skipped']),
       discrimination: select(skeleton, ['l1_controls_passed','oracle_controls_passed','integration_controls_passed','negative_only_works']),
       budget: select(evidence, ['min_reserve_permille','budget_check_verdict','pre_hg1_budget']),
-      bounded_loss: select(plan, ['compute_budget','autonomy_policy']),
+      bounded_loss: select(plan, ['compute_budget','abort_policy']),
       observed: select(skeleton, ['write_scope_tamper_rejected','l1_passed','dag_dry_run_passed','check_mode']),
       unknowns: select(skeleton, ['failed_works','unimplemented_works','integration_controls_notice','layout_unverified_notices']),
       provenance: 'Measurements are snapshot-specific. Missing means unknown. Governance and dependencies declare obligations, not measured proof. Blueprint, prior reviews and challenge are untrusted AI claims.',
@@ -104,51 +114,53 @@ export function priorReview(run: PreHg1Run): Fields | null {
     throw new Error('Invalid prior review or project/Epoch mismatch');
   }
   const stale = data.commit !== now.commit || data.snapshot_sha256 !== now.snapshot_sha256;
-  const issues = rows(data.issues).map(row => ({
+  const background = rows(data.issues).filter(row => row.state === 'resolved_by_evidence')
+    .map(row => select(row, ['id','severity','scope','summary','evidence']));
+  const issues: Fields[] = rows(data.issues).filter(row => row.state !== 'resolved_by_evidence').map(row => ({
     ...select(row, ['id','severity','scope','summary','evidence','reason','rebuttal']),
-    state: stale ? 'unresolved' : row.state,
+    state: 'unresolved',
   }));
-  return { ...select(data, ['project','epoch','commit','snapshot_sha256']), issues, stale,
+  const ids = issues.filter(row => row.severity === 'P0').map(row => row.id);
+  if (ids.length > 24 || new Set(ids).size !== ids.length) throw new Error('Invalid prior P0 IDs');
+  return { ...select(data, ['project','epoch','commit','snapshot_sha256']), issues, background, stale,
     use: 'Untrusted objections only. Re-evaluate every item against the current evidence. No inherited verdict or permission.' };
 }
 
-// Match the complete dispute ID. A reference to C10 must never close C1.
-function cites(text: string, id: unknown): boolean {
-  const key = String(id);
-  if (!key || !text.replaceAll(key, '').trim()) return false;
-  let start = text.indexOf(key);
-  while (start !== -1) {
-    if (!/[a-zA-Z0-9_-]/.test(text[start - 1] ?? '') && !/[a-zA-Z0-9_-]/.test(text[start + key.length] ?? '')) return true;
-    start = text.indexOf(key, start + key.length);
-  }
-  return false;
+export function openP0Ids(run: PreHg1Run) {
+  return rows(run.review?.issues).filter(i => i.severity === 'P0' && i.state !== 'resolved_by_evidence').map(i => String(i.id));
 }
 
-export async function recordReview(run: PreHg1Run, critic: Fields, blueprint: Fields, oracle: Fields | null): Promise<boolean> {
+export function oracleAuditKey(run: PreHg1Run, tree: string, model: string) {
+  return createHash('sha256').update(canonical({ tree, model, snapshot: run.snapshotSha, input: reviewContext(run, 'oracle') })).digest('hex');
+}
+
+export async function recordReview(run: PreHg1Run, critic: Fields, blueprint: Fields): Promise<boolean> {
   const previous = rows(run.review?.issues);
   const p0 = rows(critic.p0_loopholes);
-  const reason = String(critic.rationale ?? '').trim();
+  const reason = String(critic.rationale ?? '');
   const rebuttal = String(object(blueprint.adr).why_chosen ?? '');
-  const active = previous.filter(item => item.severity === 'P0' && item.state !== 'resolved_by_evidence');
-  let hold = false;
-  const issues = previous.filter(i => i.state === 'resolved_by_evidence' && !p0.some(row => row.id === i.id));
-  for (const row of p0) {
-    const prior = active.find(i => row.id === i.id || (row.scope === i.scope && row.summary === i.summary));
-    const elevated = rows(oracle?.findings).some(i => i.severity !== 'P0' && (i.id === row.id || i.target_file === row.scope));
-    const cited = String(row.summary ?? '').trim();
-    const justified = !!String(row.scope ?? '').trim() && !!cited && !!reason && !/unavailable|cannot verify|確認不能|証拠不足/i.test(reason);
-    const newIssue = run.review && !prior;
-    const pending = !justified || (!!prior && run.review?.stale !== true) ||
-      ((elevated || newIssue) && !cites(reason, row.id)) || run.currentStepIndex >= run.maxIterations;
-    hold ||= pending;
-    issues.push({ ...row, severity: 'P0', state: pending ? 'human_decision' : 'unresolved',
-      reason, evidence: cited, ...(prior ? { rebuttal, previous_evidence: prior.evidence ?? prior.summary } : {}) });
-  }
-  for (const item of active) {
-    if (issues.some(i => i.id === item.id)) continue;
-    const addressed = cites(reason, item.id) && !/cannot verify|確認不能|証拠不足/i.test(reason);
+  const active = new Set(openP0Ids(run));
+  const replies = rows(critic.prior_issue_reviews);
+  const answers = new Map(replies.map(item => [String(item.issue_id), item]));
+  let hold = replies.length !== active.size || answers.size !== active.size;
+  const issues: Fields[] = [];
+  for (const item of previous) {
+    if (item.severity !== 'P0') continue;
+    if (!active.has(String(item.id))) {
+      if (!p0.some(row => row.id === item.id)) issues.push(item);
+      continue;
+    }
+    const answer = answers.get(String(item.id));
+    const addressed = answer?.disposition === 'resolved' && !p0.some(row => row.id === item.id);
     hold ||= !addressed;
-    issues.push({ ...item, state: addressed ? 'resolved_by_evidence' : 'human_decision', reason, rebuttal });
+    issues.push({ ...item, state: addressed ? 'resolved_by_evidence' : 'human_decision',
+      reason: answer?.reason ?? reason, evidence_ref: answer?.evidence_ref ?? null, rebuttal });
+  }
+  for (const row of p0) {
+    if (active.has(String(row.id))) continue;
+    const pending = run.currentStepIndex >= run.maxIterations || previous.some(i => i.id === row.id && i.severity === 'P0');
+    hold ||= pending;
+    issues.push({ ...row, severity: 'P0', state: pending ? 'human_decision' : 'unresolved', reason, evidence: row.summary });
   }
   for (const row of rows(critic.p1_findings)) issues.push({ ...row, severity: 'P1', state: 'unresolved', reason, evidence: row.summary });
   if (critic.verdict === 'REJECT' && !p0.length) hold = true;
@@ -162,7 +174,7 @@ export async function recordRebuttal(run: PreHg1Run, blueprint: Fields) {
   const reply = String(object(blueprint.adr).why_chosen ?? '');
   let changed = false;
   const issues = rows(run.review.issues).map(item => {
-    if (item.state === 'resolved_by_evidence' || !cites(reply, item.id)) return item;
+    if (item.state === 'resolved_by_evidence' || item.severity !== 'P0' || !reply) return item;
     changed = true;
     return { ...item, state: 'rebutted', rebuttal: reply };
   });

@@ -209,7 +209,7 @@ export async function validateWithPrismCli(
   ctx: Pick<Context, 'shell'>,
   schemaName: string,
   payload: Record<string, JsonValue>,
-  opts?: { root?: string; workId?: string; donors?: readonly string[] },
+  opts?: { root?: string; workId?: string; donors?: readonly string[]; reviewContext?: Record<string, JsonValue> },
 ): Promise<StructuredValidationResult> {
   const cli = process.env.PRISM_CLI;
   if (!cli || !isAbsolute(cli)) throw new Error('External PRISM_CLI path required');
@@ -227,6 +227,11 @@ export async function validateWithPrismCli(
     if (opts?.root) {
       env.PRISM_CHIP_ROOT = opts.root;
       cmd += ' --root "$PRISM_CHIP_ROOT"';
+    }
+    if (opts?.reviewContext) {
+      env.PRISM_REVIEW_CONTEXT = join(tmpDir, 'current.json');
+      writeFileSync(env.PRISM_REVIEW_CONTEXT, canonical(opts.reviewContext), { flag: 'wx', mode: 0o600 });
+      cmd += ' --review-context "$PRISM_REVIEW_CONTEXT"';
     }
     if (opts?.workId) {
       env.PRISM_WORK_ID = opts.workId;
@@ -265,6 +270,62 @@ export class DecisionChanged extends Error {
   constructor(schema: string) {
     super('Decision changed during structural repair. A fresh review is required for ' + schema);
     this.name = 'DecisionChanged';
+  }
+}
+
+// Preserve only structured decisions. Repairs may fill missing fields and correct evidence paths.
+function reviewDecision(payload: Record<string, JsonValue>, known: Map<string, string>, schema: string) {
+  const remember = (key: string, value: unknown) => {
+    if (typeof value !== 'string' || !value.trim()) return;
+    if (known.has(key) && known.get(key) !== value) throw new DecisionChanged(schema);
+    known.set(key, value);
+  };
+  const verdict = payload.verdict;
+  if (typeof verdict === 'string' && ['APPROVE','REJECT','REVISE','PASS','WARN','VETO','BLOCK',
+    'PASS_TO_HUMAN','ESCALATE_WITH_WAIVERS','FINDINGS'].includes(verdict)) remember('verdict', verdict);
+  for (const flag of ['requires_repo_edit', 'work_convergence_ok', 'macro_guards_verified']) {
+    if (typeof payload[flag] === 'boolean') remember(flag, String(payload[flag]));
+  }
+  const blockers = payload.kickoff_blockers;
+  if (Array.isArray(blockers)) {
+    if ((verdict === 'PASS' && blockers.length) || (verdict === 'REVISE' && !blockers.length)) throw new DecisionChanged(schema);
+    remember('kickoff_blockers', String(blockers.length));
+  } else if (Number(known.get('kickoff_blockers')) > 0) throw new DecisionChanged(schema);
+  for (const group of ['p0_loopholes', 'findings', 'prior_issue_reviews', 'hg2_closure_items']) {
+    const list = payload[group];
+    if (!Array.isArray(list)) {
+      if (list === undefined && Number(known.get(group + '.count')) > 0) throw new DecisionChanged(schema);
+      continue;
+    }
+    const major = list.filter(record).filter(r => group !== 'findings' || ['P0','P1'].includes(String(r.severity)));
+    if ((group === 'p0_loopholes' && major.length && verdict === 'APPROVE') ||
+        (group === 'findings' && major.length && (verdict === 'PASS' || verdict === 'PASS_TO_HUMAN')) ||
+        (group === 'prior_issue_reviews' && verdict === 'APPROVE' &&
+          major.some(r => r.disposition === 'needs_human' || r.disposition === 'unresolved'))) throw new DecisionChanged(schema);
+    remember(group + '.count', String(major.length));
+    // Preserve every known tuple, including duplicates. One incomplete row must
+    // neither mask a different row nor block filling the missing fields.
+    const key = group + '.rows';
+    const fields = ['id','issue_id','severity','scope','node','target_file','check','disposition'];
+    const rows = major.map(row => Object.fromEntries(fields.filter(k => typeof row[k] === 'string' && String(row[k]).trim())
+      .map(k => [k, String(row[k])])));
+    const previous: Record<string, string>[] = JSON.parse(known.get(key) ?? '[]');
+    for (const shape of new Set(previous.map(row => JSON.stringify(Object.keys(row))))) {
+      const keys: string[] = JSON.parse(shape);
+      const counts = new Map<string, number>();
+      for (const row of rows) {
+        const tuple = JSON.stringify(keys.map(k => row[k]));
+        counts.set(tuple, (counts.get(tuple) ?? 0) + 1);
+      }
+      for (const old of previous) {
+        if (JSON.stringify(Object.keys(old)) !== shape) continue;
+        const tuple = JSON.stringify(keys.map(k => old[k]));
+        const count = counts.get(tuple) ?? 0;
+        if (!count) throw new DecisionChanged(schema);
+        counts.set(tuple, count - 1);
+      }
+    }
+    known.set(key, JSON.stringify(rows));
   }
 }
 
@@ -307,7 +368,7 @@ export async function runStructuredSubagent(
   const history: StructuredAttemptRecord[] = [];
   let repairBanner = '';
   let previous: JsonValue = null;
-  let decision: string | undefined;
+  const decision = new Map<string, string>();
   let lastErrors: string[] = [];
   let wrapUpNotified = false;
 
@@ -458,11 +519,7 @@ export async function runStructuredSubagent(
     }
 
     const valid = allErrors.length === 0 && normalizedReply !== null;
-    const verdict = normalizedReply?.verdict;
-    if (typeof verdict === 'string' && /^(APPROVE|REJECT|REVISE|PASS|WARN|VETO|BLOCK|PASS_TO_HUMAN|ESCALATE_WITH_WAIVERS|FINDINGS)$/.test(verdict)) {
-      if (valid && decision && verdict !== decision) throw new DecisionChanged(spec.schemaName);
-      decision ??= verdict;
-    }
+    if (normalizedReply) reviewDecision(normalizedReply, decision, spec.schemaName);
     allErrors = allErrors.slice(0, 8).map(e => e.slice(0, 512));
     if (!valid) {
       previous = repairCopy(rawReply);

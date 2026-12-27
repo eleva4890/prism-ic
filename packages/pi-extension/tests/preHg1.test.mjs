@@ -76,6 +76,7 @@ const MOCK_CRITIC_SCHEMA = {
     verdict: { type: 'string', enum: ['APPROVE', 'REJECT'] },
     requires_repo_edit: { type: 'boolean' },
     p0_loopholes: { type: 'array' },
+    prior_issue_reviews: { type: 'array' },
     p1_findings: { type: 'array' },
     macro_guards_verified: { type: 'boolean' },
     rationale: { type: 'string' },
@@ -300,6 +301,9 @@ function makeCtx({
           snapshot_sha256: SNAP,
           verdict,
           requires_repo_edit: repoEdit,
+          prior_issue_reviews: (criticSeq[idx - 1] === 'REJECT' ? (criticLoopholesSeq?.[idx - 1] ?? [{ id: 'P0-1' }]) : [])
+            .map(row => ({ issue_id: row.id, disposition: verdict === 'APPROVE' ? 'resolved' : 'unresolved',
+              evidence_ref: 'planner_blueprint.adr.decision', reason: 'Rechecked the revised blueprint.' })),
           p0_loopholes: customLoopholes ?? (verdict === 'REJECT' ? [{ id: 'P0-1', scope: 'W_analog', summary: 'Missing ss corner check' }] : []),
           p1_findings: [],
           macro_guards_verified: macroVerified,
