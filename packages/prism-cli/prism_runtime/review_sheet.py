@@ -862,6 +862,10 @@ def hg2_review_md(
         '',
         f'* **Architect Design Rationale (`ai_unverified`)**: {architect_rationale or "HG1 で凍結した Hard Spec と安定性・電力トレードオフを満たす構成を採用。"}',
         f'* **Independent Peer Reviewer (`{l1["model_id"]}`, `ai_unverified`)**: {audit["rationale"]}',
+        *[f'* 要照合 `{key}`（{action}）｜指摘と根拠: {refs}'
+          for key, ok in (audit.get('integrity_checks') or {}).items() if not ok
+          for action in ['凍結・測定証拠を再照合' if key in ('hg1_oracle_intact', 'test_conditions_valid') else '人間が物理的影響を裁定']
+          for refs in [', '.join(f'{r["id"]} ({r["evidence_ref"]})' for r in audit['findings']) or 'Layer-0 停止']],
         '<!-- AI_COMMENTARY_END -->',
         '',
     ])

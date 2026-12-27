@@ -17,7 +17,7 @@ from typing import Any
 
 from .analysis import AUDIT, EDV, HASH, ID, TEXT, validate_audit
 from .canonical import canonical, digest
-from .hg2_dossier import RECOMMENDATIONS, SEVERITIES, VERDICTS as HG2_VERDICTS, WAIVER_ASSESSMENTS
+from .hg2_dossier import RECOMMENDATIONS, SEVERITIES, VERDICTS as HG2_VERDICTS, WAIVER_ASSESSMENTS, unsupported_integrity_objection
 from .pre_hg1 import (
     DIMENSION_WEIGHTS,
     INTENT_SCHEMA,
@@ -1006,6 +1006,9 @@ def validate_structured_output(
                     })
 
         elif schema_name == 'hg2_reviewer_audit':
+            if unsupported_integrity_objection(payload):
+                errors.append({'path': '$.findings', 'code': 'unsupported_integrity_objection',
+                               'message': 'negative integrity check requires a finding with evidence_ref'})
             findings = payload.get('findings') or []
             waivers = payload.get('waivers') or []
             waiver_ids = {str(w.get('id') or '') for w in waivers}

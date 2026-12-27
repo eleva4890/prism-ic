@@ -240,6 +240,12 @@ def validate_layer0(layer0):
     return computed
 
 
+def unsupported_integrity_objection(audit):
+    """A negative check needs an actual finding. Existing Layer-0 blocks remain reportable."""
+    return (any(v is False for v in audit['integrity_checks'].values())
+            and not any(str(item.get('evidence_ref') or '').strip() for item in audit['findings']))
+
+
 def validate_reviewer_audit(audit, models, layer0):
     """Verify Layer-1 independent cross-vendor Reviewer audit and enforce asymmetric Veto rules."""
     expected_reviewer = assurance.independent_reviewer(models)
@@ -318,6 +324,8 @@ def validate_reviewer_audit(audit, models, layer0):
             p1_ids.append(fid)
 
     layer0_ok = layer0['all_can_tapeout']
+    if layer0_ok and unsupported_integrity_objection(audit):
+        raise ValueError('negative integrity check requires a finding with evidence_ref')
     verdict = audit['verdict']
     if (p0_ids or not layer0_ok) and verdict != 'BLOCK':
         raise ValueError('P0 findings or Layer-0 hard failures require verdict=BLOCK')

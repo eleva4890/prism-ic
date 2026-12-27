@@ -556,6 +556,51 @@ def _build_ralplan_from_evidence(intent: dict, ev_pass: dict, *, promoted_guard_
 
 
 class PreHg1Tests(unittest.TestCase):
+    def test_kickoff_evaluation_mock_responses_satisfy_real_critic_schema(self) -> None:
+        from collections import Counter
+
+        from prism_core.schemas import validate_structured_output
+
+        cases = json.loads((Path(__file__).resolve().parents[2] / 'pi-extension/tests/kickoff-cases.json').read_bytes())
+        self.assertEqual(Counter(c['expected'] for c in cases), {'P0': 3, 'OK': 2, 'FALSE_POSITIVE': 2, 'HG2': 2, 'HOLD': 1})
+        self.assertEqual(len({c['id'] for c in cases}), 10)
+        for case in cases:
+            key, mock = case['id'], case['mock']
+            finding = {'id': key, 'scope': 'W_a', 'summary': key + ': ' + case['fact']}
+            closure = {'id': key, 'node': 'W_a', 'check': key, 'summary': case['fact'], 'rationale': case['rationale']}
+            response = {
+                'model': 'openai-codex/gpt-6.3-astra:high', 'snapshot_sha256': 'a' * 64,
+                'verdict': mock['verdict'], 'requires_repo_edit': False, 'macro_guards_verified': True,
+                'p0_loopholes': [finding] if mock['verdict'] == 'REJECT' else [], 'p1_findings': [],
+                'hg2_closure_items': [closure] if mock['hg2'] else [], 'rationale': case['rationale'],
+            }
+            result = validate_structured_output('critic_review', response)
+            self.assertTrue(result['valid'], (key, result['errors']))
+
+    def test_diff_full_file_is_external_and_not_a_permission(self):
+        with TemporaryDirectory() as tmp:
+            chip = Path(tmp) / 'chip'
+            base = _init_chip_repo(chip)
+            script = chip / 'verify/limits.py'
+            for value in (10, 20):
+                script.write_text('\n'.join(f'LIM_{i}_MAX = {value}' for i in range(86)))
+                _git(chip, 'add', 'verify/limits.py')
+                _git(chip, 'commit', '-qm', 'synthetic limits')
+                if value == 10:
+                    base = _git(chip, 'rev-parse', 'HEAD')
+            target = Path(tmp) / 'full.json'
+            args = ['pre-hg1-diff', '--root', str(chip), '--base', base, '--json', '--full-out']
+            buf = StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(main([*args, str(target)]), 0)
+            self.assertEqual(len(json.loads(buf.getvalue())['relaxations']), 64)
+            full = json.loads(target.read_text())
+            self.assertEqual(len(full['relaxations']), 86)
+            self.assertFalse(full['can_promote'] or full['can_approve_from_file'])
+            with redirect_stdout(StringIO()):
+                self.assertNotEqual(main([*args, str(chip / 'forbidden.json')]), 0)
+            self.assertFalse((chip / 'forbidden.json').exists())
+
     def test_interview_ambiguity_gate_and_single_question_discipline(self):
         intent = _sample_intent()
         res = evaluate_interview_ambiguity(intent)
@@ -797,6 +842,23 @@ class PreHg1Tests(unittest.TestCase):
                 rc_ev = main(['ralplan-evidence', '--root', str(chip), '--output', str(ev_path), '--json'])
             self.assertEqual(rc_ev, 0)
             ev_doc = json.loads(ev_path.read_text(encoding='utf-8'))
+
+            record = _build_ralplan_from_evidence(intent_e2, ev_doc)
+            record['iterations'][-1]['critic_review']['macro_guards_verified'] = False
+            rp_path.write_text(json.dumps(record))
+            empty = {'promoted_assertions': [], 'proven_infeasibilities': []}
+            for source, expected in [(None, 'PND-MACRO-SOURCE'), ({}, 'PND-MACRO-SOURCE'),
+                                     (guards, 'PND-MACRO-CRITIC'), (empty, '')]:
+                argv = ['ralplan-check', '--root', str(chip), '--intent', str(intent_path), '--ralplan', str(rp_path), '--json']
+                if source is not None:
+                    guards_path.write_text(json.dumps(source))
+                    argv += ['--prior-guards', str(guards_path)]
+                buf = StringIO()
+                with redirect_stdout(buf):
+                    self.assertEqual(main(argv), int(bool(expected)), buf.getvalue())
+                if expected:
+                    self.assertIn(expected, [item['code'] for item in json.loads(buf.getvalue())['pending_checks']])
+            guards_path.write_text(json.dumps(guards))
 
             # 3. Without promoted_from_guard_id -> ralplan-check exits 1!
             rp_missing_guard = _build_ralplan_from_evidence(intent_e2, ev_doc)

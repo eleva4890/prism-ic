@@ -97,6 +97,16 @@ def _audit(*, verdict='ESCALATE_WITH_WAIVERS', findings=None, waivers=None):
 
 
 class HG2DossierTests(unittest.TestCase):
+    def test_negative_integrity_needs_evidence_for_each_flag(self):
+        for key in _audit()['integrity_checks']:
+            clean = _audit(verdict='PASS_TO_HUMAN', findings=[], waivers=[])
+            clean['integrity_checks'][key] = False
+            with self.assertRaisesRegex(ValueError, 'negative integrity'):
+                build_manifest(_layer0(all_ok=True), clean, MODELS)
+            supported = _audit()
+            supported['integrity_checks'][key] = False
+            self.assertEqual(build_manifest(_layer0(all_ok=True), supported, MODELS)['escalation_state'], 'READY_WITH_WAIVERS')
+
     def test_waiver_escalation_requires_full_acceptance_and_hardware_signature(self):
         manifest = build_manifest(_layer0(), _audit(), MODELS)
         self.assertEqual(manifest['schema'], MANIFEST_SCHEMA)

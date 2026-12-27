@@ -708,6 +708,24 @@ def validate_ralplan_record(
     classify_mechanical_risks(
         risks, fe_report=last['feasibility_evidence']['report'], fe_eval=fe_eval, ws=ws, policy=policy, budget=budget,
     )
+    if isinstance(plan, dict) and 'epoch' in plan and plan['epoch'] != ep:
+        raise ValueError('ralplan.epoch must match the committed plan epoch')
+    if ep > 1:
+        promoted = prior_guards.get('promoted_assertions') if isinstance(prior_guards, dict) else None
+        # Only an explicitly supplied complete compiled set may stand for an empty set.
+        valid = (isinstance(prior_guards, dict) and isinstance(promoted, list)
+                 and isinstance(prior_guards.get('proven_infeasibilities'), list)
+                 and all(isinstance(row, dict) and isinstance(row.get('id'), str)
+                         and 0 < len(row['id']) <= 64 and row['id'].strip() == row['id']
+                         and isinstance(row.get('assertion'), str) and row['assertion'].strip() for row in promoted)
+                 and len({row['id'] for row in promoted}) == len(promoted))
+        if not valid:
+            prior_guards = None
+            risks['pending_checks'].append({
+                'code': 'PND-MACRO-SOURCE', 'scope': 'PeerReview', 'category': 'Prior-Epoch Guard Set Unknown',
+                'summary': '前 Epoch の引継ぎ対象が未確認です。空集合とは判定できません。',
+                'resolution': '前 Epoch から取得した完全な macro_compiled_guards.json を --prior-guards に指定してください。',
+            })
     pre_mortem_bindings = _classify_pre_mortem(risks, bp, ws, plan, prior_guards)
     if fe_eval['feasible']:
         _classify_reviews(risks, last, ep, models, prior_guards)
