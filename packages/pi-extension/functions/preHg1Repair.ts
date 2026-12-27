@@ -10,7 +10,7 @@ import {
   quarantineAndResetCommit,
   readCommittedChipContext,
   readHeadFile,
-  readPersistedOwnerBase,
+  readPersistedOwnerBase, requireAncestor,
   resolveOwnerBaseStateFile,
   runCompileGraph,
   runDeterministicEvidence,
@@ -124,20 +124,30 @@ function relaxationBlockers(unapproved: Fields[], next_action: string): BlockedR
   }));
 }
 
-/** J-04 / J-05 / V-15 / V-21: fail-closed condition diff against explicit base_revision OR persisted owner baseline. */
+/** Check every distinct owner baseline before advancing the saved commit. */
 export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult | null> {
   const { ctx, opts, commitSha } = run;
-  if (!commitSha || commitSha === NO_COMMIT) return null;
+  if (!commitSha || commitSha === NO_COMMIT) throw new Error('Cannot verify baseline HEAD');
   const baseFile = resolveOwnerBaseStateFile(opts.cacheDir ?? opts.resumeDir);
-  const base = opts.baseRevision ?? await readPersistedOwnerBase(ctx, baseFile, commitSha);
-  if (!base) {
-    // First observed clean commit -> establish owner baseline externally
-    writePersistedOwnerBase(baseFile, commitSha);
-    return null;
+  const prior = await readPersistedOwnerBase(ctx, baseFile, commitSha);
+  const dir = opts.cacheDir ?? opts.resumeDir;
+  if (!prior && dir && existsSync(join(dir, 'pre_hg1_cpu_ledger.json'))) throw new Error('Missing owner baseline. Restore it before resuming.');
+  const bases = [...new Set([prior, opts.baseRevision].filter((b): b is string => !!b && b !== commitSha))];
+  for (const [index, base] of bases.entries()) {
+    const name = index + 1 === bases.length ? 'PreHg1ConditionDiff.json' : 'PreHg1ConditionDiff-saved.json';
+    const blocked = await checkBaseline(run, base, name, base !== prior);
+    if (blocked) return blocked;
   }
+  if (prior !== commitSha) writePersistedOwnerBase(baseFile, commitSha);
+  return null;
+}
+
+async function checkBaseline(run: PreHg1Run, base: string, name: string, verifyAncestor: boolean) {
+  const { ctx, commitSha } = run;
   let diff: Fields | null;
   try {
     diff = run.lastConditionDiff = await runPreHg1Diff(ctx, base, commitSha);
+    if (verifyAncestor && diff) await requireAncestor(ctx, String(diff.base_revision), commitSha);
   } catch (err) {
     const blocked = diffFailure(
       `base_revision (${base.slice(0, 16)})`, err,
@@ -147,8 +157,9 @@ export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult
     run.emitLive({ ...DIFF_MODEL, action: 'Condition Diff Guard Error', outcome: 'ERROR', summary, blocked });
     return run.finish('DIFF_CHECK_FAILED', 'condition_diff_error', { tail: { blocked_reasons: blocked, summary_text: summary } });
   }
-  if (!diff) return null;
-  await run.save('PreHg1ConditionDiff.json', diff);
+  if (!diff) throw new Error('Missing baseline comparison');
+  await run.save(name, diff);
+  if (!run.archive[name]) throw new Error('Missing baseline diff evidence');
   const unapproved = unapprovedRelaxations(run, diff);
   if (unapproved.length > 0) {
     const blocked = relaxationBlockers(
@@ -166,8 +177,6 @@ export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult
       },
     });
   }
-  // Clean or explicitly approved against baseline -> advance persisted owner baseline
-  writePersistedOwnerBase(baseFile, commitSha);
   return null;
 }
 
@@ -430,7 +439,9 @@ export async function runRepairStep(run: PreHg1Run, iteration: number, schema: J
     typeof patch.commit_message === 'string' ? patch.commit_message : `fix(pre-hg1): ${finding.id}`,
     patch.edits,
   );
-  if (applied.newHead) run.commitSha = applied.newHead;
+  if (!applied.newHead || (applied.committed ? applied.newHead === prevHead : applied.newHead !== prevHead))
+    throw new Error('Unexpected repair HEAD. Check the commit against the saved baseline before resuming.');
+  run.commitSha = applied.newHead;
   run.lastHandoff = record(patch.handoff) ? patch.handoff : null;
   if (applied.committed && prevHead && run.commitSha && prevHead !== run.commitSha) {
     const rejected = await guardStepCommit(run, iteration, finding, prevHead);
@@ -572,6 +583,7 @@ async function guardStepCommit(run: PreHg1Run, iteration: number, finding: Findi
   if (!diff) return null;
   run.lastConditionDiff = diff;
   await run.save(`PreHg1ConditionDiff-step${iteration}.json`, diff);
+  if (!run.archive[`PreHg1ConditionDiff-step${iteration}.json`]) throw new Error('Missing step diff evidence');
   const unapproved = unapprovedRelaxations(run, diff);
   if (unapproved.length > 0) {
     // J-05: Never leave a rejected relaxation commit on HEAD; quarantine & reset to prevHead!

@@ -221,6 +221,7 @@ export class PreHg1Run {
   timeoutHandoffs = 0;
   lastHandoff: Fields | null = null;
   review: Fields | null = null;
+  priorIssueIds: string[] = [];
   reviewDir: string | null = null;
   priorGuards: Fields | null = null;
   planEpoch = 1;
@@ -672,7 +673,9 @@ async function loadChipContext(run: PreHg1Run) {
 
 async function runPreHg1Workflow(run: PreHg1Run): Promise<WorkflowResult> {
   try {
-    run.commitSha = await resolveHeadCommitSha(run.ctx) ?? run.commitSha;
+    const head = await resolveHeadCommitSha(run.ctx);
+    if (!head) throw new Error('Cannot read HEAD. Check the repository and initial commit before resuming.');
+    run.commitSha = head;
     if (run.opts.interviewUnspecified) return requireInterviewChoice(run);
     const stopped = await guardCleanWorktree(run) ?? await runInterviewGate(run);
     if (stopped) return stopped;

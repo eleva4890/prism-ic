@@ -27,6 +27,7 @@ import re
 from typing import Any
 
 from .canonical import canonical
+from .plan import TOP_REQUIRED_STAGES
 
 PRE_HG1_DIFF_SCHEMA = 'prism.pre-hg1-diff/v1'
 
@@ -211,6 +212,7 @@ def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
     scalars: dict[str, tuple[str, int]] = {}  # key -> (typed_val, lineno)
     sweeps: dict[str, tuple[str, list[Any], int]] = {}  # key -> ('num'|'str', sorted_vals, lineno)
     returns: dict[str, list[tuple[str, int]]] = {}  # fn_name -> [(expr_kind, lineno)]
+    assertions: list[str] = []
     assert_count = 0
     trivial_true_asserts = 0
     pass_literals = 0
@@ -299,6 +301,7 @@ def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
                     kind = 'expr:' + ast.dump(stmt.value, include_attributes=False)
                 returns.setdefault(fn_key, []).append((kind, stmt.lineno))
             elif isinstance(stmt, ast.Assert):
+                assertions.append(ast.dump(stmt.test, include_attributes=False))
                 assert_count += 1
                 if isinstance(stmt.test, ast.Constant) and stmt.test.value is True:
                     trivial_true_asserts += 1
@@ -336,6 +339,7 @@ def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
         'sweeps': sweeps,
         'returns': returns,
         'functions': functions,
+        'assertions': assertions,
         'assert_count': assert_count,
         'trivial_true_asserts': trivial_true_asserts,
         'pass_literals': pass_literals,
@@ -363,6 +367,21 @@ def _line_diff_unclassified(
     h_norm = [_norm(x) for x in head_lines]
     b_counts = Counter(x for x in b_norm if x)
     h_counts = Counter(x for x in h_norm if x)
+    # Ignore shifts from added/deleted lines, but keep relative order and indentation
+    # of unchanged statements even alongside separately classified limit edits.
+    stable = {line for line, count in b_counts.items() if count == h_counts[line]}
+
+    def retained(lines: list[str], normalized: list[str]) -> list[tuple[int, str]]:
+        return [(len(raw) - len(raw.lstrip()), code) for raw, code in zip(lines, normalized) if code in stable]
+
+    if base_lines != head_lines and (b_counts == h_counts or retained(base_lines, b_norm) != retained(head_lines, h_norm)):
+        try:
+            old = ast.dump(ast.parse('\n'.join(base_lines)))
+            new = ast.dump(ast.parse('\n'.join(head_lines)))
+        except SyntaxError:
+            old, new = '\n'.join(base_lines), '\n'.join(head_lines)
+        if old != new:
+            return [{'file': vpath, 'line': 1, 'before': old, 'after': new}]
     # Lines whose net count changed (removed or added copies)
     removed_deficit = b_counts - h_counts
     added_surplus = h_counts - b_counts
@@ -571,9 +590,13 @@ def compute_pre_hg1_condition_diff(
         # weakenings (tolerances, max_oracle_amendments, check_stages, check_tiers, waived_stages, timeouts)
         # as relaxations so --fail-on-relaxation and Pi guard catch them fail-closed.
         _TIER_RANK = {'T0': 0, 'T1': 1, 'T2': 2}
-        _TOP_STAGES_SET = frozenset({'drc', 'lvs', 'pex_post_sim'})
+        _TOP_STAGES_SET = frozenset(TOP_REQUIRED_STAGES)
 
         def _is_sensitive_plan_relaxation(path: str, old_val: Any, new_val: Any) -> bool:
+            if path == 'integration_gate.pre_hg1_control_mode':
+                return new_val == 'negative_only' and old_val != 'negative_only'
+            if path.startswith('subagent_tasks.') and path.endswith('.max_attempts'):
+                return type(old_val) is int and type(new_val) is int and new_val > old_val
             if path.startswith('measurement_tolerances'):
                 return (type(new_val) is int and (type(old_val) is not int or new_val > old_val))
             if path == 'max_oracle_amendments':
@@ -591,14 +614,29 @@ def compute_pre_hg1_condition_diff(
         def _diff_plan_misc(prefix: str, old_obj: Any, new_obj: Any) -> None:
             if old_obj == new_obj:
                 return
+            # Compare per-check guarantees even if the entire optional mapping disappeared.
+            if prefix.endswith(('.check_stages', '.check_tiers')) and new_obj is None:
+                new_obj = {}
             if isinstance(old_obj, dict) and isinstance(new_obj, dict):
+                if prefix == 'integration_gate':
+                    old_obj = {'pre_hg1_control_mode': 'full', **old_obj}
+                    new_obj = {'pre_hg1_control_mode': 'full', **new_obj}
                 for key in sorted(set(old_obj) | set(new_obj)):
                     sub_path = f'{prefix}.{key}' if prefix else str(key)
                     if key not in old_obj:
                         bkt = relaxations if (key == 'waived_stages' or _is_sensitive_plan_relaxation(sub_path, None, new_obj[key])) else needs_review
                         _add(bkt, 'governance/plan.json', 'plan_field_added', sub_path, '<absent>', str(new_obj[key]), f'plan.json field {sub_path} added')
                     elif key not in new_obj:
-                        bkt = relaxations if prefix in ('', 'integration_gate', 'timeouts') else needs_review
+                        if (prefix == 'integration_gate' and key == 'pre_hg1_negative_only_reason'
+                                and new_obj['pre_hg1_control_mode'] == 'full'):
+                            _add(needs_review, 'governance/plan.json', 'plan_field_removed', sub_path,
+                                 str(old_obj[key]), '<removed>', 'Deferral rationale removed on full verification')
+                            continue
+                        if key in ('check_tiers', 'check_stages') and isinstance(old_obj[key], dict):
+                            _diff_plan_misc(sub_path, old_obj[key], {})
+                            continue
+                        bkt = relaxations if (prefix in ('', 'integration_gate', 'timeouts')
+                                              or _is_sensitive_plan_relaxation(sub_path, old_obj[key], None)) else needs_review
                         _add(bkt, 'governance/plan.json', 'plan_field_removed', sub_path, str(old_obj[key]), '<removed>', f'plan.json field {sub_path} removed')
                     else:
                         _diff_plan_misc(sub_path, old_obj[key], new_obj[key])
@@ -638,6 +676,10 @@ def compute_pre_hg1_condition_diff(
     # 4. verify/*.py (True Python AST diff — catches all 15 J-06 classes fail-closed!)
     verify_py_files = sorted(k for k in changed_files if k.startswith('verify/') and k.endswith('.py'))
     for vpath in verify_py_files:
+        if vpath not in head_files:
+            _add(relaxations, vpath, 'verify_file_removed', vpath, hashlib.sha256(base_files[vpath]).hexdigest(),
+                 '<removed>', f'Verification file {vpath} was deleted ({len(base_files[vpath])} bytes)')
+            continue
         fb = _extract_ast_facts(base_files.get(vpath))
         fh = _extract_ast_facts(head_files.get(vpath))
         covered_lines: set[int] = set()
@@ -786,9 +828,9 @@ def compute_pre_hg1_condition_diff(
                     vpath,
                     'predicate_replaced_with_true',
                     f'{fn_name}.return',
-                    f'const_true_count={b_true_cnt}',
-                    f'const_true_count={len(h_true_items)}',
-                    f'Function {fn_name} in {vpath} replaced predicate with constant True/Pass (line {ln})',
+                    json.dumps([expr for expr, _ in ret_b[fn_name]]),
+                    json.dumps([expr for expr, _ in ret_h[fn_name]]),
+                    f'Function {fn_name} in {vpath} replaced predicate with constant True/Pass (line {ln}, {b_true_cnt} -> {len(h_true_items)})',
                     line=ln,
                 )
         if fh['assert_count'] < fb['assert_count'] or fh['trivial_true_asserts'] > fb['trivial_true_asserts']:
@@ -797,9 +839,9 @@ def compute_pre_hg1_condition_diff(
                 vpath,
                 'assertion_removed_or_trivialized',
                 f'{vpath}.assert',
-                f'asserts={fb["assert_count"]},trivial={fb["trivial_true_asserts"]}',
-                f'asserts={fh["assert_count"]},trivial={fh["trivial_true_asserts"]}',
-                f'Assertion count decreased or trivialized in {vpath}',
+                json.dumps(fb.get('assertions', [])),
+                json.dumps(fh.get('assertions', [])),
+                f'Assertion count decreased or trivialized in {vpath} ({fb["assert_count"]} -> {fh["assert_count"]})',
             )
 
         # 4d. Worst-case corner tokens reduced anywhere in string literals
@@ -838,7 +880,7 @@ def compute_pre_hg1_condition_diff(
                     'predicate_replaced_with_true',
                     f'{fn_name}.return',
                     '<absent>',
-                    'const_true/Pass',
+                    json.dumps([expr for expr, _ in fn_rets]),
                     f'Newly added function {fn_name} in {vpath} unconditionally returns True/Pass',
                     line=start_ln,
                 )
@@ -887,9 +929,9 @@ def compute_pre_hg1_condition_diff(
                 vpath,
                 'verify_fixture_removed' if vpath.startswith('verify/fixtures/') else 'verify_file_removed',
                 vpath,
-                f'{len(base_files[vpath])} bytes',
+                hashlib.sha256(base_files[vpath]).hexdigest(),
                 '<removed>',
-                f'Verification file {vpath} was deleted',
+                f'Verification file {vpath} was deleted ({len(base_files[vpath])} bytes)',
             )
         elif not in_base and in_head:
             bkt = tightenings if is_bad_fixture else needs_review

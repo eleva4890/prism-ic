@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { JsonSchema, JsonValue, WorkflowFunctionContext } from 'pi-extensible-workflows/types';
@@ -422,45 +422,49 @@ export function resolveOwnerBaseStateFile(cacheDir: string | null): string {
   return resolve('/tmp', `prism-pre-hg1-owner-base-${repoHash}.json`);
 }
 
+export async function requireAncestor(ctx: Context, sha: string, head: string) {
+  if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('Invalid owner baseline commit');
+  const anc = await ctx.shell('git merge-base --is-ancestor "$PRISM_BASE_SHA" "$PRISM_HEAD_SHA"', {
+    timeoutMs: 15_000, env: { PRISM_BASE_SHA: sha, PRISM_HEAD_SHA: head },
+  });
+  if (anc.exitCode !== 0) throw new Error('Unverified baseline ancestry');
+}
+
 export async function readPersistedOwnerBase(
   ctx: Context,
   stateFile: string,
   currentHead: string,
 ): Promise<string | null> {
-  if (!existsSync(stateFile)) return null;
+  let info;
   try {
-    const raw = readFileSync(stateFile, 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    if (!record(parsed) || parsed.schema !== 'prism.pre-hg1-owner-base/v1') return null;
-    const sha = typeof parsed.base_sha === 'string' ? parsed.base_sha : '';
-    if (!/^[a-f0-9]{40}$/.test(sha)) return null;
-    if (sha === currentHead) return sha;
-    // Verify sha is actually an ancestor of currentHead in this repo before using it
-    const anc = await ctx.shell('git merge-base --is-ancestor "$PRISM_BASE_SHA" "$PRISM_HEAD_SHA"', {
-      timeoutMs: 15_000,
-      env: { PRISM_BASE_SHA: sha, PRISM_HEAD_SHA: currentHead },
-    });
-    return anc.exitCode === 0 ? sha : null;
-  } catch {
-    return null;
+    info = lstatSync(stateFile);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw new Error('Owner baseline unreadable. Check access and restore the original record.', { cause: err });
+  }
+  try {
+    if (!info.isFile()) throw new Error('Not a regular file');
+    const parsed: unknown = JSON.parse(readFileSync(stateFile, 'utf8'));
+    if (!record(parsed) || parsed.schema !== 'prism.pre-hg1-owner-base/v1' || parsed.repo_root !== resolve('.') ||
+        typeof parsed.base_sha !== 'string' || !/^[a-f0-9]{40}$/.test(parsed.base_sha)) throw new Error('Invalid record');
+    const sha = parsed.base_sha;
+    if (sha !== currentHead) await requireAncestor(ctx, sha, currentHead);
+    return sha;
+  } catch (err) {
+    throw new Error('Owner baseline invalid. Restore the verified record and its Git ancestry before resuming.', { cause: err });
   }
 }
 
 export function writePersistedOwnerBase(stateFile: string, baseSha: string): void {
-  if (!/^[a-f0-9]{40}$/.test(baseSha)) return;
+  if (!/^[a-f0-9]{40}$/.test(baseSha)) throw new Error('Invalid baseline HEAD');
+  mkdirSync(dirname(stateFile), { recursive: true });
+  const temp = stateFile + '.' + randomUUID();
   try {
-    mkdirSync(dirname(stateFile), { recursive: true });
-    writeFileSync(
-      stateFile,
-      canonical({
-        schema: 'prism.pre-hg1-owner-base/v1',
-        repo_root: resolve('.'),
-        base_sha: baseSha,
-      }),
-      'utf8',
-    );
-  } catch {
-    // Non-fatal if external temp dir is read-only in restricted tests
+    writeFileSync(temp, canonical({ schema: 'prism.pre-hg1-owner-base/v1', repo_root: resolve('.'), base_sha: baseSha }),
+      { flag: 'wx', mode: 0o600, flush: true });
+    renameSync(temp, stateFile);
+  } finally {
+    rmSync(temp, { force: true });
   }
 }
 
