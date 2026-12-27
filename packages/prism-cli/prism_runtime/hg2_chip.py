@@ -11,7 +11,11 @@ from typing import Any
 
 from prism_core import hg1
 from prism_core.canonical import canonical, commit_sha, digest, fields, hex_digest
-from prism_core.compute_budget import evaluate_compute_budget_compliance
+from prism_core.compute_budget import (
+    evaluate_compute_budget,
+    evaluate_compute_budget_compliance,
+    extract_plan_budget_policy,
+)
 from prism_core.dag import compile_dag
 from prism_core.hg2_dossier import (
     HUMAN_TO_LEAN_CHOICE,
@@ -26,7 +30,7 @@ from . import approval, personal, release, webauthn
 from .documents import load_json, parse_dag, parse_json, parse_quantities, safe_path
 from .git_snapshot import Revision, require_external
 from .oracle_runner import ARTIFACT_MANIFEST_SCHEMA
-from .oracle_sandbox import _load_budget_accounting, _resolve_budget_paths
+from .oracle_sandbox import _load_budget_accounting, _merge_budget_statuses, _resolve_budget_paths
 from .review_sheet import evaluate_signoff_ssot
 from .trial_ledger import load_trial_ledger
 
@@ -142,6 +146,35 @@ def verify_archived_artifacts(
     }
 
 
+def _evaluate_ledger_budget_stop(plan: dict[str, Any], b_state: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate chip-wide and per-work stop_pct / attempt hard-stop against a read-only budget ledger (RA4-01)."""
+    total_policy = extract_plan_budget_policy(plan)
+    status = evaluate_compute_budget(
+        total_policy,
+        spent_cpu_ms=int(b_state['spent_cpu_ms']),
+        spent_usd_cents=int(b_state['spent_usd_cents']),
+        attempts_used=int(b_state['attempts_used']),
+        spent_tokens=int(b_state['spent_tokens']),
+        usage_verified=True,
+        enforce_stop_pct=True,
+    )
+    tasks = plan.get('subagent_tasks') or {}
+    for wid, cnt in sorted((b_state.get('attempts_by_work') or {}).items()):
+        if wid in tasks:
+            w_pol = extract_plan_budget_policy(plan, work_id=wid)
+            w_st = evaluate_compute_budget(
+                w_pol,
+                spent_cpu_ms=int(b_state['spent_cpu_ms']),
+                spent_usd_cents=int(b_state['spent_usd_cents']),
+                attempts_used=int(cnt),
+                spent_tokens=int(b_state['spent_tokens']),
+                usage_verified=True,
+                enforce_stop_pct=True,
+            )
+            status = _merge_budget_statuses(status, w_st)
+    return status
+
+
 def build_layer0_from_dag(
     root: Path,
     dag_report_path: Path,
@@ -241,6 +274,17 @@ def build_layer0_from_dag(
             if int(b_state['spent_tokens']) > 0:
                 eff_tok = max(eff_tok, int(b_state['spent_tokens'])) if eff_tok is not None else int(b_state['spent_tokens'])
             eff_attempts = max(eff_attempts or 0, int(b_state['attempts_used']))
+            # RA4-01: Enforce plan stop_pct and per-work attempt hard-stop from the authoritative ledger state
+            # without mutating the caller's ledger on disk.
+            ledger_cbs = _evaluate_ledger_budget_stop(plan, b_state)
+            if ledger_cbs['hard_stop']:
+                existing_cbs = dag_report.get('compute_budget_status')
+                merged_cbs = (
+                    _merge_budget_statuses(ledger_cbs, existing_cbs)
+                    if isinstance(existing_cbs, dict)
+                    else ledger_cbs
+                )
+                dag_report = {**dag_report, 'compute_budget_status': merged_cbs}
 
     eff_cand_id = candidate_id or f'cand-{cand_commit[:12]}'
     eff_run_id = ci_run_id or f'oracle-dag-{cand_commit[:12]}'
@@ -395,7 +439,7 @@ def _execute_fresh_verification(
     budget_ledger: Path | None = None,
     trial_ledger: Path | None = None,
 ) -> dict[str, Any]:
-    """Gate-authoritative fresh oracle-dag execution (receipts_in=None) run outside Personal flock (Option D1/RB3-01/RC3-01)."""
+    """Gate-authoritative fresh oracle-dag execution (receipts_in=None) run inside Personal lock (Option D1/RB3-01/RC3-01/RC4-02)."""
     if hg1_manifest_path is None:
         raise ValueError('hg2-decision requires --hg1-manifest for mandatory Gate fresh verification')
     require_external(root_path, layer0_path)
@@ -500,7 +544,6 @@ def _rebuild_and_bind(
     dag_report_path: Path | None = None,
     hg1_manifest_path: Path | None = None,
     verify_fresh: bool = True,
-    fresh_verification: dict[str, Any] | None = None,
     budget_ledger: Path | None = None,
     trial_ledger: Path | None = None,
 ) -> dict[str, Any]:
@@ -563,12 +606,11 @@ def _rebuild_and_bind(
     freeze_anchor = approval.verify_oracle_freeze_locked(folder, owner, eff_hg1_commit, work_id=None)
     if freeze_anchor.get('hg1_manifest_sha256') and freeze_anchor['hg1_manifest_sha256'] != layer0['parent_hg1']['manifest_sha256']:
         raise ValueError('layer0 parent_hg1.manifest_sha256 does not match active HG1 Freeze')
-    # RB3-01 / RC3-01: Execute fresh Gate oracle-dag INSIDE the Personal lock (zero TOCTOU window, single enforcement site!).
-    if fresh_verification is None:
-        fresh_verification = _execute_fresh_verification(
-            root, repo_id, layer0_path=layer0_path, hg1_manifest_path=hg1_manifest_path,
-            hg1_commit=eff_hg1_commit, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
-        )
+    # RB3-01 / RC3-01 / RB4-01: Execute fresh Gate oracle-dag unconditionally INSIDE the Personal lock (single enforcement site!).
+    fresh_verification = _execute_fresh_verification(
+        root, repo_id, layer0_path=layer0_path, hg1_manifest_path=hg1_manifest_path,
+        hg1_commit=eff_hg1_commit, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
+    )
     if fresh_verification['frozen_commit'] != eff_hg1_commit or fresh_verification['candidate_commit'] != str(layer0['worktree_ref']):
         raise ValueError('fresh Gate verification commits disagree with active HG1 Freeze or layer0.worktree_ref')
     _assert_fresh_layer0_matches(

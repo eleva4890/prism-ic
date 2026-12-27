@@ -190,8 +190,8 @@ def locked(root, repo_id, *, mode=None):
     if not folder.is_dir() or folder.stat().st_uid != os.geteuid() or folder.stat().st_mode & 0o077:
         raise ValueError('expected a private Personal registration directory')
     st_folder = folder.lstat()
-    lock_key = (st_folder.st_dev, st_folder.st_ino)
-    held: set[tuple[int, int]] | None = getattr(_LOCK_STATE, 'held', None)
+    lock_key = (st_folder.st_dev, st_folder.st_ino, os.getpid())
+    held: set[tuple[int, int, int]] | None = getattr(_LOCK_STATE, 'held', None)
     if held is None:
         held = set()
         _LOCK_STATE.held = held

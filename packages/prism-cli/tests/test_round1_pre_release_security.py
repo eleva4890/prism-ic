@@ -472,31 +472,30 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                 ),
             ):
                 fresh_ctx = {'frozen_commit': head, 'candidate_commit': head, 'fresh_l0': l0_res['layer0']}
-                bound = hg2_chip._rebuild_and_bind(
-                    root=repo, folder=folder, owner=owner, repo_id=61002,
-                    engine_root=base, engine_sha='a' * 40, ci_sha='b' * 40,
-                    layer0_path=l0_p, audit_path=audit_p, models_path=models_p, hg2_manifest_path=m_p,
-                    artifacts_dir=art_dir, dag_report_path=dag_p, hg1_manifest_path=hg1_p,
-                    fresh_verification=fresh_ctx,
-                )
-                self.assertEqual(bound['subject']['candidate_id'], l0_res['layer0']['candidate_id'])
-
-                # Forged layer0 with altered worst_measured (still passes validate_layer0 alone!) MUST fail rebuild bind!
-                forged_l0 = deepcopy(l0_res['layer0'])
-                forged_l0['must_checks'][3]['worst_measured'] = '1'
-                forged_l0_p = base / 'forged_layer0.json'
-                forged_l0_p.write_bytes(canonical(forged_l0))
-                forged_m = hg2_dossier.build_manifest(forged_l0, audit_doc, info['prism']['models'])
-                forged_m_p = base / 'forged_manifest.json'
-                forged_m_p.write_bytes(canonical(forged_m))
-                with self.assertRaisesRegex(ValueError, 'does not match deterministic rebuild from dag_report'):
-                    hg2_chip._rebuild_and_bind(
+                with patch.object(hg2_chip, '_execute_fresh_verification', return_value=fresh_ctx):
+                    bound = hg2_chip._rebuild_and_bind(
                         root=repo, folder=folder, owner=owner, repo_id=61002,
                         engine_root=base, engine_sha='a' * 40, ci_sha='b' * 40,
-                        layer0_path=forged_l0_p, audit_path=audit_p, models_path=models_p, hg2_manifest_path=forged_m_p,
+                        layer0_path=l0_p, audit_path=audit_p, models_path=models_p, hg2_manifest_path=m_p,
                         artifacts_dir=art_dir, dag_report_path=dag_p, hg1_manifest_path=hg1_p,
-                        fresh_verification=fresh_ctx,
                     )
+                    self.assertEqual(bound['subject']['candidate_id'], l0_res['layer0']['candidate_id'])
+
+                    # Forged layer0 with altered worst_measured (still passes validate_layer0 alone!) MUST fail rebuild bind!
+                    forged_l0 = deepcopy(l0_res['layer0'])
+                    forged_l0['must_checks'][3]['worst_measured'] = '1'
+                    forged_l0_p = base / 'forged_layer0.json'
+                    forged_l0_p.write_bytes(canonical(forged_l0))
+                    forged_m = hg2_dossier.build_manifest(forged_l0, audit_doc, info['prism']['models'])
+                    forged_m_p = base / 'forged_manifest.json'
+                    forged_m_p.write_bytes(canonical(forged_m))
+                    with self.assertRaisesRegex(ValueError, 'does not match deterministic rebuild from dag_report'):
+                        hg2_chip._rebuild_and_bind(
+                            root=repo, folder=folder, owner=owner, repo_id=61002,
+                            engine_root=base, engine_sha='a' * 40, ci_sha='b' * 40,
+                            layer0_path=forged_l0_p, audit_path=audit_p, models_path=models_p, hg2_manifest_path=forged_m_p,
+                            artifacts_dir=art_dir, dag_report_path=dag_p, hg1_manifest_path=hg1_p,
+                        )
 
     # =========================================================================
     # RA-01 / RB-05 / RC-03 (P0/P1): Non-zero budget defaults & monotonic inheritance
@@ -1442,6 +1441,10 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                 patch.object(hg2_chip.release, 'verify_local', return_value=None),
                 patch.object(hg2_chip.personal, 'history', return_value=(fake_last, 1, 'frozen')),
                 patch.object(hg2_chip.approval, 'verify_oracle_freeze_locked', return_value=fake_freeze),
+                patch.object(
+                    hg2_chip, '_execute_fresh_verification',
+                    return_value={'frozen_commit': head, 'candidate_commit': head, 'fresh_l0': l0_res['layer0'], 'strict_budget_exact': True},
+                ),
             ):
                 bound = hg2_chip._rebuild_and_bind(
                     root=repo, folder=base, owner=_fake_strict_owner(62006), repo_id=62006,
@@ -1449,7 +1452,6 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                     layer0_path=l0_p, audit_path=audit_p, models_path=models_p, hg2_manifest_path=man_p,
                     artifacts_dir=art_dir, dag_report_path=dag_p, hg1_manifest_path=hg1_p,
                     budget_ledger=bl_p,
-                    fresh_verification={'frozen_commit': head, 'candidate_commit': head, 'fresh_l0': l0_res['layer0'], 'strict_budget_exact': True},
                 )
                 self.assertEqual(bound['subject']['candidate_id'], l0_res['layer0']['candidate_id'])
 
@@ -1913,6 +1915,95 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                 self.assertTrue((folder / 'revoked-attestations.json').is_file())
                 with self.assertRaisesRegex(ValueError, 'has been revoked'):
                     approval.verify_freeze_attestation(repo, copy_a, repo_id=repo_id, merged=head, work_id='W_digital')
+
+    # =========================================================================
+    # Round 4 (Stage 4.7) — RA4-01 (stop_pct ledger) / RB4-01 / RB4-02 (fork lock)
+    # =========================================================================
+    def test_r4_ra4_01_rb4_01_rb4_02_budget_stop_pct_fresh_single_site_and_fork_lock(self):
+        with TemporaryDirectory(prefix='prism-r4-ra401-', dir='/tmp') as td:
+            base = Path(td)
+            fake_home = base / 'home'
+            fake_home.mkdir(mode=0o700)
+            repo = base / 'chip'
+            repo.mkdir()
+            info = _make_chip_repo(repo, emit_artifacts=True)
+            # Configure stop_pct=85 on max_cpu_minutes=120 (85% = 102m) and commit before freeze
+            plan_p = repo / PLAN_PATH
+            plan_doc = json.loads(plan_p.read_text(encoding='utf-8'))
+            plan_doc['compute_budget']['max_cpu_minutes'] = 120
+            plan_doc['compute_budget']['warn_pct'] = 70
+            plan_doc['compute_budget']['stop_pct'] = 85
+            plan_p.write_bytes(canonical(plan_doc) + b'\n')
+            _git(repo, 'add', PLAN_PATH)
+            _git(repo, 'commit', '-q', '-m', 'set stop_pct 85')
+            head = _git(repo, 'rev-parse', 'HEAD')
+            repo_id = 64001
+            engine_sha, ci_sha = 'a' * 40, 'b' * 40
+
+            with patch.dict(os.environ, {'HOME': str(fake_home)}):
+                from tests.test_r23_audit import _setup_trustful_hg1_freeze
+                setup = _setup_trustful_hg1_freeze(repo, head, repo_id, base, engine_sha, ci_sha)
+                hg1_p = base / 'hg1_manifest.json'
+                hg1_p.write_bytes(canonical(setup['hg1_manifest']))
+                art_dir = base / 'arts'
+                dag_rep = oracle_runner.run_chip_dag(repo, head, head, repo_id=repo_id, artifacts_out=art_dir)
+                dag_p = base / 'dag.json'
+                dag_p.write_bytes(canonical(dag_rep))
+
+                # 1. RA4-01: Ledger at 103m (> 120m * 85% = 102m, yet < 120m) MUST block both hg2-layer0 and inspect_hg2!
+                bl_p = base / 'budget_ledger_stop.json'
+                bl_doc = compute_budget.build_accounting_document(
+                    epoch=1, spent_cpu_ms=103 * 60_000, attempts_used=2,
+                    attempts_by_work={'W_digital': 2}, spent_usd_cents=0, spent_tokens=0,
+                )
+                bl_p.write_bytes(canonical(bl_doc) + b'\n')
+                l0_stop = hg2_chip.build_layer0_from_dag(
+                    repo, dag_p, hg1_p, artifacts_dir=art_dir, budget_ledger=bl_p,
+                )
+                self.assertIs(l0_stop['all_can_tapeout'], False)
+                self.assertTrue(any('budget_stopped' in b and '85%' in b for b in l0_stop['hard_blockers']))
+
+                # Forged Layer-0 claiming all_can_tapeout=True with spent_cpu_minutes=103 MUST fail Gate inspect_hg2!
+                l0_base = hg2_chip.build_layer0_from_dag(
+                    repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_usd_cents=0, spent_cpu_minutes=103,
+                )['layer0']
+                l0_forged = deepcopy(l0_base)
+                l0_forged['budget_accounting']['attempts_used'] = 2
+                audit = {
+                    'schema': 'prism.hg2-reviewer-audit/v1', 'candidate_id': l0_forged['candidate_id'],
+                    'reviewer_model': 'openai-codex/gpt-6.3-astra:high', 'verdict': 'PASS_TO_HUMAN',
+                    'integrity_checks': dict.fromkeys(('hg1_oracle_intact', 'test_conditions_valid', 'physical_sanity_ok', 'no_margin_cliff'), True),
+                    'findings': [], 'waivers': [], 'recommendation': 'APPROVE_TAPEOUT', 'rationale': 'ok',
+                }
+                man_forged = hg2_dossier.build_manifest(l0_forged, audit, info['prism']['models'])
+                l0_fp, audit_p, models_p, man_fp = base / 'l0_f.json', base / 'audit.json', base / 'models.json', base / 'man_f.json'
+                l0_fp.write_bytes(canonical(l0_forged))
+                audit_p.write_bytes(canonical(audit))
+                models_p.write_bytes(canonical(info['prism']))
+                man_fp.write_bytes(canonical(man_forged))
+                with patch.object(hg2_chip.release, 'verify_local', return_value=None):
+                    with self.assertRaisesRegex(ValueError, 'does not match fresh Gate oracle-dag verification'):
+                        hg2_chip.inspect_hg2(
+                            repo, repo_id, base, engine_sha, ci_sha,
+                            layer0_path=l0_fp, audit_path=audit_p, models_path=models_p,
+                            hg2_manifest_path=man_fp, artifacts_dir=art_dir,
+                            hg1_manifest_path=hg1_p, budget_ledger=bl_p,
+                        )
+
+                # 2. RB4-01: _rebuild_and_bind no longer accepts injected fresh_verification kwarg
+                with self.assertRaises(TypeError):
+                    hg2_chip._rebuild_and_bind(fresh_verification={})  # type: ignore[call-arg]
+
+                # 3. RB4-02: personal.locked() binds PID in lock_key so a forked child cannot bypass flock
+                with personal.locked(repo, repo_id, mode='chip') as (folder, _owner):
+                    st_f = folder.lstat()
+                    held = getattr(personal._LOCK_STATE, 'held', set())
+                    self.assertIn((st_f.st_dev, st_f.st_ino, os.getpid()), held)
+                    self.assertNotIn((st_f.st_dev, st_f.st_ino), held)
+                    with patch.object(personal, 'LOCK_WAIT', 0.1), patch.object(personal.os, 'getpid', return_value=os.getpid() + 1):
+                        with self.assertRaisesRegex(ValueError, 'Personal ledger busy'):
+                            with personal.locked(repo, repo_id, mode='chip'):
+                                pass
 
 
 if __name__ == '__main__':
