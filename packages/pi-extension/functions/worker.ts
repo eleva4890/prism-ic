@@ -29,21 +29,35 @@ async function* frames(stream: NodeJS.ReadableStream) {
 
 // The Worker drives the role loop. Its output can only request the next already
 // authorized inference/trial. The host never executes or forwards an arbitrary line.
+export type WorkOptions = { readonly timeoutMs?: number };
+
 export async function work(ctx: Readonly<WorkflowFunctionContext>, job: Job,
-    infer: (prompt: string) => Promise<unknown>, trial?: Trial): Promise<Data> {
+    infer: (prompt: string) => Promise<unknown>, trial?: Trial, opts?: WorkOptions): Promise<Data> {
   if (!['prism-builder', 'prism-architect', 'prism-reviewer'].includes(job.role) ||
       (job.role === 'prism-builder') !== !!trial || !Number.isSafeInteger(job.limit) ||
       job.limit < 1 || job.limit > (trial ? 3 : 1)) throw invalid();
   const {signal} = ctx.run;
   signal.throwIfAborted();
+  const workerTimeoutMs = typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+    ? Math.max(1000, Math.min(3_720_000, Math.trunc(opts.timeoutMs)))
+    : 720_000;
+  const startedMs = Date.now();
+  const workerTimeoutError = (source: string) => {
+    const elapsedSec = Math.max(0, Math.round((Date.now() - startedMs) / 1000));
+    const limitSec = Math.max(1, Math.round(workerTimeoutMs / 1000));
+    const err = new Error(`Worker timed out after ${elapsedSec}s (${source} limit ${limitSec}s)`);
+    err.name = 'TimeoutError';
+    return err;
+  };
   const id = randomUUID();
   const notify = (state: string) => observeWorker(ctx, id, job.role, state);
   const { child, stop } = (() => {
-    try { return launch(); } catch (error) { notify('blocked'); throw error; }
+    try { return launch(workerTimeoutMs); } catch (error) { notify('blocked'); throw error; }
   })();
+  let childExitCode: number | null = null;
   const closed = new Promise<boolean>(resolve => {
     child.on('error', () => resolve(false));
-    child.on('close', code => resolve(code === 0));
+    child.on('close', code => { childExitCode = code; resolve(code === 0); });
   });
   child.stdin.on('error', () => child.kill());
   child.stdout.on('error', () => child.kill());
@@ -110,7 +124,7 @@ export async function work(ctx: Readonly<WorkflowFunctionContext>, job: Job,
       };
       signal.addEventListener('abort', onAbort, {once: true});
       if (signal.aborted) onAbort();
-      timer = setTimeout(() => { live = false; reject(invalid()); }, 720000);
+      timer = setTimeout(() => { live = false; reject(workerTimeoutError('worker.ts host')); }, workerTimeoutMs);
     });
     const result = await Promise.race([run(), deadline]);
     signal.throwIfAborted();
@@ -119,6 +133,12 @@ export async function work(ctx: Readonly<WorkflowFunctionContext>, job: Job,
     return result;
   } catch (error) {
     notify('failed');
+    if (childExitCode === null) {
+      await Promise.race([closed, new Promise(r => setTimeout(r, 100))]);
+    }
+    if (childExitCode === 124 && (!(error instanceof Error) || error.name !== 'TimeoutError')) {
+      throw workerTimeoutError('isolation.mjs watchdog');
+    }
     throw error;
   } finally {
     live = false;

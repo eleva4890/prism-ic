@@ -98,12 +98,25 @@ function discard(host: string[], name: string) {
   try { query(host, 'container', 'rm', '-f', name); } catch { /* auto-removed or daemon unavailable */ }
 }
 
-export function launch() {
+export const DEFAULT_WORKER_TIMEOUT_MS = 720_000;
+export const MAX_WORKER_TIMEOUT_MS = 3_720_000;
+
+export function clampWorkerTimeoutMs(timeoutMs?: number): number {
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return DEFAULT_WORKER_TIMEOUT_MS;
+  }
+  return Math.max(60_000, Math.min(MAX_WORKER_TIMEOUT_MS, Math.trunc(timeoutMs)));
+}
+
+export function launch(timeoutMs?: number) {
   const { host, image } = diagnose();
   const name = 'prism-worker-' + randomUUID();
-  const child = spawn(docker, [...host, 'run', '--rm', '-i', '--name', name, ...runFlags(), image, ...nodeArgs], {
-    ...options, stdio: ['pipe', 'pipe', 'ignore'],
-  });
+  const effTimeoutMs = clampWorkerTimeoutMs(timeoutMs);
+  const child = spawn(
+    docker,
+    [...host, 'run', '--rm', '-i', '--name', name, '-e', `PRISM_WORKER_TIMEOUT_MS=${effTimeoutMs}`, ...runFlags(), image, ...nodeArgs],
+    { ...options, stdio: ['pipe', 'pipe', 'ignore'] },
+  );
   return { child, stop(completed: boolean) {
     child.stdin.destroy();
     if (child.exitCode === null) child.kill('SIGKILL');

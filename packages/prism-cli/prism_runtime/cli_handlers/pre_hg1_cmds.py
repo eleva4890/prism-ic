@@ -512,6 +512,39 @@ def _schema_cmd(args: Any) -> int:
     return 0 if res['valid'] else 1
 
 
+def _ralplan_cmd(args: Any) -> int:
+    from ..ralplan_headless import (
+        collect_ralplan_artifacts,
+        inspect_ralplan_status,
+        run_ralplan_headless,
+    )
+
+    action = args.ralplan_action
+    if action == 'run':
+        runner_cmd = list(args.runner_cmd) if getattr(args, 'runner_cmd', None) else None
+        code, summary = run_ralplan_headless(args.root, args.args, args.out_dir, runner_cmd=runner_cmd)
+        if args.json:
+            print(canonical(summary).decode('utf-8'))
+        else:
+            print(f'RALPLAN RUN · status={summary["status"]} · exit={code} · out={summary["out_dir"]}')
+        return code
+    if action == 'status':
+        st = inspect_ralplan_status(args.run_dir)
+        if args.json:
+            print(canonical(st).decode('utf-8'))
+        else:
+            print(f'RALPLAN STATUS · {st["status"]} · exit={st["exit_code"]} · artifacts={",".join(st["artifacts_present"])}')
+        return int(st['exit_code'])
+    if action == 'collect':
+        col = collect_ralplan_artifacts(args.run_dir, args.out_dir or args.run_dir)
+        if args.json:
+            print(canonical(col).decode('utf-8'))
+        else:
+            print(f'RALPLAN COLLECT · collected={sorted(col["collected"])} · missing={col["missing"]}')
+        return 0
+    raise ValueError(f'unsupported ralplan action: {action}')
+
+
 def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     """Attach arguments and handlers for Pre-HG1, interview, ralplan, graph, SPICE, and schema subcommands."""
     iv_chk = parsers['interview-check']
@@ -691,3 +724,23 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     sc_cmd.add_argument('--input', default='-', help='JSON payload path or - for stdin (used with --validate)')
     sc_cmd.add_argument('--json', action='store_true')
     sc_cmd.set_defaults(handler=_schema_cmd)
+
+    rp_cmd = parsers['ralplan']
+    rp_sub = rp_cmd.add_subparsers(dest='ralplan_action', required=True)
+    rp_run = rp_sub.add_parser('run', help='execute Pre-HG1 ralplan headlessly from a JSON args file')
+    rp_run.add_argument('--root', type=Path, default=Path.cwd())
+    rp_run.add_argument('--args', type=Path, required=True, help='JSON file with workflow arguments (read directly, never via LLM)')
+    rp_run.add_argument('--out-dir', type=Path, required=True, help='external output directory for canonical artifacts')
+    rp_run.add_argument('--json', action='store_true')
+    rp_run.set_defaults(handler=_ralplan_cmd)
+
+    rp_status = rp_sub.add_parser('status', help='inspect status and exit code of a ralplan run directory')
+    rp_status.add_argument('run_dir', type=Path)
+    rp_status.add_argument('--json', action='store_true')
+    rp_status.set_defaults(handler=_ralplan_cmd)
+
+    rp_collect = rp_sub.add_parser('collect', help='collect hashed/named outputs into canonical blueprint/challenger/critic/evidence JSON')
+    rp_collect.add_argument('run_dir', type=Path)
+    rp_collect.add_argument('--out-dir', type=Path, default=None)
+    rp_collect.add_argument('--json', action='store_true')
+    rp_collect.set_defaults(handler=_ralplan_cmd)

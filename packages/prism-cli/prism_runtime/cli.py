@@ -109,6 +109,10 @@ def _build_parser() -> argparse.ArgumentParser:
             'ralplan-check',
             help='verify Stage-2 ralplan consensus, Pre-Mortem bindings, cross-vendor Critic, and Macro guards',
         ),
+        'ralplan': commands.add_parser(
+            'ralplan',
+            help='run, inspect, or collect headless Pre-HG1 ralplan sessions with strict exit codes (G-1)',
+        ),
         'hg1-dossier': commands.add_parser(
             'hg1-dossier',
             help='compile SSOT-verified HG1 PDR Review HTML, Evidence Graph, and Manifest for freeze sign-off',

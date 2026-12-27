@@ -343,3 +343,25 @@ test('C-4 (K-18): ralplan-check passes >200 KiB payloads via temp file instead o
   assert.equal(out.freeze_allowed, true);
   assert.ok(capturedBytes > 200_000);
 });
+
+test('E-1 (K-38): worker timeout propagates step_sec + 60s and throws TimeoutError (not INTERNAL_ERROR)', async () => {
+  const { getLastLaunchTimeoutMs, nextChild } = await import('./worker-fixture.mjs');
+  const { work } = await import('../functions/worker.ts');
+  const { clampWorkerTimeoutMs } = await import('../functions/docker.ts');
+  assert.equal(clampWorkerTimeoutMs(1_260_000), 1_260_000);
+  assert.equal(clampWorkerTimeoutMs(9_999_999), 3_720_000);
+
+  // 1. Propagate 1200s + 60s = 1260s cleanly to launch()
+  const { run } = host();
+  const { report } = await run({ step_sec: 1200 });
+  assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
+  assert.equal(getLastLaunchTimeoutMs(), 1_260_000);
+
+  // 2. Exit 124 (isolation.mjs watchdog) converts to TimeoutError with limit details
+  nextChild('process.exit(124)');
+  const ctx = { run: { runId: 'e1-124', signal: new AbortController().signal } };
+  await assert.rejects(
+    work(ctx, { role: 'prism-architect', instruction: 'plan', data: {}, limit: 1 }, async () => ({}), undefined, { timeoutMs: 1_260_000 }),
+    err => err instanceof Error && err.name === 'TimeoutError' && /isolation\.mjs watchdog limit 1260s/.test(err.message),
+  );
+});

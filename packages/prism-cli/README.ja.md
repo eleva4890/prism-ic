@@ -55,6 +55,7 @@
 | `interview-check` | — | 任意 | Stage 1 要求仕様書（`prism.intent-spec/v1`）の 6 次元曖昧度を整数採点 | 読み取りのみ。未回答の `open_questions` がある次元は必ずブロック。6 次元表と自己採点警告を表示。曖昧度 `<= 15%` かつ全次元通過で 0、不足時は最優先質問を返して 1 |
 | `ralplan-evidence` | — | 任意 | `verify/run_feasibility.py`・L1 Walking Skeleton・Work DAG 疎通・1 バイト改ざん拒否テストを隔離実行 | 任意の `--output` はチップ外限定。物理不成立時は即停止。全通過は 0、阻害ありは 1 |
 | `ralplan-check` | — | 任意 | Stage 2 `prism.ralplan/v1` の合意記録・Pre-Mortem 機械束縛・異ベンダー Critic・前世代ガード引継ぎを検証 | コミットスナップショットと照合。`freeze_allowed: true` は 0、阻害ありは 1 |
+| `ralplan` | — | 任意 | 端末なしで Pre-HG1 合意審査を起動・状態確認・結果回収（`run` / `status` / `collect`）。`--args <file>` をモデルを経由せず直接読み込み | チップ外フォルダへ `blueprint.json`/`challenger.json`/`critic.json`/`evidence.json`/`report.json` を出力。終了コード 0=合意, 1=差戻し/ブロック, 2=時間切れ/停滞, 3=内部エラー |
 | `hg1-dossier` | — | 任意 | Evidence Graph SSOT（`hg1_pdr`）から `[HG1]` PDR 着工決裁 HTML・`HG1_REVIEW.md`・`hg1_manifest.json` を生成 | 承認権限を持たない純粋投影。`freeze_allowed: true` は 0、着工不可は 1 |
 | `compile-graph` | — | 任意 | `dag.yaml`・`plan.json`・`budget.yaml` を静的コンパイルし、推移的 `write_scope`・爆発半径・クリティカルパス（`prism.compiled-graph/v1`）を出力 | 読み取りのみ（`--revision` または作業ツリー）。`write_scope` 重複や不整合で即停止 |
 | `pre-hg1-diff` | — | 任意 | 2 コミット間の `governance/`・`verify/` の上限・コーナー・検証定数の差分を機械抽出し緩和を検知（`prism.pre-hg1-diff/v1`） | 読取専用。`--fail-on-relaxation` 指定時は緩和検知で終了コード 2 |
