@@ -17,10 +17,12 @@ import {
   validateScopedPreHg1Path,
   writePersistedOwnerBase,
 } from './preHg1Cli.ts';
-import { type BlockedReason, buildChartsFromEvidence, extractBlockedReasons, formatBlockedSummary } from './preHg1Dashboard.ts';
+import {
+  type BlockedReason, buildChartsFromEvidence, extractBlockedReasons, formatBlockedSummary, validateRoleModelsPolicy,
+} from './preHg1Dashboard.ts';
 import { hashJsonValue, loadValidCheckpoint, resolveVerifyTreeSha, saveCheckpoint } from './preHg1Resume.ts';
 import type { Fields, PreHg1Run, WorkflowResult } from './prismPreHg1.ts';
-import { runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
+import { ModelQuotaError, isNonRetryableModelError, runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
 
 /** `next` starts the next timeboxed step, `proceed` continues the current one, a result ends the run. */
 export type StepOutcome = 'next' | 'proceed' | WorkflowResult;
@@ -601,6 +603,66 @@ async function guardStepCommit(run: PreHg1Run, iteration: number, finding: Findi
   }
   // Step commit passed diff guard -> advance persisted owner baseline
   writePersistedOwnerBase(resolveOwnerBaseStateFile(run.opts.cacheDir), run.commitSha);
+  return null;
+}
+
+const MODEL_PROBE_SCHEMA: JsonSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['ok'],
+  properties: { ok: { type: 'boolean', const: true } },
+};
+
+/** K-58: Reject invalid/floating/same-vendor model assignments BEFORE running mechanical evidence. */
+export async function guardModelPolicy(run: PreHg1Run): Promise<WorkflowResult | null> {
+  const blocked = validateRoleModelsPolicy(run.chipContext);
+  if (blocked.length === 0) return null;
+  const summary = formatBlockedSummary('モデルの割り当て規則に違反があるため機械検査の前に停止しました（推論 0 回）', blocked);
+  run.emitLive({ role: 'Pre-HG1', model: 'model-policy', action: 'Model Policy Pre-Check', outcome: 'BLOCKED', summary, node: 'models', blocked });
+  return run.finish('MODEL_POLICY_INVALID', 'model_policy_check', { tail: { blocked_reasons: blocked, summary_text: summary } });
+}
+
+/** K-57: Short 1-turn model availability & quota pre-check BEFORE heavy mechanical evidence. */
+export async function probeRoleModels(run: PreHg1Run): Promise<WorkflowResult | null> {
+  if (!run.opts.probeModels) return null;
+  const targets: Array<{ role: 'prism-architect' | 'prism-challenger' | 'prism-reviewer'; model: string }> = [
+    { role: 'prism-architect', model: run.architect.alias || run.architect.name },
+  ];
+  const chalModel = run.challenger.alias || run.challenger.name;
+  if (chalModel !== targets[0].model) targets.push({ role: 'prism-challenger', model: chalModel });
+  targets.push({ role: 'prism-reviewer', model: run.reviewer.alias || run.reviewer.name });
+  for (const t of targets) {
+    try {
+      await runStructuredSubagent(run.ctx, {
+        role: t.role,
+        mode: 'pre_hg1_model_probe',
+        label: `Model Probe · ${t.role}`,
+        schemaName: 'model_probe',
+        outputSchema: MODEL_PROBE_SCHEMA,
+        maxRepairs: 0,
+        timeoutMs: Math.min(30_000, run.stepTimeoutMs),
+        task: 'Respond with {"ok": true} to verify model reachability and remaining quota.',
+        data: { probe: true, role: t.role, model: t.model },
+      });
+    } catch (err) {
+      if (!isNonRetryableModelError(err)) throw err;
+      const reason = err instanceof ModelQuotaError ? err.reason : (err instanceof Error ? err.message : String(err));
+      const blocked: BlockedReason[] = [{
+        code: 'MODEL_QUOTA_EXCEEDED',
+        target: `${t.role} (${t.model})`,
+        node: 'models',
+        actual: reason.slice(0, 120),
+        threshold: 'model available with remaining quota',
+        next_action: '利用枠・認証状態を確認するか、prism.json の models を別モデルへ変更して再実行してください',
+        owner: 'human',
+      }];
+      const summary = formatBlockedSummary(`モデル事前確認で ${t.role}（${t.model}）が利用不可のため機械検査の前に停止しました`, blocked);
+      run.emitLive({ role: 'Pre-HG1', model: t.model, action: 'Model Quota Pre-Check', outcome: 'BLOCKED', summary, node: 'models', blocked });
+      return run.finish('MODEL_QUOTA_EXCEEDED', 'model_probe', {
+        tail: { failed_role: t.role, failed_model: t.model, blocked_reasons: blocked, summary_text: summary },
+      });
+    }
+  }
   return null;
 }
 

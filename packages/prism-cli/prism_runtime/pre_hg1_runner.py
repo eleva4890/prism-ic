@@ -21,6 +21,8 @@ from time import monotonic
 from typing import Any
 import yaml
 
+from prism_core.analysis import model_alias
+from prism_core.assurance import OPTIONAL_MODEL_ROLES, REQUIRED_MODEL_ROLES
 from prism_core.assumptions import ASSUMPTIONS_PATH, validate_assumptions
 from prism_core.canonical import canonical, commit_sha
 from prism_core.compute_budget import evaluate_pre_hg1_budget
@@ -58,6 +60,7 @@ from .pre_hg1_controls import (
 )
 from .pre_hg1_ledger import read_pre_hg1_cpu_ledger, write_pre_hg1_cpu_ledger
 from .progress import ProgressEmitter, resolve_default_progress_path
+from .scaffold import check_model_policy
 from .toolchain_runner import check_toolchain, has_toolchain_declaration, resolve_oracle_toolchain_env
 
 RALPLAN_EVIDENCE_SCHEMA = 'prism.ralplan-evidence/v1'
@@ -470,6 +473,45 @@ def _work_state(wid: str, controls: dict[str, Any], failed: list[str], executed:
     return 'DryRunPass' if wid in executed else 'Unverified'
 
 
+def _check_model_policy(ctx: _EvidencePass) -> dict[str, Any] | None:
+    """K-58: Validate prism.json model assignments & cross-vendor independence BEFORE heavy oracles."""
+    if 'prism.json' not in ctx.files:
+        return None
+    try:
+        cfg = parse_json(ctx.files['prism.json'])
+        if not isinstance(cfg, dict):
+            raise ValueError('prism.json must be a JSON object')
+        models = cfg.get('models')
+        if not isinstance(models, dict):
+            return None
+        allowed = set(REQUIRED_MODEL_ROLES) | set(OPTIONAL_MODEL_ROLES)
+        missing = sorted(set(REQUIRED_MODEL_ROLES) - set(models))
+        extra = sorted(set(models) - allowed)
+        if missing or extra:
+            raise ValueError(f'model aliases mismatch: missing={missing}, extra={extra}')
+        for role, alias in models.items():
+            if not model_alias(alias):
+                raise ValueError(f'invalid model alias for {role}: expected provider/model:thinking')
+        check_model_policy({'mode': cfg.get('mode', 'chip'), 'models': models})
+    except ValueError as exc:
+        return ctx.halt(
+            'Model Policy Pre-Check',
+            f'Invalid model assignment in prism.json: {str(exc)[:140]}',
+            [{
+                'code': 'MODEL_POLICY_INVALID',
+                'target': 'prism.json#models',
+                'node': 'models',
+                'actual': str(exc)[:180],
+                'threshold': 'known pinned vendors with independent prism-reviewer',
+                'next_action': 'prism.json の models（登録済みベンダー・固定モデル名・独立した prism-reviewer）を修正してコミットしてください',
+                'owner': 'human',
+            }],
+            'model_policy_invalid',
+            str(exc)[:180],
+        )
+    return None
+
+
 def run_ralplan_evidence_pass(
     root: Path | str,
     revision: str | None = None,
@@ -499,6 +541,9 @@ def run_ralplan_evidence_pass(
     ctx = _EvidencePass(root_path, commit, files, snap_sha, oracle_sha, emitter, output_path, min_reserve_permille)
 
     halted = _check_contract(ctx)
+    if halted is not None:
+        return halted
+    halted = _check_model_policy(ctx)
     if halted is not None:
         return halted
     plan_for_cap = parse_json(files[PLAN_PATH]) if PLAN_PATH in files else {}
@@ -653,6 +698,7 @@ def run_ralplan_evidence_pass(
     controls = probe_work_oracle_controls(
         files, plan, budget, compiled_graph, commit, work_ids,
         max_workers=max_workers, timeout=eff_timeout, check_mode=check_mode, cache_dir=cache_dir, use_cache=use_cache,
+        progress_emitter=emitter,
     )
     integ_ctrl = probe_integration_oracle_controls(
         files, plan, commit, timeout=eff_timeout, check_mode=check_mode,

@@ -402,9 +402,9 @@ def export_json_schema(
     elif schema_name == 'challenger_review':
         ch_model_field: dict[str, Any] = _str(1, 120)
         if isinstance(models, dict):
-            arch_alias = str(models.get('prism-architect') or '').strip()
-            if arch_alias and _resolve_vendor(arch_alias):
-                ch_model_field = _pinned_model_schema(arch_alias, 'challenger')
+            ch_alias = str(models.get('prism-challenger') or models.get('prism-architect') or '').strip()
+            if ch_alias and _resolve_vendor(ch_alias):
+                ch_model_field = _pinned_model_schema(ch_alias, 'challenger')
         root = _obj(
             {
                 'model': ch_model_field,

@@ -1,13 +1,14 @@
 import type { WorkflowExtension } from 'pi-extensible-workflows/types';
 
-export const roles = new Set(['prism-architect', 'prism-builder', 'prism-reviewer']);
+export const roles = new Set(['prism-architect', 'prism-builder', 'prism-challenger', 'prism-reviewer']);
 const modes = {
   plan_charter: ['prism-architect', 'Define distinct topology classes, trade-off anchors and quantitative pruning.'],
   pre_hg1_plan: ['prism-architect', 'Draft a falsifiable Pre-HG1 mixed-signal blueprint, trade-offs, options, and executable pre-mortem bindings.'],
   pre_hg1_repair: ['prism-architect', 'Fix exactly one Pre-HG1 finding strictly inside governance/ or verify/, returning a canonical patch and handoff without silently relaxing limits or corners.'],
-  pre_hg1_challenge: ['prism-architect', 'Steelman the blueprint, test assumptions against deterministic evidence, and flag any gaps or optimistic estimates.'],
+  pre_hg1_challenge: ['prism-challenger', 'Steelman the blueprint, test assumptions against deterministic evidence, and flag any gaps or optimistic estimates.'],
   pre_hg1_critic: ['prism-reviewer', 'Independently audit the Pre-HG1 blueprint and evidence for P0 loopholes, reward-hacking gaps, and macro guards.'],
   pre_hg1_oracle_audit: ['prism-reviewer', 'Read-only independent audit of verify/ scripts and fixtures for loopholes or reward-hacking; findings close only when a bad fixture fails.'],
+  pre_hg1_model_probe: ['*', 'Confirm model availability and quota by returning the exact canonical probe JSON.'],
   work_refine: ['prism-builder', 'Propose a canonical work_design_patch strictly inside the HG1-frozen write_scope to satisfy all required checks and budget allocations. Never modify governance/ or verify/.'],
   work_audit: ['prism-reviewer', 'Independently audit the passing chip Work candidate against frozen contract, corners, budget, and verification integrity. Never approve tapeout or redesign.'],
   edv_distill: ['prism-architect', 'Use only provided evidence to propose scoped deltas. Do not verify them.'],
@@ -30,7 +31,9 @@ export const prismGuardHooks: Pick<WorkflowExtension, 'agentPreparationHooks' | 
           return;
         }
         if (!context.projectTrusted) throw new Error('PRISM requires a trusted launch project');
-        const model = context.defaults.modelAliases[role];
+        const model =
+          context.defaults.modelAliases[role] ??
+          (role === 'prism-challenger' ? context.defaults.modelAliases['prism-architect'] : undefined);
         if (!model) throw new Error(`Missing model alias: ${role}`);
         config.model = model;
         config.skills.push('!*');
@@ -39,7 +42,7 @@ export const prismGuardHooks: Pick<WorkflowExtension, 'agentPreparationHooks' | 
         if (prismMode !== undefined) {
           if (typeof prismMode !== 'string' || !Object.hasOwn(modes, prismMode)) throw new Error('Unknown prismMode');
           const [owner, instruction] = modes[prismMode as keyof typeof modes];
-          if (owner !== role) throw new Error('Wrong role for prismMode');
+          if (owner !== '*' && owner !== role) throw new Error('Wrong role for prismMode');
           config.systemPromptAppend += `\n${instruction}`;
         }
       },

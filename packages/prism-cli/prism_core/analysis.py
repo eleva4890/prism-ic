@@ -26,20 +26,52 @@ def model_alias(model):
         r'[a-z0-9][a-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_./-]*:(off|minimal|low|medium|high|xhigh|max)', model))
 
 
+_OPENROUTER_VENDORS: dict[str, str] = {
+    'openai': 'openai',
+    'anthropic': 'anthropic',
+    'google': 'google',
+    'deepseek': 'deepseek',
+    'minimax': 'minimax',
+    'qwen': 'qwen',
+    'x-ai': 'xai',
+    'meta-llama': 'meta',
+    'mistralai': 'mistral',
+}
+_FLOATING_MODEL_RE = re.compile(r'(^|[-_./:])(latest|auto|default|free|beta)$')
+
+
+def _is_floating_model_id(name: str) -> bool:
+    low = name.lower()
+    return '~' in low or bool(_FLOATING_MODEL_RE.search(low))
+
+
 def vendor(model):
     if not model_alias(model):
         return None
-    # A broker name alone is not a vendor. Only classify known provider / family pairs.
+    # A broker name alone is not a vendor. Only classify known provider / family pairs,
+    # and reject floating/mutable aliases (e.g. -latest, ~..., auto, default).
     provider, family = model.rsplit(':', 1)[0].split('/', 1)
+    if _is_floating_model_id(family):
+        return None
     if provider in ('openai', 'openai-codex', 'azure-openai-responses') and family.startswith(('gpt-', 'o1', 'o3', 'o4')):
         return 'openai'
     if provider == 'anthropic' and family.startswith('claude-'):
         return 'anthropic'
     if provider in ('google', 'google-vertex', 'google-ai-ultra', 'google-gemini-cli') and family.startswith('gemini-'):
         return 'google'
-    # Pin the upstream IDs, not OpenRouter itself or a floating routing alias.
-    if provider == 'openrouter' and family in ('google/gemini-4-carbon', 'google/gemini-4-neon'):
-        return 'google'
+    if provider == 'deepseek' and family.startswith('deepseek-'):
+        return 'deepseek'
+    if provider == 'minimax' and family.startswith('minimax-'):
+        return 'minimax'
+    # OpenRouter: classify strictly by registered upstream vendor namespace (<vendor>/<pinned-model>).
+    if provider == 'openrouter':
+        parts = family.split('/')
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            return None
+        upstream, model_id = parts[0].lower(), parts[1]
+        if _is_floating_model_id(model_id):
+            return None
+        return _OPENROUTER_VENDORS.get(upstream)
     return None
 
 

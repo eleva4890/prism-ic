@@ -27,7 +27,7 @@ import {
   formatBlockedSummary,
   parseBudgetChartsFromYaml,
 } from './preHg1Dashboard.ts';
-import { collectInitialEvidence, guardOwnerBaseline } from './preHg1Repair.ts';
+import { collectInitialEvidence, guardModelPolicy, guardOwnerBaseline, probeRoleModels } from './preHg1Repair.ts';
 import { persistHeadlessReport, resolveHeadlessArgs } from './preHg1Resume.ts';
 
 export type Fields = Record<string, JsonValue>;
@@ -94,6 +94,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       resume_dir: { type: 'string', minLength: 1, maxLength: 512 },
       sectional_planner: { type: 'boolean' },
       audit_oracles: { type: 'boolean' },
+      probe_models: { type: 'boolean' },
       findings: {
         type: 'array',
         maxItems: 50,
@@ -176,6 +177,7 @@ function parseOptions(args: Readonly<Fields>) {
     resumeDir: validateSafeExternalPath(args.resume_dir, 'resume_dir'),
     sectionalPlanner: args.sectional_planner === true,
     auditOracles: args.audit_oracles === true,
+    probeModels: args.probe_models !== false,
     initialFindings,
   };
   const outside = (value: number | null, low: number, high: number) =>
@@ -243,6 +245,7 @@ export class PreHg1Run {
 
   // Consensus results.
   architect = { name: 'prism-architect', alias: '', vendor: 'unassigned' };
+  challenger = { name: 'prism-challenger', alias: '', vendor: 'unassigned' };
   reviewer = { name: 'prism-reviewer', alias: '', vendor: 'unassigned' };
   lastBlueprintSha = '';
   lastChallengeVerdict: string | null = null;
@@ -660,6 +663,7 @@ async function loadChipContext(run: PreHg1Run) {
   }
   const models = buildRoleModels(run.chipContext);
   run.architect = { name: models.architectModel || 'prism-architect', alias: models.architectModelAlias, vendor: models.architectVendor };
+  run.challenger = { name: models.challengerModel || 'prism-challenger', alias: models.challengerModelAlias, vendor: models.challengerVendor };
   run.reviewer = { name: models.reviewerModel || 'prism-reviewer', alias: models.reviewerModelAlias, vendor: models.reviewerVendor };
   run.roleModelsDoc = models.roleModelsDoc;
   run.timeouts = resolvePlanTimeouts(run.chipContext);
@@ -685,7 +689,7 @@ async function runPreHg1Workflow(run: PreHg1Run): Promise<WorkflowResult> {
     const stopped = await guardCleanWorktree(run) ?? await runInterviewGate(run);
     if (stopped) return stopped;
     await loadChipContext(run);
-    const res = await guardOwnerBaseline(run) ?? await collectInitialEvidence(run) ?? await runConsensusLoop(run);
+    const res = await guardModelPolicy(run) ?? await probeRoleModels(run) ?? await guardOwnerBaseline(run) ?? await collectInitialEvidence(run) ?? await runConsensusLoop(run);
     persistHeadlessReport(res);
     return res;
   } catch (err) {

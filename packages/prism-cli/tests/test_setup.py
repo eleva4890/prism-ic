@@ -357,8 +357,12 @@ class ScaffoldTests(unittest.TestCase):
             self.assertIsNone(vendor(f'{provider}/gpt-test:high'))
             self.assertIsNone(vendor(f'{provider}/claude-test:high'))
         self.assertIsNone(vendor('amazon-bedrock/anthropic.claude-test:high'))
+        self.assertEqual(vendor('openrouter/openai/gpt-test:high'), 'openai')
+        self.assertEqual(vendor('openrouter/deepseek/deepseek-v4.1-flash:high'), 'deepseek')
+        self.assertEqual(vendor('openrouter/minimax/minimax-m4:high'), 'minimax')
         for name in ('auto', 'google/gemini-4-carbon-latest', 'google/gemini-4-neon/other',
-                     'google/gemini-4-neon:batch', 'other/gemini-4-neon', 'openai/gpt-test'):
+                     'google/gemini-4-neon:batch', 'other/gemini-4-neon',
+                     'deepseek/~deepseek-latest', 'minimax/minimax-m4-latest'):
             self.assertIsNone(vendor(f'openrouter/{name}:high'))
         self.assertIsNone(vendor('broker/google/gemini-4-carbon:high'))
 

@@ -869,6 +869,139 @@ class Round3AndRetest8SecurityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'exact mode 0600'):
                     resolve_runtime_hmac_key()
 
+    def test_k58_openrouter_vendor_and_challenger_model_policy(self) -> None:
+        from prism_core.analysis import vendor
+        from prism_core.assurance import independent_reviewer
+        from prism_core.schemas import export_json_schema
+        from prism_runtime.pre_hg1_runner import run_ralplan_evidence_pass
+        from prism_runtime.scaffold import MODELS, generated, validate_project
+        from tests.test_pre_hg1 import _init_chip_repo
+
+        # K-58: BLE 3-model owner assignment (Planner=OpenAI, Challenger=DeepSeek via OR, Reviewer=MiniMax via OR)
+        ble_models = {
+            'prism-architect': 'openai-codex/gpt-6.3-astra:high',
+            'prism-builder': 'openai-codex/gpt-6.3-astra:high',
+            'prism-challenger': 'openrouter/deepseek/deepseek-v4.1-flash:high',
+            'prism-reviewer': 'openrouter/minimax/minimax-m4:high',
+        }
+        self.assertEqual(vendor(ble_models['prism-architect']), 'openai')
+        self.assertEqual(vendor(ble_models['prism-challenger']), 'deepseek')
+        self.assertEqual(vendor(ble_models['prism-reviewer']), 'minimax')
+        reviewer_m = independent_reviewer(ble_models)
+        self.assertEqual(reviewer_m, ble_models['prism-reviewer'])
+
+        # Schema pins challenger_review.model to prism-challenger when present, else prism-architect
+        chal_schema = export_json_schema('challenger_review', models=ble_models)
+        self.assertIn(ble_models['prism-challenger'], chal_schema['properties']['model']['enum'])
+        no_chal = {k: v for k, v in ble_models.items() if k != 'prism-challenger'}
+        chal_fallback = export_json_schema('challenger_review', models=no_chal)
+        self.assertIn(no_chal['prism-architect'], chal_fallback['properties']['model']['enum'])
+
+        # Floating aliases and unknown relays MUST be rejected
+        for bad_model in (
+            'openrouter/deepseek/deepseek-v4.1-latest:high',
+            'openrouter/minimax/~minimax-m4:high',
+            'openrouter/auto:high',
+            'openrouter/unknownco/foo-1:high',
+            'custombroker/deepseek/deepseek-v4.1-flash:high',
+        ):
+            self.assertIsNone(vendor(bad_model), bad_model)
+            with self.assertRaises(ValueError):
+                independent_reviewer({**ble_models, 'prism-challenger': bad_model})
+
+        # Cross-vendor independence MUST NOT be weakened (OpenAI Reviewer via OpenRouter == OpenAI Architect)
+        with self.assertRaisesRegex(ValueError, 'independent reviewer vendor'):
+            independent_reviewer({**ble_models, 'prism-reviewer': 'openrouter/openai/gpt-6.3-astra:high'})
+
+        # Scaffold accepts 4-role chip config and emits prism-challenger into settings.json
+        cfg = {'schema': 'prism.project/v1', 'mode': 'chip', 'ci_sha': 'a' * 40, 'models': ble_models}
+        validate_project(cfg, mode='chip')
+        gen = generated(cfg)
+        settings = json.loads(gen['.pi/pi-extensible-workflows/settings.json'].decode('utf-8'))
+        self.assertEqual(settings['modelAliases']['prism-challenger'], ble_models['prism-challenger'])
+        # 3-role backward compatibility preserved
+        validate_project({**cfg, 'models': no_chal}, mode='chip')
+        validate_project({'schema': 'prism.project/v1', 'mode': 'mock', 'ci_sha': 'a' * 40, 'models': MODELS}, mode='mock')
+
+        # K-58 pre-evidence halt: invalid prism.json models halt BEFORE Feasibility/L1/Work controls
+        with tempfile.TemporaryDirectory(prefix='prism-k58-', dir='/tmp') as td:
+            root = Path(td) / 'chip'
+            _init_chip_repo(root)
+            bad_cfg = {
+                'schema': 'prism.project/v1',
+                'mode': 'chip',
+                'ci_sha': 'a' * 40,
+                'models': {
+                    'prism-architect': 'openai-codex/gpt-6.3-astra:high',
+                    'prism-builder': 'openai-codex/gpt-6.3-astra:high',
+                    'prism-reviewer': 'openrouter/openai/gpt-6.3-astra:high',
+                },
+            }
+            (root / 'prism.json').write_text(json.dumps(bad_cfg), encoding='utf-8')
+            subprocess.run(['git', 'add', 'prism.json'], cwd=root, check=True, capture_output=True)
+            subprocess.run(
+                ['git', '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-m', 'bad models'],
+                cwd=root, check=True, capture_output=True,
+            )
+            res = run_ralplan_evidence_pass(root)
+            self.assertEqual(res['status'], 'MECHANICAL_BLOCKED')
+            self.assertEqual(res['blocked_reasons'][0]['code'], 'MODEL_POLICY_INVALID')
+            self.assertEqual(res['feasibility_evidence'], {})
+
+    def test_k56_live_per_work_progress_during_controls(self) -> None:
+        from prism_core.dag import compile_dag
+        from prism_core.graph_compiler import compile_execution_graph
+        from prism_runtime.documents import parse_dag, parse_json, parse_quantities
+        from prism_runtime.git_snapshot import Revision
+        from prism_runtime.pre_hg1_controls import probe_work_oracle_controls
+        from tests.test_pre_hg1 import _init_chip_repo
+
+        class _RecordingEmitter:
+            def __init__(self) -> None:
+                self.events: list[dict] = []
+
+            def update_pre_hg1_stage(self, **kwargs) -> None:
+                self.events.append(dict(kwargs))
+
+        with tempfile.TemporaryDirectory(prefix='prism-k56-', dir='/tmp') as td:
+            root = Path(td) / 'chip'
+            _init_chip_repo(root)
+            # Copy committed good designs and create failing bad fixtures for both W_analog and W_digital
+            for wid in ('W_analog', 'W_digital'):
+                good_doc = json.loads((root / 'workspace' / 'cells' / wid / 'design.json').read_text(encoding='utf-8'))
+                bad_doc = dict(good_doc)
+                if 'margin_uv' in bad_doc:
+                    bad_doc['margin_uv'] = 100
+                else:
+                    bad_doc['area_um2'] = 999999
+                for variant, payload in (('good', good_doc), ('bad', bad_doc)):
+                    p = root / 'verify' / 'fixtures' / wid / variant / 'design.json'
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(json.dumps(payload), encoding='utf-8')
+            subprocess.run(['git', 'add', 'verify/fixtures'], cwd=root, check=True, capture_output=True)
+            subprocess.run(
+                ['git', '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-m', 'add controls'],
+                cwd=root, check=True, capture_output=True,
+            )
+            sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root).decode().strip()
+            files = Revision.at(root, sha).read_head()
+            nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
+            budget = parse_quantities(files['governance/budget.yaml'])
+            plan = parse_json(files['governance/plan.json'])
+            compiled = compile_execution_graph(nodes, plan, budget)
+            work_ids = [n.id for n in nodes if n.kind == 'Work']
+            emitter = _RecordingEmitter()
+            ctrl = probe_work_oracle_controls(
+                files, plan, budget, compiled, sha, work_ids,
+                max_workers=2, timeout=60, progress_emitter=emitter,
+            )
+            self.assertTrue(ctrl['passed'])
+            # Must emit initial RUNNING + at least one completion update per Work
+            self.assertGreaterEqual(len(emitter.events), 2)
+            self.assertEqual(emitter.events[0]['stage_action'], 'Work Oracle Controls')
+            self.assertIn('0/', emitter.events[0]['summary'])
+            self.assertIn(f'{len(work_ids)}/{len(work_ids)}', emitter.events[-1]['summary'])
+
 
 if __name__ == '__main__':
     unittest.main()

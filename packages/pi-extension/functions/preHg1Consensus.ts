@@ -39,7 +39,7 @@ const SKIPPED_CRITIC = {
   verdict: 'SKIPPED_CHALLENGER_REVISE',
 };
 
-const modelOf = (run: PreHg1Run, id: RoleId) => (id === 'critic' ? run.reviewer : run.architect);
+const modelOf = (run: PreHg1Run, id: RoleId) => (id === 'critic' ? run.reviewer : id === 'challenger' ? run.challenger : run.architect);
 const listLength = (value: JsonValue | undefined) => (Array.isArray(value) ? value.length : 0);
 
 /** Dashboard summary of a round, including the size of the blueprint under review. */
@@ -268,12 +268,12 @@ function handOffPlanner(run: PreHg1Run, { iteration, view }: Round): StepOutcome
 /** Stage 3: Challenger stress-tests blueprint against deterministic evidence (E-02 explicit start & end). */
 async function runChallenger(run: PreHg1Run, round: Round, blueprint: Fields): Promise<Reviewed> {
   const { iteration, view } = round;
-  const { name, alias, vendor } = run.architect;
+  const { name, alias, vendor } = run.challenger;
   run.ctx.phase(`Pre-HG1 · iter ${iteration}/${run.maxIterations} · 3/4 Challenger review`);
   const startMs = startRole(run, 'challenger', iteration, `反論役（${name}）が前提仮定と抜け穴を精査中`, ROLE_TIMEOUT_MS, blueprint);
   const expectedModel = alias || name;
   const reply = await runStructuredSubagent(run.ctx, {
-    role: 'prism-architect',
+    role: 'prism-challenger',
     mode: 'pre_hg1_challenge',
     label: `Pre-HG1 Challenger · iter-${iteration}`,
     schemaName: 'challenger_review',
