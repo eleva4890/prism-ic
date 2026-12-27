@@ -120,7 +120,12 @@ def _oracle_dag(args: Any) -> int:
     if args.status_only:
         return 0
     from prism_core.chip_dag import evaluate_dag_completion
-    comp = evaluate_dag_completion(report)
+    from prism_core.dag import compile_dag
+    from ..documents import parse_dag
+    from ..git_snapshot import Revision
+    frozen_files = Revision.at(args.root, args.frozen).read_head()
+    dag_nodes_def = compile_dag(parse_dag(frozen_files['governance/dag.yaml']))
+    comp = evaluate_dag_completion(report, dag_nodes_def=dag_nodes_def)
     if comp['compute_budget_stopped']:
         return 2
     return 0 if comp['passed'] else 1

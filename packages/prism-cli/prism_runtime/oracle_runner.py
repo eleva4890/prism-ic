@@ -521,11 +521,12 @@ def run_chip_pr_ci(
         canonical(out_l1)
         return out_l1
 
+    pr_nodes = compile_dag(parse_dag(base_files['governance/dag.yaml']))
     dag_run = run_chip_dag(
         root_path, base_sha, merge_sha,
         allow_unfrozen_dry_run=True, max_workers=max_workers, timeout=timeout, scheduler=scheduler,
     )
-    passed, ci_extra = evaluate_pr_ci_work_verdict(dag_run)
+    passed, ci_extra = evaluate_pr_ci_work_verdict(dag_run, dag_nodes_def=pr_nodes)
     out_work: dict[str, Any] = {
         'schema': 'prism.chip-ci/v1', 'phase': 'post_hg1_work_dag',
         'base_sha': base_sha, 'head_sha': head_sha, 'merge_sha': merge_sha, 'changed_files': changed,

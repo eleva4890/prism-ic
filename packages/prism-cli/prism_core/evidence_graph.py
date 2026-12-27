@@ -88,16 +88,44 @@ def _add_trials(
         t_dut = opt_str(tr.get('dut_sha256'), 64)
         if t_dut:
             hex_digest(t_dut, 'trial.dut_sha256')
-        t_commit = opt_str(tr.get('candidate_commit'), 40)
+        raw_commit = tr.get('candidate_commit')
+        raw_commit_s = raw_commit.strip() if isinstance(raw_commit, str) else ''
+        commit_present = raw_commit not in (None, '')
+        valid_t_commit = (
+            raw_commit_s
+            if isinstance(raw_commit, str)
+            and len(raw_commit_s) == 40
+            and all(c in '0123456789abcdef' for c in raw_commit_s)
+            else ''
+        )
+        t_commit = opt_str(raw_commit, 40)
         reasons = [opt_str(r, 120) for r in (tr.get('reasons') or []) if opt_str(r, 120)]
         summary = opt_str(tr.get('summary') or (', '.join(reasons) if reasons else f'{t_work} {t_res}'), 220)
         t_epoch = tr.get('epoch')
-        epoch_conflict = (t_epoch is not None and int(t_epoch) != int(epoch))
+        epoch_matches = (
+            type(t_epoch) is int and t_epoch >= 1
+            and type(epoch) is int and epoch >= 1
+            and t_epoch == epoch
+        )
+        epoch_conflict = (t_epoch is not None) and (not epoch_matches)
+        valid_cur_commit = (
+            current_commit
+            if isinstance(current_commit, str)
+            and len(current_commit) == 40
+            and all(c in '0123456789abcdef' for c in current_commit)
+            else ''
+        )
         if epoch_conflict:
             is_current = False
-        elif t_commit or current_commit:
-            # RC-07 / RB2-04: Never fall back to tid==cand whenever either commit is known.
-            is_current = bool(t_commit and current_commit and t_commit == current_commit)
+        elif commit_present or current_commit:
+            # RC-07 / RB2-04 / F3-02: Never fall back to tid==cand when commit identity is present,
+            # and require exact positive-int epoch (no None/bool/float) + exact 40-hex Git SHA (no truncation).
+            is_current = bool(
+                epoch_matches
+                and valid_t_commit
+                and valid_cur_commit
+                and valid_t_commit == valid_cur_commit
+            )
         else:
             is_current = (tid == cand) or (bool(tr.get('is_current')))
         art_status = 'Active' if is_current else 'Superseded'

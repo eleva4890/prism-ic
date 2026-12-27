@@ -2005,6 +2005,154 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                             with personal.locked(repo, repo_id, mode='chip'):
                                 pass
 
+    # =========================================================================
+    # Stage 4.8 (F3 Cleanroom Findings) — F3-01, F3-02, F3-03
+    # =========================================================================
+    def test_f3_01_f3_02_f3_03_provenance_completeness_trial_strict_epoch_sha_and_missing_integration(self):
+        with TemporaryDirectory(prefix='prism-f3-0103-', dir='/tmp') as td:
+            base = Path(td)
+            repo = base / 'chip'
+            repo.mkdir()
+            info = _make_chip_repo(repo, emit_artifacts=True, with_integration=True)
+            head = info['head']
+            files = Revision.at(repo, head).read_head()
+            nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
+            budget = parse_quantities(files['governance/budget.yaml'])
+            plan = parse_json(files[PLAN_PATH])
+            oracle_sha = oracle_runner.oracle_tree_digest(files)
+
+            # 1. F3-01: Active toolchain MUST reject empty / partial toolchain_provenance on Work & Integration restore!
+            tc_env = {
+                'provenance': {
+                    'pdk_id': 'offline',
+                    'pdk_revision': 'a' * 40,
+                    'tools': {'demo': {'version': '1'}},
+                },
+            }
+            w_gate = plan['atomic_gates']['W_digital']
+            ig_cfg = plan['integration_gate']
+            base_w_meas = {
+                'schema': 'prism.work-measurement/v1', 'work': 'W_digital', 'recipe': w_gate['recipe'],
+                'corners': list(w_gate['corners']), 'checks': dict.fromkeys(w_gate['required_checks'], 'Pass'),
+                'metrics': {'gain_db': 45}, 'budget_usage': {ax: 1 for ax in w_gate['budget_axes']},
+                'artifacts': {'raw_sha256': 'b' * 64},
+            }
+            base_i_meas = {
+                'schema': 'prism.integration-measurement/v1', 'node': ig_cfg['node'], 'recipe': ig_cfg['recipe'],
+                'corners': list(ig_cfg['corners']), 'checks': dict.fromkeys(ig_cfg['required_checks'], 'Pass'),
+                'metrics': {}, 'artifacts': {'final_gds': 'c' * 64, 'extracted_netlist': 'd' * 64},
+            }
+            incomplete_provs = (
+                ('empty_dict', {}),
+                ('pdk_id_only', {'pdk_id': 'offline'}),
+                ('missing_pdk_rev_with_tools', {'pdk_id': 'offline', 'tools': {'demo': {'version': '1'}}}),
+                ('missing_pdk_id_with_rev_tools', {'pdk_revision': 'a' * 40, 'tools': {'demo': {'version': '1'}}}),
+                ('missing_tools', {'pdk_id': 'offline', 'pdk_revision': 'a' * 40}),
+                ('missing_tool_entry', {'pdk_id': 'offline', 'pdk_revision': 'a' * 40, 'tools': {}}),
+                ('missing_tool_version', {'pdk_id': 'offline', 'pdk_revision': 'a' * 40, 'tools': {'demo': {}}}),
+                ('wrong_pdk_rev', {'pdk_id': 'offline', 'pdk_revision': 'b' * 40, 'tools': {'demo': {'version': '1'}}}),
+                ('wrong_tool_ver', {'pdk_id': 'offline', 'pdk_revision': 'a' * 40, 'tools': {'demo': {'version': '2'}}}),
+            )
+            for label, bad_prov in incomplete_provs:
+                with self.subTest(f3_01=label):
+                    w_rec = chip_dag.build_work_receipt(
+                        epoch=1, work_id='W_digital', oracle_tree_sha256=oracle_sha, design_sha256='5' * 64,
+                        recorded_inputs={'@rules': chip_dag.RECEIPT_RULE_DIGEST},
+                        measurement={**base_w_meas, 'toolchain_provenance': bad_prov}, plan=plan, budget_doc=budget,
+                    )
+                    self.assertIsNone(oracle_receipts._try_restore_single_work(
+                        work_id='W_digital', active_receipts={'W_digital': w_rec},
+                        receipt_archived_artifacts={}, plan=plan, budget=budget,
+                        design_digests={'W_digital': '5' * 64}, toolchain_env=tc_env,
+                    ))
+                    i_rec = chip_dag.build_integration_receipt(
+                        epoch=1, node_id='I_top', oracle_tree_sha256=oracle_sha,
+                        recorded_inputs={'@rules': chip_dag.RECEIPT_RULE_DIGEST},
+                        measurement={**base_i_meas, 'toolchain_provenance': bad_prov}, plan=plan,
+                    )
+                    self.assertIsNone(oracle_receipts._try_restore_integration(
+                        ig_node='I_top', ig_state={'status': 'Valid'},
+                        active_integration_receipts={'I_top': i_rec},
+                        receipt_archived_artifacts={}, plan=plan, toolchain_env=tc_env,
+                    ))
+            # Positive control: exact full provenance restores cleanly for both Work & Integration
+            w_rec_ok = chip_dag.build_work_receipt(
+                epoch=1, work_id='W_digital', oracle_tree_sha256=oracle_sha, design_sha256='5' * 64,
+                recorded_inputs={'@rules': chip_dag.RECEIPT_RULE_DIGEST},
+                measurement={**base_w_meas, 'toolchain_provenance': tc_env['provenance']}, plan=plan, budget_doc=budget,
+            )
+            self.assertIsNotNone(oracle_receipts._try_restore_single_work(
+                work_id='W_digital', active_receipts={'W_digital': w_rec_ok},
+                receipt_archived_artifacts={}, plan=plan, budget=budget,
+                design_digests={'W_digital': '5' * 64}, toolchain_env=tc_env,
+            ))
+            i_rec_ok = chip_dag.build_integration_receipt(
+                epoch=1, node_id='I_top', oracle_tree_sha256=oracle_sha,
+                recorded_inputs={'@rules': chip_dag.RECEIPT_RULE_DIGEST},
+                measurement={**base_i_meas, 'toolchain_provenance': tc_env['provenance']}, plan=plan,
+            )
+            self.assertIsNotNone(oracle_receipts._try_restore_integration(
+                ig_node='I_top', ig_state={'status': 'Valid'},
+                active_integration_receipts={'I_top': i_rec_ok},
+                receipt_archived_artifacts={}, plan=plan, toolchain_env=tc_env,
+            ))
+
+            # 2. F3-02: Direct compile_evidence_graph MUST reject missing/bool/float epoch and truncated 41-char SHA
+            h = 'a' * 40
+            for label, bad_tr in (
+                ('missing_epoch', {'trial_id': 'prior', 'work': 'W_digital', 'result': 'Pass', 'candidate_commit': h}),
+                ('bool_epoch', {'trial_id': 'prior', 'work': 'W_digital', 'result': 'Pass', 'epoch': True, 'candidate_commit': h}),
+                ('float_epoch', {'trial_id': 'prior', 'work': 'W_digital', 'result': 'Pass', 'epoch': 1.25, 'candidate_commit': h}),
+                ('sha_41chars', {'trial_id': 'prior', 'work': 'W_digital', 'result': 'Pass', 'epoch': 1, 'candidate_commit': h + 'b'}),
+                ('non_hex_sha', {'trial_id': 'prior', 'work': 'W_digital', 'result': 'Pass', 'epoch': 1, 'candidate_commit': 'g' * 40}),
+            ):
+                with self.subTest(f3_02=label):
+                    g = evidence_graph.compile_evidence_graph(
+                        project='demo', epoch=1, candidate_id='cand_f3', current_commit=h, trials=[bad_tr],
+                    )
+                    self.assertIs(g['tables']['trials'][0]['is_current'], False)
+            # Positive control: exact int epoch=1 and exact 40-hex commit -> is_current=True
+            g_ok = evidence_graph.compile_evidence_graph(
+                project='demo', epoch=1, candidate_id='cand_f3', current_commit=h,
+                trials=[{'trial_id': 'cur', 'work': 'W_digital', 'result': 'Pass', 'epoch': 1, 'candidate_commit': h}],
+            )
+            self.assertIs(g_ok['tables']['trials'][0]['is_current'], True)
+
+            # 3. F3-03: Declared missing / null Integration or empty integration_results MUST fail evaluate_dag_completion & PR CI!
+            rep = oracle_runner.run_chip_dag(repo, head, head, allow_unfrozen_dry_run=True)
+            self.assertIs(chip_dag.evaluate_dag_completion(rep, dag_nodes_def=nodes)['passed'], True)
+            self.assertIs(oracle_receipts.evaluate_pr_ci_work_verdict(rep, dag_nodes_def=nodes)[0], True)
+
+            # 3a. I_top removed from dag_status.nodes + empty integration_results
+            rep_missing = deepcopy(rep)
+            rep_missing['dag_status']['nodes'].pop('I_top', None)
+            rep_missing['integration_results'] = {}
+            c_miss = chip_dag.evaluate_dag_completion(rep_missing, dag_nodes_def=nodes)
+            self.assertIs(c_miss['passed'], False)
+            self.assertIn('I_top', c_miss['unverified_integrations'])
+            pr_miss, _ = oracle_receipts.evaluate_pr_ci_work_verdict(rep_missing, dag_nodes_def=nodes)
+            self.assertIs(pr_miss, False)
+
+            # 3b. I_top set to None in dag_status.nodes (even without dag_nodes_def!)
+            rep_null = deepcopy(rep)
+            rep_null['dag_status']['nodes']['I_top'] = None
+            rep_null['integration_results'] = {}
+            self.assertIs(chip_dag.evaluate_dag_completion(rep_null)['passed'], False)
+            self.assertIs(oracle_receipts.evaluate_pr_ci_work_verdict(rep_null)[0], False)
+
+            # 3c. I_top claims Valid in dag_status.nodes but integration_results is empty (non-status_only!)
+            rep_empty_ir = deepcopy(rep)
+            rep_empty_ir['integration_results'] = {}
+            c_eir = chip_dag.evaluate_dag_completion(rep_empty_ir, dag_nodes_def=nodes)
+            self.assertIs(c_eir['passed'], False)
+            self.assertIn('I_top', c_eir['unverified_integrations'])
+            self.assertIs(oracle_receipts.evaluate_pr_ci_work_verdict(rep_empty_ir)[0], False)
+            # In explicit status_only=True mode, Valid I_top without execution result is allowed to inspect
+            self.assertIs(
+                chip_dag.evaluate_dag_completion(rep_empty_ir, dag_nodes_def=nodes, status_only=True)['passed'],
+                True,
+            )
+
 
 if __name__ == '__main__':
     unittest.main()
