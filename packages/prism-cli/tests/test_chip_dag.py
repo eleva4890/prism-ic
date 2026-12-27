@@ -2,10 +2,14 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
+
+import yaml
 
 from prism_core.canonical import canonical
 from prism_core.chip_dag import (
@@ -19,6 +23,36 @@ from prism_core.dag import compile_dag
 from prism_runtime.cli import main
 from prism_runtime.documents import parse_dag
 from prism_runtime.oracle_runner import run_chip_dag, run_chip_pr_ci
+
+
+class ChipWorkflowOutput(unittest.TestCase):
+    def test_actual_verify_step(self):
+        workflow = Path(__file__).resolve().parents[3] / ".github/workflows/prism-chip-gate.yml"
+        steps = yaml.safe_load(workflow.read_text())["jobs"]["chip-gate"]["steps"]
+        script = next(step["run"] for step in steps if step.get("id") == "verify")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            python = root / "prism-env/bin/python"
+            python.parent.mkdir(parents=True)
+            python.symlink_to(sys.executable)
+            (root / "prism_runtime.py").write_text(
+                "import os, sys\nprint(os.environ['PAYLOAD'])\nsys.exit(int(os.environ['STATUS']))\n"
+            )
+            for payload, status, expected in [
+                ('{"phase":"pre_hg1_l1","result":"Pass"}', 0, "phase=pre_hg1_l1\nresult=Pass\n"),
+                ('{"phase":"post_hg1_work_dag","result":"Pass"}', 0, "phase=post_hg1_work_dag\nresult=Pass\n"),
+                ('{"phase":"WORK","result":"FAIL"}', 7, ""),
+                ("{", 0, ""), ("{}", 0, ""),
+            ]:
+                output = root / "out"
+                output.write_text("")
+                env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(output), PAYLOAD=payload, STATUS=str(status))
+                proc = subprocess.run(["bash", "-ec", script], env=env, cwd=root, capture_output=True)
+                self.assertEqual(output.read_text(), expected, proc.stderr)
+                if expected or status:
+                    self.assertEqual(proc.returncode, status)
+                else:
+                    self.assertNotEqual(proc.returncode, 0)
 
 
 L1_SCRIPT = """import json
