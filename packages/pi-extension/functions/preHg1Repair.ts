@@ -17,6 +17,7 @@ import {
   writePersistedOwnerBase,
 } from './preHg1Cli.ts';
 import { type BlockedReason, buildChartsFromEvidence, extractBlockedReasons, formatBlockedSummary } from './preHg1Dashboard.ts';
+import { hashJsonValue, loadValidCheckpoint, resolveVerifyTreeSha, saveCheckpoint } from './preHg1Resume.ts';
 import type { Fields, PreHg1Run, WorkflowResult } from './prismPreHg1.ts';
 import { runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
 
@@ -202,7 +203,33 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
     durationS: null,
   });
 
-  const evidence = await measureEvidence(run, checkMode, checkMode === 'full' && !opts.cacheDir);
+  const verifyTreeSha = opts.resumeDir ? await resolveVerifyTreeSha(run.ctx) : '';
+  const gov = record(run.chipContext.governance) ? run.chipContext.governance : {};
+  const binding = opts.resumeDir
+    ? {
+        commit_sha: run.commitSha,
+        engine_sha: process.env.PRISM_ENGINE_SHA || '',
+        verify_tree_sha: verifyTreeSha,
+        intent_sha256: String(run.interview.intent_sha256 || ''),
+        min_reserve_permille: opts.cliMinReservePermille,
+        toolchain_sha256: hashJsonValue((gov['governance/toolchain.json'] as JsonValue) ?? null),
+      }
+    : null;
+  const ckpt = binding ? loadValidCheckpoint(opts.resumeDir, binding) : null;
+  let evidence: Fields;
+  if (ckpt?.evidence && ckpt.evidence.status === 'EVIDENCE_READY') {
+    evidence = run.evidence = ckpt.evidence;
+    if (typeof evidence.snapshot_sha256 === 'string') run.snapshotSha = evidence.snapshot_sha256;
+    run.lastCacheHits = cacheHits(evidence);
+    run.resumedFromCheckpoint = true;
+    if (ckpt.partial_blueprint) run.partialBlueprint = { ...ckpt.partial_blueprint };
+    if (ckpt.completed_sections) run.completedSections = [...ckpt.completed_sections];
+  } else {
+    evidence = await measureEvidence(run, checkMode, checkMode === 'full' && !opts.cacheDir);
+    if (binding && evidence.status === 'EVIDENCE_READY') {
+      saveCheckpoint(opts.resumeDir, binding, { evidence });
+    }
+  }
   const durationS = run.secondsSince(startMs);
   if (typeof evidence.commit_sha === 'string' && /^[a-f0-9]{40}$/.test(evidence.commit_sha)) run.commitSha = evidence.commit_sha;
   run.budgetCharts = buildChartsFromEvidence(evidence, run.budgetCharts);

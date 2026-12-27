@@ -90,6 +90,8 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       auto_repair_steps: { type: 'boolean' },
       fast_check_steps: { type: 'boolean' },
       cache_dir: { type: 'string', minLength: 1, maxLength: 512 },
+      resume_dir: { type: 'string', minLength: 1, maxLength: 512 },
+      sectional_planner: { type: 'boolean' },
       findings: {
         type: 'array',
         maxItems: 50,
@@ -178,6 +180,8 @@ function parseOptions(args: Readonly<Fields>) {
     autoRepairSteps: args.auto_repair_steps === true || initialFindings.length > 0,
     fastCheckSteps: args.fast_check_steps === true,
     cacheDir: text(args.cache_dir),
+    resumeDir: text(args.resume_dir),
+    sectionalPlanner: args.sectional_planner === true,
     initialFindings,
   };
   const outside = (value: number | null, low: number, high: number) =>
@@ -218,6 +222,9 @@ export class PreHg1Run {
   timeoutHandoffs = 0;
   lastHandoff: Fields | null = null;
   lastConditionDiff: Fields | null = null;
+  partialBlueprint: Fields = {};
+  completedSections: string[] = [];
+  resumedFromCheckpoint = false;
   currentStepIndex = 0;
   currentStepStartMs = Date.now();
 

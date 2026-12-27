@@ -160,7 +160,7 @@ test('the facade keeps the registered workflow contract', () => {
   const { description, input, output } = prismPreHg1Ralplan;
   assert.equal(
     createHash('sha256').update(JSON.stringify({ description, input, output })).digest('hex'),
-    '3a4b251d04db0e040fa8a26c44ac965d35f7116e874ff16fa5d2cf4fad6a6b1e',
+    '78b7c21f3ace5329b73260e0b136b6196755c68d25d8d623a8e7269922c11a7b',
     'description, input and output must match the workflow contract',
   );
 });
@@ -364,4 +364,55 @@ test('E-1 (K-38): worker timeout propagates step_sec + 60s and throws TimeoutErr
     work(ctx, { role: 'prism-architect', instruction: 'plan', data: {}, limit: 1 }, async () => ({}), undefined, { timeoutMs: 1_260_000 }),
     err => err instanceof Error && err.name === 'TimeoutError' && /isolation\.mjs watchdog limit 1260s/.test(err.message),
   );
+});
+
+test('E-3 (K-28, K-37): checkpoint resume skips initial ralplan-evidence on identical verify/ and invalidates on 1-byte verify/ drift', async () => {
+  const { loadValidCheckpoint, saveCheckpoint } = await import('../functions/preHg1Resume.ts');
+  const resumeDir = join(root, 'resume-e3');
+  const binding = {
+    commit_sha: HEAD,
+    engine_sha: '',
+    verify_tree_sha: '1'.repeat(40),
+    intent_sha256: 'd'.repeat(64),
+    min_reserve_permille: null,
+    toolchain_sha256: createHash('sha256').update('null').digest('hex'),
+  };
+  saveCheckpoint(resumeDir, binding, {
+    evidence: { schema: 'prism.ralplan-evidence/v1', status: 'EVIDENCE_READY', snapshot_sha256: SNAP, min_reserve_permille: 180 },
+  });
+  assert.ok(loadValidCheckpoint(resumeDir, binding)?.evidence);
+  assert.equal(loadValidCheckpoint(resumeDir, { ...binding, verify_tree_sha: '2'.repeat(40) }), null, 'verify/ drift must invalidate resume');
+
+  // Host with matching HEAD:verify -> skips initial ralplan-evidence (0 evidence calls!)
+  const h1 = host();
+  const origShell = h1.ctx.shell;
+  h1.ctx.shell = async (cmd, opts) => cmd.includes('HEAD:verify') ? { exitCode: 0, stdout: `${'1'.repeat(40)}\n`, stderr: '' } : origShell(cmd, opts);
+  const res1 = await h1.run({ resume_dir: resumeDir });
+  assert.equal(res1.report.status, 'READY_FOR_HG1_DOSSIER');
+  assert.equal(evidenceCalls(h1.log).length, 0, 'resumed run must skip initial ralplan-evidence');
+
+  // Host with drifted HEAD:verify -> refuses checkpoint and runs ralplan-evidence
+  const h2 = host();
+  const origShell2 = h2.ctx.shell;
+  h2.ctx.shell = async (cmd, opts) => cmd.includes('HEAD:verify') ? { exitCode: 0, stdout: `${'9'.repeat(40)}\n`, stderr: '' } : origShell2(cmd, opts);
+  const res2 = await h2.run({ resume_dir: resumeDir });
+  assert.equal(res2.report.status, 'READY_FOR_HG1_DOSSIER');
+  assert.equal(evidenceCalls(h2.log).length, 1, 'drifted verify/ must re-run ralplan-evidence');
+});
+
+test('E-2 (K-17, K-37): sectional planner saves completed section on timeout and finishes remaining sections on next iteration', async () => {
+  const timeoutErr = Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+  const sec1 = { options: [{ option_id: 'A', status: 'SELECTED' }], adr: { decision: 'A', why_chosen: 'w' } };
+  const sec2 = {};
+  const sec3 = { pre_mortem: [] };
+  const { log, run } = host({
+    replies: { pre_hg1_plan: [sec1, timeoutErr, sec2, sec3] },
+  });
+  const { report } = await run({ sectional_planner: true, max_iterations: 3 });
+  assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
+  const planCalls = log.agent.filter(c => c.mode === 'pre_hg1_plan');
+  // 4 calls: sec1 (ok), sec2 (timeout), sec2 (ok, with sec1 in completed_sections!), sec3 (ok)
+  assert.equal(planCalls.length, 4);
+  assert.deepEqual(planCalls[2].data.completed_sections, ['section_1_architecture']);
+  assert.deepEqual(planCalls[2].data.partial_blueprint.adr, { decision: 'A', why_chosen: 'w' });
 });

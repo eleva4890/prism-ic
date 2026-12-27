@@ -10,6 +10,7 @@ import {
   summarizePlannerForDashboard,
 } from './preHg1Dashboard.ts';
 import { DEFAULT_REPAIR_FILES, type StepOutcome, loadRepairSchema, recheckBeforeConsensus, runRepairStep } from './preHg1Repair.ts';
+import { PLANNER_SECTIONS, buildSectionSchema, mergePartialBlueprint } from './preHg1Resume.ts';
 import type { Fields, PreHg1Run, WorkflowResult } from './prismPreHg1.ts';
 import { runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
 
@@ -124,6 +125,9 @@ async function runPlanner(run: PreHg1Run, round: Round): Promise<{ blueprint: Fi
   const startMs = startRole(
     run, 'planner', iteration, `計画役（${name}）が ${iteration} 周目の設計計画と前提仮定を作成中`, run.stepTimeoutMs,
   );
+  if (run.opts.sectionalPlanner) {
+    return runSectionalPlanner(run, round, startMs);
+  }
   const reply = await runStructuredSubagent(run.ctx, {
     role: 'prism-architect',
     mode: 'pre_hg1_plan',
@@ -174,17 +178,86 @@ async function runPlanner(run: PreHg1Run, round: Round): Promise<{ blueprint: Fi
   return { blueprint };
 }
 
+async function runSectionalPlanner(run: PreHg1Run, round: Round, startMs: number): Promise<{ blueprint: Fields } | { outcome: StepOutcome }> {
+  const { iteration, view } = round;
+  const { name, vendor } = run.architect;
+  let totalAttempts = 0;
+  for (const sec of PLANNER_SECTIONS) {
+    if (run.completedSections.includes(sec.id)) continue;
+    const secSchema = buildSectionSchema(round.schemas.planner, sec.keys);
+    const reply = await runStructuredSubagent(run.ctx, {
+      role: 'prism-architect',
+      mode: 'pre_hg1_plan',
+      label: `Pre-HG1 Planner (${sec.label}) · iter-${iteration}`,
+      schemaName: `planner_blueprint_${sec.id}`,
+      outputSchema: secSchema,
+      timeoutMs: run.stepTimeoutMs,
+      wrapUpMs: run.stepWrapUpMs,
+      allowTimeoutHandoff: true,
+      task:
+        `Produce ONLY the ${sec.label} section (${sec.keys.join(', ')}) of PRISM planner_blueprint JSON. ` +
+        'Preserve and stay consistent with any already-completed sections provided in partial_blueprint.',
+      data: {
+        stage: 'pre_hg1_plan',
+        section: sec.id,
+        iteration,
+        min_reserve_permille: run.effectiveMinReserve,
+        snapshot_sha256: run.snapshotSha,
+        interview_check: run.interview,
+        ...run.chipContext,
+        compiled_graph: run.compiledGraph,
+        evidence: run.evidence,
+        prior_feedback: round.feedback,
+        partial_blueprint: run.partialBlueprint,
+        completed_sections: run.completedSections,
+        ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
+      },
+    });
+    totalAttempts += reply.attemptsUsed;
+    if (reply.timedOut) return { outcome: handOffPlanner(run, round) };
+    run.partialBlueprint = mergePartialBlueprint(run.partialBlueprint, reply.payload);
+    run.completedSections = [...run.completedSections, sec.id];
+    await run.save('PreHg1BlueprintPartial.json', run.partialBlueprint);
+  }
+  const merged = { ...run.partialBlueprint };
+  const sem = await validateWithPrismCli(run.ctx, 'planner_blueprint', merged, { root: '.' });
+  if (!sem.valid) {
+    throw new Error(`Merged sectional planner_blueprint failed validation: ${(sem.errors ?? ['invalid'])[0]}`);
+  }
+  run.consecutiveTimeouts.__planner__ = 0;
+  const timing = timingOf(run, startMs, Math.max(1, totalAttempts));
+  run.lastBlueprintSha = createHash('sha256').update(canonical(merged)).digest('hex');
+  await run.save('PreHg1Blueprint.json', merged);
+  view.planner = summarizePlannerForDashboard(merged, name, vendor, timing.durationS, timing.retries);
+  closeStage(run, 'planner', 'done', timing, `${iteration} 周目 完了（節別）`);
+  endRole(run, 'planner', iteration);
+  emitRole(run, 'planner', {
+    action: `計画役 · ${iteration} 周目 完了`,
+    outcome: 'DONE',
+    summary: `採用案 ${String(view.planner.adopted_option || '—')}（節別生成完了）`,
+    startMs,
+    durationS: timing.durationS,
+    preHg1: roundSummary(run, iteration, 'RUNNING', merged),
+  });
+  return { blueprint: merged };
+}
+
 function handOffPlanner(run: PreHg1Run, { iteration, view }: Round): StepOutcome {
   run.timeoutHandoffs += 1;
   const timeouts = run.consecutiveTimeouts.__planner__ = (run.consecutiveTimeouts.__planner__ ?? 0) + 1;
+  const doneSections = [...run.completedSections];
+  const remainingSections = PLANNER_SECTIONS.map(s => s.id).filter(id => !doneSections.includes(id));
   run.lastHandoff = {
     timed_out: true,
     finding_id: 'planner_blueprint',
     step: iteration,
-    done: [],
-    remaining: ['Complete planner_blueprint within step timebox'],
-    next: 'Resume planner_blueprint from committed HEAD state',
+    done: doneSections,
+    remaining: remainingSections.length > 0 ? remainingSections : ['Complete planner_blueprint within step timebox'],
+    next: doneSections.length > 0
+      ? `Resume remaining planner sections (${remainingSections.join(', ')}) preserving completed sections`
+      : 'Resume planner_blueprint from committed HEAD state',
     completed: false,
+    ...(doneSections.length > 0 ? { partial_blueprint: run.partialBlueprint } : {}),
   };
   run.activeRole = null;
   view.status = 'REVISED';

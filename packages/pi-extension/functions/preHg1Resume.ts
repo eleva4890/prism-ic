@@ -1,0 +1,169 @@
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
+import { canonical, record } from './analysis.ts';
+import type { Context } from './preHg1Cli.ts';
+
+export const PRE_HG1_CHECKPOINT_SCHEMA = 'prism.pre-hg1-checkpoint/v1';
+
+export type ResumeBinding = {
+  readonly commit_sha: string;
+  readonly engine_sha: string;
+  readonly verify_tree_sha: string;
+  readonly intent_sha256: string;
+  readonly min_reserve_permille: number | null;
+  readonly toolchain_sha256: string;
+};
+
+export type PreHg1Checkpoint = {
+  readonly schema: typeof PRE_HG1_CHECKPOINT_SCHEMA;
+  readonly binding: ResumeBinding;
+  readonly evidence?: Record<string, JsonValue>;
+  readonly partial_blueprint?: Record<string, JsonValue>;
+  readonly completed_sections?: string[];
+};
+
+export const PLANNER_SECTIONS = [
+  {
+    id: 'section_1_architecture',
+    label: 'Architecture & ADR',
+    keys: ['principles', 'decision_drivers', 'options', 'adr', 'single_option_physical_rationale'] as const,
+  },
+  {
+    id: 'section_2_verification',
+    label: 'Verification & Coverage Plan',
+    keys: ['meso_slack_plan', 'plot_plan', 'planned_coverage'] as const,
+  },
+  {
+    id: 'section_3_risks',
+    label: 'Pre-Mortem & Assumptions',
+    keys: ['pre_mortem', 'assumptions_and_exclusions'] as const,
+  },
+] as const;
+
+export type PlannerSectionId = (typeof PLANNER_SECTIONS)[number]['id'];
+
+export async function resolveVerifyTreeSha(ctx: Context): Promise<string> {
+  try {
+    const res = await ctx.shell('git rev-parse HEAD:verify', { timeoutMs: 15_000 });
+    const out = res.stdout.trim();
+    if (res.exitCode === 0 && /^[a-f0-9]{40}$/.test(out)) return out;
+  } catch {
+    // fallback below
+  }
+  return '';
+}
+
+export function hashJsonValue(value: JsonValue): string {
+  return createHash('sha256').update(canonical(value)).digest('hex');
+}
+
+export function bindingsEqual(a: ResumeBinding, b: ResumeBinding): boolean {
+  return (
+    a.commit_sha === b.commit_sha &&
+    a.engine_sha === b.engine_sha &&
+    a.verify_tree_sha === b.verify_tree_sha &&
+    a.intent_sha256 === b.intent_sha256 &&
+    a.min_reserve_permille === b.min_reserve_permille &&
+    a.toolchain_sha256 === b.toolchain_sha256
+  );
+}
+
+export function loadValidCheckpoint(resumeDir: string | null, expected: ResumeBinding): PreHg1Checkpoint | null {
+  if (!resumeDir || !expected.commit_sha || !expected.verify_tree_sha) return null;
+  const file = join(resumeDir, 'checkpoint.json');
+  if (!existsSync(file)) return null;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    if (!record(parsed) || parsed.schema !== PRE_HG1_CHECKPOINT_SCHEMA || !record(parsed.binding)) return null;
+    const b = parsed.binding;
+    const stored: ResumeBinding = {
+      commit_sha: String(b.commit_sha ?? ''),
+      engine_sha: String(b.engine_sha ?? ''),
+      verify_tree_sha: String(b.verify_tree_sha ?? ''),
+      intent_sha256: String(b.intent_sha256 ?? ''),
+      min_reserve_permille: typeof b.min_reserve_permille === 'number' ? b.min_reserve_permille : null,
+      toolchain_sha256: String(b.toolchain_sha256 ?? ''),
+    };
+    if (!bindingsEqual(stored, expected)) return null;
+    return {
+      schema: PRE_HG1_CHECKPOINT_SCHEMA,
+      binding: stored,
+      ...(record(parsed.evidence) ? { evidence: parsed.evidence } : {}),
+      ...(record(parsed.partial_blueprint) ? { partial_blueprint: parsed.partial_blueprint } : {}),
+      ...(Array.isArray(parsed.completed_sections)
+        ? { completed_sections: parsed.completed_sections.filter((s): s is string => typeof s === 'string') }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveCheckpoint(
+  resumeDir: string | null,
+  binding: ResumeBinding,
+  patch: {
+    evidence?: Record<string, JsonValue>;
+    partial_blueprint?: Record<string, JsonValue>;
+    completed_sections?: string[];
+  },
+): void {
+  if (!resumeDir || !binding.commit_sha) return;
+  try {
+    mkdirSync(resumeDir, { recursive: true });
+    const existing = loadValidCheckpoint(resumeDir, binding);
+    const merged: Record<string, JsonValue> = {
+      schema: PRE_HG1_CHECKPOINT_SCHEMA,
+      binding: {
+        commit_sha: binding.commit_sha,
+        engine_sha: binding.engine_sha,
+        verify_tree_sha: binding.verify_tree_sha,
+        intent_sha256: binding.intent_sha256,
+        min_reserve_permille: binding.min_reserve_permille,
+        toolchain_sha256: binding.toolchain_sha256,
+      },
+      ...(patch.evidence ?? existing?.evidence ? { evidence: (patch.evidence ?? existing?.evidence)! } : {}),
+      ...(patch.partial_blueprint ?? existing?.partial_blueprint
+        ? { partial_blueprint: (patch.partial_blueprint ?? existing?.partial_blueprint)! }
+        : {}),
+      ...(patch.completed_sections ?? existing?.completed_sections
+        ? { completed_sections: (patch.completed_sections ?? existing?.completed_sections)! }
+        : {}),
+    };
+    const dst = join(resumeDir, 'checkpoint.json');
+    const tmp = `${dst}.tmp.${process.pid}`;
+    writeFileSync(tmp, canonical(merged) + '\n', { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmp, dst);
+  } catch {
+    // Non-fatal in read-only test harnesses
+  }
+}
+
+/** Extract a strict closed JSON Schema for one planner section from the full CLI-exported planner_blueprint schema. */
+export function buildSectionSchema(fullSchema: JsonSchema, keys: readonly string[]): JsonSchema {
+  const fullProps = record(fullSchema.properties) ? fullSchema.properties : {};
+  const fullReq = new Set(Array.isArray(fullSchema.required) ? fullSchema.required.map(String) : []);
+  const props: Record<string, JsonValue> = {};
+  const req: string[] = [];
+  for (const key of keys) {
+    if (key in fullProps) {
+      props[key] = fullProps[key] as JsonValue;
+      if (fullReq.has(key)) req.push(key);
+    }
+  }
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: req,
+    properties: props,
+  } as JsonSchema;
+}
+
+export function mergePartialBlueprint(
+  existing: Record<string, JsonValue>,
+  sectionData: Record<string, JsonValue>,
+): Record<string, JsonValue> {
+  return { ...existing, ...sectionData };
+}
