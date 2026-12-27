@@ -139,9 +139,20 @@
   },
   "critic_review": {
    "bound": {
-    "properties": ["hg2_closure_items", "macro_guards_verified", "model", "p0_loopholes", "p1_findings", "rationale", "requires_repo_edit", "snapshot_sha256", "verdict"],
+    "properties": [
+     "hg2_closure_items",
+     "macro_guards_verified",
+     "model",
+     "p0_loopholes",
+     "p1_findings",
+     "prior_issue_reviews",
+     "rationale",
+     "requires_repo_edit",
+     "snapshot_sha256",
+     "verdict"
+    ],
     "required": ["model", "snapshot_sha256", "verdict", "requires_repo_edit", "p0_loopholes", "p1_findings", "macro_guards_verified", "rationale"],
-    "sha256": "276b54c5214f7ad6e16c78efdba76e2295d86d343f630b560a220c7189655cea"
+    "sha256": "851451781cd1cb62862f19f9f2748c6abb54b15285005bf28f80029f1a1de6bc"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -246,6 +257,37 @@
       "minItems": 0,
       "type": "array"
      },
+     "prior_issue_reviews": {
+      "items": {
+       "additionalProperties": false,
+       "properties": {
+        "disposition": {
+         "enum": ["resolved", "unresolved", "needs_human"],
+         "type": "string"
+        },
+        "evidence_ref": {
+         "maxLength": 256,
+         "minLength": 1,
+         "type": "string"
+        },
+        "issue_id": {
+         "maxLength": 48,
+         "minLength": 1,
+         "type": "string"
+        },
+        "reason": {
+         "maxLength": 300,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": ["issue_id", "disposition", "evidence_ref", "reason"],
+       "type": "object"
+      },
+      "maxItems": 24,
+      "minItems": 0,
+      "type": "array"
+     },
      "rationale": {
       "maxLength": 300,
       "minLength": 1,
@@ -267,7 +309,7 @@
     "title": "PRISM Stage-2 Cross-Vendor CriticReview",
     "type": "object"
    },
-   "sha256": "64120e5122c748471b0dca9c7fb78106168898a91afbcb6ffedae9c24b372942"
+   "sha256": "480c9355229c5021e5fe65eb0f8a494e6ed9b7c69b1950d2263d7aa7810acc86"
   },
   "edv_ballot": {
    "bound": {
@@ -365,13 +407,8 @@
         },
         "target": {
          "anyOf": [
-          {
-           "pattern": "^[A-Za-z][A-Za-z0-9_]{0,95}$",
-           "type": "string"
-          },
-          {
-           "type": "null"
-          }
+          {"pattern": "^[A-Za-z][A-Za-z0-9_]{0,95}$", "type": "string"},
+          {"type": "null"}
          ]
         },
         "ttl_epochs": {
@@ -400,9 +437,9 @@
   },
   "hg2_reviewer_audit": {
    "bound": {
-    "properties": ["candidate_id", "findings", "integrity_checks", "rationale", "recommendation", "reviewer_model", "schema", "verdict", "waivers"],
+    "properties": ["candidate_id", "findings", "integrity_checks", "integrity_finding_ids", "rationale", "recommendation", "reviewer_model", "schema", "verdict", "waivers"],
     "required": ["schema", "candidate_id", "reviewer_model", "verdict", "integrity_checks", "findings", "waivers", "recommendation", "rationale"],
-    "sha256": "e03887ba88737579868439979a59e6c39bd6144b9d6491abf824bfdace6aed20"
+    "sha256": "427aa6207363c412245a9b1efba211ca4f0fe37aa201fba667d31177b3f64d0f"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -449,14 +486,8 @@
         },
         "waiver_id": {
          "anyOf": [
-          {
-           "maxLength": 32,
-           "minLength": 1,
-           "type": "string"
-          },
-          {
-           "type": "null"
-          }
+          {"maxLength": 32, "minLength": 1, "type": "string"},
+          {"type": "null"}
          ]
         }
        },
@@ -484,6 +515,57 @@
        }
       },
       "required": ["hg1_oracle_intact", "test_conditions_valid", "physical_sanity_ok", "no_margin_cliff"],
+      "type": "object"
+     },
+     "integrity_finding_ids": {
+      "additionalProperties": false,
+      "properties": {
+       "hg1_oracle_intact": {
+        "items": {
+         "maxLength": 32,
+         "minLength": 1,
+         "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "type": "array",
+        "uniqueItems": true
+       },
+       "no_margin_cliff": {
+        "items": {
+         "maxLength": 32,
+         "minLength": 1,
+         "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "type": "array",
+        "uniqueItems": true
+       },
+       "physical_sanity_ok": {
+        "items": {
+         "maxLength": 32,
+         "minLength": 1,
+         "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "type": "array",
+        "uniqueItems": true
+       },
+       "test_conditions_valid": {
+        "items": {
+         "maxLength": 32,
+         "minLength": 1,
+         "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "type": "array",
+        "uniqueItems": true
+       }
+      },
+      "required": [],
       "type": "object"
      },
      "rationale": {
@@ -549,7 +631,7 @@
     "title": "PRISM Layer-1 HG2 Reviewer Audit",
     "type": "object"
    },
-   "sha256": "ca7a7ca8ddb179b33ef6cdb857653d6ef6215eb117a640b4430a259bef6194a5"
+   "sha256": "48b41d0a4590e57a77a3683966672b850f8fef354645aac87e8f8a99040f3cc6"
   },
   "intent_spec": {
    "bound": {
@@ -646,43 +728,23 @@
          "open_questions": {
           "items": {
            "anyOf": [
-            {
-             "maxLength": 240,
-             "minLength": 1,
-             "type": "string"
-            },
+            {"maxLength": 240, "minLength": 1, "type": "string"},
             {
              "additionalProperties": false,
              "properties": {
               "depends_on": {
-               "items": {
-                "maxLength": 64,
-                "minLength": 1,
-                "type": "string"
-               },
+               "items": {"maxLength": 64, "minLength": 1, "type": "string"},
                "maxItems": 8,
                "minItems": 0,
                "type": "array"
               },
-              "field": {
-               "maxLength": 64,
-               "minLength": 1,
-               "type": "string"
-              },
-              "id": {
-               "maxLength": 48,
-               "minLength": 1,
-               "type": "string"
-              },
+              "field": {"maxLength": 64, "minLength": 1, "type": "string"},
+              "id": {"maxLength": 48, "minLength": 1, "type": "string"},
               "kind": {
                "enum": ["blocking", "deferred", "advisory", "awaiting_evidence"],
                "type": "string"
               },
-              "question": {
-               "maxLength": 240,
-               "minLength": 1,
-               "type": "string"
-              }
+              "question": {"maxLength": 240, "minLength": 1, "type": "string"}
              },
              "required": ["question", "kind"],
              "type": "object"
@@ -718,43 +780,23 @@
          "open_questions": {
           "items": {
            "anyOf": [
-            {
-             "maxLength": 240,
-             "minLength": 1,
-             "type": "string"
-            },
+            {"maxLength": 240, "minLength": 1, "type": "string"},
             {
              "additionalProperties": false,
              "properties": {
               "depends_on": {
-               "items": {
-                "maxLength": 64,
-                "minLength": 1,
-                "type": "string"
-               },
+               "items": {"maxLength": 64, "minLength": 1, "type": "string"},
                "maxItems": 8,
                "minItems": 0,
                "type": "array"
               },
-              "field": {
-               "maxLength": 64,
-               "minLength": 1,
-               "type": "string"
-              },
-              "id": {
-               "maxLength": 48,
-               "minLength": 1,
-               "type": "string"
-              },
+              "field": {"maxLength": 64, "minLength": 1, "type": "string"},
+              "id": {"maxLength": 48, "minLength": 1, "type": "string"},
               "kind": {
                "enum": ["blocking", "deferred", "advisory", "awaiting_evidence"],
                "type": "string"
               },
-              "question": {
-               "maxLength": 240,
-               "minLength": 1,
-               "type": "string"
-              }
+              "question": {"maxLength": 240, "minLength": 1, "type": "string"}
              },
              "required": ["question", "kind"],
              "type": "object"
@@ -790,43 +832,23 @@
          "open_questions": {
           "items": {
            "anyOf": [
-            {
-             "maxLength": 240,
-             "minLength": 1,
-             "type": "string"
-            },
+            {"maxLength": 240, "minLength": 1, "type": "string"},
             {
              "additionalProperties": false,
              "properties": {
               "depends_on": {
-               "items": {
-                "maxLength": 64,
-                "minLength": 1,
-                "type": "string"
-               },
+               "items": {"maxLength": 64, "minLength": 1, "type": "string"},
                "maxItems": 8,
                "minItems": 0,
                "type": "array"
               },
-              "field": {
-               "maxLength": 64,
-               "minLength": 1,
-               "type": "string"
-              },
-              "id": {
-               "maxLength": 48,
-               "minLength": 1,
-               "type": "string"
-              },
+              "field": {"maxLength": 64, "minLength": 1, "type": "string"},
+              "id": {"maxLength": 48, "minLength": 1, "type": "string"},
               "kind": {
                "enum": ["blocking", "deferred", "advisory", "awaiting_evidence"],
                "type": "string"
               },
-              "question": {
-               "maxLength": 240,
-               "minLength": 1,
-               "type": "string"
-              }
+              "question": {"maxLength": 240, "minLength": 1, "type": "string"}
              },
              "required": ["question", "kind"],
              "type": "object"
@@ -862,43 +884,23 @@
          "open_questions": {
           "items": {
            "anyOf": [
-            {
-             "maxLength": 240,
-             "minLength": 1,
-             "type": "string"
-            },
+            {"maxLength": 240, "minLength": 1, "type": "string"},
             {
              "additionalProperties": false,
              "properties": {
               "depends_on": {
-               "items": {
-                "maxLength": 64,
-                "minLength": 1,
-                "type": "string"
-               },
+               "items": {"maxLength": 64, "minLength": 1, "type": "string"},
                "maxItems": 8,
                "minItems": 0,
                "type": "array"
               },
-              "field": {
-               "maxLength": 64,
-               "minLength": 1,
-               "type": "string"
-              },
-              "id": {
-               "maxLength": 48,
-               "minLength": 1,
-               "type": "string"
-              },
+              "field": {"maxLength": 64, "minLength": 1, "type": "string"},
+              "id": {"maxLength": 48, "minLength": 1, "type": "string"},
               "kind": {
                "enum": ["blocking", "deferred", "advisory", "awaiting_evidence"],
                "type": "string"
               },
-              "question": {
-               "maxLength": 240,
-               "minLength": 1,
-               "type": "string"
-              }
+              "question": {"maxLength": 240, "minLength": 1, "type": "string"}
              },
              "required": ["question", "kind"],
              "type": "object"
@@ -934,43 +936,23 @@
          "open_questions": {
           "items": {
            "anyOf": [
-            {
-             "maxLength": 240,
-             "minLength": 1,
-             "type": "string"
-            },
+            {"maxLength": 240, "minLength": 1, "type": "string"},
             {
              "additionalProperties": false,
              "properties": {
               "depends_on": {
-               "items": {
-                "maxLength": 64,
-                "minLength": 1,
-                "type": "string"
-               },
+               "items": {"maxLength": 64, "minLength": 1, "type": "string"},
                "maxItems": 8,
                "minItems": 0,
                "type": "array"
               },
-              "field": {
-               "maxLength": 64,
-               "minLength": 1,
-               "type": "string"
-              },
-              "id": {
-               "maxLength": 48,
-               "minLength": 1,
-               "type": "string"
-              },
+              "field": {"maxLength": 64, "minLength": 1, "type": "string"},
+              "id": {"maxLength": 48, "minLength": 1, "type": "string"},
               "kind": {
                "enum": ["blocking", "deferred", "advisory", "awaiting_evidence"],
                "type": "string"
               },
-              "question": {
-               "maxLength": 240,
-               "minLength": 1,
-               "type": "string"
-              }
+              "question": {"maxLength": 240, "minLength": 1, "type": "string"}
              },
              "required": ["question", "kind"],
              "type": "object"
@@ -1006,43 +988,23 @@
          "open_questions": {
           "items": {
            "anyOf": [
-            {
-             "maxLength": 240,
-             "minLength": 1,
-             "type": "string"
-            },
+            {"maxLength": 240, "minLength": 1, "type": "string"},
             {
              "additionalProperties": false,
              "properties": {
               "depends_on": {
-               "items": {
-                "maxLength": 64,
-                "minLength": 1,
-                "type": "string"
-               },
+               "items": {"maxLength": 64, "minLength": 1, "type": "string"},
                "maxItems": 8,
                "minItems": 0,
                "type": "array"
               },
-              "field": {
-               "maxLength": 64,
-               "minLength": 1,
-               "type": "string"
-              },
-              "id": {
-               "maxLength": 48,
-               "minLength": 1,
-               "type": "string"
-              },
+              "field": {"maxLength": 64, "minLength": 1, "type": "string"},
+              "id": {"maxLength": 48, "minLength": 1, "type": "string"},
               "kind": {
                "enum": ["blocking", "deferred", "advisory", "awaiting_evidence"],
                "type": "string"
               },
-              "question": {
-               "maxLength": 240,
-               "minLength": 1,
-               "type": "string"
-              }
+              "question": {"maxLength": 240, "minLength": 1, "type": "string"}
              },
              "required": ["question", "kind"],
              "type": "object"
@@ -1380,36 +1342,16 @@
         "measurement": {
          "additionalProperties": false,
          "properties": {
-          "acceptance": {
-           "maxLength": 240,
-           "minLength": 1,
-           "type": "string"
-          },
-          "aggregation": {
-           "maxLength": 240,
-           "minLength": 1,
-           "type": "string"
-          },
-          "measurement_method": {
-           "maxLength": 240,
-           "minLength": 1,
-           "type": "string"
-          },
+          "acceptance": {"maxLength": 240, "minLength": 1, "type": "string"},
+          "aggregation": {"maxLength": 240, "minLength": 1, "type": "string"},
+          "measurement_method": {"maxLength": 240, "minLength": 1, "type": "string"},
           "secondary_methods": {
-           "items": {
-            "maxLength": 240,
-            "minLength": 1,
-            "type": "string"
-           },
+           "items": {"maxLength": 240, "minLength": 1, "type": "string"},
            "maxItems": 8,
            "minItems": 0,
            "type": "array"
           },
-          "stimulus": {
-           "maxLength": 240,
-           "minLength": 1,
-           "type": "string"
-          }
+          "stimulus": {"maxLength": 240, "minLength": 1, "type": "string"}
          },
          "required": ["stimulus", "measurement_method", "acceptance", "aggregation"],
          "type": "object"
@@ -1447,31 +1389,11 @@
          "items": {
           "additionalProperties": false,
           "properties": {
-           "check": {
-            "maxLength": 120,
-            "minLength": 1,
-            "type": "string"
-           },
-           "contract_path": {
-            "maxLength": 120,
-            "minLength": 1,
-            "type": "string"
-           },
-           "corner": {
-            "maxLength": 64,
-            "minLength": 1,
-            "type": "string"
-           },
-           "feasibility_bound_id": {
-            "maxLength": 120,
-            "minLength": 1,
-            "type": "string"
-           },
-           "work": {
-            "maxLength": 64,
-            "minLength": 1,
-            "type": "string"
-           }
+           "check": {"maxLength": 120, "minLength": 1, "type": "string"},
+           "contract_path": {"maxLength": 120, "minLength": 1, "type": "string"},
+           "corner": {"maxLength": 64, "minLength": 1, "type": "string"},
+           "feasibility_bound_id": {"maxLength": 120, "minLength": 1, "type": "string"},
+           "work": {"maxLength": 64, "minLength": 1, "type": "string"}
           },
           "required": [],
           "type": "object"
@@ -2012,16 +1934,8 @@
            "enum": ["work_check", "work_corner", "plot_plan", "dut_equivalence", "write_scope_lock"],
            "type": "string"
           },
-          "target": {
-           "maxLength": 96,
-           "minLength": 1,
-           "type": "string"
-          },
-          "work": {
-           "maxLength": 64,
-           "minLength": 1,
-           "type": "string"
-          }
+          "target": {"maxLength": 96, "minLength": 1, "type": "string"},
+          "work": {"maxLength": 64, "minLength": 1, "type": "string"}
          },
          "required": ["kind", "work", "target"],
          "type": "object"

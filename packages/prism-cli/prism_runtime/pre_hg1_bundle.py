@@ -310,6 +310,22 @@ def _build_kickoff_card(
     ])
 
 
+def collect_hg2_closure_items(last_iter: dict[str, Any]) -> list[Any]:
+    # RB1-02 / RC1-10 / H-4 / K-59: Carry critic_review + challenger_review hg2_closure_items into hg1_manifest.json
+    hg2_closure_items: list[Any] = []
+    seen_closure: set[tuple[str, str, str]] = set()
+    for review_key in ('critic_review', 'challenger_review'):
+        raw_items = last_iter.get(review_key, {}).get('hg2_closure_items')
+        if isinstance(raw_items, list):
+            for c_item in raw_items:
+                if isinstance(c_item, dict):
+                    key = (str(c_item.get('id', '')), str(c_item.get('node', '')), str(c_item.get('check', '')))
+                    if key not in seen_closure:
+                        seen_closure.add(key)
+                        hg2_closure_items.append(c_item)
+    return hg2_closure_items
+
+
 def compile_hg1_pdr_bundle(
     *,
     root: Path | str,
@@ -428,18 +444,7 @@ def compile_hg1_pdr_bundle(
 
     last_iter = ralplan['iterations'][-1]
     spec_cov = ssot.get('spec_coverage') or {}
-    # RB1-02 / RC1-10 / H-4 / K-59: Carry critic_review + challenger_review hg2_closure_items into hg1_manifest.json
-    hg2_closure_items: list[Any] = []
-    seen_closure: set[tuple[str, str, str]] = set()
-    for review_key in ('critic_review', 'challenger_review'):
-        raw_items = last_iter.get(review_key, {}).get('hg2_closure_items')
-        if isinstance(raw_items, list):
-            for c_item in raw_items:
-                if isinstance(c_item, dict):
-                    key = (str(c_item.get('id', '')), str(c_item.get('node', '')), str(c_item.get('check', '')))
-                    if key not in seen_closure:
-                        seen_closure.add(key)
-                        hg2_closure_items.append(c_item)
+    hg2_closure_items = collect_hg2_closure_items(last_iter)
     manifest = {
         'schema': HG1_MANIFEST_SCHEMA,
         'project': intent_spec['project'],

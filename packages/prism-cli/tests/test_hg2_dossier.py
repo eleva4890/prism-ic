@@ -80,6 +80,8 @@ def _audit(*, verdict='ESCALATE_WITH_WAIVERS', findings=None, waivers=None):
             'physical_sanity_ok': True,
             'no_margin_cliff': verdict == 'PASS_TO_HUMAN',
         },
+        **({'integrity_finding_ids': {'no_margin_cliff': [(findings or [{'id': 'F-01'}])[0]['id']]}}
+           if verdict != 'PASS_TO_HUMAN' and findings != [] else {}),
         'findings': findings if findings is not None else [
             {'id': 'F-01', 'severity': 'P1', 'node': 'W_analog', 'category': 'Margin / PVT',
              'evidence_ref': 'ci_signoff.json#C-01',
@@ -105,7 +107,32 @@ class HG2DossierTests(unittest.TestCase):
                 build_manifest(_layer0(all_ok=True), clean, MODELS)
             supported = _audit()
             supported['integrity_checks'][key] = False
+            supported['integrity_finding_ids'] = {key: ['not-present']}
+            with self.assertRaisesRegex(ValueError, 'negative integrity'):
+                build_manifest(_layer0(all_ok=True), supported, MODELS)
+            supported['integrity_finding_ids'] = {k: ['F-01'] for k, value in supported['integrity_checks'].items() if not value}
             self.assertEqual(build_manifest(_layer0(all_ok=True), supported, MODELS)['escalation_state'], 'READY_WITH_WAIVERS')
+
+    def test_schema_and_dossier_keep_layer0_stop(self):
+        from prism_core.schemas import validate_structured_output
+        audit = _audit(verdict='BLOCK', findings=[], waivers=[])
+        layer0 = _layer0(all_ok=False, hard_blockers=['must_C01_failed'])
+        self.assertFalse(validate_structured_output('hg2_reviewer_audit', audit)['valid'])
+        self.assertTrue(validate_structured_output('hg2_reviewer_audit', audit, layer0=layer0)['valid'])
+        self.assertEqual(build_manifest(layer0, audit, MODELS)['escalation_state'], 'BLOCKED_LAYER0')
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            src, l0 = Path(directory) / 'audit.json', Path(directory) / 'layer0.json'
+            src.write_bytes(canonical(audit))
+            l0.write_bytes(canonical(layer0))
+            cmd = ['schema', '--validate', 'hg2_reviewer_audit', '--input', str(src), '--json']
+            self.assertEqual(main(cmd), 1)
+            self.assertEqual(main([*cmd, '--layer0', str(l0)]), 0)
+            self.assertFalse(validate_structured_output('hg2_reviewer_audit', {**audit, 'candidate_id': 'other'}, layer0=layer0)['valid'])
+        supported = _audit()
+        supported['integrity_checks']['physical_sanity_ok'] = False
+        self.assertFalse(validate_structured_output('hg2_reviewer_audit', supported)['valid'])
+        supported['integrity_finding_ids']['physical_sanity_ok'] = ['F-01']
+        self.assertTrue(validate_structured_output('hg2_reviewer_audit', supported)['valid'])
 
     def test_waiver_escalation_requires_full_acceptance_and_hardware_signature(self):
         manifest = build_manifest(_layer0(), _audit(), MODELS)

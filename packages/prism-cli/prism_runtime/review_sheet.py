@@ -865,7 +865,8 @@ def hg2_review_md(
         *[f'* 要照合 `{key}`（{action}）｜指摘と根拠: {refs}'
           for key, ok in (audit.get('integrity_checks') or {}).items() if not ok
           for action in ['凍結・測定証拠を再照合' if key in ('hg1_oracle_intact', 'test_conditions_valid') else '人間が物理的影響を裁定']
-          for refs in [', '.join(f'{r["id"]} ({r["evidence_ref"]})' for r in audit['findings']) or 'Layer-0 停止']],
+          for refs in [', '.join(f'{r["id"]} ({r["evidence_ref"]})' for r in audit['findings']
+                                  if r['id'] in (audit.get('integrity_finding_ids') or {}).get(key, [])) or 'Layer-0 停止']],
         '<!-- AI_COMMENTARY_END -->',
         '',
     ])

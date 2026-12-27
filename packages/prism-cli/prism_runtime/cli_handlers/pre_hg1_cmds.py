@@ -528,6 +528,8 @@ def _schema_cmd(args: Any) -> int:
         models=models,
         work_id=args.work,
         eligible_donors=donors,
+        review_context=load_json(args.review_context) if args.review_context is not None and args.validate == 'critic_review' else None,
+        layer0=load_json(args.layer0) if args.layer0 is not None and args.validate == 'hg2_reviewer_audit' else None,
     )
     payload = {**res, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
@@ -760,6 +762,8 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     sc_cmd.add_argument('--work', help='optional Work ID to bind write_scope file enum on work_design_patch')
     sc_cmd.add_argument('--donors', help='optional comma-separated eligible Meso donor Work IDs')
     sc_cmd.add_argument('--input', default='-', help='JSON payload path or - for stdin (used with --validate)')
+    sc_cmd.add_argument('--review-context', type=Path, help='current iteration and open IDs for --validate critic_review')
+    sc_cmd.add_argument('--layer0', type=Path, help='optional same-candidate Layer-0 for --validate hg2_reviewer_audit')
     sc_cmd.add_argument('--json', action='store_true')
     sc_cmd.set_defaults(handler=_schema_cmd)
 

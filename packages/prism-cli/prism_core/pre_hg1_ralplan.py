@@ -6,6 +6,7 @@ from typing import Any
 
 from .assurance import independent_reviewer
 from .canonical import canonical, digest, fields, hex_digest
+from .plan import chip_epoch_hold
 from .pre_hg1_feasibility import (
     RiskTiers,
     classify_mechanical_risks,
@@ -230,6 +231,7 @@ def _validate_header(ralplan: dict[str, Any]) -> None:
         'interview_skipped',
         'interview_scored_by',
         'interview_policy_sha256',
+        'prior_issue_ids',
     ):
         if opt_rp in ralplan:
             allowed_rp_keys.add(opt_rp)
@@ -301,6 +303,8 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
         'model', 'snapshot_sha256', 'verdict', 'p0_loopholes', 'p1_findings', 'macro_guards_verified',
         'rationale',
     }
+    if isinstance(cr, dict) and 'prior_issue_reviews' in cr:
+        cr_allowed.add('prior_issue_reviews')
     if isinstance(cr, dict) and 'requires_repo_edit' in cr:
         cr_allowed.add('requires_repo_edit')
     if isinstance(cr, dict) and 'hg2_closure_items' in cr:
@@ -335,6 +339,46 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
     _clean_line(cr['rationale'], 'critic.rationale', 300)
 
 
+def validate_prior_issue_reviews(critic: dict[str, Any], prior_ids: list[str], current: dict[str, Any]) -> None:
+    """Check identity and current references. The reviewer adjudicates what the evidence means."""
+    replies = critic.get('prior_issue_reviews', [])
+    if not isinstance(replies, list) or len(replies) != len(prior_ids):
+        raise ValueError('prior_issue_reviews must answer every prior P0 once')
+    remaining = set(prior_ids)
+    now = {issue['id'] for issue in critic['p0_loopholes']}
+    if len(now) != len(critic['p0_loopholes']):
+        raise ValueError('duplicate critic P0 ID')
+    for row in replies:
+        fields(row, {'issue_id', 'disposition', 'reason', 'evidence_ref'}, 'prior_issue_reviews')
+        issue = _clean_line(row['issue_id'], 'prior P0 ID', 48)
+        if issue not in remaining:
+            raise ValueError('duplicate or unknown prior P0 ID')
+        remaining.remove(issue)
+        _clean_line(row['reason'], 'prior P0 reason', 300)
+        disposition = row['disposition']
+        if disposition not in ('resolved', 'unresolved', 'needs_human'):
+            raise ValueError('invalid prior P0 disposition')
+        if (disposition == 'resolved' and issue in now) or (disposition != 'resolved' and critic['verdict'] == 'APPROVE'):
+            raise ValueError('contradictory prior P0 disposition')
+        ref = _clean_line(row['evidence_ref'], 'prior P0 evidence_ref', 256)
+        # JSON Pointer preserves literal names such as "drc.width". No URL or file lookup.
+        parts = ([token.replace('~1', '/').replace('~0', '~') for token in ref[1:].split('/')]
+                 if ref.startswith('/') else ref.split('.'))
+        direct = ('walking_skeleton_evidence', 'feasibility_evidence', 'planner_blueprint', 'oracle_audit_review', 'challenger_review')
+        if not ((len(parts) >= 2 and parts[0] in direct) or (len(parts) >= 3 and parts[:2] == ['measured', 'oracle_controls'])):
+            raise ValueError('prior P0 requires a current iteration evidence reference')
+        node: Any = current
+        for part in parts:
+            if isinstance(node, dict) and part in node:
+                node = node[part]
+            elif isinstance(node, list) and part.isascii() and part.isdigit() and int(part) < len(node):
+                node = node[int(part)]
+            else:
+                raise ValueError('unknown current evidence_ref for prior P0')
+        if node is None or node == '':
+            raise ValueError('missing current evidence for prior P0')
+
+
 def _validate_iteration(it: dict[str, Any], idx: int, policy: dict[str, Any]) -> dict[str, Any]:
     allowed_it = {
         'iteration', 'snapshot_sha256', 'planner_blueprint', 'feasibility_evidence',
@@ -342,6 +386,11 @@ def _validate_iteration(it: dict[str, Any], idx: int, policy: dict[str, Any]) ->
     }
     if isinstance(it, dict) and 'oracle_audit_review' in it:
         allowed_it.add('oracle_audit_review')
+    if isinstance(it, dict) and 'measured' in it:
+        allowed_it.add('measured')
+        fields(it['measured'], {'oracle_controls'}, 'measured')
+        if not isinstance(it['measured']['oracle_controls'], dict):
+            raise ValueError('invalid current Oracle controls')
     fields(it, allowed_it, f'iterations[{idx}]')
     if it['iteration'] != idx:
         raise ValueError(f'iterations[{idx}].iteration must equal {idx}')
@@ -696,8 +745,25 @@ def validate_ralplan_record(
         raise ValueError(f'ralplan.iterations must have 1..{max_iters} entries')
 
     fe_eval: dict[str, Any] = {}
+    pending = ralplan.get('prior_issue_ids', [])
+    if not isinstance(pending, list) or len(pending) > 24:
+        raise ValueError('invalid handoff P0 IDs')
+    pending = [_clean_line(x, 'handoff P0 ID', 48) for x in pending]
+    if len(set(pending)) != len(pending):
+        raise ValueError('duplicate handoff P0 ID')
+    held = False
     for idx, it in enumerate(iters, 1):
         fe_eval = _validate_iteration(it, idx, policy)
+        critic = it['critic_review']
+        if critic['verdict'].startswith('SKIPPED'):
+            if critic.get('prior_issue_reviews'):
+                raise ValueError('skipped critic cannot resolve prior P0s')
+            continue
+        if held:
+            raise ValueError('prior P0 requires human review after one reconsideration')
+        validate_prior_issue_reviews(critic, pending, it)
+        held = any(row['disposition'] != 'resolved' for row in critic.get('prior_issue_reviews', []))
+        pending = [issue['id'] for issue in critic['p0_loopholes']]
 
     last = iters[-1]
     bp, ws = last['planner_blueprint'], last['walking_skeleton_evidence']
@@ -726,6 +792,8 @@ def validate_ralplan_record(
                 'summary': '前 Epoch の引継ぎ対象が未確認です。空集合とは判定できません。',
                 'resolution': '前 Epoch から取得した完全な macro_compiled_guards.json を --prior-guards に指定してください。',
             })
+    if hold := chip_epoch_hold(ep):
+        risks['pending_checks'].append(hold)
     pre_mortem_bindings = _classify_pre_mortem(risks, bp, ws, plan, prior_guards)
     if fe_eval['feasible']:
         _classify_reviews(risks, last, ep, models, prior_guards)

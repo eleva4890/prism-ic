@@ -241,9 +241,15 @@ def validate_layer0(layer0):
 
 
 def unsupported_integrity_objection(audit):
-    """A negative check needs an actual finding. Existing Layer-0 blocks remain reportable."""
-    return (any(v is False for v in audit['integrity_checks'].values())
-            and not any(str(item.get('evidence_ref') or '').strip() for item in audit['findings']))
+    """Only explicit evidence links count. Reviewers assess their relevance."""
+    required = {key for key, value in audit['integrity_checks'].items() if value is False}
+    links = audit.get('integrity_finding_ids', {})
+    if not isinstance(links, dict) or set(links) != required:
+        return True
+    known = {item['id'] for item in audit['findings'] if str(item.get('evidence_ref') or '').strip()}
+    return any(not isinstance(ids, list) or not ids or len(ids) > 32
+               or any(not isinstance(fid, str) or fid not in known for fid in ids)
+               or len(set(ids)) != len(ids) for ids in links.values())
 
 
 def validate_reviewer_audit(audit, models, layer0):
@@ -257,6 +263,7 @@ def validate_reviewer_audit(audit, models, layer0):
             'reviewer_model',
             'verdict',
             'integrity_checks',
+            *({'integrity_finding_ids'} if 'integrity_finding_ids' in audit else set()),
             'findings',
             'waivers',
             'recommendation',
@@ -325,7 +332,7 @@ def validate_reviewer_audit(audit, models, layer0):
 
     layer0_ok = layer0['all_can_tapeout']
     if layer0_ok and unsupported_integrity_objection(audit):
-        raise ValueError('negative integrity check requires a finding with evidence_ref')
+        raise ValueError('negative integrity checks require explicit integrity_finding_ids with evidence_ref')
     verdict = audit['verdict']
     if (p0_ids or not layer0_ok) and verdict != 'BLOCK':
         raise ValueError('P0 findings or Layer-0 hard failures require verdict=BLOCK')

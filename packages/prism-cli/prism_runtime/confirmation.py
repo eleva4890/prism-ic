@@ -129,6 +129,7 @@ def _v1_subject(
     skip_interview: bool = False,
 ):
     from prism_core.pre_hg1 import evaluate_pre_hg1_gate, synthesize_skipped_intent
+    from .pre_hg1_bundle import collect_hg2_closure_items
     from .pre_hg1_runner import compute_pre_hg1_snapshot_sha256
 
     release.verify_local(root, engine, revision, ci)
@@ -218,6 +219,7 @@ def _v1_subject(
             or hg1_manifest.get('commit_sha') != head
             or hg1_manifest.get('snapshot_sha256') != snap_sha
             or hg1_manifest.get('ralplan_sha256') != ralplan_sha
+            or hg1_manifest.get('hg2_closure_items', []) != collect_hg2_closure_items(ralplan['iterations'][-1])
             or hg1_manifest.get('freeze_allowed') is not True):
         raise ValueError('unbound, stale, or blocked hg1_manifest.json for target commit')
     hg1_manifest_sha = digest(hg1_manifest)
