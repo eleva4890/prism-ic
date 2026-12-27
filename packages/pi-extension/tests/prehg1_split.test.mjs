@@ -83,7 +83,7 @@ function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS, mod
   const files = {
     'prism.json': JSON.stringify({
       mode: 'chip',
-      models: models ?? { 'prism-architect': ARCHITECT, 'prism-reviewer': REVIEWER },
+      models: models ?? { 'prism-architect': ARCHITECT, 'prism-builder': ARCHITECT, 'prism-reviewer': REVIEWER },
     }),
     'governance/plan.json': JSON.stringify({ epoch: 1 }),
     'governance/contract.json': JSON.stringify({ chip_name: 'Split Chip', epoch: 1 }),
@@ -717,26 +717,7 @@ test('K-59: Challenger gets HG1 kickoff criteria and advances to Critic when kic
   const criticData = h.log.agent.find(a => a.mode === 'pre_hg1_critic')?.data;
   assert.deepEqual(criticData?.challenge?.hg2_closure_items, [hg2Item]);
 
-  // 2. Even if model mistakenly emits verdict=REVISE with empty kickoff_blockers:[], workflow still advances to Critic
-  forgetBaseline();
-  const h2 = host({
-    replies: {
-      pre_hg1_challenge: [{
-        verdict: 'REVISE',
-        requires_repo_edit: false,
-        steelman_summary: 'Only HG2 follow-ups',
-        concerns: ['Post-layout check'],
-        kickoff_blockers: [],
-        blueprint_revisions: ['Minor wording fix'],
-        hg2_closure_items: [hg2Item],
-      }],
-    },
-  });
-  const res2 = await h2.run({});
-  assert.equal(res2.report.status, 'READY_FOR_HG1_DOSSIER');
-  assert.deepEqual(h2.modes(), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
-
-  // 3. Non-empty kickoff_blockers with REVISE still stops before Critic
+  // 2. Non-empty kickoff_blockers with REVISE stops before Critic and surfaces kickoff_blockers in dashboard
   forgetBaseline();
   const h3 = host({
     replies: {
@@ -744,7 +725,7 @@ test('K-59: Challenger gets HG1 kickoff criteria and advances to Critic when kic
         verdict: 'REVISE',
         requires_repo_edit: true,
         steelman_summary: 'Spec limit missing',
-        concerns: ['Spec limit missing'],
+        concerns: [],
         kickoff_blockers: ['Spec limit missing'],
         blueprint_revisions: [],
         hg2_closure_items: [],
@@ -754,4 +735,37 @@ test('K-59: Challenger gets HG1 kickoff criteria and advances to Critic when kic
   const res3 = await h3.run({ max_iterations: 1 });
   assert.equal(res3.report.status, 'COMMIT_REVISION_REQUIRED');
   assert.deepEqual(h3.modes(), ['pre_hg1_plan', 'pre_hg1_challenge']);
+  assert.ok(progress().ralplan_iterations[0].challenger.concerns.includes('Spec limit missing'));
+});
+
+test('R1 fixes (RA-01/RA-02/RB-02/RB-05/RB-06): vendor parity, :free rejection, mid-run 429 archive preservation', async () => {
+  const { parseVendorFromModel } = await import('../functions/preHg1Dashboard.ts');
+  const { isNonRetryableModelError } = await import('../functions/structuredSubagent.ts');
+  // RA-01 / RB-05: Strict provider+family parity and :free/:beta rejection
+  assert.equal(parseVendorFromModel('google-vertex/gpt-test:high', true), 'unknown');
+  assert.equal(parseVendorFromModel('openrouter/deepseek/deepseek-r1:free', true), 'unknown');
+  assert.equal(parseVendorFromModel('openrouter/deepseek/deepseek-r1:free:high', true), 'unknown');
+  assert.equal(parseVendorFromModel('openai/gpt-5-beta:high', true), 'unknown');
+  assert.equal(parseVendorFromModel('openrouter/deepseek/deepseek-v4.1-flash:high', true), 'deepseek');
+  // R2-01 / R2-02: off/max thinking levels and o1/o3/o4 OpenAI families match prism_core/analysis.py
+  assert.equal(parseVendorFromModel('anthropic/claude-opus-4-6:max', true), 'anthropic');
+  assert.equal(parseVendorFromModel('openai/o3:high', true), 'openai');
+  assert.equal(parseVendorFromModel('openai/o4-mini:off', true), 'openai');
+  // RB-06 / R2-04: Bare numbers / words / billing_mode do not falsely trigger quota error
+  assert.equal(isNonRetryableModelError(new Error('JSON parse failed at position 401')), false);
+  assert.equal(isNonRetryableModelError(new Error('Process exited with code 403ms')), false);
+  assert.equal(isNonRetryableModelError(new Error('Invalid spend_cap.billing_mode value')), false);
+  assert.equal(isNonRetryableModelError(new Error('HTTP 429: monthly allowance exceeded')), true);
+  // RB-02: Mid-run 429 during Critic preserves run.archive (RalplanEvidence.json, PreHg1Blueprint.json)
+  forgetBaseline();
+  const mid = host({
+    replies: {
+      pre_hg1_critic: [new Error('HTTP 429: You have exceeded your monthly allowance')],
+    },
+  });
+  const midRes = await mid.run({});
+  assert.equal(midRes.report.status, 'MODEL_QUOTA_EXCEEDED');
+  assert.equal(midRes.report.failed_role, 'prism-reviewer');
+  assert.ok(midRes.archive['RalplanEvidence.json'], 'mid-run quota error must preserve evidence archive');
+  assert.ok(midRes.archive['PreHg1Blueprint.json'], 'mid-run quota error must preserve blueprint archive');
 });

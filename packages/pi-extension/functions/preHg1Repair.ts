@@ -150,7 +150,7 @@ export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult
       `base_revision (${base.slice(0, 16)})`, err,
       '有効な base_revision コミット SHA と CLI 実行環境を確認して再実行してください',
     );
-    const summary = formatBlockedSummary('Pre-HG1 は条件差分検査（pre-hg1-diff）の実行失敗により安全停止しました（推論 0 回）', blocked);
+    const summary = formatBlockedSummary(`Pre-HG1 は条件差分検査（pre-hg1-diff）の実行失敗により安全停止しました（${inferenceNote(run)}）`, blocked);
     run.emitLive({ ...DIFF_MODEL, action: 'Condition Diff Guard Error', outcome: 'ERROR', summary, blocked });
     return run.finish('DIFF_CHECK_FAILED', 'condition_diff_error', { tail: { blocked_reasons: blocked, summary_text: summary } });
   }
@@ -161,7 +161,7 @@ export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult
     const blocked = relaxationBlockers(
       unapproved, '緩和を元に戻すか、対象を approved_relaxations: [{file, target, before, after}] に明示して再実行してください',
     );
-    const summary = formatBlockedSummary('Pre-HG1 は未承認の検査条件・上限緩和差分を検出したため停止しました（推論 0 回）', blocked);
+    const summary = formatBlockedSummary(`Pre-HG1 は未承認の検査条件・上限緩和差分を検出したため停止しました（${inferenceNote(run)}）`, blocked);
     run.emitLive({ ...DIFF_MODEL, action: 'Condition Diff Relaxation Guard', outcome: 'BLOCKED', summary, blocked });
     return run.finish('RELAXATION_APPROVAL_REQUIRED', 'condition_diff_guard', {
       tail: {
@@ -280,7 +280,7 @@ function stopInfeasible(run: PreHg1Run, reported: BlockedReason[], startMs: numb
     next_action: '要求仕様・面積枠・電力枠を再交渉してください',
     owner: 'human',
   }];
-  const summary = formatBlockedSummary('Pre-HG1 は物理成立性検証で止まりました（推論 0 回）', blocked);
+  const summary = formatBlockedSummary(`Pre-HG1 は物理成立性検証で止まりました（${inferenceNote(run)}）`, blocked);
   run.emitLive({
     ...ORACLE,
     action: 'Feasibility Study',
@@ -338,7 +338,7 @@ function stopOrRepair(run: PreHg1Run, reported: BlockedReason[], startMs: number
   }
 
   run.setStage('evidence', { status: 'stopped', elapsed_s: durationS, started_at_ms: undefined, detail: '機械検査で停止' });
-  const summary = formatBlockedSummary('Pre-HG1 は機械検査で止まりました（推論 0 回）', blocked);
+  const summary = formatBlockedSummary(`Pre-HG1 は機械検査で止まりました（${inferenceNote(run)}）`, blocked);
   const skeleton = record(run.evidence.walking_skeleton_evidence) ? run.evidence.walking_skeleton_evidence : {};
   const failed = new Set(Array.isArray(skeleton.failed_works) ? skeleton.failed_works.map(String) : []);
   run.emitLive({
@@ -622,6 +622,32 @@ export async function guardModelPolicy(run: PreHg1Run): Promise<WorkflowResult |
   return run.finish('MODEL_POLICY_INVALID', 'model_policy_check', { tail: { blocked_reasons: blocked, summary_text: summary } });
 }
 
+const inferenceNote = (run: PreHg1Run) => (run.modelProbeCount > 0 ? `本推論 0 回・モデル確認 ${run.modelProbeCount} 回` : '推論 0 回');
+
+/** RB-02: Convert a pre-evidence or mid-run ModelQuotaError into a clean WorkflowResult preserving run.archive. */
+export function handleQuotaError(run: PreHg1Run, err: unknown, fallbackRole = '', fallbackModel = ''): WorkflowResult {
+  const role = err instanceof ModelQuotaError ? err.role : (fallbackRole || run.activeRole?.role || 'model');
+  const model = fallbackModel || run.activeRole?.model || (
+    role === 'prism-reviewer' ? (run.reviewer.alias || run.reviewer.name)
+      : role === 'prism-challenger' ? (run.challenger.alias || run.challenger.name) : (run.architect.alias || run.architect.name)
+  );
+  const reason = err instanceof ModelQuotaError ? err.reason : (err instanceof Error ? err.message : String(err));
+  const blocked: BlockedReason[] = [{
+    code: 'MODEL_QUOTA_EXCEEDED', target: `${role} (${model})`, node: 'models', actual: reason.slice(0, 120),
+    threshold: 'model available with remaining quota',
+    next_action: '利用枠・認証状態を確認するか、prism.json の models を別モデルへ変更して再実行してください', owner: 'human',
+  }];
+  const summary = formatBlockedSummary(`${role}（${model}）が利用枠切れ・認証エラーのため停止しました`, blocked);
+  run.activeRole = null;
+  for (const s of run.pipelineStages) if (s.status === 'running') { s.status = 'stopped'; s.started_at_ms = undefined; }
+  for (const w of run.workerSnapshots) if (record(w) && w.state === 'running') w.state = 'failed';
+  for (const it of run.iterationViews) if (it.status === 'RUNNING') it.status = 'STOPPED';
+  run.emitLive({ role: 'Pre-HG1', model, action: 'Model Quota Exceeded', outcome: 'BLOCKED', summary, node: 'models', blocked });
+  return run.finish('MODEL_QUOTA_EXCEEDED', fallbackRole ? 'model_probe' : 'model_quota', {
+    used: run.currentStepIndex, tail: { failed_role: role, failed_model: model, blocked_reasons: blocked, summary_text: summary },
+  });
+}
+
 /** K-57: Short 1-turn model availability & quota pre-check BEFORE heavy mechanical evidence. */
 export async function probeRoleModels(run: PreHg1Run): Promise<WorkflowResult | null> {
   if (!run.opts.probeModels) return null;
@@ -632,35 +658,17 @@ export async function probeRoleModels(run: PreHg1Run): Promise<WorkflowResult | 
   if (chalModel !== targets[0].model) targets.push({ role: 'prism-challenger', model: chalModel });
   targets.push({ role: 'prism-reviewer', model: run.reviewer.alias || run.reviewer.name });
   for (const t of targets) {
+    run.modelProbeCount += 1;
     try {
       await runStructuredSubagent(run.ctx, {
-        role: t.role,
-        mode: 'pre_hg1_model_probe',
-        label: `Model Probe · ${t.role}`,
-        schemaName: 'model_probe',
-        outputSchema: MODEL_PROBE_SCHEMA,
-        maxRepairs: 0,
-        timeoutMs: Math.min(30_000, run.stepTimeoutMs),
+        role: t.role, mode: 'pre_hg1_model_probe', label: `Model Probe · ${t.role}`, schemaName: 'model_probe',
+        outputSchema: MODEL_PROBE_SCHEMA, maxRepairs: 0, timeoutMs: Math.min(30_000, run.stepTimeoutMs),
         task: 'Respond with {"ok": true} to verify model reachability and remaining quota.',
         data: { probe: true, role: t.role, model: t.model },
       });
     } catch (err) {
       if (!isNonRetryableModelError(err)) throw err;
-      const reason = err instanceof ModelQuotaError ? err.reason : (err instanceof Error ? err.message : String(err));
-      const blocked: BlockedReason[] = [{
-        code: 'MODEL_QUOTA_EXCEEDED',
-        target: `${t.role} (${t.model})`,
-        node: 'models',
-        actual: reason.slice(0, 120),
-        threshold: 'model available with remaining quota',
-        next_action: '利用枠・認証状態を確認するか、prism.json の models を別モデルへ変更して再実行してください',
-        owner: 'human',
-      }];
-      const summary = formatBlockedSummary(`モデル事前確認で ${t.role}（${t.model}）が利用不可のため機械検査の前に停止しました`, blocked);
-      run.emitLive({ role: 'Pre-HG1', model: t.model, action: 'Model Quota Pre-Check', outcome: 'BLOCKED', summary, node: 'models', blocked });
-      return run.finish('MODEL_QUOTA_EXCEEDED', 'model_probe', {
-        tail: { failed_role: t.role, failed_model: t.model, blocked_reasons: blocked, summary_text: summary },
-      });
+      return handleQuotaError(run, err, t.role, t.model);
     }
   }
   return null;

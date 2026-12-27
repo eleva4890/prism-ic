@@ -88,26 +88,52 @@ const OPENROUTER_VENDORS: Record<string, string> = {
   mistralai: 'mistral',
 };
 
-const FLOATING_MODEL_RE = /(?:^~|[-_:@/]latest$|(?:^|[-_:@/])(?:auto|default)$|:free$|:beta$)/i;
+const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+const FLOATING_MODEL_RE = /(?:^|[-_./:])(latest|auto|default|free|beta)$/i;
+const DIRECT_PROVIDER_FAMILIES: ReadonlyArray<readonly [ReadonlySet<string>, readonly string[], string]> = [
+  [new Set(['openai', 'openai-codex', 'azure-openai-responses']), ['gpt-', 'o1', 'o3', 'o4'], 'openai'],
+  [new Set(['anthropic']), ['claude-'], 'anthropic'],
+  [new Set(['google', 'google-vertex', 'google-ai-ultra', 'google-gemini-cli']), ['gemini-'], 'google'],
+  [new Set(['deepseek']), ['deepseek-'], 'deepseek'],
+  [new Set(['minimax']), ['minimax-'], 'minimax'],
+];
+const MOCK_DEFAULT_MODELS: Record<string, string> = {
+  'prism-architect': 'openai-codex/gpt-6.2-sol:medium',
+  'prism-builder': 'openai-codex/gpt-6.2-sol:medium',
+  'prism-reviewer': 'openai-codex/gpt-6.3-astra:high',
+};
+const REQUIRED_ROLES = ['prism-architect', 'prism-builder', 'prism-reviewer'] as const;
+const ALLOWED_ROLES = new Set<string>([...REQUIRED_ROLES, 'prism-challenger']);
 
-export function parseVendorFromModel(modelStr: string): string {
+export function parseVendorFromModel(modelStr: string, requireThinking = false): string {
   const raw = modelStr.trim();
   if (!raw) return 'unassigned';
-  const base = raw.split(':')[0] || '';
+  let base = raw;
+  const lastColon = raw.lastIndexOf(':');
+  if (lastColon !== -1) {
+    const suffix = raw.slice(lastColon + 1);
+    if (THINKING_LEVELS.has(suffix)) {
+      base = raw.slice(0, lastColon);
+    } else {
+      return 'unknown';
+    }
+  } else if (requireThinking) {
+    return 'unknown';
+  }
+  if (base.includes(':')) return 'unknown';
   const parts = base.split('/');
   if (parts.length < 2 || parts.some(p => !p)) return 'unknown';
-  const provider = parts[0].toLowerCase();
+  const provider = parts[0];
   const modelLeaf = parts[parts.length - 1];
   if (FLOATING_MODEL_RE.test(modelLeaf) || modelLeaf.includes('~')) return 'unknown';
   if (provider === 'openrouter') {
     if (parts.length !== 3) return 'unknown';
     return OPENROUTER_VENDORS[parts[1].toLowerCase()] ?? 'unknown';
   }
-  if (provider.includes('google') || provider.includes('gemini')) return 'google';
-  if (provider.includes('openai') || provider.includes('codex')) return 'openai';
-  if (provider.includes('anthropic') || provider.includes('claude')) return 'anthropic';
-  if (provider.includes('deepseek')) return 'deepseek';
-  if (provider.includes('minimax')) return 'minimax';
+  if (parts.length !== 2) return 'unknown';
+  for (const [providers, prefixes, vendorName] of DIRECT_PROVIDER_FAMILIES) {
+    if (providers.has(provider) && prefixes.some(p => modelLeaf.startsWith(p))) return vendorName;
+  }
   return 'unknown';
 }
 
@@ -122,6 +148,7 @@ export function buildRoleModels(chipContext: Record<string, JsonValue>): {
   reviewerModelAlias: string;
   reviewerVendor: string;
   builderModel: string;
+  builderModelAlias: string;
   builderVendor: string;
   mode: string;
   roleModelsDoc: Record<string, JsonValue>;
@@ -188,6 +215,7 @@ export function buildRoleModels(chipContext: Record<string, JsonValue>): {
     reviewerModelAlias: revRaw,
     reviewerVendor: revVendor,
     builderModel: bldModel,
+    builderModelAlias: bldRaw,
     builderVendor: bldVendor,
     mode,
     roleModelsDoc: {
@@ -201,38 +229,83 @@ export function buildRoleModels(chipContext: Record<string, JsonValue>): {
 export function validateRoleModelsPolicy(chipContext: Record<string, JsonValue>): BlockedReason[] {
   const gov = record(chipContext.governance) ? chipContext.governance : null;
   const prismCfg = gov && record(gov['prism.json']) ? gov['prism.json'] : null;
-  if (!prismCfg || !record(prismCfg.models)) return [];
+  if (!prismCfg) return [];
+  const models = record(prismCfg.models) ? prismCfg.models : null;
+  if (!models) {
+    return [{
+      code: 'MODEL_POLICY_INVALID',
+      target: 'prism.json#models',
+      node: 'models',
+      actual: 'models が未設定または不正形式',
+      threshold: 'prism-architect / prism-builder / prism-reviewer の設定必須',
+      next_action: 'prism.json に有効な models オブジェクトを設定してください',
+      owner: 'human',
+    }];
+  }
   const info = buildRoleModels(chipContext);
-  if (info.mode === 'mock') return [];
+  const modelKeys = Object.keys(models);
+  const isMockDefault =
+    info.mode === 'mock' &&
+    modelKeys.length === 3 &&
+    REQUIRED_ROLES.every(r => models[r] === MOCK_DEFAULT_MODELS[r]);
+  if (isMockDefault) return [];
+
   const reasons: BlockedReason[] = [];
-  const checkRole = (role: string, alias: string, vendor: string) => {
-    if (!alias) return;
+  const extraKeys = modelKeys.filter(k => !ALLOWED_ROLES.has(k));
+  if (extraKeys.length > 0) {
+    reasons.push({
+      code: 'MODEL_POLICY_INVALID',
+      target: `prism.json#models (${extraKeys.join(', ')})`,
+      node: 'models',
+      actual: `未定義ロール: ${extraKeys.join(', ')}`,
+      threshold: 'prism-architect / prism-builder / prism-challenger / prism-reviewer のみ許可',
+      next_action: 'prism.json の models から未定義ロールを削除してください',
+      owner: 'human',
+    });
+  }
+  const checkRole = (role: string, alias: string, required: boolean) => {
+    if (!alias) {
+      if (required) {
+        reasons.push({
+          code: 'MODEL_POLICY_INVALID',
+          target: role,
+          node: 'models',
+          actual: 'モデル未割当',
+          threshold: 'provider/model:thinking 形式が必須',
+          next_action: `prism.json の models.${role} を設定してください`,
+          owner: 'human',
+        });
+      }
+      return;
+    }
+    const vendor = parseVendorFromModel(alias, true);
     if (vendor === 'unknown' || vendor === 'unassigned') {
       reasons.push({
         code: 'MODEL_POLICY_INVALID',
         target: `${role} (${alias})`,
         node: 'models',
-        actual: `未登録ベンダーまたは変動モデル名 (${vendor})`,
-        threshold: '登録済みベンダーかつ固定モデル名（-latest / ~ 等不可）',
+        actual: `未登録ベンダー・形式不正または変動モデル名 (${vendor})`,
+        threshold: '登録済みベンダーかつ固定モデル名（provider/model:thinking）',
         next_action: 'prism.json の models に登録済みベンダーの固定モデルを指定してください',
         owner: 'human',
       });
     }
   };
-  checkRole('prism-architect', info.architectModelAlias, info.architectVendor);
-  checkRole('prism-challenger', info.challengerModelAlias, info.challengerVendor);
-  checkRole('prism-reviewer', info.reviewerModelAlias, info.reviewerVendor);
-  if (info.builderModel) checkRole('prism-builder', info.builderModel, info.builderVendor);
-  if (
-    info.reviewerVendor !== 'unknown' &&
-    info.reviewerVendor !== 'unassigned' &&
-    (info.reviewerVendor === info.architectVendor || (info.builderModel && info.reviewerVendor === info.builderVendor))
-  ) {
+  checkRole('prism-architect', info.architectModelAlias, true);
+  checkRole('prism-builder', info.builderModelAlias, true);
+  if (Object.hasOwn(models, 'prism-challenger')) {
+    checkRole('prism-challenger', typeof models['prism-challenger'] === 'string' ? models['prism-challenger'] : '', true);
+  }
+  checkRole('prism-reviewer', info.reviewerModelAlias, true);
+  const archV = parseVendorFromModel(info.architectModelAlias, true);
+  const bldV = parseVendorFromModel(info.builderModelAlias, true);
+  const revV = parseVendorFromModel(info.reviewerModelAlias, true);
+  if (revV !== 'unknown' && revV !== 'unassigned' && (revV === archV || revV === bldV)) {
     reasons.push({
       code: 'MODEL_POLICY_INVALID',
       target: `prism-reviewer (${info.reviewerModelAlias})`,
       node: 'models',
-      actual: `監査役（${info.reviewerVendor}）と設計側が同一ベンダーです`,
+      actual: `監査役（${revV}）と設計側が同一ベンダーです`,
       threshold: '監査役は計画役・設計役と別ベンダー',
       next_action: 'prism-reviewer に設計側とは異なるベンダーのモデルを割り当ててください',
       owner: 'human',
@@ -465,7 +538,7 @@ export function summarizeChallengerForDashboard(
   repairRetries: number,
 ): Record<string, JsonValue> {
   const concerns: string[] = [];
-  for (const key of ['concerns', 'findings', 'weaknesses', 'objections', 'issues']) {
+  for (const key of ['kickoff_blockers', 'concerns', 'blueprint_revisions', 'findings', 'weaknesses', 'objections', 'issues']) {
     const arr = challenge[key];
     if (!Array.isArray(arr)) continue;
     for (const item of arr.slice(0, 12)) {

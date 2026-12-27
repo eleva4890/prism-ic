@@ -1069,6 +1069,35 @@ class Round3AndRetest8SecurityTests(unittest.TestCase):
             self.assertIn('hg2_closure_items', manifest)
             self.assertEqual(manifest['hg2_closure_items'][0]['id'], 'HG2-PEX-01')
 
+    def test_r1_review_fixes_ra03_ra04_rb01(self) -> None:
+        from prism_core.pre_hg1 import evaluate_pre_hg1_gate
+        from prism_runtime.pre_hg1_runner import run_ralplan_evidence_pass
+        from tests.test_pre_hg1 import _build_ralplan_from_evidence, _init_chip_repo, _sample_intent
+
+        with tempfile.TemporaryDirectory(prefix='prism-r1fix-', dir='/tmp') as td:
+            root = Path(td) / 'chip'
+            _init_chip_repo(root)
+            ev = run_ralplan_evidence_pass(root)
+            intent = _sample_intent()
+            ralplan = _build_ralplan_from_evidence(intent, ev)
+
+            # RA-03: Omitting `:thinking` on a floating/unknown model MUST NOT bypass independent_reviewer()
+            bad_models = {
+                'prism-architect': 'openai/gpt-5-latest',
+                'prism-builder': 'openai/gpt-5-latest',
+                'prism-challenger': 'unregistered/foo',
+                'prism-reviewer': 'anthropic/claude-3-7-sonnet:high',
+            }
+            gate = evaluate_pre_hg1_gate(intent_spec=intent, ralplan=ralplan, models=bad_models)
+            self.assertFalse(gate['freeze_allowed'])
+            self.assertTrue(any(b['code'] == 'BLK-MODEL-ROLES' for b in gate['hard_blockers']))
+
+            # RA-04: ralplan-check rejects REVISE with empty kickoff_blockers: []
+            ralplan['iterations'][-1]['challenger_review']['verdict'] = 'REVISE'
+            ralplan['iterations'][-1]['challenger_review']['kickoff_blockers'] = []
+            with self.assertRaisesRegex(ValueError, 'empty kickoff_blockers'):
+                evaluate_pre_hg1_gate(intent_spec=intent, ralplan=ralplan)
+
 
 if __name__ == '__main__':
     unittest.main()

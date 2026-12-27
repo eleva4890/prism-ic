@@ -374,7 +374,8 @@ function reviseAfterChallenge(run: PreHg1Run, round: Round, blueprint: Fields, {
     run.completedSections = [];
     run.partialBlueprint = {};
     if (repoEdit) {
-      const reported = Array.isArray(challenge.concerns) ? challenge.concerns.map(String) : [];
+      const blockers = Array.isArray(challenge.kickoff_blockers) ? challenge.kickoff_blockers.map(String) : [];
+      const reported = blockers.length > 0 ? blockers : (Array.isArray(challenge.concerns) ? challenge.concerns.map(String) : []);
       run.findingQueue.push({
         id: `CH-ITER${iteration}`,
         summary: String(reported[0] || challenge.steelman_summary || 'Challenger repo fix required').slice(0, 300),
@@ -593,8 +594,7 @@ async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
   const { blueprint } = planned;
 
   const challenged = await runChallenger(run, round, blueprint);
-  const hasKickoffBlockers = !Array.isArray(challenged.payload.kickoff_blockers) || challenged.payload.kickoff_blockers.length > 0;
-  if (challenged.payload.verdict === 'REVISE' && hasKickoffBlockers) return reviseAfterChallenge(run, round, blueprint, challenged);
+  if (challenged.payload.verdict === 'REVISE') return reviseAfterChallenge(run, round, blueprint, challenged);
   closeStage(run, 'challenger', 'done', challenged.timing, `${round.iteration} 周目 PASS`);
   emitRole(run, 'challenger', {
     action: `反論役 · ${round.iteration} 周目 PASS`,

@@ -68,7 +68,7 @@ export class ModelQuotaError extends Error {
 }
 
 const NON_RETRYABLE_MODEL_ERR =
-  /\b429\b|monthly\s+allowance|insufficient_quota|quota\s+exceeded|billing|\b401\b|\b403\b|unauthorized|forbidden|authentication\s+failed|invalid\s+api\s+key/i;
+  /(?:http|status|code|error)\s*[:=]?\s*(?:401|403|429)\b|\b(?:401\s+unauthorized|403\s+forbidden|429\s+too\s+many)|monthly\s+allowance|insufficient_quota|quota\s+exceeded|billing\s+(?:limit|quota|error|disabled|inactive|required|hard\s+limit)|authentication\s+failed|invalid\s+api\s+key/i;
 
 export function isNonRetryableModelError(err: unknown): boolean {
   if (err instanceof ModelQuotaError) return true;

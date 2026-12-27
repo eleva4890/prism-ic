@@ -27,8 +27,9 @@ import {
   formatBlockedSummary,
   parseBudgetChartsFromYaml,
 } from './preHg1Dashboard.ts';
-import { collectInitialEvidence, guardModelPolicy, guardOwnerBaseline, probeRoleModels } from './preHg1Repair.ts';
+import { collectInitialEvidence, guardModelPolicy, guardOwnerBaseline, handleQuotaError, probeRoleModels } from './preHg1Repair.ts';
 import { persistHeadlessReport, resolveHeadlessArgs } from './preHg1Resume.ts';
+import { isNonRetryableModelError } from './structuredSubagent.ts';
 
 export type Fields = Record<string, JsonValue>;
 export type WorkflowResult = { report: Fields; archive: Fields };
@@ -224,6 +225,7 @@ export class PreHg1Run {
   resumedFromCheckpoint = false;
   currentStepIndex = 0;
   currentStepStartMs = Date.now();
+  modelProbeCount = 0;
 
   // Committed chip context and mechanical evidence.
   commitSha = '0'.repeat(40);
@@ -247,9 +249,7 @@ export class PreHg1Run {
   architect = { name: 'prism-architect', alias: '', vendor: 'unassigned' };
   challenger = { name: 'prism-challenger', alias: '', vendor: 'unassigned' };
   reviewer = { name: 'prism-reviewer', alias: '', vendor: 'unassigned' };
-  lastBlueprintSha = '';
-  lastChallengeVerdict: string | null = null;
-  lastCriticVerdict: string | null = null;
+  lastBlueprintSha = ''; lastChallengeVerdict: string | null = null; lastCriticVerdict: string | null = null;
 
   // Dashboard view.
   budgetCharts: JsonValue[] = [];
@@ -683,7 +683,6 @@ async function loadChipContext(run: PreHg1Run) {
 
 async function runPreHg1Workflow(run: PreHg1Run): Promise<WorkflowResult> {
   try {
-    // PHY-006: Resolve real HEAD commit SHA before any early-stop checks (worktree or interview).
     run.commitSha = await resolveHeadCommitSha(run.ctx) ?? run.commitSha;
     if (run.opts.interviewUnspecified) return requireInterviewChoice(run);
     const stopped = await guardCleanWorktree(run) ?? await runInterviewGate(run);
@@ -693,6 +692,7 @@ async function runPreHg1Workflow(run: PreHg1Run): Promise<WorkflowResult> {
     persistHeadlessReport(res);
     return res;
   } catch (err) {
+    if (isNonRetryableModelError(err)) { const qRes = handleQuotaError(run, err); persistHeadlessReport(qRes); return qRes; }
     run.emitFatalError(err);
     throw err;
   }

@@ -289,6 +289,8 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
         _string_list(ch['kickoff_blockers'], 'challenger.kickoff_blockers', allow_empty=True, max_items=16)
         if ch['verdict'] == 'PASS' and ch['kickoff_blockers']:
             raise ValueError('challenger verdict PASS cannot carry non-empty kickoff_blockers')
+        if ch['verdict'] == 'REVISE' and not ch['kickoff_blockers']:
+            raise ValueError('challenger verdict REVISE cannot carry empty kickoff_blockers')
     if 'blueprint_revisions' in ch:
         _string_list(ch['blueprint_revisions'], 'challenger.blueprint_revisions', allow_empty=True, max_items=16)
     if 'hg2_closure_items' in ch:
@@ -547,19 +549,23 @@ def _classify_reviews(
 
     critic_vendor = _resolve_vendor(cr['model'])
     if models is not None:
-        if all(':' in str(v) for v in models.values()):
-            try:
-                independent_reviewer(models)
-            except ValueError as exc:
-                hard_blockers.append({
-                    'code': 'BLK-MODEL-ROLES',
-                    'scope': 'Governance',
-                    'category': 'Cross-Vendor Role Violation',
-                    'summary': f'ロール別モデル設定が異種ベンダー独立監査規約を満たしていません ({exc})。',
-                    'resolution': 'Architect / Builder とは異なるモデルベンダーを Reviewer / Critic に割り当ててください。',
-                })
-        arch_v = _resolve_vendor(str(models.get('prism-architect') or ''))
-        bld_v = _resolve_vendor(str(models.get('prism-builder') or ''))
+        # RA-03: Never skip independent_reviewer() when a role omits `:thinking`; validate all roles unconditionally.
+        norm_models = {
+            k: (str(v) if ':' in str(v) else f'{v}:high')
+            for k, v in models.items()
+        } if isinstance(models, dict) else {}
+        try:
+            independent_reviewer(norm_models)
+        except ValueError as exc:
+            hard_blockers.append({
+                'code': 'BLK-MODEL-ROLES',
+                'scope': 'Governance',
+                'category': 'Cross-Vendor Role Violation',
+                'summary': f'ロール別モデル設定が異種ベンダー独立監査規約を満たしていません ({exc})。',
+                'resolution': 'Architect / Builder とは異なるモデルベンダーを Reviewer / Critic に割り当ててください。',
+            })
+        arch_v = _resolve_vendor(str(models.get('prism-architect') or '')) if isinstance(models, dict) else None
+        bld_v = _resolve_vendor(str(models.get('prism-builder') or '')) if isinstance(models, dict) else None
         if not critic_vendor or critic_vendor in (arch_v, bld_v):
             hard_blockers.append({
                 'code': 'BLK-CRITIC-VENDOR',
