@@ -116,13 +116,14 @@ def _load_budget_accounting(
                     _merge_epoch_monotonic(epochs_map[ek], ev)
     if trial_ledger is not None:
         prior_trials = [r for r in load_trial_ledger(Path(trial_ledger), chip_root=root_path) if r['epoch'] == epoch]
-        state['attempts_used'] = max(state['attempts_used'], len(prior_trials))
+        if prior_trials and not _external_sidecar(root_path, trial_ledger).is_file():
+            raise ValueError('compute_budget_unverified:missing trial budget accounting')
         work_counts: dict[str, int] = {}
         for rec in prior_trials:
             wid = str(rec['work'])
             work_counts[wid] = work_counts.get(wid, 0) + 1
-        for wid, cnt in work_counts.items():
-            state['attempts_by_work'][wid] = max(state['attempts_by_work'].get(wid, 0), cnt)
+        if len(prior_trials) > state['attempts_used'] or any(state['attempts_by_work'].get(w, 0) < n for w, n in work_counts.items()):
+            raise ValueError('compute_budget_unverified:trial history exceeds budget accounting')
     return state, epochs_map
 
 
@@ -212,9 +213,10 @@ class BudgetAccountant:
             root_path, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
             receipts_in=receipts_in, receipts_out=receipts_out,
         )
-        self.state, self.prior_epochs = _load_budget_accounting(
-            root_path, read_paths, epoch=self.epoch, trial_ledger=trial_ledger,
-        )
+        try:
+            self.state, self.prior_epochs = _load_budget_accounting(root_path, read_paths, epoch=self.epoch, trial_ledger=trial_ledger)
+        except (ValueError, OSError) as exc:
+            raise ValueError(f'compute_budget_unverified: {exc}') from exc
         self.state['spent_usd_cents'] = max(self.state['spent_usd_cents'], caller_usd)
         if self.caller_tok is not None:
             self.state['spent_tokens'] = max(self.state['spent_tokens'], self.caller_tok)
@@ -259,7 +261,9 @@ class BudgetAccountant:
         with self.lock:
             pre_budget = self.evaluate_locked(pending_work=work_id, extra_attempts=1, primary='work')
         if pre_budget['hard_stop']:
-            raise ValueError('; '.join(pre_budget['violations']))
+            error = ValueError('; '.join(pre_budget['violations']))
+            setattr(error, 'compute_budget_status', pre_budget)
+            raise error
 
     def record_single_work_completion(self, work_id: str, exec_cpu_ms: int) -> dict[str, Any]:
         with self.lock:

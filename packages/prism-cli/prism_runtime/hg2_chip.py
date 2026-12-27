@@ -41,7 +41,7 @@ from .oracle_amendment_runner import load_verified_amendments
 from .oracle_runner import ARTIFACT_MANIFEST_SCHEMA, oracle_tree_digest
 from .oracle_sandbox import _load_budget_accounting, _merge_budget_statuses, _resolve_budget_paths
 from .review_sheet import evaluate_signoff_ssot
-from .trial_ledger import load_trial_ledger
+from .work_ledger import exclusive_work_ledgers
 
 CHIP_HG2_SUBJECT_SCHEMA = 'prism.chip-hg2-subject/v1'
 CHIP_HG2_BALLOT_SCHEMA = 'prism.chip-hg2-decision/v1'
@@ -286,15 +286,13 @@ def build_layer0_from_dag(
             raise ValueError(f'compute budget ledger not found: {budget_ledger}')
     if trial_ledger is not None:
         require_external(root_path, trial_ledger)
-        if trial_ledger.exists():
-            recs = [r for r in load_trial_ledger(trial_ledger, chip_root=root_path) if r['epoch'] == plan['epoch']]
-            eff_attempts = len(recs)
-    # RB-05 / RB2-05: Inherit monotonic cumulative CPU/USD/tokens/attempts from budget_ledger or trial_ledger sidecar.
     if budget_ledger is not None or trial_ledger is not None:
-        read_paths, _, _ = _resolve_budget_paths(
-            root_path, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
-        )
-        if any(p.exists() for p in read_paths):
+        with exclusive_work_ledgers(root_path, budget_ledger, trial_ledger, read_only=True):
+            read_paths, _, _ = _resolve_budget_paths(
+                root_path, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
+            )
+            if not any(p.exists() for p in read_paths):
+                raise ValueError('compute_budget_unverified:missing HG2 budget accounting')
             b_state, _ = _load_budget_accounting(
                 root_path, read_paths, epoch=int(plan['epoch']), trial_ledger=trial_ledger,
             )

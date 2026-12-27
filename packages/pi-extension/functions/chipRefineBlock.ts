@@ -183,7 +183,7 @@ async function fetchWorkSchema(ctx: Context, schemaName: 'work_design_patch' | '
 type OracleResult =
   | { kind: 'ok'; report: Data }
   | { kind: 'unchanged'; error: string }
-  | { kind: 'budget_stopped'; error: string };
+  | { kind: 'budget_stopped' | 'budget_unverified'; error: string; status?: Data };
 
 async function runOracleWork(
   ctx: Context, req: ChipRequest, trialLedger: string, candidate: string, patch?: Data,
@@ -253,27 +253,33 @@ async function runOracleWork(
 }
 
 /** Exit code 2 is a repeated patch, an exhausted compute budget, or a real fault that must stop the workflow. */
-function classifyBlockedOracle(stdout: string, patched: boolean): OracleResult {
+export function classifyBlockedOracle(stdout: string, patched: boolean): OracleResult {
   let error = 'oracle-work blocked';
   try {
     const parsed: unknown = JSON.parse(stdout || '{}');
+    if (record(parsed) && record(parsed.compute_budget_status) && isBudgetHardStop(parsed)) {
+      const status = parsed.compute_budget_status;
+      return { kind: status.status === 'UNVERIFIED' ? 'budget_unverified' : 'budget_stopped', status, error: budgetStopReason(parsed) };
+    }
     if (record(parsed) && typeof parsed.error === 'string' && parsed.error.trim()) error = parsed.error.trim();
   } catch { /* fallback */ }
   if (patched && error.includes('unchanged work_design_patch')) return { kind: 'unchanged', error };
-  if (error.includes('compute_budget_exceeded:') || error.includes('compute_budget_unverified:')) {
+  if (error.startsWith('compute_budget_unverified:')) return { kind: 'budget_unverified', error };
+  if (error.startsWith('compute_budget_exceeded:')) {
     return { kind: 'budget_stopped', error };
   }
   throw new Error(`PRISM chip verification blocked: ${error}`);
 }
 
 function isBudgetHardStop(report: Data): boolean {
-  return record(report.compute_budget_status) && report.compute_budget_status.hard_stop === true;
+  const status = report.compute_budget_status;
+  return record(status) && (status.hard_stop === true || status.status === 'STOP' || status.status === 'UNVERIFIED');
 }
 
 function budgetStopReason(report: Data): string {
   const status = record(report.compute_budget_status) ? report.compute_budget_status : null;
   const violations = status && Array.isArray(status.violations) ? status.violations.map(String).filter(Boolean) : [];
-  return violations.length > 0 ? violations.join('; ') : 'compute_budget_exceeded';
+  return violations.length > 0 ? violations.join('; ') : status?.status === 'UNVERIFIED' ? 'compute_budget_unverified' : 'compute_budget_exceeded';
 }
 
 function failureSignature(gate: Data): string {
@@ -368,18 +374,20 @@ class ChipSearch {
     };
   }
 
-  budgetStopped(reason: string): RefineResult {
+  budgetStopped(reason: string, status?: Data): RefineResult {
+    const unknown = status?.status === 'UNVERIFIED' || (!status && reason.startsWith('compute_budget_unverified'));
+    const state = unknown ? 'budget_unverified' : 'budget_stopped';
     const { latest, history, candidate } = this;
     const gate = latest && record(latest.gate) ? latest.gate : undefined;
     this.progress(
-      'BUDGET_STOPPED', `${this.req.node} は計算資源予算上限により停止しました（${reason.slice(0, 120)}）`, history.length, gate,
+      state.toUpperCase(), `${this.req.node} は${unknown ? '使用量未確認' : '計算資源予算上限'}により停止しました（${reason.slice(0, 120)}）`, history.length, gate,
     );
     return {
       report: {
-        ...this.header({ candidate_commit: candidate }, 'budget_stopped', history.length, latest),
+        ...this.header({ candidate_commit: candidate }, state, history.length, latest),
         ...(gate ? { gate } : {}),
         ...(latest && record(latest.measurement) ? { measurement: latest.measurement } : {}),
-        ...(latest ? budgetStatus(latest) : {}),
+        ...(status ? { compute_budget_status: status } : {}),
         budget_stop_reason: reason,
         ...(latest ? { oracle_report: latest } : {}),
         history,
@@ -395,7 +403,7 @@ async function reverify(search: ChipSearch): Promise<{ done: RefineResult } | { 
   ctx.phase(`Stage 1 · chip oracle-work (${req.node})`);
   search.progress('RUNNING', `${req.node} の現行コミットを HG1 凍結オラクルで検証中`, 0);
   const result = await search.oracle();
-  if (result.kind === 'budget_stopped') return { done: search.budgetStopped(result.error) };
+  if (result.kind === 'budget_stopped' || result.kind === 'budget_unverified') return { done: search.budgetStopped(result.error, result.status) };
   if (result.kind !== 'ok') throw new Error('Unexpected unchanged result during Stage 1 verification');
   const stage1 = result.report;
   const gate = stage1.gate as Data;
@@ -403,7 +411,7 @@ async function reverify(search: ChipSearch): Promise<{ done: RefineResult } | { 
   search.gate = gate;
   search.latest = stage1;
   search.candidate = String(stage1.candidate_commit);
-  if (isBudgetHardStop(stage1)) return { done: search.budgetStopped(budgetStopReason(stage1)) };
+  if (isBudgetHardStop(stage1)) return { done: search.budgetStopped(budgetStopReason(stage1), stage1.compute_budget_status as Data) };
   if (gate.result !== 'Pass') return { stage1 };
   search.progress('PASS', `${req.node} は Stage 1 で既に合格（追加試行不要）`, 0, gate);
   const done: RefineResult = {
@@ -595,7 +603,7 @@ async function refine(search: ChipSearch, stage1: Data): Promise<RefineResult> {
     if (result.kind !== 'ok') {
       history.push({ attempt, status: result.kind, candidate_commit: search.candidate, rationale, error: result.error });
       attemptArchives.push({ attempt, status: result.kind, patch: { ...patchRef } });
-      if (result.kind === 'budget_stopped') return search.budgetStopped(result.error);
+      if (result.kind !== 'unchanged') return search.budgetStopped(result.error, result.status);
       stagnant++;
       continue;
     }
@@ -626,7 +634,7 @@ async function refine(search: ChipSearch, stage1: Data): Promise<RefineResult> {
       patch: { ...patchRef },
       oracle_report: { ...trialRef },
     });
-    if (isBudgetHardStop(trial)) return search.budgetStopped(budgetStopReason(trial));
+    if (isBudgetHardStop(trial)) return search.budgetStopped(budgetStopReason(trial), trial.compute_budget_status as Data);
     if (gate.result === 'Pass') {
       return auditAndRecommend(search, attempt, stage1, trial, patch, { patch: patchRef, trial: trialRef }, auditSchema);
     }

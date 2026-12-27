@@ -14,7 +14,7 @@ from prism_core.dag import Node, compile_dag
 from prism_core.graph_compiler import (
     admit_frontier_ready, compile_execution_graph, complete_frontier_work, frontier_is_settled, init_frontier_state,
 )
-from prism_core.plan import PLAN_PATH, validate_plan
+from prism_core.plan import PLAN_PATH, require_chip_release_epoch, validate_plan
 from prism_core.work_contract import evaluate_work_gate, validate_oracle_path
 from . import approval
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities
@@ -45,6 +45,7 @@ from .oracle_sandbox import (
 )
 from .oracle_tree import ORACLE_PREFIX as ORACLE_PREFIX, oracle_tree_digest as oracle_tree_digest
 from .progress import ProgressEmitter
+from .work_ledger import exclusive_work_ledgers
 from .toolchain_runner import resolve_oracle_toolchain_env
 
 
@@ -60,6 +61,7 @@ def _verify_hg1_freeze(
     if repo_id is not None:
         if allow_unfrozen_dry_run:
             raise ValueError('cannot combine --repo-id with --dry-run-unfrozen')
+        require_chip_release_epoch(parse_json(frozen_files[PLAN_PATH])['epoch'])
         root_dir = Path(root_path)
         for wid in work_ids:
             if eff_attestation is not None:
@@ -129,59 +131,64 @@ def run_work_oracle(
         raise ValueError('oracle tree hash mismatch against HG1 freeze')
 
     root_path = Path(root)
-    accountant = BudgetAccountant(
-        root_path=root_path, plan=plan, work_ids=[work_id], budget_ledger=budget_ledger, trial_ledger=trial_ledger,
-        spent_usd_cents=spent_usd_cents, spent_tokens=spent_tokens, usage_verified=usage_verified,
-    )
-    accountant.require_single_work_admissible(work_id)
-
-    candidate_commit, patch_sha = materialize_optional_patch(root, parent_commit, patch, plan=plan, work_id=work_id)
-    candidate_files = Revision.at(root, candidate_commit).read_head()
-    scope = plan['subagent_tasks'][work_id]['write_scope']
-    changed = verify_write_scope(frozen_files, candidate_files, scope)
-    tc_env = resolve_oracle_toolchain_env(frozen_files)
-    art_out_path = validate_artifacts_out_dir(root_path, artifacts_out)
-
-    launched_t0: list[int] = []
-    exec_cpu_ms: int | None = None
-    compute_budget_status: dict[str, Any] = {}
-    try:
-        measurement, exec_cpu_ms, archived_info = run_work_sandbox_once(
-            work_id=work_id, oracle_cmd=oracle_cmd, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
-            frozen_files=frozen_files, candidate_files=candidate_files, scope=scope,
-            timeout=eff_timeout, toolchain_env=tc_env, art_out_path=art_out_path,
-            exec_fn=_exec_oracle, launched_t0=launched_t0,
+    with exclusive_work_ledgers(root_path, budget_ledger, trial_ledger) as session:
+        accountant = BudgetAccountant(
+            root_path=root_path, plan=plan, work_ids=[work_id], budget_ledger=budget_ledger, trial_ledger=trial_ledger,
+            spent_usd_cents=spent_usd_cents, spent_tokens=spent_tokens, usage_verified=usage_verified,
         )
-        gate = evaluate_work_gate(plan, budget, measurement)
-        if gate['work'] != work_id:
-            raise ValueError('oracle returned measurement for a different work_id')
-    finally:
-        if launched_t0:
-            rec_ms = exec_cpu_ms if exec_cpu_ms is not None else max(0, (time.monotonic_ns() - launched_t0[0]) // 1_000_000)
-            compute_budget_status = accountant.record_single_work_completion(work_id, rec_ms)
+        accountant.require_single_work_admissible(work_id)
 
-    scope_blobs = {k: candidate_files[k] for k in scope if k in candidate_files}
-    dut_sha = measurement['artifacts'].get('dut_netlist') or measurement['artifacts'].get('dut') or digest(file_hashes(scope_blobs))
-    out: dict[str, Any] = {
-        'work': work_id, 'frozen_commit': frozen_commit, 'candidate_commit': candidate_commit,
-        **({'parent_commit': parent_commit, 'patch_sha256': patch_sha} if patch_sha is not None else {}),
-        'freeze_verified': freeze_verified, 'work_released': freeze_verified,
-        'plan_sha256': plan_sha, 'oracle_cmd': oracle_cmd, 'oracle_tree_sha256': oracle_sha,
-        'dut_sha256': dut_sha, 'changed_files': changed, 'gate': gate,
-        'measurement': measurement, 'compute_budget_status': compute_budget_status,
-    }
-    if tc_env is not None:
-        out['toolchain_provenance'] = tc_env['provenance']
-    if archived_info is not None:
-        out['archived_artifacts'] = archived_info
-    if trial_ledger is not None:
-        out.update(record_work_trial_and_regret(
-            trial_ledger=trial_ledger, root_path=root_path, plan=plan, budget=budget, compiled_graph=compiled_graph,
-            work_id=work_id, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
-            dut_sha256=dut_sha, oracle_tree_sha256=oracle_sha, changed_files=changed,
-            gate=gate, measurement=measurement, eff_usd=accountant.eff_usd,
-        ))
-    return out
+        candidate_commit, patch_sha = materialize_optional_patch(root, parent_commit, patch, plan=plan, work_id=work_id)
+        candidate_files = Revision.at(root, candidate_commit).read_head()
+        scope = plan['subagent_tasks'][work_id]['write_scope']
+        changed = verify_write_scope(frozen_files, candidate_files, scope)
+        tc_env = resolve_oracle_toolchain_env(frozen_files)
+        art_out_path = validate_artifacts_out_dir(root_path, artifacts_out)
+        launched_t0: list[int] = []
+        exec_cpu_ms: int | None = None
+        session.begin()
+        failed = True
+        compute_budget_status: dict[str, Any] = {}
+        try:
+            measurement, exec_cpu_ms, archived_info = run_work_sandbox_once(
+                work_id=work_id, oracle_cmd=oracle_cmd, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
+                frozen_files=frozen_files, candidate_files=candidate_files, scope=scope,
+                timeout=eff_timeout, toolchain_env=tc_env, art_out_path=art_out_path,
+                exec_fn=_exec_oracle, launched_t0=launched_t0,
+            )
+            gate = evaluate_work_gate(plan, budget, measurement)
+            if gate['work'] != work_id:
+                raise ValueError('oracle returned measurement for a different work_id')
+            failed = False
+        finally:
+            if launched_t0:
+                rec_ms = exec_cpu_ms if exec_cpu_ms is not None else max(0, (time.monotonic_ns() - launched_t0[0]) // 1_000_000)
+                compute_budget_status = accountant.record_single_work_completion(work_id, rec_ms)
+            if failed:
+                session.finish()  # accounted exception before any trial was produced
+
+        scope_blobs = {k: candidate_files[k] for k in scope if k in candidate_files}
+        dut_sha = measurement['artifacts'].get('dut_netlist') or measurement['artifacts'].get('dut') or digest(file_hashes(scope_blobs))
+        out: dict[str, Any] = {
+            'work': work_id, 'frozen_commit': frozen_commit, 'candidate_commit': candidate_commit,
+            **({'parent_commit': parent_commit, 'patch_sha256': patch_sha} if patch_sha is not None else {}),
+            'freeze_verified': freeze_verified, 'work_released': freeze_verified,
+            'plan_sha256': plan_sha, 'oracle_cmd': oracle_cmd, 'oracle_tree_sha256': oracle_sha,
+            'dut_sha256': dut_sha, 'changed_files': changed, 'gate': gate,
+            'measurement': measurement, 'compute_budget_status': compute_budget_status,
+        }
+        if tc_env is not None:
+            out['toolchain_provenance'] = tc_env['provenance']
+        if archived_info is not None:
+            out['archived_artifacts'] = archived_info
+        if trial_ledger is not None:
+            out.update(record_work_trial_and_regret(
+                trial_ledger=trial_ledger, root_path=root_path, plan=plan, budget=budget, compiled_graph=compiled_graph,
+                work_id=work_id, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
+                dut_sha256=dut_sha, oracle_tree_sha256=oracle_sha, changed_files=changed,
+                gate=gate, measurement=measurement, eff_usd=accountant.eff_usd,
+            ))
+        return out
 
 
 def _run_frontier_scheduler(ctx: DagRunState, *, max_workers: int, evi_by_work: dict[str, int]) -> None:
@@ -352,141 +359,143 @@ def run_chip_dag(
     contract_digests, design_digests = _contract_and_design_digests(nodes, frozen_files, candidate_files, plan)
     art_out_path = validate_artifacts_out_dir(root_path, artifacts_out)
     tc_env = resolve_oracle_toolchain_env(frozen_files)
-    active_receipts, active_integration_receipts, receipt_archived_artifacts = load_receipt_bundle(root_path, receipts_in)
-    # K-51: Apply verified owner-signed post-HG1 Oracle Amendments so ONLY affected stale_nodes re-run
-    # (and optionally switch verify/ to the approved amended_oracle_revision verified against new_oracle_tree_sha256).
-    applied_amendments: list[dict[str, Any]] = []
-    amended_stale_nodes: list[str] = []
-    acceptable_prior_oracles: set[str] = set()
-    if amendments_folder is None and (expected_signer_fingerprint is not None or amended_oracle_revision is not None):
-        raise ValueError('--expected-signer-fingerprint and --amended-oracle-revision require --amendments-folder')
-    if amendments_folder is not None:
-        from .oracle_amendment_runner import apply_oracle_amendments_for_dag
-        applied_amendments, amended_stale_nodes, acceptable_prior_oracles, frozen_files, oracle_sha = apply_oracle_amendments_for_dag(
-            root_path, amendments_folder=Path(amendments_folder), expected_signer_fingerprint=expected_signer_fingerprint,
-            amended_oracle_revision=amended_oracle_revision, frozen_commit=frozen_commit, epoch=int(plan['epoch']),
-            frozen_files=frozen_files, oracle_sha=oracle_sha,
-            active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
+    with exclusive_work_ledgers(root_path, budget_ledger, trial_ledger, receipts_in, receipts_out, read_only=status_only) as session:
+        active_receipts, active_integration_receipts, receipt_archived_artifacts = load_receipt_bundle(root_path, receipts_in)
+        # K-51: Apply verified owner-signed post-HG1 Oracle Amendments so ONLY affected stale_nodes re-run
+        # (and optionally switch verify/ to the approved amended_oracle_revision verified against new_oracle_tree_sha256).
+        applied_amendments: list[dict[str, Any]] = []
+        amended_stale_nodes: list[str] = []
+        acceptable_prior_oracles: set[str] = set()
+        if amendments_folder is None and (expected_signer_fingerprint is not None or amended_oracle_revision is not None):
+            raise ValueError('--expected-signer-fingerprint and --amended-oracle-revision require --amendments-folder')
+        if amendments_folder is not None:
+            from .oracle_amendment_runner import apply_oracle_amendments_for_dag
+            applied_amendments, amended_stale_nodes, acceptable_prior_oracles, frozen_files, oracle_sha = apply_oracle_amendments_for_dag(
+                root_path, amendments_folder=Path(amendments_folder), expected_signer_fingerprint=expected_signer_fingerprint,
+                amended_oracle_revision=amended_oracle_revision, frozen_commit=frozen_commit, epoch=int(plan['epoch']),
+                frozen_files=frozen_files, oracle_sha=oracle_sha,
+                active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
+            )
+        g1_effective = freeze_verified or allow_unfrozen_dry_run
+
+        def _eval_dag(*, include_integration: bool = False, integration_failures: dict[str, list[str]] | None = None) -> dict[str, Any]:
+            extra: dict[str, Any] = {'integration_receipts': active_integration_receipts} if include_integration else {}
+            if integration_failures is not None:
+                extra['integration_failures'] = integration_failures
+            if acceptable_prior_oracles:
+                extra['acceptable_prior_oracle_shas'] = acceptable_prior_oracles
+            if amended_stale_nodes:
+                extra['amended_stale_nodes'] = set(amended_stale_nodes)
+            return evaluate_chip_dag(
+                nodes=nodes, plan=plan, budget_doc=budget, contract_digests=contract_digests, design_digests=design_digests,
+                oracle_tree_sha256=oracle_sha, skeleton_frozen=g1_effective, l1_passed=g1_effective, work_receipts=active_receipts, **extra,
+            )
+
+        initial_dag = _eval_dag(include_integration=True)
+        accountant = BudgetAccountant(
+            root_path=root_path, plan=plan, work_ids=work_ids, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
+            receipts_in=receipts_in, receipts_out=receipts_out, spent_usd_cents=spent_usd_cents,
+            spent_tokens=spent_tokens, usage_verified=usage_verified, status_only=status_only,
         )
-    g1_effective = freeze_verified or allow_unfrozen_dry_run
-
-    def _eval_dag(*, include_integration: bool = False, integration_failures: dict[str, list[str]] | None = None) -> dict[str, Any]:
-        extra: dict[str, Any] = {'integration_receipts': active_integration_receipts} if include_integration else {}
-        if integration_failures is not None:
-            extra['integration_failures'] = integration_failures
-        if acceptable_prior_oracles:
-            extra['acceptable_prior_oracle_shas'] = acceptable_prior_oracles
-        if amended_stale_nodes:
-            extra['amended_stale_nodes'] = set(amended_stale_nodes)
-        return evaluate_chip_dag(
-            nodes=nodes, plan=plan, budget_doc=budget, contract_digests=contract_digests, design_digests=design_digests,
-            oracle_tree_sha256=oracle_sha, skeleton_frozen=g1_effective, l1_passed=g1_effective, work_receipts=active_receipts, **extra,
-        )
-
-    initial_dag = _eval_dag(include_integration=True)
-    accountant = BudgetAccountant(
-        root_path=root_path, plan=plan, work_ids=work_ids, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
-        receipts_in=receipts_in, receipts_out=receipts_out, spent_usd_cents=spent_usd_cents,
-        spent_tokens=spent_tokens, usage_verified=usage_verified, status_only=status_only,
-    )
-    emitter = init_progress_emitter(
-        progress_emitter=progress_emitter, progress_out=progress_out, root_path=root_path, frozen_files=frozen_files,
-        nodes=nodes, work_ids=work_ids, compiled_graph=compiled_graph, plan=plan, budget=budget,
-        candidate_commit=candidate_commit, freeze_verified=freeze_verified, initial_dag=initial_dag,
-    )
-
-    def _worker(wid: str) -> dict[str, Any]:
-        return execute_timed_dag_work(
-            root_path=root_path, work_id=wid, plan=plan, budget=budget, compiled_graph=compiled_graph,
-            frozen_commit=frozen_commit, candidate_commit=candidate_commit, frozen_files=frozen_files,
-            candidate_files=candidate_files, changed_files=changed_files, oracle_sha=oracle_sha,
-            timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant, trial_ledger=trial_ledger,
-            exec_work_fn=_execute_work_in_isolated_scratch,
+        emitter = init_progress_emitter(
+            progress_emitter=progress_emitter, progress_out=progress_out, root_path=root_path, frozen_files=frozen_files,
+            nodes=nodes, work_ids=work_ids, compiled_graph=compiled_graph, plan=plan, budget=budget,
+            candidate_commit=candidate_commit, freeze_verified=freeze_verified, initial_dag=initial_dag,
         )
 
-    def _execute_integration(ig_node: str) -> dict[str, Any]:
-        return execute_timed_dag_integration(
-            node_id=ig_node, plan=plan, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
-            frozen_files=frozen_files, candidate_files=candidate_files, union_scope=union_scope,
-            timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant,
-            exec_integ_fn=_execute_integration_in_isolated_scratch,
+        def _worker(wid: str) -> dict[str, Any]:
+            return execute_timed_dag_work(
+                root_path=root_path, work_id=wid, plan=plan, budget=budget, compiled_graph=compiled_graph,
+                frozen_commit=frozen_commit, candidate_commit=candidate_commit, frozen_files=frozen_files,
+                candidate_files=candidate_files, changed_files=changed_files, oracle_sha=oracle_sha,
+                timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant, trial_ledger=trial_ledger,
+                exec_work_fn=_execute_work_in_isolated_scratch,
+            )
+
+        def _execute_integration(ig_node: str) -> dict[str, Any]:
+            return execute_timed_dag_integration(
+                node_id=ig_node, plan=plan, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
+                frozen_files=frozen_files, candidate_files=candidate_files, union_scope=union_scope,
+                timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant,
+                exec_integ_fn=_execute_integration_in_isolated_scratch,
+            )
+
+        ctx = DagRunState(
+            nodes=nodes, plan=plan, budget=budget, compiled_graph=compiled_graph, work_ids=work_ids,
+            oracle_sha=oracle_sha, design_digests=design_digests, active_receipts=active_receipts,
+            accountant=accountant, emitter=emitter, eval_dag=_eval_dag, worker=_worker, t0_ns=time.monotonic_ns(),
+            reused_set={w for w in work_ids if initial_dag['nodes'][w]['status'] == 'Valid'} if status_only else set(),
         )
 
-    ctx = DagRunState(
-        nodes=nodes, plan=plan, budget=budget, compiled_graph=compiled_graph, work_ids=work_ids,
-        oracle_sha=oracle_sha, design_digests=design_digests, active_receipts=active_receipts,
-        accountant=accountant, emitter=emitter, eval_dag=_eval_dag, worker=_worker, t0_ns=time.monotonic_ns(),
-        reused_set={w for w in work_ids if initial_dag['nodes'][w]['status'] == 'Valid'} if status_only else set(),
-    )
-
-    if not status_only:
-        if scheduler == 'frontier':
-            evi = load_evi_priorities(trial_ledger, root_path, epoch=plan['epoch'], work_ids=work_ids)
-            _run_frontier_scheduler(ctx, max_workers=max_workers, evi_by_work=evi)
+        if not status_only:
+            session.begin()
+            if scheduler == 'frontier':
+                evi = load_evi_priorities(trial_ledger, root_path, epoch=plan['epoch'], work_ids=work_ids)
+                _run_frontier_scheduler(ctx, max_workers=max_workers, evi_by_work=evi)
+            else:
+                _run_wave_scheduler(ctx, max_workers=max_workers)
+            executed_works, reused_works = restore_reused_works(
+                work_ids=work_ids, reused_set=ctx.reused_set, work_results=ctx.work_results,
+                active_receipts=active_receipts, failed_works=ctx.failed_works,
+                receipt_archived_artifacts=receipt_archived_artifacts, initial_dag=initial_dag,
+                plan=plan, budget=budget, oracle_sha=oracle_sha, design_digests=design_digests,
+                admit_work=lambda w: accountant.try_admit(w, is_work=True),
+                execute_work=_worker, mark_budget_stopped=ctx.mark_budget_stopped, toolchain_env=tc_env,
+            )
+            final_dag = _eval_dag(include_integration=True)
+            integration_results, final_dag = resolve_integration_gate(
+                plan=plan, final_dag=final_dag, oracle_sha=oracle_sha,
+                active_integration_receipts=active_integration_receipts,
+                receipt_archived_artifacts=receipt_archived_artifacts,
+                admit_integration=lambda n: accountant.try_admit(n, is_work=False),
+                execute_integration=_execute_integration, mark_budget_stopped=ctx.mark_budget_stopped,
+                reevaluate_dag=lambda failures: _eval_dag(include_integration=True, integration_failures=failures),
+                toolchain_env=tc_env,
+            )
         else:
-            _run_wave_scheduler(ctx, max_workers=max_workers)
-        executed_works, reused_works = restore_reused_works(
-            work_ids=work_ids, reused_set=ctx.reused_set, work_results=ctx.work_results,
-            active_receipts=active_receipts, failed_works=ctx.failed_works,
-            receipt_archived_artifacts=receipt_archived_artifacts, initial_dag=initial_dag,
-            plan=plan, budget=budget, oracle_sha=oracle_sha, design_digests=design_digests,
-            admit_work=lambda w: accountant.try_admit(w, is_work=True),
-            execute_work=_worker, mark_budget_stopped=ctx.mark_budget_stopped, toolchain_env=tc_env,
+            executed_works, reused_works = [], [w for w in work_ids if w in ctx.reused_set]
+            final_dag, integration_results = initial_dag, {}
+
+        artifact_manifest_path, artifact_manifest_sha256 = (
+            write_artifact_manifest(
+                art_out_path=art_out_path, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
+                oracle_tree_sha256=oracle_sha, plan_sha256=plan_sha,
+                work_results=ctx.work_results, integration_results=integration_results,
+            )
+            if art_out_path is not None and not status_only else (None, None)
         )
-        final_dag = _eval_dag(include_integration=True)
-        integration_results, final_dag = resolve_integration_gate(
-            plan=plan, final_dag=final_dag, oracle_sha=oracle_sha,
-            active_integration_receipts=active_integration_receipts,
+        meso_proposals = propose_meso_transfers_for_failures(
+            nodes=nodes, plan=plan, budget=budget, final_dag=final_dag,
+            work_ids=work_ids, failed_works=ctx.failed_works, active_receipts=active_receipts,
+        ) if meso_propose and ctx.failed_works else []
+        write_receipt_bundle(
+            root_path, receipts_out, epoch=plan['epoch'], oracle_tree_sha256=oracle_sha,
+            active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
+            work_results=ctx.work_results, integration_results=integration_results, final_dag=final_dag,
             receipt_archived_artifacts=receipt_archived_artifacts,
-            admit_integration=lambda n: accountant.try_admit(n, is_work=False),
-            execute_integration=_execute_integration, mark_budget_stopped=ctx.mark_budget_stopped,
-            reevaluate_dag=lambda failures: _eval_dag(include_integration=True, integration_failures=failures),
-            toolchain_env=tc_env,
         )
-    else:
-        executed_works, reused_works = [], [w for w in work_ids if w in ctx.reused_set]
-        final_dag, integration_results = initial_dag, {}
+        final_budget_status = accountant.finalize_dag(has_stopped_works=bool(ctx.budget_stopped_works))
+        if emitter is not None:
+            emitter.finish_dag(final_dag=final_dag, meso_count=len(meso_proposals))
 
-    artifact_manifest_path, artifact_manifest_sha256 = (
-        write_artifact_manifest(
-            art_out_path=art_out_path, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
-            oracle_tree_sha256=oracle_sha, plan_sha256=plan_sha,
-            work_results=ctx.work_results, integration_results=integration_results,
-        )
-        if art_out_path is not None and not status_only else (None, None)
-    )
-    meso_proposals = propose_meso_transfers_for_failures(
-        nodes=nodes, plan=plan, budget=budget, final_dag=final_dag,
-        work_ids=work_ids, failed_works=ctx.failed_works, active_receipts=active_receipts,
-    ) if meso_propose and ctx.failed_works else []
-    write_receipt_bundle(
-        root_path, receipts_out, epoch=plan['epoch'], oracle_tree_sha256=oracle_sha,
-        active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
-        work_results=ctx.work_results, integration_results=integration_results, final_dag=final_dag,
-        receipt_archived_artifacts=receipt_archived_artifacts,
-    )
-    final_budget_status = accountant.finalize_dag(has_stopped_works=bool(ctx.budget_stopped_works))
-    if emitter is not None:
-        emitter.finish_dag(final_dag=final_dag, meso_count=len(meso_proposals))
-
-    out_report: dict[str, Any] = {
-        'frozen_commit': frozen_commit, 'candidate_commit': candidate_commit,
-        'freeze_verified': freeze_verified, 'work_released': freeze_verified,
-        'scheduler': scheduler, 'plan_sha256': plan_sha, 'oracle_tree_sha256': oracle_sha,
-        'changed_files': changed_files, 'executed_works': executed_works, 'reused_works': reused_works,
-        'quarantined_works': ctx.quarantined_works, 'work_results': ctx.work_results,
-        'failed_works': {k: v['gate'] for k, v in ctx.failed_works.items()},
-        'integration_results': integration_results, 'meso_proposals': meso_proposals,
-        'compiled_graph': {k: compiled_graph[k] for k in ('compiled_graph_sha256', 'critical_path_works', 'critical_path_ms', 'max_parallelism')},
-        'frontier_trace': ctx.frontier_trace, 'dag_status': final_dag, 'compute_budget_status': final_budget_status,
-    }
-    if ctx.budget_stopped_works:
-        out_report['budget_stopped_works'] = list(ctx.budget_stopped_works)
-    if artifact_manifest_path is not None:
-        out_report.update(artifact_manifest_path=artifact_manifest_path, artifact_manifest_sha256=artifact_manifest_sha256)
-    if applied_amendments:
-        out_report.update(applied_amendments=applied_amendments, amended_stale_nodes=amended_stale_nodes)
-    return out_report
+        out_report: dict[str, Any] = {
+            'frozen_commit': frozen_commit, 'candidate_commit': candidate_commit,
+            'freeze_verified': freeze_verified, 'work_released': freeze_verified,
+            'scheduler': scheduler, 'plan_sha256': plan_sha, 'oracle_tree_sha256': oracle_sha,
+            'changed_files': changed_files, 'executed_works': executed_works, 'reused_works': reused_works,
+            'quarantined_works': ctx.quarantined_works, 'work_results': ctx.work_results,
+            'failed_works': {k: v['gate'] for k, v in ctx.failed_works.items()},
+            'integration_results': integration_results, 'meso_proposals': meso_proposals,
+            'compiled_graph': {k: compiled_graph[k] for k in ('compiled_graph_sha256', 'critical_path_works', 'critical_path_ms', 'max_parallelism')},
+            'frontier_trace': ctx.frontier_trace, 'dag_status': final_dag, 'compute_budget_status': final_budget_status,
+        }
+        if ctx.budget_stopped_works:
+            out_report['budget_stopped_works'] = list(ctx.budget_stopped_works)
+        if artifact_manifest_path is not None:
+            out_report.update(artifact_manifest_path=artifact_manifest_path, artifact_manifest_sha256=artifact_manifest_sha256)
+        if applied_amendments:
+            out_report.update(applied_amendments=applied_amendments, amended_stale_nodes=amended_stale_nodes)
+        return out_report
 
 
 def run_chip_pr_ci(

@@ -504,3 +504,14 @@ test('chip mode prismRefineBlock: guardrails, Stage 1 Pass, Fail->Builder->Revie
   assert.equal(stagOut.report.status, 'stagnated');
   assert.equal(stagOut.report.attempts, 2);
 });
+
+test('R-12 distinguish preflight and completion stops from execution errors', async () => {
+  const { classifyBlockedOracle } = await import('../functions/chipRefineBlock.ts');
+  const result = data => classifyBlockedOracle(JSON.stringify(data), false);
+  for (const status of ['STOP', 'UNVERIFIED']) {
+    const expected = status === 'STOP' ? 'budget_stopped' : 'budget_unverified';
+    assert.equal(result({ compute_budget_status: { status, hard_stop: true, violations: [] } }).kind, expected);
+    assert.equal(result({ error: status === 'STOP' ? 'compute_budget_exceeded:cpu' : 'compute_budget_unverified:cpu' }).kind, expected);
+  }
+  assert.throws(() => result({ error: 'actual fault' }), /actual fault/);
+});
