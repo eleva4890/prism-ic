@@ -251,6 +251,7 @@ function makeCtx({
       return { exitCode: evidenceExit, stdout: JSON.stringify(payload), stderr: '' };
     },
     async agent(prompt, options) {
+      if (options.prismMode === 'pre_hg1_model_probe') return { ok: true };
       calls.push({ kind: 'agent', role: options.role, mode: options.prismMode, tools: options.tools, timeoutMs: options.timeoutMs });
       const dataLine = prompt.split('\n').at(-1);
       const parsedInput = JSON.parse(dataLine);
@@ -312,7 +313,7 @@ test('prismGuardHooks enforces ownership and strips tools for all Pre-HG1 modes'
   const setup = prismGuardHooks.agentSetupHooks.prismGuard.setup;
   for (const [mode, role] of [
     ['pre_hg1_plan', 'prism-architect'],
-    ['pre_hg1_challenge', 'prism-architect'],
+    ['pre_hg1_challenge', 'prism-challenger'],
     ['pre_hg1_critic', 'prism-reviewer'],
   ]) {
     const cfg = { skills: [], extensions: [], contextFiles: ['x'], systemPromptAppend: '' };
@@ -334,6 +335,14 @@ test('prismGuardHooks enforces ownership and strips tools for all Pre-HG1 modes'
       { projectTrusted: true, defaults: { modelAliases: { [wrongRole]: 'm:high' } }, options: { role: wrongRole, prismMode: mode } },
     ), /Wrong role/);
   }
+  // K-58: prism-challenger falls back to prism-architect alias when omitted
+  const fbCfg = { skills: [], extensions: [], contextFiles: [], systemPromptAppend: '' };
+  prep(fbCfg, {
+    projectTrusted: true,
+    defaults: { modelAliases: { 'prism-architect': 'openai-codex/gpt-6.3-astra:high' } },
+    options: { role: 'prism-challenger', prismMode: 'pre_hg1_challenge' },
+  });
+  assert.equal(fbCfg.model, 'openai-codex/gpt-6.3-astra:high');
 });
 
 test('prismPreHg1Ralplan rejects malformed intent_path, traversal, or lowered min_reserve_permille before shell or inference', () =>
@@ -781,6 +790,7 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
               concerns: chCount === 1 ? ['Clarify worst-case sweep'] : [],
             };
           }
+          if (options.prismMode === 'pre_hg1_model_probe') return { ok: true };
           if (options.prismMode === 'pre_hg1_critic') {
             return {
               model: 'openai-codex/gpt-6.3-astra:high',
@@ -927,7 +937,7 @@ test('H-10, H-12a, PHY-005, PHY-006: interview stop uses real HEAD SHA, compares
         throw new Error('PRISM requires a trusted launch project');
       };
       await assert.rejects(
-        () => prismPreHg1Ralplan.run({ intent_path: intentFile }, errCtx),
+        () => prismPreHg1Ralplan.run({ intent_path: intentFile, probe_models: false }, errCtx),
         /PRISM requires a trusted launch project/,
       );
       const progErr = JSON.parse(readFileSync(join(chipsDir, slug, 'progress.json'), 'utf8'));

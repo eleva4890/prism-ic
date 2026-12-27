@@ -5,7 +5,7 @@ by content hash, and proves that a 1-byte change below `verify/` is rejected.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from hashlib import sha256
 import hmac
@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
+from time import monotonic
 from typing import Any, NamedTuple
 import yaml
 
@@ -655,6 +656,7 @@ def probe_work_oracle_controls(
     check_mode: str = 'full',
     cache_dir: Path | None = None,
     use_cache: bool = False,
+    progress_emitter: Any = None,
 ) -> dict[str, Any]:
     """Verify every Work oracle discriminates frozen positive (`good/`) vs negative (`bad/`) fixtures.
 
@@ -727,9 +729,55 @@ def probe_work_oracle_controls(
         rep_items = list(sig_to_rep.items())
         unique_runs = len(rep_items)
         meas_by_sig: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
+        # K-56: Track per-Work completion in real time while keeping final aggregation deterministic.
+        work_needed_sigs: dict[str, set[str]] = {}
+        for job, sig in zip(jobs, job_sigs):
+            work_needed_sigs.setdefault(job.wid, set()).add(sig)
+        live_states: dict[str, str] = {}
+        for wid in work_ids:
+            if wid in run.failures:
+                live_states[wid] = 'ControlsFail'
+            elif wid in run.cache_hits:
+                live_states[wid] = 'ControlsPass'
+            elif wid in work_needed_sigs:
+                live_states[wid] = 'Running'
+            else:
+                live_states[wid] = 'Unverified'
+        done_works: set[str] = {w for w, s in live_states.items() if s in ('ControlsPass', 'ControlsFail')}
+        start_mono = monotonic()
+        if progress_emitter is not None:
+            progress_emitter.update_pre_hg1_stage(
+                stage_action='Work Oracle Controls',
+                outcome='RUNNING',
+                summary=f'Work controls {len(done_works)}/{len(work_ids)} completed (0s)',
+                skeleton_status='Running',
+                work_states=dict(live_states),
+            )
         with ThreadPoolExecutor(max_workers=max(1, min(8, int(max_workers)))) as pool:
-            for (sig, _rep), res_pair in zip(rep_items, pool.map(lambda it: _exec_raw(it[1]), rep_items)):
-                meas_by_sig[sig] = res_pair
+            fut_to_sig = {pool.submit(_exec_raw, rep): sig for sig, rep in rep_items}
+            for fut in as_completed(fut_to_sig):
+                sig = fut_to_sig[fut]
+                meas_by_sig[sig] = fut.result()
+                if progress_emitter is not None:
+                    newly_done: list[str] = []
+                    for wid, needed in work_needed_sigs.items():
+                        if wid not in done_works and needed.issubset(meas_by_sig.keys()):
+                            done_works.add(wid)
+                            has_err = any(meas_by_sig[s][1] is not None for s in needed)
+                            live_states[wid] = 'ControlsFail' if has_err else 'ControlsPass'
+                            newly_done.append(wid)
+                    if newly_done:
+                        elapsed = int(monotonic() - start_mono)
+                        progress_emitter.update_pre_hg1_stage(
+                            stage_action='Work Oracle Controls',
+                            outcome='RUNNING',
+                            summary=(
+                                f'Work controls {len(done_works)}/{len(work_ids)} completed '
+                                f'({", ".join(sorted(newly_done))}, {elapsed}s)'
+                            ),
+                            skeleton_status='Running',
+                            work_states=dict(live_states),
+                        )
 
         failed: dict[tuple[str, str, str], set[str]] = {}
         for job, sig in zip(jobs, job_sigs):

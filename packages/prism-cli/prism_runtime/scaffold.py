@@ -4,7 +4,7 @@ from tempfile import NamedTemporaryFile
 
 from adapters import mock
 from prism_core.analysis import model_alias
-from prism_core.assurance import independent_reviewer
+from prism_core.assurance import OPTIONAL_MODEL_ROLES, REQUIRED_MODEL_ROLES, independent_reviewer
 from prism_core.canonical import canonical, commit_sha, fields
 from prism_core.dag import G1
 
@@ -38,10 +38,17 @@ def _declaration(config, expected_ci=None):
     pin = commit_sha(config['ci_sha'])
     if expected_ci is not None and pin != commit_sha(expected_ci):
         raise ValueError('CI pin differs from external expectation')
-    fields(config['models'], MODELS, 'model aliases')
-    for model in config['models'].values():
+    models = config['models']
+    if not isinstance(models, dict):
+        raise ValueError('model aliases must be an object')
+    allowed_roles = set(REQUIRED_MODEL_ROLES) | set(OPTIONAL_MODEL_ROLES)
+    missing_roles = sorted(set(REQUIRED_MODEL_ROLES) - set(models))
+    extra_roles = sorted(set(models) - allowed_roles)
+    if missing_roles or extra_roles:
+        raise ValueError(f'model aliases mismatch: missing={missing_roles}, extra={extra_roles}')
+    for model in models.values():
         if not model_alias(model):
-            raise ValueError('expected provider/model:thinking for all three roles')
+            raise ValueError('expected provider/model:thinking for all configured roles')
     return config
 
 

@@ -72,13 +72,16 @@ const fix = (from, to, completed = true) => ({
 });
 
 /** Host mock: `replies[mode]` and `evidence` are sequences whose last entry repeats. */
-function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS } = {}) {
+function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS, models } = {}) {
   const log = { shell: [], agent: [], head: HEAD, commits: 0 };
   const next = (list, used) => list[Math.min(used, list.length - 1)];
   const used = {};
   const ok = (doc, exitCode = 0) => ({ exitCode, stdout: typeof doc === 'string' ? doc : JSON.stringify(doc), stderr: '' });
   const files = {
-    'prism.json': JSON.stringify({ mode: 'chip', models: { 'prism-architect': ARCHITECT, 'prism-reviewer': REVIEWER } }),
+    'prism.json': JSON.stringify({
+      mode: 'chip',
+      models: models ?? { 'prism-architect': ARCHITECT, 'prism-reviewer': REVIEWER },
+    }),
     'governance/plan.json': JSON.stringify({ epoch: 1 }),
     'governance/contract.json': JSON.stringify({ chip_name: 'Split Chip', epoch: 1 }),
     'governance/dag.yaml': 'epoch: 1\n',
@@ -131,6 +134,7 @@ function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS } = 
       const sent = JSON.parse(prompt.split('\n').at(-1));
       log.agent.push({ mode, role: options.role, prompt, data: sent.facts ?? sent });
       const list = {
+        pre_hg1_model_probe: [{ ok: true }],
         pre_hg1_plan: [{ options: [{ option_id: 'A', status: 'SELECTED' }], pre_mortem: [], adr: { decision: 'A', why_chosen: 'w' } }],
         pre_hg1_challenge: [PASS], pre_hg1_critic: [APPROVE], ...replies,
       }[mode];
@@ -140,7 +144,7 @@ function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS } = 
       return ['pre_hg1_challenge', 'pre_hg1_critic'].includes(mode) ? { model: 'echoed/by-llm', snapshot_sha256: SNAP, ...reply } : reply;
     },
   };
-  const run = args => prismPreHg1Ralplan.run({ skip_interview: true, cache_dir: join(root, 'cache'), ...args }, ctx);
+  const run = args => prismPreHg1Ralplan.run({ skip_interview: true, cache_dir: join(root, 'cache'), probe_models: false, ...args }, ctx);
   return { log, run, ctx, modes: () => log.agent.map(call => call.mode) };
 }
 
@@ -163,7 +167,7 @@ test('the facade keeps the registered workflow contract', () => {
   const { description, input, output } = prismPreHg1Ralplan;
   assert.equal(
     createHash('sha256').update(JSON.stringify({ description, input, output })).digest('hex'),
-    '3b16ba434a514a85a3c25cce891fc82981cb63121bcaae7d8a4b6c948029d1a8',
+    '5d59f2c94c4c4b8138b8d598e4a2cc52a4f3586497ffb5ba50884c4a65609205',
     'description, input and output must match the workflow contract',
   );
 });
@@ -614,4 +618,68 @@ test('RA4-01 / F3-03: checkpoint HMAC key rejects mode 0700, sticky 01600, short
     else process.env.PRISM_CHECKPOINT_KEY = prevKey;
     rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+test('K-58: distinct Challenger model via OpenRouter completes consensus and invalid models halt before evidence', async () => {
+  const bleModels = {
+    'prism-architect': 'openai-codex/gpt-6.3-astra:high',
+    'prism-builder': 'openai-codex/gpt-6.3-astra:high',
+    'prism-challenger': 'openrouter/deepseek/deepseek-v4.1-flash:high',
+    'prism-reviewer': 'openrouter/minimax/minimax-m4:high',
+  };
+  const okRun = host({ models: bleModels });
+  const { report } = await okRun.run({ probe_models: true });
+  assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
+  // Probe ran for all 3 distinct roles before consensus
+  assert.deepEqual(okRun.modes(), [
+    'pre_hg1_model_probe', 'pre_hg1_model_probe', 'pre_hg1_model_probe',
+    'pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic',
+  ]);
+  const chalCall = okRun.log.agent.find(a => a.mode === 'pre_hg1_challenge');
+  assert.equal(chalCall?.role, 'prism-challenger');
+  assert.equal(progress().role_models.same_planner_challenger_model, false);
+
+  // Same-vendor OpenRouter reviewer MUST halt before ralplan-evidence with 0 agent calls
+  forgetBaseline();
+  const sameVendor = host({
+    models: { ...bleModels, 'prism-reviewer': 'openrouter/openai/gpt-6.3-astra:high' },
+  });
+  const badRes = await sameVendor.run({ probe_models: true });
+  assert.equal(badRes.report.status, 'MODEL_POLICY_INVALID');
+  assert.equal(evidenceCalls(sameVendor.log).length, 0);
+  assert.equal(sameVendor.modes().length, 0);
+
+  // Floating -latest alias MUST halt before ralplan-evidence
+  forgetBaseline();
+  const floating = host({
+    models: { ...bleModels, 'prism-challenger': 'openrouter/deepseek/deepseek-v4.1-latest:high' },
+  });
+  const floatRes = await floating.run({ probe_models: true });
+  assert.equal(floatRes.report.status, 'MODEL_POLICY_INVALID');
+  assert.equal(evidenceCalls(floating.log).length, 0);
+  assert.equal(floating.modes().length, 0);
+});
+
+test('K-57: 429 monthly allowance error halts on pre-evidence model probe with 0 evidence calls and 0 retries', async () => {
+  const bleModels = {
+    'prism-architect': 'openai-codex/gpt-6.3-astra:high',
+    'prism-builder': 'openai-codex/gpt-6.3-astra:high',
+    'prism-challenger': 'openrouter/deepseek/deepseek-v4.1-flash:high',
+    'prism-reviewer': 'openrouter/minimax/minimax-m4:high',
+  };
+  const h = host({
+    models: bleModels,
+    replies: {
+      pre_hg1_model_probe: [
+        { ok: true },
+        new Error('HTTP 429: You have exceeded your monthly allowance'),
+      ],
+    },
+  });
+  const { report } = await h.run({ probe_models: true });
+  assert.equal(report.status, 'MODEL_QUOTA_EXCEEDED');
+  assert.equal(report.failed_role, 'prism-challenger');
+  assert.equal(report.failed_model, bleModels['prism-challenger']);
+  assert.equal(evidenceCalls(h.log).length, 0, 'must halt before heavy mechanical evidence');
+  assert.equal(h.modes().length, 2, 'must not retry 429 monthly allowance error');
 });

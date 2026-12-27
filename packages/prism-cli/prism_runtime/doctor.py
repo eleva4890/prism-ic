@@ -537,7 +537,8 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
           'missing workflow registrations: ' + ', '.join(missing_functions), prerequisite=True)
     models = config['models']
     missing = [role for role, value in models.items() if value.rsplit(':', 1)[0] not in available]
-    check('models', not missing, 'three aliases resolved', 'unavailable: ' + ', '.join(missing), prerequisite=True)
+    ok_detail = 'three aliases resolved' if len(models) == 3 else f'{len(models)} aliases resolved'
+    check('models', not missing, ok_detail, 'unavailable: ' + ', '.join(missing), prerequisite=True)
     if models == MODELS and config['mode'] == 'mock':
         checks.append({'name': 'vendors', 'status': 'WARN', 'detail': 'Sol -> Astra: mock development exception only'})
     else:

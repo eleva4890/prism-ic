@@ -24,7 +24,7 @@ export type StructuredAttemptRecord = {
 };
 
 export type StructuredSubagentSpec = {
-  readonly role: 'prism-architect' | 'prism-builder' | 'prism-reviewer';
+  readonly role: 'prism-architect' | 'prism-builder' | 'prism-challenger' | 'prism-reviewer';
   readonly label: string;
   readonly mode?: string;
   readonly schemaName: string;
@@ -55,7 +55,28 @@ export type StructuredSubagentResult = {
   readonly lastErrors?: readonly string[];
 };
 
-const VALID_ROLES = new Set(['prism-architect', 'prism-builder', 'prism-reviewer']);
+export class ModelQuotaError extends Error {
+  readonly role: string;
+  readonly reason: string;
+  readonly retryable = false;
+  constructor(role: string, reason: string) {
+    super(`Model quota/auth error (${role}): ${reason}`);
+    this.name = 'ModelQuotaError';
+    this.role = role;
+    this.reason = reason;
+  }
+}
+
+const NON_RETRYABLE_MODEL_ERR =
+  /\b429\b|monthly\s+allowance|insufficient_quota|quota\s+exceeded|billing|\b401\b|\b403\b|unauthorized|forbidden|authentication\s+failed|invalid\s+api\s+key/i;
+
+export function isNonRetryableModelError(err: unknown): boolean {
+  if (err instanceof ModelQuotaError) return true;
+  if (!(err instanceof Error)) return false;
+  return NON_RETRYABLE_MODEL_ERR.test(err.message);
+}
+
+const VALID_ROLES = new Set(['prism-architect', 'prism-builder', 'prism-challenger', 'prism-reviewer']);
 const VALID_SCHEMA_NAME = /^[a-z][a-z0-9_]{1,63}$/;
 
 const sha256Hex = (text: string): string => createHash('sha256').update(text).digest('hex');
@@ -333,12 +354,17 @@ export async function runStructuredSubagent(
       // Single-turn structured inference (limit: 1) uses the disposable Worker's single-turn protocol
       // without changing worker.mjs or invalidating pinned Rootless Docker PRISM_WORKER_IMAGE labels;
       // ctx.agent still receives options.role === spec.role so prismGuardHooks enforces model alias and prismMode.
-      const workerRole = spec.role === 'prism-builder' ? 'prism-architect' : spec.role;
+      const workerRole = (spec.role === 'prism-builder' || spec.role === 'prism-challenger') ? 'prism-architect' : spec.role;
       const workerTimeoutMs = Math.min(3_720_000, Math.max(1, remainingMs) + 60_000);
       rawReply = spec.invoke
         ? await spec.invoke(`${instruction}\n${JSON.stringify(attemptData)}`, options, attemptData)
         : await work(ctx, { role: workerRole, instruction, data: attemptData, limit: 1 }, prompt => ctx.agent(prompt, options), undefined, { timeoutMs: workerTimeoutMs });
     } catch (err) {
+      if (isNonRetryableModelError(err)) {
+        throw err instanceof ModelQuotaError
+          ? err
+          : new ModelQuotaError(spec.role, err instanceof Error ? err.message : String(err));
+      }
       if (!ctx.run.signal.aborted && (isTimeoutErr(err) || nowFn() >= deadlineMs)) {
         if (spec.allowTimeoutHandoff) {
           return {

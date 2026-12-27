@@ -24,8 +24,15 @@ def review_request(facts, engine, ci):
     return data
 
 
+REQUIRED_MODEL_ROLES = ('prism-architect', 'prism-builder', 'prism-reviewer')
+OPTIONAL_MODEL_ROLES = ('prism-challenger',)
+
+
 def independent_reviewer(models):
-    fields(models, ('prism-architect', 'prism-builder', 'prism-reviewer'), 'review roles')
+    if not isinstance(models, dict):
+        raise ValueError('expected review roles mapping')
+    allowed = set(REQUIRED_MODEL_ROLES) | (set(OPTIONAL_MODEL_ROLES) & set(models.keys()))
+    fields(models, allowed, 'review roles')
     vendors = {role: vendor(model) for role, model in models.items()}
     if not all(vendors.values()) or vendors['prism-reviewer'] in (vendors['prism-architect'], vendors['prism-builder']):
         raise ValueError('expected a known independent reviewer vendor')

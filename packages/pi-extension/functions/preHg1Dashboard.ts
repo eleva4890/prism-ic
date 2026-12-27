@@ -76,37 +76,77 @@ export function extractBlockedReasons(raw: unknown): BlockedReason[] {
   return out;
 }
 
+const OPENROUTER_VENDORS: Record<string, string> = {
+  openai: 'openai',
+  anthropic: 'anthropic',
+  google: 'google',
+  deepseek: 'deepseek',
+  minimax: 'minimax',
+  qwen: 'qwen',
+  'x-ai': 'xai',
+  'meta-llama': 'meta',
+  mistralai: 'mistral',
+};
+
+const FLOATING_MODEL_RE = /(?:^~|[-_:@/]latest$|(?:^|[-_:@/])(?:auto|default)$|:free$|:beta$)/i;
+
 export function parseVendorFromModel(modelStr: string): string {
   const raw = modelStr.trim();
   if (!raw) return 'unassigned';
-  const provider = raw.includes('/') ? raw.split('/')[0] : raw;
-  const low = provider.toLowerCase();
-  if (low.includes('google') || low.includes('gemini')) return 'google';
-  if (low.includes('openai') || low.includes('codex') || low.includes('gpt')) return 'openai';
-  if (low.includes('anthropic') || low.includes('claude')) return 'anthropic';
-  return provider.slice(0, 24);
+  const base = raw.split(':')[0] || '';
+  const parts = base.split('/');
+  if (parts.length < 2 || parts.some(p => !p)) return 'unknown';
+  const provider = parts[0].toLowerCase();
+  const modelLeaf = parts[parts.length - 1];
+  if (FLOATING_MODEL_RE.test(modelLeaf) || modelLeaf.includes('~')) return 'unknown';
+  if (provider === 'openrouter') {
+    if (parts.length !== 3) return 'unknown';
+    return OPENROUTER_VENDORS[parts[1].toLowerCase()] ?? 'unknown';
+  }
+  if (provider.includes('google') || provider.includes('gemini')) return 'google';
+  if (provider.includes('openai') || provider.includes('codex')) return 'openai';
+  if (provider.includes('anthropic') || provider.includes('claude')) return 'anthropic';
+  if (provider.includes('deepseek')) return 'deepseek';
+  if (provider.includes('minimax')) return 'minimax';
+  return 'unknown';
 }
 
 export function buildRoleModels(chipContext: Record<string, JsonValue>): {
   architectModel: string;
   architectModelAlias: string;
   architectVendor: string;
+  challengerModel: string;
+  challengerModelAlias: string;
+  challengerVendor: string;
   reviewerModel: string;
   reviewerModelAlias: string;
   reviewerVendor: string;
+  builderModel: string;
+  builderVendor: string;
+  mode: string;
   roleModelsDoc: Record<string, JsonValue>;
 } {
   const gov = record(chipContext.governance) ? chipContext.governance : null;
   const prismCfg = gov && record(gov['prism.json']) ? gov['prism.json'] : null;
+  const mode = prismCfg && typeof prismCfg.mode === 'string' ? prismCfg.mode : '';
   const models = prismCfg && record(prismCfg.models) ? prismCfg.models : null;
   const archRaw = models && typeof models['prism-architect'] === 'string' ? models['prism-architect'] : '';
+  const chalRaw = (models && typeof models['prism-challenger'] === 'string' && models['prism-challenger'].trim())
+    ? models['prism-challenger']
+    : archRaw;
   const revRaw = models && typeof models['prism-reviewer'] === 'string' ? models['prism-reviewer'] : '';
+  const bldRaw = models && typeof models['prism-builder'] === 'string' ? models['prism-builder'] : '';
   const archModel = archRaw.split(':')[0] || '';
+  const chalModel = chalRaw.split(':')[0] || '';
   const revModel = revRaw.split(':')[0] || '';
-  const archVendor = parseVendorFromModel(archModel);
-  const revVendor = parseVendorFromModel(revModel);
+  const bldModel = bldRaw.split(':')[0] || '';
+  const archVendor = parseVendorFromModel(archRaw);
+  const chalVendor = parseVendorFromModel(chalRaw);
+  const revVendor = parseVendorFromModel(revRaw);
+  const bldVendor = parseVendorFromModel(bldRaw);
   const warnings: string[] = [];
-  if (!archModel) warnings.push('計画役・反論役（prism-architect）のモデルが未割当です');
+  if (!archModel) warnings.push('計画役（prism-architect）のモデルが未割当です');
+  if (!chalModel) warnings.push('反論役（prism-challenger / prism-architect）のモデルが未割当です');
   if (!revModel) warnings.push('監査役（prism-reviewer）のモデルが未割当です');
   if (archModel && revModel && archVendor === revVendor) {
     warnings.push(`計画役（${archVendor}）と監査役（${revVendor}）が同一ベンダーです`);
@@ -123,10 +163,10 @@ export function buildRoleModels(chipContext: Record<string, JsonValue>): {
     {
       id: 'challenger',
       label: '反論役',
-      model: archModel,
-      vendor: archVendor,
-      configured: Boolean(archModel),
-      ...(!archModel ? { warning: 'モデル未割当' } : {}),
+      model: chalModel,
+      vendor: chalVendor,
+      configured: Boolean(chalModel),
+      ...(!chalModel ? { warning: 'モデル未割当' } : {}),
     },
     {
       id: 'critic',
@@ -141,15 +181,64 @@ export function buildRoleModels(chipContext: Record<string, JsonValue>): {
     architectModel: archModel,
     architectModelAlias: archRaw,
     architectVendor: archVendor,
+    challengerModel: chalModel,
+    challengerModelAlias: chalRaw,
+    challengerVendor: chalVendor,
     reviewerModel: revModel,
     reviewerModelAlias: revRaw,
     reviewerVendor: revVendor,
+    builderModel: bldModel,
+    builderVendor: bldVendor,
+    mode,
     roleModelsDoc: {
       roles,
-      same_planner_challenger_model: Boolean(archModel),
+      same_planner_challenger_model: Boolean(archModel) && archModel === chalModel,
       warnings,
     },
   };
+}
+
+export function validateRoleModelsPolicy(chipContext: Record<string, JsonValue>): BlockedReason[] {
+  const gov = record(chipContext.governance) ? chipContext.governance : null;
+  const prismCfg = gov && record(gov['prism.json']) ? gov['prism.json'] : null;
+  if (!prismCfg || !record(prismCfg.models)) return [];
+  const info = buildRoleModels(chipContext);
+  if (info.mode === 'mock') return [];
+  const reasons: BlockedReason[] = [];
+  const checkRole = (role: string, alias: string, vendor: string) => {
+    if (!alias) return;
+    if (vendor === 'unknown' || vendor === 'unassigned') {
+      reasons.push({
+        code: 'MODEL_POLICY_INVALID',
+        target: `${role} (${alias})`,
+        node: 'models',
+        actual: `未登録ベンダーまたは変動モデル名 (${vendor})`,
+        threshold: '登録済みベンダーかつ固定モデル名（-latest / ~ 等不可）',
+        next_action: 'prism.json の models に登録済みベンダーの固定モデルを指定してください',
+        owner: 'human',
+      });
+    }
+  };
+  checkRole('prism-architect', info.architectModelAlias, info.architectVendor);
+  checkRole('prism-challenger', info.challengerModelAlias, info.challengerVendor);
+  checkRole('prism-reviewer', info.reviewerModelAlias, info.reviewerVendor);
+  if (info.builderModel) checkRole('prism-builder', info.builderModel, info.builderVendor);
+  if (
+    info.reviewerVendor !== 'unknown' &&
+    info.reviewerVendor !== 'unassigned' &&
+    (info.reviewerVendor === info.architectVendor || (info.builderModel && info.reviewerVendor === info.builderVendor))
+  ) {
+    reasons.push({
+      code: 'MODEL_POLICY_INVALID',
+      target: `prism-reviewer (${info.reviewerModelAlias})`,
+      node: 'models',
+      actual: `監査役（${info.reviewerVendor}）と設計側が同一ベンダーです`,
+      threshold: '監査役は計画役・設計役と別ベンダー',
+      next_action: 'prism-reviewer に設計側とは異なるベンダーのモデルを割り当ててください',
+      owner: 'human',
+    });
+  }
+  return reasons;
 }
 
 export function parseBudgetChartsFromYaml(yamlText: string): JsonValue[] {
