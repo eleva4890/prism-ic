@@ -51,7 +51,7 @@ npm ci --prefix "$ENGINE/packages/pi-extension" --omit=dev --ignore-scripts --le
 上の npm ci はキャッシュ準備用。診断・起動はその node_modules を実行せず、検証済み lock から一時領域へオフライン再構築する。チップ内で npm・uv を使わず `.env` も作らない。
 
 ## 3 モードとモデルを選ぶ
-`pi --offline --list-models` で候補を確認し、Architect / Builder / Reviewer（`provider/model:thinking`）とアダプタをまとめて提案。
+汎用 `chip` は[導入ガイド](docs/agent-onboarding.ja.md)に従い、`prism.json` と `prism-chip-gate.yml` の固定先を確認する。以下の §3〜6 は同梱の `mock` と `undine` が対象。 `pi --offline --list-models` で候補を確認し、Architect / Builder / Reviewer（`provider/model:thinking`）とアダプタをまとめて提案。
 Reviewer は [識別可能な異種ベンダー](packages/prism-cli/README.ja.md#設定と失効の読み方) を優先。中継元不明は停止。同一ベンダーは以下の既定構成だけが Mock 開発例外。
 Architect / Builder は `openai-codex/gpt-6.2-sol:medium`、Reviewer は `openai-codex/gpt-6.3-astra:high`。
 Undine の固定値は Architect `openrouter/google/gemini-4-carbon:high`、Builder `openrouter/google/gemini-4-neon:medium`、Reviewer は上記 Astra。未認証・モデル不足なら停止する。
