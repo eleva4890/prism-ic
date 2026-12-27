@@ -75,7 +75,7 @@ const fix = (from, to, completed = true) => ({
 });
 
 /** Host mock: `replies[mode]` and `evidence` are sequences whose last entry repeats. */
-function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS, models } = {}) {
+function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS, models, epoch = 1 } = {}) {
   const log = { shell: [], agent: [], head: HEAD, commits: 0 };
   const next = (list, used) => list[Math.min(used, list.length - 1)];
   const used = {};
@@ -116,7 +116,7 @@ function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS, mod
         return ok('');
       }
       if (cmd.startsWith('git ')) return ok('');
-      if (cmd.includes('interview-check')) return ok({ project: 'Split Chip', epoch: 1, ready_for_ralplan: true, intent_sha256: 'd'.repeat(64) });
+      if (cmd.includes('interview-check')) return ok({ project: 'Split Chip', epoch, ready_for_ralplan: true, intent_sha256: 'd'.repeat(64) });
       if (cmd.includes('compile-graph')) return ok({ schema: 'prism.compiled-graph/v1', work_order: ['W_a'], parallel_waves: [['W_a']] });
       if (cmd.includes('schema --name')) {
         const schema = schemas[opts.env.PRISM_SCHEMA_NAME];
@@ -247,10 +247,20 @@ test('a challenger revision skips the critic and reaches the next planner', asyn
 });
 
 test('approval without verified macro guards is a rejection', async () => {
-  const { log, run } = host({ replies: { pre_hg1_critic: [{ ...APPROVE, macro_guards_verified: false }] } });
-  const { report } = await run({ max_iterations: 1 });
-  assert.deepEqual([report.status, report.freeze_allowed], ['CRITIC_REJECTED', false]);
-  assert.ok(!log.shell.some(call => call.cmd.includes('ralplan-check')));
+  // K-61: Epoch 1 has no prior-epoch macro guards, so APPROVE + p0_loopholes=[] proceeds to ralplan-check.
+  const ep1 = host({ epoch: 1, replies: { pre_hg1_critic: [{ ...APPROVE, macro_guards_verified: false }] } });
+  const r1 = (await ep1.run({ max_iterations: 1 })).report;
+  assert.deepEqual([r1.status, r1.freeze_allowed], ['READY_FOR_HG1_DOSSIER', true]);
+  assert.ok(ep1.log.shell.some(call => call.cmd.includes('ralplan-check')));
+
+  // K-61: Epoch 2+ still requires macro_guards_verified=true and never labels APPROVE as REJECT.
+  forgetBaseline();
+  const ep2 = host({ epoch: 2, replies: { pre_hg1_critic: [{ ...APPROVE, macro_guards_verified: false }] } });
+  const r2 = (await ep2.run({ max_iterations: 1 })).report;
+  assert.deepEqual([r2.status, r2.freeze_allowed], ['CRITIC_REJECTED', false]);
+  assert.ok(!ep2.log.shell.some(call => call.cmd.includes('ralplan-check')));
+  assert.ok(!progress().trajectory.some(row => row.outcome === 'REJECT'));
+  assert.ok(progress().trajectory.some(row => row.outcome === 'MACRO_GUARD_PENDING'));
 });
 
 test('a scoped repair commits once, then everything is re-measured without cache before the critic', async () => {
@@ -768,4 +778,51 @@ test('R1 fixes (RA-01/RA-02/RB-02/RB-05/RB-06): vendor parity, :free rejection, 
   assert.equal(midRes.report.failed_role, 'prism-reviewer');
   assert.ok(midRes.archive['RalplanEvidence.json'], 'mid-run quota error must preserve evidence archive');
   assert.ok(midRes.archive['PreHg1Blueprint.json'], 'mid-run quota error must preserve blueprint archive');
+});
+
+test('K-62: iter 2 Critic receives prior_critic_review and unchanged verify/ reuses oracle_audit_review', async () => {
+  const oSha = 'f'.repeat(64);
+  const auditReply = {
+    model: 'echoed/by-llm',
+    snapshot_sha256: SNAP,
+    verify_tree_sha256: oSha,
+    verdict: 'PASS',
+    findings: [],
+    adversarial_checks_summary: 'checked fixtures',
+    rationale: 'all oracle checks verified',
+  };
+  const h = host({
+    evidence: [{ walking_skeleton_evidence: { oracle_tree_sha256: oSha } }],
+    replies: {
+      pre_hg1_oracle_audit: [auditReply],
+      pre_hg1_critic: [
+        {
+          verdict: 'REJECT',
+          requires_repo_edit: false,
+          p0_loopholes: [{ id: 'P0-1', scope: 'W_a', summary: 'Check X' }],
+          p1_findings: [],
+          macro_guards_verified: true,
+          rationale: 'Check X missing on iter 1',
+        },
+        { ...APPROVE, rationale: 'P0-1 closed in iter 2 blueprint' },
+      ],
+    },
+  });
+  const origShell = h.ctx.shell;
+  h.ctx.shell = async (cmd, opts) => {
+    if (cmd.includes('git ls-tree')) return { exitCode: 0, stdout: 'verify/run_work.py\n', stderr: '' };
+    if (cmd.includes('git show') && opts?.env?.PRISM_HEAD_FILE === 'verify/run_work.py') {
+      return { exitCode: 0, stdout: 'LIMIT_MIN = 10\n', stderr: '' };
+    }
+    return origShell(cmd, opts);
+  };
+  const { report } = await h.run({ audit_oracles: true, max_iterations: 2 });
+  assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
+  const criticCalls = h.log.agent.filter(a => a.mode === 'pre_hg1_critic');
+  assert.equal(criticCalls.length, 2);
+  assert.match(criticCalls[0].prompt, /macro_guards_verified/);
+  assert.match(criticCalls[1].prompt, /prior_critic_review/);
+  assert.equal(criticCalls[1].data.prior_critic_review.verdict, 'REJECT');
+  assert.equal(criticCalls[1].data.prior_critic_review.p0_loopholes[0].id, 'P0-1');
+  assert.equal(h.modes().filter(m => m === 'pre_hg1_oracle_audit').length, 1, 'unchanged verify/ must reuse oracle_audit_review');
 });
