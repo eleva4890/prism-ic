@@ -210,6 +210,21 @@ class Phase2B1CheckStagesTests(unittest.TestCase):
 
 
 class Phase2B2PreHg1DiffTests(unittest.TestCase):
+    def test_full_output_matches_counts_and_keeps_long_values(self):
+        for n in (0, 1, 64, 65, 86):
+            def limits(value):
+                return {'verify/run_work.py': '\n'.join(f'LIM_{i}_MAX = {value}' for i in range(n)).encode()}
+            small = compute_pre_hg1_condition_diff(limits(10), limits(20))
+            full = compute_pre_hg1_condition_diff(limits(10), limits(20), full=True)
+            self.assertEqual((len(small['relaxations']), len(full['relaxations'])), (min(n, 64), n))
+            self.assertEqual(sum(full['truncated_counts'].values()), 0)
+        prefix = b'print("' + b'x' * 320
+        diff = compute_pre_hg1_condition_diff(
+            {'verify/run.py': prefix + b'a")'}, {'verify/run.py': prefix + b'b")'}, full=True)
+        change = diff['relaxations'][0]
+        self.assertGreater(len(change['before']), 320)
+        self.assertNotEqual(change['before'], change['after'])
+
     def test_k02_predicate_assigned_true_is_relaxation(self) -> None:
         base = {'verify/run_work.py': b'check_ok = False\n'}
         head = {'verify/run_work.py': b'check_ok = True\n'}

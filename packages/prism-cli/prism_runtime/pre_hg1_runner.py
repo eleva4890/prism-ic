@@ -58,7 +58,7 @@ from .pre_hg1_controls import (
     probe_work_oracle_controls,
     probe_write_scope_tamper_lock,
 )
-from .pre_hg1_ledger import read_pre_hg1_cpu_ledger, write_pre_hg1_cpu_ledger
+from .pre_hg1_ledger import exclusive_cpu_ledger, read_pre_hg1_cpu_ledger, write_pre_hg1_cpu_ledger
 from .progress import ProgressEmitter, resolve_default_progress_path
 from .scaffold import check_model_policy
 from .toolchain_runner import check_toolchain, has_toolchain_declaration, resolve_oracle_toolchain_env
@@ -180,12 +180,21 @@ class _EvidencePass:
     output_path: Path | None
     min_reserve_permille: int | None
     interview: dict[str, Any] = field(default_factory=dict)
+    meter: _PassMeter | None = None
 
     def emit(self, **stage: Any) -> None:
         if self.emitter is not None:
             self.emitter.update_pre_hg1_stage(**stage)
 
     def publish(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.meter is not None and self.meter.active:
+            spent = self.meter.charge()
+            policy = parse_json(self.files[PLAN_PATH]).get('compute_budget') if PLAN_PATH in self.files else None
+            if policy:
+                usage = evaluate_pre_hg1_budget(policy, spent_pre_hg1_cpu_ms=spent)
+                payload['pre_hg1_budget'] = usage
+                if usage['budget_reached']:
+                    payload.setdefault('blocked_reasons', []).append(_cap_reason(usage))
         canonical(payload)
         if self.output_path is not None:
             require_external(self.root, self.output_path)
@@ -512,6 +521,33 @@ def _check_model_policy(ctx: _EvidencePass) -> dict[str, Any] | None:
     return None
 
 
+def _cap_reason(usage: dict[str, Any]) -> dict[str, str]:
+    return {
+        'code': 'PRE_HG1_BUDGET_REACHED', 'target': 'compute_budget.pre_hg1_max_cpu_minutes',
+        'node': 'budget', 'actual': f'{usage["spent_cpu_minutes"]} min',
+        'threshold': f'< {usage["pre_hg1_max_cpu_minutes"]} min',
+        'next_action': 'Pre-HG1 CPU 予算上限に到達しました。人間が計画と上限を確認してください', 'owner': 'human',
+    }
+
+
+@dataclass
+class _PassMeter:
+    ledger: Path | None
+    started: float = field(default_factory=monotonic)
+    cpu: int = field(default_factory=_process_cpu_ms)
+    prior: int = 0
+    active: bool = False
+    total: int = 0
+
+    def charge(self) -> int:
+        if self.active and self.ledger is not None:
+            wall = int((monotonic() - self.started) * 1000)
+            self.total = self.prior + max(1, wall, _process_cpu_ms() - self.cpu)
+            write_pre_hg1_cpu_ledger(self.ledger, self.total)
+            self.active = False
+        return self.total
+
+
 def run_ralplan_evidence_pass(
     root: Path | str,
     revision: str | None = None,
@@ -528,11 +564,41 @@ def run_ralplan_evidence_pass(
     use_cache: bool = False,
     pre_hg1_budget_ledger: Path | None = None,
 ) -> dict[str, Any]:
+    """Count unsuccessful probes as well as successful evidence passes."""
+    if pre_hg1_budget_ledger is not None:
+        require_external(Path(root), pre_hg1_budget_ledger)
+    with exclusive_cpu_ledger(pre_hg1_budget_ledger):
+        meter = _PassMeter(pre_hg1_budget_ledger)
+        try:
+            return _run_evidence(
+                root, revision, feasibility_cmd=feasibility_cmd, l1_cmd=l1_cmd, min_reserve_permille=min_reserve_permille,
+                max_workers=max_workers, timeout=timeout, output_path=output_path, progress_out=progress_out,
+                check_mode=check_mode, cache_dir=cache_dir, use_cache=use_cache, meter=meter,
+            )
+        finally:
+            meter.charge()
+
+
+def _run_evidence(
+    root: Path | str,
+    revision: str | None = None,
+    *,
+    feasibility_cmd: str = 'verify/run_feasibility.py',
+    l1_cmd: str = 'verify/run_l1.py',
+    min_reserve_permille: int | None = None,
+    max_workers: int = 4,
+    timeout: int | None = None,
+    output_path: Path | None = None,
+    progress_out: Path | None = None,
+    check_mode: str = 'full',
+    cache_dir: Path | None = None,
+    use_cache: bool = False,
+    meter: _PassMeter,
+) -> dict[str, Any]:
     """Run deterministic Feasibility Study + Walking Skeleton + Write-Scope Tamper Probe for one ralplan iteration."""
     if check_mode not in ('full', 'fast'):
         raise ValueError('check_mode must be full or fast')
-    _pass_start_mono = monotonic()
-    _pass_start_cpu_ms = _process_cpu_ms()
+    pre_hg1_budget_ledger = meter.ledger
     root_path = Path(root)
     commit = _resolve_commit(root_path, revision)
     files = Revision.at(root_path, commit).read_head()
@@ -540,13 +606,45 @@ def run_ralplan_evidence_pass(
     emitter = _start_progress(root_path, commit, files, progress_out, feasibility_cmd)
     ctx = _EvidencePass(root_path, commit, files, snap_sha, oracle_sha, emitter, output_path, min_reserve_permille)
 
+    plan_for_cap = parse_json(files[PLAN_PATH]) if PLAN_PATH in files else {}
+    # K-50 / RA3-01: Pre-check HMAC-verified cumulative Pre-HG1 CPU budget BEFORE running Feasibility/L1/Work controls!
+    prior_pre_hg1_ms = 0
+    if pre_hg1_budget_ledger is not None:
+        prior_pre_hg1_ms = read_pre_hg1_cpu_ledger(pre_hg1_budget_ledger)
+        cb_pre = plan_for_cap.get('compute_budget') if isinstance(plan_for_cap.get('compute_budget'), dict) else {}
+        if cb_pre and prior_pre_hg1_ms > 0:
+            pre_check_bud = evaluate_pre_hg1_budget(cb_pre, spent_pre_hg1_cpu_ms=prior_pre_hg1_ms)
+            if pre_check_bud.get('budget_reached'):
+                dag = plan_for_cap.get('dag')
+                nodes_in_plan = dag.get('work_nodes') if isinstance(dag, dict) else None
+                planned_works = [w for w in nodes_in_plan if isinstance(w, str)] if isinstance(nodes_in_plan, list) else []
+                return ctx.halt(
+                    'Pre-HG1 CPU Budget Check',
+                    f'Pre-HG1 CPU cap already reached ({pre_check_bud["spent_cpu_minutes"]}/{pre_check_bud["pre_hg1_max_cpu_minutes"]} min)',
+                    [{
+                        'code': 'PRE_HG1_BUDGET_REACHED',
+                        'target': 'compute_budget.pre_hg1_max_cpu_minutes',
+                        'node': 'budget',
+                        'actual': f'{pre_check_bud["spent_cpu_minutes"]} min (unverified: {", ".join(planned_works)})'[:180],
+                        'threshold': f'< {pre_check_bud["pre_hg1_max_cpu_minutes"]} min',
+                        'next_action': 'Pre-HG1 CPU 予算上限に到達したため検査開始前に停止しました。計画を見直すか上限を確認してください',
+                        'owner': 'human',
+                    }],
+                    'pre_hg1_budget_reached',
+                    f'Pre-HG1 CPU cap already reached ({pre_check_bud["spent_cpu_minutes"]}/{pre_check_bud["pre_hg1_max_cpu_minutes"]} min); unverified works: {planned_works}',
+                    pre_hg1_budget=pre_check_bud,
+                    unverified_works=planned_works,
+                )
+    meter.prior = prior_pre_hg1_ms
+    meter.active = pre_hg1_budget_ledger is not None
+    ctx.meter = meter
+
     halted = _check_contract(ctx)
     if halted is not None:
         return halted
     halted = _check_model_policy(ctx)
     if halted is not None:
         return halted
-    plan_for_cap = parse_json(files[PLAN_PATH]) if PLAN_PATH in files else {}
     ws_count = sum(
         len(t.get('write_scope') or [])
         for t in (plan_for_cap.get('subagent_tasks') or {}).values()
@@ -573,33 +671,6 @@ def run_ralplan_evidence_pass(
     toolchain_provenance, halted = _check_toolchain(ctx)
     if halted is not None:
         return halted
-    # K-50 / RA3-01: Pre-check HMAC-verified cumulative Pre-HG1 CPU budget BEFORE running Feasibility/L1/Work controls!
-    prior_pre_hg1_ms = 0
-    if pre_hg1_budget_ledger is not None:
-        require_external(root_path, pre_hg1_budget_ledger)
-        prior_pre_hg1_ms = read_pre_hg1_cpu_ledger(pre_hg1_budget_ledger)
-        cb_pre = plan_for_cap.get('compute_budget') if isinstance(plan_for_cap.get('compute_budget'), dict) else {}
-        if cb_pre and prior_pre_hg1_ms > 0:
-            pre_check_bud = evaluate_pre_hg1_budget(cb_pre, spent_pre_hg1_cpu_ms=prior_pre_hg1_ms)
-            if pre_check_bud.get('budget_reached'):
-                planned_works = list((plan_for_cap.get('dag') or {}).get('work_nodes') or [])
-                return ctx.halt(
-                    'Pre-HG1 CPU Budget Check',
-                    f'Pre-HG1 CPU cap already reached ({pre_check_bud["spent_cpu_minutes"]}/{pre_check_bud["pre_hg1_max_cpu_minutes"]} min)',
-                    [{
-                        'code': 'PRE_HG1_BUDGET_REACHED',
-                        'target': 'compute_budget.pre_hg1_max_cpu_minutes',
-                        'node': 'budget',
-                        'actual': f'{pre_check_bud["spent_cpu_minutes"]} min (unverified: {", ".join(planned_works)})'[:180],
-                        'threshold': f'<= {pre_check_bud["pre_hg1_max_cpu_minutes"]} min',
-                        'next_action': 'Pre-HG1 CPU 予算上限に到達したため検査開始前に停止しました。計画を見直すか上限を確認してください',
-                        'owner': 'human',
-                    }],
-                    'pre_hg1_budget_reached',
-                    f'Pre-HG1 CPU cap already reached ({pre_check_bud["spent_cpu_minutes"]}/{pre_check_bud["pre_hg1_max_cpu_minutes"]} min); unverified works: {planned_works}',
-                    pre_hg1_budget=pre_check_bud,
-                    unverified_works=planned_works,
-                )
     feas = _run_feasibility(ctx, feasibility_cmd, timeout)
     ctx.interview = emitter.interview_context() if emitter is not None else {}
     feas_ev = {'snapshot_sha256': snap_sha, 'report_sha256': feas['report_sha256'], 'report': feas['report']}
@@ -776,12 +847,7 @@ def run_ralplan_evidence_pass(
     # into HMAC-authenticated external ledger when provided; omit when unconfigured so payload stays deterministic.
     pre_hg1_budget: dict[str, Any] | None = None
     if pre_hg1_budget_ledger is not None:
-        require_external(root_path, pre_hg1_budget_ledger)
-        wall_ms = max(1, int((monotonic() - _pass_start_mono) * 1000))
-        cpu_delta_ms = max(0, _process_cpu_ms() - _pass_start_cpu_ms)
-        measured_ms = max(cpu_delta_ms, wall_ms)
-        total_ms = prior_pre_hg1_ms + measured_ms
-        write_pre_hg1_cpu_ledger(pre_hg1_budget_ledger, total_ms)
+        total_ms = meter.charge()
         cb_policy = plan.get('compute_budget') if isinstance(plan.get('compute_budget'), dict) else {}
         if cb_policy:
             pre_hg1_budget = evaluate_pre_hg1_budget(cb_policy, spent_pre_hg1_cpu_ms=total_ms)
@@ -802,15 +868,7 @@ def run_ralplan_evidence_pass(
         tamper_ok=tamper_ok,
     )
     if not budget_ok and pre_hg1_budget is not None:
-        blocked_reasons.append({
-            'code': 'PRE_HG1_BUDGET_REACHED',
-            'target': 'compute_budget.pre_hg1_max_cpu_minutes',
-            'node': 'budget',
-            'actual': f'{pre_hg1_budget["spent_cpu_minutes"]} min',
-            'threshold': f'<= {pre_hg1_budget["pre_hg1_max_cpu_minutes"]} min',
-            'next_action': 'Pre-HG1 CPU 予算上限に到達しました。計画を見直すか pre_hg1_max_cpu_minutes を確認してください',
-            'owner': 'human',
-        })
+        blocked_reasons.append(_cap_reason(pre_hg1_budget))
     payload = {
         **ctx.header(),
         'min_reserve_permille': feas['min_reserve_permille'],

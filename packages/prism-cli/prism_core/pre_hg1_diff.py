@@ -296,7 +296,7 @@ def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
                 elif isinstance(stmt.value, ast.Constant) and stmt.value.value is False:
                     kind = 'const_false'
                 else:
-                    kind = 'expr:' + ast.dump(stmt.value, include_attributes=False)[:120]
+                    kind = 'expr:' + ast.dump(stmt.value, include_attributes=False)
                 returns.setdefault(fn_key, []).append((kind, stmt.lineno))
             elif isinstance(stmt, ast.Assert):
                 assert_count += 1
@@ -395,8 +395,8 @@ def _line_diff_unclassified(
         unclassified.append({
             'file': vpath,
             'line': lineno,
-            'before': (base_lines[idx].strip()[:140] if idx < len(base_lines) else '<absent>'),
-            'after': (head_lines[idx].strip()[:140] if idx < len(head_lines) else '<removed>'),
+            'before': (base_lines[idx].strip() if idx < len(base_lines) else '<absent>'),
+            'after': (head_lines[idx].strip() if idx < len(head_lines) else '<removed>'),
         })
     return unclassified
 
@@ -407,6 +407,7 @@ def compute_pre_hg1_condition_diff(
     *,
     base_revision: str = '',
     head_revision: str = '',
+    full: bool = False,
 ) -> dict[str, Any]:
     """Mechanically diff Pre-HG1 governance and verify conditions between two committed snapshots."""
     # B-2 / K-05: Track ALL files under governance/ and verify/ (including verify/fixtures/ and non-.py files).
@@ -423,7 +424,7 @@ def compute_pre_hg1_condition_diff(
     unclassified_changes: list[dict[str, Any]] = []
 
     def _item_id(file_path: str, kind: str, target: str, before: str, after: str) -> str:
-        raw = f'{file_path}|{kind}|{target}|{before[:160]}|{after[:160]}'.encode('utf-8')
+        raw = f'{file_path}|{kind}|{target}|{before}|{after}'.encode('utf-8')
         return hashlib.sha256(raw).hexdigest()[:16]
 
     def _add(
@@ -441,9 +442,9 @@ def compute_pre_hg1_condition_diff(
             'file': file_path,
             'kind': kind,
             'target': target,
-            'before': before[:160],
-            'after': after[:160],
-            'detail': detail[:240],
+            'before': before,
+            'after': after,
+            'detail': detail,
         }
         if line is not None:
             entry['line'] = line
@@ -857,7 +858,7 @@ def compute_pre_hg1_condition_diff(
         # B-2: Use content-hash target instead of line numbers so approvals survive line shifts.
         uncls = _line_diff_unclassified(vpath, fb['lines'], fh['lines'], covered_lines)
         if uncls:
-            unclassified_changes.extend(uncls[:32])
+            unclassified_changes.extend(uncls)
             line_nums = ', '.join(f'L{u["line"]}' for u in uncls[:8])
             if len(uncls) > 8:
                 line_nums += f' (+{len(uncls) - 8})'
@@ -868,8 +869,8 @@ def compute_pre_hg1_condition_diff(
                 vpath,
                 'verify_unclassified_code_change',
                 f'{vpath}#{sig_hash}',
-                uncls[0]['before'],
-                uncls[0]['after'],
+                json.dumps([u['before'] for u in uncls], ensure_ascii=False) if len(uncls) > 1 else uncls[0]['before'],
+                json.dumps([u['after'] for u in uncls], ensure_ascii=False) if len(uncls) > 1 else uncls[0]['after'],
                 f'Unclassified verification logic change in {vpath} at {line_nums} (must be reviewed; fail-closed)',
                 line=uncls[0]['line'],
             )
@@ -910,8 +911,8 @@ def compute_pre_hg1_condition_diff(
                 vpath,
                 'verify_bad_fixture_modified' if is_bad_fixture else 'verify_file_modified',
                 vpath,
-                hashlib.sha256(base_files[vpath]).hexdigest()[:12],
-                hashlib.sha256(head_files[vpath]).hexdigest()[:12],
+                hashlib.sha256(base_files[vpath]).hexdigest(),
+                hashlib.sha256(head_files[vpath]).hexdigest(),
                 f'Verification file {vpath} was modified',
             )
 
@@ -922,6 +923,8 @@ def compute_pre_hg1_condition_diff(
         'other_changes': max(0, len(other_changes) - 64),
         'unclassified_changes': max(0, len(unclassified_changes) - 64),
     }
+    if full:
+        truncated_counts = dict.fromkeys(truncated_counts, 0)
     total_truncated = sum(truncated_counts.values())
     trunc_note = f' (truncated: +{total_truncated} omitted)' if total_truncated > 0 else ''
     summary = (
@@ -930,7 +933,7 @@ def compute_pre_hg1_condition_diff(
         f'{len(unclassified_changes)} unclassified line(s) '
         f'across {len(changed_files)} tracked governance/verify file(s){trunc_note}'
     )
-    out = {
+    out: dict[str, Any] = {
         'schema': PRE_HG1_DIFF_SCHEMA,
         'base_revision': base_revision,
         'head_revision': head_revision,
@@ -943,12 +946,18 @@ def compute_pre_hg1_condition_diff(
         'other_change_count': len(other_changes),
         'unclassified_change_count': len(unclassified_changes),
         'truncated_counts': truncated_counts,
-        'relaxations': relaxations[:64],
-        'tightenings': tightenings[:64],
-        'needs_review': needs_review[:64],
-        'other_changes': other_changes[:64],
-        'unclassified_changes': unclassified_changes[:64],
+        'relaxations': relaxations,
+        'tightenings': tightenings,
+        'needs_review': needs_review,
+        'other_changes': other_changes,
+        'unclassified_changes': unclassified_changes,
         'summary': summary,
     }
+    if not full:
+        for key in truncated_counts:
+            out[key] = [
+                {k: v[:240 if k == 'detail' else 160] if k in ('before', 'after', 'detail') else v
+                 for k, v in item.items()} for item in out[key][:64]
+            ]
     canonical(out)
     return out

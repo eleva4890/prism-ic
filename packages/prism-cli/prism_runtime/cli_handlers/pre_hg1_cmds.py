@@ -220,7 +220,22 @@ def _ralplan_evidence(args: Any) -> int:
             f'RALPLAN EVIDENCE · {report["commit_sha"][:12]} · {report["status"]} '
             f'· snapshot={report["snapshot_sha256"][:12]}'
         )
+        for item in report.get('blocked_reasons', []):
+            owner = '人間判断' if item.get('owner') == 'human' else 'AI 対応'
+            print(f'  [{owner}] {item.get("target")} · {item.get("code")} · {item.get("actual")} → {item.get("next_action")}')
     return 0 if report['status'] == 'EVIDENCE_READY' else 1
+
+
+def _prior_guards(args: Any):
+    from ..git_snapshot import require_external
+    if args.prior_guards is None:
+        return None
+    require_external(args.root, args.prior_guards)
+    try:
+        return load_json(args.prior_guards)
+    except (OSError, ValueError):
+        # Only Core decides whether the missing evidence is required for this Epoch.
+        return None
 
 
 def _ralplan_check(args: Any) -> int:
@@ -250,7 +265,7 @@ def _ralplan_check(args: Any) -> int:
         if isinstance(prism_cfg, dict) and isinstance(prism_cfg.get('models'), dict):
             models = prism_cfg['models']
 
-    prior_guards = load_json(args.prior_guards) if args.prior_guards is not None else None
+    prior_guards = _prior_guards(args)
     if str(args.ralplan) == '-':
         raw_ralplan = sys.stdin.buffer.read(4 * 1024 * 1024 + 1)
         if len(raw_ralplan) > 4 * 1024 * 1024:
@@ -306,6 +321,8 @@ def _ralplan_check(args: Any) -> int:
             f'freeze_allowed={gate["freeze_allowed"]} · blockers={len(gate["hard_blockers"])} '
             f'· pending={len(gate["pending_checks"])}'
         )
+        for item in gate['hard_blockers'] + gate['pending_checks']:
+            print(f'  [{item["code"]}] {item["scope"]} · {item["summary"]} → {item["resolution"]}')
     return 0 if gate['freeze_allowed'] else 1
 
 
@@ -321,7 +338,7 @@ def _hg1_dossier(args: Any) -> int:
     if args.models is not None:
         m_doc = load_json(args.models)
         models = m_doc['models'] if isinstance(m_doc, dict) and 'models' in m_doc else m_doc
-    prior_guards = load_json(args.prior_guards) if args.prior_guards is not None else None
+    prior_guards = _prior_guards(args)
     priors = load_json(args.bayesian_priors) if args.bayesian_priors is not None else None
     extra_vis: dict[str, str] = {}
     if args.visuals_dir is not None and args.visuals_dir.is_dir():
@@ -380,6 +397,14 @@ def _pre_hg1_diff(args: Any) -> int:
         head_revision=head_rev,
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
+    if args.full_out is not None:
+        from ..git_snapshot import require_external
+        require_external(args.root, args.full_out)
+        full = compute_pre_hg1_condition_diff(
+            base_files, head_files, base_revision=base_rev, head_revision=head_rev, full=True,
+        )
+        with args.full_out.open('xb') as stream:
+            stream.write(canonical({**full, 'can_promote': False, 'can_approve_from_file': False}))
     if args.json:
         print(canonical(payload).decode('utf-8'))
     else:
@@ -703,6 +728,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     diff_cmd = parsers['pre-hg1-diff']
     diff_cmd.add_argument('--root', type=Path, default=Path.cwd())
     diff_cmd.add_argument('--base', required=True, help='base Git revision (e.g. HEAD~1 or start commit)')
+    diff_cmd.add_argument('--full-out', type=Path, help='new external file for all unabridged change records')
     diff_cmd.add_argument('--head', default='HEAD', help='head Git revision (default: HEAD)')
     diff_cmd.add_argument('--fail-on-relaxation', action='store_true', help='exit 2 if any limit/corner/check relaxation is detected')
     diff_cmd.add_argument('--json', action='store_true')

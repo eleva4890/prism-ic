@@ -639,6 +639,7 @@
     ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
     ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
     ["_StoreAction", null, null, null, "base", null, null, ["--base"], true, null],
+    ["_StoreAction", null, null, null, "full_out", null, null, ["--full-out"], false, "Path"],
     ["_StoreAction", null, null, "HEAD", "head", null, null, ["--head"], false, null],
     ["_StoreTrueAction", null, true, false, "fail_on_relaxation", null, 0, ["--fail-on-relaxation"], false, null],
     ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]

@@ -584,6 +584,18 @@ class Round3AndRetest8SecurityTests(unittest.TestCase):
             ms2 = read_pre_hg1_cpu_ledger(ledger)
             self.assertGreater(ms2, ms1)
 
+            from unittest.mock import patch
+            from prism_runtime.pre_hg1_ledger import exclusive_cpu_ledger
+            with exclusive_cpu_ledger(ledger), self.assertRaisesRegex(ValueError, 'already in use'):
+                run_ralplan_evidence_pass(root, sha, pre_hg1_budget_ledger=ledger)
+            with patch('prism_runtime.pre_hg1_runner._run_feasibility', side_effect=ValueError('oracle error')):
+                with self.assertRaisesRegex(ValueError, 'oracle error'):
+                    run_ralplan_evidence_pass(root, sha, pre_hg1_budget_ledger=ledger)
+            self.assertGreater(read_pre_hg1_cpu_ledger(ledger), ms2)
+            ledger.unlink()
+            with self.assertRaisesRegex(ValueError, 'missing previously used'):
+                run_ralplan_evidence_pass(root, sha, pre_hg1_budget_ledger=ledger)
+
             # Kickoff Authorization Card renders real spent minutes (not 0 / 未計測)
             ev2 = json.loads(out2.read_text(encoding='utf-8'))
             intent = _sample_intent(1)
@@ -595,8 +607,9 @@ class Round3AndRetest8SecurityTests(unittest.TestCase):
             self.assertIn('7 / 18 CPU min', bundle['review_md'])
 
             # Pre-check halts BEFORE running oracles when cap is already reached
-            write_pre_hg1_cpu_ledger(ledger, 999 * 60_000)
-            halted = run_ralplan_evidence_pass(root, sha, pre_hg1_budget_ledger=ledger)
+            write_pre_hg1_cpu_ledger(ledger, 18 * 60_000)
+            with patch('prism_runtime.pre_hg1_runner._check_contract', side_effect=AssertionError('cap must take precedence')):
+                halted = run_ralplan_evidence_pass(root, sha, pre_hg1_budget_ledger=ledger)
             self.assertEqual(halted['status'], 'MECHANICAL_BLOCKED')
             self.assertEqual(halted['blocked_reasons'][0]['code'], 'PRE_HG1_BUDGET_REACHED')
             self.assertTrue(halted.get('unverified_works'))
