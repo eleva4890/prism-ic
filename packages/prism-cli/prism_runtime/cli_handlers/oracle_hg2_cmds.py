@@ -70,6 +70,10 @@ def _oracle_dag(args: Any) -> int:
     from ..git_snapshot import git
     from ..oracle_runner import run_chip_dag, run_chip_pr_ci
     if args.pr_merge:
+        if args.amendments_folder or args.expected_signer_fingerprint or args.amended_oracle_revision:
+            raise ValueError(
+                '--pr-merge does not support --amendments-folder, --expected-signer-fingerprint, or --amended-oracle-revision'
+            )
         if not args.candidate:
             raise ValueError('--pr-merge requires explicit --candidate <HEAD_SHA>')
         ci_rep = run_chip_pr_ci(

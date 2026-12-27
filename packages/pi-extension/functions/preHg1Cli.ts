@@ -101,38 +101,62 @@ const BINARY_VERIFY_EXTS = /\.(gds2?|oas|oasis|png|jpe?g|webp|pdf|zip|tar|gz|bin
 
 export async function readCommittedVerifySources(
   ctx: Context,
-): Promise<{ sources: Record<string, JsonValue>; truncated_files: string[] }> {
-  // K-47 / RC3-02: Read committed verify/ scripts (up to 1 MiB total / 512 KiB per file so real
-  // chips like BLE 407 KiB fit cleanly); hash binary files instead of reading UTF-8 text.
+): Promise<{ sources: Record<string, JsonValue>; truncated_files: string[]; unreadable_files: string[] }> {
+  // K-47 / RC3-02 / F3-04: Read committed verify/ scripts with JSON-encoded transport budget
+  // (<= 768 KiB total JSON so the full Worker request fits cleanly inside worker.ts's 1 MiB frame),
+  // hash binary files instead of UTF-8 text, and record any unreadable files fail-closed.
   const ls = await ctx.shell('git ls-tree -r --name-only HEAD verify', { timeoutMs: 15_000 });
-  if (ls.exitCode !== 0) return { sources: {}, truncated_files: [] };
+  if (ls.exitCode !== 0) return { sources: {}, truncated_files: [], unreadable_files: ['verify/'] };
   const paths = ls.stdout.split('\n').map(s => s.trim()).filter(p => p && !p.startsWith('verify/fixtures/'));
   const sources: Record<string, JsonValue> = {};
   const truncated_files: string[] = [];
-  let totalBytes = 0;
-  const MAX_FILE = 524_288;
-  const MAX_TOTAL = 1_048_576;
+  const unreadable_files: string[] = [];
+  let totalJsonBytes = 2;
+  const MAX_FILE_JSON = 524_288;
+  const MAX_TOTAL_JSON = 786_432;
   for (const rel of paths.sort()) {
     if (BINARY_VERIFY_EXTS.test(rel)) {
       const h = await ctx.shell('git rev-parse "HEAD:$PRISM_HEAD_FILE"', { timeoutMs: 10_000, env: { PRISM_HEAD_FILE: rel } });
-      sources[rel] = { kind: 'binary', git_blob_oid: h.exitCode === 0 ? h.stdout.trim() : 'unknown' };
+      if (h.exitCode !== 0) {
+        unreadable_files.push(rel);
+        continue;
+      }
+      const meta: JsonValue = { kind: 'binary', git_blob_oid: h.stdout.trim() };
+      const jSz = Buffer.byteLength(JSON.stringify(rel) + ':' + JSON.stringify(meta) + ',', 'utf8');
+      if (totalJsonBytes + jSz > MAX_TOTAL_JSON) {
+        truncated_files.push(rel);
+        continue;
+      }
+      sources[rel] = meta;
+      totalJsonBytes += jSz;
       continue;
     }
     const res = await ctx.shell('git show "HEAD:$PRISM_HEAD_FILE"', { timeoutMs: 30_000, env: { PRISM_HEAD_FILE: rel } });
-    if (res.exitCode !== 0) continue;
-    const sz = Buffer.byteLength(res.stdout, 'utf8');
-    if (res.stdout.includes('\0')) {
-      sources[rel] = { kind: 'binary', bytes: sz, sha256: createHash('sha256').update(res.stdout, 'utf8').digest('hex') };
+    if (res.exitCode !== 0) {
+      unreadable_files.push(rel);
       continue;
     }
-    if (sz > MAX_FILE || totalBytes + sz > MAX_TOTAL) {
+    const sz = Buffer.byteLength(res.stdout, 'utf8');
+    if (res.stdout.includes('\0')) {
+      const meta: JsonValue = { kind: 'binary', bytes: sz, sha256: createHash('sha256').update(res.stdout, 'utf8').digest('hex') };
+      const jSz = Buffer.byteLength(JSON.stringify(rel) + ':' + JSON.stringify(meta) + ',', 'utf8');
+      if (totalJsonBytes + jSz > MAX_TOTAL_JSON) {
+        truncated_files.push(rel);
+        continue;
+      }
+      sources[rel] = meta;
+      totalJsonBytes += jSz;
+      continue;
+    }
+    const jSz = Buffer.byteLength(JSON.stringify(rel) + ':' + JSON.stringify(res.stdout) + ',', 'utf8');
+    if (sz > MAX_FILE_JSON || jSz > MAX_FILE_JSON || totalJsonBytes + jSz > MAX_TOTAL_JSON) {
       truncated_files.push(rel);
       continue;
     }
     sources[rel] = res.stdout;
-    totalBytes += sz;
+    totalJsonBytes += jSz;
   }
-  return { sources, truncated_files };
+  return { sources, truncated_files, unreadable_files };
 }
 
 export async function readCommittedChipContext(ctx: Context, intentPath: string | null): Promise<Record<string, JsonValue>> {

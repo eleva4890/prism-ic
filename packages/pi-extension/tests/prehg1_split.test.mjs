@@ -536,13 +536,40 @@ test('RB3-02 / K-47 / RC3-02: audit_oracles pre-validates verify/ before Planner
     if (cmd.includes('git ls-tree')) return { exitCode: 0, stdout: '', stderr: '' };
     return origShellE(cmd, opts);
   };
-  await assert.rejects(() => emptyAudit.run({ audit_oracles: true }), /empty\/truncated verify\/ sources/);
+  await assert.rejects(() => emptyAudit.run({ audit_oracles: true }), /empty\/truncated\/unreadable verify\/ sources/);
   assert.equal(emptyAudit.modes().length, 0, 'empty verify/ must halt BEFORE spending Planner/Challenger tokens');
+
+  // F3-04: Partial unreadable file (1 of 2 fails git show) MUST halt BEFORE Planner!
+  forgetBaseline();
+  const partialAudit = host({ evidence: [{ walking_skeleton_evidence: { oracle_tree_sha256: 'f'.repeat(64) } }] });
+  const origShellP = partialAudit.ctx.shell;
+  partialAudit.ctx.shell = async (cmd, opts) => {
+    if (cmd.includes('git ls-tree')) return { exitCode: 0, stdout: 'verify/ok.py\nverify/missing.py\n', stderr: '' };
+    if (cmd.includes('git show') && opts?.env?.PRISM_HEAD_FILE === 'verify/ok.py') return { exitCode: 0, stdout: 'x = 1\n', stderr: '' };
+    if (cmd.includes('git show') && opts?.env?.PRISM_HEAD_FILE === 'verify/missing.py') return { exitCode: 128, stdout: '', stderr: 'fatal' };
+    return origShellP(cmd, opts);
+  };
+  await assert.rejects(() => partialAudit.run({ audit_oracles: true }), /unreadable=1/);
+  assert.equal(partialAudit.modes().length, 0, 'unreadable verify/ file must halt BEFORE Planner');
+
+  // F3-04: Newline-heavy 524,288-byte file (1 MiB JSON-escaped) MUST halt BEFORE Planner!
+  forgetBaseline();
+  const nlAudit = host({ evidence: [{ walking_skeleton_evidence: { oracle_tree_sha256: 'f'.repeat(64) } }] });
+  const origShellN = nlAudit.ctx.shell;
+  nlAudit.ctx.shell = async (cmd, opts) => {
+    if (cmd.includes('git ls-tree')) return { exitCode: 0, stdout: 'verify/newlines.py\n', stderr: '' };
+    if (cmd.includes('git show') && opts?.env?.PRISM_HEAD_FILE === 'verify/newlines.py') {
+      return { exitCode: 0, stdout: '\n'.repeat(524_288), stderr: '' };
+    }
+    return origShellN(cmd, opts);
+  };
+  await assert.rejects(() => nlAudit.run({ audit_oracles: true }), /truncated=1/);
+  assert.equal(nlAudit.modes().length, 0, 'JSON-oversized verify/ must halt BEFORE Planner');
 });
 
-test('RA4-01: checkpoint HMAC key rejects mode 0700 and short existing key file without overwriting', async () => {
+test('RA4-01 / F3-03: checkpoint HMAC key rejects mode 0700, sticky 01600, short key, and unwritable .prism without ephemeral fallback', async () => {
   const { chmodSync } = await import('node:fs');
-  const { saveCheckpoint } = await import('../functions/preHg1Resume.ts');
+  const { loadValidCheckpoint, saveCheckpoint } = await import('../functions/preHg1Resume.ts');
   const tmpHome = mkdtempSync(join(tmpdir(), 'prism-ra401-ts-'));
   const prevHome = process.env.HOME;
   const prevKey = process.env.PRISM_CHECKPOINT_KEY;
@@ -559,10 +586,27 @@ test('RA4-01: checkpoint HMAC key rejects mode 0700 and short existing key file 
     };
     assert.throws(() => saveCheckpoint(join(tmpHome, 'cp'), binding, {}), /exact mode 0600/);
 
+    chmodSync(keyPath, 0o1600);
+    assert.throws(() => saveCheckpoint(join(tmpHome, 'cp'), binding, {}), /exact mode 0600/);
+
     chmodSync(keyPath, 0o600);
     writeFileSync(keyPath, 'too-short\n', { mode: 0o600 });
     assert.throws(() => saveCheckpoint(join(tmpHome, 'cp'), binding, {}), /shorter than 32/);
     assert.equal(readFileSync(keyPath, 'utf8').trim(), 'too-short', 'must not overwrite short key file');
+
+    // F3-03: Unwritable .prism directory (0500) must throw on saveCheckpoint and return null on loadValidCheckpoint
+    const roHome = mkdtempSync(join(tmpdir(), 'prism-f303-ro-'));
+    mkdirSync(join(roHome, '.prism'), { recursive: true });
+    chmodSync(join(roHome, '.prism'), 0o500);
+    process.env.HOME = roHome;
+    try {
+      const cpDir = join(tmpHome, 'cp-ro');
+      assert.throws(() => saveCheckpoint(cpDir, binding, {}), /HMAC key file unavailable/);
+      assert.equal(loadValidCheckpoint(cpDir, binding), null);
+    } finally {
+      chmodSync(join(roHome, '.prism'), 0o700);
+      rmSync(roHome, { recursive: true, force: true });
+    }
   } finally {
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;

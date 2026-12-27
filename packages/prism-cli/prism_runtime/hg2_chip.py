@@ -668,6 +668,18 @@ def _rebuild_and_bind(
     # RC1-08 (C-3) & RC1-01 (C-2): Load frozen plan tolerances and verify or issue short-TTL Gate fresh receipt.
     frozen_files = Revision.at(root, eff_hg1_commit).read_head()
     frozen_plan = parse_json(frozen_files[PLAN_PATH])
+    # F3-01: Unconditionally verify --amendments-folder and pinned signer fingerprint inside _rebuild_and_bind
+    # regardless of whether --fresh-receipt or --dag-report is used.
+    if amendments_folder is not None:
+        if not eff_amd_fp or not eff_amd_fp.strip():
+            raise ValueError('--amendments-folder requires --expected-amendment-signer-fingerprint (or --expected-signer-fingerprint)')
+        require_external(root, amendments_folder)
+        load_verified_amendments(
+            amendments_folder,
+            frozen_commit=eff_hg1_commit,
+            epoch=int(frozen_plan['epoch']),
+            expected_signer_fingerprint=eff_amd_fp,
+        )
     plan_tolerances = frozen_plan.get('measurement_tolerances') if isinstance(frozen_plan, dict) else None
     frozen_oracle_sha = oracle_tree_digest(frozen_files)
     tc_prov_sha = (

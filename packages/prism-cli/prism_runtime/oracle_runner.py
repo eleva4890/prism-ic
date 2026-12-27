@@ -358,6 +358,8 @@ def run_chip_dag(
     applied_amendments: list[dict[str, Any]] = []
     amended_stale_nodes: list[str] = []
     acceptable_prior_oracles: set[str] = set()
+    if amendments_folder is None and (expected_signer_fingerprint is not None or amended_oracle_revision is not None):
+        raise ValueError('--expected-signer-fingerprint and --amended-oracle-revision require --amendments-folder')
     if amendments_folder is not None:
         from .oracle_amendment_runner import apply_oracle_amendments_for_dag
         applied_amendments, amended_stale_nodes, acceptable_prior_oracles, frozen_files, oracle_sha = apply_oracle_amendments_for_dag(

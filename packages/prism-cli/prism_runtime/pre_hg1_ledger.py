@@ -10,6 +10,7 @@ import hmac
 import os
 from pathlib import Path
 import secrets
+import stat
 from typing import Any
 
 from prism_core.canonical import canonical
@@ -33,7 +34,7 @@ def resolve_runtime_hmac_key() -> bytes:
         if not key_path.is_file():
             raise ValueError('HMAC key path must be a regular file')
         st = key_path.stat()
-        if hasattr(os, 'geteuid') and (st.st_uid != os.geteuid() or (st.st_mode & 0o777) != 0o600):
+        if hasattr(os, 'geteuid') and (st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600):
             raise ValueError('HMAC key file must be owned by current user with exact mode 0600')
         raw = key_path.read_bytes().strip()
         if len(raw) < 32:
@@ -44,14 +45,11 @@ def resolve_runtime_hmac_key() -> bytes:
         new_key = secrets.token_hex(32).encode('ascii')
         tmp = key_path.with_suffix(f'.tmp.{os.getpid()}')
         tmp.write_bytes(new_key + b'\n')
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
+        os.chmod(tmp, 0o600)
         tmp.replace(key_path)
         return new_key
-    except OSError:
-        return f'prism-ephemeral-pid-{os.getpid()}'.encode('utf-8')
+    except OSError as exc:
+        raise ValueError(f'unable to persist HMAC key file {key_path}: {exc}') from exc
 
 
 def compute_runtime_hmac(domain: bytes, body: dict[str, Any]) -> str:

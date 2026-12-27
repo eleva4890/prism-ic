@@ -97,7 +97,7 @@ function resolveCheckpointHmacKey(): Buffer {
         if (st.uid !== process.geteuid()) {
           throw new Error('HMAC key file must be owned by current user');
         }
-        if ((st.mode & 0o777) !== 0o600) {
+        if ((st.mode & 0o7777) !== 0o600) {
           throw new Error('HMAC key file must have exact mode 0600');
         }
       }
@@ -115,7 +115,7 @@ function resolveCheckpointHmacKey(): Buffer {
     return Buffer.from(fresh, 'utf8');
   } catch (err) {
     if (err instanceof Error && /HMAC key|PRISM_CHECKPOINT_KEY/.test(err.message)) throw err;
-    return Buffer.from(`prism-ephemeral-cp-${process.pid}`, 'utf8');
+    throw new Error(`HMAC key file unavailable (${err instanceof Error ? err.message : String(err)})`);
   }
 }
 

@@ -815,6 +815,60 @@ class Round3AndRetest8SecurityTests(unittest.TestCase):
                     frozen_files={}, oracle_sha='1' * 64, active_receipts={}, active_integration_receipts={},
                 )
 
+    def test_f3_01_02_03_final_acceptance_fixes(self) -> None:
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from prism_runtime.cli_handlers.oracle_hg2_cmds import _oracle_dag
+        from prism_runtime.oracle_runner import run_chip_dag
+        from prism_runtime.pre_hg1_ledger import resolve_runtime_hmac_key
+        from tests.test_pre_hg1 import _init_chip_repo
+
+        # F3-02: --pr-merge rejects amendment flags at entry; run_chip_dag rejects orphan revision/fingerprint
+        fake_args = SimpleNamespace(
+            pr_merge='b' * 40, candidate='c' * 40, frozen='a' * 40, root=Path('/tmp'),
+            amendments_folder=Path('/tmp/amd'), expected_signer_fingerprint=None, amended_oracle_revision=None,
+            workers=1, timeout=60, scheduler='frontier', json=True,
+        )
+        with self.assertRaisesRegex(ValueError, '--pr-merge does not support'):
+            _oracle_dag(fake_args)
+
+        with tempfile.TemporaryDirectory(prefix='prism-f302-', dir='/tmp') as td:
+            root = Path(td) / 'chip'
+            sha = _init_chip_repo(root)
+            with self.assertRaisesRegex(ValueError, 'require --amendments-folder'):
+                run_chip_dag(root, sha, sha, allow_unfrozen_dry_run=True, amended_oracle_revision=sha)
+            with self.assertRaisesRegex(ValueError, 'require --amendments-folder'):
+                run_chip_dag(root, sha, sha, allow_unfrozen_dry_run=True, expected_signer_fingerprint='a' * 64)
+
+        # F3-03: Unwritable ~/.prism (file or 0500 dir) and special mode bits (01600) MUST fail closed (no ephemeral key)
+        with tempfile.TemporaryDirectory(prefix='prism-f303-', dir='/tmp') as td:
+            home_file = Path(td) / 'home_file'
+            home_file.mkdir()
+            (home_file / '.prism').write_text('not-a-dir', encoding='utf-8')
+            with patch.dict(os.environ, {'HOME': str(home_file), 'PRISM_CACHE_HMAC_KEY': ''}):
+                with self.assertRaisesRegex(ValueError, 'unable to persist HMAC key'):
+                    resolve_runtime_hmac_key()
+
+            home_ro = Path(td) / 'home_ro'
+            (home_ro / '.prism').mkdir(parents=True)
+            os.chmod(home_ro / '.prism', 0o500)
+            try:
+                with patch.dict(os.environ, {'HOME': str(home_ro), 'PRISM_CACHE_HMAC_KEY': ''}):
+                    with self.assertRaisesRegex(ValueError, 'unable to persist HMAC key'):
+                        resolve_runtime_hmac_key()
+            finally:
+                os.chmod(home_ro / '.prism', 0o700)
+
+            home_sticky = Path(td) / 'home_sticky'
+            kpath = home_sticky / '.prism' / 'runtime-hmac.key'
+            kpath.parent.mkdir(parents=True)
+            kpath.write_text('a' * 64 + '\n', encoding='utf-8')
+            os.chmod(kpath, 0o1600)
+            with patch.dict(os.environ, {'HOME': str(home_sticky), 'PRISM_CACHE_HMAC_KEY': ''}):
+                with self.assertRaisesRegex(ValueError, 'exact mode 0600'):
+                    resolve_runtime_hmac_key()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -578,11 +578,11 @@ async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
   if (run.opts.auditOracles) {
     const ws = record(run.evidence.walking_skeleton_evidence) ? run.evidence.walking_skeleton_evidence : null;
     const oSha = ws && typeof ws.oracle_tree_sha256 === 'string' ? ws.oracle_tree_sha256 : '';
-    const { sources, truncated_files } = await readCommittedVerifySources(run.ctx);
-    if (!oSha || Object.keys(sources).length === 0 || truncated_files.length > 0) {
+    const { sources, truncated_files, unreadable_files } = await readCommittedVerifySources(run.ctx);
+    if (!oSha || Object.keys(sources).length === 0 || truncated_files.length > 0 || unreadable_files.length > 0) {
       throw new Error(
-        `Oracle Audit blocked before inference (fail-closed): missing oracle_tree_sha256 or empty/truncated verify/ sources ` +
-        `(files=${Object.keys(sources).length}, truncated=${truncated_files.length})`,
+        `Oracle Audit blocked before inference (fail-closed): missing oracle_tree_sha256 or empty/truncated/unreadable verify/ sources ` +
+        `(files=${Object.keys(sources).length}, truncated=${truncated_files.length}, unreadable=${unreadable_files.length})`,
       );
     }
     prefetchedVerify = { oSha, sources };
