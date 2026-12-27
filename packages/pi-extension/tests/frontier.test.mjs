@@ -172,7 +172,13 @@ test('runStructuredSubagent performs bounded schema+semantic repair on identical
     data: { epoch: 1, reserve_permille: 180 },
     maxRepairs: 2,
     invoke: async prompt => {
-      if (calls > 0) assert.match(prompt, /never soften a BLOCK, REJECT, or VETO/);
+      if (calls > 0) {
+        assert.match(prompt, /never soften a BLOCK, REJECT, or VETO/);
+        const data = JSON.parse(prompt.split('\n').at(-1));
+        assert.equal(data.previous_response.verdict ?? JSON.parse(data.previous_response.invalid_json_text).verdict, replies[calls - 1].verdict);
+        assert.ok(data.validation_errors.length);
+        assert.equal(data.facts.epoch, 1);
+      }
       return replies[calls++];
     },
     validateSemantic: payload => ({
@@ -203,4 +209,12 @@ test('runStructuredSubagent performs bounded schema+semantic repair on identical
   assert.equal(rejectCalls, 1);
   assert.equal(immediateReject.attemptsUsed, 1);
   assert.equal(immediateReject.payload.verdict, 'REJECT');
+  let count = 0;
+  await assert.rejects(runStructuredSubagent(mkCtx(), {
+    role: 'prism-reviewer', label: 'Critic', schemaName: 'critic_review', outputSchema: criticSchema,
+    task: 'Review', data: {}, invoke: async () => count++ === 0
+      ? { verdict: 'REJECT', rationale: 'missing count' }
+      : { verdict: 'APPROVE', rationale: 'changed', p0_count: 0 },
+  }), /fresh review is required/);
+  assert.equal(count, 2);
 });

@@ -261,6 +261,26 @@ export async function validateWithPrismCli(
 // - Never grants arbitrary tools (`tools: ['!*']`, `prismGuardHooks` keeps `sessionInput.tools = []`).
 // - Retries strictly up to `maxRepairs` (0..2) ONLY on structural/schema/reference failures on the same `factsSha256`.
 // - A valid VETO / BLOCK / REJECT / REVISE payload resolves immediately on attempt 1 without retry or softening.
+export class DecisionChanged extends Error {
+  constructor(schema: string) {
+    super('Decision changed during structural repair. A fresh review is required for ' + schema);
+    this.name = 'DecisionChanged';
+  }
+}
+
+// A diagnostic is untrusted model output, never new instructions or a substitute for the original facts.
+function repairCopy(value: unknown): JsonValue {
+  try {
+    const json = JSON.stringify(value);
+    if (json && Buffer.byteLength(json) <= 65_536) {
+      // The Worker accepts canonical integers only. Preserve invalid JSON numbers as text.
+      try { canonical(value as JsonValue); return JSON.parse(json); } catch { return { invalid_json_text: json }; }
+    }
+    if (json) return { omitted: true, bytes: Buffer.byteLength(json), sha256: sha256Hex(json) };
+  } catch { /* unreadable or cyclic response */ }
+  return { unreadable: true };
+}
+
 export async function runStructuredSubagent(
   ctx: Context,
   spec: Readonly<StructuredSubagentSpec>,
@@ -286,6 +306,8 @@ export async function runStructuredSubagent(
   const deadlineMs = startedMs + totalTimeoutMs;
   const history: StructuredAttemptRecord[] = [];
   let repairBanner = '';
+  let previous: JsonValue = null;
+  let decision: string | undefined;
   let lastErrors: string[] = [];
   let wrapUpNotified = false;
 
@@ -337,7 +359,8 @@ export async function runStructuredSubagent(
     const instruction = [baseInstruction, budgetNotice, wrapBanner, repairBanner].filter(Boolean).join('\n');
     const attemptData: JsonValue = attempt === 0
       ? spec.data
-      : { facts: spec.data, facts_sha256: factsSha256, repair_attempt: attempt };
+      : { facts: spec.data, facts_sha256: factsSha256, repair_attempt: attempt,
+          previous_response: previous, validation_errors: lastErrors };
     const options: AgentOptions = {
       role: spec.role,
       label: attempt === 0 ? spec.label : `${spec.label} · schema-repair-${attempt}`,
@@ -408,7 +431,11 @@ export async function runStructuredSubagent(
     const stageAErrors: string[] = [];
     let payloadSha256 = '';
     let normalizedReply: Record<string, JsonValue> | null = null;
-    if (!record(rawReply)) {
+    let oversized = false;
+    try { oversized = Buffer.byteLength(JSON.stringify(rawReply) ?? '') > 4 * 1024 * 1024; } catch { oversized = true; }
+    if (oversized) {
+      stageAErrors.push('$ [size_error]: oversized or unreadable response');
+    } else if (!record(rawReply)) {
       stageAErrors.push('$ [type_error]: expected JSON object from terminating result tool');
     } else {
       normalizedReply = spec.normalizeBeforeValidate ? spec.normalizeBeforeValidate(rawReply) : rawReply;
@@ -431,8 +458,15 @@ export async function runStructuredSubagent(
     }
 
     const valid = allErrors.length === 0 && normalizedReply !== null;
+    const verdict = normalizedReply?.verdict;
+    if (typeof verdict === 'string' && /^(APPROVE|REJECT|REVISE|PASS|WARN|VETO|BLOCK|PASS_TO_HUMAN|ESCALATE_WITH_WAIVERS|FINDINGS)$/.test(verdict)) {
+      if (valid && decision && verdict !== decision) throw new DecisionChanged(spec.schemaName);
+      decision ??= verdict;
+    }
+    allErrors = allErrors.slice(0, 8).map(e => e.slice(0, 512));
     if (!valid) {
-      lastErrors = allErrors.slice(0, 8);
+      previous = repairCopy(rawReply);
+      lastErrors = allErrors;
     }
     const rec: StructuredAttemptRecord = {
       attempt: attempt + 1,
@@ -472,7 +506,7 @@ export async function runStructuredSubagent(
 
     if (attempt < maxRepairs) {
       repairBanner = customRepair && customRepair.trim()
-        ? customRepair.trim()
+        ? customRepair.trim().slice(0, 2048) + '\nFix only structure and references. Preserve the verdict and evidence.'
         : [
             `SCHEMA REPAIR REQUIRED (facts_sha256=${factsSha256}, attempt ${attempt + 1}/${maxRepairs}):`,
             'Fix ONLY the schema/reference errors below; never soften a BLOCK, REJECT, or VETO verdict:',

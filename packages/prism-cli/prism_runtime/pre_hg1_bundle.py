@@ -110,16 +110,18 @@ def build_pre_hg1_blocked_reasons(
             'owner': 'human',
         })
     if l1_blockers:
+        disconnected = any(str(b).startswith('unconnected_eda_oracle') for b in l1_blockers)
         l1_head = ', '.join(l1_blockers[:3])
         if len(l1_blockers) > 3:
             l1_head = f'{l1_head} (+{len(l1_blockers) - 3} more)'
         reasons.append({
             'code': 'L1_SKELETON_FAILED',
-            'target': 'G1_walking_skeleton',
+            'target': 'verify/run_l1.py' if disconnected else 'G1_walking_skeleton',
             'node': 'skeleton',
             'actual': l1_head[:120],
             'threshold': 'blockers = 0',
-            'next_action': 'verify/run_l1.py（および任意の verify/fixtures/L1/{good,bad}）を修正して L1 を通過させる',
+            'next_action': ('雛形の Oracle は未接続です。固有の実測処理と良品・不良品の対照例を接続し再検証してください'
+                            if disconnected else 'verify/run_l1.py と対照例を確認し、L1 の失敗原因を解消してください'),
             'owner': 'ai',
         })
     fw = list(failed_works or [])
@@ -281,12 +283,18 @@ def _build_kickoff_card(
         [
             f'停滞上限: {ap_plan.get("stagnation_limit")} 回',
             f'物理到達不能閾値: {ap_plan.get("physical_impossibility_pct")}%',
-            f'Oracle 連続失敗上限: {ap_plan.get("max_oracle_failures")} 回',
+            f'Oracle 連続失敗: {ap_plan.get("max_oracle_failures")} 回（PEX 乖離とともに判断目安。自動停止は保証しません）',
         ]
         if isinstance(ap_plan, dict) and ap_plan
         else []
     )
-    return render_kickoff_authorization_card(
+    assignments = []
+    for work, task in sorted(((plan or {}).get('subagent_tasks') or {}).items()):
+        paths = task.get('write_scope', []) if isinstance(task, dict) else []
+        external = [p for p in paths if str(p).lower().endswith(('.gds', '.gdsii', '.gds.gz', '.oas', '.oasis', '.bin', '.zip'))]
+        owner = '人間・外部ツール（バイナリ成果物）' if external else 'Builder 候補（完全な UTF-8 テキストのみ）'
+        assignments.append(f'- {work}: {owner}')
+    card = render_kickoff_authorization_card(
         frozen_summary=f'{intent_spec["project"]} (Epoch {intent_spec["epoch"]}, {intent_spec["process_pdk"]})',
         exploration_cpu_minutes=exp_cpu,
         ai_spend_label=_budget_units(hard_cap_cents),
@@ -295,6 +303,11 @@ def _build_kickoff_card(
         pre_hg1_spent_cpu_minutes=spent_min,
         pre_hg1_cap_cpu_minutes=pre_cap,
     )
+    return card + '\n'.join([
+        '', '### Work の作成担当', *assignments,
+        'Builder は 1 ファイル 131,072 文字、入力合計 262,144 バイトまで。範囲外は人間・外部ツールが担当します。',
+        '外部作成でも凍結済み write_scope、Oracle、証拠検査を適用します。', '',
+    ])
 
 
 def compile_hg1_pdr_bundle(

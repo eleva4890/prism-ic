@@ -6,6 +6,7 @@ import { canonical, record } from './analysis.ts';
 import { cliEnvironment } from './cli.ts';
 import { observePreHg1Progress } from './dashboard.ts';
 import { runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
+import { builderFiles, readBlob, changes } from './builderInputs.ts';
 
 type Data = Record<string, JsonValue>;
 type Context = Readonly<WorkflowFunctionContext>;
@@ -80,12 +81,14 @@ async function readRequest(args: Data, ctx: Context) {
     if (headRes.exitCode !== 0 || !commitHex(headStr)) throw new Error('Cannot resolve chip repository HEAD commit SHA');
     startCandidate = headStr;
   }
+  const trialLedger = optionalExternalPath(args, 'trial_ledger');
+  if (!trialLedger) throw new Error('Autonomous Work search requires an external trial_ledger');
   return {
     node, base, repoId, dryRunUnfrozen, startCandidate,
     maxAttempts: optionalInteger(args, 'max_attempts', 1, 12),
     timeoutSec: optionalInteger(args, 'timeout_sec', 10, 3600),
     stepTimeoutMs: optionalInteger(args, 'step_timeout_ms', 30_000, 1_800_000) ?? 600_000,
-    trialLedger: optionalExternalPath(args, 'trial_ledger'),
+    trialLedger,
     artifactsOut: optionalExternalPath(args, 'artifacts_out'),
     freezeAttestation: optionalExternalPath(args, 'freeze_attestation'),
   };
@@ -104,13 +107,9 @@ async function requireCleanWorktree(ctx: Context) {
 }
 
 async function gitShowOptional(ctx: Context, rev: string, relPath: string, maxBytes = 65536): Promise<string | null> {
-  const res = await ctx.shell('git show "$PRISM_GIT_SPEC"', {
-    timeoutMs: 15_000,
-    env: { PRISM_GIT_SPEC: `${rev}:${relPath}` },
-  });
-  if (res.exitCode !== 0) return null;
-  const out = res.stdout ?? '';
-  return Buffer.byteLength(out, 'utf8') > maxBytes ? out.slice(0, maxBytes) : out;
+  const { text, info } = await readBlob(ctx, rev, relPath, maxBytes);
+  if (info.omitted) throw new Error('Incomplete frozen input ' + relPath + ': ' + JSON.stringify(info));
+  return text;
 }
 
 function reviewerAlias(rawConfig: string | null): string {
@@ -150,11 +149,11 @@ async function loadFrozenWork(ctx: Context, { node, base, startCandidate, maxAtt
   const contract = rawContract ? (JSON.parse(rawContract) as JsonValue) : null;
   const budgetYaml = (await gitShowOptional(ctx, base, 'governance/budget.yaml', 65536)) ?? '';
   const oracleCmd = typeof gateSpec.oracle_cmd === 'string' ? gateSpec.oracle_cmd : '';
-  const oracleSnippet = oracleCmd ? ((await gitShowOptional(ctx, base, oracleCmd, 32768)) ?? '') : '';
+  const oracleInput = oracleCmd ? await readBlob(ctx, base, oracleCmd, 32768) : null;
   const rawConfig = (await gitShowOptional(ctx, startCandidate, 'prism.json', 65536))
     ?? (await gitShowOptional(ctx, base, 'prism.json', 65536));
   return {
-    gateSpec, writeScope, contract, budgetYaml, oracleSnippet,
+    gateSpec, writeScope, contract, budgetYaml, oracleInput,
     reviewerModelAlias: reviewerAlias(rawConfig),
     // Callers may tighten max_attempts below frozen plan.json, never loosen it.
     maxAttempts: maxAttempts !== undefined ? Math.min(maxAttempts, planMaxAttempts) : planMaxAttempts,
@@ -179,25 +178,6 @@ async function fetchWorkSchema(ctx: Context, schemaName: 'work_design_patch' | '
   const parsed: unknown = JSON.parse(res.stdout);
   if (!record(parsed) || parsed.type !== 'object') throw new Error(`Invalid PRISM JSON Schema for ${schemaName}`);
   return parsed as JsonSchema;
-}
-
-/**
- * Give one search its own external Trial Ledger when the caller names none, so every `oracle-work` process counts
- * against the same frozen limits. The host journals shell results: a resumed or retried run gets this same directory
- * back instead of a new one whose count restarts at 1.
- */
-async function createSessionLedgerDir(ctx: Context): Promise<string> {
-  const res = await ctx.shell('mktemp -d "${TMPDIR:-/tmp}/prism-refine-trials.XXXXXXXXXX"', { timeoutMs: 15_000 });
-  const dir = (res.stdout || '').trim();
-  if (res.exitCode !== 0 || !/[\\/]prism-refine-trials\.[A-Za-z0-9]{10}$/.test(dir)) {
-    throw new Error('Cannot create a temporary trial_ledger directory');
-  }
-  try {
-    return assertExternalPath(dir, 'temporary trial_ledger (TMPDIR)');
-  } catch (err) {
-    rmSync(dir, { recursive: true, force: true });
-    throw err;
-  }
 }
 
 type OracleResult =
@@ -317,7 +297,6 @@ class ChipSearch {
   candidate: string;
   latest: Data | null = null;
   stage1Ref: EvidenceRef | null = null;
-  sessionLedgerDir = '';
   private lastTrialIndex = 0;
 
   constructor(ctx: Context, req: ChipRequest, work: FrozenWork) {
@@ -353,16 +332,12 @@ class ChipSearch {
   }
 
   async oracle(patch?: Data): Promise<OracleResult> {
-    if (!this.req.trialLedger && !this.sessionLedgerDir) this.sessionLedgerDir = await createSessionLedgerDir(this.ctx);
-    const ledger = this.req.trialLedger ?? join(this.sessionLedgerDir, 'trials.jsonl');
-    const result = await runOracleWork(this.ctx, this.req, ledger, this.candidate, patch);
+    const result = await runOracleWork(this.ctx, this.req, this.req.trialLedger, this.candidate, patch);
     const index = result.kind === 'ok' ? result.report.trial_index : undefined;
-    if (this.sessionLedgerDir && typeof index === 'number') {
-      // The index can only fall when the temporary ledger was lost, for example between a crash and a resume.
+    if (typeof index === 'number') {
       if (index <= this.lastTrialIndex) {
         throw new Error(
-          `Temporary trial_ledger lost its history (trial ${index} after trial ${this.lastTrialIndex}); ` +
-          'start a new run with an explicit external trial_ledger',
+          `External trial_ledger lost its history (trial ${index} after trial ${this.lastTrialIndex}); recover the ledger`,
         );
       }
       this.lastTrialIndex = index;
@@ -447,16 +422,7 @@ async function reverify(search: ChipSearch): Promise<{ done: RefineResult } | { 
 async function proposePatch(search: ChipSearch, attempt: number, latest: Data, outputSchema: JsonSchema): Promise<Data> {
   const { ctx, req, work, candidate } = search;
   const { node, base } = req;
-  const currentFiles: Record<string, string> = {};
-  let totalRead = 0;
-  for (const relPath of work.writeScope) {
-    if (totalRead >= 262144) break;
-    const body = await gitShowOptional(ctx, candidate, relPath, 65536);
-    if (body !== null) {
-      currentFiles[relPath] = body;
-      totalRead += Buffer.byteLength(body, 'utf8');
-    }
-  }
+  const inputs = await builderFiles(ctx, candidate, work.writeScope);
   const reply = await runStructuredSubagent(ctx, {
     role: 'prism-builder',
     mode: 'work_refine',
@@ -470,13 +436,13 @@ async function proposePatch(search: ChipSearch, attempt: number, latest: Data, o
       `and stay within budget allocations. Return ONLY a canonical work_design_patch JSON object with work="${node}" and ` +
       `complete file contents for each modified path in write_scope. Never modify governance/ or verify/, never repeat a prior failed attempt.`,
     data: {
-      work: node, attempt, max_attempts: work.maxAttempts,
+      '00_required_checks': work.gateSpec.required_checks ?? [], work: node, attempt, max_attempts: work.maxAttempts,
       frozen_commit: base,
       candidate_commit: candidate,
       write_scope: work.writeScope,
       atomic_gate: work.gateSpec, contract: work.contract, budget_yaml: work.budgetYaml,
-      oracle_script_readonly: work.oracleSnippet,
-      current_files: currentFiles,
+      oracle_script_readonly: work.oracleInput?.text ?? '', oracle_script_range: work.oracleInput?.info ?? null,
+      ...inputs,
       latest_gate: latest.gate,
       latest_measurement: latest.measurement,
       prior_attempts: search.history,
@@ -640,6 +606,7 @@ async function refine(search: ChipSearch, stage1: Data): Promise<RefineResult> {
     const parent = search.candidate;
     search.gate = gate;
     search.candidate = String(trial.candidate_commit);
+    const deltas = changes(latest.measurement, trial.measurement);
     search.latest = latest = trial;
     history.push({
       attempt,
@@ -647,7 +614,8 @@ async function refine(search: ChipSearch, stage1: Data): Promise<RefineResult> {
       parent_commit: parent,
       candidate_commit: search.candidate,
       patch_sha256: typeof trial.patch_sha256 === 'string' ? trial.patch_sha256 : '',
-      rationale,
+      rationale, changed_paths: Array.isArray(patch.files) ? patch.files.filter(record).map(f => f.path) : [],
+      measurement_changes: deltas.slice(0, 32), omitted_changes: Math.max(0, deltas.length - 32),
       reasons: Array.isArray(gate.reasons) ? gate.reasons : [],
       margins: record(gate.margins) ? gate.margins : {},
     });
@@ -699,11 +667,6 @@ export async function runChipRefineBlock(args: Data, ctx: Context): Promise<Refi
       search.progress('FAILED', `${req.node} 実行中に例外で中断: ${detail.slice(0, 140)}`, search.activeAttempt, gate);
     } catch { /* preserve original exception */ }
     throw err;
-  }
-  if (search.sessionLedgerDir) {
-    try {
-      rmSync(search.sessionLedgerDir, { recursive: true, force: true });
-    } catch { /* a leftover temporary ledger never changes the verdict */ }
   }
   return result;
 }
