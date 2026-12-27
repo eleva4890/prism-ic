@@ -63,4 +63,4 @@ jobs:
           py="$RUNNER_TEMP/prism-env/bin/python"
           out=$("$py" -m prism_runtime oracle-dag --root "$GITHUB_WORKSPACE/chip" --frozen "$BASE_SHA" --candidate "$HEAD_SHA" --pr-merge "$MERGE_SHA" --json)
           printf '%s\n' "$out"
-          "$py" -I -c 'import json, os, sys; d = json.loads(sys.argv[1]); open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8").write("phase={phase}\nresult={result}\n".format(**d))' "$out"
+          printf '%s\n' "$out" | "$py" -I -c 'import json, os, sys; d = json.load(sys.stdin); open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8").write("phase={phase}\nresult={result}\n".format(**d))'
