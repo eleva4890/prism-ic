@@ -39,20 +39,33 @@ def verify_pre_mortem_binding(
         return False, f'invalid mitigation_ref ({kind}:{target})'
 
     gates = (plan or {}).get('atomic_gates') if isinstance(plan, dict) else None
+    ig_cfg = (plan or {}).get('integration_gate') if isinstance(plan, dict) else None
+    ig_nodes = list(((plan or {}).get('dag') or {}).get('integration_nodes') or []) if isinstance(plan, dict) else []
+
+    def _resolve_gate(node_id: str) -> dict[str, Any] | None:
+        if isinstance(gates, dict) and node_id in gates and isinstance(gates[node_id], dict):
+            return gates[node_id]
+        if isinstance(ig_cfg, dict):
+            if ig_cfg.get('node') == node_id or (ig_cfg.get('node') is None and node_id in ig_nodes):
+                return ig_cfg
+        return None
+
     if kind == 'work_check':
-        if not isinstance(gates, dict) or work not in gates:
-            return False, f'work {work} not found in plan.atomic_gates'
-        req_checks = set(gates[work].get('required_checks') or [])
+        gate = _resolve_gate(work)
+        if gate is None:
+            return False, f'node {work} not found in plan.atomic_gates or integration_gate'
+        req_checks = set(gate.get('required_checks') or [])
         if target not in req_checks:
-            return False, f'check {target!r} missing from plan.atomic_gates.{work}.required_checks'
+            return False, f'check {target!r} missing from plan.{work}.required_checks'
         return True, f'{work}.required_checks[{target}]'
 
     if kind == 'work_corner':
-        if not isinstance(gates, dict) or work not in gates:
-            return False, f'work {work} not found in plan.atomic_gates'
-        corners = set(gates[work].get('corners') or [])
+        gate = _resolve_gate(work)
+        if gate is None:
+            return False, f'node {work} not found in plan.atomic_gates or integration_gate'
+        corners = set(gate.get('corners') or [])
         if target not in corners:
-            return False, f'corner {target!r} missing from plan.atomic_gates.{work}.corners'
+            return False, f'corner {target!r} missing from plan.{work}.corners'
         return True, f'{work}.corners[{target}]'
 
     if kind == 'plot_plan':
@@ -261,9 +274,26 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
     }
     if isinstance(cr, dict) and 'requires_repo_edit' in cr:
         cr_allowed.add('requires_repo_edit')
+    if isinstance(cr, dict) and 'hg2_closure_items' in cr:
+        cr_allowed.add('hg2_closure_items')
     fields(cr, cr_allowed, f'iterations[{idx}].critic_review')
     if 'requires_repo_edit' in cr and type(cr['requires_repo_edit']) is not bool:
         raise ValueError('critic.requires_repo_edit must be bool')
+    if 'hg2_closure_items' in cr:
+        # RB1-02 / RB2-03 / H-4: Validate structured HG2 closure items matching schemas.py (rationale optional/allowed)
+        if not isinstance(cr['hg2_closure_items'], list):
+            raise ValueError('critic.hg2_closure_items must be a list')
+        for c_item in cr['hg2_closure_items']:
+            c_allowed = {'id', 'node', 'check', 'summary'}
+            if isinstance(c_item, dict) and 'rationale' in c_item:
+                c_allowed.add('rationale')
+            fields(c_item, c_allowed, 'hg2_closure_item')
+            _clean_line(c_item['id'], 'hg2_closure_item.id', 48)
+            _clean_line(c_item['node'], 'hg2_closure_item.node', 64)
+            _clean_line(c_item['check'], 'hg2_closure_item.check', 80)
+            _clean_line(c_item['summary'], 'hg2_closure_item.summary', 240)
+            if 'rationale' in c_item:
+                _clean_line(c_item['rationale'], 'hg2_closure_item.rationale', 240)
     _clean_line(cr['model'], 'critic.model', 120)
     if hex_digest(cr['snapshot_sha256'], 'critic.snapshot_sha256') != snap:
         raise ValueError(f'iterations[{idx}].critic_review snapshot_sha256 mismatch')
@@ -290,20 +320,50 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
 
 
 def _validate_iteration(it: dict[str, Any], idx: int, policy: dict[str, Any]) -> dict[str, Any]:
-    fields(
-        it,
-        {
-            'iteration', 'snapshot_sha256', 'planner_blueprint', 'feasibility_evidence',
-            'walking_skeleton_evidence', 'challenger_review', 'critic_review',
-        },
-        f'iterations[{idx}]',
-    )
+    allowed_it = {
+        'iteration', 'snapshot_sha256', 'planner_blueprint', 'feasibility_evidence',
+        'walking_skeleton_evidence', 'challenger_review', 'critic_review',
+    }
+    if isinstance(it, dict) and 'oracle_audit_review' in it:
+        allowed_it.add('oracle_audit_review')
+    fields(it, allowed_it, f'iterations[{idx}]')
     if it['iteration'] != idx:
         raise ValueError(f'iterations[{idx}].iteration must equal {idx}')
     snap = hex_digest(it['snapshot_sha256'], f'iterations[{idx}].snapshot_sha256')
     _validate_planner_blueprint(it['planner_blueprint'], idx)
     fe_eval = validate_iteration_evidence(it, idx, snap, policy)
     _validate_reviews(it, idx, snap)
+    if 'oracle_audit_review' in it:
+        oa = it['oracle_audit_review']
+        if not isinstance(oa, dict):
+            raise ValueError(f'iterations[{idx}].oracle_audit_review must be an object')
+        # RB1-08 / RB2-02 / RC2-02: Validate full oracle_audit_review matching schemas.py (PASS | FINDINGS)
+        oa_allowed = {'model', 'verify_tree_sha256', 'verdict', 'findings', 'rationale'}
+        for opt_oa in ('snapshot_sha256', 'adversarial_checks_summary'):
+            if opt_oa in oa:
+                oa_allowed.add(opt_oa)
+        fields(oa, oa_allowed, f'iterations[{idx}].oracle_audit_review')
+        _clean_line(oa['model'], f'iterations[{idx}].oracle_audit_review.model', 120)
+        hex_digest(oa['verify_tree_sha256'], f'iterations[{idx}].oracle_audit_review.verify_tree_sha256')
+        if 'snapshot_sha256' in oa:
+            if hex_digest(oa['snapshot_sha256'], f'iterations[{idx}].oracle_audit_review.snapshot_sha256') != snap:
+                raise ValueError(f'iterations[{idx}].oracle_audit_review snapshot_sha256 mismatch')
+        if oa['verdict'] not in ('PASS', 'FINDINGS'):
+            raise ValueError(f'iterations[{idx}].oracle_audit_review.verdict must be PASS or FINDINGS')
+        if not isinstance(oa['findings'], list):
+            raise ValueError(f'iterations[{idx}].oracle_audit_review.findings must be a list')
+        if 'adversarial_checks_summary' in oa:
+            raw_acs = oa['adversarial_checks_summary']
+            if not isinstance(raw_acs, str) or not (1 <= len(raw_acs.strip()) <= 300):
+                raise ValueError(
+                    f'iterations[{idx}].oracle_audit_review.adversarial_checks_summary must be 1..300 chars'
+                )
+            _clean_line(raw_acs, f'iterations[{idx}].oracle_audit_review.adversarial_checks_summary', 300)
+        _clean_line(oa['rationale'], f'iterations[{idx}].oracle_audit_review.rationale', 300)
+        if oa['verdict'] == 'PASS' and any(
+            isinstance(f, dict) and f.get('severity') in ('P0', 'P1') for f in oa['findings']
+        ):
+            raise ValueError(f'iterations[{idx}].oracle_audit_review cannot PASS with P0/P1 findings')
     return fe_eval
 
 
@@ -345,6 +405,31 @@ def _classify_drift(
                 'category': 'Governance / Testbench Drift',
                 'summary': 'Ralplan 完了後に governance/* または verify/* が変更されており証跡と一致しません。',
                 'resolution': '現在のコミットスナップショットに対して Feasibility・Walking Skeleton・独立監査を再実行してください。',
+            })
+
+    # A-2 (K-23) + RB1-08: Bind oracle_audit_review.verify_tree_sha256 fail-closed to walking_skeleton_evidence.oracle_tree_sha256.
+    last_it = ralplan['iterations'][-1]
+    oa = last_it.get('oracle_audit_review')
+    if isinstance(oa, dict):
+        ws_oracle_sha = str((last_it.get('walking_skeleton_evidence') or {}).get('oracle_tree_sha256') or '')
+        oa_sha = str(oa.get('verify_tree_sha256') or '')
+        if not ws_oracle_sha or oa_sha != ws_oracle_sha:
+            hard_blockers.append({
+                'code': 'BLK-ORACLE-AUDIT-DRIFT',
+                'scope': 'verify/',
+                'category': 'Stale Oracle Audit (A-2)',
+                'summary': 'Oracle 監査後の verify/ ツリー変更または oracle_tree_sha256 欠落を検出しました。',
+                'resolution': '変更後の verify/ に対して Oracle 監査を再実行してください（免除不可）。',
+            })
+        if oa.get('verdict') != 'PASS' or any(
+            isinstance(f, dict) and f.get('severity') in ('P0', 'P1') for f in (oa.get('findings') or [])
+        ):
+            hard_blockers.append({
+                'code': 'BLK-ORACLE-AUDIT-FINDINGS',
+                'scope': 'verify/',
+                'category': 'Unresolved Oracle Audit Findings (A-2)',
+                'summary': 'Oracle 監査で P0/P1 の抜け穴指摘が未解消のまま残っています。',
+                'resolution': '指摘に対応する bad fixture を追加して Fail 確認後、Oracle 再監査で PASS を取得してください。',
             })
 
 
@@ -502,6 +587,29 @@ def _classify_reviews(
             'category': 'Peer Review Advisory',
             'summary': p1['summary'],
         })
+    # RB1-08: When oracle_audit_review is present, enforce cross-vendor model independence too.
+    oa = last.get('oracle_audit_review')
+    if isinstance(oa, dict):
+        oa_vendor = _resolve_vendor(str(oa.get('model') or ''))
+        if models is not None:
+            arch_v = _resolve_vendor(str(models.get('prism-architect') or ''))
+            bld_v = _resolve_vendor(str(models.get('prism-builder') or ''))
+            if not oa_vendor or oa_vendor in (arch_v, bld_v):
+                hard_blockers.append({
+                    'code': 'BLK-ORACLE-AUDIT-VENDOR',
+                    'scope': 'verify/',
+                    'category': 'Same-Vendor Oracle Audit Blocked',
+                    'summary': f'Oracle 監査 ({oa.get("model")}) が設計担当と同一または不明ベンダーです。',
+                    'resolution': 'Architect / Builder と異なるベンダーのモデルで Oracle 監査を実行してください。',
+                })
+        elif oa_vendor is None:
+            hard_blockers.append({
+                'code': 'BLK-ORACLE-AUDIT-VENDOR',
+                'scope': 'verify/',
+                'category': 'Unrecognized Oracle Audit Vendor',
+                'summary': f'Oracle 監査モデル ({oa.get("model")}) のベンダーを特定できません。',
+                'resolution': '検証可能な既知プロバイダ／モデルファミリを指定してください。',
+            })
 
 
 def _classify_assumptions(risks: RiskTiers, bp: dict[str, Any]) -> None:

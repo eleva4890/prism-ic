@@ -97,10 +97,11 @@ class PreHg1V14ToV22Tests(unittest.TestCase):
             budget = parse_quantities((chip / 'governance/budget.yaml').read_bytes())
             self.assertEqual(len(validate_plan(plan_doc, nodes, budget)), 64)
 
+            # H-2: root Work MAY use negative_only, but MUST supply non-empty pre_hg1_negative_only_reason.
             bad_root_plan = json.loads(json.dumps(plan_doc))
             bad_root_plan['atomic_gates']['W_analog']['pre_hg1_control_mode'] = 'negative_only'
-            bad_root_plan['atomic_gates']['W_analog']['pre_hg1_negative_only_reason'] = 'Not allowed on root'
-            with self.assertRaisesRegex(ValueError, 'requires at least one bind edge'):
+            bad_root_plan['atomic_gates']['W_analog'].pop('pre_hg1_negative_only_reason', None)
+            with self.assertRaisesRegex(ValueError, 'requires pre_hg1_negative_only_reason'):
                 validate_plan(bad_root_plan, nodes, budget)
 
             # Set up fixtures: good+bad for W_analog/W_digital, ONLY bad/ (no good/!) for W_layout
@@ -316,7 +317,9 @@ class PreHg1V14ToV22Tests(unittest.TestCase):
 
             # Run 2 (unchanged) -> both W_analog and W_digital hit cache!
             ev2 = run_ralplan_evidence_pass(chip, cache_dir=cache_dir, use_cache=True)
-            self.assertEqual(ev2['walking_skeleton_evidence'].get('cache_hits'), ['W_analog', 'W_digital'])
+            # H-5 (RC1-06): With 2 Works, 1 hits cache and 1 is deterministically spot-checked uncached
+            self.assertEqual(len(ev2['walking_skeleton_evidence'].get('cache_hits') or []), 1)
+            self.assertTrue(bool(ev2['oracle_controls'].get('spot_checked_work')))
 
             # Modify ONLY W_analog fixture -> W_digital still hits cache, W_analog re-runs!
             (chip / 'verify/fixtures/W_analog/good/design.json').write_text(
@@ -325,7 +328,11 @@ class PreHg1V14ToV22Tests(unittest.TestCase):
             _git(chip, 'add', '--all')
             _git(chip, 'commit', '-q', '-m', 'update W_analog fixture only')
             ev3 = run_ralplan_evidence_pass(chip, cache_dir=cache_dir, use_cache=True)
-            self.assertEqual(ev3['walking_skeleton_evidence'].get('cache_hits'), ['W_digital'])
+            # W_analog MUST NOT hit cache; W_digital hits cache unless it was the H-5 spot-checked Work
+            hits3 = ev3['walking_skeleton_evidence'].get('cache_hits') or []
+            spot3 = ev3['oracle_controls'].get('spot_checked_work')
+            self.assertNotIn('W_analog', hits3)
+            self.assertTrue('W_digital' in hits3 or spot3 == 'W_digital')
 
             # Fast check mode sets consensus_eligible=False and MUST block HG1 consensus!
             ev_fast = run_ralplan_evidence_pass(chip, check_mode='fast', cache_dir=cache_dir, use_cache=True)

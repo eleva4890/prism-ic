@@ -7,6 +7,36 @@ from .work_contract import validate_oracle_path
 
 SCHEMA = 'prism.development-plan/v1'
 PLAN_PATH = 'governance/plan.json'
+VALID_CHECK_STAGES = ('formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim', 'connectivity', 'shuttle_precheck')
+TOP_REQUIRED_STAGES = ('drc', 'lvs', 'pex_post_sim')
+VALID_CHECK_TIERS = ('T0', 'T1', 'T2')
+VALID_CALIBRATION_EVIDENCE = ('full_good', 't1_worst_corner', 'small_reference', 'predicate_unit', 'negative_only')
+
+
+def _validate_check_stages(raw, required_checks, label):
+    if not isinstance(raw, dict):
+        raise ValueError(f'{label} must be an object mapping check IDs to stages')
+    req_set = set(required_checks)
+    seen = set()
+    for chk, st in raw.items():
+        chk_clean = text(chk, label)
+        if chk_clean != chk or chk_clean not in req_set:
+            raise ValueError(f'{label} references undeclared check: {chk!r}')
+        if st not in VALID_CHECK_STAGES:
+            raise ValueError(f'{label}.{chk_clean} must be one of {VALID_CHECK_STAGES}, got {st!r}')
+        seen.add(chk_clean)
+    missing = sorted(req_set - seen)
+    if missing:
+        raise ValueError(f'{label} must classify every required_check; missing: {missing}')
+
+
+def _validate_waived_stages(raw, label):
+    if not isinstance(raw, dict):
+        raise ValueError(f'{label} must be an object mapping waived stage names to owner reasons')
+    for st, reason in raw.items():
+        if st not in TOP_REQUIRED_STAGES:
+            raise ValueError(f'{label} may only waive top stages {TOP_REQUIRED_STAGES}, got {st!r}')
+        text(reason, f'{label}.{st}')
 
 
 def _unique_strings(value, label, *, allow_empty=False):
@@ -32,6 +62,8 @@ def _validate_compute_and_abort(plan):
     allowed_cb = {'hard_cap_usd_cents', 'max_tokens', 'max_cpu_minutes', 'reserve_pct', 'warn_pct', 'stop_pct'}
     if isinstance(cb, dict) and 'billing_mode' in cb:
         allowed_cb.add('billing_mode')
+    if isinstance(cb, dict) and 'pre_hg1_max_cpu_minutes' in cb:
+        allowed_cb.add('pre_hg1_max_cpu_minutes')
     fields(cb, allowed_cb, 'compute_budget')
     billing_mode = cb.get('billing_mode', 'metered')
     if billing_mode not in ('metered', 'subscription', 'included'):
@@ -39,7 +71,9 @@ def _validate_compute_and_abort(plan):
     min_usd = 0 if billing_mode in ('subscription', 'included') else 1
     _int_range(cb['hard_cap_usd_cents'], 'compute_budget.hard_cap_usd_cents', min_usd, 100_000_000)
     _int_range(cb['max_tokens'], 'compute_budget.max_tokens', 1000, 10_000_000_000)
-    _int_range(cb['max_cpu_minutes'], 'compute_budget.max_cpu_minutes', 1, 1_000_000)
+    max_cpu = _int_range(cb['max_cpu_minutes'], 'compute_budget.max_cpu_minutes', 1, 1_000_000)
+    if 'pre_hg1_max_cpu_minutes' in cb:
+        _int_range(cb['pre_hg1_max_cpu_minutes'], 'compute_budget.pre_hg1_max_cpu_minutes', 1, max_cpu)
     _int_range(cb['reserve_pct'], 'compute_budget.reserve_pct', 5, 40)
     warn = _int_range(cb['warn_pct'], 'compute_budget.warn_pct', 10, 99)
     stop = _int_range(cb['stop_pct'], 'compute_budget.stop_pct', 50, 100)
@@ -86,6 +120,18 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
                 raise ValueError('ralplan.wrap_up_sec must be less than ralplan.step_sec')
     if isinstance(plan, dict) and 'integration_gate' in plan:
         allowed_top.add('integration_gate')
+    if isinstance(plan, dict) and 'max_oracle_amendments' in plan:
+        allowed_top.add('max_oracle_amendments')
+        _int_range(plan['max_oracle_amendments'], 'max_oracle_amendments', 0, 5)
+    if isinstance(plan, dict) and 'measurement_tolerances' in plan:
+        allowed_top.add('measurement_tolerances')
+        mt = plan['measurement_tolerances']
+        if not isinstance(mt, dict):
+            raise ValueError('measurement_tolerances must be an object mapping metric keys to nonnegative integers')
+        for mk, mv in mt.items():
+            text(mk, 'measurement_tolerances')
+            if type(mv) is not int or mv < 0:
+                raise ValueError(f'measurement_tolerances.{mk} must be a nonnegative integer')
     fields(plan, allowed_top, 'development plan')
     if plan['schema'] != SCHEMA or type(plan['epoch']) is not int or plan['epoch'] != epoch:
         raise ValueError('unsupported development plan schema or epoch')
@@ -128,16 +174,18 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
             allowed_gate_keys.add('expected_fail_checks')
         if 'reads_allocations_of' in gate:
             allowed_gate_keys.add('reads_allocations_of')
+        if 'check_stages' in gate:
+            allowed_gate_keys.add('check_stages')
+        if 'check_tiers' in gate:
+            allowed_gate_keys.add('check_tiers')
+        if 'pre_hg1_calibration_evidence' in gate:
+            allowed_gate_keys.add('pre_hg1_calibration_evidence')
         fields(gate, allowed_gate_keys, f'atomic_gates.{work_id}')
         ctrl_mode = gate.get('pre_hg1_control_mode', 'full')
         if ctrl_mode not in ('full', 'negative_only'):
             raise ValueError(f'atomic_gates.{work_id}.pre_hg1_control_mode must be full or negative_only')
         if ctrl_mode == 'negative_only':
-            upstream_works = {src for src, _port in node.binds if src in work_id_set}
-            if not upstream_works:
-                raise ValueError(
-                    f'atomic_gates.{work_id}: negative_only requires at least one bind edge from an upstream Work'
-                )
+            # H-2: Root/upstream-less Works (e.g. oscillators) are also permitted negative_only with explicit reason.
             if 'pre_hg1_negative_only_reason' not in gate:
                 raise ValueError(
                     f'atomic_gates.{work_id}: negative_only requires pre_hg1_negative_only_reason'
@@ -145,6 +193,19 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
             text(gate['pre_hg1_negative_only_reason'], f'atomic_gates.{work_id}.pre_hg1_negative_only_reason')
         elif 'pre_hg1_negative_only_reason' in gate:
             text(gate['pre_hg1_negative_only_reason'], f'atomic_gates.{work_id}.pre_hg1_negative_only_reason')
+        if 'pre_hg1_calibration_evidence' in gate:
+            if gate['pre_hg1_calibration_evidence'] not in VALID_CALIBRATION_EVIDENCE:
+                raise ValueError(
+                    f'atomic_gates.{work_id}.pre_hg1_calibration_evidence must be one of {VALID_CALIBRATION_EVIDENCE}'
+                )
+        if 'check_tiers' in gate:
+            ct = gate['check_tiers']
+            if not isinstance(ct, dict):
+                raise ValueError(f'atomic_gates.{work_id}.check_tiers must be an object')
+            for tk, tv in ct.items():
+                text(tk, f'atomic_gates.{work_id}.check_tiers')
+                if tv not in VALID_CHECK_TIERS:
+                    raise ValueError(f'atomic_gates.{work_id}.check_tiers.{tk} must be one of {VALID_CHECK_TIERS}')
         if 'fast_check_supported' in gate and type(gate['fast_check_supported']) is not bool:
             raise ValueError(f'atomic_gates.{work_id}.fast_check_supported must be bool')
         if 'require_area_estimate' in gate and type(gate['require_area_estimate']) is not bool:
@@ -171,7 +232,16 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
         text(gate['recipe'], f'atomic_gates.{work_id}.recipe')
         text(gate['testbench'], f'atomic_gates.{work_id}.testbench')
         _unique_strings(gate['corners'], f'atomic_gates.{work_id}.corners')
-        _unique_strings(gate['required_checks'], f'atomic_gates.{work_id}.required_checks')
+        req_checks = _unique_strings(gate['required_checks'], f'atomic_gates.{work_id}.required_checks')
+        if 'check_stages' in gate:
+            _validate_check_stages(gate['check_stages'], req_checks, f'atomic_gates.{work_id}.check_stages')
+        if 'check_tiers' in gate:
+            # RB1-09: check_tiers keys must be declared in required_checks
+            unknown_tier_keys = sorted(set(gate['check_tiers'].keys()) - req_checks)
+            if unknown_tier_keys:
+                raise ValueError(
+                    f'atomic_gates.{work_id}.check_tiers references undeclared check(s): {unknown_tier_keys}'
+                )
         axes = _unique_strings(gate['budget_axes'], f'atomic_gates.{work_id}.budget_axes')
         if isinstance(allocations, dict) and work_id in allocations:
             allowed_axes = set(allocations[work_id].keys())
@@ -194,7 +264,7 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
         if not isinstance(ig, dict):
             raise ValueError('integration_gate must be an object')
         allowed_ig = {'oracle_cmd', 'recipe', 'corners', 'required_checks'}
-        for opt in ('node', 'testbench'):
+        for opt in ('node', 'testbench', 'check_stages', 'waived_stages', 'pre_hg1_control_mode', 'pre_hg1_negative_only_reason'):
             if opt in ig:
                 allowed_ig.add(opt)
         fields(ig, allowed_ig, 'integration_gate')
@@ -203,7 +273,20 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
         if 'testbench' in ig:
             text(ig['testbench'], 'integration_gate.testbench')
         _unique_strings(ig['corners'], 'integration_gate.corners')
-        _unique_strings(ig['required_checks'], 'integration_gate.required_checks')
+        ig_req = _unique_strings(ig['required_checks'], 'integration_gate.required_checks')
+        if 'check_stages' in ig:
+            _validate_check_stages(ig['check_stages'], ig_req, 'integration_gate.check_stages')
+        if 'waived_stages' in ig:
+            _validate_waived_stages(ig['waived_stages'], 'integration_gate.waived_stages')
+        ig_ctrl_mode = ig.get('pre_hg1_control_mode', 'full')
+        if ig_ctrl_mode not in ('full', 'negative_only'):
+            raise ValueError('integration_gate.pre_hg1_control_mode must be full or negative_only')
+        if ig_ctrl_mode == 'negative_only':
+            if 'pre_hg1_negative_only_reason' not in ig:
+                raise ValueError('integration_gate: negative_only requires pre_hg1_negative_only_reason')
+            text(ig['pre_hg1_negative_only_reason'], 'integration_gate.pre_hg1_negative_only_reason')
+        elif 'pre_hg1_negative_only_reason' in ig:
+            text(ig['pre_hg1_negative_only_reason'], 'integration_gate.pre_hg1_negative_only_reason')
         if not integrations:
             raise ValueError('integration_gate requires at least one Integration node in DAG')
         if 'node' in ig:

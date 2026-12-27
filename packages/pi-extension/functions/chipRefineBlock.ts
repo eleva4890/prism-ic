@@ -1,4 +1,5 @@
-import { rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { JsonSchema, JsonValue, WorkflowFunctionContext } from 'pi-extensible-workflows/types';
 import { canonical, record } from './analysis.ts';
@@ -233,34 +234,42 @@ async function runOracleWork(
     shellEnv.PRISM_ORACLE_TIMEOUT = String(req.timeoutSec);
     cmd += ' --timeout "$PRISM_ORACLE_TIMEOUT"';
   }
-  if (patch !== undefined) {
-    const payload = canonical(patch);
-    if (Buffer.byteLength(payload, 'utf8') > 524288) throw new Error('work_design_patch payload exceeds 512 KiB');
-    shellEnv.PRISM_PATCH_PAYLOAD = payload;
-    cmd = `printf '%s' "$PRISM_PATCH_PAYLOAD" | ${cmd} --patch -`;
+  let patchTmpDir: string | null = null;
+  try {
+    if (patch !== undefined) {
+      const payload = canonical(patch);
+      if (Buffer.byteLength(payload, 'utf8') > 524288) throw new Error('work_design_patch payload exceeds 512 KiB');
+      patchTmpDir = mkdtempSync(join(tmpdir(), 'prism-patch-'));
+      const patchFile = join(patchTmpDir, 'patch.json');
+      writeFileSync(patchFile, payload, { encoding: 'utf8', mode: 0o600 });
+      shellEnv.PRISM_PATCH_FILE = patchFile;
+      cmd = `${cmd} --patch - < "$PRISM_PATCH_FILE"`;
+    }
+    const timeoutMs = Math.max(120_000, ((req.timeoutSec ?? 120) + 30) * 1000);
+    const result = await ctx.shell(cmd, { timeoutMs, env: shellEnv });
+    if (result.exitCode === 2) return classifyBlockedOracle(result.stdout, patch !== undefined);
+    if ((result.exitCode !== 0 && result.exitCode !== 1) || Buffer.byteLength(result.stdout, 'utf8') > 524288) {
+      throw new Error(`PRISM chip verification blocked: oracle-work (exit ${result.exitCode})`);
+    }
+    const data: JsonValue = JSON.parse(result.stdout);
+    if (
+      !record(data) ||
+      data.work !== req.node ||
+      data.frozen_commit !== req.base ||
+      !commitHex(data.candidate_commit) ||
+      data.can_promote !== false ||
+      !record(data.gate) ||
+      data.gate.result !== (result.exitCode === 0 ? 'Pass' : 'Fail')
+    ) {
+      throw new Error('Unexpected chip oracle-work response');
+    }
+    if (req.repoId !== undefined && (data.freeze_verified !== true || data.work_released !== true)) {
+      throw new Error('Unverified HG1 Freeze on chip oracle-work response');
+    }
+    return { kind: 'ok', report: data };
+  } finally {
+    if (patchTmpDir !== null) rmSync(patchTmpDir, { recursive: true, force: true });
   }
-  const timeoutMs = Math.max(120_000, ((req.timeoutSec ?? 120) + 30) * 1000);
-  const result = await ctx.shell(cmd, { timeoutMs, env: shellEnv });
-  if (result.exitCode === 2) return classifyBlockedOracle(result.stdout, patch !== undefined);
-  if ((result.exitCode !== 0 && result.exitCode !== 1) || Buffer.byteLength(result.stdout, 'utf8') > 524288) {
-    throw new Error(`PRISM chip verification blocked: oracle-work (exit ${result.exitCode})`);
-  }
-  const data: JsonValue = JSON.parse(result.stdout);
-  if (
-    !record(data) ||
-    data.work !== req.node ||
-    data.frozen_commit !== req.base ||
-    !commitHex(data.candidate_commit) ||
-    data.can_promote !== false ||
-    !record(data.gate) ||
-    data.gate.result !== (result.exitCode === 0 ? 'Pass' : 'Fail')
-  ) {
-    throw new Error('Unexpected chip oracle-work response');
-  }
-  if (req.repoId !== undefined && (data.freeze_verified !== true || data.work_released !== true)) {
-    throw new Error('Unverified HG1 Freeze on chip oracle-work response');
-  }
-  return { kind: 'ok', report: data };
 }
 
 /** Exit code 2 is a repeated patch, an exhausted compute budget, or a real fault that must stop the workflow. */

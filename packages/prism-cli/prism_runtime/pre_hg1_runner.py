@@ -14,19 +14,26 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 from subprocess import TimeoutExpired
+from time import monotonic
 from typing import Any
+import yaml
 
+from prism_core.assumptions import ASSUMPTIONS_PATH, validate_assumptions
 from prism_core.canonical import canonical, commit_sha
+from prism_core.compute_budget import evaluate_pre_hg1_budget
+from prism_core.connectivity import CONNECTIVITY_PATH, validate_connectivity
 from prism_core.dag import compile_dag
 from prism_core.graph_compiler import compile_execution_graph
 from prism_core.plan import PLAN_PATH
+from prism_core.plan_lint import lint_unreferenced_numeric_prose
 from prism_core.pre_hg1 import resolve_reserve_policy, validate_feasibility_study
 from prism_core.work_contract import validate_oracle_path
 
 from .documents import parse_dag, parse_json, parse_quantities
-from .git_snapshot import Revision, git, require_external
+from .git_snapshot import Revision, check_snapshot_capacity, git, require_external
 from .interview_session import (
     build_starter_intent_spec,
     format_interview_report_text,
@@ -44,10 +51,12 @@ from .pre_hg1_controls import (
     _read_work_cache,
     _write_work_cache,
     exec_in_sandbox,
+    probe_integration_oracle_controls,
     probe_l1_oracle_controls,
     probe_work_oracle_controls,
     probe_write_scope_tamper_lock,
 )
+from .pre_hg1_ledger import read_pre_hg1_cpu_ledger, write_pre_hg1_cpu_ledger
 from .progress import ProgressEmitter, resolve_default_progress_path
 from .toolchain_runner import check_toolchain, has_toolchain_declaration, resolve_oracle_toolchain_env
 
@@ -447,6 +456,12 @@ def _probe_real_works(
         return {wid: detail for wid, (passed, detail) in zip(work_ids, pool.map(probe, work_ids)) if not passed}
 
 
+def _process_cpu_ms() -> int:
+    """K-50: Return cumulative process + children CPU time in milliseconds."""
+    t = os.times()
+    return int((t.user + t.system + t.children_user + t.children_system) * 1000)
+
+
 def _work_state(wid: str, controls: dict[str, Any], failed: list[str], executed: list[str], unimplemented: dict[str, str]) -> str:
     if wid in failed:
         return 'ControlsFail' if controls['present'] else 'Fail'
@@ -469,10 +484,13 @@ def run_ralplan_evidence_pass(
     check_mode: str = 'full',
     cache_dir: Path | None = None,
     use_cache: bool = False,
+    pre_hg1_budget_ledger: Path | None = None,
 ) -> dict[str, Any]:
     """Run deterministic Feasibility Study + Walking Skeleton + Write-Scope Tamper Probe for one ralplan iteration."""
     if check_mode not in ('full', 'fast'):
         raise ValueError('check_mode must be full or fast')
+    _pass_start_mono = monotonic()
+    _pass_start_cpu_ms = _process_cpu_ms()
     root_path = Path(root)
     commit = _resolve_commit(root_path, revision)
     files = Revision.at(root_path, commit).read_head()
@@ -483,9 +501,60 @@ def run_ralplan_evidence_pass(
     halted = _check_contract(ctx)
     if halted is not None:
         return halted
+    plan_for_cap = parse_json(files[PLAN_PATH]) if PLAN_PATH in files else {}
+    ws_count = sum(
+        len(t.get('write_scope') or [])
+        for t in (plan_for_cap.get('subagent_tasks') or {}).values()
+        if isinstance(t, dict)
+    )
+    cap = check_snapshot_capacity(root_path, commit, planned_write_scope_count=ws_count)
+    if not cap['ok']:
+        return ctx.halt(
+            'Snapshot Capacity Pre-Check',
+            f'Repository snapshot capacity exceeded: {"; ".join(cap["blockers"])}',
+            [{
+                'code': 'SNAPSHOT_CAPACITY_EXCEEDED',
+                'target': 'repository',
+                'node': 'skeleton',
+                'actual': f'{cap["projected_files"]} files / {cap["total_bytes"]} bytes',
+                'threshold': 'snapshot limits',
+                'next_action': '不要な大容量ファイルを .gitignore または外部成果物ディレクトリへ移し、コミット後に再実行してください',
+                'owner': 'human',
+            }],
+            'snapshot_capacity_exceeded',
+            '; '.join(cap['blockers']),
+            snapshot_capacity=cap,
+        )
     toolchain_provenance, halted = _check_toolchain(ctx)
     if halted is not None:
         return halted
+    # K-50 / RA3-01: Pre-check HMAC-verified cumulative Pre-HG1 CPU budget BEFORE running Feasibility/L1/Work controls!
+    prior_pre_hg1_ms = 0
+    if pre_hg1_budget_ledger is not None:
+        require_external(root_path, pre_hg1_budget_ledger)
+        prior_pre_hg1_ms = read_pre_hg1_cpu_ledger(pre_hg1_budget_ledger)
+        cb_pre = plan_for_cap.get('compute_budget') if isinstance(plan_for_cap.get('compute_budget'), dict) else {}
+        if cb_pre and prior_pre_hg1_ms > 0:
+            pre_check_bud = evaluate_pre_hg1_budget(cb_pre, spent_pre_hg1_cpu_ms=prior_pre_hg1_ms)
+            if pre_check_bud.get('budget_reached'):
+                planned_works = list((plan_for_cap.get('dag') or {}).get('work_nodes') or [])
+                return ctx.halt(
+                    'Pre-HG1 CPU Budget Check',
+                    f'Pre-HG1 CPU cap already reached ({pre_check_bud["spent_cpu_minutes"]}/{pre_check_bud["pre_hg1_max_cpu_minutes"]} min)',
+                    [{
+                        'code': 'PRE_HG1_BUDGET_REACHED',
+                        'target': 'compute_budget.pre_hg1_max_cpu_minutes',
+                        'node': 'budget',
+                        'actual': f'{pre_check_bud["spent_cpu_minutes"]} min (unverified: {", ".join(planned_works)})'[:180],
+                        'threshold': f'<= {pre_check_bud["pre_hg1_max_cpu_minutes"]} min',
+                        'next_action': 'Pre-HG1 CPU 予算上限に到達したため検査開始前に停止しました。計画を見直すか上限を確認してください',
+                        'owner': 'human',
+                    }],
+                    'pre_hg1_budget_reached',
+                    f'Pre-HG1 CPU cap already reached ({pre_check_bud["spent_cpu_minutes"]}/{pre_check_bud["pre_hg1_max_cpu_minutes"]} min); unverified works: {planned_works}',
+                    pre_hg1_budget=pre_check_bud,
+                    unverified_works=planned_works,
+                )
     feas = _run_feasibility(ctx, feasibility_cmd, timeout)
     ctx.interview = emitter.interview_context() if emitter is not None else {}
     feas_ev = {'snapshot_sha256': snap_sha, 'report_sha256': feas['report_sha256'], 'report': feas['report']}
@@ -495,6 +564,72 @@ def run_ralplan_evidence_pass(
     nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
     budget = parse_quantities(files[BUDGET_PATH])
     plan = parse_json(files[PLAN_PATH])
+    assumptions_summary: dict[str, Any] | None = None
+    if ASSUMPTIONS_PATH in files:
+        try:
+            raw_assump = yaml.safe_load(files[ASSUMPTIONS_PATH].decode('utf-8'))
+            assumptions_summary = validate_assumptions(
+                raw_assump,
+                valid_works={n.id for n in nodes if n.kind == 'Work'},
+                valid_nodes={n.id for n in nodes},
+                epoch=plan.get('epoch'),
+            )
+        except (ValueError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            return ctx.halt(
+                'Assumptions Validation',
+                f'{ASSUMPTIONS_PATH} validation failed: {str(exc)[:120]}',
+                [{
+                    'code': 'ASSUMPTIONS_INVALID',
+                    'target': ASSUMPTIONS_PATH,
+                    'node': 'skeleton',
+                    'actual': str(exc)[:160],
+                    'threshold': '正規 prism.assumptions/v1 仮置き台帳',
+                    'next_action': f'{ASSUMPTIONS_PATH} の構文・整数値・参照ノードを修正してください',
+                    'owner': 'human',
+                }],
+                'assumptions_invalid',
+                str(exc)[:180],
+            )
+    connectivity_report: dict[str, Any] | None = None
+    if CONNECTIVITY_PATH in files:
+        try:
+            raw_conn = yaml.safe_load(files[CONNECTIVITY_PATH].decode('utf-8'))
+            valid_nodes = {n.id for n in nodes}
+            connectivity_report = validate_connectivity(raw_conn, valid_nodes=valid_nodes, epoch=plan.get('epoch'))
+        except (ValueError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            return ctx.halt(
+                'Connectivity Validation',
+                f'{CONNECTIVITY_PATH} validation failed: {str(exc)[:120]}',
+                [{
+                    'code': 'CONNECTIVITY_INVALID',
+                    'target': CONNECTIVITY_PATH,
+                    'node': 'skeleton',
+                    'actual': str(exc)[:160],
+                    'threshold': '正規 prism.connectivity/v1 結線表',
+                    'next_action': f'{CONNECTIVITY_PATH} の構文とネット定義を修正してコミットしてください',
+                    'owner': 'human',
+                }],
+                'connectivity_invalid',
+                str(exc)[:180],
+            )
+        if not connectivity_report['ok']:
+            first_blk = connectivity_report['blockers'][0]
+            return ctx.halt(
+                'Connectivity Validation',
+                f'Connectivity check failed ({connectivity_report["blocker_count"]} blocker(s)): {first_blk["code"]} on {first_blk["net"]}',
+                [{
+                    'code': f'CONNECTIVITY_{blk["code"]}',
+                    'target': blk['net'][:64],
+                    'node': 'skeleton',
+                    'actual': blk['detail'][:160],
+                    'threshold': '全ネットの駆動元・受信先・バス幅整合',
+                    'next_action': f'{CONNECTIVITY_PATH} と各ブロックのインターフェース結線を修正してください',
+                    'owner': 'ai',
+                } for blk in connectivity_report['blockers'][:8]],
+                'connectivity_mismatch',
+                first_blk['detail'][:180],
+                connectivity_report=connectivity_report,
+            )
     prism_cfg = parse_json(files['prism.json']) if 'prism.json' in files else None
     models = prism_cfg.get('models') if isinstance(prism_cfg, dict) else None
     compiled_graph = compile_execution_graph(nodes, plan, budget, models=models if isinstance(models, dict) else None)
@@ -505,6 +640,8 @@ def run_ralplan_evidence_pass(
         skeleton_status='Running',
     )
 
+    work_ids = [n.id for n in nodes if n.kind == 'Work']
+
     eff_timeout = _resolve_oracle_timeout(files, timeout)
     l1_res = run_l1_oracle(root_path, commit, oracle_cmd=l1_cmd, timeout=eff_timeout)
     l1_blockers = list(l1_res['measurement']['blockers'])
@@ -513,11 +650,14 @@ def run_ralplan_evidence_pass(
         l1_blockers.append(f'l1_controls_failed:{l1_ctrl["detail"]}')
     l1_ok = len(l1_blockers) == 0
 
-    work_ids = [n.id for n in nodes if n.kind == 'Work']
     controls = probe_work_oracle_controls(
         files, plan, budget, compiled_graph, commit, work_ids,
         max_workers=max_workers, timeout=eff_timeout, check_mode=check_mode, cache_dir=cache_dir, use_cache=use_cache,
     )
+    integ_ctrl = probe_integration_oracle_controls(
+        files, plan, commit, timeout=eff_timeout, check_mode=check_mode,
+    )
+    ig_ok = (not integ_ctrl['present']) or bool(integ_ctrl['passed'])
     # With controls, only the A_budget_check conservation is evaluated: unimplemented real Works must not crash the pass.
     dag_options: dict[str, Any] = (
         {'status_only': True} if controls['present'] else {'max_workers': max_workers, 'progress_emitter': emitter}
@@ -564,19 +704,50 @@ def run_ralplan_evidence_pass(
             skel_ev['unimplemented_work_details'] = unimplemented
         if controls.get('negative_only_works'):
             skel_ev['negative_only_works'] = dict(controls['negative_only_works'])
+            skel_ev['layout_unverified_notices'] = {
+                wid: '実レイアウトでこのチェックを通した実績はまだありません（negative_only）'
+                for wid in sorted(controls['negative_only_works'])
+            }
     if check_mode != 'full':
         skel_ev['check_mode'] = check_mode
         skel_ev['consensus_eligible'] = False
     if controls.get('cache_hits'):
         skel_ev['cache_hits'] = list(controls['cache_hits'])
+    if integ_ctrl['configured']:
+        skel_ev['integration_controls_present'] = bool(integ_ctrl['present'])
+        skel_ev['integration_controls_passed'] = bool(integ_ctrl['passed'])
+        if not integ_ctrl['present']:
+            skel_ev['integration_controls_notice'] = 'トップ統合の対照試験は未実施（verify/fixtures/<TopIntegrationID>/{good,bad} 未配置）'
+        elif integ_ctrl.get('negative_only'):
+            skel_ev['integration_controls_notice'] = str(integ_ctrl.get('positive_unverified_notice') or '')
 
-    skeleton_ok = l1_ok and dag_ok and tamper_ok
-    status = 'EVIDENCE_READY' if feas['evaluation']['reserve_ok'] and skeleton_ok else 'MECHANICAL_BLOCKED'
+    skeleton_ok = l1_ok and dag_ok and tamper_ok and ig_ok
+    # RC1-04 (F-1): Non-blocking numeric prose lint for governance/plan.json, contract.json, budget.yaml
+    contract_doc = parse_json(files[CONTRACT_PATH]) if CONTRACT_PATH in files else None
+    budget_text = files[BUDGET_PATH].decode('utf-8', errors='replace') if BUDGET_PATH in files else ''
+    plan_lint = lint_unreferenced_numeric_prose(plan=plan, budget_text=budget_text, contract=contract_doc)
+    # RC1-03 / RB2-05 / RB2-07 / K-50 (H-1): Accumulate real process+children CPU time (or wall fallback)
+    # into HMAC-authenticated external ledger when provided; omit when unconfigured so payload stays deterministic.
+    pre_hg1_budget: dict[str, Any] | None = None
+    if pre_hg1_budget_ledger is not None:
+        require_external(root_path, pre_hg1_budget_ledger)
+        wall_ms = max(1, int((monotonic() - _pass_start_mono) * 1000))
+        cpu_delta_ms = max(0, _process_cpu_ms() - _pass_start_cpu_ms)
+        measured_ms = max(cpu_delta_ms, wall_ms)
+        total_ms = prior_pre_hg1_ms + measured_ms
+        write_pre_hg1_cpu_ledger(pre_hg1_budget_ledger, total_ms)
+        cb_policy = plan.get('compute_budget') if isinstance(plan.get('compute_budget'), dict) else {}
+        if cb_policy:
+            pre_hg1_budget = evaluate_pre_hg1_budget(cb_policy, spent_pre_hg1_cpu_ms=total_ms)
+    budget_ok = not bool(pre_hg1_budget and pre_hg1_budget.get('budget_reached'))
+
+    status = 'EVIDENCE_READY' if feas['evaluation']['reserve_ok'] and skeleton_ok and budget_ok else 'MECHANICAL_BLOCKED'
     blocked_reasons = build_pre_hg1_blocked_reasons(
         feas_eval=feas['evaluation'],
         feas_report=feas['report'],
         l1_blockers=l1_blockers,
         controls=controls,
+        integration_controls=integ_ctrl,
         failed_works=failed,
         budget_verdict=b_verdict,
         budget_reasons=b_reasons,
@@ -584,6 +755,16 @@ def run_ralplan_evidence_pass(
         budget_doc=budget,
         tamper_ok=tamper_ok,
     )
+    if not budget_ok and pre_hg1_budget is not None:
+        blocked_reasons.append({
+            'code': 'PRE_HG1_BUDGET_REACHED',
+            'target': 'compute_budget.pre_hg1_max_cpu_minutes',
+            'node': 'budget',
+            'actual': f'{pre_hg1_budget["spent_cpu_minutes"]} min',
+            'threshold': f'<= {pre_hg1_budget["pre_hg1_max_cpu_minutes"]} min',
+            'next_action': 'Pre-HG1 CPU 予算上限に到達しました。計画を見直すか pre_hg1_max_cpu_minutes を確認してください',
+            'owner': 'human',
+        })
     payload = {
         **ctx.header(),
         'min_reserve_permille': feas['min_reserve_permille'],
@@ -599,7 +780,13 @@ def run_ralplan_evidence_pass(
         'compiled_graph_sha256': compiled_graph['compiled_graph_sha256'],
         'critical_path_works': compiled_graph['critical_path_works'],
         'max_parallelism': compiled_graph['max_parallelism'],
+        'snapshot_capacity': cap,
+        'plan_lint': plan_lint,
+        **({'pre_hg1_budget': pre_hg1_budget} if pre_hg1_budget is not None else {}),
         **({'oracle_controls': controls} if controls['present'] else {}),
+        **({'integration_controls': integ_ctrl} if integ_ctrl['configured'] else {}),
+        **({'connectivity_report': connectivity_report} if connectivity_report is not None else {}),
+        **({'assumptions_summary': assumptions_summary} if assumptions_summary is not None else {}),
         **({'l1_controls': l1_ctrl} if l1_ctrl['present'] else {}),
         **({'toolchain_provenance': toolchain_provenance} if toolchain_provenance is not None else {}),
     }
@@ -629,6 +816,7 @@ __all__ = [
     'compile_hg1_pdr_bundle',
     'compute_pre_hg1_snapshot_sha256',
     'format_interview_report_text',
+    'probe_integration_oracle_controls',
     'probe_l1_oracle_controls',
     'probe_work_oracle_controls',
     'probe_write_scope_tamper_lock',

@@ -12,15 +12,20 @@ registerHooks({ resolve(id, context, next) {
 }});
 
 let override;
+let lastLaunchTimeoutMs;
 export function nextChild(code) { override = code; }
-export function launch() {
+export function getLastLaunchTimeoutMs() { return lastLaunchTimeoutMs; }
+export function launch(timeoutMs) {
+  lastLaunchTimeoutMs = timeoutMs;
   const image = process.env.PRISM_TEST_DOCKER_IMAGE;
-  const options = {env: {PATH: '/usr/bin:/bin'}, cwd: '/', stdio: ['pipe','pipe','ignore']};
+  const effEnv = { PATH: '/usr/bin:/bin', ...(typeof timeoutMs === 'number' ? { PRISM_WORKER_TIMEOUT_MS: String(timeoutMs) } : {}) };
+  const options = {env: effEnv, cwd: '/', stdio: ['pipe','pipe','ignore']};
   const code = override;
   override = undefined;
   if (image && !/^sha256:[0-9a-f]{64}$/.test(image)) throw Error('Invalid test image');
+  const timeoutFlag = typeof timeoutMs === 'number' ? ['-e', `PRISM_WORKER_TIMEOUT_MS=${timeoutMs}`] : [];
   const child = code ? spawn(process.execPath, ['-e', code], options) : image ?
-    spawn('/usr/bin/docker', ['--host', 'unix:///var/run/docker.sock', 'run', '--rm', '-i', ...runFlags(), image, ...nodeArgs], options) :
+    spawn('/usr/bin/docker', ['--host', 'unix:///var/run/docker.sock', 'run', '--rm', '-i', ...timeoutFlag, ...runFlags(), image, ...nodeArgs], options) :
     spawn(process.execPath, [fileURLToPath(new URL('../worker.mjs', import.meta.url))], options);
   return {child, stop() { child.stdin.destroy(); if (child.exitCode === null) child.kill(); }};
 }

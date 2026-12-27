@@ -1333,14 +1333,14 @@ class CliSurfaceGoldenTests(unittest.TestCase):
     def test_cli_surface_is_unchanged(self):
         _, _, loaded = _load_golden('cli_surface.json')
         self.assertEqual(loaded, _rebuilt('cli_surface.json'))
-        self.assertEqual(loaded['command_count'], 49)
+        self.assertEqual(loaded['command_count'], 51)
 
 
 class SchemaGoldenTests(unittest.TestCase):
     def test_built_in_schemas_are_unchanged(self):
         _, _, loaded = _load_golden('schemas_golden.json')
         self.assertEqual(loaded, _rebuilt('schemas_golden.json'))
-        self.assertEqual(loaded['schema_count'], 11)
+        self.assertEqual(loaded['schema_count'], 12)
 
 
 class DigestGoldenTests(unittest.TestCase):

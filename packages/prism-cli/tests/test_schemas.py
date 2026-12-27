@@ -62,7 +62,7 @@ SAMPLE_MODELS = {
 
 class StructuredOutputSchemaTests(unittest.TestCase):
     def test_all_eleven_schemas_are_strict_closed_objects_and_canonical(self):
-        self.assertEqual(len(SCHEMA_NAMES), 11)
+        self.assertEqual(len(SCHEMA_NAMES), 12)
         for name in SCHEMA_NAMES:
             sch = export_json_schema(name, plan=SAMPLE_PLAN, work_id='W_analog', eligible_donors=['W_digital'])
             self.assertEqual(sch['type'], 'object', name)
@@ -226,7 +226,7 @@ class StructuredOutputSchemaTests(unittest.TestCase):
             b_list = StringIO()
             with redirect_stdout(b_list):
                 self.assertEqual(main(['schema', '--list', '--json']), 0)
-            self.assertEqual(len(json.loads(b_list.getvalue())['schemas']), 11)
+            self.assertEqual(len(json.loads(b_list.getvalue())['schemas']), 12)
 
             b_exp = StringIO()
             with redirect_stdout(b_exp):

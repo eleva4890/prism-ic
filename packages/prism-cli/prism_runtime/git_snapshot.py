@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+from typing import Any
 
 from prism_core.canonical import commit_sha
 
@@ -75,7 +76,21 @@ def require_external(root, path):
         raise ValueError('expected external artifact outside all chip worktrees and shared Git directories')
 
 
-def read_tree(root, sha):
+DEFAULT_MAX_FILES = 4096
+DEFAULT_MAX_FILE_BYTES = 64 * 1024**2
+DEFAULT_MAX_TOTAL_BYTES = 512 * 1024**2
+LARGE_BINARY_OID_THRESHOLD = 8 * 1024**2
+SNAPSHOT_WARN_RATIO_PCT = 70
+
+
+def read_tree(
+    root,
+    sha,
+    *,
+    max_files: int = DEFAULT_MAX_FILES,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+):
     entries: dict[str, bytes] = {}
     size = 0
     for line in git(root, 'ls-tree', '-rlz', '--full-tree', sha).split(b'\0')[:-1]:
@@ -90,14 +105,99 @@ def read_tree(root, sha):
                     f'PRISM invokes verify/*.py via python3 directly without +x)'
                 )
             raise ValueError(f'snapshot requires regular non-executable files: {key!r}')
-        size += int(length)
-        if int(length) > 4 * 1024**2 or size > 16 * 1024**2 or len(entries) >= 256:
-            raise ValueError('snapshot exceeds 256 files, 4 MiB per file or 16 MiB total')
+        file_len = int(length)
+        size += file_len
+        if file_len > max_file_bytes or size > max_total_bytes or len(entries) >= max_files:
+            raise ValueError(
+                f'snapshot exceeds {max_files} files, {max_file_bytes // (1024**2)} MiB per file '
+                f'or {max_total_bytes // (1024**2)} MiB total '
+                f'(at {key!r}: {len(entries) + 1} files, {file_len} bytes, total {size} bytes)'
+            )
         entries[key] = oid
     return entries
 
 
-def read_blobs(root, oids):
+def read_tree_stats(root, sha) -> dict[str, Any]:
+    """Inspect a committed Git tree's file count, total bytes, and large-binary OID bindings without reading blob bytes."""
+    file_count = 0
+    total_bytes = 0
+    max_len = 0
+    max_path = ''
+    large_binary_oids: dict[str, str] = {}
+    for line in git(root, 'ls-tree', '-rlz', '--full-tree', sha).split(b'\0')[:-1]:
+        meta, path = line.split(b'\t', 1)
+        _mode, kind, oid, length = meta.split()
+        if kind != b'blob':
+            continue
+        key = path.decode('utf-8')
+        file_len = int(length)
+        file_count += 1
+        total_bytes += file_len
+        if file_len > max_len:
+            max_len = file_len
+            max_path = key
+        if file_len > LARGE_BINARY_OID_THRESHOLD:
+            large_binary_oids[key] = oid.decode('ascii')
+    return {
+        'file_count': file_count,
+        'total_bytes': total_bytes,
+        'max_file_bytes': max_len,
+        'max_file_path': max_path,
+        'large_binary_oids': large_binary_oids,
+        'limits': {
+            'max_files': DEFAULT_MAX_FILES,
+            'max_file_bytes': DEFAULT_MAX_FILE_BYTES,
+            'max_total_bytes': DEFAULT_MAX_TOTAL_BYTES,
+            'large_binary_oid_threshold': LARGE_BINARY_OID_THRESHOLD,
+        },
+    }
+
+
+def check_snapshot_capacity(
+    root,
+    sha,
+    *,
+    planned_write_scope_count: int = 0,
+    max_files: int = DEFAULT_MAX_FILES,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+) -> dict[str, Any]:
+    """Pre-HG1 capacity check: warn at >= 70% of snapshot limits, block at >= 100% (C-1 / K-20, K-34)."""
+    stats = read_tree_stats(root, sha)
+    file_count = int(stats['file_count'])
+    total_bytes = int(stats['total_bytes'])
+    max_len = int(stats['max_file_bytes'])
+    max_path = str(stats['max_file_path'])
+    projected_files = file_count + max(0, int(planned_write_scope_count))
+    warnings: list[str] = []
+    blockers: list[str] = []
+    if projected_files > max_files:
+        blockers.append(f'projected file count {projected_files} ({file_count} + {planned_write_scope_count} write_scope) exceeds limit {max_files}')
+    elif projected_files * 100 >= max_files * SNAPSHOT_WARN_RATIO_PCT:
+        warnings.append(f'projected file count {projected_files} is >= {SNAPSHOT_WARN_RATIO_PCT}% of snapshot limit {max_files}')
+    if max_len > max_file_bytes:
+        blockers.append(f'largest file {max_path!r} ({max_len} bytes) exceeds per-file limit {max_file_bytes}')
+    elif max_len * 100 >= max_file_bytes * SNAPSHOT_WARN_RATIO_PCT:
+        warnings.append(f'largest file {max_path!r} ({max_len} bytes) is >= {SNAPSHOT_WARN_RATIO_PCT}% of per-file limit {max_file_bytes}')
+    if total_bytes > max_total_bytes:
+        blockers.append(f'total repository snapshot size {total_bytes} bytes exceeds limit {max_total_bytes}')
+    elif total_bytes * 100 >= max_total_bytes * SNAPSHOT_WARN_RATIO_PCT:
+        warnings.append(f'total repository snapshot size {total_bytes} bytes is >= {SNAPSHOT_WARN_RATIO_PCT}% of limit {max_total_bytes}')
+    return {
+        'ok': len(blockers) == 0,
+        'warning': len(warnings) > 0,
+        'file_count': file_count,
+        'projected_files': projected_files,
+        'total_bytes': total_bytes,
+        'max_file_bytes': max_len,
+        'max_file_path': max_path,
+        'large_binary_oids': stats['large_binary_oids'],
+        'warnings': warnings,
+        'blockers': blockers,
+    }
+
+
+def read_blobs(root, oids, *, max_file_bytes: int = DEFAULT_MAX_FILE_BYTES):
     """Fetch multiple Git blobs in one `git cat-file --batch` call with strict framing checks."""
     unique = list(dict.fromkeys(oids))
     if not unique:
@@ -120,7 +220,7 @@ def read_blobs(root, oids):
             size = int(header[2])
         except ValueError as exc:
             raise ValueError('unexpected git cat-file --batch blob header') from exc
-        if size < 0 or size > 4 * 1024**2:
+        if size < 0 or size > max_file_bytes:
             raise ValueError('oversized git blob')
         start = nl + 1
         end = start + size
@@ -252,8 +352,8 @@ class Source:
             if not editable and index[key] != oid:
                 raise ValueError(f'write_scope: staged change: {key!r}')
             with (self.root / key).open('rb') as stream:
-                current = stream.read(4 * 1024**2 + 1)
-            if len(current) > 4 * 1024**2:
+                current = stream.read(DEFAULT_MAX_FILE_BYTES + 1)
+            if len(current) > DEFAULT_MAX_FILE_BYTES:
                 raise ValueError('oversized working file')
             if editable:
                 data[key] = current

@@ -56,6 +56,9 @@ const SCHEMAS = {
   critic_review: openSchema(
     'model', 'snapshot_sha256', 'verdict', 'requires_repo_edit', 'p0_loopholes', 'p1_findings', 'macro_guards_verified', 'rationale',
   ),
+  oracle_audit_review: openSchema(
+    'model', 'snapshot_sha256', 'verify_tree_sha256', 'verdict', 'findings', 'adversarial_checks_summary', 'rationale',
+  ),
   pre_hg1_repo_patch: openSchema('finding_id', 'commit_message', 'rationale', 'handoff', 'edits', 'files'),
 };
 const PASS = { verdict: 'PASS', requires_repo_edit: false, steelman_summary: 's', concerns: [] };
@@ -90,7 +93,10 @@ function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS } = 
       return { ref: sha256, sha256, path: sha256, bytes: text.length };
     },
     async shell(cmd, opts) {
-      log.shell.push({ cmd, env: opts?.env ?? {} });
+      const env = opts?.env ?? {};
+      const payloadFile = env.PRISM_RALPLAN_FILE ?? env.PRISM_SCHEMA_FILE;
+      const payloadText = payloadFile ? readFileSync(payloadFile, 'utf8') : undefined;
+      log.shell.push({ cmd, env, ...(payloadText !== undefined ? { payloadText } : {}) });
       if (cmd.includes('git rev-parse HEAD')) return ok(`${log.head}\n`);
       if (cmd.includes('git status')) return ok('');
       if (cmd.includes('git show')) return files[opts.env.PRISM_HEAD_FILE] ? ok(files[opts.env.PRISM_HEAD_FILE]) : ok('', 128);
@@ -157,8 +163,8 @@ test('the facade keeps the registered workflow contract', () => {
   const { description, input, output } = prismPreHg1Ralplan;
   assert.equal(
     createHash('sha256').update(JSON.stringify({ description, input, output })).digest('hex'),
-    '5bdda7d9203b691f115cf5458760a64ba215b3582c3357c8bf7fdebdbbd222b4',
-    'description, input and output must match the workflow before the split',
+    '3b16ba434a514a85a3c25cce891fc82981cb63121bcaae7d8a4b6c948029d1a8',
+    'description, input and output must match the workflow contract',
   );
 });
 
@@ -195,7 +201,7 @@ test('consensus records the committed reviewer model and never lets the report a
   ]);
   assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
   assert.deepEqual([report.freeze_allowed, report.can_promote, report.can_approve_from_file], [true, false, false]);
-  const submitted = JSON.parse(log.shell.find(call => call.cmd.includes('ralplan-check')).env.PRISM_RALPLAN_PAYLOAD);
+  const submitted = JSON.parse(log.shell.find(call => call.cmd.includes('ralplan-check')).payloadText);
   // Attribution comes from committed prism.json, not from the model name the LLM echoed.
   assert.equal(submitted.iterations[0].challenger_review.model, ARCHITECT);
   assert.equal(submitted.iterations[0].critic_review.model, REVIEWER);
@@ -319,4 +325,293 @@ test('the owner baseline guard runs on its own and compares before any inference
   const { report } = await guardOwnerBaseline(start('f'.repeat(40)));
   assert.deepEqual([report.status, report.base_revision_used], ['RELAXATION_APPROVAL_REQUIRED', HEAD]);
   assert.equal(log.agent.length, 0);
+});
+
+test('C-4 (K-18): ralplan-check passes >200 KiB payloads via temp file instead of env vars', async () => {
+  const { runRalplanCheck } = await import('../functions/preHg1Cli.ts');
+  const huge = { schema: 'prism.ralplan/v1', blob: 'x'.repeat(220_000) };
+  let capturedEnv = null;
+  let capturedBytes = 0;
+  const ctx = {
+    async shell(cmd, opts) {
+      capturedEnv = opts?.env ?? {};
+      assert.ok(!('PRISM_RALPLAN_PAYLOAD' in capturedEnv), 'must not put large payload in env var');
+      assert.ok(typeof capturedEnv.PRISM_RALPLAN_FILE === 'string' && capturedEnv.PRISM_RALPLAN_FILE.length > 0);
+      assert.match(cmd, /< "\$PRISM_RALPLAN_FILE"/);
+      capturedBytes = Buffer.byteLength(readFileSync(capturedEnv.PRISM_RALPLAN_FILE, 'utf8'), 'utf8');
+      return { exitCode: 0, stdout: JSON.stringify({ freeze_allowed: true, hard_blockers: [] }), stderr: '' };
+    },
+  };
+  const out = await runRalplanCheck(ctx, null, huge, null);
+  assert.equal(out.freeze_allowed, true);
+  assert.ok(capturedBytes > 200_000);
+});
+
+test('E-1 (K-38): worker timeout propagates step_sec + 60s and throws TimeoutError (not INTERNAL_ERROR)', async () => {
+  const { getLastLaunchTimeoutMs, nextChild } = await import('./worker-fixture.mjs');
+  const { work } = await import('../functions/worker.ts');
+  const { clampWorkerTimeoutMs } = await import('../functions/docker.ts');
+  assert.equal(clampWorkerTimeoutMs(1_260_000), 1_260_000);
+  assert.equal(clampWorkerTimeoutMs(9_999_999), 3_720_000);
+
+  // 1. Propagate 1200s + 60s = 1260s cleanly to launch()
+  const { run } = host();
+  const { report } = await run({ step_sec: 1200 });
+  assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
+  assert.equal(getLastLaunchTimeoutMs(), 1_260_000);
+
+  // 2. Exit 124 (isolation.mjs watchdog) converts to TimeoutError with limit details
+  nextChild('process.exit(124)');
+  const ctx = { run: { runId: 'e1-124', signal: new AbortController().signal } };
+  await assert.rejects(
+    work(ctx, { role: 'prism-architect', instruction: 'plan', data: {}, limit: 1 }, async () => ({}), undefined, { timeoutMs: 1_260_000 }),
+    err => err instanceof Error && err.name === 'TimeoutError' && /isolation\.mjs watchdog limit 1260s/.test(err.message),
+  );
+});
+
+test('E-3 (K-28, K-37) + RA1-07/08/RC1-13/14: checkpoint resume requires non-empty engine_sha, integrity, valid sections, and safe paths', async () => {
+  const { loadValidCheckpoint, saveCheckpoint } = await import('../functions/preHg1Resume.ts');
+  const resumeDir = join(root, 'resume-e3');
+  const prevEngineSha = process.env.PRISM_ENGINE_SHA;
+  process.env.PRISM_ENGINE_SHA = 'e'.repeat(40);
+  try {
+    const binding = {
+      commit_sha: HEAD,
+      engine_sha: 'e'.repeat(40),
+      verify_tree_sha: '1'.repeat(40),
+      intent_sha256: 'd'.repeat(64),
+      min_reserve_permille: null,
+      toolchain_sha256: createHash('sha256').update('null').digest('hex'),
+    };
+    // RA1-08: empty engine_sha MUST be refused
+    assert.equal(loadValidCheckpoint(resumeDir, { ...binding, engine_sha: '' }), null, 'empty engine_sha must refuse resume');
+
+    saveCheckpoint(resumeDir, binding, {
+      evidence: { schema: 'prism.ralplan-evidence/v1', status: 'EVIDENCE_READY', snapshot_sha256: SNAP, min_reserve_permille: 180 },
+    });
+    assert.ok(loadValidCheckpoint(resumeDir, binding)?.evidence);
+    assert.equal(loadValidCheckpoint(resumeDir, { ...binding, verify_tree_sha: '2'.repeat(40) }), null, 'verify/ drift must invalidate resume');
+
+    // Host with matching HEAD:verify -> skips initial ralplan-evidence (0 evidence calls!)
+    const h1 = host();
+    const origShell = h1.ctx.shell;
+    h1.ctx.shell = async (cmd, opts) => cmd.includes('HEAD:verify') ? { exitCode: 0, stdout: `${'1'.repeat(40)}\n`, stderr: '' } : origShell(cmd, opts);
+    const res1 = await h1.run({ resume_dir: resumeDir });
+    assert.equal(res1.report.status, 'READY_FOR_HG1_DOSSIER');
+    assert.equal(evidenceCalls(h1.log).length, 0, 'resumed run must skip initial ralplan-evidence');
+
+    // Host with drifted HEAD:verify -> refuses checkpoint and runs ralplan-evidence
+    const h2 = host();
+    const origShell2 = h2.ctx.shell;
+    h2.ctx.shell = async (cmd, opts) => cmd.includes('HEAD:verify') ? { exitCode: 0, stdout: `${'9'.repeat(40)}\n`, stderr: '' } : origShell2(cmd, opts);
+    const res2 = await h2.run({ resume_dir: resumeDir });
+    assert.equal(res2.report.status, 'READY_FOR_HG1_DOSSIER');
+    assert.equal(evidenceCalls(h2.log).length, 1, 'drifted verify/ must re-run ralplan-evidence');
+
+    // RA1-07: Tampered checkpoint JSON without recomputing integrity_sha256 MUST be rejected
+    const cpPath = join(resumeDir, 'checkpoint.json');
+    const tampered = JSON.parse(readFileSync(cpPath, 'utf8'));
+    tampered.evidence.status = 'FORGED';
+    writeFileSync(cpPath, JSON.stringify(tampered), 'utf8');
+    assert.equal(loadValidCheckpoint(resumeDir, binding), null, 'tampered checkpoint must fail integrity check');
+
+    // RC1-13 / RA2-03: Unknown or duplicate section ID in completed_sections MUST be rejected
+    saveCheckpoint(resumeDir, binding, { completed_sections: ['section_99_bogus'] });
+    assert.equal(loadValidCheckpoint(resumeDir, binding), null, 'unknown section ID must be rejected');
+    saveCheckpoint(resumeDir, binding, { completed_sections: ['section_1_architecture', 'section_1_architecture'] });
+    assert.equal(loadValidCheckpoint(resumeDir, binding), null, 'duplicate section ID must be rejected');
+
+    // RC1-14: Path traversal in resume_dir / cache_dir / approved_relaxations_path MUST throw
+    await assert.rejects(() => host().run({ resume_dir: '../escape' }), /parent-directory traversal/);
+    await assert.rejects(() => host().run({ cache_dir: '../escape' }), /parent-directory traversal/);
+    await assert.rejects(() => host().run({ approved_relaxations_path: '../escape.json' }), /parent-directory traversal/);
+  } finally {
+    if (prevEngineSha === undefined) delete process.env.PRISM_ENGINE_SHA;
+    else process.env.PRISM_ENGINE_SHA = prevEngineSha;
+  }
+});
+
+test('E-2 (K-17, K-37): sectional planner saves completed section on timeout and finishes remaining sections on next iteration', async () => {
+  const timeoutErr = Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+  const sec1 = { options: [{ option_id: 'A', status: 'SELECTED' }], adr: { decision: 'A', why_chosen: 'w' } };
+  const sec2 = {};
+  const sec3 = { pre_mortem: [] };
+  const { log, run } = host({
+    replies: { pre_hg1_plan: [sec1, timeoutErr, sec2, sec3] },
+  });
+  const { report } = await run({ sectional_planner: true, max_iterations: 3 });
+  assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
+  const planCalls = log.agent.filter(c => c.mode === 'pre_hg1_plan');
+  // 4 calls: sec1 (ok), sec2 (timeout), sec2 (ok, with sec1 in completed_sections!), sec3 (ok)
+  assert.equal(planCalls.length, 4);
+  assert.deepEqual(planCalls[2].data.completed_sections, ['section_1_architecture']);
+  assert.deepEqual(planCalls[2].data.partial_blueprint.adr, { decision: 'A', why_chosen: 'w' });
+});
+
+test('K-48 / RC3-03 / RC3-01: base_revision with full spot-checked cache skips redundant rerun, passes budget ledger, repair still forces full rerun', async () => {
+  const spotEvidence = {
+    walking_skeleton_evidence: { cache_hits: ['W_a'] },
+    oracle_controls: { present: true, passed: true, spot_checked_work: 'W_b' },
+  };
+  // 1. Unchanged commit with base_revision (sets lastConditionDiff) + spot-checked full cache -> 1 evidence call only!
+  const cached = host({ evidence: [spotEvidence] });
+  const r1 = await cached.run({ base_revision: 'a'.repeat(40) });
+  assert.equal(r1.report.status, 'READY_FOR_HG1_DOSSIER');
+  const evCalls1 = evidenceCalls(cached.log);
+  assert.equal(evCalls1.length, 1, 'spot-checked unchanged commit must not trigger redundant full uncached rerun');
+  assert.match(evCalls1[0].cmd, /--pre-hg1-budget-ledger/);
+  assert.ok(evCalls1[0].env.PRISM_PRE_HG1_BUDGET_LEDGER?.endsWith('pre_hg1_cpu_ledger.json'));
+
+  // 2. When a repair step actually commits, repairedInRun=true forces full uncached recheck before Critic!
+  forgetBaseline();
+  const repaired = host({ replies: { pre_hg1_repair: [fix(10, 12)] }, evidence: [spotEvidence, spotEvidence, {}] });
+  const r2 = await repaired.run({ findings: FINDINGS, fast_check_steps: false });
+  assert.equal(r2.report.status, 'READY_FOR_HG1_DOSSIER');
+  const evCalls2 = evidenceCalls(repaired.log);
+  assert.equal(evCalls2.length, 3, 'repaired run must still run full uncached verification before Critic');
+  assert.ok(evCalls2.at(-1).cmd.includes('--no-cache'));
+});
+
+test('RB3-02 / K-47 / RC3-02: audit_oracles pre-validates verify/ before Planner, attaches audit on iter 1, and handles large text + binary GDS', async () => {
+  const { readCommittedVerifySources } = await import('../functions/preHg1Cli.ts');
+  const bigText = '# oracle\n' + 'x'.repeat(165 * 1024);
+  const nulBlob = 'abc\0def';
+  const verifyCtx = {
+    async shell(cmd, opts) {
+      if (cmd.includes('git ls-tree')) {
+        return { exitCode: 0, stdout: 'verify/big_oracle.py\nverify/ref.gds\nverify/raw.dat\n', stderr: '' };
+      }
+      if (cmd.includes('git rev-parse')) {
+        return { exitCode: 0, stdout: '9'.repeat(40) + '\n', stderr: '' };
+      }
+      if (cmd.includes('git show')) {
+        const f = opts.env.PRISM_HEAD_FILE;
+        if (f === 'verify/big_oracle.py') return { exitCode: 0, stdout: bigText, stderr: '' };
+        if (f === 'verify/raw.dat') return { exitCode: 0, stdout: nulBlob, stderr: '' };
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unexpected' };
+    },
+  };
+  const readRes = await readCommittedVerifySources(verifyCtx);
+  assert.deepEqual(readRes.truncated_files, []);
+  assert.equal(typeof readRes.sources['verify/big_oracle.py'], 'string');
+  assert.equal(readRes.sources['verify/ref.gds'].kind, 'binary');
+  assert.equal(readRes.sources['verify/ref.gds'].git_blob_oid, '9'.repeat(40));
+  assert.equal(readRes.sources['verify/raw.dat'].kind, 'binary');
+  assert.ok(typeof readRes.sources['verify/raw.dat'].sha256 === 'string');
+
+  // RB3-02: audit_oracles=true attaches oracle_audit_review directly on iteration 1
+  const auditReply = {
+    model: 'echoed/by-llm',
+    snapshot_sha256: SNAP,
+    verify_tree_sha256: 'f'.repeat(64),
+    verdict: 'PASS',
+    findings: [],
+    adversarial_checks_summary: 'checked fixtures',
+    rationale: 'all oracle checks verified',
+  };
+  const withAudit = host({
+    evidence: [{ walking_skeleton_evidence: { oracle_tree_sha256: 'f'.repeat(64) } }],
+    replies: { pre_hg1_oracle_audit: [auditReply] },
+  });
+  const origShellA = withAudit.ctx.shell;
+  withAudit.ctx.shell = async (cmd, opts) => {
+    if (cmd.includes('git ls-tree')) return { exitCode: 0, stdout: 'verify/run_work.py\n', stderr: '' };
+    if (cmd.includes('git show') && opts?.env?.PRISM_HEAD_FILE === 'verify/run_work.py') {
+      return { exitCode: 0, stdout: 'print("ok")\n', stderr: '' };
+    }
+    return origShellA(cmd, opts);
+  };
+  const resA = await withAudit.run({ audit_oracles: true });
+  assert.equal(resA.report.status, 'READY_FOR_HG1_DOSSIER');
+  const submitted = JSON.parse(withAudit.log.shell.find(c => c.cmd.includes('ralplan-check')).payloadText);
+  assert.equal(submitted.iterations[0].oracle_audit_review.verdict, 'PASS');
+  assert.equal(submitted.iterations[0].oracle_audit_review.model, REVIEWER);
+
+  // K-47: Empty verify/ sources with audit_oracles=true MUST fail BEFORE Planner/Challenger inference!
+  forgetBaseline();
+  const emptyAudit = host({ evidence: [{ walking_skeleton_evidence: { oracle_tree_sha256: 'f'.repeat(64) } }] });
+  const origShellE = emptyAudit.ctx.shell;
+  emptyAudit.ctx.shell = async (cmd, opts) => {
+    if (cmd.includes('git ls-tree')) return { exitCode: 0, stdout: '', stderr: '' };
+    return origShellE(cmd, opts);
+  };
+  await assert.rejects(() => emptyAudit.run({ audit_oracles: true }), /empty\/truncated\/unreadable verify\/ sources/);
+  assert.equal(emptyAudit.modes().length, 0, 'empty verify/ must halt BEFORE spending Planner/Challenger tokens');
+
+  // F3-04: Partial unreadable file (1 of 2 fails git show) MUST halt BEFORE Planner!
+  forgetBaseline();
+  const partialAudit = host({ evidence: [{ walking_skeleton_evidence: { oracle_tree_sha256: 'f'.repeat(64) } }] });
+  const origShellP = partialAudit.ctx.shell;
+  partialAudit.ctx.shell = async (cmd, opts) => {
+    if (cmd.includes('git ls-tree')) return { exitCode: 0, stdout: 'verify/ok.py\nverify/missing.py\n', stderr: '' };
+    if (cmd.includes('git show') && opts?.env?.PRISM_HEAD_FILE === 'verify/ok.py') return { exitCode: 0, stdout: 'x = 1\n', stderr: '' };
+    if (cmd.includes('git show') && opts?.env?.PRISM_HEAD_FILE === 'verify/missing.py') return { exitCode: 128, stdout: '', stderr: 'fatal' };
+    return origShellP(cmd, opts);
+  };
+  await assert.rejects(() => partialAudit.run({ audit_oracles: true }), /unreadable=1/);
+  assert.equal(partialAudit.modes().length, 0, 'unreadable verify/ file must halt BEFORE Planner');
+
+  // F3-04: Newline-heavy 524,288-byte file (1 MiB JSON-escaped) MUST halt BEFORE Planner!
+  forgetBaseline();
+  const nlAudit = host({ evidence: [{ walking_skeleton_evidence: { oracle_tree_sha256: 'f'.repeat(64) } }] });
+  const origShellN = nlAudit.ctx.shell;
+  nlAudit.ctx.shell = async (cmd, opts) => {
+    if (cmd.includes('git ls-tree')) return { exitCode: 0, stdout: 'verify/newlines.py\n', stderr: '' };
+    if (cmd.includes('git show') && opts?.env?.PRISM_HEAD_FILE === 'verify/newlines.py') {
+      return { exitCode: 0, stdout: '\n'.repeat(524_288), stderr: '' };
+    }
+    return origShellN(cmd, opts);
+  };
+  await assert.rejects(() => nlAudit.run({ audit_oracles: true }), /truncated=1/);
+  assert.equal(nlAudit.modes().length, 0, 'JSON-oversized verify/ must halt BEFORE Planner');
+});
+
+test('RA4-01 / F3-03: checkpoint HMAC key rejects mode 0700, sticky 01600, short key, and unwritable .prism without ephemeral fallback', async () => {
+  const { chmodSync } = await import('node:fs');
+  const { loadValidCheckpoint, saveCheckpoint } = await import('../functions/preHg1Resume.ts');
+  const tmpHome = mkdtempSync(join(tmpdir(), 'prism-ra401-ts-'));
+  const prevHome = process.env.HOME;
+  const prevKey = process.env.PRISM_CHECKPOINT_KEY;
+  process.env.HOME = tmpHome;
+  delete process.env.PRISM_CHECKPOINT_KEY;
+  try {
+    const keyPath = join(tmpHome, '.prism', 'runtime-hmac.key');
+    mkdirSync(join(tmpHome, '.prism'), { recursive: true });
+    writeFileSync(keyPath, 'a'.repeat(64) + '\n', { mode: 0o600 });
+    chmodSync(keyPath, 0o700);
+    const binding = {
+      commit_sha: HEAD, engine_sha: 'e'.repeat(40), verify_tree_sha: '1'.repeat(40),
+      intent_sha256: 'd'.repeat(64), min_reserve_permille: null, toolchain_sha256: '2'.repeat(64),
+    };
+    assert.throws(() => saveCheckpoint(join(tmpHome, 'cp'), binding, {}), /exact mode 0600/);
+
+    chmodSync(keyPath, 0o1600);
+    assert.throws(() => saveCheckpoint(join(tmpHome, 'cp'), binding, {}), /exact mode 0600/);
+
+    chmodSync(keyPath, 0o600);
+    writeFileSync(keyPath, 'too-short\n', { mode: 0o600 });
+    assert.throws(() => saveCheckpoint(join(tmpHome, 'cp'), binding, {}), /shorter than 32/);
+    assert.equal(readFileSync(keyPath, 'utf8').trim(), 'too-short', 'must not overwrite short key file');
+
+    // F3-03: Unwritable .prism directory (0500) must throw on saveCheckpoint and return null on loadValidCheckpoint
+    const roHome = mkdtempSync(join(tmpdir(), 'prism-f303-ro-'));
+    mkdirSync(join(roHome, '.prism'), { recursive: true });
+    chmodSync(join(roHome, '.prism'), 0o500);
+    process.env.HOME = roHome;
+    try {
+      const cpDir = join(tmpHome, 'cp-ro');
+      assert.throws(() => saveCheckpoint(cpDir, binding, {}), /HMAC key file unavailable/);
+      assert.equal(loadValidCheckpoint(cpDir, binding), null);
+    } finally {
+      chmodSync(join(roHome, '.prism'), 0o700);
+      rmSync(roHome, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevKey === undefined) delete process.env.PRISM_CHECKPOINT_KEY;
+    else process.env.PRISM_CHECKPOINT_KEY = prevKey;
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

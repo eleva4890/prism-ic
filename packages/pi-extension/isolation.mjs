@@ -20,4 +20,8 @@ const max = key => read('/sys/fs/cgroup/' + key);
 check(+max('pids.max') <= 32 && +max('memory.max') <= 268435456 && +max('memory.swap.max') === 0);
 const [quota, period] = max('cpu.max').split(' ').map(Number);
 check(quota > 0 && quota <= period);
-setTimeout(() => process.exit(124), 720000).unref();
+const rawTimeout = Number(process.env.PRISM_WORKER_TIMEOUT_MS);
+const workerTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+  ? Math.max(60_000, Math.min(3_720_000, Math.trunc(rawTimeout)))
+  : 720_000;
+setTimeout(() => process.exit(124), workerTimeoutMs).unref();

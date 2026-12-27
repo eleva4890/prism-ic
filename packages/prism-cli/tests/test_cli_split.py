@@ -183,7 +183,7 @@ class CliSplitArchitectureTests(unittest.TestCase):
         registered = list(subparsers_action.choices.keys())
         golden = json.loads((GOLDEN_DIR / 'cli_surface.json').read_text(encoding='utf-8'))
         golden_cmds = list(golden['commands'].keys())
-        self.assertEqual(len(registered), 49)
+        self.assertEqual(len(registered), 51)
         self.assertCountEqual(registered, golden_cmds)
 
         # Every subcommand must bind a callable handler default.
@@ -191,15 +191,15 @@ class CliSplitArchitectureTests(unittest.TestCase):
             handler = subparser.get_default('handler')
             self.assertTrue(callable(handler), f'subcommand {name!r} missing callable handler')
 
-        # Verify the 5 handler modules partition all 49 commands with 0 overlap.
+        # Verify the 5 handler modules partition all 51 commands with 0 overlap.
         expected_partitions = {
             setup_cmds: {'dashboard', 'init', 'sync', 'doctor', 'launch', 'toolchain'},
             pre_hg1_cmds: {
-                'interview-check', 'interview', 'ralplan-evidence', 'ralplan-check',
+                'interview-check', 'interview', 'ralplan', 'ralplan-evidence', 'ralplan-check',
                 'hg1-dossier', 'compile-graph', 'pre-hg1-diff', 'spice-check', 'schema',
             },
             oracle_hg2_cmds: {
-                'oracle-l1', 'oracle-work', 'oracle-dag',
+                'oracle-l1', 'oracle-work', 'oracle-dag', 'oracle-amend',
                 'hg1-decision', 'hg1-trustful',
                 'hg2-layer0', 'hg2-decision', 'hg2-dossier',
             },
@@ -298,7 +298,7 @@ class CliSplitCompatAndDispatchTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
         self.assertIs(payload['can_promote'], False)
-        self.assertEqual(len(payload['schemas']), 11)
+        self.assertEqual(len(payload['schemas']), 12)
 
 
 if __name__ == '__main__':

@@ -8,16 +8,26 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from hashlib import sha256
+import hmac
 import json
+import os
 from pathlib import Path
 from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple
+import yaml
 
 from prism_core.canonical import digest
-from prism_core.work_contract import evaluate_work_gate, validate_l1_measurement, validate_oracle_path
+from prism_core.work_contract import (
+    evaluate_integration_gate,
+    evaluate_work_gate,
+    resolve_top_integration_node,
+    validate_l1_measurement,
+    validate_oracle_path,
+)
 
-from .documents import parse_json
+from .documents import parse_json, parse_quantities
+from .pre_hg1_ledger import compute_runtime_hmac, resolve_runtime_hmac_key
 from .oracle_runner import (
     FIXTURES_PREFIX,
     GOVERNANCE_PREFIX,
@@ -144,6 +154,27 @@ def _map_fixture_overlay(
     return overlay
 
 
+_PROSE_ONLY_KEYS = frozenset({'description', 'note', 'notes', 'comment', 'comments', 'rationale', 'summary', 'title'})
+
+
+def _strip_top_prose_keys(obj: Any) -> Any:
+    """RA1-11: Strip prose-only keys ONLY at the top level of an object (never inside must/checks/fixtures)."""
+    if isinstance(obj, dict):
+        return {k: v for k, v in obj.items() if k not in _PROSE_ONLY_KEYS}
+    return obj
+
+
+def _hash_governance_file(path: str, raw: bytes) -> str:
+    """K-46 / RA3-03: Parse YAML governance files via yaml.safe_load so comments are stripped while quoted `#` stays."""
+    if path.endswith(('.yaml', '.yml')):
+        try:
+            parsed_y = yaml.safe_load(raw.decode('utf-8'))
+            return sha256(json.dumps(parsed_y, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+        except (UnicodeDecodeError, yaml.YAMLError, TypeError, ValueError):
+            return sha256(raw).hexdigest()
+    return sha256(raw).hexdigest()
+
+
 def _compute_work_control_cache_key(
     wid: str,
     files: Files,
@@ -152,42 +183,108 @@ def _compute_work_control_cache_key(
     *,
     check_mode: str,
 ) -> str:
-    """Content hash for per-Work Pre-HG1 control/probe caching (V-20)."""
+    """Semantic content hash for per-Work Pre-HG1 control/probe caching (V-20 / H-5).
+
+    Excludes top-level prose/comments in `governance/budget.yaml`, `governance/plan.json`, and
+    `governance/contract.json` so editing descriptions never invalidates Work caches, while
+    binding full semantic governance (must, reserve, reserve_policy, write_scope, timeouts,
+    upstream workspace/fixtures) so any functional edit always invalidates the cache (RA1-10/RA1-11).
+    """
     up_works = list((compiled_graph['works'][wid].get('bind_upstream_works') or []))
+    gate_cfg = plan['atomic_gates'][wid]
+    sub_task = (plan.get('subagent_tasks') or {}).get(wid) or {}
     prefixes = [
-        GOVERNANCE_PREFIX,
         f'{FIXTURES_PREFIX}{wid}/',
         f'workspace/cells/{wid}/',
-    ] + [f'{FIXTURES_PREFIX}{up}/' for up in up_works]
+    ] + [f'{FIXTURES_PREFIX}{up}/' for up in up_works] + [f'workspace/cells/{up}/' for up in up_works]
     oracle_runtime = _oracle_runtime_files(files)
     relevant: dict[str, str] = {}
     for k, v in sorted(oracle_runtime.items()):
         relevant[k] = sha256(v).hexdigest()
     for k, v in sorted(files.items()):
-        if any(k.startswith(pref) for pref in prefixes):
+        if any(k.startswith(pref) for pref in prefixes) or (
+            k.startswith('workspace/') and not k.startswith('workspace/cells/')
+        ):
             relevant[k] = sha256(v).hexdigest()
+
+    # Semantic governance slice (top-level prose/comments excluded; other Works' allocations excluded)
+    sem_gov: dict[str, Any] = {
+        'write_scope': list(sub_task.get('write_scope') or []),
+        'timeouts': plan.get('timeouts'),
+    }
+    # K-46 / RA3-03: Hash ALL remaining governance/* files (connections.json, rf_wiring.json, floorplan.yaml,
+    # dag.yaml, connectivity.yaml, assumptions.yaml, toolchain.json, etc.). For YAML files, parse with
+    # yaml.safe_load so YAML comments are stripped accurately while `#` inside quoted scalars is preserved!
+    _handled_gov = {'governance/contract.json', 'governance/budget.yaml', 'governance/plan.json'}
+    for k, v in sorted(files.items()):
+        if not k.startswith(GOVERNANCE_PREFIX) or k in _handled_gov:
+            continue
+        relevant[k] = _hash_governance_file(k, v)
+    if 'governance/contract.json' in files:
+        try:
+            c_doc = parse_json(files['governance/contract.json'])
+            # RA2-05: Hash full parsed contract (top-level prose only stripped), not just pdk/must
+            sem_gov['contract'] = _strip_top_prose_keys(c_doc)
+        except ValueError:
+            relevant['governance/contract.json'] = sha256(files['governance/contract.json']).hexdigest()
+    if 'governance/budget.yaml' in files:
+        try:
+            b_doc = parse_quantities(files['governance/budget.yaml'])
+            allocs = b_doc.get('allocations') if isinstance(b_doc.get('allocations'), dict) else {}
+            watched_works = [wid, *(str(r) for r in (gate_cfg.get('reads_allocations_of') or []))]
+            sem_gov['budget'] = {
+                'total': b_doc.get('total'),
+                'reserve': b_doc.get('reserve'),
+                'reserve_policy': b_doc.get('reserve_policy'),
+                'allocations': {w: allocs.get(w) for w in sorted(set(watched_works)) if w in allocs},
+            }
+        except ValueError:
+            relevant['governance/budget.yaml'] = sha256(files['governance/budget.yaml']).hexdigest()
+
     return digest({
-        'schema': 'prism.pre-hg1-work-cache-key/v1',
+        'schema': 'prism.pre-hg1-work-cache-key/v2',
         'work': wid,
         'check_mode': check_mode,
-        'gate': plan['atomic_gates'][wid],
+        'gate': _strip_top_prose_keys(gate_cfg),
+        'governance_semantic': sem_gov,
         'files': relevant,
     })
+
+
+def select_spot_check_work(work_ids: list[str], *, seed: str) -> str:
+    """Deterministically select 1 Work for H-5 pre-Critic spot re-verification."""
+    if not work_ids:
+        return ''
+    ordered = sorted(work_ids)
+    idx = int(sha256(seed.encode('utf-8')).hexdigest()[:8], 16) % len(ordered)
+    return ordered[idx]
+
+
+def _resolve_cache_hmac_key() -> bytes:
+    return resolve_runtime_hmac_key()
+
+
+def _compute_cache_hmac(body: dict[str, Any]) -> str:
+    return compute_runtime_hmac(b'prism-work-cache-v2:', body)
 
 
 def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str) -> dict[str, Any] | None:
     if cache_dir is None:
         return None
     p = cache_dir / f'{wid}-{cache_key[:24]}.json'
-    if not p.is_file():
+    if not p.is_file() or p.is_symlink():
         return None
     try:
         doc = json.loads(p.read_text(encoding='utf-8'))
-        if isinstance(doc, dict) and doc.get('cache_key') == cache_key and doc.get('work') == wid:
-            return doc
+        if not isinstance(doc, dict) or doc.get('cache_key') != cache_key or doc.get('work') != wid:
+            return None
+        entry_hmac = doc.get('entry_hmac_sha256')
+        body = {k: v for k, v in doc.items() if k != 'entry_hmac_sha256'}
+        if not isinstance(entry_hmac, str) or not hmac.compare_digest(entry_hmac, _compute_cache_hmac(body)):
+            return None
+        return doc
     except (OSError, ValueError):
         return None
-    return None
 
 
 def _write_work_cache(cache_dir: Path | None, wid: str, cache_key: str, entry: dict[str, Any]) -> None:
@@ -196,8 +293,10 @@ def _write_work_cache(cache_dir: Path | None, wid: str, cache_key: str, entry: d
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
         p = cache_dir / f'{wid}-{cache_key[:24]}.json'
-        tmp = cache_dir / f'.{wid}-{cache_key[:24]}.tmp'
-        tmp.write_text(json.dumps({'work': wid, 'cache_key': cache_key, **entry}, sort_keys=True), encoding='utf-8')
+        tmp = cache_dir / f'.{wid}-{cache_key[:24]}.tmp.{os.getpid()}'
+        body = {'work': wid, 'cache_key': cache_key, **entry}
+        doc = {**body, 'entry_hmac_sha256': _compute_cache_hmac(body)}
+        tmp.write_text(json.dumps(doc, sort_keys=True), encoding='utf-8')
         tmp.replace(p)
     except OSError:
         return
@@ -262,14 +361,13 @@ def _load_fixtures(run: _Controls, wid: str, *, cache_dir: Path | None, use_cach
     """Resolve the fixtures of one Work, or its cached result. Incomplete fixtures fail the Work here."""
     gate = run.plan['atomic_gates'][wid]
     neg_reason = str(gate.get('pre_hg1_negative_only_reason') or '').strip()
-    upstream = run.upstream(wid)
     is_neg_only = str(gate.get('pre_hg1_control_mode') or 'full') == 'negative_only'
-    if is_neg_only and (not upstream or not neg_reason):
+    if is_neg_only and not neg_reason:
         run.fail(wid, {
             'mode': 'negative_only',
             'good': 'Error',
             'bad': 'Error',
-            'detail': f'{wid}: negative_only requires upstream bind edge and non-empty pre_hg1_negative_only_reason',
+            'detail': f'{wid}: negative_only requires non-empty pre_hg1_negative_only_reason',
         })
         return
 
@@ -568,25 +666,90 @@ def probe_work_oracle_controls(
       is explicitly recorded as deferred until post-HG1 implementation.
     - Per-Work content-hash caching (V-20) when `use_cache=True` and `cache_dir` is provided.
     """
-    if not any(k.startswith(FIXTURES_PREFIX) and not k.startswith(f'{FIXTURES_PREFIX}L1/') for k in files):
+    work_prefixes = tuple(f'{FIXTURES_PREFIX}{wid}/' for wid in work_ids)
+    if not any(k.startswith(work_prefixes) for k in files):
         return {'present': False, 'passed': False, 'results': {}, 'failures': [], 'negative_only_works': {}, 'cache_hits': []}
 
     run = _Controls(files, plan, budget, compiled_graph, commit, timeout, check_mode)
+    # RC1-06 (H-5): When cache is enabled across multiple Works, deterministically spot-check 1 Work without cache
+    # Seeded by content-addressed tree digest (independent of Git commit timestamps for full determinism).
+    spot_seed = digest({k: sha256(v).hexdigest() for k, v in sorted(files.items())})
+    spot_wid = select_spot_check_work(work_ids, seed=spot_seed) if (use_cache and len(work_ids) > 1) else ''
     for wid in work_ids:
-        _load_fixtures(run, wid, cache_dir=cache_dir, use_cache=use_cache)
+        _load_fixtures(run, wid, cache_dir=cache_dir, use_cache=(use_cache and wid != spot_wid))
     jobs: list[_Job] = []
     for wid in work_ids:
         if wid not in run.failures and wid not in run.cache_hits:
             jobs.extend(_queue_jobs(run, wid))
     run.toolchain_env = resolve_oracle_toolchain_env(files)
 
+    total_jobs = len(jobs)
+    unique_runs = 0
     if jobs:
-        failed: dict[tuple[str, str, str], set[str]] = {}
+        # C-4 (K-26/K-28): Deduplicate identical (work, oracle_cmd, upstream_good, fixture, check_mode) runs.
+        sig_to_rep: dict[str, _Job] = {}
+        job_sigs: list[str] = []
+        for job in jobs:
+            sig = digest({
+                'wid': job.wid,
+                'oracle_cmd': job.oracle_cmd,
+                'check_mode': run.check_mode,
+                'upstream_good': {k: sha256(v).hexdigest() for k, v in sorted(job.upstream_good.items())},
+                'fixture': {k: sha256(v).hexdigest() for k, v in sorted(job.fixture.items())},
+            })
+            job_sigs.append(sig)
+            if sig not in sig_to_rep:
+                sig_to_rep[sig] = job
+
+        def _exec_raw(job: _Job) -> tuple[dict[str, Any] | None, str | None]:
+            if job.variant == 'bad':
+                trivial = _trivial_fixture_error(job.fixture)
+                if trivial:
+                    return None, f'V-24 rejected: {trivial}'
+            try:
+                meas = exec_in_sandbox(
+                    run.files,
+                    {**job.upstream_good, **job.fixture},
+                    job.oracle_cmd,
+                    {
+                        'PRISM_STAGE': 'WORK',
+                        'PRISM_WORK_ID': job.wid,
+                        'PRISM_FROZEN_COMMIT': run.commit,
+                        'PRISM_CANDIDATE_COMMIT': run.commit,
+                        'PRISM_CHECK_MODE': run.check_mode,
+                    },
+                    prefix=f'prism-work-{job.wid}-', timeout=run.timeout, toolchain_env=run.toolchain_env,
+                )
+                return meas, None
+            except (ValueError, TimeoutExpired) as exc:
+                return None, str(exc)
+
+        rep_items = list(sig_to_rep.items())
+        unique_runs = len(rep_items)
+        meas_by_sig: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
         with ThreadPoolExecutor(max_workers=max(1, min(8, int(max_workers)))) as pool:
-            for job, outcome in zip(jobs, pool.map(lambda j: _run_job(run, j), jobs)):
-                if job.check_id is not None:
-                    failed[job.wid, job.check_id, job.variant] = set(outcome.failed_checks)
-                _record_outcome(run, job, outcome)
+            for (sig, _rep), res_pair in zip(rep_items, pool.map(lambda it: _exec_raw(it[1]), rep_items)):
+                meas_by_sig[sig] = res_pair
+
+        failed: dict[tuple[str, str, str], set[str]] = {}
+        for job, sig in zip(jobs, job_sigs):
+            meas, err_txt = meas_by_sig[sig]
+            if err_txt is not None:
+                if err_txt.startswith('V-24 rejected:'):
+                    outcome = _Outcome('Invalid', False, err_txt, [])
+                else:
+                    label = f'check {job.check_id} {job.variant}' if job.check_id else job.variant
+                    outcome = _Outcome('Error', False, f'{label} fixture error: {err_txt}', [])
+            else:
+                assert meas is not None
+                try:
+                    outcome = _judge(run, job, meas)
+                except ValueError as exc:
+                    label = f'check {job.check_id} {job.variant}' if job.check_id else job.variant
+                    outcome = _Outcome('Error', False, f'{label} fixture error: {exc}', [])
+            if job.check_id is not None:
+                failed[job.wid, job.check_id, job.variant] = set(outcome.failed_checks)
+            _record_outcome(run, job, outcome)
         _check_coupled_failures(run, failed)
 
     if cache_dir is not None:
@@ -605,4 +768,168 @@ def probe_work_oracle_controls(
         'negative_only_works': run.negative_only,
         'cache_hits': sorted(run.cache_hits),
         'cache_keys': run.cache_keys,
+        **({'spot_checked_work': spot_wid} if spot_wid else {}),
+        'execution_stats': {
+            'total_jobs': total_jobs,
+            'unique_oracle_runs': unique_runs,
+            'deduplicated_runs': max(0, total_jobs - unique_runs),
+            'cache_hits': len(run.cache_hits),
+            'estimated_max_sec': unique_runs * run.timeout,
+        },
+    }
+
+
+def probe_integration_oracle_controls(
+    files: Files,
+    plan: dict[str, Any],
+    commit: str,
+    *,
+    timeout: int = 120,
+    check_mode: str = 'full',
+) -> dict[str, Any]:
+    """Verify frozen `integration_gate` oracle discriminates `verify/fixtures/<TopIntegrationID>/{good,bad}/` (A-1 / K-11)."""
+    ig = plan.get('integration_gate')
+    if not isinstance(ig, dict):
+        return {
+            'configured': False,
+            'present': False,
+            'passed': False,
+            'node': '',
+            'mode': 'unconfigured',
+            'detail': 'integration_gate not configured in governance/plan.json',
+        }
+    iid = resolve_top_integration_node(plan, require_unambiguous=True) or ''
+    if not iid:
+        return {
+            'configured': True,
+            'present': False,
+            'passed': False,
+            'node': '',
+            'mode': 'ambiguous_node',
+            'detail': 'integration_gate.node is ambiguous or missing from DAG integration_nodes',
+        }
+    ctrl_mode = str(ig.get('pre_hg1_control_mode') or 'full')
+    is_neg_only = ctrl_mode == 'negative_only'
+    neg_reason = str(ig.get('pre_hg1_negative_only_reason') or '').strip()
+    base_prefix = f'{FIXTURES_PREFIX}{iid}/'
+    has_any = any(k.startswith(base_prefix) for k in files)
+    if not has_any:
+        return {
+            'configured': True,
+            'present': False,
+            'passed': False,
+            'node': iid,
+            'mode': 'negative_only' if is_neg_only else 'missing_fixtures',
+            'negative_only': is_neg_only,
+            'detail': f'missing frozen verify/fixtures/{iid}/{{{("bad" if is_neg_only else "good,bad")}}} files',
+            **(
+                {'positive_unverified_notice': 'トップ統合の合格実測は未実施（negative_only）', 'reason': neg_reason}
+                if is_neg_only else {}
+            ),
+        }
+
+    def _fail(detail: str, *, good: str = 'Error', bad: str = 'Error') -> dict[str, Any]:
+        return {
+            'configured': True,
+            'present': True,
+            'passed': False,
+            'node': iid,
+            'mode': 'negative_only' if is_neg_only else 'whole_integration',
+            'negative_only': is_neg_only,
+            'good': good,
+            'bad': bad,
+            'detail': detail,
+            **(
+                {'positive_unverified_notice': 'トップ統合の合格実測は未実施（negative_only）', 'reason': neg_reason}
+                if is_neg_only else {}
+            ),
+        }
+
+    oracle_cmd = str(ig.get('oracle_cmd') or '')
+    if not oracle_cmd or oracle_cmd not in files:
+        return _fail(f'missing integration oracle_cmd: {oracle_cmd!r}')
+    validate_oracle_path(oracle_cmd)
+
+    overlays: dict[str, Files] = {}
+    variants = ('bad',) if is_neg_only else ('good', 'bad')
+    for variant in variants:
+        vp = f'{base_prefix}{variant}/'
+        overlay = {
+            rel[len(vp):]: content
+            for rel, content in sorted(files.items())
+            if rel.startswith(vp) and rel[len(vp):] and not rel.endswith('/')
+        }
+        if not overlay:
+            return _fail(
+                f'missing frozen {vp} files',
+                good='Deferred (negative_only)' if is_neg_only else ('Present' if variant == 'bad' else 'Missing'),
+                bad='Missing' if variant == 'bad' else 'Unrun',
+            )
+        for dst in overlay:
+            if dst.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX)):
+                return _fail(f'integration fixture cannot target protected path: {dst}')
+        if variant == 'bad':
+            trivial = _trivial_fixture_error(overlay)
+            if trivial:
+                return _fail(f'V-24 rejected integration bad fixture: {trivial}', good='Unrun', bad='Invalid')
+        overlays[variant] = overlay
+
+    tc_env = resolve_oracle_toolchain_env(files)
+    observed: dict[str, str] = {
+        'good': 'Deferred (negative_only)' if is_neg_only else 'Unrun',
+        'bad': 'Unrun',
+    }
+    for variant in variants:
+        expected = 'Pass' if variant == 'good' else 'Fail'
+        try:
+            meas = exec_in_sandbox(
+                files,
+                overlays[variant],
+                oracle_cmd,
+                {
+                    'PRISM_STAGE': 'INTEGRATION',
+                    'PRISM_INTEGRATION_ID': iid,
+                    'PRISM_FROZEN_COMMIT': commit,
+                    'PRISM_CANDIDATE_COMMIT': commit,
+                    'PRISM_CHECK_MODE': check_mode,
+                },
+                prefix=f'prism-integ-{iid}-',
+                timeout=timeout,
+                toolchain_env=tc_env,
+            )
+            gate = evaluate_integration_gate(plan, meas)
+            observed[variant] = str(gate['result'])
+            if gate['result'] != expected:
+                reasons = ', '.join(str(r) for r in (gate.get('reasons') or []))
+                return _fail(
+                    f'integration {iid} {variant} fixture expected {expected}, got {gate["result"]} ({reasons})',
+                    good=observed['good'],
+                    bad=observed['bad'],
+                )
+        except (ValueError, TimeoutExpired) as exc:
+            observed[variant] = 'Error'
+            return _fail(
+                f'integration {iid} {variant} fixture error: {exc}',
+                good=observed['good'],
+                bad=observed['bad'],
+            )
+
+    return {
+        'configured': True,
+        'present': True,
+        'passed': True,
+        'node': iid,
+        'mode': 'negative_only' if is_neg_only else 'whole_integration',
+        'negative_only': is_neg_only,
+        'good': observed['good'],
+        'bad': observed['bad'],
+        'detail': (
+            f'integration {iid} negative_only control verified (positive deferred: {neg_reason})'
+            if is_neg_only
+            else f'integration {iid} good/bad controls verified'
+        ),
+        **(
+            {'positive_unverified_notice': 'トップ統合の合格実測は未実施（negative_only）', 'reason': neg_reason}
+            if is_neg_only else {}
+        ),
     }

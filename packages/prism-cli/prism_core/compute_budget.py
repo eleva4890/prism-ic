@@ -88,14 +88,51 @@ def extract_plan_budget_policy(
                 total += require_pos_int(t.get('max_attempts'), f'subagent_tasks.{wid}.max_attempts')
             eff_max_attempts = require_pos_int(total, 'compute_budget.max_attempts')
 
+    pre_hg1_raw = cb.get('pre_hg1_max_cpu_minutes')
+    pre_hg1_max_cpu = (
+        require_pos_int(pre_hg1_raw, 'compute_budget.pre_hg1_max_cpu_minutes')
+        if pre_hg1_raw is not None
+        else max(15, max_cpu // 10)
+    )
+
     return {
         'billing_mode': billing_mode,
         'hard_cap_usd_cents': hard_cap_usd,
         'max_cpu_minutes': max_cpu,
+        'pre_hg1_max_cpu_minutes': pre_hg1_max_cpu,
         'max_tokens': max_tokens,
         'max_attempts': eff_max_attempts,
         'warn_pct': warn_pct,
         'stop_pct': stop_pct,
+    }
+
+
+def evaluate_pre_hg1_budget(
+    policy: dict[str, Any],
+    *,
+    spent_pre_hg1_cpu_ms: int,
+) -> dict[str, Any]:
+    """Evaluate dedicated Pre-HG1 compute cap independently of post-HG1 exploration budget (H-1)."""
+    cap_min = require_pos_int(
+        policy.get('pre_hg1_max_cpu_minutes', max(15, require_pos_int(policy.get('max_cpu_minutes'), 'max_cpu_minutes') // 10)),
+        'pre_hg1_max_cpu_minutes',
+    )
+    spent_ms = require_nonneg_int(spent_pre_hg1_cpu_ms, 'spent_pre_hg1_cpu_ms')
+    spent_min = cpu_ms_to_minutes_ceil(spent_ms)
+    cap_ms = cap_min * MS_PER_MINUTE
+    reached = spent_ms >= cap_ms
+    warn = (not reached) and (spent_ms * 100 >= cap_ms * 70)
+    status = 'BUDGET_REACHED' if reached else ('WARN' if warn else 'OK')
+    return {
+        'schema': 'prism.pre-hg1-budget-status/v1',
+        'status': status,
+        'budget_reached': reached,
+        'pre_hg1_max_cpu_minutes': cap_min,
+        'spent_cpu_ms': spent_ms,
+        'spent_cpu_minutes': spent_min,
+        'remaining_cpu_minutes': max(0, cap_min - spent_min),
+        'exploration_untouched': True,
+        'owner_options': ['proceed_with_known_gaps', 'raise_pre_hg1_cap', 'abort'],
     }
 
 

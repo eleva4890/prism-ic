@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
 import { record } from './analysis.ts';
 import {
@@ -17,6 +18,7 @@ import {
   writePersistedOwnerBase,
 } from './preHg1Cli.ts';
 import { type BlockedReason, buildChartsFromEvidence, extractBlockedReasons, formatBlockedSummary } from './preHg1Dashboard.ts';
+import { hashJsonValue, loadValidCheckpoint, resolveVerifyTreeSha, saveCheckpoint } from './preHg1Resume.ts';
 import type { Fields, PreHg1Run, WorkflowResult } from './prismPreHg1.ts';
 import { runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
 
@@ -178,8 +180,11 @@ export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult
 async function measureEvidence(run: PreHg1Run, checkMode: 'full' | 'fast', noCache: boolean) {
   const { opts } = run;
   run.lastCheckMode = checkMode;
+  const ledgerDir = opts.cacheDir ?? opts.resumeDir;
+  const preHg1BudgetLedger = ledgerDir ? join(ledgerDir, 'pre_hg1_cpu_ledger.json') : null;
   const evidence = run.evidence = await runDeterministicEvidence(
-    run.ctx, opts.cliMinReservePermille, opts.maxWorkers, run.timeouts, { checkMode, cacheDir: opts.cacheDir, noCache },
+    run.ctx, opts.cliMinReservePermille, opts.maxWorkers, run.timeouts,
+    { checkMode, cacheDir: opts.cacheDir, noCache, preHg1BudgetLedger },
   );
   if (typeof evidence.snapshot_sha256 === 'string') run.snapshotSha = evidence.snapshot_sha256;
   run.lastCacheHits = cacheHits(evidence);
@@ -202,7 +207,33 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
     durationS: null,
   });
 
-  const evidence = await measureEvidence(run, checkMode, checkMode === 'full' && !opts.cacheDir);
+  const verifyTreeSha = opts.resumeDir ? await resolveVerifyTreeSha(run.ctx) : '';
+  const gov = record(run.chipContext.governance) ? run.chipContext.governance : {};
+  const binding = opts.resumeDir
+    ? {
+        commit_sha: run.commitSha,
+        engine_sha: process.env.PRISM_ENGINE_SHA || '',
+        verify_tree_sha: verifyTreeSha,
+        intent_sha256: String(run.interview.intent_sha256 || ''),
+        min_reserve_permille: opts.cliMinReservePermille,
+        toolchain_sha256: hashJsonValue((gov['governance/toolchain.json'] as JsonValue) ?? null),
+      }
+    : null;
+  const ckpt = binding ? loadValidCheckpoint(opts.resumeDir, binding) : null;
+  let evidence: Fields;
+  if (ckpt?.evidence && ckpt.evidence.status === 'EVIDENCE_READY') {
+    evidence = run.evidence = ckpt.evidence;
+    if (typeof evidence.snapshot_sha256 === 'string') run.snapshotSha = evidence.snapshot_sha256;
+    run.lastCacheHits = cacheHits(evidence);
+    run.resumedFromCheckpoint = true;
+    if (ckpt.partial_blueprint) run.partialBlueprint = { ...ckpt.partial_blueprint };
+    if (ckpt.completed_sections) run.completedSections = [...ckpt.completed_sections];
+  } else {
+    evidence = await measureEvidence(run, checkMode, checkMode === 'full' && !opts.cacheDir);
+    if (binding && evidence.status === 'EVIDENCE_READY') {
+      saveCheckpoint(opts.resumeDir, binding, { evidence });
+    }
+  }
   const durationS = run.secondsSince(startMs);
   if (typeof evidence.commit_sha === 'string' && /^[a-f0-9]{40}$/.test(evidence.commit_sha)) run.commitSha = evidence.commit_sha;
   run.budgetCharts = buildChartsFromEvidence(evidence, run.budgetCharts);
@@ -319,9 +350,16 @@ function stopOrRepair(run: PreHg1Run, reported: BlockedReason[], startMs: number
   return run.finish('MECHANICAL_BLOCKED', 'walking_skeleton', { tail: { blocked_reasons: blocked, summary_text: summary } });
 }
 
-/** V-20: mandatory full uncached re-verification across ALL Works right before Cross-Vendor Critic / Consensus! */
+/** V-20 / H-5 / K-48: mandatory re-verification before Cross-Vendor Critic (uses H-5 spot-check when full cached pass already spot-checked 1 Work on an unchanged commit). */
 export async function recheckBeforeConsensus(run: PreHg1Run, iteration: number): Promise<WorkflowResult | null> {
   if (run.lastCheckMode !== 'fast' && run.lastCacheHits.length === 0) return null;
+  // K-48 (H-5): If a full-mode cached pass ALREADY ran a deterministic uncached spot-check Work
+  // on this unchanged commit (no repair step ran), proceed directly to Critic without re-running all Works.
+  const skel = record(run.evidence.walking_skeleton_evidence) ? run.evidence.walking_skeleton_evidence : null;
+  const skelIsFast = skel?.check_mode === 'fast';
+  const oc = record(run.evidence.oracle_controls) ? run.evidence.oracle_controls : null;
+  const spotChecked = oc && typeof oc.spot_checked_work === 'string' && oc.spot_checked_work.length > 0;
+  if (run.lastCheckMode === 'full' && !skelIsFast && spotChecked && !run.repairedInRun) return null;
   run.ctx.phase(`Pre-HG1 · iter ${iteration}/${run.maxIterations} · Full uncached verification before consensus`);
   const startMs = Date.now();
   run.setStage('evidence', { status: 'running', started_at_ms: startMs, timeout_ms: run.timeouts.evidenceMs, detail: '合意前の全件再検証' });
@@ -406,6 +444,7 @@ export async function runRepairStep(run: PreHg1Run, iteration: number, schema: J
   if (applied.committed && prevHead && run.commitSha && prevHead !== run.commitSha) {
     const rejected = await guardStepCommit(run, iteration, finding, prevHead);
     if (rejected) return rejected;
+    run.repairedInRun = true;
   }
 
   // V-20: Re-run mechanical evidence OUTSIDE step_sec using per-Work cache (and optional fast mode during steps).

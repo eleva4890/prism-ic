@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { JsonSchema, JsonValue, WorkflowFunctionContext } from 'pi-extensible-workflows/types';
 import { canonical, record } from './analysis.ts';
 import { cliEnvironment } from './cli.ts';
@@ -9,8 +10,20 @@ export type Context = Readonly<WorkflowFunctionContext>;
 
 export const MAX_READ_BYTES = 262_144;
 export const REQUIRED_HEAD_JSON_FILES = ['prism.json', 'governance/contract.json', 'governance/plan.json'] as const;
+export const OPTIONAL_HEAD_JSON_FILES = ['governance/toolchain.json'] as const;
 export const REQUIRED_HEAD_TEXT_FILES = ['governance/dag.yaml', 'governance/budget.yaml'] as const;
 export const OPTIONAL_HEAD_TEXT_FILES = ['governance/floorplan.yaml'] as const;
+
+export function validateSafeExternalPath(raw: unknown, label: string): string | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > 512 || /[\x00-\x1f\x7f]/.test(raw)) {
+    throw new Error(`${label} must be a clean path without control characters`);
+  }
+  if (raw.split(/[\\/]+/).includes('..')) {
+    throw new Error(`${label} must not contain parent-directory traversal (..)`);
+  }
+  return raw.trim();
+}
 
 export function resolvePlanTimeouts(chipContext: Record<string, JsonValue>): { oracleSec: number; evidenceMs: number } {
   const gov = record(chipContext.governance) ? chipContext.governance : null;
@@ -84,6 +97,68 @@ export async function readHeadFile(ctx: Context, rel: string, required: boolean)
   return res.stdout;
 }
 
+const BINARY_VERIFY_EXTS = /\.(gds2?|oas|oasis|png|jpe?g|webp|pdf|zip|tar|gz|bin|db|so|dylib|o|a|raw|vcd|fst)$/i;
+
+export async function readCommittedVerifySources(
+  ctx: Context,
+): Promise<{ sources: Record<string, JsonValue>; truncated_files: string[]; unreadable_files: string[] }> {
+  // K-47 / RC3-02 / F3-04: Read committed verify/ scripts with JSON-encoded transport budget
+  // (<= 768 KiB total JSON so the full Worker request fits cleanly inside worker.ts's 1 MiB frame),
+  // hash binary files instead of UTF-8 text, and record any unreadable files fail-closed.
+  const ls = await ctx.shell('git ls-tree -r --name-only HEAD verify', { timeoutMs: 15_000 });
+  if (ls.exitCode !== 0) return { sources: {}, truncated_files: [], unreadable_files: ['verify/'] };
+  const paths = ls.stdout.split('\n').map(s => s.trim()).filter(p => p && !p.startsWith('verify/fixtures/'));
+  const sources: Record<string, JsonValue> = {};
+  const truncated_files: string[] = [];
+  const unreadable_files: string[] = [];
+  let totalJsonBytes = 2;
+  const MAX_FILE_JSON = 524_288;
+  const MAX_TOTAL_JSON = 786_432;
+  for (const rel of paths.sort()) {
+    if (BINARY_VERIFY_EXTS.test(rel)) {
+      const h = await ctx.shell('git rev-parse "HEAD:$PRISM_HEAD_FILE"', { timeoutMs: 10_000, env: { PRISM_HEAD_FILE: rel } });
+      if (h.exitCode !== 0) {
+        unreadable_files.push(rel);
+        continue;
+      }
+      const meta: JsonValue = { kind: 'binary', git_blob_oid: h.stdout.trim() };
+      const jSz = Buffer.byteLength(JSON.stringify(rel) + ':' + JSON.stringify(meta) + ',', 'utf8');
+      if (totalJsonBytes + jSz > MAX_TOTAL_JSON) {
+        truncated_files.push(rel);
+        continue;
+      }
+      sources[rel] = meta;
+      totalJsonBytes += jSz;
+      continue;
+    }
+    const res = await ctx.shell('git show "HEAD:$PRISM_HEAD_FILE"', { timeoutMs: 30_000, env: { PRISM_HEAD_FILE: rel } });
+    if (res.exitCode !== 0) {
+      unreadable_files.push(rel);
+      continue;
+    }
+    const sz = Buffer.byteLength(res.stdout, 'utf8');
+    if (res.stdout.includes('\0')) {
+      const meta: JsonValue = { kind: 'binary', bytes: sz, sha256: createHash('sha256').update(res.stdout, 'utf8').digest('hex') };
+      const jSz = Buffer.byteLength(JSON.stringify(rel) + ':' + JSON.stringify(meta) + ',', 'utf8');
+      if (totalJsonBytes + jSz > MAX_TOTAL_JSON) {
+        truncated_files.push(rel);
+        continue;
+      }
+      sources[rel] = meta;
+      totalJsonBytes += jSz;
+      continue;
+    }
+    const jSz = Buffer.byteLength(JSON.stringify(rel) + ':' + JSON.stringify(res.stdout) + ',', 'utf8');
+    if (sz > MAX_FILE_JSON || jSz > MAX_FILE_JSON || totalJsonBytes + jSz > MAX_TOTAL_JSON) {
+      truncated_files.push(rel);
+      continue;
+    }
+    sources[rel] = res.stdout;
+    totalJsonBytes += jSz;
+  }
+  return { sources, truncated_files, unreadable_files };
+}
+
 export async function readCommittedChipContext(ctx: Context, intentPath: string | null): Promise<Record<string, JsonValue>> {
   const out: Record<string, JsonValue> = {};
   if (intentPath !== null) {
@@ -109,6 +184,13 @@ export async function readCommittedChipContext(ctx: Context, intentPath: string 
       throw new Error(`Committed JSON file in HEAD must be an object: ${rel}`);
     }
     gov[rel] = parsed;
+  }
+  for (const rel of OPTIONAL_HEAD_JSON_FILES) {
+    const raw = await readHeadFile(ctx, rel, false);
+    if (raw !== null) {
+      const parsed: unknown = JSON.parse(raw);
+      if (record(parsed)) gov[rel] = parsed;
+    }
   }
   for (const rel of REQUIRED_HEAD_TEXT_FILES) {
     const raw = await readHeadFile(ctx, rel, true);
@@ -182,7 +264,7 @@ export async function runDeterministicEvidence(
   minReservePermille: number | null,
   maxWorkers: number,
   timeouts: { oracleSec: number; evidenceMs: number },
-  opts?: { checkMode?: 'full' | 'fast'; cacheDir?: string | null; noCache?: boolean },
+  opts?: { checkMode?: 'full' | 'fast'; cacheDir?: string | null; noCache?: boolean; preHg1BudgetLedger?: string | null },
 ): Promise<Record<string, JsonValue>> {
   const baseEnv = cliEnvironment();
   const env: Record<string, string> = {
@@ -206,6 +288,10 @@ export async function runDeterministicEvidence(
   }
   if (opts?.noCache) {
     cmd += ' --no-cache';
+  }
+  if (opts?.preHg1BudgetLedger) {
+    env.PRISM_PRE_HG1_BUDGET_LEDGER = opts.preHg1BudgetLedger;
+    cmd += ' --pre-hg1-budget-ledger "$PRISM_PRE_HG1_BUDGET_LEDGER"';
   }
   const res = await ctx.shell(cmd, { timeoutMs: timeouts.evidenceMs, env });
   if (res.exitCode !== 0 && res.exitCode !== 1) {
@@ -474,32 +560,60 @@ export async function applyScopedPreHg1Patch(
   return { applied, editsApplied, committed: true, newHead: await resolveHeadCommitSha(ctx) };
 }
 
+export function loadApprovedRelaxations(rawList: JsonValue | undefined, filePath: string | null): ApprovedRelaxation[] {
+  const fromArg = Array.isArray(rawList) ? rawList : [];
+  let fromFile: JsonValue[] = [];
+  if (filePath !== null) {
+    const raw = readBoundedUtf8(filePath);
+    if (raw === null) throw new Error(`Unable to read approved_relaxations_path: ${filePath}`);
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) throw new Error(`approved_relaxations_path must contain a JSON array: ${filePath}`);
+    fromFile = parsed as JsonValue[];
+  }
+  return [...fromArg, ...fromFile]
+    .filter((r): r is Record<string, JsonValue> => record(r) && typeof r.file === 'string' && typeof r.target === 'string')
+    .map((r): ApprovedRelaxation => ({
+      file: String(r.file).slice(0, 220),
+      target: String(r.target).slice(0, 120),
+      ...(typeof r.before === 'string' ? { before: r.before.slice(0, 240) } : {}),
+      ...(typeof r.after === 'string' ? { after: r.after.slice(0, 240) } : {}),
+      ...(typeof r.reason === 'string' ? { reason: r.reason.slice(0, 240) } : {}),
+    }));
+}
+
 export async function runRalplanCheck(
   ctx: Context,
   intentPath: string | null,
   ralplanDoc: Record<string, JsonValue>,
   minReservePermille: number | null,
 ): Promise<Record<string, JsonValue>> {
-  const env: Record<string, string> = {
-    ...cliEnvironment(),
-    ...(intentPath !== null ? { PRISM_INTENT_PATH: intentPath } : {}),
-    PRISM_RALPLAN_PAYLOAD: canonical(ralplanDoc),
-  };
-  let cmd =
-    intentPath !== null
-      ? 'printf "%s" "$PRISM_RALPLAN_PAYLOAD" | "$PRISM_CLI" ralplan-check --root . --intent "$PRISM_INTENT_PATH" --ralplan - --json'
-      : 'printf "%s" "$PRISM_RALPLAN_PAYLOAD" | "$PRISM_CLI" ralplan-check --root . --skip-interview --ralplan - --json';
-  if (minReservePermille !== null) {
-    env.PRISM_MIN_RESERVE_PERMILLE = String(minReservePermille);
-    cmd += ' --min-reserve-permille "$PRISM_MIN_RESERVE_PERMILLE"';
+  const tmpDir = mkdtempSync(join(tmpdir(), 'prism-ralplan-'));
+  const payloadFile = join(tmpDir, 'ralplan.json');
+  try {
+    writeFileSync(payloadFile, canonical(ralplanDoc), { encoding: 'utf8', mode: 0o600 });
+    const env: Record<string, string> = {
+      ...cliEnvironment(),
+      ...(intentPath !== null ? { PRISM_INTENT_PATH: intentPath } : {}),
+      PRISM_RALPLAN_FILE: payloadFile,
+    };
+    let cmd =
+      intentPath !== null
+        ? '"$PRISM_CLI" ralplan-check --root . --intent "$PRISM_INTENT_PATH" --ralplan - --json < "$PRISM_RALPLAN_FILE"'
+        : '"$PRISM_CLI" ralplan-check --root . --skip-interview --ralplan - --json < "$PRISM_RALPLAN_FILE"';
+    if (minReservePermille !== null) {
+      env.PRISM_MIN_RESERVE_PERMILLE = String(minReservePermille);
+      cmd += ' --min-reserve-permille "$PRISM_MIN_RESERVE_PERMILLE"';
+    }
+    const res = await ctx.shell(cmd, { timeoutMs: 120_000, env });
+    if (res.exitCode !== 0 && res.exitCode !== 1) {
+      throw new Error(`ralplan-check blocked (exit ${res.exitCode})`);
+    }
+    const parsed: unknown = JSON.parse(res.stdout);
+    if (!record(parsed) || typeof parsed.freeze_allowed !== 'boolean') {
+      throw new Error('Malformed ralplan-check report');
+    }
+    return parsed;
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
   }
-  const res = await ctx.shell(cmd, { timeoutMs: 120_000, env });
-  if (res.exitCode !== 0 && res.exitCode !== 1) {
-    throw new Error(`ralplan-check blocked (exit ${res.exitCode})`);
-  }
-  const parsed: unknown = JSON.parse(res.stdout);
-  if (!record(parsed) || typeof parsed.freeze_allowed !== 'boolean') {
-    throw new Error('Malformed ralplan-check report');
-  }
-  return parsed;
 }

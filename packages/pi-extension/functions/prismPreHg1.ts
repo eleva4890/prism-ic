@@ -8,12 +8,13 @@ import {
   type FindingItem,
   archiveJson,
   checkCleanWorktree,
+  loadApprovedRelaxations,
   readCommittedChipContext,
   resolveHeadCommitSha,
   resolvePlanTimeouts,
   runCompileGraph,
   runInterviewCheck,
-  validateOptionalIntentPath,
+  validateOptionalIntentPath, validateSafeExternalPath,
 } from './preHg1Cli.ts';
 import { runConsensusLoop } from './preHg1Consensus.ts';
 import {
@@ -27,6 +28,7 @@ import {
   parseBudgetChartsFromYaml,
 } from './preHg1Dashboard.ts';
 import { collectInitialEvidence, guardOwnerBaseline } from './preHg1Repair.ts';
+import { persistHeadlessReport, resolveHeadlessArgs } from './preHg1Resume.ts';
 
 export type Fields = Record<string, JsonValue>;
 export type WorkflowResult = { report: Fields; archive: Fields };
@@ -69,6 +71,7 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       max_workers: { type: 'integer', minimum: 1, maximum: 8 },
       base_revision: { type: 'string', minLength: 1, maxLength: 120 },
       allow_relaxation: { type: 'boolean' },
+      approved_relaxations_path: { type: 'string', minLength: 1, maxLength: 512 },
       approved_relaxations: {
         type: 'array',
         maxItems: 64,
@@ -88,6 +91,9 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       auto_repair_steps: { type: 'boolean' },
       fast_check_steps: { type: 'boolean' },
       cache_dir: { type: 'string', minLength: 1, maxLength: 512 },
+      resume_dir: { type: 'string', minLength: 1, maxLength: 512 },
+      sectional_planner: { type: 'boolean' },
+      audit_oracles: { type: 'boolean' },
       findings: {
         type: 'array',
         maxItems: 50,
@@ -108,20 +114,11 @@ export const prismPreHg1Ralplan: WorkflowFunction = {
       },
     },
   },
-  output: {
-    type: 'object',
-    additionalProperties: false,
-    required: ['report', 'archive'],
-    properties: { report: { type: 'object' }, archive: { type: 'object' } },
-  },
+  output: { type: 'object', additionalProperties: false, required: ['report', 'archive'], properties: { report: { type: 'object' }, archive: { type: 'object' } } },
   async run(args, ctx) {
-    const opts = parseOptions(args);
+    const opts = parseOptions(resolveHeadlessArgs(args));
     setPreHg1WorkflowActive(ctx, true);
-    try {
-      return await runPreHg1Workflow(new PreHg1Run(ctx, opts));
-    } finally {
-      setPreHg1WorkflowActive(ctx, false);
-    }
+    try { return await runPreHg1Workflow(new PreHg1Run(ctx, opts)); } finally { setPreHg1WorkflowActive(ctx, false); }
   },
 };
 
@@ -172,18 +169,13 @@ function parseOptions(args: Readonly<Fields>) {
     wrapUpSec: num(args.wrap_up_sec),
     baseRevision: text(args.base_revision),
     allowRelaxation: args.allow_relaxation === true,
-    approvedRelaxations: (Array.isArray(args.approved_relaxations) ? args.approved_relaxations : [])
-      .filter((r): r is Fields => record(r) && typeof r.file === 'string' && typeof r.target === 'string')
-      .map((r): ApprovedRelaxation => ({
-        file: String(r.file).slice(0, 220),
-        target: String(r.target).slice(0, 120),
-        ...(typeof r.before === 'string' ? { before: r.before.slice(0, 240) } : {}),
-        ...(typeof r.after === 'string' ? { after: r.after.slice(0, 240) } : {}),
-        ...(typeof r.reason === 'string' ? { reason: r.reason.slice(0, 240) } : {}),
-      })),
+    approvedRelaxations: loadApprovedRelaxations(args.approved_relaxations, validateSafeExternalPath(args.approved_relaxations_path, 'approved_relaxations_path')),
     autoRepairSteps: args.auto_repair_steps === true || initialFindings.length > 0,
     fastCheckSteps: args.fast_check_steps === true,
-    cacheDir: text(args.cache_dir),
+    cacheDir: validateSafeExternalPath(args.cache_dir, 'cache_dir'),
+    resumeDir: validateSafeExternalPath(args.resume_dir, 'resume_dir'),
+    sectionalPlanner: args.sectional_planner === true,
+    auditOracles: args.audit_oracles === true,
     initialFindings,
   };
   const outside = (value: number | null, low: number, high: number) =>
@@ -224,6 +216,10 @@ export class PreHg1Run {
   timeoutHandoffs = 0;
   lastHandoff: Fields | null = null;
   lastConditionDiff: Fields | null = null;
+  repairedInRun = false;
+  partialBlueprint: Fields = {};
+  completedSections: string[] = [];
+  resumedFromCheckpoint = false;
   currentStepIndex = 0;
   currentStepStartMs = Date.now();
 
@@ -689,7 +685,9 @@ async function runPreHg1Workflow(run: PreHg1Run): Promise<WorkflowResult> {
     const stopped = await guardCleanWorktree(run) ?? await runInterviewGate(run);
     if (stopped) return stopped;
     await loadChipContext(run);
-    return await guardOwnerBaseline(run) ?? await collectInitialEvidence(run) ?? await runConsensusLoop(run);
+    const res = await guardOwnerBaseline(run) ?? await collectInitialEvidence(run) ?? await runConsensusLoop(run);
+    persistHeadlessReport(res);
+    return res;
   } catch (err) {
     run.emitFatalError(err);
     throw err;

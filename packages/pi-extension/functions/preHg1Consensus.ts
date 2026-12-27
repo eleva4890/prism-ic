@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
 import { canonical, record } from './analysis.ts';
-import { fetchPrismSchema, runRalplanCheck } from './preHg1Cli.ts';
+import { fetchPrismSchema, readCommittedVerifySources, runRalplanCheck } from './preHg1Cli.ts';
 import {
   type IterationView,
   ROLE_TIMEOUT_MS,
@@ -10,6 +10,7 @@ import {
   summarizePlannerForDashboard,
 } from './preHg1Dashboard.ts';
 import { DEFAULT_REPAIR_FILES, type StepOutcome, loadRepairSchema, recheckBeforeConsensus, runRepairStep } from './preHg1Repair.ts';
+import { PLANNER_SECTIONS, buildSectionSchema, mergePartialBlueprint } from './preHg1Resume.ts';
 import type { Fields, PreHg1Run, WorkflowResult } from './prismPreHg1.ts';
 import { runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
 
@@ -124,6 +125,9 @@ async function runPlanner(run: PreHg1Run, round: Round): Promise<{ blueprint: Fi
   const startMs = startRole(
     run, 'planner', iteration, `計画役（${name}）が ${iteration} 周目の設計計画と前提仮定を作成中`, run.stepTimeoutMs,
   );
+  if (run.opts.sectionalPlanner) {
+    return runSectionalPlanner(run, round, startMs);
+  }
   const reply = await runStructuredSubagent(run.ctx, {
     role: 'prism-architect',
     mode: 'pre_hg1_plan',
@@ -147,6 +151,7 @@ async function runPlanner(run: PreHg1Run, round: Round): Promise<{ blueprint: Fi
       compiled_graph: run.compiledGraph,
       evidence: run.evidence,
       prior_feedback: round.feedback,
+      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
       ...(run.lastHandoff ? { prior_handoff: run.lastHandoff } : {}),
       ...(run.lastConditionDiff ? { condition_diff: run.lastConditionDiff } : {}),
     },
@@ -173,17 +178,86 @@ async function runPlanner(run: PreHg1Run, round: Round): Promise<{ blueprint: Fi
   return { blueprint };
 }
 
+async function runSectionalPlanner(run: PreHg1Run, round: Round, startMs: number): Promise<{ blueprint: Fields } | { outcome: StepOutcome }> {
+  const { iteration, view } = round;
+  const { name, vendor } = run.architect;
+  let totalAttempts = 0;
+  for (const sec of PLANNER_SECTIONS) {
+    if (run.completedSections.includes(sec.id)) continue;
+    const secSchema = buildSectionSchema(round.schemas.planner, sec.keys);
+    const reply = await runStructuredSubagent(run.ctx, {
+      role: 'prism-architect',
+      mode: 'pre_hg1_plan',
+      label: `Pre-HG1 Planner (${sec.label}) · iter-${iteration}`,
+      schemaName: `planner_blueprint_${sec.id}`,
+      outputSchema: secSchema,
+      timeoutMs: run.stepTimeoutMs,
+      wrapUpMs: run.stepWrapUpMs,
+      allowTimeoutHandoff: true,
+      task:
+        `Produce ONLY the ${sec.label} section (${sec.keys.join(', ')}) of PRISM planner_blueprint JSON. ` +
+        'Preserve and stay consistent with any already-completed sections provided in partial_blueprint.',
+      data: {
+        stage: 'pre_hg1_plan',
+        section: sec.id,
+        iteration,
+        min_reserve_permille: run.effectiveMinReserve,
+        snapshot_sha256: run.snapshotSha,
+        interview_check: run.interview,
+        ...run.chipContext,
+        compiled_graph: run.compiledGraph,
+        evidence: run.evidence,
+        prior_feedback: round.feedback,
+        partial_blueprint: run.partialBlueprint,
+        completed_sections: run.completedSections,
+        ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
+      },
+    });
+    totalAttempts += reply.attemptsUsed;
+    if (reply.timedOut) return { outcome: handOffPlanner(run, round) };
+    run.partialBlueprint = mergePartialBlueprint(run.partialBlueprint, reply.payload);
+    run.completedSections = [...run.completedSections, sec.id];
+    await run.save('PreHg1BlueprintPartial.json', run.partialBlueprint);
+  }
+  const merged = { ...run.partialBlueprint };
+  const sem = await validateWithPrismCli(run.ctx, 'planner_blueprint', merged, { root: '.' });
+  if (!sem.valid) {
+    throw new Error(`Merged sectional planner_blueprint failed validation: ${(sem.errors ?? ['invalid'])[0]}`);
+  }
+  run.consecutiveTimeouts.__planner__ = 0;
+  const timing = timingOf(run, startMs, Math.max(1, totalAttempts));
+  run.lastBlueprintSha = createHash('sha256').update(canonical(merged)).digest('hex');
+  await run.save('PreHg1Blueprint.json', merged);
+  view.planner = summarizePlannerForDashboard(merged, name, vendor, timing.durationS, timing.retries);
+  closeStage(run, 'planner', 'done', timing, `${iteration} 周目 完了（節別）`);
+  endRole(run, 'planner', iteration);
+  emitRole(run, 'planner', {
+    action: `計画役 · ${iteration} 周目 完了`,
+    outcome: 'DONE',
+    summary: `採用案 ${String(view.planner.adopted_option || '—')}（節別生成完了）`,
+    startMs,
+    durationS: timing.durationS,
+    preHg1: roundSummary(run, iteration, 'RUNNING', merged),
+  });
+  return { blueprint: merged };
+}
+
 function handOffPlanner(run: PreHg1Run, { iteration, view }: Round): StepOutcome {
   run.timeoutHandoffs += 1;
   const timeouts = run.consecutiveTimeouts.__planner__ = (run.consecutiveTimeouts.__planner__ ?? 0) + 1;
+  const doneSections = [...run.completedSections];
+  const remainingSections = PLANNER_SECTIONS.map(s => s.id).filter(id => !doneSections.includes(id));
   run.lastHandoff = {
     timed_out: true,
     finding_id: 'planner_blueprint',
     step: iteration,
-    done: [],
-    remaining: ['Complete planner_blueprint within step timebox'],
-    next: 'Resume planner_blueprint from committed HEAD state',
+    done: doneSections,
+    remaining: remainingSections.length > 0 ? remainingSections : ['Complete planner_blueprint within step timebox'],
+    next: doneSections.length > 0
+      ? `Resume remaining planner sections (${remainingSections.join(', ')}) preserving completed sections`
+      : 'Resume planner_blueprint from committed HEAD state',
     completed: false,
+    ...(doneSections.length > 0 ? { partial_blueprint: run.partialBlueprint } : {}),
   };
   run.activeRole = null;
   view.status = 'REVISED';
@@ -215,6 +289,7 @@ async function runChallenger(run: PreHg1Run, round: Round, blueprint: Fields): P
       'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
     data: {
       iteration,
+      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
       assigned_model: expectedModel,
       snapshot_sha256: run.snapshotSha,
       interview_check: run.interview,
@@ -222,6 +297,7 @@ async function runChallenger(run: PreHg1Run, round: Round, blueprint: Fields): P
       compiled_graph: run.compiledGraph,
       blueprint,
       evidence: run.evidence,
+      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
       ...(run.lastConditionDiff ? { condition_diff: run.lastConditionDiff } : {}),
     },
     normalizeBeforeValidate: alias ? payload => ({ ...payload, model: alias }) : undefined,
@@ -235,7 +311,14 @@ async function runChallenger(run: PreHg1Run, round: Round, blueprint: Fields): P
   return { payload: reply.payload, timing };
 }
 
-function recordRound(run: PreHg1Run, round: Round, blueprint: Fields, challenger_review: Fields, critic_review: Fields) {
+function recordRound(
+  run: PreHg1Run,
+  round: Round,
+  blueprint: Fields,
+  challenger_review: Fields,
+  critic_review: Fields,
+  oracle_audit_review?: Fields,
+) {
   round.completed.push({
     iteration: round.completed.length + 1,
     snapshot_sha256: run.snapshotSha,
@@ -244,6 +327,7 @@ function recordRound(run: PreHg1Run, round: Round, blueprint: Fields, challenger
     walking_skeleton_evidence: run.evidence.walking_skeleton_evidence ?? {},
     challenger_review,
     critic_review,
+    ...(oracle_audit_review ? { oracle_audit_review } : {}),
   });
 }
 
@@ -285,6 +369,9 @@ function reviseAfterChallenge(run: PreHg1Run, round: Round, blueprint: Fields, {
   });
   round.feedback = { stage: 'challenger', iteration, report: challenge };
   if (iteration < run.maxIterations && (!repoEdit || run.opts.autoRepairSteps)) {
+    // RC1-11: Reset sectional planner progress so the next revision round regenerates sections with feedback
+    run.completedSections = [];
+    run.partialBlueprint = {};
     if (repoEdit) {
       const reported = Array.isArray(challenge.concerns) ? challenge.concerns.map(String) : [];
       run.findingQueue.push({
@@ -303,7 +390,13 @@ function reviseAfterChallenge(run: PreHg1Run, round: Round, blueprint: Fields, {
 }
 
 /** Stage 4: Cross-vendor Reviewer independent Critic audit (E-02 explicit start & end; E-04 node='ralplan' NEVER 'hg2'). */
-async function runCritic(run: PreHg1Run, round: Round, blueprint: Fields, challenge: Fields): Promise<Reviewed> {
+async function runCritic(
+  run: PreHg1Run,
+  round: Round,
+  blueprint: Fields,
+  challenge: Fields,
+  oracleAudit?: Fields,
+): Promise<Reviewed> {
   const { iteration, view } = round;
   const { name, alias, vendor } = run.reviewer;
   run.ctx.phase(`Pre-HG1 · iter ${iteration}/${run.maxIterations} · 4/4 Cross-vendor critic`);
@@ -321,13 +414,16 @@ async function runCritic(run: PreHg1Run, round: Round, blueprint: Fields, challe
     wrapUpMs: run.stepWrapUpMs,
     task:
       'Independently audit the planner_blueprint, deterministic evidence, governance files, and challenger_review. ' +
+      'HG1 is kickoff authorization (4 questions: unambiguous spec, oracle discriminates good/bad, realistic budget, bounded loss). ' +
+      'Use p0_loopholes and return REJECT ONLY for kickoff blockers (ambiguous spec, unguarded reward-hacking, impossible budget, or wasted exploration). ' +
+      'Defer post-layout / statistical / full-corner / follow-up items to hg2_closure_items (each bound to node + check + rationale) WITHOUT rejecting HG1 kickoff. ' +
       `Set "model" strictly to the exact literal string ${JSON.stringify(expectedModel)} ` +
       '(never copy challenger_review.model or prism-architect/prism-builder models) and echo the exact snapshot_sha256. ' +
-      'Return REJECT if any P0 loophole, reward-hacking gap, or missing macro guard exists. ' +
-      'Set requires_repo_edit=true ONLY if fixing the defect requires modifying committed governance/* or verify/* files; ' +
+      'Set requires_repo_edit=true ONLY if fixing a kickoff P0 defect requires modifying committed governance/* or verify/* files; ' +
       'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
     data: {
       iteration,
+      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
       assigned_model: expectedModel,
       snapshot_sha256: run.snapshotSha,
       interview_check: run.interview,
@@ -336,6 +432,7 @@ async function runCritic(run: PreHg1Run, round: Round, blueprint: Fields, challe
       blueprint,
       evidence: run.evidence,
       challenge,
+      ...(oracleAudit ? { oracle_audit_review: oracleAudit } : {}),
       ...(run.lastConditionDiff ? { condition_diff: run.lastConditionDiff } : {}),
     },
     // Host-authoritative model attribution: prismGuardHooks locks dispatch to HEAD:prism.json prism-reviewer,
@@ -349,7 +446,7 @@ async function runCritic(run: PreHg1Run, round: Round, blueprint: Fields, challe
   await run.save('PreHg1Critic.json', reply.payload);
   view.critic = summarizeCriticForDashboard(reply.payload, name, vendor, timing.durationS, timing.retries);
   endRole(run, 'critic', iteration);
-  recordRound(run, round, blueprint, challenge, reply.payload);
+  recordRound(run, round, blueprint, challenge, reply.payload, oracleAudit);
   return { payload: reply.payload, timing };
 }
 
@@ -454,6 +551,9 @@ function reviseAfterRejection(run: PreHg1Run, round: Round, blueprint: Fields, {
     preHg1: roundSummary(run, iteration, critic.requires_repo_edit === true ? 'COMMIT_REVISION_REQUIRED' : 'CRITIC_REJECTED', blueprint),
   });
   round.feedback = { stage: 'critic', iteration, report: critic };
+  // RC1-11: Reset sectional planner progress on Critic rejection before starting next revision
+  run.completedSections = [];
+  run.partialBlueprint = {};
   const last = iteration >= run.maxIterations;
   if (critic.verdict === 'REJECT' && critic.requires_repo_edit === true) {
     if (!run.opts.autoRepairSteps || last) {
@@ -473,6 +573,20 @@ function reviseAfterRejection(run: PreHg1Run, round: Round, blueprint: Fields, {
 }
 
 async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
+  // K-47: Pre-validate verify/ sources BEFORE spending Planner/Challenger inference tokens!
+  let prefetchedVerify: { oSha: string; sources: Record<string, JsonValue> } | null = null;
+  if (run.opts.auditOracles) {
+    const ws = record(run.evidence.walking_skeleton_evidence) ? run.evidence.walking_skeleton_evidence : null;
+    const oSha = ws && typeof ws.oracle_tree_sha256 === 'string' ? ws.oracle_tree_sha256 : '';
+    const { sources, truncated_files, unreadable_files } = await readCommittedVerifySources(run.ctx);
+    if (!oSha || Object.keys(sources).length === 0 || truncated_files.length > 0 || unreadable_files.length > 0) {
+      throw new Error(
+        `Oracle Audit blocked before inference (fail-closed): missing oracle_tree_sha256 or empty/truncated/unreadable verify/ sources ` +
+        `(files=${Object.keys(sources).length}, truncated=${truncated_files.length}, unreadable=${unreadable_files.length})`,
+      );
+    }
+    prefetchedVerify = { oSha, sources };
+  }
   const planned = await runPlanner(run, round);
   if ('outcome' in planned) return planned.outcome;
   const { blueprint } = planned;
@@ -491,7 +605,11 @@ async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
 
   const stopped = await recheckBeforeConsensus(run, round.iteration);
   if (stopped) return stopped;
-  const audited = await runCritic(run, round, blueprint, challenged.payload);
+  // RC1-09 / K-47 / RB3-02 (A-2): Run Oracle Audit with verified sources and attach directly via recordRound
+  const oracleAudit = prefetchedVerify
+    ? await runOracleAudit(run, round.iteration, prefetchedVerify.oSha, prefetchedVerify.sources)
+    : undefined;
+  const audited = await runCritic(run, round, blueprint, challenged.payload, oracleAudit);
   return audited.payload.verdict === 'APPROVE' && audited.payload.macro_guards_verified === true
     ? settleConsensus(run, round, blueprint, audited)
     : reviseAfterRejection(run, round, blueprint, audited);
@@ -528,4 +646,45 @@ export async function runConsensusLoop(run: PreHg1Run): Promise<WorkflowResult> 
     if (typeof outcome === 'object') return outcome;
   }
   return run.finish('CRITIC_REJECTED', null, { used: run.maxIterations, interview: false });
+}
+
+/** A-2 (K-23): Read-only cross-vendor Oracle Auditor bound to committed `verify/` tree SHA-256. */
+export async function runOracleAudit(
+  run: PreHg1Run,
+  iteration: number,
+  verifyTreeSha256: string,
+  verifySources: Record<string, JsonValue>,
+): Promise<Fields> {
+  const schema = await fetchPrismSchema(run.ctx, 'oracle_audit_review');
+  const expectedModel = run.reviewer.alias || run.reviewer.name;
+  const reply = await runStructuredSubagent(run.ctx, {
+    role: 'prism-reviewer',
+    mode: 'pre_hg1_oracle_audit',
+    label: `Pre-HG1 Oracle Auditor · iter-${iteration}`,
+    schemaName: 'oracle_audit_review',
+    outputSchema: schema,
+    timeoutMs: run.stepTimeoutMs,
+    wrapUpMs: run.stepWrapUpMs,
+    task:
+      'Perform a read-only adversarial audit of the committed verify/ scripts and fixtures for loopholes. ' +
+      `Set "model" strictly to ${JSON.stringify(expectedModel)}, echo snapshot_sha256 and verify_tree_sha256 verbatim. ` +
+      'Every P0/P1 finding MUST name a concrete required_bad_fixture that exposes the loophole.',
+    data: {
+      iteration,
+      assigned_model: expectedModel,
+      snapshot_sha256: run.snapshotSha,
+      verify_tree_sha256: verifyTreeSha256,
+      verify_sources: verifySources,
+      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
+    },
+    normalizeBeforeValidate: run.reviewer.alias ? payload => ({ ...payload, model: run.reviewer.alias }) : undefined,
+    validateSemantic: async payload => {
+      if (payload.verify_tree_sha256 !== verifyTreeSha256) {
+        return { valid: false, errors: ['$.verify_tree_sha256 [verify_tree_mismatch]: must match oracle_tree_sha256'] };
+      }
+      return validateReview(run, 'oracle_audit_review')(payload);
+    },
+  });
+  await run.save('PreHg1OracleAudit.json', reply.payload);
+  return reply.payload;
 }

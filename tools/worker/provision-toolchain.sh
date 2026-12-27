@@ -162,7 +162,8 @@ if command -v dpkg-query >/dev/null 2>&1 && [[ -s "${WORK_TMP}/apt_deps.txt" ]];
   MISSING_PKGS=()
   while IFS= read -r pkg; do
     [[ -z "$pkg" ]] && continue
-    if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -qx 'install ok installed'; then
+    PKG_STATUS="$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null || true)"
+    if [[ "$PKG_STATUS" != "install ok installed" ]]; then
       MISSING_PKGS+=("$pkg")
     fi
   done < "${WORK_TMP}/apt_deps.txt"
@@ -300,7 +301,9 @@ else
       HFILE="${WORK_TMP}/${HNAME}"
       fetch_verified_archive "${PDK_ID}-helper" "$HNAME" "$HURL" "$HSHA" "$HFILE"
       # Support both root-level bin/lib archives (OpenVAF 23.5.0 + libLLVM 16) and 1-level wrapper archives (openvaf-r).
-      if tar -tzf "$HFILE" | grep -qE '^(\./)?(bin|lib)/'; then
+      # Capture tar listing before grep to avoid SIGPIPE (exit 141) under set -euo pipefail (D-1 / K-01 / RC1-19).
+      TAR_LIST="$(tar -tzf "$HFILE")"
+      if grep -qE '^(\./)?(bin|lib)/' <<<"$TAR_LIST"; then
         tar -xzf "$HFILE" -C "$HELPER_BIN_DIR"
       else
         tar -xzf "$HFILE" -C "$HELPER_BIN_DIR" --strip-components=1

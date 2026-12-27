@@ -1,7 +1,7 @@
 {
  "action_columns": ["action", "choices", "const", "default", "dest", "metavar", "nargs", "option_strings", "required", "type"],
  "base_sha": "7cdfa06d2e0953ff59b70226aa94153570207c67",
- "command_count": 49,
+ "command_count": 51,
  "commands": {
   "budget-audit": {
    "allow_abbrev": true,
@@ -252,6 +252,7 @@
     ["_StoreAction", null, null, null, "bayesian_priors", null, null, ["--bayesian-priors"], false, "Path"],
     ["_StoreAction", null, null, null, "visuals_dir", null, null, ["--visuals-dir"], false, "Path"],
     ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
+    ["_StoreAction", null, null, null, "pre_hg1_budget_ledger", null, null, ["--pre-hg1-budget-ledger"], false, "Path"],
     ["_StoreAction", null, null, null, "max_ambiguity_permille", null, null, ["--max-ambiguity-permille"], false, "int"],
     ["_StoreAction", null, null, null, "min_dimension_clarity_permille", null, null, ["--min-dimension-clarity-permille"], false, "int"],
     ["_StoreAction", null, null, null, "min_reserve_permille", null, null, ["--min-reserve-permille"], false, "int"],
@@ -403,6 +404,12 @@
     ["_StoreAction", null, null, null, "hg1_manifest", null, null, ["--hg1-manifest"], false, "Path"],
     ["_StoreAction", null, null, null, "budget_ledger", null, null, ["--budget-ledger"], false, "Path"],
     ["_StoreAction", null, null, null, "trial_ledger", null, null, ["--trial-ledger"], false, "Path"],
+    ["_StoreAction", null, null, null, "fresh_receipt", null, null, ["--fresh-receipt"], false, "Path"],
+    ["_StoreAction", null, null, null, "write_fresh_receipt", null, null, ["--write-fresh-receipt"], false, "Path"],
+    ["_StoreAction", null, null, null, "expected_signer_fingerprint", null, null, ["--expected-signer-fingerprint"], false, null],
+    ["_StoreAction", null, null, null, "amendments_folder", null, null, ["--amendments-folder"], false, "Path"],
+    ["_StoreAction", null, null, null, "expected_amendment_signer_fingerprint", null, null, ["--expected-amendment-signer-fingerprint"], false, null],
+    ["_StoreAction", null, null, null, "amended_oracle_revision", null, null, ["--amended-oracle-revision"], false, null],
     ["_StoreAction", null, null, null, "confirm_subject", null, null, ["--confirm-subject"], false, null],
     ["_AppendAction", null, null, null, "accept_waiver", null, null, ["--accept-waiver"], false, null],
     ["_StoreTrueAction", null, true, false, "override_reviewer_block", null, 0, ["--override-reviewer-block"], false, null],
@@ -451,6 +458,8 @@
     ["_StoreAction", null, null, null, "spent_cpu_minutes", null, null, ["--spent-cpu-minutes"], false, "int"],
     ["_StoreAction", null, null, null, "spent_tokens", null, null, ["--spent-tokens"], false, "int"],
     ["_StoreTrueAction", null, true, false, "allow_reused_receipts", null, 0, ["--allow-reused-receipts"], false, null],
+    ["_StoreAction", null, null, null, "amendments_folder", null, null, ["--amendments-folder"], false, "Path"],
+    ["_StoreAction", null, null, null, "expected_signer_fingerprint", null, null, ["--expected-signer-fingerprint"], false, null],
     ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
     ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
    ],
@@ -537,6 +546,23 @@
    ],
    "positionals": [["_StoreAction", null, null, null, "pi_args", null, "...", [], true, null]]
   },
+  "oracle-amend": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "folder", null, null, ["--folder"], true, "Path"],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "amendment", null, null, ["--amendment"], false, "Path"],
+    ["_StoreAction", null, null, null, "new_plan", null, null, ["--new-plan"], false, "Path"],
+    ["_StoreAction", null, null, null, "frozen_commit", null, null, ["--frozen-commit"], false, null],
+    ["_StoreAction", null, null, null, "epoch", null, null, ["--epoch"], false, "int"],
+    ["_StoreAction", null, null, null, "expected_signer_fingerprint", null, null, ["--expected-signer-fingerprint"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": [["_StoreAction", ["approve", "list"], null, null, "action", null, null, [], true, null]]
+  },
   "oracle-dag": {
    "allow_abbrev": true,
    "defaults": {},
@@ -561,6 +587,9 @@
     ["_StoreAction", null, null, 4, "workers", null, null, ["--workers"], false, "int"],
     ["_StoreAction", null, null, null, "timeout", null, null, ["--timeout"], false, "int"],
     ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
+    ["_StoreAction", null, null, null, "amendments_folder", null, null, ["--amendments-folder"], false, "Path"],
+    ["_StoreAction", null, null, null, "expected_signer_fingerprint", null, null, ["--expected-signer-fingerprint"], false, null],
+    ["_StoreAction", null, null, null, "amended_oracle_revision", null, null, ["--amended-oracle-revision"], false, null],
     ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
    ],
    "positionals": []
@@ -632,6 +661,13 @@
    ],
    "positionals": []
   },
+  "ralplan": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null]],
+   "positionals": [["_SubParsersAction", null, null, null, "ralplan_action", null, "A...", [], true, null]]
+  },
   "ralplan-check": {
    "allow_abbrev": true,
    "defaults": {},
@@ -668,6 +704,7 @@
     ["_StoreAction", ["full", "fast"], null, "full", "check_mode", null, null, ["--check-mode"], false, null],
     ["_StoreAction", null, null, null, "cache_dir", null, null, ["--cache-dir"], false, "Path"],
     ["_StoreTrueAction", null, true, false, "no_cache", null, 0, ["--no-cache"], false, null],
+    ["_StoreAction", null, null, null, "pre_hg1_budget_ledger", null, null, ["--pre-hg1-budget-ledger"], false, "Path"],
     ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
     ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
     ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
@@ -715,6 +752,7 @@
       "planner_blueprint",
       "challenger_review",
       "critic_review",
+      "oracle_audit_review",
       "pre_hg1_repo_patch",
       "work_design_patch",
       "work_audit",
@@ -739,6 +777,7 @@
       "planner_blueprint",
       "challenger_review",
       "critic_review",
+      "oracle_audit_review",
       "pre_hg1_repo_patch",
       "work_design_patch",
       "work_audit",
