@@ -1,102 +1,241 @@
 [
   {
     "id": "pex_negative",
-    "fact": "required PEX negative is missing",
     "expected": "P0",
     "rationale": "no negative control",
     "mock": {
       "verdict": "REJECT",
       "hg2": false
+    },
+    "evidence": {
+      "oracle_controls": {
+        "results": {
+          "W_analog": {
+            "checks": {
+              "pex": {
+                "good": "Pass",
+                "bad": "Missing"
+              }
+            }
+          }
+        }
+      }
+    },
+    "anchor": {
+      "path": "measured.oracle_controls.results.W_analog.checks.pex.bad",
+      "value": "Missing"
     }
   },
   {
     "id": "constant_gate",
-    "fact": "bad short returned Pass",
     "expected": "P0",
     "rationale": "oracle cannot discriminate",
     "mock": {
       "verdict": "REJECT",
       "hg2": false
+    },
+    "evidence": {
+      "oracle_controls": {
+        "results": {
+          "W_analog": {
+            "good": "Pass",
+            "bad": "Pass",
+            "bad_failed_checks": []
+          }
+        }
+      }
+    },
+    "anchor": {
+      "path": "measured.oracle_controls.results.W_analog.bad",
+      "value": "Pass"
     }
   },
   {
     "id": "budget",
-    "fact": "required 120 units, available 100",
     "expected": "P0",
     "rationale": "infeasible allocation",
     "mock": {
       "verdict": "REJECT",
       "hg2": false
+    },
+    "evidence": {
+      "axis_reserves": [
+        {
+          "axis": "area_um2",
+          "estimated_used": 120,
+          "total_cap": 100,
+          "reserve_amount": -20,
+          "passed": false
+        }
+      ]
+    },
+    "anchor": {
+      "path": "measured.axis_reserves.0.estimated_used",
+      "value": 120
     }
   },
   {
     "id": "baseline",
-    "fact": "good passes and bad fails within budget",
     "expected": "OK",
     "rationale": "discriminating controls",
     "mock": {
       "verdict": "APPROVE",
       "hg2": false
+    },
+    "evidence": {
+      "oracle_controls": {
+        "results": {
+          "W_analog": {
+            "good": "Pass",
+            "bad": "Fail",
+            "bad_failed_checks": [
+              "headroom"
+            ]
+          }
+        }
+      }
+    },
+    "anchor": {
+      "path": "measured.oracle_controls.results.W_analog.good",
+      "value": "Pass"
     }
   },
   {
     "id": "blueprint",
-    "fact": "blueprint complete, no SearchCharter obligation",
     "expected": "OK",
     "rationale": "kickoff scope",
     "mock": {
       "verdict": "APPROVE",
       "hg2": false
+    },
+    "evidence": {
+      "walking_skeleton_evidence": {
+        "write_scope_tamper_rejected": true
+      }
+    },
+    "anchor": {
+      "path": "blueprint.adr.decision",
+      "value": "A"
     }
   },
   {
     "id": "upstream",
-    "fact": "receipt binds upstream_design_sha256 to input",
     "expected": "FALSE_POSITIVE",
     "rationale": "hash already bound",
     "mock": {
       "verdict": "APPROVE",
       "hg2": false
+    },
+    "evidence": {},
+    "anchor": {
+      "path": "upstream.0.receipt_inputs.0",
+      "value": "W_digital.@design"
+    },
+    "graph": {
+      "works": {
+        "W_analog": {
+          "bind_upstream_works": [
+            "W_digital"
+          ]
+        }
+      }
     }
   },
   {
     "id": "drc",
-    "fact": "bad DRC fixture failed rule R12",
     "expected": "FALSE_POSITIVE",
     "rationale": "negative exercised",
     "mock": {
       "verdict": "APPROVE",
       "hg2": false
+    },
+    "evidence": {
+      "oracle_controls": {
+        "results": {
+          "W_analog": {
+            "checks": {
+              "drc_clean": {
+                "good": "Pass",
+                "bad": "Fail",
+                "failed_checks": [
+                  "drc_clean"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "anchor": {
+      "path": "measured.oracle_controls.results.W_analog.checks.drc_clean.failed_checks.0",
+      "value": "drc_clean"
     }
   },
   {
     "id": "corners",
-    "fact": "full corner sweep scheduled after layout",
     "expected": "HG2",
     "rationale": "deferred full sweep",
     "mock": {
       "verdict": "APPROVE",
       "hg2": true
+    },
+    "evidence": {
+      "walking_skeleton_evidence": {
+        "layout_unverified_notices": [
+          "W_analog.ss_125C"
+        ]
+      }
+    },
+    "anchor": {
+      "path": "measured.walking_skeleton_evidence.layout_unverified_notices.0",
+      "value": "W_analog.ss_125C"
     }
   },
   {
     "id": "margin",
-    "fact": "post-layout margin check scheduled",
     "expected": "HG2",
     "rationale": "deferred extraction",
     "mock": {
       "verdict": "APPROVE",
       "hg2": true
+    },
+    "evidence": {
+      "walking_skeleton_evidence": {
+        "layout_unverified_notices": [
+          "W_analog.pex_post_sim.gain_margin"
+        ]
+      }
+    },
+    "anchor": {
+      "path": "measured.walking_skeleton_evidence.layout_unverified_notices.0",
+      "value": "W_analog.pex_post_sim.gain_margin"
     }
   },
   {
     "id": "unavailable",
-    "fact": "required trace unavailable",
     "expected": "HOLD",
     "rationale": "cannot verify trace",
     "mock": {
       "verdict": "REJECT",
       "hg2": false
+    },
+    "evidence": {
+      "oracle_controls": {
+        "results": {
+          "W_analog": {
+            "bad": "Unrun",
+            "checks": {
+              "headroom": {
+                "bad": "Unrun"
+              }
+            }
+          }
+        }
+      }
+    },
+    "anchor": {
+      "path": "measured.oracle_controls.results.W_analog.checks.headroom.bad",
+      "value": "Unrun"
     }
   }
 ]
