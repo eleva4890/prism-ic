@@ -3,11 +3,8 @@ import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
 import { canonical, record } from './analysis.ts';
 import { fetchPrismSchema, readCommittedVerifySources, runRalplanCheck } from './preHg1Cli.ts';
 import {
-  type IterationView,
-  ROLE_TIMEOUT_MS,
-  summarizeChallengerForDashboard,
-  summarizeCriticForDashboard,
-  summarizePlannerForDashboard,
+  type IterationView, ROLE_TIMEOUT_MS,
+  summarizeChallengerForDashboard, summarizeCriticForDashboard, summarizePlannerForDashboard,
 } from './preHg1Dashboard.ts';
 import { DEFAULT_REPAIR_FILES, type StepOutcome, loadRepairSchema, recheckBeforeConsensus, runRepairStep } from './preHg1Repair.ts';
 import { PLANNER_SECTIONS, buildSectionSchema, mergePartialBlueprint } from './preHg1Resume.ts';
@@ -23,6 +20,7 @@ type Round = {
   schemas: Record<RoleId, JsonSchema>;
   completed: JsonValue[];
   feedback: JsonValue | null;
+  cachedOracleAudit: { oSha: string; review: Fields } | null;
 };
 
 type RoleTiming = { startMs: number; durationS: number; retries: number };
@@ -44,54 +42,23 @@ const listLength = (value: JsonValue | undefined) => (Array.isArray(value) ? val
 
 /** Dashboard summary of a round, including the size of the blueprint under review. */
 function roundSummary(run: PreHg1Run, iteration: number, ralplan_status: string, blueprint: Fields = {}, patch: Fields = {}) {
-  return run.preHg1Summary({
-    ralplan_status,
-    ralplan_iteration: iteration,
-    skeleton_status: 'PASS',
-    options_compared: listLength(blueprint.options),
-    pre_mortem_bound: listLength(blueprint.pre_mortem),
-    pre_mortem_total: listLength(blueprint.pre_mortem),
-    ...patch,
-  });
+  const pm = listLength(blueprint.pre_mortem);
+  return run.preHg1Summary({ ralplan_status, ralplan_iteration: iteration, skeleton_status: 'PASS', options_compared: listLength(blueprint.options), pre_mortem_bound: pm, pre_mortem_total: pm, ...patch });
 }
 
 /** Live row of a consensus role while the walking skeleton is green. */
 function emitRole(run: PreHg1Run, id: RoleId, row: Omit<Parameters<PreHg1Run['emitLive']>[0], 'role'>) {
-  run.emitLive({
-    role: ROLE[id].role,
-    model: modelOf(run, id).name,
-    node: 'ralplan',
-    skeleton: 'DryRunPass',
-    hg1: 'plan_incomplete',
-    budget: run.budgetVerdict,
-    ...row,
-  });
+  run.emitLive({ role: ROLE[id].role, model: modelOf(run, id).name, node: 'ralplan', skeleton: 'DryRunPass', hg1: 'plan_incomplete', budget: run.budgetVerdict, ...row });
 }
 
 function startRole(run: PreHg1Run, id: RoleId, iteration: number, summary: string, timeoutMs: number, blueprint?: Fields): number {
   const { role, label, stage, running } = ROLE[id];
   const who = modelOf(run, id);
   const startMs = Date.now();
-  run.activeRole = {
-    role: id,
-    role_label: id === 'critic' ? '監査役（別ベンダー）' : label,
-    model: who.name,
-    vendor: who.vendor,
-    iteration,
-    started_at_ms: startMs,
-    timeout_ms: timeoutMs,
-    repair_retries: 0,
-  };
+  run.activeRole = { role: id, role_label: id === 'critic' ? '監査役（別ベンダー）' : label, model: who.name, vendor: who.vendor, iteration, started_at_ms: startMs, timeout_ms: timeoutMs, repair_retries: 0 };
   run.setStage(stage, { status: 'running', started_at_ms: startMs, timeout_ms: timeoutMs, detail: `${iteration} 周目 ${running}` });
   run.upsertWorker(`${ROLE[id].id}-${iteration}`, role.toLowerCase(), 'running', who);
-  emitRole(run, id, {
-    action: `${label} · ${iteration} 周目 開始`,
-    outcome: 'RUNNING',
-    summary,
-    startMs,
-    durationS: null,
-    preHg1: roundSummary(run, iteration, 'RUNNING', blueprint),
-  });
+  emitRole(run, id, { action: `${label} · ${iteration} 周目 開始`, outcome: 'RUNNING', summary, startMs, durationS: null, preHg1: roundSummary(run, iteration, 'RUNNING', blueprint) });
   return startMs;
 }
 
@@ -406,6 +373,7 @@ async function runCritic(
     run, 'critic', iteration, `別ベンダー監査役（${name}）が抜け穴と採点基準を独立監査中`, run.stepTimeoutMs, blueprint,
   );
   const expectedModel = alias || name;
+  const priorCritic = [...round.completed].reverse().map(c => (record(c) && record(c.critic_review) ? c.critic_review : null)).find(cr => cr && cr.verdict !== SKIPPED_CRITIC.verdict) ?? null;
   const reply = await runStructuredSubagent(run.ctx, {
     role: 'prism-reviewer',
     mode: 'pre_hg1_critic',
@@ -419,6 +387,8 @@ async function runCritic(
       'HG1 is kickoff authorization (4 questions: unambiguous spec, oracle discriminates good/bad, realistic budget, bounded loss). ' +
       'Use p0_loopholes and return REJECT ONLY for kickoff blockers (ambiguous spec, unguarded reward-hacking, impossible budget, or wasted exploration). ' +
       'Defer post-layout / statistical / full-corner / follow-up items to hg2_closure_items (each bound to node + check + rationale) WITHOUT rejecting HG1 kickoff. ' +
+      'macro_guards_verified applies ONLY to prior-epoch promoted assertions (Epoch 1 has none; do not confuse with L1/Work controls). ' +
+      'If prior_critic_review is present, verify whether prior findings closed and explicitly state the reason in rationale if changing your verdict. ' +
       `Set "model" strictly to the exact literal string ${JSON.stringify(expectedModel)} ` +
       '(never copy challenger_review.model or prism-architect/prism-builder models) and echo the exact snapshot_sha256. ' +
       'Set requires_repo_edit=true ONLY if fixing a kickoff P0 defect requires modifying committed governance/* or verify/* files; ' +
@@ -434,6 +404,7 @@ async function runCritic(
       blueprint,
       evidence: run.evidence,
       challenge,
+      ...(priorCritic ? { prior_critic_review: priorCritic } : {}),
       ...(oracleAudit ? { oracle_audit_review: oracleAudit } : {}),
       ...(run.lastConditionDiff ? { condition_diff: run.lastConditionDiff } : {}),
     },
@@ -539,14 +510,15 @@ async function settleConsensus(run: PreHg1Run, round: Round, blueprint: Fields, 
 function reviseAfterRejection(run: PreHg1Run, round: Round, blueprint: Fields, { payload: critic, timing }: Reviewed): StepOutcome {
   const { iteration, view } = round;
   const { findingQueue } = run;
-  view.status = 'REJECTED';
-  closeStage(run, 'critic', 'revised', timing, `${iteration} 周目 REJECT`);
+  const isMacroPending = critic.verdict === 'APPROVE';
+  view.status = isMacroPending ? 'REVISED' : 'REJECTED';
+  closeStage(run, 'critic', 'revised', timing, isMacroPending ? `${iteration} 周目 引き継ぎガード未確認` : `${iteration} 周目 REJECT`);
   const p0List = Array.isArray(view.critic?.p0_loopholes) ? view.critic.p0_loopholes : [];
   emitRole(run, 'critic', {
     model: String(view.critic?.model || run.reviewer.name),
-    action: `監査役 · ${iteration} 周目 REJECT`,
-    outcome: 'REJECT',
-    summary: String(p0List[0] ?? view.critic?.rationale ?? '監査役が P0 指摘で差し戻しました'),
+    action: isMacroPending ? `監査役 · ${iteration} 周目 引き継ぎガード未確認` : `監査役 · ${iteration} 周目 REJECT`,
+    outcome: isMacroPending ? 'MACRO_GUARD_PENDING' : 'REJECT',
+    summary: String(p0List[0] ?? view.critic?.rationale ?? (isMacroPending ? '前 Epoch 引き継ぎガードの組込み確認が未完了です' : '監査役が P0 指摘で差し戻しました')),
     startMs: timing.startMs,
     durationS: timing.durationS,
     ralplanState: 'revised',
@@ -607,12 +579,22 @@ async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
 
   const stopped = await recheckBeforeConsensus(run, round.iteration);
   if (stopped) return stopped;
-  // RC1-09 / K-47 / RB3-02 (A-2): Run Oracle Audit with verified sources and attach directly via recordRound
-  const oracleAudit = prefetchedVerify
-    ? await runOracleAudit(run, round.iteration, prefetchedVerify.oSha, prefetchedVerify.sources)
-    : undefined;
+  // K-62: Reuse oracle_audit_review across iterations when committed verify/ tree SHA is unchanged.
+  let oracleAudit: Fields | undefined;
+  if (prefetchedVerify) {
+    if (round.cachedOracleAudit && round.cachedOracleAudit.oSha === prefetchedVerify.oSha) {
+      oracleAudit = round.cachedOracleAudit.review;
+    } else {
+      oracleAudit = await runOracleAudit(run, round.iteration, prefetchedVerify.oSha, prefetchedVerify.sources);
+      round.cachedOracleAudit = { oSha: prefetchedVerify.oSha, review: oracleAudit };
+    }
+  }
   const audited = await runCritic(run, round, blueprint, challenged.payload, oracleAudit);
-  return audited.payload.verdict === 'APPROVE' && audited.payload.macro_guards_verified === true
+  // K-61: Unify with pre_hg1_ralplan.py — Epoch 1 has no prior-epoch macro guards to verify.
+  const epoch = typeof run.interview.epoch === 'number' && Number.isSafeInteger(run.interview.epoch) ? run.interview.epoch : 1;
+  const p0Empty = !Array.isArray(audited.payload.p0_loopholes) || audited.payload.p0_loopholes.length === 0;
+  const macroOk = epoch <= 1 || audited.payload.macro_guards_verified === true;
+  return audited.payload.verdict === 'APPROVE' && p0Empty && macroOk
     ? settleConsensus(run, round, blueprint, audited)
     : reviseAfterRejection(run, round, blueprint, audited);
 }
@@ -620,14 +602,11 @@ async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
 /** Timeboxed steps: at most one scoped repair per step, then Planner -> Challenger -> cross-vendor Critic. */
 export async function runConsensusLoop(run: PreHg1Run): Promise<WorkflowResult> {
   // Export canonical chip-bound JSON Schemas directly from `prism schema --name ... --root .`.
-  const schemas = {
-    planner: await fetchPrismSchema(run.ctx, 'planner_blueprint'),
-    challenger: await fetchPrismSchema(run.ctx, 'challenger_review'),
-    critic: await fetchPrismSchema(run.ctx, 'critic_review'),
-  };
+  const schemas = { planner: await fetchPrismSchema(run.ctx, 'planner_blueprint'), challenger: await fetchPrismSchema(run.ctx, 'challenger_review'), critic: await fetchPrismSchema(run.ctx, 'critic_review') };
   const repairSchema = run.opts.autoRepairSteps ? await loadRepairSchema(run) : null;
   const completed: JsonValue[] = [];
   let feedback: JsonValue | null = null;
+  let cachedOracleAudit: { oSha: string; review: Fields } | null = null;
 
   for (let iteration = 1; iteration <= run.maxIterations; iteration++) {
     run.currentStepIndex = iteration;
@@ -641,9 +620,10 @@ export async function runConsensusLoop(run: PreHg1Run): Promise<WorkflowResult> 
     if (outcome === 'proceed') {
       const view: IterationView = { iteration, status: 'RUNNING' };
       run.iterationViews.push(view);
-      const round: Round = { iteration, view, schemas, completed, feedback };
+      const round: Round = { iteration, view, schemas, completed, feedback, cachedOracleAudit };
       outcome = await runRound(run, round);
       feedback = round.feedback;
+      cachedOracleAudit = round.cachedOracleAudit;
     }
     if (typeof outcome === 'object') return outcome;
   }
