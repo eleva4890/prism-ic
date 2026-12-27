@@ -97,26 +97,39 @@ export async function readHeadFile(ctx: Context, rel: string, required: boolean)
   return res.stdout;
 }
 
+const BINARY_VERIFY_EXTS = /\.(gds2?|oas|oasis|png|jpe?g|webp|pdf|zip|tar|gz|bin|db|so|dylib|o|a|raw|vcd|fst)$/i;
+
 export async function readCommittedVerifySources(
   ctx: Context,
-): Promise<{ sources: Record<string, string>; truncated_files: string[] }> {
-  // K-47: Read committed verify/ scripts (excluding binary/large fixtures) for read-only Oracle Audit
+): Promise<{ sources: Record<string, JsonValue>; truncated_files: string[] }> {
+  // K-47 / RC3-02: Read committed verify/ scripts (up to 1 MiB total / 512 KiB per file so real
+  // chips like BLE 407 KiB fit cleanly); hash binary files instead of reading UTF-8 text.
   const ls = await ctx.shell('git ls-tree -r --name-only HEAD verify', { timeoutMs: 15_000 });
   if (ls.exitCode !== 0) return { sources: {}, truncated_files: [] };
   const paths = ls.stdout.split('\n').map(s => s.trim()).filter(p => p && !p.startsWith('verify/fixtures/'));
-  const sources: Record<string, string> = {};
+  const sources: Record<string, JsonValue> = {};
   const truncated_files: string[] = [];
   let totalBytes = 0;
-  const MAX_TOTAL = 131_072;
+  const MAX_FILE = 524_288;
+  const MAX_TOTAL = 1_048_576;
   for (const rel of paths.sort()) {
-    const content = await readHeadFile(ctx, rel, false);
-    if (content === null) continue;
-    const sz = Buffer.byteLength(content, 'utf8');
-    if (totalBytes + sz > MAX_TOTAL) {
+    if (BINARY_VERIFY_EXTS.test(rel)) {
+      const h = await ctx.shell('git rev-parse "HEAD:$PRISM_HEAD_FILE"', { timeoutMs: 10_000, env: { PRISM_HEAD_FILE: rel } });
+      sources[rel] = { kind: 'binary', git_blob_oid: h.exitCode === 0 ? h.stdout.trim() : 'unknown' };
+      continue;
+    }
+    const res = await ctx.shell('git show "HEAD:$PRISM_HEAD_FILE"', { timeoutMs: 30_000, env: { PRISM_HEAD_FILE: rel } });
+    if (res.exitCode !== 0) continue;
+    const sz = Buffer.byteLength(res.stdout, 'utf8');
+    if (res.stdout.includes('\0')) {
+      sources[rel] = { kind: 'binary', bytes: sz, sha256: createHash('sha256').update(res.stdout, 'utf8').digest('hex') };
+      continue;
+    }
+    if (sz > MAX_FILE || totalBytes + sz > MAX_TOTAL) {
       truncated_files.push(rel);
       continue;
     }
-    sources[rel] = content;
+    sources[rel] = res.stdout;
     totalBytes += sz;
   }
   return { sources, truncated_files };
@@ -227,7 +240,7 @@ export async function runDeterministicEvidence(
   minReservePermille: number | null,
   maxWorkers: number,
   timeouts: { oracleSec: number; evidenceMs: number },
-  opts?: { checkMode?: 'full' | 'fast'; cacheDir?: string | null; noCache?: boolean },
+  opts?: { checkMode?: 'full' | 'fast'; cacheDir?: string | null; noCache?: boolean; preHg1BudgetLedger?: string | null },
 ): Promise<Record<string, JsonValue>> {
   const baseEnv = cliEnvironment();
   const env: Record<string, string> = {
@@ -251,6 +264,10 @@ export async function runDeterministicEvidence(
   }
   if (opts?.noCache) {
     cmd += ' --no-cache';
+  }
+  if (opts?.preHg1BudgetLedger) {
+    env.PRISM_PRE_HG1_BUDGET_LEDGER = opts.preHg1BudgetLedger;
+    cmd += ' --pre-hg1-budget-ledger "$PRISM_PRE_HG1_BUDGET_LEDGER"';
   }
   const res = await ctx.shell(cmd, { timeoutMs: timeouts.evidenceMs, env });
   if (res.exitCode !== 0 && res.exitCode !== 1) {

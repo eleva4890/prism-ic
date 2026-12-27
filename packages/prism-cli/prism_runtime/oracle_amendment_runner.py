@@ -196,11 +196,19 @@ def load_verified_amendments(
 
 
 def _assert_human_owner_operator() -> None:
-    """K-51: Reject root, untrusted HOME, or AI worker sandbox from approving oracle amendments."""
+    """K-51: Reject root, OS `prism-worker` user, or AI worker sandbox from approving oracle amendments."""
     if os.environ.get('PRISM_WORKER_SANDBOX') or os.environ.get('PRISM_ROLE'):
         raise ValueError('AI worker sandbox cannot approve post-HG1 oracle amendments (owner only)')
-    if hasattr(os, 'geteuid') and os.geteuid() == 0:
-        raise ValueError('oracle amendment approval cannot run as root')
+    if hasattr(os, 'geteuid'):
+        uid = os.geteuid()
+        if uid == 0:
+            raise ValueError('oracle amendment approval cannot run as root')
+        try:
+            import pwd
+            if pwd.getpwuid(uid).pw_name == 'prism-worker':
+                raise ValueError('prism-worker account cannot approve post-HG1 oracle amendments (Gate owner only)')
+        except (ImportError, KeyError):
+            pass
 
 
 def approve_oracle_amendment(
@@ -280,3 +288,65 @@ def approve_oracle_amendment(
     tmp.write_bytes(canonical(ledger_doc) + b'\n')
     tmp.replace(lpath)
     return record
+
+
+def apply_oracle_amendments_for_dag(
+    root_path: Path,
+    *,
+    amendments_folder: Path,
+    expected_signer_fingerprint: str | None,
+    amended_oracle_revision: str | None,
+    frozen_commit: str,
+    epoch: int,
+    frozen_files: dict[str, bytes],
+    oracle_sha: str,
+    active_receipts: dict[str, dict[str, Any]],
+    active_integration_receipts: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str], set[str], dict[str, bytes], str]:
+    """K-51: Verify owner-signed amendments, invalidate ONLY stale_nodes, and optionally switch verify/ tree."""
+    from prism_core.canonical import commit_sha
+    from .git_snapshot import Revision, require_external
+    from .oracle_tree import ORACLE_PREFIX, oracle_tree_digest
+
+    if not expected_signer_fingerprint or not expected_signer_fingerprint.strip():
+        raise ValueError('amendments_folder requires expected_signer_fingerprint')
+    amend_path = Path(amendments_folder)
+    require_external(root_path, amend_path)
+    applied = load_verified_amendments(
+        amend_path,
+        frozen_commit=frozen_commit,
+        epoch=epoch,
+        expected_signer_fingerprint=expected_signer_fingerprint,
+    )
+    stale_nodes = sorted({nid for rec in applied for nid in (rec.get('stale_nodes') or ())})
+    for s_nid in stale_nodes:
+        active_receipts.pop(s_nid, None)
+        active_integration_receipts.pop(s_nid, None)
+    prior_oracles: set[str] = set()
+    eff_files = frozen_files
+    eff_oracle_sha = oracle_sha
+    if applied and amended_oracle_revision is not None:
+        amend_commit = commit_sha(amended_oracle_revision)
+        amend_files = Revision.at(root_path, amend_commit).read_head()
+        amend_oracle_sha = oracle_tree_digest(amend_files)
+        expected_new_sha = str(applied[-1].get('new_oracle_tree_sha256') or '')
+        if amend_oracle_sha != expected_new_sha:
+            raise ValueError(
+                f'amended_oracle_revision verify/ tree SHA-256 ({amend_oracle_sha[:12]}) does not match '
+                f'latest approved amendment new_oracle_tree_sha256 ({expected_new_sha[:12]})'
+            )
+        prior_oracles.add(oracle_sha)
+        for rec in applied:
+            b_sha = str(rec.get('base_oracle_tree_sha256') or '')
+            if b_sha:
+                prior_oracles.add(b_sha)
+        for rec in applied[:-1]:
+            n_sha = str(rec.get('new_oracle_tree_sha256') or '')
+            if n_sha:
+                prior_oracles.add(n_sha)
+        eff_files = {
+            **{k: v for k, v in frozen_files.items() if not k.startswith(ORACLE_PREFIX)},
+            **{k: v for k, v in amend_files.items() if k.startswith(ORACLE_PREFIX)},
+        }
+        eff_oracle_sha = amend_oracle_sha
+    return applied, stale_nodes, prior_oracles, eff_files, eff_oracle_sha

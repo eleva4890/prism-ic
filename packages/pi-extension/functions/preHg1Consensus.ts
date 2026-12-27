@@ -446,7 +446,7 @@ async function runCritic(
   await run.save('PreHg1Critic.json', reply.payload);
   view.critic = summarizeCriticForDashboard(reply.payload, name, vendor, timing.durationS, timing.retries);
   endRole(run, 'critic', iteration);
-  recordRound(run, round, blueprint, challenge, reply.payload);
+  recordRound(run, round, blueprint, challenge, reply.payload, oracleAudit);
   return { payload: reply.payload, timing };
 }
 
@@ -573,6 +573,20 @@ function reviseAfterRejection(run: PreHg1Run, round: Round, blueprint: Fields, {
 }
 
 async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
+  // K-47: Pre-validate verify/ sources BEFORE spending Planner/Challenger inference tokens!
+  let prefetchedVerify: { oSha: string; sources: Record<string, JsonValue> } | null = null;
+  if (run.opts.auditOracles) {
+    const ws = record(run.evidence.walking_skeleton_evidence) ? run.evidence.walking_skeleton_evidence : null;
+    const oSha = ws && typeof ws.oracle_tree_sha256 === 'string' ? ws.oracle_tree_sha256 : '';
+    const { sources, truncated_files } = await readCommittedVerifySources(run.ctx);
+    if (!oSha || Object.keys(sources).length === 0 || truncated_files.length > 0) {
+      throw new Error(
+        `Oracle Audit blocked before inference (fail-closed): missing oracle_tree_sha256 or empty/truncated verify/ sources ` +
+        `(files=${Object.keys(sources).length}, truncated=${truncated_files.length})`,
+      );
+    }
+    prefetchedVerify = { oSha, sources };
+  }
   const planned = await runPlanner(run, round);
   if ('outcome' in planned) return planned.outcome;
   const { blueprint } = planned;
@@ -591,25 +605,11 @@ async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
 
   const stopped = await recheckBeforeConsensus(run, round.iteration);
   if (stopped) return stopped;
-  // RC1-09 / K-47 (A-2): Optional cross-vendor Oracle Audit bound to committed verify/ tree SHA-256 + real sources
-  let oracleAudit: Fields | undefined;
-  if (run.opts.auditOracles) {
-    const ws = record(run.evidence.walking_skeleton_evidence) ? run.evidence.walking_skeleton_evidence : null;
-    const oSha = ws && typeof ws.oracle_tree_sha256 === 'string' ? ws.oracle_tree_sha256 : '';
-    const { sources, truncated_files } = await readCommittedVerifySources(run.ctx);
-    if (!oSha || Object.keys(sources).length === 0 || truncated_files.length > 0) {
-      throw new Error(
-        `Oracle Audit blocked (fail-closed): missing oracle_tree_sha256 or empty/truncated verify/ sources ` +
-        `(files=${Object.keys(sources).length}, truncated=${truncated_files.length})`,
-      );
-    }
-    oracleAudit = await runOracleAudit(run, round.iteration, oSha, sources);
-  }
+  // RC1-09 / K-47 / RB3-02 (A-2): Run Oracle Audit with verified sources and attach directly via recordRound
+  const oracleAudit = prefetchedVerify
+    ? await runOracleAudit(run, round.iteration, prefetchedVerify.oSha, prefetchedVerify.sources)
+    : undefined;
   const audited = await runCritic(run, round, blueprint, challenged.payload, oracleAudit);
-  if (oracleAudit && round.completed.length > 0) {
-    const lastRec = round.completed[round.completed.length - 1];
-    if (record(lastRec)) lastRec.oracle_audit_review = oracleAudit;
-  }
   return audited.payload.verdict === 'APPROVE' && audited.payload.macro_guards_verified === true
     ? settleConsensus(run, round, blueprint, audited)
     : reviseAfterRejection(run, round, blueprint, audited);

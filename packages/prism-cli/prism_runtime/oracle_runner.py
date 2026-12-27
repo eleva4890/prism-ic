@@ -54,11 +54,9 @@ def _verify_hg1_freeze(
     status_only: bool = False, context_label: str = 'Work',
 ) -> bool:
     """Enforce HG1 freeze attestation or oracle freeze verification unless dry-run / status-only."""
-    eff_attestation: Path | str | None = freeze_attestation
-    if eff_attestation is None and repo_id is not None:
-        env_att = os.environ.get('PRISM_FREEZE_ATTESTATION', '').strip()
-        if env_att:
-            eff_attestation = env_att
+    eff_attestation: Path | str | None = freeze_attestation or (
+        os.environ.get('PRISM_FREEZE_ATTESTATION', '').strip() or None if repo_id is not None else None
+    )
     if repo_id is not None:
         if allow_unfrozen_dry_run:
             raise ValueError('cannot combine --repo-id with --dry-run-unfrozen')
@@ -74,8 +72,7 @@ def _verify_hg1_freeze(
     if not allow_unfrozen_dry_run and not status_only:
         raise ValueError(
             f'HG1 Freeze required before {context_label} execution: pass --repo-id '
-            '(and --freeze-attestation when running as prism-worker) '
-            'or --dry-run-unfrozen for non-authoritative local diagnostics'
+            '(and --freeze-attestation when running as prism-worker) or --dry-run-unfrozen for non-authoritative local diagnostics'
         )
     return False
 
@@ -324,7 +321,8 @@ def run_chip_dag(
     artifacts_out: Path | str | None = None, meso_propose: bool = True, max_workers: int = 4,
     timeout: int | None = None, scheduler: str = 'frontier', duration_hints_ms: dict[str, int] | None = None,
     progress_out: Path | str | None = None, progress_emitter: ProgressEmitter | None = None,
-    freeze_attestation: Path | str | None = None,
+    freeze_attestation: Path | str | None = None, amendments_folder: Path | str | None = None,
+    expected_signer_fingerprint: str | None = None, amended_oracle_revision: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate generic chip Merkle DAG, dispatch Works via Dependency-Frontier or Wave scheduler, and propose Meso Level-1 transfers."""
     root_path = Path(root)
@@ -355,16 +353,32 @@ def run_chip_dag(
     art_out_path = validate_artifacts_out_dir(root_path, artifacts_out)
     tc_env = resolve_oracle_toolchain_env(frozen_files)
     active_receipts, active_integration_receipts, receipt_archived_artifacts = load_receipt_bundle(root_path, receipts_in)
+    # K-51: Apply verified owner-signed post-HG1 Oracle Amendments so ONLY affected stale_nodes re-run
+    # (and optionally switch verify/ to the approved amended_oracle_revision verified against new_oracle_tree_sha256).
+    applied_amendments: list[dict[str, Any]] = []
+    amended_stale_nodes: list[str] = []
+    acceptable_prior_oracles: set[str] = set()
+    if amendments_folder is not None:
+        from .oracle_amendment_runner import apply_oracle_amendments_for_dag
+        applied_amendments, amended_stale_nodes, acceptable_prior_oracles, frozen_files, oracle_sha = apply_oracle_amendments_for_dag(
+            root_path, amendments_folder=Path(amendments_folder), expected_signer_fingerprint=expected_signer_fingerprint,
+            amended_oracle_revision=amended_oracle_revision, frozen_commit=frozen_commit, epoch=int(plan['epoch']),
+            frozen_files=frozen_files, oracle_sha=oracle_sha,
+            active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
+        )
     g1_effective = freeze_verified or allow_unfrozen_dry_run
 
     def _eval_dag(*, include_integration: bool = False, integration_failures: dict[str, list[str]] | None = None) -> dict[str, Any]:
         extra: dict[str, Any] = {'integration_receipts': active_integration_receipts} if include_integration else {}
         if integration_failures is not None:
             extra['integration_failures'] = integration_failures
+        if acceptable_prior_oracles:
+            extra['acceptable_prior_oracle_shas'] = acceptable_prior_oracles
+        if amended_stale_nodes:
+            extra['amended_stale_nodes'] = set(amended_stale_nodes)
         return evaluate_chip_dag(
             nodes=nodes, plan=plan, budget_doc=budget, contract_digests=contract_digests, design_digests=design_digests,
-            oracle_tree_sha256=oracle_sha, skeleton_frozen=g1_effective, l1_passed=g1_effective,
-            work_receipts=active_receipts, **extra,
+            oracle_tree_sha256=oracle_sha, skeleton_frozen=g1_effective, l1_passed=g1_effective, work_receipts=active_receipts, **extra,
         )
 
     initial_dag = _eval_dag(include_integration=True)
@@ -439,13 +453,10 @@ def run_chip_dag(
         )
         if art_out_path is not None and not status_only else (None, None)
     )
-    meso_proposals = (
-        propose_meso_transfers_for_failures(
-            nodes=nodes, plan=plan, budget=budget, final_dag=final_dag,
-            work_ids=work_ids, failed_works=ctx.failed_works, active_receipts=active_receipts,
-        )
-        if meso_propose and ctx.failed_works else []
-    )
+    meso_proposals = propose_meso_transfers_for_failures(
+        nodes=nodes, plan=plan, budget=budget, final_dag=final_dag,
+        work_ids=work_ids, failed_works=ctx.failed_works, active_receipts=active_receipts,
+    ) if meso_propose and ctx.failed_works else []
     write_receipt_bundle(
         root_path, receipts_out, epoch=plan['epoch'], oracle_tree_sha256=oracle_sha,
         active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
@@ -464,17 +475,15 @@ def run_chip_dag(
         'quarantined_works': ctx.quarantined_works, 'work_results': ctx.work_results,
         'failed_works': {k: v['gate'] for k, v in ctx.failed_works.items()},
         'integration_results': integration_results, 'meso_proposals': meso_proposals,
-        'compiled_graph': {
-            k: compiled_graph[k]
-            for k in ('compiled_graph_sha256', 'critical_path_works', 'critical_path_ms', 'max_parallelism')
-        },
+        'compiled_graph': {k: compiled_graph[k] for k in ('compiled_graph_sha256', 'critical_path_works', 'critical_path_ms', 'max_parallelism')},
         'frontier_trace': ctx.frontier_trace, 'dag_status': final_dag, 'compute_budget_status': final_budget_status,
     }
     if ctx.budget_stopped_works:
         out_report['budget_stopped_works'] = list(ctx.budget_stopped_works)
     if artifact_manifest_path is not None:
-        out_report['artifact_manifest_path'] = artifact_manifest_path
-        out_report['artifact_manifest_sha256'] = artifact_manifest_sha256
+        out_report.update(artifact_manifest_path=artifact_manifest_path, artifact_manifest_sha256=artifact_manifest_sha256)
+    if applied_amendments:
+        out_report.update(applied_amendments=applied_amendments, amended_stale_nodes=amended_stale_nodes)
     return out_report
 
 
@@ -506,35 +515,25 @@ def run_chip_pr_ci(
         raise ValueError('PR cannot mix governance/verify edits with post-HG1 workspace/cells edits')
 
     if touches_protected:
-        nodes = compile_dag(parse_dag(merge_files['governance/dag.yaml']))
-        budget = parse_quantities(merge_files['governance/budget.yaml'])
-        plan = parse_json(merge_files[PLAN_PATH])
+        nodes, budget, plan = compile_dag(parse_dag(merge_files['governance/dag.yaml'])), parse_quantities(merge_files['governance/budget.yaml']), parse_json(merge_files[PLAN_PATH])
         plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
         l1 = run_l1_oracle(root_path, merge_sha, timeout=timeout)
         out_l1: dict[str, Any] = {
-            'schema': 'prism.chip-ci/v1', 'phase': 'pre_hg1_l1',
-            'base_sha': base_sha, 'head_sha': head_sha, 'merge_sha': merge_sha, 'changed_files': changed,
-            'plan_sha256': plan_sha, 'oracle_tree_sha256': l1['oracle_tree_sha256'],
-            'result': 'Pass' if len(l1['measurement']['blockers']) == 0 else 'Fail', 'l1': l1,
-            'can_promote': False, 'can_tapeout': False,
+            'schema': 'prism.chip-ci/v1', 'phase': 'pre_hg1_l1', 'base_sha': base_sha, 'head_sha': head_sha,
+            'merge_sha': merge_sha, 'changed_files': changed, 'plan_sha256': plan_sha, 'oracle_tree_sha256': l1['oracle_tree_sha256'],
+            'result': 'Pass' if len(l1['measurement']['blockers']) == 0 else 'Fail', 'l1': l1, 'can_promote': False, 'can_tapeout': False,
         }
         canonical(out_l1)
         return out_l1
 
     pr_nodes = compile_dag(parse_dag(base_files['governance/dag.yaml']))
-    dag_run = run_chip_dag(
-        root_path, base_sha, merge_sha,
-        allow_unfrozen_dry_run=True, max_workers=max_workers, timeout=timeout, scheduler=scheduler,
-    )
+    dag_run = run_chip_dag(root_path, base_sha, merge_sha, allow_unfrozen_dry_run=True, max_workers=max_workers, timeout=timeout, scheduler=scheduler)
     passed, ci_extra = evaluate_pr_ci_work_verdict(dag_run, dag_nodes_def=pr_nodes)
     out_work: dict[str, Any] = {
-        'schema': 'prism.chip-ci/v1', 'phase': 'post_hg1_work_dag',
-        'base_sha': base_sha, 'head_sha': head_sha, 'merge_sha': merge_sha, 'changed_files': changed,
-        'plan_sha256': dag_run['plan_sha256'], 'oracle_tree_sha256': dag_run['oracle_tree_sha256'],
-        'executed_works': dag_run['executed_works'], 'failed_works': dag_run['failed_works'],
-        'meso_proposals': dag_run['meso_proposals'], **ci_extra,
-        'result': 'Pass' if passed else 'Fail',
-        'can_promote': False, 'can_tapeout': False,
+        'schema': 'prism.chip-ci/v1', 'phase': 'post_hg1_work_dag', 'base_sha': base_sha, 'head_sha': head_sha,
+        'merge_sha': merge_sha, 'changed_files': changed, 'plan_sha256': dag_run['plan_sha256'], 'oracle_tree_sha256': dag_run['oracle_tree_sha256'],
+        'executed_works': dag_run['executed_works'], 'failed_works': dag_run['failed_works'], 'meso_proposals': dag_run['meso_proposals'],
+        **ci_extra, 'result': 'Pass' if passed else 'Fail', 'can_promote': False, 'can_tapeout': False,
     }
     canonical(out_work)
     return out_work

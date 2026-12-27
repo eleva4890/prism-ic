@@ -56,6 +56,9 @@ const SCHEMAS = {
   critic_review: openSchema(
     'model', 'snapshot_sha256', 'verdict', 'requires_repo_edit', 'p0_loopholes', 'p1_findings', 'macro_guards_verified', 'rationale',
   ),
+  oracle_audit_review: openSchema(
+    'model', 'snapshot_sha256', 'verify_tree_sha256', 'verdict', 'findings', 'adversarial_checks_summary', 'rationale',
+  ),
   pre_hg1_repo_patch: openSchema('finding_id', 'commit_message', 'rationale', 'handoff', 'edits', 'files'),
 };
 const PASS = { verdict: 'PASS', requires_repo_edit: false, steelman_summary: 's', concerns: [] };
@@ -443,4 +446,96 @@ test('E-2 (K-17, K-37): sectional planner saves completed section on timeout and
   assert.equal(planCalls.length, 4);
   assert.deepEqual(planCalls[2].data.completed_sections, ['section_1_architecture']);
   assert.deepEqual(planCalls[2].data.partial_blueprint.adr, { decision: 'A', why_chosen: 'w' });
+});
+
+test('K-48 / RC3-03 / RC3-01: base_revision with full spot-checked cache skips redundant rerun, passes budget ledger, repair still forces full rerun', async () => {
+  const spotEvidence = {
+    walking_skeleton_evidence: { cache_hits: ['W_a'] },
+    oracle_controls: { present: true, passed: true, spot_checked_work: 'W_b' },
+  };
+  // 1. Unchanged commit with base_revision (sets lastConditionDiff) + spot-checked full cache -> 1 evidence call only!
+  const cached = host({ evidence: [spotEvidence] });
+  const r1 = await cached.run({ base_revision: 'a'.repeat(40) });
+  assert.equal(r1.report.status, 'READY_FOR_HG1_DOSSIER');
+  const evCalls1 = evidenceCalls(cached.log);
+  assert.equal(evCalls1.length, 1, 'spot-checked unchanged commit must not trigger redundant full uncached rerun');
+  assert.match(evCalls1[0].cmd, /--pre-hg1-budget-ledger/);
+  assert.ok(evCalls1[0].env.PRISM_PRE_HG1_BUDGET_LEDGER?.endsWith('pre_hg1_cpu_ledger.json'));
+
+  // 2. When a repair step actually commits, repairedInRun=true forces full uncached recheck before Critic!
+  forgetBaseline();
+  const repaired = host({ replies: { pre_hg1_repair: [fix(10, 12)] }, evidence: [spotEvidence, spotEvidence, {}] });
+  const r2 = await repaired.run({ findings: FINDINGS, fast_check_steps: false });
+  assert.equal(r2.report.status, 'READY_FOR_HG1_DOSSIER');
+  const evCalls2 = evidenceCalls(repaired.log);
+  assert.equal(evCalls2.length, 3, 'repaired run must still run full uncached verification before Critic');
+  assert.ok(evCalls2.at(-1).cmd.includes('--no-cache'));
+});
+
+test('RB3-02 / K-47 / RC3-02: audit_oracles pre-validates verify/ before Planner, attaches audit on iter 1, and handles large text + binary GDS', async () => {
+  const { readCommittedVerifySources } = await import('../functions/preHg1Cli.ts');
+  const bigText = '# oracle\n' + 'x'.repeat(165 * 1024);
+  const nulBlob = 'abc\0def';
+  const verifyCtx = {
+    async shell(cmd, opts) {
+      if (cmd.includes('git ls-tree')) {
+        return { exitCode: 0, stdout: 'verify/big_oracle.py\nverify/ref.gds\nverify/raw.dat\n', stderr: '' };
+      }
+      if (cmd.includes('git rev-parse')) {
+        return { exitCode: 0, stdout: '9'.repeat(40) + '\n', stderr: '' };
+      }
+      if (cmd.includes('git show')) {
+        const f = opts.env.PRISM_HEAD_FILE;
+        if (f === 'verify/big_oracle.py') return { exitCode: 0, stdout: bigText, stderr: '' };
+        if (f === 'verify/raw.dat') return { exitCode: 0, stdout: nulBlob, stderr: '' };
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unexpected' };
+    },
+  };
+  const readRes = await readCommittedVerifySources(verifyCtx);
+  assert.deepEqual(readRes.truncated_files, []);
+  assert.equal(typeof readRes.sources['verify/big_oracle.py'], 'string');
+  assert.equal(readRes.sources['verify/ref.gds'].kind, 'binary');
+  assert.equal(readRes.sources['verify/ref.gds'].git_blob_oid, '9'.repeat(40));
+  assert.equal(readRes.sources['verify/raw.dat'].kind, 'binary');
+  assert.ok(typeof readRes.sources['verify/raw.dat'].sha256 === 'string');
+
+  // RB3-02: audit_oracles=true attaches oracle_audit_review directly on iteration 1
+  const auditReply = {
+    model: 'echoed/by-llm',
+    snapshot_sha256: SNAP,
+    verify_tree_sha256: 'f'.repeat(64),
+    verdict: 'PASS',
+    findings: [],
+    adversarial_checks_summary: 'checked fixtures',
+    rationale: 'all oracle checks verified',
+  };
+  const withAudit = host({
+    evidence: [{ walking_skeleton_evidence: { oracle_tree_sha256: 'f'.repeat(64) } }],
+    replies: { pre_hg1_oracle_audit: [auditReply] },
+  });
+  const origShellA = withAudit.ctx.shell;
+  withAudit.ctx.shell = async (cmd, opts) => {
+    if (cmd.includes('git ls-tree')) return { exitCode: 0, stdout: 'verify/run_work.py\n', stderr: '' };
+    if (cmd.includes('git show') && opts?.env?.PRISM_HEAD_FILE === 'verify/run_work.py') {
+      return { exitCode: 0, stdout: 'print("ok")\n', stderr: '' };
+    }
+    return origShellA(cmd, opts);
+  };
+  const resA = await withAudit.run({ audit_oracles: true });
+  assert.equal(resA.report.status, 'READY_FOR_HG1_DOSSIER');
+  const submitted = JSON.parse(withAudit.log.shell.find(c => c.cmd.includes('ralplan-check')).payloadText);
+  assert.equal(submitted.iterations[0].oracle_audit_review.verdict, 'PASS');
+  assert.equal(submitted.iterations[0].oracle_audit_review.model, REVIEWER);
+
+  // K-47: Empty verify/ sources with audit_oracles=true MUST fail BEFORE Planner/Challenger inference!
+  forgetBaseline();
+  const emptyAudit = host({ evidence: [{ walking_skeleton_evidence: { oracle_tree_sha256: 'f'.repeat(64) } }] });
+  const origShellE = emptyAudit.ctx.shell;
+  emptyAudit.ctx.shell = async (cmd, opts) => {
+    if (cmd.includes('git ls-tree')) return { exitCode: 0, stdout: '', stderr: '' };
+    return origShellE(cmd, opts);
+  };
+  await assert.rejects(() => emptyAudit.run({ audit_oracles: true }), /empty\/truncated verify\/ sources/);
+  assert.equal(emptyAudit.modes().length, 0, 'empty verify/ must halt BEFORE spending Planner/Challenger tokens');
 });

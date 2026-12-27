@@ -216,6 +216,7 @@ export class PreHg1Run {
   timeoutHandoffs = 0;
   lastHandoff: Fields | null = null;
   lastConditionDiff: Fields | null = null;
+  repairedInRun = false;
   partialBlueprint: Fields = {};
   completedSections: string[] = [];
   resumedFromCheckpoint = false;

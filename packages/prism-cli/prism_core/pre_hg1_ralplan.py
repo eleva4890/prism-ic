@@ -353,7 +353,12 @@ def _validate_iteration(it: dict[str, Any], idx: int, policy: dict[str, Any]) ->
         if not isinstance(oa['findings'], list):
             raise ValueError(f'iterations[{idx}].oracle_audit_review.findings must be a list')
         if 'adversarial_checks_summary' in oa:
-            _clean_line(oa['adversarial_checks_summary'], f'iterations[{idx}].oracle_audit_review.adversarial_checks_summary', 400)
+            raw_acs = oa['adversarial_checks_summary']
+            if not isinstance(raw_acs, str) or not (1 <= len(raw_acs.strip()) <= 300):
+                raise ValueError(
+                    f'iterations[{idx}].oracle_audit_review.adversarial_checks_summary must be 1..300 chars'
+                )
+            _clean_line(raw_acs, f'iterations[{idx}].oracle_audit_review.adversarial_checks_summary', 300)
         _clean_line(oa['rationale'], f'iterations[{idx}].oracle_audit_review.rationale', 300)
         if oa['verdict'] == 'PASS' and any(
             isinstance(f, dict) and f.get('severity') in ('P0', 'P1') for f in oa['findings']

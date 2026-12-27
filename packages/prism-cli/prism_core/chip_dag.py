@@ -162,12 +162,18 @@ def evaluate_chip_dag(
     work_receipts: dict[str, dict[str, Any]] | None = None,
     integration_receipts: dict[str, dict[str, Any]] | None = None,
     integration_failures: dict[str, list[str]] | None = None,
+    acceptable_prior_oracle_shas: set[str] | None = None,
+    amended_stale_nodes: set[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate generic chip Merkle DAG validity, selective Stale invalidation, and budget conservation."""
     epoch = int(plan['epoch'])
     validate_plan(plan, nodes, budget_doc, epoch=epoch)
     rules = _budget_rules(budget_doc)
     oracle_sha = hex_digest(oracle_tree_sha256, 'oracle_tree_sha256')
+    prior_oracles = {
+        hex_digest(s, 'acceptable_prior_oracle_sha') for s in (acceptable_prior_oracle_shas or set()) if s
+    }
+    stale_amended = set(amended_stale_nodes or set())
     receipts_in = work_receipts or {}
     integ_receipts_in = integration_receipts or {}
     integ_failures_in = integration_failures or {}
@@ -261,7 +267,11 @@ def evaluate_chip_dag(
                     reasons.append('schema_mismatch')
                 if rec.get('epoch') != epoch or rec.get('work') != nid:
                     reasons.append('epoch_or_work_mismatch')
-                if rec.get('oracle_tree_sha256') != oracle_sha:
+                rec_oracle = rec.get('oracle_tree_sha256')
+                oracle_ok = rec_oracle == oracle_sha or (
+                    nid not in stale_amended and isinstance(rec_oracle, str) and rec_oracle in prior_oracles
+                )
+                if not oracle_ok:
                     reasons.append('oracle_changed')
                 if rec.get('design_sha256') != d_sha:
                     reasons.append('node_changed')

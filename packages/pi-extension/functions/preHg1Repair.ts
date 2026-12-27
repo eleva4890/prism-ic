@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
 import { record } from './analysis.ts';
 import {
@@ -179,8 +180,11 @@ export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult
 async function measureEvidence(run: PreHg1Run, checkMode: 'full' | 'fast', noCache: boolean) {
   const { opts } = run;
   run.lastCheckMode = checkMode;
+  const ledgerDir = opts.cacheDir ?? opts.resumeDir;
+  const preHg1BudgetLedger = ledgerDir ? join(ledgerDir, 'pre_hg1_cpu_ledger.json') : null;
   const evidence = run.evidence = await runDeterministicEvidence(
-    run.ctx, opts.cliMinReservePermille, opts.maxWorkers, run.timeouts, { checkMode, cacheDir: opts.cacheDir, noCache },
+    run.ctx, opts.cliMinReservePermille, opts.maxWorkers, run.timeouts,
+    { checkMode, cacheDir: opts.cacheDir, noCache, preHg1BudgetLedger },
   );
   if (typeof evidence.snapshot_sha256 === 'string') run.snapshotSha = evidence.snapshot_sha256;
   run.lastCacheHits = cacheHits(evidence);
@@ -351,9 +355,11 @@ export async function recheckBeforeConsensus(run: PreHg1Run, iteration: number):
   if (run.lastCheckMode !== 'fast' && run.lastCacheHits.length === 0) return null;
   // K-48 (H-5): If a full-mode cached pass ALREADY ran a deterministic uncached spot-check Work
   // on this unchanged commit (no repair step ran), proceed directly to Critic without re-running all Works.
+  const skel = record(run.evidence.walking_skeleton_evidence) ? run.evidence.walking_skeleton_evidence : null;
+  const skelIsFast = skel?.check_mode === 'fast';
   const oc = record(run.evidence.oracle_controls) ? run.evidence.oracle_controls : null;
   const spotChecked = oc && typeof oc.spot_checked_work === 'string' && oc.spot_checked_work.length > 0;
-  if (run.lastCheckMode === 'full' && spotChecked && !run.lastConditionDiff) return null;
+  if (run.lastCheckMode === 'full' && !skelIsFast && spotChecked && !run.repairedInRun) return null;
   run.ctx.phase(`Pre-HG1 · iter ${iteration}/${run.maxIterations} · Full uncached verification before consensus`);
   const startMs = Date.now();
   run.setStage('evidence', { status: 'running', started_at_ms: startMs, timeout_ms: run.timeouts.evidenceMs, detail: '合意前の全件再検証' });
@@ -438,6 +444,7 @@ export async function runRepairStep(run: PreHg1Run, iteration: number, schema: J
   if (applied.committed && prevHead && run.commitSha && prevHead !== run.commitSha) {
     const rejected = await guardStepCommit(run, iteration, finding, prevHead);
     if (rejected) return rejected;
+    run.repairedInRun = true;
   }
 
   // V-20: Re-run mechanical evidence OUTSIDE step_sec using per-Work cache (and optional fast mode during steps).

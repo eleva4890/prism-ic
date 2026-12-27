@@ -19,6 +19,7 @@ from prism_core.pre_hg1 import synthesize_skipped_intent
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities, publish
 from .git_snapshot import Revision, git, require_external
 from .oracle_runner import GOVERNANCE_PREFIX, ORACLE_PREFIX
+from .pre_hg1_ledger import read_pre_hg1_cpu_ledger
 from .progress import emit_hg1_dossier_progress, resolve_default_progress_path
 from .review_sheet import (
     compile_review_html,
@@ -258,13 +259,9 @@ def _build_kickoff_card(
     pre_cap = int(cb_plan.get('pre_hg1_max_cpu_minutes', max(15, exp_cpu // 10))) if isinstance(cb_plan, dict) else 15
     hard_cap_cents = int(cb_plan.get('hard_cap_usd_cents', 0)) if isinstance(cb_plan, dict) else 0
     spent_min: int | None = None
-    if pre_hg1_budget_ledger is not None and pre_hg1_budget_ledger.is_file() and not pre_hg1_budget_ledger.is_symlink():
-        try:
-            doc = parse_json(pre_hg1_budget_ledger.read_bytes())
-            if isinstance(doc, dict) and type(doc.get('spent_cpu_ms')) is int and doc['spent_cpu_ms'] >= 0:
-                spent_min = (int(doc['spent_cpu_ms']) + 59_999) // 60_000 if doc['spent_cpu_ms'] > 0 else 0
-        except (OSError, ValueError):
-            spent_min = None
+    if pre_hg1_budget_ledger is not None and (pre_hg1_budget_ledger.is_symlink() or pre_hg1_budget_ledger.exists()):
+        spent_ms = read_pre_hg1_cpu_ledger(pre_hg1_budget_ledger)
+        spent_min = (spent_ms + 59_999) // 60_000 if spent_ms > 0 else 0
     unv_items: list[str] = [
         f'{c.get("id")}: {c.get("node")}.{c.get("check")} ({c.get("summary")})'
         for c in hg2_closure_items

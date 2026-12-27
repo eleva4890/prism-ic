@@ -210,6 +210,7 @@ def _ralplan_evidence(args: Any) -> int:
         check_mode=args.check_mode,
         cache_dir=args.cache_dir,
         use_cache=bool(args.cache_dir is not None and not args.no_cache),
+        pre_hg1_budget_ledger=args.pre_hg1_budget_ledger,
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
@@ -341,6 +342,7 @@ def _hg1_dossier(args: Any) -> int:
         min_reserve_permille=args.min_reserve_permille,
         skip_interview=bool(args.skip_interview),
         progress_out=args.progress_out,
+        pre_hg1_budget_ledger=args.pre_hg1_budget_ledger,
     )
     ssot = bundle['ssot']
     payload = {
@@ -619,6 +621,11 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     )
     rp_ev.add_argument('--cache-dir', type=Path, help='optional external cache directory for unchanged per-Work controls (V-20)')
     rp_ev.add_argument('--no-cache', action='store_true', help='force full re-execution ignoring --cache-dir')
+    rp_ev.add_argument(
+        '--pre-hg1-budget-ledger',
+        type=Path,
+        help='optional external HMAC-verified Pre-HG1 cumulative CPU budget ledger path (H-1 / K-50)',
+    )
     rp_ev.add_argument('--output', type=Path, help='external output path for ralplan_evidence.json')
     rp_ev.add_argument(
         '--progress-out',
@@ -665,6 +672,11 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h1_doc.add_argument('--bayesian-priors', type=Path, help='optional prior Epoch bayesian_priors.json')
     h1_doc.add_argument('--visuals-dir', type=Path, help='optional directory of custom SVG diagrams')
     h1_doc.add_argument('--revision', help='Git commit SHA (default: HEAD)')
+    h1_doc.add_argument(
+        '--pre-hg1-budget-ledger',
+        type=Path,
+        help='optional external HMAC-verified Pre-HG1 cumulative CPU budget ledger path for Kickoff Card (H-1 / K-50)',
+    )
     h1_doc.add_argument('--max-ambiguity-permille', type=int, default=None)
     h1_doc.add_argument('--min-dimension-clarity-permille', type=int, default=None)
     h1_doc.add_argument(

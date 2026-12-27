@@ -108,6 +108,9 @@ def _oracle_dag(args: Any) -> int:
         timeout=args.timeout,
         scheduler=args.scheduler,
         progress_out=eff_progress,
+        amendments_folder=args.amendments_folder,
+        expected_signer_fingerprint=args.expected_signer_fingerprint,
+        amended_oracle_revision=args.amended_oracle_revision,
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
@@ -181,6 +184,7 @@ def _hg2_layer0(args: Any) -> int:
         spent_tokens=args.spent_tokens,
         allow_reused_receipts=bool(args.allow_reused_receipts),
         amendments_folder=args.amendments_folder,
+        expected_signer_fingerprint=args.expected_signer_fingerprint,
         output_path=args.output,
     )
     if args.json:
@@ -206,6 +210,8 @@ def _hg2_decision(args: Any) -> Any:
         'write_fresh_receipt_path': args.write_fresh_receipt,
         'expected_signer_fingerprint': args.expected_signer_fingerprint,
         'amendments_folder': args.amendments_folder,
+        'expected_amendment_signer_fingerprint': args.expected_amendment_signer_fingerprint,
+        'amended_oracle_revision': args.amended_oracle_revision,
     }
     if args.inspect:
         return hg2_chip.inspect_hg2(
@@ -604,6 +610,9 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
         type=Path,
         help='external JSON path updated atomically on each DAG/Work transition for live dashboard',
     )
+    o_dag.add_argument('--amendments-folder', type=Path, help='optional external folder with owner-signed oracle_amendments.json ledger (K-51)')
+    o_dag.add_argument('--expected-signer-fingerprint', help='pinned SHA-256 fingerprint of owner amendment signer key (required with --amendments-folder)')
+    o_dag.add_argument('--amended-oracle-revision', help='optional Git commit SHA whose verify/ tree matches the latest approved amendment')
     o_dag.add_argument('--json', action='store_true')
     o_dag.set_defaults(handler=_oracle_dag)
 
@@ -622,6 +631,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_l0.add_argument('--spent-tokens', type=int, default=None, help='optional LLM token usage checked against plan.compute_budget.max_tokens')
     h2_l0.add_argument('--allow-reused-receipts', action='store_true', help='diagnostic-only: allow reused unsigned receipts in Layer-0 signoff')
     h2_l0.add_argument('--amendments-folder', type=Path, help='optional external folder with owner-signed oracle_amendments.json ledger')
+    h2_l0.add_argument('--expected-signer-fingerprint', help='pinned SHA-256 fingerprint of owner amendment signer key (required with --amendments-folder)')
     h2_l0.add_argument('--output', type=Path, help='optional external output path for Layer-0 JSON')
     h2_l0.add_argument('--json', action='store_true')
     h2_l0.set_defaults(handler=_hg2_layer0)
@@ -671,6 +681,8 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_dec.add_argument('--write-fresh-receipt', type=Path, help='write Gate-signed short-TTL fresh verification receipt to external path after fresh run (C-2)')
     h2_dec.add_argument('--expected-signer-fingerprint', help='pinned SHA-256 fingerprint of Gate fresh-receipt signer key (required with --fresh-receipt)')
     h2_dec.add_argument('--amendments-folder', type=Path, help='optional external folder with owner-signed oracle_amendments.json ledger')
+    h2_dec.add_argument('--expected-amendment-signer-fingerprint', help='pinned SHA-256 fingerprint of owner amendment signer key (required with --amendments-folder when also using --fresh-receipt)')
+    h2_dec.add_argument('--amended-oracle-revision', help='optional Git commit SHA whose verify/ tree matches the latest approved amendment')
     h2_dec.add_argument('--confirm-subject', help='expected HG2 subject_sha256 (required with --decision)')
     h2_dec.add_argument('--accept-waiver', action='append', help='waiver ID explicitly accepted by human (repeatable)')
     h2_dec.add_argument('--override-reviewer-block', action='store_true', help='override Layer-1 Reviewer P0 block when Layer-0 passed')

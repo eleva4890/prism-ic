@@ -478,5 +478,266 @@ class Round1FreshReceiptAndHg2CoreTests(unittest.TestCase):
             self.assertEqual(summary['status'], 'INTERNAL_ERROR')
 
 
+class Round3AndRetest8SecurityTests(unittest.TestCase):
+    def test_rb3_01_ra3_04_amendment_rejects_check_tiers_check_stages_and_unsafe_paths(self) -> None:
+        dag = _sample_dag()
+        base_plan = _sample_plan()
+        base_plan['atomic_gates']['W_a']['check_tiers'] = {'chk_a': 'T1'}
+        base_plan['integration_gate'] = {
+            'node': 'I_top', 'oracle_cmd': 'verify/run_top.py', 'recipe': 'r',
+            'corners': ['tt'], 'required_checks': ['top_chk'],
+            'check_stages': {'top_chk': 'drc'},
+        }
+        amend_base = {
+            'schema': AMENDMENT_SCHEMA,
+            'amendment_id': 'AMD-R3-1',
+            'epoch': 1,
+            'frozen_commit': 'a' * 40,
+            'base_oracle_tree_sha256': '1' * 64,
+            'new_oracle_tree_sha256': '2' * 64,
+            'changed_files': ['governance/plan.json'],
+            'affected_works': ['W_a'],
+            'estimated_reverify_cpu_minutes': 5,
+            'direction': 'bugfix',
+            'reason': 'Verify post-HG1 amendment restrictions',
+        }
+        # RB3-01: Downgrading check_tiers T1 -> T2 post-HG1 MUST fail closed
+        mut_tier = json.loads(json.dumps(base_plan))
+        mut_tier['atomic_gates']['W_a']['check_tiers'] = {'chk_a': 'T2'}
+        with self.assertRaisesRegex(ValueError, 'check_tiers'):
+            validate_oracle_amendment(amend_base, dag_nodes=dag, base_plan=base_plan, new_plan=mut_tier)
+
+        # RB3-01: Mutating integration_gate.check_stages post-HG1 MUST fail closed
+        mut_stage = json.loads(json.dumps(base_plan))
+        mut_stage['integration_gate']['check_stages'] = {'top_chk': 'connectivity'}
+        with self.assertRaisesRegex(ValueError, 'check_stages'):
+            validate_oracle_amendment(amend_base, dag_nodes=dag, base_plan=base_plan, new_plan=mut_stage)
+
+        # RA3-04: Setting oracle_cmd to None or testbench to traversal path MUST fail closed
+        mut_none = json.loads(json.dumps(base_plan))
+        mut_none['atomic_gates']['W_a']['oracle_cmd'] = None
+        with self.assertRaisesRegex(ValueError, 'oracle_cmd'):
+            validate_oracle_amendment(amend_base, dag_nodes=dag, base_plan=base_plan, new_plan=mut_none)
+
+        mut_trav = json.loads(json.dumps(base_plan))
+        mut_trav['atomic_gates']['W_a']['testbench'] = '../evil.py'
+        with self.assertRaises(ValueError):
+            validate_oracle_amendment(amend_base, dag_nodes=dag, base_plan=base_plan, new_plan=mut_trav)
+
+        # Legitimate oracle_cmd update inside verify/ is accepted
+        mut_ok = json.loads(json.dumps(base_plan))
+        mut_ok['atomic_gates']['W_a']['oracle_cmd'] = 'verify/run_a_v2.py'
+        res = validate_oracle_amendment(amend_base, dag_nodes=dag, base_plan=base_plan, new_plan=mut_ok)
+        self.assertEqual(res['amendment_id'], 'AMD-R3-1')
+
+    def test_ra3_03_ra3_05_yaml_quoted_hash_and_short_hmac_key_rejected(self) -> None:
+        import os
+        from unittest.mock import patch
+        from prism_runtime.pre_hg1_ledger import resolve_runtime_hmac_key
+
+        plan = _sample_plan()
+        cg = {'works': {'W_a': {'bind_upstream_works': []}}}
+        k_a = _compute_work_control_cache_key(
+            'W_a', {'governance/floorplan.yaml': b'tag: "chip#A"\n# comment 1\n'}, plan, cg, check_mode='full',
+        )
+        k_b = _compute_work_control_cache_key(
+            'W_a', {'governance/floorplan.yaml': b'tag: "chip#B"\n# comment 1\n'}, plan, cg, check_mode='full',
+        )
+        k_a_comment = _compute_work_control_cache_key(
+            'W_a', {'governance/floorplan.yaml': b'tag: "chip#A"\n# different comment\n'}, plan, cg, check_mode='full',
+        )
+        self.assertNotEqual(k_a, k_b)
+        self.assertEqual(k_a, k_a_comment)
+
+        # RA3-05: Env HMAC key shorter than 32 chars MUST fail closed
+        with patch.dict(os.environ, {'PRISM_CACHE_HMAC_KEY': 'too-short-secret'}):
+            with self.assertRaisesRegex(ValueError, 'at least 32'):
+                resolve_runtime_hmac_key()
+
+    def test_ra3_01_rc3_01_k50_pre_hg1_budget_ledger_accumulates_halts_and_renders_kickoff(self) -> None:
+        from prism_runtime import cli as prism_cli
+        from prism_runtime.pre_hg1_bundle import compile_hg1_pdr_bundle
+        from prism_runtime.pre_hg1_ledger import read_pre_hg1_cpu_ledger, write_pre_hg1_cpu_ledger
+        from prism_runtime.pre_hg1_runner import run_ralplan_evidence_pass
+        from tests.test_pre_hg1 import _build_ralplan_from_evidence, _init_chip_repo, _sample_intent
+
+        with tempfile.TemporaryDirectory(prefix='prism-r3-bud-', dir='/tmp') as td:
+            root = Path(td) / 'chip'
+            sha = _init_chip_repo(root)
+            ledger = Path(td) / 'pre_hg1_cpu_ledger.json'
+            out1 = Path(td) / 'ev1.json'
+            out2 = Path(td) / 'ev2.json'
+
+            rc1 = prism_cli.main([
+                'ralplan-evidence', '--root', str(root), '--revision', sha,
+                '--pre-hg1-budget-ledger', str(ledger), '--output', str(out1), '--json',
+            ])
+            self.assertEqual(rc1, 0)
+            ms1 = read_pre_hg1_cpu_ledger(ledger)
+            self.assertGreater(ms1, 0)
+
+            rc2 = prism_cli.main([
+                'ralplan-evidence', '--root', str(root), '--revision', sha,
+                '--pre-hg1-budget-ledger', str(ledger), '--output', str(out2), '--json',
+            ])
+            self.assertEqual(rc2, 0)
+            ms2 = read_pre_hg1_cpu_ledger(ledger)
+            self.assertGreater(ms2, ms1)
+
+            # Kickoff Authorization Card renders real spent minutes (not 0 / 未計測)
+            ev2 = json.loads(out2.read_text(encoding='utf-8'))
+            intent = _sample_intent(1)
+            ralplan = _build_ralplan_from_evidence(intent, ev2)
+            write_pre_hg1_cpu_ledger(ledger, 7 * 60_000)
+            bundle = compile_hg1_pdr_bundle(
+                root=root, intent_spec=intent, ralplan=ralplan, revision=sha, pre_hg1_budget_ledger=ledger,
+            )
+            self.assertIn('7 / 18 CPU min', bundle['review_md'])
+
+            # Pre-check halts BEFORE running oracles when cap is already reached
+            write_pre_hg1_cpu_ledger(ledger, 999 * 60_000)
+            halted = run_ralplan_evidence_pass(root, sha, pre_hg1_budget_ledger=ledger)
+            self.assertEqual(halted['status'], 'MECHANICAL_BLOCKED')
+            self.assertEqual(halted['blocked_reasons'][0]['code'], 'PRE_HG1_BUDGET_REACHED')
+            self.assertTrue(halted.get('unverified_works'))
+
+            # Tampered ledger (edited spent_cpu_ms without HMAC key) MUST fail closed
+            raw_doc = json.loads(ledger.read_text(encoding='utf-8'))
+            raw_doc['spent_cpu_ms'] = 1
+            ledger.write_text(json.dumps(raw_doc), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'HMAC'):
+                read_pre_hg1_cpu_ledger(ledger)
+
+    def test_ra3_02_hg2_layer0_amendments_folder_requires_pinned_fingerprint(self) -> None:
+        from prism_runtime.hg2_chip import build_layer0_from_dag
+        from tests.test_pre_hg1 import _init_chip_repo
+
+        with tempfile.TemporaryDirectory(prefix='prism-r3-ra302-', dir='/tmp') as td:
+            root = Path(td) / 'chip'
+            sha = _init_chip_repo(root)
+            dag_p = Path(td) / 'dag.json'
+            hg1_p = Path(td) / 'hg1.json'
+            dag_p.write_text(json.dumps({'frozen_commit': sha, 'candidate_commit': sha}), encoding='utf-8')
+            hg1_p.write_text(json.dumps({'schema': 'prism.hg1-manifest/v1', 'epoch': 1, 'commit_sha': sha}), encoding='utf-8')
+            amd_dir = Path(td) / 'amendments'
+            amendment_signer_fingerprint(amd_dir)
+            with self.assertRaisesRegex(ValueError, 'expected-signer-fingerprint'):
+                build_layer0_from_dag(root, dag_p, hg1_p, amendments_folder=amd_dir)
+
+    def test_k51_oracle_dag_applies_amendment_invalidates_only_stale_and_blocks_prism_worker(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from prism_runtime.oracle_runner import oracle_tree_digest, run_chip_dag
+        from prism_runtime.git_snapshot import Revision
+        from tests.test_pre_hg1 import _init_chip_repo
+
+        def _commit_files(repo: Path, updates: dict[str, str], msg: str) -> str:
+            for rel, body in updates.items():
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body, encoding='utf-8')
+            git_cmd = ['git', '-c', 'user.name=T', '-c', 'user.email=t@example.invalid']
+            subprocess.run([*git_cmd, 'add', '.'], cwd=repo, check=True)
+            subprocess.run([*git_cmd, 'commit', '-q', '-m', msg], cwd=repo, check=True)
+            return subprocess.run([*git_cmd, 'rev-parse', 'HEAD'], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+        with tempfile.TemporaryDirectory(prefix='prism-r3-k51-', dir='/tmp') as td:
+            root = Path(td) / 'chip'
+            _init_chip_repo(root)
+            # Split per-work oracle scripts so amending W_analog leaves W_digital untouched
+            plan = json.loads((root / 'governance/plan.json').read_text(encoding='utf-8'))
+            orig_oracle = (root / 'verify/run_work.py').read_text(encoding='utf-8')
+            plan['atomic_gates']['W_analog']['oracle_cmd'] = 'verify/run_analog.py'
+            plan['atomic_gates']['W_digital']['oracle_cmd'] = 'verify/run_digital.py'
+            c_frozen = _commit_files(
+                root,
+                {
+                    'governance/plan.json': json.dumps(plan, indent=2) + '\n',
+                    'verify/run_analog.py': orig_oracle,
+                    'verify/run_digital.py': orig_oracle,
+                },
+                'split per-work oracles',
+            )
+            receipts_p = Path(td) / 'receipts.json'
+            r1 = run_chip_dag(root, c_frozen, c_frozen, allow_unfrozen_dry_run=True, receipts_out=receipts_p)
+            self.assertEqual(sorted(r1['executed_works']), ['W_analog', 'W_digital'])
+
+            # Amend ONLY verify/run_analog.py in a new commit
+            c_amended = _commit_files(
+                root,
+                {'verify/run_analog.py': orig_oracle + '\n# bugfix amended oracle for W_analog\n'},
+                'amend W_analog oracle',
+            )
+            base_tree = oracle_tree_digest(Revision.at(root, c_frozen).read_head())
+            new_tree = oracle_tree_digest(Revision.at(root, c_amended).read_head())
+            dag_nodes = compile_dag(
+                __import__('prism_runtime.documents', fromlist=['parse_dag']).parse_dag(
+                    (root / 'governance/dag.yaml').read_bytes()
+                )
+            )
+            amd_dir = Path(td) / 'amendments'
+            fp = amendment_signer_fingerprint(amd_dir)
+            amend_payload = {
+                'schema': AMENDMENT_SCHEMA,
+                'amendment_id': 'AMD-K51-1',
+                'epoch': int(plan['epoch']),
+                'frozen_commit': c_frozen,
+                'base_oracle_tree_sha256': base_tree,
+                'new_oracle_tree_sha256': new_tree,
+                'changed_files': ['verify/run_analog.py'],
+                'affected_works': ['W_analog'],
+                'estimated_reverify_cpu_minutes': 5,
+                'direction': 'bugfix',
+                'reason': 'Fix analog testbench bug without invalidating W_digital',
+            }
+            # K-51: OS user prism-worker MUST be blocked from approving amendments
+            import pwd
+            with patch.object(pwd, 'getpwuid', return_value=SimpleNamespace(pw_name='prism-worker')):
+                with self.assertRaisesRegex(ValueError, 'prism-worker'):
+                    approve_oracle_amendment(amd_dir, amend_payload, dag_nodes=dag_nodes, plan=plan, expected_signer_fingerprint=fp)
+
+            approve_oracle_amendment(amd_dir, amend_payload, dag_nodes=dag_nodes, plan=plan, expected_signer_fingerprint=fp)
+            # Re-run DAG with approved amendment + receipts_in: ONLY W_analog re-executes; W_digital is reused!
+            r2 = run_chip_dag(
+                root, c_frozen, c_frozen, allow_unfrozen_dry_run=True,
+                receipts_in=receipts_p, amendments_folder=amd_dir,
+                expected_signer_fingerprint=fp, amended_oracle_revision=c_amended,
+            )
+            self.assertEqual(r2['reused_works'], ['W_digital'])
+            self.assertEqual(r2['executed_works'], ['W_analog'])
+            self.assertEqual(r2['oracle_tree_sha256'], new_tree)
+            self.assertIn('W_analog', r2['amended_stale_nodes'])
+            self.assertNotIn('W_digital', r2['amended_stale_nodes'])
+
+            # Mismatched amended_oracle_revision MUST fail closed
+            with self.assertRaisesRegex(ValueError, 'new_oracle_tree_sha256'):
+                run_chip_dag(
+                    root, c_frozen, c_frozen, allow_unfrozen_dry_run=True,
+                    amendments_folder=amd_dir, expected_signer_fingerprint=fp,
+                    amended_oracle_revision=c_frozen,
+                )
+
+    def test_rb3_06_adversarial_checks_summary_aligned_to_300_chars(self) -> None:
+        from prism_core.pre_hg1_ralplan import validate_ralplan_record
+        from tests.test_pre_hg1 import _build_ralplan_from_evidence, _init_chip_repo, _sample_intent
+        from prism_runtime.pre_hg1_runner import run_ralplan_evidence_pass
+
+        with tempfile.TemporaryDirectory(prefix='prism-r3-rb306-', dir='/tmp') as td:
+            root = Path(td) / 'chip'
+            sha = _init_chip_repo(root)
+            ev = run_ralplan_evidence_pass(root, sha)
+            ral = _build_ralplan_from_evidence(_sample_intent(1), ev)
+            ral['iterations'][-1]['oracle_audit_review'] = {
+                'model': 'openai-codex/gpt-6.3-astra:high',
+                'verify_tree_sha256': ev['walking_skeleton_evidence']['oracle_tree_sha256'],
+                'verdict': 'PASS',
+                'findings': [],
+                'adversarial_checks_summary': 'x' * 301,
+                'rationale': 'summary exceeds schema limit',
+            }
+            with self.assertRaisesRegex(ValueError, '1..300'):
+                validate_ralplan_record(ral)
+
+
 if __name__ == '__main__':
     unittest.main()

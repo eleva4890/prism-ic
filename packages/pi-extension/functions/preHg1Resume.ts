@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
@@ -74,13 +74,20 @@ export function bindingsEqual(a: ResumeBinding, b: ResumeBinding): boolean {
 const VALID_SECTION_IDS = new Set<string>(PLANNER_SECTIONS.map(s => s.id));
 
 function resolveCheckpointHmacKey(): Buffer {
-  // RA2-03: Keyed HMAC secret outside chip repo (~/.prism/runtime-hmac.key, 0600)
+  // RA2-03 / RA3-05: Keyed HMAC secret outside chip repo (~/.prism/runtime-hmac.key, 0600, non-symlink)
   const envKey = (process.env.PRISM_CHECKPOINT_KEY ?? '').trim();
-  if (envKey) return Buffer.from(envKey, 'utf8');
+  if (envKey) {
+    if (envKey.length < 32) throw new Error('PRISM_CHECKPOINT_KEY must be at least 32 characters');
+    return Buffer.from(envKey, 'utf8');
+  }
   const keyDir = join(homedir(), '.prism');
   const keyPath = join(keyDir, 'runtime-hmac.key');
   try {
     if (existsSync(keyPath)) {
+      const st = lstatSync(keyPath);
+      if (st.isSymbolicLink() || (st.mode & 0o077) !== 0) {
+        throw new Error('HMAC key file must be a regular 0600 file');
+      }
       const raw = readFileSync(keyPath, 'utf8').trim();
       if (raw.length >= 32) return Buffer.from(raw, 'utf8');
     }
@@ -90,7 +97,8 @@ function resolveCheckpointHmacKey(): Buffer {
     writeFileSync(tmp, fresh + '\n', { encoding: 'utf8', mode: 0o600 });
     renameSync(tmp, keyPath);
     return Buffer.from(fresh, 'utf8');
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && /HMAC key|PRISM_CHECKPOINT_KEY/.test(err.message)) throw err;
     return Buffer.from(`prism-ephemeral-cp-${process.pid}`, 'utf8');
   }
 }

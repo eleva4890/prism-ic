@@ -19,11 +19,12 @@ AMENDMENT_SCHEMA = 'prism.oracle-amendment/v1'
 AMENDMENT_RECORD_SCHEMA = 'prism.oracle-amendment-record/v1'
 DEFAULT_MAX_AMENDMENTS_PER_EPOCH = 3
 _SAFE_POSIX_PATH_RE = re.compile(r'^[A-Za-z0-9._/-]+$')
-# RA1-01: When governance/plan.json is touched by an oracle amendment, ONLY these
-# verification-wiring keys may change; budgets, scopes, corners, required_checks,
-# tolerances, waivers, and amendment caps are strictly immutable post-HG1.
-ALLOWED_PLAN_AMENDMENT_GATE_KEYS = frozenset({'oracle_cmd', 'testbench', 'check_stages', 'check_tiers'})
-ALLOWED_PLAN_AMENDMENT_IG_KEYS = frozenset({'oracle_cmd', 'testbench', 'check_stages'})
+# RA1-01 / RB3-01: When governance/plan.json is touched by an oracle amendment, ONLY these
+# verification-wiring path keys (`oracle_cmd`, `testbench`) may change; budgets, scopes,
+# corners, required_checks, check_stages, check_tiers, tolerances, waivers, and amendment
+# caps are strictly immutable post-HG1 (stage/tier changes require a new HG1 / Epoch).
+ALLOWED_PLAN_AMENDMENT_GATE_KEYS = frozenset({'oracle_cmd', 'testbench'})
+ALLOWED_PLAN_AMENDMENT_IG_KEYS = frozenset({'oracle_cmd', 'testbench'})
 FORBIDDEN_AMENDMENT_PATHS = frozenset({
     'governance/contract.json',
     'governance/budget.yaml',
@@ -94,8 +95,12 @@ def validate_amendment_plan_diff(base_plan: dict[str, Any], new_plan: dict[str, 
             raise ValueError(f'invalid atomic_gates.{wid} in plan diff')
         for gk in sorted(set(b_gate.keys()) | set(n_gate.keys())):
             if gk in ALLOWED_PLAN_AMENDMENT_GATE_KEYS:
-                if gk == 'oracle_cmd' and n_gate.get(gk) is not None:
-                    validate_oracle_path(n_gate[gk])
+                if b_gate.get(gk) != n_gate.get(gk):
+                    # RA3-04: Reject None/removal and validate both oracle_cmd and testbench paths strictly
+                    n_val = n_gate.get(gk)
+                    if not isinstance(n_val, str) or not n_val.strip():
+                        raise ValueError(f'oracle amendment cannot unset or empty atomic_gates.{wid}.{gk}')
+                    validate_oracle_path(n_val)
                 continue
             if b_gate.get(gk) != n_gate.get(gk):
                 raise ValueError(
@@ -109,8 +114,11 @@ def validate_amendment_plan_diff(base_plan: dict[str, Any], new_plan: dict[str, 
             raise ValueError('oracle amendment cannot add or remove integration_gate')
         for ik in sorted(set(bi.keys()) | set(ni.keys())):
             if ik in ALLOWED_PLAN_AMENDMENT_IG_KEYS:
-                if ik == 'oracle_cmd' and ni.get(ik) is not None:
-                    validate_oracle_path(ni[ik])
+                if bi.get(ik) != ni.get(ik):
+                    n_val = ni.get(ik)
+                    if not isinstance(n_val, str) or not n_val.strip():
+                        raise ValueError(f'oracle amendment cannot unset or empty integration_gate.{ik}')
+                    validate_oracle_path(n_val)
                 continue
             if bi.get(ik) != ni.get(ik):
                 raise ValueError(

@@ -29,9 +29,9 @@ PINNED = {
     'gate_blocked': '0c72eb10766460aeb089efab19eea17ab7c42d89ccdb95a7d19a5ee3a074eb4a',
     'manifest': '092c508d336d0ecbfaa07744d2867d3801faf53e3bc0e7955a6a30269b38f920',
     'visuals': 'd74562deace8ad0503be548af2f823fa180a36a1c2f1c5a05a74470b62dfdf32',
-    'controls_cold': '268ddbc629e4d10f10ac10ffb38a923e33eebe2394c64deeb76ca1e6596a2bdc',
-    'controls_cached': 'a077cf4128ae614e7f44547d6fc27835b314848de8e23b08b1344883f2e18d7a',
-    'controls_failed': '0a18b923c27cd370a53b55b8057d792114db4477d4277de2635445101368bacd',
+    'controls_cold': '9189b40560d40491db5678c6dd8327e45128c880769e0b102d9e32c217607ac6',
+    'controls_cached': '3b24e5eaaeba6dff121ddf1edc0d2508949989c952412cf8cbf1fa7cc46a4f5c',
+    'controls_failed': 'b841694a9b43971356b36a2105058f977410c14c6704bc66cf3becbf15c5c79d',
     'contract_invalid': 'fc127f5b0746470fb4f34fbe16d969df0e975cf22dab60b0f5633c12aee57ee4',
     'infeasible': 'bdedac12cd50b36734b8ed2126843d4ba490b029370ed672c704f19d140135a1',
 }
@@ -199,6 +199,8 @@ class PreHg1SplitTests(unittest.TestCase):
             self.assertTrue(callable(getattr(pre_hg1_runner, name)), name)
 
     def test_modules_stay_small(self):
+        # Thresholds were intentionally raised from Wave 4's 650 lines / 60 McCabe to 1000 / 100 after
+        # Phase 1-7 BLE field additions (integration controls, connectivity, assumptions, spot-check, Pre-HG1 CPU budget).
         for name in SPLIT:
             source = (PACKAGE / name).read_text(encoding='utf-8')
             with self.subTest(module=name):

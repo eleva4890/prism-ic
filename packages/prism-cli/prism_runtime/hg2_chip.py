@@ -200,6 +200,7 @@ def build_layer0_from_dag(
     spent_tokens: int | None = None,
     allow_reused_receipts: bool = False,
     amendments_folder: Path | None = None,
+    expected_signer_fingerprint: str | None = None,
     output_path: Path | None = None,
 ) -> dict[str, Any]:
     """Runtime entry for `prism hg2-layer0` converting `oracle-dag` JSON into validated Layer-0 JSON (F-19/P0-01/P0-02/P1-05)."""
@@ -223,12 +224,17 @@ def build_layer0_from_dag(
         if not isinstance(raw_asm, dict):
             raise ValueError(f'{ASSUMPTIONS_PATH} must be a YAML mapping')
         assumptions_doc = raw_asm
-    # RC1-02 (H-3): Load owner-signed post-HG1 oracle amendments when amendments_folder is supplied
+    # RC1-02 / RA3-02 (H-3): Load owner-signed post-HG1 oracle amendments with mandatory signer fingerprint pin
     verified_amendments = None
     if amendments_folder is not None:
+        if not expected_signer_fingerprint or not expected_signer_fingerprint.strip():
+            raise ValueError('--amendments-folder requires --expected-signer-fingerprint to pin the owner amendment key')
         require_external(root_path, amendments_folder)
         verified_amendments = load_verified_amendments(
-            amendments_folder, frozen_commit=frozen_commit, epoch=int(plan['epoch']),
+            amendments_folder,
+            frozen_commit=frozen_commit,
+            epoch=int(plan['epoch']),
+            expected_signer_fingerprint=expected_signer_fingerprint,
         )
     plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
     if dag_report.get('plan_sha256') != plan_sha:
@@ -472,6 +478,8 @@ def _execute_fresh_verification(
     budget_ledger: Path | None = None,
     trial_ledger: Path | None = None,
     amendments_folder: Path | None = None,
+    expected_amendment_signer_fingerprint: str | None = None,
+    amended_oracle_revision: str | None = None,
 ) -> dict[str, Any]:
     """Gate-authoritative fresh oracle-dag execution (receipts_in=None) run inside Personal lock (Option D1/RB3-01/RC3-01/RC4-02)."""
     if hg1_manifest_path is None:
@@ -511,6 +519,9 @@ def _execute_fresh_verification(
             repo_id=repo_id,
             receipts_in=None,
             artifacts_out=fresh_art_dir,
+            amendments_folder=amendments_folder,
+            expected_signer_fingerprint=expected_amendment_signer_fingerprint,
+            amended_oracle_revision=amended_oracle_revision,
         )
         if fresh_dag.get('freeze_verified') is not True:
             raise ValueError('fresh Gate oracle-dag did not cryptographically verify HG1 Freeze')
@@ -552,6 +563,7 @@ def _execute_fresh_verification(
             spent_tokens=l0_tok,
             allow_reused_receipts=False,
             amendments_folder=amendments_folder,
+            expected_signer_fingerprint=expected_amendment_signer_fingerprint,
         )['layer0']
     return {
         'frozen_commit': eff_hg1_commit,
@@ -586,10 +598,15 @@ def _rebuild_and_bind(
     fresh_receipt_ttl_sec: int = FRESH_RECEIPT_DEFAULT_TTL_SEC,
     expected_signer_fingerprint: str | None = None,
     amendments_folder: Path | None = None,
+    expected_amendment_signer_fingerprint: str | None = None,
+    amended_oracle_revision: str | None = None,
 ) -> dict[str, Any]:
     release.verify_local(root, engine_root, engine_sha, ci_sha)
     for p in (layer0_path, audit_path, models_path, hg2_manifest_path):
         require_external(root, p)
+    eff_amd_fp = expected_amendment_signer_fingerprint or (
+        expected_signer_fingerprint if fresh_receipt_path is None else None
+    )
 
     layer0 = load_json(layer0_path)
     # RB2-01: Diagnostic Layer-0 built with --allow-reused-receipts is NEVER accepted on official HG2 decision paths.
@@ -620,6 +637,7 @@ def _rebuild_and_bind(
             spent_tokens=bud_in.get('spent_tokens'),
             allow_reused_receipts=False,
             amendments_folder=amendments_folder,
+            expected_signer_fingerprint=eff_amd_fp,
         )['layer0']
         if canonical(rebuilt_l0) != canonical(layer0):
             raise ValueError('layer0.json does not match deterministic rebuild from dag_report + hg1_manifest + artifacts')
@@ -699,6 +717,8 @@ def _rebuild_and_bind(
             root, repo_id, layer0_path=layer0_path, hg1_manifest_path=hg1_manifest_path,
             hg1_commit=eff_hg1_commit, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
             amendments_folder=amendments_folder,
+            expected_amendment_signer_fingerprint=eff_amd_fp,
+            amended_oracle_revision=amended_oracle_revision,
         )
     if fresh_verification['frozen_commit'] != eff_hg1_commit or fresh_verification['candidate_commit'] != str(layer0['worktree_ref']):
         raise ValueError('fresh Gate verification commits disagree with active HG1 Freeze or layer0.worktree_ref')
@@ -856,6 +876,8 @@ def inspect_hg2(
     write_fresh_receipt_path: Path | None = None,
     expected_signer_fingerprint: str | None = None,
     amendments_folder: Path | None = None,
+    expected_amendment_signer_fingerprint: str | None = None,
+    amended_oracle_revision: str | None = None,
 ) -> dict[str, Any]:
     """Read-only chip/v1 HG2 preflight verifying freeze, fresh Gate oracle-dag, manifest rebuild, artifacts, and decision matrix (F-24/RB3-01)."""
     _operator()
@@ -872,6 +894,8 @@ def inspect_hg2(
             budget_ledger=budget_ledger, trial_ledger=trial_ledger,
             fresh_receipt_path=fresh_receipt_path, write_fresh_receipt_path=write_fresh_receipt_path,
             expected_signer_fingerprint=expected_signer_fingerprint, amendments_folder=amendments_folder,
+            expected_amendment_signer_fingerprint=expected_amendment_signer_fingerprint,
+            amended_oracle_revision=amended_oracle_revision,
         )
         prior_records = _hg2_records(folder, owner)
         amode = hg1.MODES.get(owner['schema'], 'legacy')
@@ -921,6 +945,8 @@ def prepare_strict_challenge(
     write_fresh_receipt_path: Path | None = None,
     expected_signer_fingerprint: str | None = None,
     amendments_folder: Path | None = None,
+    expected_amendment_signer_fingerprint: str | None = None,
+    amended_oracle_revision: str | None = None,
     ttl_sec: int = STRICT_HG2_CHALLENGE_DEFAULT_TTL_SEC,
     now_override: int | None = None,
 ) -> dict[str, Any]:
@@ -945,6 +971,8 @@ def prepare_strict_challenge(
             budget_ledger=budget_ledger, trial_ledger=trial_ledger,
             fresh_receipt_path=fresh_receipt_path, write_fresh_receipt_path=write_fresh_receipt_path,
             expected_signer_fingerprint=expected_signer_fingerprint, amendments_folder=amendments_folder,
+            expected_amendment_signer_fingerprint=expected_amendment_signer_fingerprint,
+            amended_oracle_revision=amended_oracle_revision,
         )
         if bound['subject_sha256'] != expected_sub:
             raise ValueError('HG2 subject_sha256 mismatch; run --inspect to verify current subject')
@@ -1037,6 +1065,8 @@ def record(
     write_fresh_receipt_path: Path | None = None,
     expected_signer_fingerprint: str | None = None,
     amendments_folder: Path | None = None,
+    expected_amendment_signer_fingerprint: str | None = None,
+    amended_oracle_revision: str | None = None,
     webauthn_assertion_path: Path | None = None,
     challenge_sha256: str | None = None,
     now_override: int | None = None,
@@ -1063,6 +1093,8 @@ def record(
             budget_ledger=budget_ledger, trial_ledger=trial_ledger,
             fresh_receipt_path=fresh_receipt_path, write_fresh_receipt_path=write_fresh_receipt_path,
             expected_signer_fingerprint=expected_signer_fingerprint, amendments_folder=amendments_folder,
+            expected_amendment_signer_fingerprint=expected_amendment_signer_fingerprint,
+            amended_oracle_revision=amended_oracle_revision,
         )
         if bound['subject_sha256'] != expected_sub:
             raise ValueError('HG2 subject_sha256 mismatch; run --inspect to verify current subject')
@@ -1206,6 +1238,8 @@ def verify_preship(
     write_fresh_receipt_path: Path | None = None,
     expected_signer_fingerprint: str | None = None,
     amendments_folder: Path | None = None,
+    expected_amendment_signer_fingerprint: str | None = None,
+    amended_oracle_revision: str | None = None,
 ) -> dict[str, Any]:
     """Post-signing pre-ship verification proving freeze, fresh Gate oracle-dag, manifest rebuild, artifacts, waivers, and signature (F-24/RB3-01)."""
     _operator()
@@ -1223,6 +1257,8 @@ def verify_preship(
             budget_ledger=budget_ledger, trial_ledger=trial_ledger,
             fresh_receipt_path=fresh_receipt_path, write_fresh_receipt_path=write_fresh_receipt_path,
             expected_signer_fingerprint=expected_signer_fingerprint, amendments_folder=amendments_folder,
+            expected_amendment_signer_fingerprint=expected_amendment_signer_fingerprint,
+            amended_oracle_revision=amended_oracle_revision,
         )
         records = _hg2_records(folder, owner)
         if not records:
