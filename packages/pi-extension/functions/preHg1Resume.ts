@@ -74,7 +74,7 @@ export function bindingsEqual(a: ResumeBinding, b: ResumeBinding): boolean {
 const VALID_SECTION_IDS = new Set<string>(PLANNER_SECTIONS.map(s => s.id));
 
 function resolveCheckpointHmacKey(): Buffer {
-  // RA2-03 / RA3-05: Keyed HMAC secret outside chip repo (~/.prism/runtime-hmac.key, 0600, non-symlink)
+  // RA2-03 / RA3-05 / RA4-01: Keyed HMAC secret outside chip repo (~/.prism/runtime-hmac.key, exact 0600, owner UID, non-symlink, no silent overwrite)
   const envKey = (process.env.PRISM_CHECKPOINT_KEY ?? '').trim();
   if (envKey) {
     if (envKey.length < 32) throw new Error('PRISM_CHECKPOINT_KEY must be at least 32 characters');
@@ -83,13 +83,29 @@ function resolveCheckpointHmacKey(): Buffer {
   const keyDir = join(homedir(), '.prism');
   const keyPath = join(keyDir, 'runtime-hmac.key');
   try {
-    if (existsSync(keyPath)) {
-      const st = lstatSync(keyPath);
-      if (st.isSymbolicLink() || (st.mode & 0o077) !== 0) {
-        throw new Error('HMAC key file must be a regular 0600 file');
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(keyPath);
+    } catch (e: unknown) {
+      if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') throw e;
+    }
+    if (st !== null) {
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error('HMAC key file must be a regular non-symlink 0600 file');
+      }
+      if (typeof process.geteuid === 'function') {
+        if (st.uid !== process.geteuid()) {
+          throw new Error('HMAC key file must be owned by current user');
+        }
+        if ((st.mode & 0o777) !== 0o600) {
+          throw new Error('HMAC key file must have exact mode 0600');
+        }
       }
       const raw = readFileSync(keyPath, 'utf8').trim();
-      if (raw.length >= 32) return Buffer.from(raw, 'utf8');
+      if (raw.length < 32) {
+        throw new Error('HMAC key file is shorter than 32 characters (refusing to overwrite)');
+      }
+      return Buffer.from(raw, 'utf8');
     }
     mkdirSync(keyDir, { recursive: true });
     const fresh = randomBytes(32).toString('hex');
@@ -199,7 +215,8 @@ export function saveCheckpoint(
     const tmp = `${dst}.tmp.${process.pid}`;
     writeFileSync(tmp, canonical(merged) + '\n', { encoding: 'utf8', mode: 0o600 });
     renameSync(tmp, dst);
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && /HMAC key|PRISM_CHECKPOINT_KEY/.test(err.message)) throw err;
     // Non-fatal in read-only test harnesses
   }
 }

@@ -738,6 +738,83 @@ class Round3AndRetest8SecurityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '1..300'):
                 validate_ralplan_record(ral)
 
+    def test_ra4_01_03_04_05_round4_hardening(self) -> None:
+        import os
+        from unittest.mock import patch
+        from prism_runtime.pre_hg1_ledger import resolve_runtime_hmac_key
+
+        # RA4-01: Python HMAC key file must be exact 0600 and >=32 bytes (no silent overwrite)
+        with tempfile.TemporaryDirectory(prefix='prism-ra401-', dir='/tmp') as td:
+            home = Path(td)
+            kpath = home / '.prism' / 'runtime-hmac.key'
+            kpath.parent.mkdir(parents=True)
+            kpath.write_text('a' * 64 + '\n', encoding='utf-8')
+            os.chmod(kpath, 0o700)
+            with patch.dict(os.environ, {'HOME': str(home), 'PRISM_CACHE_HMAC_KEY': ''}):
+                with self.assertRaisesRegex(ValueError, 'exact mode 0600'):
+                    resolve_runtime_hmac_key()
+            os.chmod(kpath, 0o600)
+            kpath.write_text('short-key\n', encoding='utf-8')
+            with patch.dict(os.environ, {'HOME': str(home), 'PRISM_CACHE_HMAC_KEY': ''}):
+                with self.assertRaisesRegex(ValueError, 'shorter than 32'):
+                    resolve_runtime_hmac_key()
+            # Must NOT have overwritten short key file
+            self.assertEqual(kpath.read_text(encoding='utf-8').strip(), 'short-key')
+
+        # RA4-03: Non-cell workspace/shared/* files invalidate Work control cache key
+        plan = _sample_plan()
+        cg = {'works': {'W_a': {'bind_upstream_works': []}}}
+        k1 = _compute_work_control_cache_key('W_a', {'workspace/shared/bias.sp': b'v1\n'}, plan, cg, check_mode='full')
+        k2 = _compute_work_control_cache_key('W_a', {'workspace/shared/bias.sp': b'v2\n'}, plan, cg, check_mode='full')
+        self.assertNotEqual(k1, k2)
+
+        # RA4-04: Legitimate Spice .sp testbench amendment accepted, traversal .sp rejected
+        dag = _sample_dag()
+        base_plan = _sample_plan()
+        amend = {
+            'schema': AMENDMENT_SCHEMA, 'amendment_id': 'AMD-SP', 'epoch': 1,
+            'frozen_commit': 'a' * 40, 'base_oracle_tree_sha256': '1' * 64,
+            'new_oracle_tree_sha256': '2' * 64, 'changed_files': ['governance/plan.json'],
+            'affected_works': ['W_a'], 'estimated_reverify_cpu_minutes': 5,
+            'direction': 'bugfix', 'reason': 'Update Spice testbench',
+        }
+        ok_plan = json.loads(json.dumps(base_plan))
+        ok_plan['atomic_gates']['W_a']['testbench'] = 'verify/tb_v2.sp'
+        self.assertEqual(
+            validate_oracle_amendment(amend, dag_nodes=dag, base_plan=base_plan, new_plan=ok_plan)['amendment_id'],
+            'AMD-SP',
+        )
+        bad_plan = json.loads(json.dumps(base_plan))
+        bad_plan['atomic_gates']['W_a']['testbench'] = 'verify/../evil.sp'
+        with self.assertRaisesRegex(ValueError, 'invalid testbench path'):
+            validate_oracle_amendment(amend, dag_nodes=dag, base_plan=base_plan, new_plan=bad_plan)
+
+        # RA4-05: Missing amended_oracle_revision when amendments exist fails closed
+        from prism_runtime.oracle_amendment_runner import apply_oracle_amendments_for_dag
+        with tempfile.TemporaryDirectory(prefix='prism-ra405-', dir='/tmp') as td:
+            root = Path(td) / 'chip'
+            root.mkdir()
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            amd_dir = Path(td) / 'amd'
+            fp = amendment_signer_fingerprint(amd_dir)
+            approve_oracle_amendment(
+                amd_dir,
+                {
+                    'schema': AMENDMENT_SCHEMA, 'amendment_id': 'AMD-1', 'epoch': 1,
+                    'frozen_commit': 'a' * 40, 'base_oracle_tree_sha256': '1' * 64,
+                    'new_oracle_tree_sha256': '2' * 64, 'changed_files': ['verify/run_a.py'],
+                    'affected_works': ['W_a'], 'estimated_reverify_cpu_minutes': 5,
+                    'direction': 'bugfix', 'reason': 'Fix oracle',
+                },
+                dag_nodes=dag, plan=base_plan, expected_signer_fingerprint=fp,
+            )
+            with self.assertRaisesRegex(ValueError, 'amended-oracle-revision'):
+                apply_oracle_amendments_for_dag(
+                    root, amendments_folder=amd_dir, expected_signer_fingerprint=fp,
+                    amended_oracle_revision=None, frozen_commit='a' * 40, epoch=1,
+                    frozen_files={}, oracle_sha='1' * 64, active_receipts={}, active_integration_receipts={},
+                )
+
 
 if __name__ == '__main__':
     unittest.main()

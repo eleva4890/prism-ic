@@ -325,6 +325,16 @@ def apply_oracle_amendments_for_dag(
     prior_oracles: set[str] = set()
     eff_files = frozen_files
     eff_oracle_sha = oracle_sha
+    # RA4-05: Fail closed on mismatch between approved amendments and --amended-oracle-revision
+    if applied and amended_oracle_revision is None:
+        raise ValueError(
+            'approved oracle amendments exist for this frozen_commit/epoch; '
+            'pass --amended-oracle-revision matching latest new_oracle_tree_sha256'
+        )
+    if not applied and amended_oracle_revision is not None:
+        raise ValueError(
+            '--amended-oracle-revision cannot be used when no approved oracle amendments match this frozen_commit/epoch'
+        )
     if applied and amended_oracle_revision is not None:
         amend_commit = commit_sha(amended_oracle_revision)
         amend_files = Revision.at(root_path, amend_commit).read_head()

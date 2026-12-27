@@ -539,3 +539,35 @@ test('RB3-02 / K-47 / RC3-02: audit_oracles pre-validates verify/ before Planner
   await assert.rejects(() => emptyAudit.run({ audit_oracles: true }), /empty\/truncated verify\/ sources/);
   assert.equal(emptyAudit.modes().length, 0, 'empty verify/ must halt BEFORE spending Planner/Challenger tokens');
 });
+
+test('RA4-01: checkpoint HMAC key rejects mode 0700 and short existing key file without overwriting', async () => {
+  const { chmodSync } = await import('node:fs');
+  const { saveCheckpoint } = await import('../functions/preHg1Resume.ts');
+  const tmpHome = mkdtempSync(join(tmpdir(), 'prism-ra401-ts-'));
+  const prevHome = process.env.HOME;
+  const prevKey = process.env.PRISM_CHECKPOINT_KEY;
+  process.env.HOME = tmpHome;
+  delete process.env.PRISM_CHECKPOINT_KEY;
+  try {
+    const keyPath = join(tmpHome, '.prism', 'runtime-hmac.key');
+    mkdirSync(join(tmpHome, '.prism'), { recursive: true });
+    writeFileSync(keyPath, 'a'.repeat(64) + '\n', { mode: 0o600 });
+    chmodSync(keyPath, 0o700);
+    const binding = {
+      commit_sha: HEAD, engine_sha: 'e'.repeat(40), verify_tree_sha: '1'.repeat(40),
+      intent_sha256: 'd'.repeat(64), min_reserve_permille: null, toolchain_sha256: '2'.repeat(64),
+    };
+    assert.throws(() => saveCheckpoint(join(tmpHome, 'cp'), binding, {}), /exact mode 0600/);
+
+    chmodSync(keyPath, 0o600);
+    writeFileSync(keyPath, 'too-short\n', { mode: 0o600 });
+    assert.throws(() => saveCheckpoint(join(tmpHome, 'cp'), binding, {}), /shorter than 32/);
+    assert.equal(readFileSync(keyPath, 'utf8').trim(), 'too-short', 'must not overwrite short key file');
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevKey === undefined) delete process.env.PRISM_CHECKPOINT_KEY;
+    else process.env.PRISM_CHECKPOINT_KEY = prevKey;
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

@@ -202,7 +202,9 @@ def _compute_work_control_cache_key(
     for k, v in sorted(oracle_runtime.items()):
         relevant[k] = sha256(v).hexdigest()
     for k, v in sorted(files.items()):
-        if any(k.startswith(pref) for pref in prefixes):
+        if any(k.startswith(pref) for pref in prefixes) or (
+            k.startswith('workspace/') and not k.startswith('workspace/cells/')
+        ):
             relevant[k] = sha256(v).hexdigest()
 
     # Semantic governance slice (top-level prose/comments excluded; other Works' allocations excluded)

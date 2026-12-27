@@ -71,6 +71,22 @@ def validate_amendment_paths(changed_files: list[str]) -> list[str]:
     return sorted(set(cleaned))
 
 
+_TESTBENCH_SUFFIXES = ('.sp', '.spice', '.cir', '.scs', '.cdl', '.py', '.sh', '.tcl', '.v', '.sv')
+
+
+def _validate_testbench_path(path: str) -> None:
+    """RA4-04: Validate testbench paths under verify/ (allows Spice/Verilog/Python/TCL, forbids traversal)."""
+    if (
+        not isinstance(path, str)
+        or not path.startswith('verify/')
+        or '\\' in path
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+        or any(seg in ('', '.', '..') for seg in path.split('/'))
+        or not path.lower().endswith(_TESTBENCH_SUFFIXES)
+    ):
+        raise ValueError(f'invalid testbench path under verify/: {path!r}')
+
+
 def validate_amendment_plan_diff(base_plan: dict[str, Any], new_plan: dict[str, Any]) -> None:
     """RA1-01: Reject any governance/plan.json edit outside verification-wiring keys."""
     if not isinstance(base_plan, dict) or not isinstance(new_plan, dict):
@@ -96,11 +112,14 @@ def validate_amendment_plan_diff(base_plan: dict[str, Any], new_plan: dict[str, 
         for gk in sorted(set(b_gate.keys()) | set(n_gate.keys())):
             if gk in ALLOWED_PLAN_AMENDMENT_GATE_KEYS:
                 if b_gate.get(gk) != n_gate.get(gk):
-                    # RA3-04: Reject None/removal and validate both oracle_cmd and testbench paths strictly
+                    # RA3-04 / RA4-04: Reject None/removal; validate oracle_cmd strictly and testbench safely under verify/
                     n_val = n_gate.get(gk)
                     if not isinstance(n_val, str) or not n_val.strip():
                         raise ValueError(f'oracle amendment cannot unset or empty atomic_gates.{wid}.{gk}')
-                    validate_oracle_path(n_val)
+                    if gk == 'testbench':
+                        _validate_testbench_path(n_val)
+                    else:
+                        validate_oracle_path(n_val)
                 continue
             if b_gate.get(gk) != n_gate.get(gk):
                 raise ValueError(
@@ -118,7 +137,10 @@ def validate_amendment_plan_diff(base_plan: dict[str, Any], new_plan: dict[str, 
                     n_val = ni.get(ik)
                     if not isinstance(n_val, str) or not n_val.strip():
                         raise ValueError(f'oracle amendment cannot unset or empty integration_gate.{ik}')
-                    validate_oracle_path(n_val)
+                    if ik == 'testbench':
+                        _validate_testbench_path(n_val)
+                    else:
+                        validate_oracle_path(n_val)
                 continue
             if bi.get(ik) != ni.get(ik):
                 raise ValueError(
