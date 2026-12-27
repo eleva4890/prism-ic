@@ -125,7 +125,7 @@ def _oracle_dag(args: Any) -> int:
     from ..git_snapshot import Revision
     frozen_files = Revision.at(args.root, args.frozen).read_head()
     dag_nodes_def = compile_dag(parse_dag(frozen_files['governance/dag.yaml']))
-    comp = evaluate_dag_completion(report, dag_nodes_def=dag_nodes_def)
+    comp = evaluate_dag_completion(report, dag_nodes_def=dag_nodes_def, status_only=False)
     if comp['compute_budget_stopped']:
         return 2
     return 0 if comp['passed'] else 1

@@ -438,7 +438,7 @@ def evaluate_pr_ci_work_verdict(
     dag_run: dict[str, Any], *, dag_nodes_def: tuple[Any, ...] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Fail-closed PR CI verdict delegated to Core `evaluate_dag_completion` (RA-04/RB-03/F3-03)."""
-    comp = evaluate_dag_completion(dag_run, dag_nodes_def=dag_nodes_def)
+    comp = evaluate_dag_completion(dag_run, dag_nodes_def=dag_nodes_def, status_only=False)
     cbs = comp['compute_budget_status']
     extra: dict[str, Any] = {'compute_budget_status': cbs}
     if comp['budget_stopped_works']:

@@ -684,20 +684,52 @@ def evaluate_dag_check_nodes(
     return {'budget_ok': budget_ok, 'missing_checks': missing_checks, 'checks': rows}
 
 
+def _valid_integration_result(res: Any) -> bool:
+    """Validate an Integration execution/restoration result entry without risking AttributeError on malformed types (F3-03)."""
+    if not isinstance(res, dict):
+        return False
+    gate = res.get('gate')
+    if not isinstance(gate, dict) or gate.get('result') != 'Pass':
+        return False
+    meas = res.get('measurement')
+    if not isinstance(meas, dict):
+        return False
+    checks = meas.get('checks')
+    if not isinstance(checks, dict) or not checks:
+        return False
+    return all(v == 'Pass' for v in checks.values())
+
+
 def evaluate_dag_completion(
     dag_run: dict[str, Any],
     *,
     dag_nodes_def: tuple[Node, ...] | None = None,
-    status_only: bool | None = None,
+    status_only: bool = False,
 ) -> dict[str, Any]:
     """Single source of truth for pass/fail/budget-stop completion across oracle-dag CLI and PR CI (RA-04/RB-03/RA2-01/RB2-07/F3-03)."""
-    nodes = ((dag_run.get('dag_status') or {}).get('nodes') or {})
+    if type(status_only) is not bool:
+        raise ValueError('status_only must be a strict boolean')
+    if not isinstance(dag_run, dict):
+        return {
+            'passed': False, 'budget_ok': False, 'compute_budget_stopped': False,
+            'budget_stopped_works': [], 'unverified_works': [], 'unverified_integrations': [],
+            'compute_budget_status': {},
+        }
+    dag_status = dag_run.get('dag_status')
+    raw_nodes = dag_status.get('nodes') if isinstance(dag_status, dict) else None
+    nodes = raw_nodes if isinstance(raw_nodes, dict) else {}
     chk_eval = evaluate_dag_check_nodes(nodes, dag_nodes_def=dag_nodes_def)
     budget_ok = bool(nodes) and chk_eval['budget_ok']
-    cbs = dag_run.get('compute_budget_status') or {}
-    budget_stopped_works = list(dag_run.get('budget_stopped_works') or [])
+    raw_cbs = dag_run.get('compute_budget_status')
+    cbs = raw_cbs if isinstance(raw_cbs, dict) else {}
+    cbs_malformed = raw_cbs is not None and not isinstance(raw_cbs, dict)
+    raw_bsw = dag_run.get('budget_stopped_works')
+    budget_stopped_works = list(raw_bsw) if isinstance(raw_bsw, list) else []
     compute_budget_stopped = (
-        bool(budget_stopped_works) or bool(cbs.get('hard_stop')) or cbs.get('status') in ('STOP', 'UNVERIFIED')
+        cbs_malformed
+        or bool(budget_stopped_works)
+        or bool(cbs.get('hard_stop'))
+        or cbs.get('status') in ('STOP', 'UNVERIFIED')
     )
     malformed_nodes = [nid for nid, info in sorted(nodes.items()) if not isinstance(info, dict)]
     declared_works = {dn.id for dn in dag_nodes_def if dn.kind == 'Work'} if dag_nodes_def is not None else set()
@@ -706,14 +738,16 @@ def evaluate_dag_completion(
         wid for wid in sorted(declared_works | present_works)
         if not isinstance(nodes.get(wid), dict) or nodes[wid].get('status') != 'Valid'
     ]
-    integ_results = dag_run.get('integration_results') or {}
-    integ_failed = (not isinstance(integ_results, dict)) or any(
-        (not isinstance(res, dict)) or ((res.get('gate') or {}).get('result') != 'Pass')
-        for res in integ_results.values()
+    raw_failed = dag_run.get('failed_works')
+    failed_works_ok = (raw_failed is None) or (isinstance(raw_failed, dict) and len(raw_failed) == 0)
+    raw_ir = dag_run.get('integration_results')
+    integ_results = raw_ir if isinstance(raw_ir, dict) else None
+    integ_failed = (raw_ir is not None and integ_results is None) or (
+        integ_results is not None and any(not _valid_integration_result(res) for res in integ_results.values())
     )
     # RA2-01 / RB2-02 / F3-03: Every declared or present non-G1 Integration must exist as Valid AND
-    # (outside status_only mode) carry a passing integration_results entry; never silently pass missing/null entries.
-    eff_status_only = bool(dag_run.get('status_only')) if status_only is None else bool(status_only)
+    # (unless caller explicitly passes strict status_only=True) carry a valid passing integration_results entry;
+    # NEVER trust a self-reported dag_run['status_only'] field to relax completion!
     declared_integs = (
         {dn.id for dn in dag_nodes_def if dn.kind == 'Integration' and dn.id != G1}
         if dag_nodes_def is not None else set()
@@ -728,20 +762,14 @@ def evaluate_dag_completion(
         if not isinstance(info, dict) or info.get('kind') != 'Integration' or info.get('status') != 'Valid':
             unverified_integrations.append(iid)
             continue
-        if not eff_status_only:
-            ires = integ_results.get(iid) if isinstance(integ_results, dict) else None
-            gate_ok = (
-                isinstance(ires, dict)
-                and isinstance(ires.get('gate'), dict)
-                and ires['gate'].get('result') == 'Pass'
-            )
-            meas_ok = (not isinstance(ires, dict)) or ('measurement' not in ires) or isinstance(ires.get('measurement'), dict)
-            if not (gate_ok and meas_ok):
+        if not status_only:
+            ires = integ_results.get(iid) if integ_results is not None else None
+            if not _valid_integration_result(ires):
                 unverified_integrations.append(iid)
     passed = (
         bool(nodes)
         and not malformed_nodes
-        and len(dag_run.get('failed_works') or {}) == 0
+        and failed_works_ok
         and budget_ok
         and not compute_budget_stopped
         and not unverified_works

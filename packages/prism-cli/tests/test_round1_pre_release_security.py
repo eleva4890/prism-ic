@@ -666,7 +666,12 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                     'I_top': {'status': 'Valid', 'kind': 'Integration'},
                 },
             },
-            'integration_results': {'I_top': {'gate': {'result': 'Pass'}}},
+            'integration_results': {
+                'I_top': {
+                    'gate': {'result': 'Pass'},
+                    'measurement': {'schema': 'prism.integration-measurement/v1', 'node': 'I_top', 'checks': {'drc': 'Pass'}},
+                },
+            },
             'compute_budget_status': {'status': 'OK', 'hard_stop': False},
         }
         self.assertIs(chip_dag.evaluate_dag_completion(base_run)['passed'], True)
@@ -2097,7 +2102,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                 receipt_archived_artifacts={}, plan=plan, toolchain_env=tc_env,
             ))
 
-            # 2. F3-02: Direct compile_evidence_graph MUST reject missing/bool/float epoch and truncated 41-char SHA
+            # 2. F3-02: Direct compile_evidence_graph MUST reject missing/bool/float epoch, truncated SHA, and whitespace-padded SHA
             h = 'a' * 40
             for label, bad_tr in (
                 ('missing_epoch', {'trial_id': 'prior', 'work': 'W_digital', 'result': 'Pass', 'candidate_commit': h}),
@@ -2105,6 +2110,9 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                 ('float_epoch', {'trial_id': 'prior', 'work': 'W_digital', 'result': 'Pass', 'epoch': 1.25, 'candidate_commit': h}),
                 ('sha_41chars', {'trial_id': 'prior', 'work': 'W_digital', 'result': 'Pass', 'epoch': 1, 'candidate_commit': h + 'b'}),
                 ('non_hex_sha', {'trial_id': 'prior', 'work': 'W_digital', 'result': 'Pass', 'epoch': 1, 'candidate_commit': 'g' * 40}),
+                ('trailing_space', {'trial_id': 'prior', 'work': 'W_digital', 'result': 'Pass', 'epoch': 1, 'candidate_commit': h + ' '}),
+                ('leading_tab', {'trial_id': 'prior', 'work': 'W_digital', 'result': 'Pass', 'epoch': 1, 'candidate_commit': '\t' + h}),
+                ('trailing_newline', {'trial_id': 'prior', 'work': 'W_digital', 'result': 'Pass', 'epoch': 1, 'candidate_commit': h + '\n'}),
             ):
                 with self.subTest(f3_02=label):
                     g = evidence_graph.compile_evidence_graph(
@@ -2147,7 +2155,28 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
             self.assertIs(c_eir['passed'], False)
             self.assertIn('I_top', c_eir['unverified_integrations'])
             self.assertIs(oracle_receipts.evaluate_pr_ci_work_verdict(rep_empty_ir)[0], False)
-            # In explicit status_only=True mode, Valid I_top without execution result is allowed to inspect
+            # 3d. Self-reported dag_run['status_only'] ("false", 1, [False], True) MUST NEVER relax completion!
+            for bad_flag in ('false', 1, [False], True):
+                with self.subTest(f3_03_flag=bad_flag):
+                    rep_flag = deepcopy(rep_empty_ir)
+                    rep_flag['status_only'] = bad_flag
+                    self.assertIs(chip_dag.evaluate_dag_completion(rep_flag, dag_nodes_def=nodes)['passed'], False)
+                    self.assertIs(oracle_receipts.evaluate_pr_ci_work_verdict(rep_flag, dag_nodes_def=nodes)[0], False)
+            # Non-bool status_only kwarg rejected with ValueError
+            with self.assertRaisesRegex(ValueError, 'status_only must be a strict boolean'):
+                chip_dag.evaluate_dag_completion(rep_empty_ir, dag_nodes_def=nodes, status_only='false')  # type: ignore[arg-type]
+
+            # 3e. Missing measurement or non-dict gate ("Fail") fails cleanly without AttributeError
+            rep_no_meas = deepcopy(rep)
+            rep_no_meas['integration_results'] = {'I_top': {'gate': {'result': 'Pass'}}}
+            self.assertIs(chip_dag.evaluate_dag_completion(rep_no_meas, dag_nodes_def=nodes)['passed'], False)
+            self.assertIs(oracle_receipts.evaluate_pr_ci_work_verdict(rep_no_meas, dag_nodes_def=nodes)[0], False)
+            rep_str_gate = deepcopy(rep)
+            rep_str_gate['integration_results'] = {'I_top': {'gate': 'Fail'}}
+            self.assertIs(chip_dag.evaluate_dag_completion(rep_str_gate, dag_nodes_def=nodes)['passed'], False)
+            self.assertIs(oracle_receipts.evaluate_pr_ci_work_verdict(rep_str_gate, dag_nodes_def=nodes)[0], False)
+
+            # In explicit strict status_only=True mode, Valid I_top without execution result is allowed to inspect
             self.assertIs(
                 chip_dag.evaluate_dag_completion(rep_empty_ir, dag_nodes_def=nodes, status_only=True)['passed'],
                 True,

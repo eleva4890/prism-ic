@@ -89,13 +89,12 @@ def _add_trials(
         if t_dut:
             hex_digest(t_dut, 'trial.dut_sha256')
         raw_commit = tr.get('candidate_commit')
-        raw_commit_s = raw_commit.strip() if isinstance(raw_commit, str) else ''
         commit_present = raw_commit not in (None, '')
         valid_t_commit = (
-            raw_commit_s
+            raw_commit
             if isinstance(raw_commit, str)
-            and len(raw_commit_s) == 40
-            and all(c in '0123456789abcdef' for c in raw_commit_s)
+            and len(raw_commit) == 40
+            and all(c in '0123456789abcdef' for c in raw_commit)
             else ''
         )
         t_commit = opt_str(raw_commit, 40)
