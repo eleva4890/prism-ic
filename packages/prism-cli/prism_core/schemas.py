@@ -37,6 +37,7 @@ SCHEMA_NAMES = (
     'planner_blueprint',
     'challenger_review',
     'critic_review',
+    'oracle_audit_review',
     'pre_hg1_repo_patch',
     'work_design_patch',
     'work_audit',
@@ -441,6 +442,35 @@ def export_json_schema(
             title='PRISM Stage-2 Cross-Vendor CriticReview',
         )
 
+    elif schema_name == 'oracle_audit_review':
+        audit_finding = _obj({
+            'id': _str(1, 48),
+            'severity': {'type': 'string', 'enum': ['P0', 'P1', 'P2']},
+            'target_file': _str(1, 220, pattern=r'^verify/[A-Za-z0-9_./-]+$'),
+            'loophole': _str(1, 240),
+            'required_bad_fixture': _str(1, 240),
+        })
+        oa_model_field: dict[str, Any] = _str(1, 120)
+        if isinstance(models, dict):
+            rev_alias = str(models.get('prism-reviewer') or '').strip()
+            rev_v = _resolve_vendor(rev_alias)
+            arch_v = _resolve_vendor(str(models.get('prism-architect') or ''))
+            bld_v = _resolve_vendor(str(models.get('prism-builder') or ''))
+            if rev_alias and rev_v and rev_v not in (arch_v, bld_v):
+                oa_model_field = _pinned_model_schema(rev_alias, 'reviewer')
+        root = _obj(
+            {
+                'model': oa_model_field,
+                'snapshot_sha256': HASH,
+                'verify_tree_sha256': HASH,
+                'verdict': {'type': 'string', 'enum': ['PASS', 'FINDINGS']},
+                'findings': _arr(audit_finding, 0, 24),
+                'adversarial_checks_summary': _str(1, 300),
+                'rationale': _str(1, 300),
+            },
+            title='PRISM Stage-2 Cross-Vendor OracleAuditReview (A-2)',
+        )
+
     elif schema_name == 'pre_hg1_repo_patch':
         root = _obj(
             {
@@ -809,6 +839,38 @@ def validate_structured_output(
                         'code': 'same_vendor_critic',
                         'message': (
                             f'critic_review.model ({raw_m!r}, vendor={c_v}) must belong to an independent vendor '
+                            f'distinct from architect ({a_v}) and builder ({b_v})'
+                        ),
+                    })
+
+        elif schema_name == 'oracle_audit_review':
+            findings = payload.get('findings') or []
+            has_blocking = any(
+                isinstance(f, dict) and f.get('severity') in ('P0', 'P1') for f in findings
+            )
+            if payload.get('verdict') == 'PASS' and has_blocking:
+                errors.append({
+                    'path': '$.verdict',
+                    'code': 'contradictory_pass_with_findings',
+                    'message': 'oracle_audit_review.verdict cannot be PASS while P0/P1 findings remain open',
+                })
+            if models is not None:
+                raw_m = str(payload.get('model') or '').strip()
+                c_v = _resolve_vendor(raw_m)
+                a_v = _resolve_vendor(str(models.get('prism-architect') or ''))
+                b_v = _resolve_vendor(str(models.get('prism-builder') or ''))
+                if not c_v:
+                    errors.append({
+                        'path': '$.model',
+                        'code': 'unrecognized_oracle_auditor_model',
+                        'message': f'oracle_audit_review.model {raw_m!r} could not be mapped to a known vendor',
+                    })
+                elif c_v in (a_v, b_v):
+                    errors.append({
+                        'path': '$.model',
+                        'code': 'same_vendor_oracle_auditor',
+                        'message': (
+                            f'oracle_audit_review.model ({raw_m!r}, vendor={c_v}) must belong to an independent vendor '
                             f'distinct from architect ({a_v}) and builder ({b_v})'
                         ),
                     })

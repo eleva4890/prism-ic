@@ -5,7 +5,7 @@ and delegates final effect evaluation to the Lean-verified `prism_core.decision.
 """
 import re
 
-from . import assurance, compute_budget, decision
+from . import assurance, assumptions as assumptions_mod, compute_budget, decision
 from .analysis import text, vendor
 from .canonical import digest, fields, hex_digest
 from .chip_dag import evaluate_dag_check_nodes
@@ -581,6 +581,7 @@ def build_chip_layer0_signoff(
     archive_verification_error=None,
     contract=None,
     dag_nodes_def=None,
+    assumptions=None,
     spent_usd_cents=None,
     spent_cpu_minutes=None,
     spent_tokens=None,
@@ -915,6 +916,24 @@ def build_chip_layer0_signoff(
 
     if archive_verification_error:
         hard_blockers.append(str(archive_verification_error))
+
+    assumptions_eval = None
+    if isinstance(assumptions, dict):
+        assumptions_eval = assumptions_mod.evaluate_assumptions_against_measurements(
+            assumptions,
+            work_results=work_results,
+            integration_results=integ_results,
+        )
+        stale_set = set(assumptions_eval['stale_works'])
+        if stale_set:
+            viol_by_work = {v['work']: v['id'] for v in assumptions_eval['violations']}
+            for node_row in layer0_nodes:
+                nid = node_row.get('id')
+                if nid in stale_set:
+                    node_row['can_tapeout'] = False
+                    node_row['pre_sim'] = f'STALE (assumption {viol_by_work[nid]} violated)'
+            for viol in assumptions_eval['violations']:
+                hard_blockers.append(f'assumption_violated_stale_work:{viol["work"]}:{viol["id"]} ({viol["detail"]})')
 
     design_kind_cfg = str((contract or {}).get('design_kind') or plan.get('design_kind') or '').strip().lower()
     require_gds = design_kind_cfg != 'schematic_only'

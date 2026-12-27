@@ -19,6 +19,7 @@ from subprocess import TimeoutExpired
 from typing import Any
 import yaml
 
+from prism_core.assumptions import ASSUMPTIONS_PATH, validate_assumptions
 from prism_core.canonical import canonical, commit_sha
 from prism_core.connectivity import CONNECTIVITY_PATH, validate_connectivity
 from prism_core.dag import compile_dag
@@ -522,6 +523,32 @@ def run_ralplan_evidence_pass(
     nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
     budget = parse_quantities(files[BUDGET_PATH])
     plan = parse_json(files[PLAN_PATH])
+    assumptions_summary: dict[str, Any] | None = None
+    if ASSUMPTIONS_PATH in files:
+        try:
+            raw_assump = yaml.safe_load(files[ASSUMPTIONS_PATH].decode('utf-8'))
+            assumptions_summary = validate_assumptions(
+                raw_assump,
+                valid_works={n.id for n in nodes if n.kind == 'Work'},
+                valid_nodes={n.id for n in nodes},
+                epoch=plan.get('epoch'),
+            )
+        except (ValueError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            return ctx.halt(
+                'Assumptions Validation',
+                f'{ASSUMPTIONS_PATH} validation failed: {str(exc)[:120]}',
+                [{
+                    'code': 'ASSUMPTIONS_INVALID',
+                    'target': ASSUMPTIONS_PATH,
+                    'node': 'skeleton',
+                    'actual': str(exc)[:160],
+                    'threshold': '正規 prism.assumptions/v1 仮置き台帳',
+                    'next_action': f'{ASSUMPTIONS_PATH} の構文・整数値・参照ノードを修正してください',
+                    'owner': 'human',
+                }],
+                'assumptions_invalid',
+                str(exc)[:180],
+            )
     connectivity_report: dict[str, Any] | None = None
     if CONNECTIVITY_PATH in files:
         try:
@@ -635,6 +662,10 @@ def run_ralplan_evidence_pass(
             skel_ev['unimplemented_work_details'] = unimplemented
         if controls.get('negative_only_works'):
             skel_ev['negative_only_works'] = dict(controls['negative_only_works'])
+            skel_ev['layout_unverified_notices'] = {
+                wid: '実レイアウトでこのチェックを通した実績はまだありません（negative_only）'
+                for wid in sorted(controls['negative_only_works'])
+            }
     if check_mode != 'full':
         skel_ev['check_mode'] = check_mode
         skel_ev['consensus_eligible'] = False
@@ -682,6 +713,7 @@ def run_ralplan_evidence_pass(
         **({'oracle_controls': controls} if controls['present'] else {}),
         **({'integration_controls': integ_ctrl} if integ_ctrl['configured'] else {}),
         **({'connectivity_report': connectivity_report} if connectivity_report is not None else {}),
+        **({'assumptions_summary': assumptions_summary} if assumptions_summary is not None else {}),
         **({'l1_controls': l1_ctrl} if l1_ctrl['present'] else {}),
         **({'toolchain_provenance': toolchain_provenance} if toolchain_provenance is not None else {}),
     }

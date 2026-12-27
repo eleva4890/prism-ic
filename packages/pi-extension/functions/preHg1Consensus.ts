@@ -147,6 +147,7 @@ async function runPlanner(run: PreHg1Run, round: Round): Promise<{ blueprint: Fi
       compiled_graph: run.compiledGraph,
       evidence: run.evidence,
       prior_feedback: round.feedback,
+      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
       ...(run.lastHandoff ? { prior_handoff: run.lastHandoff } : {}),
       ...(run.lastConditionDiff ? { condition_diff: run.lastConditionDiff } : {}),
     },
@@ -215,6 +216,7 @@ async function runChallenger(run: PreHg1Run, round: Round, blueprint: Fields): P
       'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
     data: {
       iteration,
+      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
       assigned_model: expectedModel,
       snapshot_sha256: run.snapshotSha,
       interview_check: run.interview,
@@ -222,6 +224,7 @@ async function runChallenger(run: PreHg1Run, round: Round, blueprint: Fields): P
       compiled_graph: run.compiledGraph,
       blueprint,
       evidence: run.evidence,
+      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
       ...(run.lastConditionDiff ? { condition_diff: run.lastConditionDiff } : {}),
     },
     normalizeBeforeValidate: alias ? payload => ({ ...payload, model: alias }) : undefined,
@@ -328,6 +331,7 @@ async function runCritic(run: PreHg1Run, round: Round, blueprint: Fields, challe
       'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
     data: {
       iteration,
+      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
       assigned_model: expectedModel,
       snapshot_sha256: run.snapshotSha,
       interview_check: run.interview,
@@ -528,4 +532,45 @@ export async function runConsensusLoop(run: PreHg1Run): Promise<WorkflowResult> 
     if (typeof outcome === 'object') return outcome;
   }
   return run.finish('CRITIC_REJECTED', null, { used: run.maxIterations, interview: false });
+}
+
+/** A-2 (K-23): Read-only cross-vendor Oracle Auditor bound to committed `verify/` tree SHA-256. */
+export async function runOracleAudit(
+  run: PreHg1Run,
+  iteration: number,
+  verifyTreeSha256: string,
+  verifySources: Record<string, JsonValue>,
+): Promise<Fields> {
+  const schema = await fetchPrismSchema(run.ctx, 'oracle_audit_review');
+  const expectedModel = run.reviewer.alias || run.reviewer.name;
+  const reply = await runStructuredSubagent(run.ctx, {
+    role: 'prism-reviewer',
+    mode: 'pre_hg1_oracle_audit',
+    label: `Pre-HG1 Oracle Auditor · iter-${iteration}`,
+    schemaName: 'oracle_audit_review',
+    outputSchema: schema,
+    timeoutMs: run.stepTimeoutMs,
+    wrapUpMs: run.stepWrapUpMs,
+    task:
+      'Perform a read-only adversarial audit of the committed verify/ scripts and fixtures for loopholes. ' +
+      `Set "model" strictly to ${JSON.stringify(expectedModel)}, echo snapshot_sha256 and verify_tree_sha256 verbatim. ` +
+      'Every P0/P1 finding MUST name a concrete required_bad_fixture that exposes the loophole.',
+    data: {
+      iteration,
+      assigned_model: expectedModel,
+      snapshot_sha256: run.snapshotSha,
+      verify_tree_sha256: verifyTreeSha256,
+      verify_sources: verifySources,
+      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
+    },
+    normalizeBeforeValidate: run.reviewer.alias ? payload => ({ ...payload, model: run.reviewer.alias }) : undefined,
+    validateSemantic: async payload => {
+      if (payload.verify_tree_sha256 !== verifyTreeSha256) {
+        return { valid: false, errors: ['$.verify_tree_sha256 [verify_tree_mismatch]: must match oracle_tree_sha256'] };
+      }
+      return validateReview(run, 'oracle_audit_review')(payload);
+    },
+  });
+  await run.save('PreHg1OracleAudit.json', reply.payload);
+  return reply.payload;
 }

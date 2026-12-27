@@ -124,7 +124,7 @@ class ArchitectureTests(unittest.TestCase):
 
     def test_generic_core_and_oracle_runner_are_chip_and_pdk_agnostic(self):
         generic_core = {
-            '__init__', '_hg1_table', 'analysis', 'assurance', 'atomic', 'bayesian_loop',
+            '__init__', '_hg1_table', 'analysis', 'assumptions', 'assurance', 'atomic', 'bayesian_loop',
             'budget', 'canonical', 'chip_dag', 'compute_budget', 'connectivity', 'dag', 'decision', 'evidence_graph',
             'evidence_graph_hg1', 'evidence_graph_hg2', 'evidence_projection', 'evidence_types',
             'floorplan', 'gates',

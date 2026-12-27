@@ -303,20 +303,24 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
 
 
 def _validate_iteration(it: dict[str, Any], idx: int, policy: dict[str, Any]) -> dict[str, Any]:
-    fields(
-        it,
-        {
-            'iteration', 'snapshot_sha256', 'planner_blueprint', 'feasibility_evidence',
-            'walking_skeleton_evidence', 'challenger_review', 'critic_review',
-        },
-        f'iterations[{idx}]',
-    )
+    allowed_it = {
+        'iteration', 'snapshot_sha256', 'planner_blueprint', 'feasibility_evidence',
+        'walking_skeleton_evidence', 'challenger_review', 'critic_review',
+    }
+    if isinstance(it, dict) and 'oracle_audit_review' in it:
+        allowed_it.add('oracle_audit_review')
+    fields(it, allowed_it, f'iterations[{idx}]')
     if it['iteration'] != idx:
         raise ValueError(f'iterations[{idx}].iteration must equal {idx}')
     snap = hex_digest(it['snapshot_sha256'], f'iterations[{idx}].snapshot_sha256')
     _validate_planner_blueprint(it['planner_blueprint'], idx)
     fe_eval = validate_iteration_evidence(it, idx, snap, policy)
     _validate_reviews(it, idx, snap)
+    if 'oracle_audit_review' in it:
+        oa = it['oracle_audit_review']
+        if not isinstance(oa, dict):
+            raise ValueError(f'iterations[{idx}].oracle_audit_review must be an object')
+        hex_digest(oa.get('verify_tree_sha256'), f'iterations[{idx}].oracle_audit_review.verify_tree_sha256')
     return fe_eval
 
 
@@ -358,6 +362,31 @@ def _classify_drift(
                 'category': 'Governance / Testbench Drift',
                 'summary': 'Ralplan 完了後に governance/* または verify/* が変更されており証跡と一致しません。',
                 'resolution': '現在のコミットスナップショットに対して Feasibility・Walking Skeleton・独立監査を再実行してください。',
+            })
+
+    # A-2 (K-23): Bind oracle_audit_review.verify_tree_sha256 to walking_skeleton_evidence.oracle_tree_sha256.
+    last_it = ralplan['iterations'][-1]
+    oa = last_it.get('oracle_audit_review')
+    if isinstance(oa, dict):
+        ws_oracle_sha = str((last_it.get('walking_skeleton_evidence') or {}).get('oracle_tree_sha256') or '')
+        oa_sha = str(oa.get('verify_tree_sha256') or '')
+        if ws_oracle_sha and oa_sha != ws_oracle_sha:
+            hard_blockers.append({
+                'code': 'BLK-ORACLE-AUDIT-DRIFT',
+                'scope': 'verify/',
+                'category': 'Stale Oracle Audit (A-2)',
+                'summary': 'Oracle 監査後の verify/ ツリー変更を検出しました（verify_tree_sha256 不一致）。',
+                'resolution': '変更後の verify/ に対して Oracle 監査を再実行してください（免除不可）。',
+            })
+        if oa.get('verdict') != 'PASS' or any(
+            isinstance(f, dict) and f.get('severity') in ('P0', 'P1') for f in (oa.get('findings') or [])
+        ):
+            hard_blockers.append({
+                'code': 'BLK-ORACLE-AUDIT-FINDINGS',
+                'scope': 'verify/',
+                'category': 'Unresolved Oracle Audit Findings (A-2)',
+                'summary': 'Oracle 監査で P0/P1 の抜け穴指摘が未解消のまま残っています。',
+                'resolution': '指摘に対応する bad fixture を追加して Fail 確認後、Oracle 再監査で PASS を取得してください。',
             })
 
 

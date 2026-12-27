@@ -7,6 +7,7 @@ const modes = {
   pre_hg1_repair: ['prism-architect', 'Fix exactly one Pre-HG1 finding strictly inside governance/ or verify/, returning a canonical patch and handoff without silently relaxing limits or corners.'],
   pre_hg1_challenge: ['prism-architect', 'Steelman the blueprint, test assumptions against deterministic evidence, and flag any gaps or optimistic estimates.'],
   pre_hg1_critic: ['prism-reviewer', 'Independently audit the Pre-HG1 blueprint and evidence for P0 loopholes, reward-hacking gaps, and macro guards.'],
+  pre_hg1_oracle_audit: ['prism-reviewer', 'Read-only independent audit of verify/ scripts and fixtures for loopholes or reward-hacking; findings close only when a bad fixture fails.'],
   work_refine: ['prism-builder', 'Propose a canonical work_design_patch strictly inside the HG1-frozen write_scope to satisfy all required checks and budget allocations. Never modify governance/ or verify/.'],
   work_audit: ['prism-reviewer', 'Independently audit the passing chip Work candidate against frozen contract, corners, budget, and verification integrity. Never approve tapeout or redesign.'],
   edv_distill: ['prism-architect', 'Use only provided evidence to propose scoped deltas. Do not verify them.'],
