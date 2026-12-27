@@ -398,7 +398,7 @@
     ["_StoreAction", null, null, null, "hg2_manifest", null, null, ["--hg2-manifest"], true, "Path"],
     ["_StoreAction", null, null, null, "hg1_commit", null, null, ["--hg1-commit"], false, null],
     ["_StoreAction", null, null, null, "artifacts_dir", null, null, ["--artifacts-dir"], false, "Path"],
-    ["_StoreTrueAction", null, true, false, "verify_fresh", null, 0, ["--verify-fresh"], false, null],
+    ["_StoreTrueAction", null, true, true, "verify_fresh", null, 0, ["--verify-fresh"], false, null],
     ["_StoreAction", null, null, null, "dag_report", null, null, ["--dag-report"], false, "Path"],
     ["_StoreAction", null, null, null, "hg1_manifest", null, null, ["--hg1-manifest"], false, "Path"],
     ["_StoreAction", null, null, null, "budget_ledger", null, null, ["--budget-ledger"], false, "Path"],
