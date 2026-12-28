@@ -226,6 +226,7 @@ export class PreHg1Run {
   priorGuards: Fields | null = null;
   planEpoch = 1;
   lastConditionDiff: Fields | null = null;
+  baselineSummaries: Fields[] = [];
   repairedInRun = false;
   partialBlueprint: Fields = {};
   completedSections: string[] = [];

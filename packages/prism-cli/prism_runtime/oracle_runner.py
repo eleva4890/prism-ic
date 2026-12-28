@@ -34,14 +34,12 @@ from .oracle_receipts import (
 )
 from .oracle_sandbox import (
     FIXTURES_PREFIX as FIXTURES_PREFIX, GOVERNANCE_PREFIX as GOVERNANCE_PREFIX, BudgetAccountant,
-    _exec_oracle as _exec_oracle,
-    _execute_integration_in_isolated_scratch as _execute_integration_in_isolated_scratch,
+    _exec_oracle as _exec_oracle, _execute_integration_in_isolated_scratch as _execute_integration_in_isolated_scratch,
     _execute_work_in_isolated_scratch as _execute_work_in_isolated_scratch,
     _load_budget_accounting as _load_budget_accounting, _merge_budget_statuses as _merge_budget_statuses,
     _oracle_runtime_files as _oracle_runtime_files, _resolve_budget_paths as _resolve_budget_paths,
     _write_budget_accounting as _write_budget_accounting, _write_tree as _write_tree,
-    materialize_optional_patch,
-    run_l1_oracle as run_l1_oracle, run_work_sandbox_once, verify_write_scope as verify_write_scope,
+    materialize_optional_patch, run_l1_oracle as run_l1_oracle, run_work_sandbox_once, verify_write_scope as verify_write_scope,
 )
 from .oracle_tree import ORACLE_PREFIX as ORACLE_PREFIX, oracle_tree_digest as oracle_tree_digest
 from .progress import ProgressEmitter
@@ -101,7 +99,7 @@ def run_work_oracle(
     root: Path | str, frozen_revision: str, candidate_revision: str, work_id: str, *,
     repo_id: int | None = None, freeze_attestation: Path | str | None = None, allow_unfrozen_dry_run: bool = False,
     expected_oracle_sha256: str | None = None, trial_ledger: Path | str | None = None,
-    budget_ledger: Path | str | None = None, spent_usd_cents: int = 0, spent_tokens: int | None = None,
+    budget_ledger: Path | str | None = None, spent_usd_cents: int | None = None, spent_tokens: int | None = None,
     usage_verified: bool = True, artifacts_out: Path | str | None = None, timeout: int | None = None,
     patch: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -324,7 +322,7 @@ def run_chip_dag(
     repo_id: int | None = None, allow_unfrozen_dry_run: bool = False, status_only: bool = False,
     receipts_in: Path | str | None = None, receipts_out: Path | str | None = None,
     trial_ledger: Path | str | None = None, budget_ledger: Path | str | None = None,
-    spent_usd_cents: int = 0, spent_tokens: int | None = None, usage_verified: bool = True,
+    spent_usd_cents: int | None = None, spent_tokens: int | None = None, usage_verified: bool = True,
     artifacts_out: Path | str | None = None, meso_propose: bool = True, max_workers: int = 4,
     timeout: int | None = None, scheduler: str = 'frontier', duration_hints_ms: dict[str, int] | None = None,
     progress_out: Path | str | None = None, progress_emitter: ProgressEmitter | None = None,
@@ -428,7 +426,7 @@ def run_chip_dag(
         )
 
         if not status_only:
-            session.begin()
+            session.begin(accountant)
             if scheduler == 'frontier':
                 evi = load_evi_priorities(trial_ledger, root_path, epoch=plan['epoch'], work_ids=work_ids)
                 _run_frontier_scheduler(ctx, max_workers=max_workers, evi_by_work=evi)
@@ -476,7 +474,8 @@ def run_chip_dag(
         )
         final_budget_status = accountant.finalize_dag(has_stopped_works=bool(ctx.budget_stopped_works))
         if emitter is not None:
-            emitter.finish_dag(final_dag=final_dag, meso_count=len(meso_proposals))
+            emitter.finish_dag(final_dag=final_dag, meso_count=len(meso_proposals),
+                               compute_status=final_budget_status, stopped_works=ctx.budget_stopped_works)
 
         out_report: dict[str, Any] = {
             'frozen_commit': frozen_commit, 'candidate_commit': candidate_commit,

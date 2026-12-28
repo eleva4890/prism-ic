@@ -234,7 +234,7 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
         '<div class="kpi-grid">'
         f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
         f'<div class="kpi {scope_tone}"><small>Verification Scope</small><b>{_esc(scope_val)}</b><span>Hard Blocker: {len(ssot["hard_blockers"])} / Pending: {pnd_cnt}</span></div>'
-        f'<div class="kpi ok"><small>Remaining Compute Budget</small><b>{bud["remaining_cpu_h"]:.1f} CPU-h</b><span>残 {bud["remaining_pct"]}% · 非課金リソース管理</span></div>'
+        f'<div class="kpi ok"><small>Remaining Compute Budget</small><b>{bud["remaining_cpu_h"]:.1f} CPU-h</b><span>CPU 残 {bud["remaining_pct"]}% · {"利用額未確認" if bud["remaining_usd_cents"] is None else "資源管理"}</span></div>'
         f'<div class="kpi {att_tone}"><small>Attempt Budget</small><b>{_esc(att_val)}</b><span>{_esc(att_sub)}</span></div>'
         '</div>'
         f'<div class="hero-actions"><span class="act-lbl">Available Decisions:</span>{"".join(chips)}</div>'

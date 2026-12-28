@@ -119,6 +119,7 @@ function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS, mod
       const payloadText = payloadFile ? readFileSync(payloadFile, 'utf8') : undefined;
       log.shell.push({ cmd, env, ...(payloadText !== undefined ? { payloadText } : {}) });
       if (cmd.includes('git rev-parse HEAD')) return ok(`${log.head}\n`);
+      if (cmd.includes('git rev-parse --verify')) return ok(log.head);
       if (cmd.includes('git status')) return ok('');
       if (cmd.includes('git show')) return files[opts.env.PRISM_HEAD_FILE] ? ok(files[opts.env.PRISM_HEAD_FILE]) : ok('', 128);
       if (cmd.includes('git commit')) {
@@ -144,7 +145,7 @@ function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS, mod
       if (cmd.includes('ralplan-check')) return ok({ freeze_allowed: true, hard_blockers: [] });
       const doc = next(evidence, used.evidence ?? 0);
       used.evidence = (used.evidence ?? 0) + 1;
-      return ok({ schema: 'prism.ralplan-evidence/v1', status: 'EVIDENCE_READY', snapshot_sha256: SNAP, min_reserve_permille: 180, ...doc },
+      return ok({ schema: 'prism.ralplan-evidence/v1', commit_sha: log.head, status: 'EVIDENCE_READY', snapshot_sha256: SNAP, min_reserve_permille: 180, ...doc },
         (doc.status ?? 'EVIDENCE_READY') === 'EVIDENCE_READY' ? 0 : 1);
     },
     async agent(prompt, options) {
@@ -299,6 +300,11 @@ test('same issue has one reconsideration, survives explicit handoff, and never g
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).schema, 'prism.review-handoff/v1');
   assert.equal(unrelated.log.agent[0].data.prior_objections, null);
   await assert.rejects(host({ epoch: 2 }).run({ prior_review_path: path }), /project\/Epoch mismatch/);
+  for (const bad of [{ commit: [saved.commit] }, { snapshot_sha256: [saved.snapshot_sha256] },
+    { issues: [{ ...saved.issues[0], severity: ['P0'] }] }]) {
+    writeFileSync(path, JSON.stringify({ ...saved, ...bad }));
+    await assert.rejects(host().run({ prior_review_path: path }), /project\/Epoch mismatch/);
+  }
   writeFileSync(path, JSON.stringify({ ...saved, project: 'unrelated' }));
   await assert.rejects(host().run({ prior_review_path: path }), /project\/Epoch mismatch/);
 });
@@ -601,7 +607,7 @@ test('E-3 (K-28, K-37) + RA1-07/08/RC1-13/14: checkpoint resume requires non-emp
     assert.equal(loadValidCheckpoint(resumeDir, { ...binding, engine_sha: '' }), null, 'empty engine_sha must refuse resume');
 
     saveCheckpoint(resumeDir, binding, {
-      evidence: { schema: 'prism.ralplan-evidence/v1', status: 'EVIDENCE_READY', snapshot_sha256: SNAP, min_reserve_permille: 180 },
+      evidence: { schema: 'prism.ralplan-evidence/v1', commit_sha: HEAD, status: 'EVIDENCE_READY', snapshot_sha256: SNAP, min_reserve_permille: 180 },
     });
     assert.ok(loadValidCheckpoint(resumeDir, binding)?.evidence);
     assert.equal(loadValidCheckpoint(resumeDir, { ...binding, verify_tree_sha: '2'.repeat(40) }), null, 'verify/ drift must invalidate resume');
@@ -1047,17 +1053,22 @@ test('R-03 unknown baseline, failed ancestry and unavailable HEAD never start ne
 
 test('R-10/R-11 audit evidence and cache keys follow governance, model and snapshot', async () => {
   const { reviewContext, oracleAuditKey } = await import('../functions/preHg1Review.ts');
-  const plan = { abort_policy: { max_consecutive_oracle_failures: 3 } };
+  const plan = { abort_policy: { max_oracle_failures: 3, physical_impossibility_pct: 37, stagnation_limit: 7 } };
   const run = { interview: {}, chipContext: { governance: { 'governance/plan.json': plan } }, compiledGraph: {},
     opts: { approvedRelaxations: [] }, lastConditionDiff: null, evidence: {}, snapshotSha: SNAP };
-  for (const role of ['critic','challenger','oracle']) assert.deepEqual(reviewContext(run, role).checks.abort_policy, plan.abort_policy);
+  for (const role of ['critic','challenger','oracle']) {
+    const checks = reviewContext(run, role).checks;
+    assert.deepEqual(checks.abort_policy, plan.abort_policy);
+    assert.match(checks.abort_policy_scope, /enforces stagnation_limit/);
+    assert.match(checks.abort_policy_scope, /physical_impossibility_pct and max_oracle_failures as review criteria/);
+  }
   const key = () => oracleAuditKey(run, 'tree', 'model');
   run.evidence.pre_hg1_budget = { status: 'OK', spent_cpu_ms: 100 };
   const first = key();
   run.evidence.pre_hg1_budget.spent_cpu_ms = 200;
   run.iteration = 2;
   assert.equal(key(), first);
-  plan.abort_policy.max_consecutive_oracle_failures++;
+  plan.abort_policy.max_oracle_failures++;
   assert.notEqual(key(), first);
   const second = key();
   run.snapshotSha = '7'.repeat(64);
@@ -1086,9 +1097,43 @@ test('R-03 explicit and saved bases are both checked; missing saved state on res
   const start = commitSha => Object.assign(new facade.PreHg1Run(ctx, opts), { commitSha });
   await guardOwnerBaseline(start(HEAD));
   opts.baseRevision = 'b'.repeat(40);
-  assert.equal(await guardOwnerBaseline(start('c'.repeat(40))), null);
+  const run = start('c'.repeat(40));
+  assert.equal(await guardOwnerBaseline(run), null);
+  const { reviewContext } = await import('../functions/preHg1Review.ts');
+  for (const role of ['planner', 'critic', 'oracle']) {
+    assert.deepEqual(reviewContext(run, role).owner_baselines.map(x => x.base_revision), [HEAD, opts.baseRevision]);
+  }
   assert.deepEqual(log.shell.filter(x => x.cmd.includes('pre-hg1-diff')).map(x => x.env.PRISM_DIFF_BASE).sort(), [HEAD, opts.baseRevision].sort());
   rmSync(resolveOwnerBaseStateFile(opts.cacheDir));
   writeFileSync(join(opts.cacheDir, 'pre_hg1_cpu_ledger.json'), '{}');
   await assert.rejects(guardOwnerBaseline(start('d'.repeat(40))), /baseline/);
+});
+
+test('the commit measured by the Oracle must match the owner comparison', async () => {
+  const h = host({ evidence: [{ commit_sha: '9'.repeat(40) }] });
+  await assert.rejects(h.run({}), /Evidence HEAD/);
+  assert.equal(h.modes().includes('pre_hg1_plan'), false);
+});
+
+test('failed or misdirected quarantine never resets HEAD', async () => {
+  const { quarantineAndResetCommit } = await import('../functions/preHg1Cli.ts');
+  for (const fault of ['update-ref', '--verify', 'rev-parse HEAD', 'status --porcelain']) {
+    const commands = [];
+    const ctx = { shell: async cmd => {
+      commands.push(cmd);
+      return { exitCode: cmd.includes(fault) && fault === 'update-ref' ? 1 : 0,
+        stdout: cmd.includes(fault) ? '0'.repeat(40) : HEAD };
+    } };
+    await assert.rejects(quarantineAndResetCommit(ctx, '1'.repeat(40), HEAD), /not reset/);
+    assert.equal(commands.some(x => x.includes('git reset')), false);
+  }
+});
+
+test('late local edits stop a repair before any file write', async () => {
+  const { applyScopedPreHg1Patch } = await import('../functions/preHg1Cli.ts');
+  const ctx = { shell: async cmd => {
+    assert.match(cmd, /^git status --porcelain/);
+    return { exitCode: 0, stdout: ' M verify/human.txt' };
+  } };
+  await assert.rejects(applyScopedPreHg1Patch(ctx, [{ path: 'verify/late.txt', content: 'new' }], 'fix'), /Local edits/);
 });

@@ -329,7 +329,7 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
     for f_list, f_lbl in ((cr['p0_loopholes'], 'p0_loophole'), (cr['p1_findings'], 'p1_finding')):
         for f_item in f_list:
             fields(f_item, {'id', 'scope', 'summary'}, f_lbl)
-            _clean_line(f_item['id'], f'{f_lbl}.id', 48)
+            review_token(f_item['id'])
             _clean_line(f_item['scope'], f'{f_lbl}.scope', 64)
             _clean_line(f_item['summary'], f'{f_lbl}.summary', 240)
     if cr['verdict'] == 'APPROVE' and cr['p0_loopholes']:
@@ -339,18 +339,25 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
     _clean_line(cr['rationale'], 'critic.rationale', 300)
 
 
+def review_token(value: Any, limit: int = 48) -> str:
+    """IDs and paths are exact references, never display strings."""
+    if not isinstance(value, str) or not value or value != value.strip() or len(value) > limit:
+        raise ValueError('invalid review ID or evidence reference')
+    return value
+
+
 def validate_prior_issue_reviews(critic: dict[str, Any], prior_ids: list[str], current: dict[str, Any]) -> None:
     """Check identity and current references. The reviewer adjudicates what the evidence means."""
     replies = critic.get('prior_issue_reviews', [])
     if not isinstance(replies, list) or len(replies) != len(prior_ids):
         raise ValueError('prior_issue_reviews must answer every prior P0 once')
-    remaining = set(prior_ids)
-    now = {issue['id'] for issue in critic['p0_loopholes']}
+    remaining = {review_token(i) for i in prior_ids}
+    now = {review_token(issue['id']) for issue in critic['p0_loopholes']}
     if len(now) != len(critic['p0_loopholes']):
         raise ValueError('duplicate critic P0 ID')
     for row in replies:
         fields(row, {'issue_id', 'disposition', 'reason', 'evidence_ref'}, 'prior_issue_reviews')
-        issue = _clean_line(row['issue_id'], 'prior P0 ID', 48)
+        issue = review_token(row['issue_id'])
         if issue not in remaining:
             raise ValueError('duplicate or unknown prior P0 ID')
         remaining.remove(issue)
@@ -360,7 +367,7 @@ def validate_prior_issue_reviews(critic: dict[str, Any], prior_ids: list[str], c
             raise ValueError('invalid prior P0 disposition')
         if (disposition == 'resolved' and issue in now) or (disposition != 'resolved' and critic['verdict'] == 'APPROVE'):
             raise ValueError('contradictory prior P0 disposition')
-        ref = _clean_line(row['evidence_ref'], 'prior P0 evidence_ref', 256)
+        ref = review_token(row['evidence_ref'], 256)
         # JSON Pointer preserves literal names such as "drc.width". No URL or file lookup.
         parts = ([token.replace('~1', '/').replace('~0', '~') for token in ref[1:].split('/')]
                  if ref.startswith('/') else ref.split('.'))
@@ -371,11 +378,11 @@ def validate_prior_issue_reviews(critic: dict[str, Any], prior_ids: list[str], c
         for part in parts:
             if isinstance(node, dict) and part in node:
                 node = node[part]
-            elif isinstance(node, list) and part.isascii() and part.isdigit() and int(part) < len(node):
+            elif isinstance(node, list) and part.isascii() and part.isdigit() and str(int(part)) == part and int(part) < len(node):
                 node = node[int(part)]
             else:
                 raise ValueError('unknown current evidence_ref for prior P0')
-        if node is None or node == '':
+        if node is None or (isinstance(node, str) and not node.strip()):
             raise ValueError('missing current evidence for prior P0')
 
 
@@ -748,7 +755,7 @@ def validate_ralplan_record(
     pending = ralplan.get('prior_issue_ids', [])
     if not isinstance(pending, list) or len(pending) > 24:
         raise ValueError('invalid handoff P0 IDs')
-    pending = [_clean_line(x, 'handoff P0 ID', 48) for x in pending]
+    pending = [review_token(x) for x in pending]
     if len(set(pending)) != len(pending):
         raise ValueError('duplicate handoff P0 ID')
     held = False

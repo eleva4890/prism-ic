@@ -322,7 +322,7 @@ def record_work_trial_and_regret(
     *, trial_ledger: Path | str, root_path: Path, plan: dict[str, Any], budget: dict[str, Any],
     compiled_graph: dict[str, Any], work_id: str, frozen_commit: str, candidate_commit: str,
     dut_sha256: str, oracle_tree_sha256: str, changed_files: list[str],
-    gate: dict[str, Any], measurement: dict[str, Any], eff_usd: int,
+    gate: dict[str, Any], measurement: dict[str, Any], eff_usd: int | None,
 ) -> dict[str, Any]:
     """Append a Work trial record to the external hash-chained ledger and compute Bayesian loop regret."""
     tl_path = Path(trial_ledger)
@@ -357,13 +357,15 @@ def record_work_trial_and_regret(
         hard_blocker_count=0 if gate['result'] == 'Pass' else 1,
         pending_check_count=0,
         budget_state={
-            'remaining_usd_cents': max(0, int(cb['hard_cap_usd_cents']) - eff_usd),
+            'remaining_usd_cents': max(0, int(cb['hard_cap_usd_cents']) - eff_usd) if eff_usd is not None else None,
             'spent_usd_cents': eff_usd, 'attempts_used': len(history),
             'attempts_max': int(plan['subagent_tasks'][work_id]['max_attempts']),
         },
         meso_siblings=siblings, deficit_amount=deficit_amt, fidelity_override='full_pex',
         regret_policy=plan.get('regret_policy'),
     )
+    if eff_usd is None:
+        loop_advice['usd_status'] = 'unmeasured'
     return {'trial_record_sha256': rec['record_sha256'], 'trial_index': rec['trial_index'], 'loop_advice': loop_advice}
 
 
@@ -469,6 +471,13 @@ def execute_timed_dag_work(
             frozen_files=frozen_files, candidate_files=candidate_files, overlay_scopes=overlay,
             timeout=timeout, artifacts_out=art_out_path,
         )
+        if trial_ledger is not None:
+            with accountant.lock:
+                accountant.pending_trials.add(work_id)
+    except Exception as exc:
+        with accountant.lock:
+            accountant.failed_oracles.append(exc)
+        raise
     finally:
         w_cpu_ms = max(0, (time.monotonic_ns() - w_t0_ns) // 1_000_000)
         with accountant.lock:
@@ -482,6 +491,7 @@ def execute_timed_dag_work(
                 changed_files=own_changed, result=res['gate']['result'], reasons=res['gate']['reasons'],
                 margins=res['gate']['margins'], metrics=res['measurement']['metrics'], chip_root=root_path,
             )
+            accountant.pending_trials.remove(work_id)
     return res
 
 
@@ -498,6 +508,10 @@ def execute_timed_dag_integration(
             frozen_files=frozen_files, candidate_files=candidate_files, union_scope=union_scope,
             timeout=timeout, artifacts_out=art_out_path,
         )
+    except Exception as exc:
+        with accountant.lock:
+            accountant.failed_oracles.append(exc)
+        raise
     finally:
         ig_cpu_ms = max(0, (time.monotonic_ns() - ig_t0_ns) // 1_000_000)
         with accountant.lock:

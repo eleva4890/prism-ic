@@ -265,7 +265,7 @@ def _hg2_decision(args: Any) -> Any:
 
 def _hg2_dossier(args: Any) -> int:
     from prism_core.canonical import digest
-    from prism_core.hg2_dossier import build_manifest
+    from prism_core.hg2_dossier import bind_signoff_state, build_manifest
     from prism_core.knowledge import extract_bayesian_priors, extract_compiled_guards
     from ..brief import hg2_dossier, hg2_reviewer_audit
     from ..documents import publish
@@ -298,11 +298,7 @@ def _hg2_dossier(args: Any) -> int:
             epoch=l0_epoch,
         )
     ssot = evaluate_signoff_ssot(manifest, audit, trials=trials, bayesian_priors=priors)
-    if not ssot['tapeout_allowed'] and manifest['escalation_state'] in ('READY_FOR_HUMAN', 'READY_WITH_WAIVERS'):
-        manifest = {
-            **manifest,
-            'escalation_state': 'BLOCKED_LAYER0' if ssot['hard_blockers'] else 'BLOCKED_PENDING_CHECKS',
-        }
+    manifest = bind_signoff_state(manifest, ssot)
     svg_map: dict[str, str] = {}
     vis_dir = args.layer0.parent / 'visuals'
     if vis_dir.is_dir():

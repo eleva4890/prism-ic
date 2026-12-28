@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
+import { conditionSummary } from './preHg1Review.ts';
 import { record } from './analysis.ts';
 import {
   type FindingItem,
@@ -9,9 +10,7 @@ import {
   filterUnapprovedRelaxations,
   quarantineAndResetCommit,
   readCommittedChipContext,
-  readHeadFile,
-  readPersistedOwnerBase, requireAncestor,
-  resolveOwnerBaseStateFile,
+  readHeadFile, readPersistedOwnerBase, requireAncestor, resolveOwnerBaseStateFile, resolveHeadCommitSha,
   runCompileGraph,
   runDeterministicEvidence,
   runPreHg1Diff,
@@ -160,12 +159,13 @@ async function checkBaseline(run: PreHg1Run, base: string, name: string, verifyA
   if (!diff) throw new Error('Missing baseline comparison');
   await run.save(name, diff);
   if (!run.archive[name]) throw new Error('Missing baseline diff evidence');
+  run.baselineSummaries.push({ ...conditionSummary(diff), complete_record: name });
   const unapproved = unapprovedRelaxations(run, diff);
   if (unapproved.length > 0) {
     const blocked = relaxationBlockers(
-      unapproved, '緩和を元に戻すか、対象を approved_relaxations: [{file, target, before, after}] に明示して再実行してください',
+      unapproved, '緩和を戻すか、pre-hg1-diff --full-out で全件を確認し、許可する変更だけを approved_relaxations または approved_relaxations_path で指定してください',
     );
-    const summary = formatBlockedSummary(`Pre-HG1 は未承認の検査条件・上限緩和差分を検出したため停止しました（${inferenceNote(run)}）`, blocked);
+    const summary = formatBlockedSummary(`Pre-HG1 は未承認の検査条件・上限緩和差分を ${unapproved.length} 件検出したため停止しました（${inferenceNote(run)}）`, blocked);
     run.emitLive({ ...DIFF_MODEL, action: 'Condition Diff Relaxation Guard', outcome: 'BLOCKED', summary, blocked });
     return run.finish('RELAXATION_APPROVAL_REQUIRED', 'condition_diff_guard', {
       tail: {
@@ -190,6 +190,7 @@ async function measureEvidence(run: PreHg1Run, checkMode: 'full' | 'fast', noCac
     run.ctx, opts.cliMinReservePermille, opts.maxWorkers, run.timeouts,
     { checkMode, cacheDir: opts.cacheDir, noCache, preHg1BudgetLedger },
   );
+  if (evidence.commit_sha !== run.commitSha) throw new Error('Evidence HEAD differs from the checked baseline. Restart before review.');
   if (typeof evidence.snapshot_sha256 === 'string') run.snapshotSha = evidence.snapshot_sha256;
   run.lastCacheHits = cacheHits(evidence);
   return evidence;
@@ -244,7 +245,7 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
     }
   }
   const durationS = run.secondsSince(startMs);
-  if (typeof evidence.commit_sha === 'string' && /^[a-f0-9]{40}$/.test(evidence.commit_sha)) run.commitSha = evidence.commit_sha;
+  if (evidence.commit_sha !== run.commitSha) throw new Error('Checkpoint HEAD differs from the checked baseline. Restart before review.');
   run.budgetCharts = buildChartsFromEvidence(evidence, run.budgetCharts);
   run.effectiveMinReserve =
     typeof evidence.min_reserve_permille === 'number' && Number.isSafeInteger(evidence.min_reserve_permille)
@@ -433,6 +434,7 @@ export async function runRepairStep(run: PreHg1Run, iteration: number, schema: J
   run.consecutiveTimeouts[finding.id] = 0;
   const patch = reply.payload;
   const prevHead = run.commitSha;
+  if (await resolveHeadCommitSha(run.ctx) !== prevHead) throw new Error('HEAD changed before repair. Recheck the owner baseline.');
   const applied = await applyScopedPreHg1Patch(
     run.ctx,
     patch.files,
@@ -590,7 +592,7 @@ async function guardStepCommit(run: PreHg1Run, iteration: number, finding: Findi
     const quar = await quarantine();
     const blocked = relaxationBlockers(
       unapproved,
-      `HEAD は ${prevHead.slice(0, 12)} へ巻き戻し済み（退避: ${quar.ref}）。許可する項目のみ approved_relaxations に明示してください`,
+      `HEAD は ${prevHead.slice(0, 12)} へ巻き戻し済み（退避: ${quar.ref}）。未許可 ${unapproved.length} 件。pre-hg1-diff --full-out で確認し、許可する変更だけを approved_relaxations または approved_relaxations_path に明示してください`,
     );
     const summary = formatBlockedSummary(
       `Step ${iteration}（${finding.id}）で未承認の条件緩和を検出したため HEAD を巻き戻して停止しました`, blocked,

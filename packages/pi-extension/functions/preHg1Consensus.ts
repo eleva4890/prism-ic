@@ -82,7 +82,7 @@ const validateReview = (run: PreHg1Run, schemaName: string, current?: Fields) =>
   if (run.snapshotSha && payload.snapshot_sha256 !== run.snapshotSha) {
     return { valid: false, errors: ['$.snapshot_sha256 [snapshot_mismatch]: must match evidence snapshot_sha256'] };
   }
-  const context = current && Array.isArray(payload.prior_issue_reviews) && payload.prior_issue_reviews.length
+  const context = current && (openP0Ids(run).length || (Array.isArray(payload.prior_issue_reviews) && payload.prior_issue_reviews.length))
     ? { prior_issue_ids: openP0Ids(run), current } : undefined;
   return validateWithPrismCli(run.ctx, schemaName, payload, { root: '.', reviewContext: context });
 };

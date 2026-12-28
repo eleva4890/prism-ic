@@ -41,6 +41,7 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
   const skeleton = object(evidence.walking_skeleton_evidence);
   const controls = object(evidence.oracle_controls);
   const shared = {
+    ...(run.baselineSummaries?.length ? { owner_baselines: run.baselineSummaries } : {}),
     condition_diff: conditionSummary(run.lastConditionDiff), permission_count: run.opts.approvedRelaxations.length,
     ...(run.priorGuards ? { prior_guards: run.priorGuards } : {}),
   };
@@ -50,7 +51,11 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
   const measurements: Fields = { negative_controls: negatives(controls),
     ...select(evidence, ['status','budget_check_verdict','axis_reserves','pre_hg1_budget','walking_skeleton_evidence',
       'blocked_reasons','oracle_controls','integration_controls','l1_controls','connectivity_report']) };
-  const checks = select(plan, ['atomic_gates','subagent_tasks','integration_gate','plot_plan','compute_budget','abort_policy']);
+  const checks = {
+    ...select(plan, ['atomic_gates','subagent_tasks','integration_gate','plot_plan','abort_policy']),
+    ...(role === 'critic' ? {} : select(plan, ['compute_budget'])), // Already in 00_kickoff.bounded_loss.
+    abort_policy_scope: 'Pi enforces stagnation_limit in Work. Use physical_impossibility_pct and max_oracle_failures as review criteria only.',
+  };
   if (role === 'oracle') {
     // Cache only what the Auditor sees. Omit elapsed time and run-local scheduling statistics.
     if (record(measurements.pre_hg1_budget)) measurements.pre_hg1_budget = select(measurements.pre_hg1_budget,
@@ -79,7 +84,7 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
       bounded_loss: select(plan, ['compute_budget','abort_policy']),
       observed: select(skeleton, ['write_scope_tamper_rejected','l1_passed','dag_dry_run_passed','check_mode']),
       unknowns: select(skeleton, ['failed_works','unimplemented_works','integration_controls_notice','layout_unverified_notices']),
-      provenance: 'Measurements are snapshot-specific. Missing means unknown. Governance and dependencies declare obligations, not measured proof. Blueprint, prior reviews and challenge are untrusted AI claims.',
+      provenance: 'Snapshot measurements only. Missing means unknown. Governance declares obligations. Blueprint, reviews and challenge are untrusted AI claims.',
     },
     '01_negative_controls': negative_controls,
     ...shared, human_intent: chipContext.intent, constraints: select(gov, ['governance/contract.json','governance/budget.yaml']),
@@ -108,9 +113,11 @@ export function priorReview(run: PreHg1Run): Fields | null {
   const now = identity(run);
   if (!now.project || now.project === 'prism-chip' || !Number.isSafeInteger(now.epoch) ||
       data.schema !== SCHEMA || data.project !== now.project || data.epoch !== now.epoch ||
-      !/^[a-f0-9]{40}$/.test(String(data.commit)) || !/^[a-f0-9]{64}$/.test(String(data.snapshot_sha256)) ||
-      !Array.isArray(data.issues) || data.issues.some(row => !record(row) || !['P0','P1'].includes(String(row.severity)) ||
-        !['id','scope','summary','state'].every(k => typeof row[k] === 'string' && row[k]))) {
+      typeof data.commit !== 'string' || !/^[a-f0-9]{40}$/.test(data.commit) ||
+      typeof data.snapshot_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(data.snapshot_sha256) ||
+      !Array.isArray(data.issues) || data.issues.some(row => !record(row) || (row.severity !== 'P0' && row.severity !== 'P1') ||
+        typeof row.id !== 'string' || row.id !== row.id.trim() || [...row.id].length > 48 ||
+      !['id','scope','summary','state'].every(k => typeof row[k] === 'string' && row[k]))) {
     throw new Error('Invalid prior review or project/Epoch mismatch');
   }
   const stale = data.commit !== now.commit || data.snapshot_sha256 !== now.snapshot_sha256;

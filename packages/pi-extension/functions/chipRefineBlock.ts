@@ -154,6 +154,7 @@ async function loadFrozenWork(ctx: Context, { node, base, startCandidate, maxAtt
     ?? (await gitShowOptional(ctx, base, 'prism.json', 65536));
   return {
     gateSpec, writeScope, contract, budgetYaml, oracleInput,
+    oracleSec: record(plan.timeouts) && typeof plan.timeouts.oracle_sec === 'number' ? plan.timeouts.oracle_sec : 120,
     reviewerModelAlias: reviewerAlias(rawConfig),
     // Callers may tighten max_attempts below frozen plan.json, never loosen it.
     maxAttempts: maxAttempts !== undefined ? Math.min(maxAttempts, planMaxAttempts) : planMaxAttempts,
@@ -186,7 +187,7 @@ type OracleResult =
   | { kind: 'budget_stopped' | 'budget_unverified'; error: string; status?: Data };
 
 async function runOracleWork(
-  ctx: Context, req: ChipRequest, trialLedger: string, candidate: string, patch?: Data,
+  ctx: Context, req: ChipRequest, trialLedger: string, candidate: string, oracleSec: number, patch?: Data,
 ): Promise<OracleResult> {
   const env = cliEnvironment();
   const shellEnv: Record<string, string> = {
@@ -225,13 +226,17 @@ async function runOracleWork(
       shellEnv.PRISM_PATCH_FILE = patchFile;
       cmd = `${cmd} --patch - < "$PRISM_PATCH_FILE"`;
     }
-    const timeoutMs = Math.max(120_000, ((req.timeoutSec ?? 120) + 30) * 1000);
+    const timeoutMs = Math.max(120_000, ((req.timeoutSec ?? oracleSec) + 30) * 1000);
     const result = await ctx.shell(cmd, { timeoutMs, env: shellEnv });
-    if (result.exitCode === 2) return classifyBlockedOracle(result.stdout, patch !== undefined);
-    if ((result.exitCode !== 0 && result.exitCode !== 1) || Buffer.byteLength(result.stdout, 'utf8') > 524288) {
+    if (result.exitCode === null || ![0, 1, 2].includes(result.exitCode) || Buffer.byteLength(result.stdout, 'utf8') > 524288) {
       throw new Error(`PRISM chip verification blocked: oracle-work (exit ${result.exitCode})`);
     }
     const data: JsonValue = JSON.parse(result.stdout);
+    // A post-run budget stop carries a complete Oracle report. Validate and
+    // archive it as usual before the existing stop check, never as a new pass.
+    if (result.exitCode === 2 && !(record(data) && isBudgetHardStop(data) && record(data.gate))) {
+      return classifyBlockedOracle(result.stdout, patch !== undefined);
+    }
     if (
       !record(data) ||
       data.work !== req.node ||
@@ -239,7 +244,7 @@ async function runOracleWork(
       !commitHex(data.candidate_commit) ||
       data.can_promote !== false ||
       !record(data.gate) ||
-      data.gate.result !== (result.exitCode === 0 ? 'Pass' : 'Fail')
+      (result.exitCode === 2 ? !['Pass','Fail'].includes(String(data.gate.result)) : data.gate.result !== (result.exitCode === 0 ? 'Pass' : 'Fail'))
     ) {
       throw new Error('Unexpected chip oracle-work response');
     }
@@ -259,21 +264,21 @@ export function classifyBlockedOracle(stdout: string, patched: boolean): OracleR
     const parsed: unknown = JSON.parse(stdout || '{}');
     if (record(parsed) && record(parsed.compute_budget_status) && isBudgetHardStop(parsed)) {
       const status = parsed.compute_budget_status;
-      return { kind: status.status === 'UNVERIFIED' ? 'budget_unverified' : 'budget_stopped', status, error: budgetStopReason(parsed) };
+      return { kind: (status.status === 'UNVERIFIED' || status.usage_verified === false) ? 'budget_unverified' : 'budget_stopped', status, error: budgetStopReason(parsed) };
     }
     if (record(parsed) && typeof parsed.error === 'string' && parsed.error.trim()) error = parsed.error.trim();
   } catch { /* fallback */ }
-  if (patched && error.includes('unchanged work_design_patch')) return { kind: 'unchanged', error };
   if (error.startsWith('compute_budget_unverified:')) return { kind: 'budget_unverified', error };
   if (error.startsWith('compute_budget_exceeded:')) {
     return { kind: 'budget_stopped', error };
   }
+  if (patched && error.includes('unchanged work_design_patch')) return { kind: 'unchanged', error };
   throw new Error(`PRISM chip verification blocked: ${error}`);
 }
 
 function isBudgetHardStop(report: Data): boolean {
   const status = report.compute_budget_status;
-  return record(status) && (status.hard_stop === true || status.status === 'STOP' || status.status === 'UNVERIFIED');
+  return record(status) && (status.hard_stop === true || status.usage_verified === false || status.status === 'STOP' || status.status === 'UNVERIFIED');
 }
 
 function budgetStopReason(report: Data): string {
@@ -318,14 +323,20 @@ class ChipSearch {
   }
 
   progress(status: string, summary: string, attempt: number, gate?: Data) {
-    const { node, startCandidate } = this.req;
+    const { node } = this.req;
     const result = gate && typeof gate.result === 'string' ? gate.result : 'Running';
     observePreHg1Progress(this.ctx, {
       project: this.work.projectName,
-      mode: 'chip',
+      mode: 'chip', domain: 'chip', profile: 'post_hg1_refine', work_nodes: [node],
+      states: {
+        freeze: this.latest?.freeze_verified === true ? 'frozen' : 'unfrozen',
+        work: status, budget: status.startsWith('BUDGET_') ? status : 'Pending',
+      },
+      work: { [node]: status === 'PASS' ? (this.latest?.freeze_verified === true ? 'Pass' : 'DryRunPass') : status },
       epoch: this.work.epoch,
       stage: 'post_hg1_refine',
-      commit_sha: startCandidate,
+      commit_sha: this.req.startCandidate,
+      candidate_commit: this.candidate,
       status,
       work_node: node,
       attempt,
@@ -338,7 +349,7 @@ class ChipSearch {
   }
 
   async oracle(patch?: Data): Promise<OracleResult> {
-    const result = await runOracleWork(this.ctx, this.req, this.req.trialLedger, this.candidate, patch);
+    const result = await runOracleWork(this.ctx, this.req, this.req.trialLedger, this.candidate, this.work.oracleSec, patch);
     const index = result.kind === 'ok' ? result.report.trial_index : undefined;
     if (typeof index === 'number') {
       if (index <= this.lastTrialIndex) {
@@ -375,7 +386,7 @@ class ChipSearch {
   }
 
   budgetStopped(reason: string, status?: Data): RefineResult {
-    const unknown = status?.status === 'UNVERIFIED' || (!status && reason.startsWith('compute_budget_unverified'));
+    const unknown = status?.usage_verified === false || status?.status === 'UNVERIFIED' || (!status && reason.startsWith('compute_budget_unverified'));
     const state = unknown ? 'budget_unverified' : 'budget_stopped';
     const { latest, history, candidate } = this;
     const gate = latest && record(latest.gate) ? latest.gate : undefined;
@@ -388,6 +399,7 @@ class ChipSearch {
         ...(gate ? { gate } : {}),
         ...(latest && record(latest.measurement) ? { measurement: latest.measurement } : {}),
         ...(status ? { compute_budget_status: status } : {}),
+        ...(typeof latest?.trial_index === 'number' ? { trial_index: latest.trial_index } : {}),
         budget_stop_reason: reason,
         ...(latest ? { oracle_report: latest } : {}),
         history,

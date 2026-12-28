@@ -9,7 +9,7 @@ from . import assurance, assumptions as assumptions_mod, compute_budget, decisio
 from .analysis import text, vendor
 from .canonical import digest, fields, hex_digest
 from .chip_dag import evaluate_dag_check_nodes
-from .work_contract import resolve_top_integration_node
+from .work_contract import binding_failures, resolve_top_integration_node
 
 _FAIL_TEXT_RE = re.compile(r'\b(?:FAIL|FAILED|UNVERIFIED|PENDING|STALE|MISSING|ERROR|SKIPPED)\b', re.IGNORECASE)
 
@@ -155,7 +155,7 @@ def validate_layer0(layer0):
     seen_nodes = set()
     for row in nodes:
         allowed_node = {'id', 'node_type', 'formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim', 'can_tapeout'}
-        for opt_n in ('domain', 'covered_works'):
+        for opt_n in ('domain', 'covered_works', 'check_bindings'):
             if isinstance(row, dict) and opt_n in row:
                 allowed_node.add(opt_n)
         fields(row, allowed_node, 'layer0.node')
@@ -167,6 +167,9 @@ def validate_layer0(layer0):
             text(row[key], f'layer0.node.{key}')
         if type(row['can_tapeout']) is not bool:
             raise ValueError('layer0.node.can_tapeout must be bool')
+        binding_errors = binding_failures(row.get('check_bindings', []))
+        if row['can_tapeout'] and binding_errors:
+            raise ValueError(f'layer0.node {nid} has inconsistent evidence: {binding_errors}')
         if row['can_tapeout']:
             bad = [
                 f'{k}={row[k]}'
@@ -418,6 +421,19 @@ def build_manifest(layer0, audit, models):
     }
 
 
+def bind_signoff_state(manifest, ssot):
+    """Mechanical evidence precedes reviewer adjudication, including a requested P0 override."""
+    if not manifest['layer0_ci']['all_can_tapeout']:
+        return manifest
+    if any(row['node_id'] != 'RSK:l1:p0' for row in ssot['hard_blockers']):
+        return {**manifest, 'escalation_state': 'BLOCKED_LAYER0'}
+    if ssot['pending_checks']:
+        return {**manifest, 'escalation_state': 'BLOCKED_PENDING_CHECKS'}
+    if not ssot['tapeout_allowed'] and manifest['escalation_state'] != 'BLOCKED_REVIEWER':
+        return {**manifest, 'escalation_state': 'BLOCKED_LAYER0'}
+    return manifest
+
+
 def evaluate_human_decision(
     manifest,
     human_decision,
@@ -462,7 +478,7 @@ def evaluate_human_decision(
             else:
                 ready = False
         else:
-            ready = accepted == required_waivers
+            ready = escalation in ('READY_FOR_HUMAN', 'READY_WITH_WAIVERS') and accepted == required_waivers
     else:
         # NextEpoch (SCRAP_AND_REBUILD) requires Layer-0 ready; EarlyPivot (ECO_ROLLBACK_TO_HG1) requires !ready && pivot.
         ready = layer0_ok
@@ -858,10 +874,14 @@ def build_chip_layer0_signoff(
                         f'(declared T2 signoff check measured={measured_checks.get(t_chk, "Missing")!r})'
                     )
         node_valid = d_node.get('status') == 'Valid' and wid not in failed_works
-        can_to = bool(node_valid and all(stage_status(stages[k]) == 'PASS' for k in stages))
+        bindings = meas.get('check_bindings', [])
+        errors = binding_failures(bindings)
+        hard_blockers.extend(f'{wid}:{reason}' for reason in errors)
+        can_to = bool(node_valid and not errors and all(stage_status(stages[k]) == 'PASS' for k in stages))
         layer0_nodes.append({
             'id': wid,
             'node_type': 'work',
+            **({'check_bindings': bindings} if bindings else {}),
             'formal': stages['formal'],
             'pre_sim': stages['pre_sim'],
             'drc': stages['drc'],
@@ -958,8 +978,11 @@ def build_chip_layer0_signoff(
                     f'(waived_stages={waived_top_stages} requires intact HG1 Freeze)'
                 )
             i_ok = d_node.get('status') == 'Valid' and (i_res.get('gate') or {}).get('result') == 'Pass'
+            bindings = i_meas.get('check_bindings', [])
+            errors = binding_failures(bindings)
+            hard_blockers.extend(f'{iid}:{reason}' for reason in errors)
             can_to = bool(
-                i_ok
+                i_ok and not errors
                 and not missing_top_stages
                 and (not waived_top_stages or hg1_freeze_intact)
                 and all(stage_status(stages[k]) == 'PASS' for k in stages)
@@ -972,6 +995,7 @@ def build_chip_layer0_signoff(
             layer0_nodes.append({
                 'id': iid,
                 'node_type': 'integration',
+                **({'check_bindings': bindings} if bindings else {}),
                 'formal': stages['formal'],
                 'pre_sim': stages['pre_sim'],
                 'drc': stages['drc'],

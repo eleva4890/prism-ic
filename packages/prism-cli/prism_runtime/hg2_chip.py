@@ -21,6 +21,7 @@ from prism_core.compute_budget import (
 from prism_core.dag import compile_dag
 from prism_core.hg2_dossier import (
     HUMAN_TO_LEAN_CHOICE,
+    bind_signoff_state,
     build_chip_layer0_signoff,
     build_manifest,
     chip_hg2_challenge_sha256,
@@ -298,7 +299,9 @@ def build_layer0_from_dag(
             )
             acc_cpu_min = (int(b_state['spent_cpu_ms']) + 59_999) // 60_000 if int(b_state['spent_cpu_ms']) > 0 else 0
             eff_cpu = max(eff_cpu, acc_cpu_min) if eff_cpu is not None else acc_cpu_min
-            eff_usd = max(eff_usd, int(b_state['spent_usd_cents'])) if eff_usd is not None else int(b_state['spent_usd_cents'])
+            # A legacy zero lower bound cannot establish measured metered spend.
+            if eff_usd is not None or b_state['spent_usd_cents'] or plan['compute_budget'].get('billing_mode') in ('subscription', 'included'):
+                eff_usd = max(eff_usd or 0, int(b_state['spent_usd_cents']))
             if int(b_state['spent_tokens']) > 0:
                 eff_tok = max(eff_tok, int(b_state['spent_tokens'])) if eff_tok is not None else int(b_state['spent_tokens'])
             eff_attempts = max(eff_attempts or 0, int(b_state['attempts_used']))
@@ -646,11 +649,7 @@ def _rebuild_and_bind(
 
     rebuilt = build_manifest(layer0, audit, models)
     ssot = evaluate_signoff_ssot(rebuilt, audit)
-    if not ssot['tapeout_allowed'] and rebuilt['escalation_state'] in ('READY_FOR_HUMAN', 'READY_WITH_WAIVERS'):
-        rebuilt = {
-            **rebuilt,
-            'escalation_state': 'BLOCKED_LAYER0' if ssot['hard_blockers'] else 'BLOCKED_PENDING_CHECKS',
-        }
+    rebuilt = bind_signoff_state(rebuilt, ssot)
     if canonical(rebuilt) != canonical(hg2_manifest):
         raise ValueError('hg2_manifest.json does not match deterministic rebuild from layer0 + audit + models')
 

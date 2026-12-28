@@ -1,10 +1,10 @@
-"""W1-L2 frozen contract goldens: 49 CLI surface, 11 schemas, deterministic digests, AST SCC / caller baseline.
+"""W1-L2 frozen contract goldens: CLI surface, 12 schemas, deterministic digests, AST SCC / caller baseline.
 
 Every golden under `tests/fixtures/golden/` is rebuilt from the running tree by the helpers in this
 module and compared with zero diff:
 
 * `cli_surface.json`    - all 49 `prism` subcommands with arguments, options, choices and defaults.
-* `schemas_golden.json` - all 11 `prism_core.schemas` JSON Schemas plus their `digest()` SHA-256.
+* `schemas_golden.json` - all 12 `prism_core.schemas` JSON Schemas plus their `digest()` SHA-256.
 * `digests_golden.json` - deterministic SHA-256 of the representative Freeze / Oracle / Receipt /
   Layer-0 / HG2 Manifest / Challenge / TT Precheck / TT Evidence / GDS / Evidence Graph outputs plus
   the `can_tapeout == False` manufacturing-authority separation.

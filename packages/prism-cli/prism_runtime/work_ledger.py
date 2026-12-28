@@ -9,8 +9,11 @@ from pathlib import Path
 import stat
 from typing import BinaryIO
 
+from prism_core.canonical import canonical
+from prism_core.compute_budget import validate_accounting_document
+from .documents import load_json, parse_json
 from .git_snapshot import require_external
-from .oracle_sandbox import _resolve_budget_paths
+from .oracle_sandbox import BudgetAccountant, _resolve_budget_paths
 
 
 def _fingerprint(path: Path) -> bytes:
@@ -61,14 +64,43 @@ class WorkLedgerSession:
         if trial is not None and sidecar is not None:
             self.pairs[sidecar] = trial
         self.active = False
+        self.dag: BudgetAccountant | None = None
 
     def fingerprint(self, path: Path) -> bytes:
         if path in self.pairs:
             return _fingerprint(path) + b':' + _fingerprint(self.pairs[path])
         # Explicit budget and receipt sources may legitimately advance independently.
-        return b'present' if path.is_file() else b'-'
+        if not path.is_file():
+            return b'-'
+        doc = load_json(path)
+        _, epochs = validate_accounting_document(doc, epoch=doc['epoch'])
+        return b'usage=' + canonical(epochs)
 
-    def begin(self) -> None:
+    def matches(self, path: Path, prior: bytes) -> bool:
+        if prior == b'present':
+            return path.is_file()  # migrate old presence-only stamps after a successful run
+        current = self.fingerprint(path)
+        if not (prior.startswith(b'usage=') and current.startswith(b'usage=')):
+            return prior == current
+        from .oracle_sandbox import _merge_epoch_monotonic
+        new = parse_json(current[6:])
+        # A named trial pair may supply an axis omitted by a newer explicit
+        # ledger. Both are locked and independently validated before execution.
+        for sidecar in self.pairs:
+            if sidecar.is_file():
+                _, paired = validate_accounting_document(load_json(sidecar), epoch=1)
+                for epoch, usage in paired.items():
+                    if epoch in new:
+                        _merge_epoch_monotonic(new[epoch], usage)
+        restored = canonical(new)
+        for epoch, old in parse_json(prior[6:]).items():
+            if epoch not in new:
+                return False
+            _merge_epoch_monotonic(new[epoch], old)
+        return canonical(new) == restored
+
+    def begin(self, dag: BudgetAccountant | None = None) -> None:
+        self.dag = dag
         for stream in self.streams.values():
             _stamp(stream, b'in-progress')
         self.active = True
@@ -110,17 +142,19 @@ def exclusive_work_ledgers(
                 continue
             if stream is not None:
                 streams[path] = stream
-            prior = stream.read(140) if stream is not None else b''
+            prior = stream.read(65537) if stream is not None else b''
             # An explicit --budget-ledger can be the very same Work sidecar.
-            if b':' in prior and path.name.endswith('.budget.json'):
+            if len(prior) == 129 and prior[64:65] == b':' and path.name.endswith('.budget.json'):
                 paired = path.with_name(path.name.removesuffix('.budget.json'))
                 require_external(root, paired)
                 session.pairs[path] = paired
-            if prior and prior != session.fingerprint(path):
+            try:
+                valid = not prior or session.matches(path, prior)
+            except (ValueError, OSError, TypeError, KeyError, AttributeError) as exc:
+                raise ValueError(f'compute_budget_unverified:invalid Work ledger or marker: {exc}') from exc
+            if not valid:
                 raise ValueError('compute_budget_unverified:interrupted run or changed Work ledger. Restore verified records.')
             if path == sidecar and not prior and path.exists() and trial is not None and (not trial.exists() or not trial.stat().st_size):
-                from prism_core.compute_budget import validate_accounting_document
-                from .documents import load_json
                 try:
                     doc = load_json(path)
                     state, _ = validate_accounting_document(doc, epoch=doc.get('epoch', 1) if isinstance(doc, dict) else 1)
@@ -128,5 +162,15 @@ def exclusive_work_ledgers(
                     raise ValueError(f'compute_budget_unverified: {exc}') from exc
                 if state['attempts_used']:
                     raise ValueError('compute_budget_unverified:missing trial history')
-        yield session
-        session.finish()
+        try:
+            yield session
+        except Exception as exc:
+            # The executor has joined all workers. Only a known Oracle error
+            # with all charges and any successful trial writes settled is recoverable.
+            dag = session.dag
+            if (dag and any(exc is error for error in dag.failed_oracles)
+                    and not dag.in_flight_start_ns and not dag.pending_trials):
+                session.finish()
+            raise
+        else:
+            session.finish()

@@ -280,7 +280,7 @@ function reviewDecision(payload: Record<string, JsonValue>, known: Map<string, s
     if (known.has(key) && known.get(key) !== value) throw new DecisionChanged(schema);
     known.set(key, value);
   };
-  const verdict = payload.verdict;
+  const verdict = typeof payload.verdict === 'string' ? payload.verdict.trim().toUpperCase() : payload.verdict;
   if (typeof verdict === 'string' && ['APPROVE','REJECT','REVISE','PASS','WARN','VETO','BLOCK',
     'PASS_TO_HUMAN','ESCALATE_WITH_WAIVERS','FINDINGS'].includes(verdict)) remember('verdict', verdict);
   for (const flag of ['requires_repo_edit', 'work_convergence_ok', 'macro_guards_verified']) {
@@ -291,39 +291,49 @@ function reviewDecision(payload: Record<string, JsonValue>, known: Map<string, s
     if ((verdict === 'PASS' && blockers.length) || (verdict === 'REVISE' && !blockers.length)) throw new DecisionChanged(schema);
     remember('kickoff_blockers', String(blockers.length));
   } else if (Number(known.get('kickoff_blockers')) > 0) throw new DecisionChanged(schema);
-  for (const group of ['p0_loopholes', 'findings', 'prior_issue_reviews', 'hg2_closure_items']) {
-    const list = payload[group];
-    if (!Array.isArray(list)) {
-      if (list === undefined && Number(known.get(group + '.count')) > 0) throw new DecisionChanged(schema);
+  for (const group of ['p0_loopholes', 'p1_findings', 'findings', 'prior_issue_reviews', 'hg2_closure_items']) {
+    const value = payload[group];
+    if (value === undefined || value === null) {
+      if (Number(known.get(group + '.count')) > 0) throw new DecisionChanged(schema);
       continue;
     }
-    const major = list.filter(record).filter(r => group !== 'findings' || ['P0','P1'].includes(String(r.severity)));
+    const list = Array.isArray(value) ? value : [value];
+    // An invalid or absent severity is not evidence that a finding was minor.
+    const major = list.map((r): Record<string, JsonValue> => record(r) ? r : {})
+      .filter(r => group !== 'findings' || typeof r.severity !== 'string' || r.severity.trim().toUpperCase() !== 'P2');
     if ((group === 'p0_loopholes' && major.length && verdict === 'APPROVE') ||
         (group === 'findings' && major.length && (verdict === 'PASS' || verdict === 'PASS_TO_HUMAN')) ||
         (group === 'prior_issue_reviews' && verdict === 'APPROVE' &&
           major.some(r => r.disposition === 'needs_human' || r.disposition === 'unresolved'))) throw new DecisionChanged(schema);
-    remember(group + '.count', String(major.length));
+    if (group === 'prior_issue_reviews') {
+      if (major.length < Number(known.get(group + '.count'))) throw new DecisionChanged(schema);
+      known.set(group + '.count', String(major.length));
+    } else remember(group + '.count', String(major.length));
     // Preserve every known tuple, including duplicates. One incomplete row must
     // neither mask a different row nor block filling the missing fields.
     const key = group + '.rows';
     const fields = ['id','issue_id','severity','scope','node','target_file','check','disposition'];
     const rows = major.map(row => Object.fromEntries(fields.filter(k => typeof row[k] === 'string' && String(row[k]).trim())
-      .map(k => [k, String(row[k])])));
+      .map(k => [k, k === 'severity' ? String(row[k]).trim().toUpperCase() : String(row[k])])));
     const previous: Record<string, string>[] = JSON.parse(known.get(key) ?? '[]');
-    for (const shape of new Set(previous.map(row => JSON.stringify(Object.keys(row))))) {
-      const keys: string[] = JSON.parse(shape);
-      const counts = new Map<string, number>();
-      for (const row of rows) {
-        const tuple = JSON.stringify(keys.map(k => row[k]));
-        counts.set(tuple, (counts.get(tuple) ?? 0) + 1);
+    // One matching across all shapes. Reassign a partial match if a more
+    // specific row needs that slot. Input size is bounded by the ballot schema.
+    if (rows.length > 256) throw new DecisionChanged(schema);
+    const owners = new Map<number, number>();
+    function assign(i: number, seen: Set<number>): boolean {
+      for (const [slot, row] of rows.entries()) {
+        if (seen.has(slot) || !Object.entries(previous[i]).every(([k, v]) => row[k] === v)) continue;
+        seen.add(slot);
+        const owner = owners.get(slot);
+        if (owner === undefined || assign(owner, seen)) {
+          owners.set(slot, i);
+          return true;
+        }
       }
-      for (const old of previous) {
-        if (JSON.stringify(Object.keys(old)) !== shape) continue;
-        const tuple = JSON.stringify(keys.map(k => old[k]));
-        const count = counts.get(tuple) ?? 0;
-        if (!count) throw new DecisionChanged(schema);
-        counts.set(tuple, count - 1);
-      }
+      return false;
+    }
+    for (let i = 0; i < previous.length; i++) {
+      if (!assign(i, new Set())) throw new DecisionChanged(schema);
     }
     known.set(key, JSON.stringify(rows));
   }
@@ -518,8 +528,15 @@ export async function runStructuredSubagent(
       }
     }
 
+    let changed: DecisionChanged | undefined;
+    try {
+      if (normalizedReply) reviewDecision(normalizedReply, decision, spec.schemaName);
+    } catch (error) {
+      if (!(error instanceof DecisionChanged)) throw error;
+      changed = error;
+      allErrors = [error.message, ...allErrors];
+    }
     const valid = allErrors.length === 0 && normalizedReply !== null;
-    if (normalizedReply) reviewDecision(normalizedReply, decision, spec.schemaName);
     allErrors = allErrors.slice(0, 8).map(e => e.slice(0, 512));
     if (!valid) {
       previous = repairCopy(rawReply);
@@ -545,9 +562,13 @@ export async function runStructuredSubagent(
         payload_sha256: rec.payloadSha256,
         error_count: rec.errorCount,
         errors: allErrors.slice(0, 8),
+        ...(changed ? { fresh_review_required: true, rejected_payload_sha256: payloadSha256,
+          prior_p0: JSON.parse(decision.get('p0_loopholes.rows') ?? '[]').slice(0, 24)
+            .map((row: Record<string, string>) => ({ id: row.id?.slice(0, 48) ?? null, scope: row.scope?.slice(0, 256) ?? null })) } : {}),
       });
     }
 
+    if (changed) throw changed;
     if (valid && normalizedReply !== null) {
       return {
         payload: normalizedReply,

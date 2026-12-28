@@ -395,11 +395,21 @@ export async function quarantineAndResetCommit(
 ): Promise<{ revertedTo: string; quarantinedRef: string }> {
   const shortBad = badHead.slice(0, 12);
   const quarantinedRef = `refs/prism-rejected-relaxation/${shortBad}`;
-  await ctx.shell('git update-ref "$PRISM_QUAR_REF" "$PRISM_BAD_HEAD"', {
+  const saved = await ctx.shell('git update-ref "$PRISM_QUAR_REF" "$PRISM_BAD_HEAD"', {
     timeoutMs: 30_000,
     env: { PRISM_QUAR_REF: quarantinedRef, PRISM_BAD_HEAD: badHead },
   });
-  const resetRes = await ctx.shell('git reset --hard "$PRISM_PREV_HEAD"', {
+  if (saved.exitCode !== 0) throw new Error('Failed to quarantine rejected commit. HEAD was not reset.');
+  const checked = await ctx.shell('git rev-parse --verify "$PRISM_QUAR_REF"', {
+    timeoutMs: 15_000, env: { PRISM_QUAR_REF: quarantinedRef },
+  });
+  if (checked.exitCode !== 0 || checked.stdout.trim() !== badHead || await resolveHeadCommitSha(ctx) !== badHead) {
+    throw new Error('Quarantine or current HEAD mismatch. HEAD was not reset.');
+  }
+  if ((await checkCleanWorktree(ctx)).length) {
+    throw new Error(`Local edits detected. HEAD was not reset. Rejected commit saved at ${quarantinedRef}`);
+  }
+  const resetRes = await ctx.shell('git reset --keep "$PRISM_PREV_HEAD"', {
     timeoutMs: 30_000,
     env: { PRISM_PREV_HEAD: prevHead },
   });
@@ -503,6 +513,9 @@ export async function applyScopedPreHg1Patch(
   const appliedSet = new Set<string>();
   let editsApplied = 0;
   const rootAbs = resolve('.');
+  if ((arr.length || editArr.length) && (await checkCleanWorktree(ctx)).length) {
+    throw new Error('Local edits detected before pre-HG1 repair. Preserve them and restart from a clean tree.');
+  }
 
   for (const item of arr) {
     if (!record(item) || typeof item.path !== 'string' || typeof item.content !== 'string') {
@@ -554,12 +567,14 @@ export async function applyScopedPreHg1Patch(
   if (applied.length === 0) {
     return { applied, editsApplied, committed: false, newHead: await resolveHeadCommitSha(ctx) };
   }
-  const addRes = await ctx.shell('git add -- governance verify', { timeoutMs: 30_000 });
+  // All paths passed validateScopedPreHg1Path (ASCII path components, no shell metacharacters).
+  const paths = applied.join(' ');
+  const addRes = await ctx.shell(`git add -- ${paths}`, { timeoutMs: 30_000 });
   if (addRes.exitCode !== 0) {
     throw new Error(`git add failed after pre_hg1_repair patch (exit ${addRes.exitCode})`);
   }
   const msgClean = (commitMessage || 'fix(pre-hg1): scoped repair step').replace(/[\r\n\x00]+/g, ' ').trim().slice(0, 160);
-  const cmRes = await ctx.shell('git commit -m "$PRISM_STEP_MSG"', {
+  const cmRes = await ctx.shell(`git commit -m "$PRISM_STEP_MSG" --only -- ${paths}`, {
     timeoutMs: 30_000,
     env: { PRISM_STEP_MSG: msgClean },
   });

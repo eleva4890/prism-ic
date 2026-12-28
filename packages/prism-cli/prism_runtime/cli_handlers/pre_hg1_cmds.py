@@ -385,6 +385,7 @@ def _hg1_dossier(args: Any) -> int:
 
 def _pre_hg1_diff(args: Any) -> int:
     from prism_core.pre_hg1_diff import compute_pre_hg1_condition_diff
+    from ..documents import parse_quantities
     from ..git_snapshot import Revision, git
     base_rev = git(args.root, 'rev-parse', args.base).decode().strip()
     head_rev = git(args.root, 'rev-parse', args.head or 'HEAD').decode().strip()
@@ -393,6 +394,7 @@ def _pre_hg1_diff(args: Any) -> int:
     report = compute_pre_hg1_condition_diff(
         base_files,
         head_files,
+        parse_budget=parse_quantities,
         base_revision=base_rev,
         head_revision=head_rev,
     )
@@ -401,7 +403,7 @@ def _pre_hg1_diff(args: Any) -> int:
         from ..git_snapshot import require_external
         require_external(args.root, args.full_out)
         full = compute_pre_hg1_condition_diff(
-            base_files, head_files, base_revision=base_rev, head_revision=head_rev, full=True,
+            base_files, head_files, base_revision=base_rev, head_revision=head_rev, full=True, parse_budget=parse_quantities,
         )
         with args.full_out.open('xb') as stream:
             stream.write(canonical({**full, 'can_promote': False, 'can_approve_from_file': False}))

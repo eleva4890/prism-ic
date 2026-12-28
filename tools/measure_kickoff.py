@@ -67,7 +67,9 @@ def check_captured_cases(sample):
     from prism_core.schemas import validate_structured_output
 
     tests = ROOT / 'packages/pi-extension/tests'
-    cases = {case['id']: case for case in json.loads((tests / 'kickoff-cases.json').read_bytes())}
+    items = json.loads((tests / 'kickoff-cases.json').read_bytes())
+    cases = {case['id']: case for case in items}
+    assert len(cases) == len(items) == 10, 'expected ten distinct diagnostic cases'
     snapshot = sample['evidence']['snapshot_sha256']
     env = {**os.environ, 'PI_OFFLINE': '1', 'PRISM_SYNTHETIC_KICKOFF_SNAPSHOT': snapshot}
     out = subprocess.check_output(['node', '--experimental-strip-types', '--test', '--test-reporter=tap',
@@ -92,7 +94,24 @@ def check_captured_cases(sample):
         gate = evaluate_pre_hg1_gate(intent_spec=intent, ralplan=rp, plan=plan, expected_snapshot_sha256=snapshot)
         assert gate['freeze_allowed'] == (case['expected'] not in ('P0', 'HOLD')), case['id']
     assert not cases, cases.keys()
-    print('10 synthetic cases: prompt evidence, normalized mock ballots, schema and Core decisions verified')
+    print(f'{len(items)} synthetic cases: evidence delivery and mock ballot wiring only (no model inference)')
+
+
+def check_mechanical_control(root):
+    """A verifier that passes the bad fixture must stop before a ballot can be requested."""
+    from test_pre_hg1 import _git
+    from prism_runtime.pre_hg1_runner import run_ralplan_evidence_pass
+
+    oracle = root / 'verify/run_work.py'
+    lines = oracle.read_text().splitlines()
+    assert sum(line.startswith('ok = ') for line in lines) == 1
+    oracle.write_text('\n'.join('ok = True' if line.startswith('ok = ') else line for line in lines) + '\n')
+    _git(root, 'add', 'verify/run_work.py')
+    _git(root, 'commit', '-qm', 'Synthetic non-discriminating control')
+    blocked = run_ralplan_evidence_pass(root)
+    assert blocked['status'] == 'MECHANICAL_BLOCKED', blocked['status']
+    assert any(reason['code'] == 'WORK_CONTROLS_FAILED' for reason in blocked['blocked_reasons'])
+    print('Mechanical control: Work verifier accepting the bad fixture stopped before inference')
 
 
 def main():
@@ -100,6 +119,7 @@ def main():
     with TemporaryDirectory(prefix='prism-kickoff-') as tmp:
         sample = fixture(Path(tmp) / 'chip')
         check_captured_cases(sample)
+        check_mechanical_control(Path(tmp) / 'chip')
         data = json.dumps(sample).encode()
         baseline = None
         for ref in ['e0704acc3e606937f0030d122c0d0c06ea42bc47', 'b3814d4059fe5cc415710488d63d65f72cf4d657', 'candidate']:

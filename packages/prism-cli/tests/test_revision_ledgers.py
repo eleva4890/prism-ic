@@ -1,4 +1,5 @@
 """Work budgets are durable and serialized across independent callers."""
+from contextlib import chdir
 from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -116,3 +117,49 @@ class WorkLedgerTests(unittest.TestCase):
             p.join(10)
         with self.assertRaisesRegex(ValueError, 'unverified'):
             self.work()
+
+    def test_alias_of_trial_sidecar_is_the_same_accounting_source(self):
+        self.work()
+        with chdir(self.ledger.parent):
+            oracle_runner.run_chip_dag(self.repo, self.head, self.head, allow_unfrozen_dry_run=True,
+                                        status_only=True, trial_ledger=self.ledger, budget_ledger=self.budget.name)
+            with self.assertRaisesRegex(ValueError, 'expected external artifact'):
+                oracle_runner.run_chip_dag(self.repo, self.head, self.head, allow_unfrozen_dry_run=True,
+                                            trial_ledger=self.ledger, budget_ledger=Path('bad') / '..' / self.budget.name)
+
+    def test_dag_oracle_failure_can_resume_after_durable_accounting(self):
+        def run(**opts):
+            return oracle_runner.run_chip_dag(self.repo, self.head, self.head, allow_unfrozen_dry_run=True,
+                                              trial_ledger=self.ledger, max_workers=1, **opts)
+        for scheduler in ('frontier', 'wave'):
+            with patch.object(oracle_runner, '_execute_work_in_isolated_scratch', side_effect=ValueError('exit 7')):
+                with self.assertRaisesRegex(ValueError, 'exit 7'):
+                    run(scheduler=scheduler)
+            self.assertTrue(self.budget.is_file())
+            run(status_only=True)
+
+    def test_dag_incomplete_persistence_stays_blocked(self):
+        def run():
+            return oracle_runner.run_chip_dag(self.repo, self.head, self.head, allow_unfrozen_dry_run=True,
+                                              trial_ledger=self.ledger, max_workers=1)
+        with patch('prism_runtime.oracle_sandbox._persist_budget_accounting', side_effect=OSError('full')):
+            with self.assertRaisesRegex(OSError, 'full'):
+                run()
+        with self.assertRaisesRegex(ValueError, 'interrupted'):
+            run()
+
+    def test_explicit_budget_rollback_and_unknown_cost(self):
+        path = self.repo.parent / 'explicit.json'
+        def run(**kw):
+            return oracle_runner.run_work_oracle(self.repo, self.head, self.head, 'W_digital',
+                allow_unfrozen_dry_run=True, budget_ledger=path, **kw)['compute_budget_status']
+        first = run()
+        if first['billing_mode'] == 'metered':
+            self.assertNotIn('spent_usd_cents', first['usage'])
+            self.assertIn('spent_usd_cents', first['unmeasured'])
+        previous = path.read_bytes()
+        second = run(spent_usd_cents=0)
+        self.assertEqual(second['usage']['spent_usd_cents'], 0)
+        path.write_bytes(previous)
+        with self.assertRaisesRegex(ValueError, 'unverified'):
+            run()

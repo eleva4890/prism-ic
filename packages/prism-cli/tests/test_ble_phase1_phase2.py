@@ -86,6 +86,42 @@ class Phase1ProvisionAndSnapshotTests(unittest.TestCase):
 
 
 class Phase2B1CheckStagesTests(unittest.TestCase):
+    def test_measured_binding_failures_survive_gate_and_layer0_rebuild(self):
+        from prism_core.work_contract import evaluate_work_gate, evaluate_integration_gate
+        from prism_core.hg2_dossier import build_manifest
+        from prism_runtime.review_sheet import evaluate_signoff_ssot, hg2_review_md
+        from test_hg2_dossier import MODELS, _audit
+        plan, budget, dag, man, nodes = self._base_signoff_inputs(
+            ['top_connect'], {'top_connect': 'Pass'}, check_stages={'top_connect': 'connectivity'},
+            waived_stages={'drc': 'external drc', 'lvs': 'external lvs', 'pex_post_sim': 'external pex'})
+        def layer0():
+            return build_chip_layer0_signoff(dag_report=dag, hg1_manifest=man, plan=plan, budget=budget,
+                candidate_id='cand_003', official_ci_run_id='ci-1', spent_usd_cents=0, spent_cpu_minutes=0,
+                dag_nodes_def=nodes)
+        audit = _audit(verdict='PASS_TO_HUMAN', findings=[], waivers=[])
+        self.assertIn('UNVERIFIED', hg2_review_md(build_manifest(layer0(), audit, MODELS), audit))
+        for key, node, check, fn in [('work_results', 'W_a', 'startup', evaluate_work_gate),
+                                      ('integration_results', 'I_top', 'top_connect', evaluate_integration_gate)]:
+            meas = dag[key][node]['measurement']
+            meas.update(metrics={}, corners=['tt'])
+            if key == 'work_results':
+                meas.update(schema='prism.work-measurement/v1', work=node, recipe='analog/v1', artifacts={})
+            else:
+                meas.update(schema='prism.integration-measurement/v1', node=node, recipe='top/v1')
+            binding = dict(check=check, planned=1, executed=1, failed=0, dut_sha256=('a' if node == 'W_a' else 'b') * 64)
+            for change in [{}, {'executed': 0}, {'failed': 1}, {'dut_sha256': 'c'*64}]:
+                meas['check_bindings'] = [binding, dict(binding, **change)]
+                gate = fn(plan, budget, meas) if key == 'work_results' else fn(plan, meas)
+                self.assertEqual(gate['result'], 'Fail' if change else 'Pass')
+                layer = layer0()
+                self.assertEqual(layer['all_can_tapeout'], not change)
+                self.assertEqual(next(r for r in layer['nodes'] if r['id'] == node)['check_bindings'], meas['check_bindings'])
+            meas['check_bindings'] = [binding]
+        view = evaluate_signoff_ssot(build_manifest(layer0(), audit, MODELS), audit)
+        self.assertTrue(view['dut_equivalence_ok'])
+        self.assertEqual({b['scope'] for b in view['bindings']}, {'W_a', 'I_top'})
+        self.assertEqual(len(view['coverage']), 2)
+
     def _base_signoff_inputs(self, ig_checks: list[str], measured_ig: dict[str, str], *, check_stages=None, waived_stages=None):
         frozen = 'a' * 40
         dag_doc = {

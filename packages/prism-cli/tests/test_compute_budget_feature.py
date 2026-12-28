@@ -790,7 +790,7 @@ class F3VerificationRegressionTests(unittest.TestCase):
             with self.subTest(second_run=label), TemporaryDirectory(prefix='prism-f3-r2c-') as td:
                 base = Path(td)
                 (base / 'tmp').mkdir()
-                with patch.object(tempfile, 'tempdir', str(base / 'tmp')):  # keep the fallback inside this test
+                with patch.object(Path, 'home', return_value=base), patch.object(tempfile, 'tempdir', str(base / 'tmp')):
                     chain = self._resume_chain(base, max_attempts=2)
                     sidecar = chain.rec_p.with_name('receipts.json.budget.json')
                     before = sidecar.read_bytes()
@@ -798,12 +798,13 @@ class F3VerificationRegressionTests(unittest.TestCase):
                     try:
                         second = chain.resume(2, **{k: base / v for k, v in sources.items()})
                         self.assertEqual(sidecar.read_bytes(), before)
-                        fallbacks = list((base / 'tmp/prism-budget-accounting').glob('*.budget.json'))
+                        fallbacks = list((base / '.local/state/prism/receipt-budgets').glob('*.budget.json'))
                         self.assertEqual(len(fallbacks), 1)
                         mirrored, _ = compute_budget.validate_accounting_document(json.loads(fallbacks[0].read_text()), epoch=1)
                         self.assertEqual(mirrored['attempts_used'], 2)
 
-                        reused = chain.resume(2, revision=chain.head, executes=False)
+                        with patch.object(tempfile, 'tempdir', str(base)):
+                            reused = chain.resume(2, revision=chain.head, executes=False)
                         self.assertEqual(
                             reused['compute_budget_status']['usage']['spent_cpu_ms'],
                             second['compute_budget_status']['usage']['spent_cpu_ms'],

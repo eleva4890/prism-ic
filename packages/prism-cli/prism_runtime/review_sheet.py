@@ -10,6 +10,7 @@ from __future__ import annotations
 from html import escape
 import re
 
+from prism_core.hg2_dossier import unsupported_integrity_objection
 from prism_core.evidence_graph import (
     compile_evidence_graph,
     compile_hg1_evidence_graph,
@@ -471,6 +472,12 @@ def evaluate_signoff_ssot(
         m_txt, tone = format_physical_margin(row)
         enriched_specs.append({**row, 'margin_text': m_txt, 'tone': tone})
 
+    measured = [{**row, 'scope': node['id']} for node in manifest['layer0_ci'].get('nodes', [])
+                for row in node.get('check_bindings', [])]
+    if measured:
+        check_bindings = [*measured, *(check_bindings or [])]
+        coverage = [*({'test': f"{b['scope']}.{b['check']}", 'planned': b['planned'],
+                       'executed': b['executed'], 'failed': b['failed']} for b in measured), *(coverage or [])]
     graph = compile_evidence_graph(
         project=manifest['project'],
         epoch=int((manifest.get('parent_hg1') or {}).get('epoch', 1)),
@@ -495,6 +502,10 @@ def evaluate_signoff_ssot(
     )
     view = project_view(graph, 'hg2_trr', collapse_ai_first=collapse_ai_first)
     bud = view['budget']
+    accounting = manifest['layer0_ci'].get('budget_accounting') or {}
+    cpu_max = int(accounting.get('max_cpu_minutes', 0))
+    # The percentage beside CPU hours must use CPU usage, independent of billing.
+    cpu_pct = round(bud['remaining_cpu_minutes'] * 100 / cpu_max) if cpu_max else 0
     falsify = view['falsify']
     return {
         'overall_status': view['overall_status'],
@@ -510,12 +521,12 @@ def evaluate_signoff_ssot(
         'worst_metric': view['boundary_cliffs']['worst_metric'],
         'trials': view['compare']['trials'],
         'bindings': view['trace']['bindings'],
-        'dut_equivalence_ok': view['trace']['dut_equivalence_ok'],
+        'dut_equivalence_ok': view['trace']['dut_equivalence_ok'] if view['trace']['bindings'] else None,
         'ai_commentary': view['ai_commentary'],
         'loop_posterior': view['loop_posterior'],
         'budget': {
-            'remaining_usd_cents': bud['remaining_usd_cents'],
-            'remaining_pct': bud['remaining_pct'],
+            'remaining_usd_cents': bud['remaining_usd_cents'] if accounting.get('usage_verified') is True else None,
+            'remaining_pct': cpu_pct,
             'remaining_cpu_h': round(bud['remaining_cpu_minutes'] / 60.0, 2),
             'attempts_used': bud['attempts_used'],
             'attempts_max': bud['attempts_max'],
@@ -571,6 +582,23 @@ def hg2_review_md(
     )
     l0 = manifest['layer0_ci']
     l1 = manifest['layer1_reviewer']
+    # Keep objections visible above the fold, while reserving AI prose for the appendix.
+    objections = []
+    links = audit.get('integrity_finding_ids', {})
+    integrity = audit.get('integrity_checks') or {}
+    if integrity and unsupported_integrity_objection(audit):
+        objections.append('* ⚠️ **Layer-0 停止** — integrity_finding_ids の対応情報が不完全です。')
+    for key, ok in integrity.items():
+        if ok:
+            continue
+        ids = links.get(key) if isinstance(links, dict) else None
+        refs = ', '.join(_cell_safe(f'{r["id"]} ({r["evidence_ref"]})') for r in audit['findings']
+                         if isinstance(ids, list) and r['id'] in ids)
+        action = '人間が物理的影響を裁定'
+        if key in ('hg1_oracle_intact', 'test_conditions_valid'):
+            action = (f'凍結・測定証拠を再照合 — hg1_freeze_intact={l0["hg1_freeze_intact"]}, '
+                      f'CI={_cell_safe(str(l0["official_ci_run_id"]))}, must_checks={len(l0["must_checks"])}')
+        objections.append(f'* ⚠️ 要照合 `{key}`（{action}）｜指摘と根拠: {refs or "対応未確認"}')
     bud = ev['budget']
     cand = manifest['candidate_id']
     prev_cand = manifest['fallback_archive_refs'][0] if manifest.get('fallback_archive_refs') else None
@@ -585,7 +613,10 @@ def hg2_review_md(
     l0_ok = len(ev['hard_blockers']) == 0 and bool(l0.get('all_can_tapeout')) and bool(l0.get('hg1_freeze_intact'))
     l0_badge = '🟢 **PASS**（全評価済 Hard Spec 適合・HG1 凍結基準無改ざん）' if l0_ok else f'🔴 **BLOCKED**（Hard Blocker: `{len(ev["hard_blockers"])} 件` — Waiver 不可）'
     pnd_badge = f'🟡 **PENDING ({len(ev["pending_checks"])} 件)**（必須検証未完了 — Waiver 代替不可）' if ev['pending_checks'] else '🟢 **COMPLETE**（必須検証全件完了）'
-    dut_badge = '🟢 **VERIFIED**（全テストベンチ同一 DUT）' if ev.get('dut_equivalence_ok', True) else '🔴 **MISMATCH**（テストベンチ間 DUT 不一致検出）'
+    dut_badge = '⚪ **UNVERIFIED**（DUT 照合情報なし）'
+    if ev.get('bindings'):
+        dut_badge = ('🟢 **VERIFIED**（提示されたノード内の DUT が一致）' if ev['dut_equivalence_ok']
+                     else '🔴 **MISMATCH**（テストベンチ間 DUT 不一致検出）')
 
     lines = [
         f'# [HG2] Pre-Tapeout Signoff Review: {manifest["project"]}',
@@ -595,6 +626,7 @@ def hg2_review_md(
         f'* **Layer 0 · Automated Signoff**: {l0_badge}',
         f'* **Mandatory Verification Scope**: {pnd_badge}　｜　**DUT Equivalence**: {dut_badge}',
         f'* **Layer 1 · Independent Peer Review (`{l1["model_id"]}`)**: `{l1["verdict"]}`（P0: `{l1["p0_count"]}` ／ Waivable Risk: `{len(ev["waivable_risks"])}`）',
+        *objections,
         f'* **Signoff Manifest & Evidence Graph**: [`hg2_manifest.json`]({manifest_link})',
         '',
         '---',
@@ -607,7 +639,7 @@ def hg2_review_md(
         f'| **Hard Blocker（免除不可）** | **`{len(ev["hard_blockers"])} 件`** | 必須仕様違反・DUT 不一致・Layer-0 失格・Reviewer P0 |',
         f'| **Pending Check（免除不可）** | **`{len(ev["pending_checks"])} 件`** | 必須検証の未完了・網羅性不足・未検証前提（Waiver 代替不可） |',
         f'| **Waivable Risk（人間裁定）** | **`{len(ev["waivable_risks"])} 件`** | 許容可能な残留リスク（明示的 Accept が必要） |',
-        f'| **残リソース / 試行枠** | 計算資源 `{bud["remaining_cpu_h"]:.1f} CPU-h`（残 {bud["remaining_pct"]}%） · `{_budget_units(bud["remaining_usd_cents"])}` | 試行 `{bud["attempts_used"]} / {bud["attempts_max"]}`{" ⚠️ 追加試行には裁定が必要" if bud["attempts_exhausted"] else ""} |',
+        f'| **残リソース / 試行枠** | 計算資源 `{bud["remaining_cpu_h"]:.1f} CPU-h`（残 {bud["remaining_pct"]}%） · `{_budget_units(bud["remaining_usd_cents"]) if bud["remaining_usd_cents"] is not None else "利用額未確認"}` | 試行 `{bud["attempts_used"]} / {bud["attempts_max"]}`{" ⚠️ 追加試行には裁定が必要" if bud["attempts_exhausted"] else ""} |',
         f'| **Approve Tapeout 可否** | **{"🟢 選択可能" if ev["tapeout_allowed"] else "🔴 選択不可（Unavailable）"}** | {_cell_safe(ev["allowed_actions"]["APPROVE_TAPEOUT"]["reason"])} |',
         '',
     ]
@@ -862,11 +894,6 @@ def hg2_review_md(
         '',
         f'* **Architect Design Rationale (`ai_unverified`)**: {architect_rationale or "HG1 で凍結した Hard Spec と安定性・電力トレードオフを満たす構成を採用。"}',
         f'* **Independent Peer Reviewer (`{l1["model_id"]}`, `ai_unverified`)**: {audit["rationale"]}',
-        *[f'* 要照合 `{key}`（{action}）｜指摘と根拠: {refs}'
-          for key, ok in (audit.get('integrity_checks') or {}).items() if not ok
-          for action in ['凍結・測定証拠を再照合' if key in ('hg1_oracle_intact', 'test_conditions_valid') else '人間が物理的影響を裁定']
-          for refs in [', '.join(f'{r["id"]} ({r["evidence_ref"]})' for r in audit['findings']
-                                  if r['id'] in (audit.get('integrity_finding_ids') or {}).get(key, [])) or 'Layer-0 停止']],
         '<!-- AI_COMMENTARY_END -->',
         '',
     ])
@@ -899,7 +926,7 @@ def hg2_review_md(
         '---',
         '',
         '## 5. Bayesian Regret Stopping & Decision Options（不確実性・期待後悔と選択肢）',
-        f'現在残高：**計算資源 `{bud["remaining_cpu_h"]:.1f} CPU-h`（残 {bud["remaining_pct"]}%） ／ `{_budget_units(bud["remaining_usd_cents"])}`**{att_note}{deadline_note}',
+        f'現在残高：**計算資源 `{bud["remaining_cpu_h"]:.1f} CPU-h`（残 {bud["remaining_pct"]}%） ／ `{_budget_units(bud["remaining_usd_cents"]) if bud["remaining_usd_cents"] is not None else "利用額未確認"}`**{att_note}{deadline_note}',
         '',
     ])
     if lp_unc and lp_reg:

@@ -180,7 +180,7 @@ function makeCtx({
     },
     async shell(cmd, opts) {
       calls.push({ kind: 'shell', cmd, env: opts?.env });
-      if (cmd.includes('git rev-parse HEAD')) {
+      if (cmd.includes('git rev-parse HEAD') || cmd.includes('git rev-parse --verify')) {
         return { exitCode: 0, stdout: 'e'.repeat(40) + '\n', stderr: '' };
       }
       if (cmd.includes('git status --porcelain')) {
@@ -257,6 +257,7 @@ function makeCtx({
       }
       const payload = {
         schema: 'prism.ralplan-evidence/v1',
+        commit_sha: 'e'.repeat(40),
         status: evidenceStatus,
         snapshot_sha256: SNAP,
         min_reserve_permille: evidenceMinReserve,
@@ -1275,10 +1276,10 @@ test('r22 J-03/J-04/J-05/J-07/V-26/V-28: initial MECHANICAL_BLOCKED repair entry
         const { ctx: j03Ctx } = makeCtx({ interviewReady: true });
         const origJ03Shell = j03Ctx.shell;
         j03Ctx.shell = async (cmd, opts) => {
-          if (cmd.includes('git rev-parse HEAD')) {
+          if (cmd.includes('git rev-parse HEAD') || cmd.includes('git rev-parse --verify')) {
             return { exitCode: 0, stdout: `${headSha}\n`, stderr: '' };
           }
-          if (cmd.includes('git add -- governance verify')) {
+          if (cmd.includes('git add -- ')) {
             gitOps.push('add');
             return { exitCode: 0, stdout: '', stderr: '' };
           }
@@ -1287,7 +1288,7 @@ test('r22 J-03/J-04/J-05/J-07/V-26/V-28: initial MECHANICAL_BLOCKED repair entry
             headSha = headSha === '1'.repeat(40) ? '2'.repeat(40) : '5'.repeat(40);
             return { exitCode: 0, stdout: '', stderr: '' };
           }
-          if (cmd.includes('git update-ref') || cmd.includes('git reset --hard')) {
+          if (cmd.includes('git update-ref') || cmd.includes('git reset --keep')) {
             gitOps.push(cmd.includes('reset') ? `reset:${opts?.env?.PRISM_PREV_HEAD}` : `quar:${opts?.env?.PRISM_QUAR_REF}`);
             if (cmd.includes('reset')) headSha = opts?.env?.PRISM_PREV_HEAD ?? headSha;
             return { exitCode: 0, stdout: '', stderr: '' };
@@ -1389,7 +1390,7 @@ test('r22 J-03/J-04/J-05/J-07/V-26/V-28: initial MECHANICAL_BLOCKED repair entry
         writeFileSync(join(repoDir, 'verify/run_work.py'), 'LIMIT_MIN = 20\n');
         const origRelStepShell = j03Ctx.shell;
         j03Ctx.shell = async (cmd, opts) => {
-          if (cmd.includes('git rev-parse HEAD')) return { exitCode: 0, stdout: `${headSha}\n`, stderr: '' };
+          if (cmd.includes('git rev-parse HEAD') || cmd.includes('git rev-parse --verify')) return { exitCode: 0, stdout: `${headSha}\n`, stderr: '' };
           if (cmd.includes('git commit -m')) {
             headSha = '4'.repeat(40);
             return { exitCode: 0, stdout: '', stderr: '' };
@@ -1398,7 +1399,7 @@ test('r22 J-03/J-04/J-05/J-07/V-26/V-28: initial MECHANICAL_BLOCKED repair entry
             gitOpsRel.push(`quar:${opts?.env?.PRISM_QUAR_REF}`);
             return { exitCode: 0, stdout: '', stderr: '' };
           }
-          if (cmd.includes('git reset --hard')) {
+          if (cmd.includes('git reset --keep')) {
             gitOpsRel.push(`reset:${opts?.env?.PRISM_PREV_HEAD}`);
             headSha = opts?.env?.PRISM_PREV_HEAD ?? headSha;
             return { exitCode: 0, stdout: '', stderr: '' };

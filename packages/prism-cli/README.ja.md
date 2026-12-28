@@ -60,11 +60,19 @@
 | `compile-graph` | — | 任意 | `dag.yaml`・`plan.json`・`budget.yaml` を静的コンパイルし、推移的 `write_scope`・爆発半径・クリティカルパス（`prism.compiled-graph/v1`）を出力 | 読み取りのみ（`--revision` または作業ツリー）。`write_scope` 重複や不整合で即停止 |
 | `pre-hg1-diff` | — | 任意 | 2 コミット間の `governance/`・`verify/` の上限・コーナー・検証定数の差分を機械抽出し緩和を検知（`prism.pre-hg1-diff/v1`） | 読取専用。`--fail-on-relaxation` 指定時は緩和検知で終了コード 2 |
 | `spice-check` | — | 任意 | 回路ファイル（`.spice`/`.cdl`）のドット命令注入・負値・非許可素子を検査（`prism.spice-guard/v1`） | 読取専用。適合で 0、違反で 1 |
-| `schema` | — | 任意 | 全 11 種 AI 出力の構造化 JSON Schema 一覧（`--list`）・出力（`--name`）・二段階検疫（`--validate`） | `--root`/`--work` 指定時は `plan.json` の `write_scope` や割当モデルを動的 `enum` 束縛。`--validate` は合格 0、違反時は修復指示付きで 1 |
+| `schema` | — | 任意 | 全 12 種 AI 出力の構造化 JSON Schema 一覧（`--list`）・出力（`--name`）・二段階検疫（`--validate`） | `--root`/`--work` 指定時は `plan.json` の `write_scope` や割当モデルを動的 `enum` 束縛。`--validate` は合格 0、違反時は修復指示付きで 1 |
 | `toolchain` | — | 任意 | チップ宣言の PDK・EDA 版に対する導入計画（`plan`：`toolchain.lock.json` 生成）および実環境・最小動作検証（`check`）（[ツール導入ガイド](../../docs/toolchain.ja.md)） | チップ内は読取専用。`plan` はチップ外へ lock を出力。`check` は全一致で 0、不足・版不一致で 1 |
 | `oracle-amend` | — | 任意 | HG1 凍結後のオーナー署名付き Oracle 修正（`approve` / `list`、Epoch あたり上限内での `verify/*` バグ修正、H-3） | チップ外の署名・ハッシュ連鎖台帳に記録。仕様・予算・契約の変更は拒否 |
 
 Undine の `review` は Epoch 1 の `hg1_skeleton` のみ。`--dac-numerics` は DAC 限定で `--json` が必要。`hg1-request` と `ci-verify` の追加引数は各モードの手順に従う。DAC Work の外部照合は `undine-work --receipt` を使う。
+
+## 計算予算と審査資料
+
+- 探索を再開するときは同じ外部台帳を指定します。試行履歴、対応する `.budget.json`、各 `.lock` を一緒に保管してください。消費記録の確定した Oracle 失敗は予算内で再試行できます。中断や消失で使用量が不明な場合は、整合性を確認した一式を復元します。ロック記録を削除して再開しないでください。
+- 読み取り専用の `--receipts-in` には `~/.local/state/prism/receipt-budgets` を使います。同じ実行ユーザーとホームを維持してください。旧版の一時領域にだけ記録がある場合は、移行前にその記録を保全してください。
+- `oracle-work` と `oracle-dag` の予算停止は終了値 2 です。`oracle-dag --status-only` の照会成功は 0 です。実行可否は JSON の `compute_budget_status` で確認します。探索は取得した使用量を検査します。未計測の従量料金は `usage` から省き `unmeasured` に示します。正式な HG2 では必要な使用量の確認が必要です。
+- Pi は `schema --validate critic_review --review-context <file>` で前回の指摘 ID と今回の証拠を渡します。Layer 0 失敗時は `schema --validate hg2_reviewer_audit --input <audit> --layer0 <layer0>` で同じ候補の停止状態を照合します。
+- 同じキャッシュまたは再開ディレクトリを維持してください。`prism pre-hg1-diff --root . --base <commit> --full-out <新規の外部ファイル> --json` で全件を取得できます。許可する変更の `file`、`target`、`before`、`after` を省略せず JSON 配列にし、その外部ファイルを Pi の `approved_relaxations_path` に指定します。
 
 ## 設定と失効の読み方
 

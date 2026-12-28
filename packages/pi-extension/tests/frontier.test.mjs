@@ -276,3 +276,32 @@ test('R-06 partial rows cannot mask changed HG2 targets, and an ID can span two 
   assert.equal((await review([x, b], [b, x])).attemptsUsed, 2);
   assert.equal((await review([x, { ...b, id: '' }], [b, x])).attemptsUsed, 2);
 });
+
+test('common review: repairs consume each row once and archive changed decisions', async () => {
+  async function review(group, before, after, archived = []) {
+    let n = 0;
+    return runStructuredSubagent(mkCtx(undefined, archived), {
+      role: 'prism-reviewer', label: 'Critic', schemaName: 'critic_review',
+      outputSchema: { type: 'object', additionalProperties: false, required: ['rationale'],
+        properties: { verdict: {}, [group]: {}, rationale: {} } },
+      task: 'Review', data: {}, invoke: async () => n++ === 0 ? { verdict: 'REJECT', [group]: before }
+        : { verdict: 'REJECT', rationale: 'Rechecked', [group]: after },
+    });
+  }
+  const x = { id: 'X', node: 'W_a', check: 'PEX' };
+  const y = { ...x, check: 'LVS' };
+  const partial = { id: 'X', node: 'W_a' };
+  const archived = [];
+  await assert.rejects(review('hg2_closure_items', [x, partial], [x, { ...y, id: 'Z' }], archived), /fresh review/);
+  assert.equal(archived.at(-1).fresh_review_required, true);
+  assert.equal((await review('hg2_closure_items', [partial, x], [x, y])).attemptsUsed, 2);
+  assert.equal((await review('findings', [{ ...x, severity: ' p2 ' }], [{ ...x, severity: 'P2' }])).attemptsUsed, 2);
+  await assert.rejects(review('findings', [x], []), /fresh review/);
+  await assert.rejects(review('findings', [{ ...x, severity: 'p0' }], [{ ...x, severity: 'P2' }]), /fresh review/);
+  await assert.rejects(review('p1_findings', [x], []), /fresh review/);
+  await assert.rejects(review('p0_loopholes', ['missing details'], []), /fresh review/);
+  await assert.rejects(review('findings', { ...x, severity: 'P0' }, []), /fresh review/);
+  assert.equal((await review('findings', [{ ...x, severity: 'p0' }], [{ ...x, severity: 'P0' }])).attemptsUsed, 2);
+  assert.equal((await review('findings', [x], [{ ...x, severity: 'P1' }])).attemptsUsed, 2);
+  assert.equal((await review('prior_issue_reviews', [], [{ issue_id: 'X', disposition: 'unresolved' }])).attemptsUsed, 2);
+});

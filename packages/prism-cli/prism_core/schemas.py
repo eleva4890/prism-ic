@@ -3,7 +3,7 @@
 Localizes Oh-My-Pi's `structured-subagent` / `submit_result` / `--output-schema` architecture
 for PRISM's zero-trust Mixed-Signal IC workflows (zero external dependencies, zero floats):
 1. Exports strict LLM-tool-compatible JSON Schemas (`additionalProperties: False`, exact integers)
-   for all 9 PRISM agent deliverables across Pre-HG1, Post-HG1 Micro/Meso Loops, HG2, and Macro EDV.
+   for all 12 PRISM agent deliverables across Pre-HG1, Post-HG1 Micro/Meso Loops, HG2, and Macro EDV.
 2. Dynamically binds `enum` constraints to a chip's compiled `plan.json` (e.g. restricting Builder
    `work_design_patch` file paths strictly to `write_scope` and Pre-Mortem `mitigation_ref.work`
    to declared `Work` IDs).
@@ -883,6 +883,14 @@ def validate_structured_output(
             replies = payload.get('prior_issue_reviews', [])
             p0s = [item['id'] for item in payload['p0_loopholes']]
             reviewed = [item['issue_id'] for item in replies]
+            from .pre_hg1_ralplan import review_token
+            try:
+                for ident in [*p0s, *reviewed, *(item['id'] for item in payload['p1_findings'])]:
+                    review_token(ident)
+                for reply in replies:
+                    review_token(reply['evidence_ref'], 256)
+            except ValueError as exc:
+                errors.append({'path': '$', 'code': 'review_identity', 'message': str(exc)})
             if len(set(reviewed)) != len(reviewed) or len(set(p0s)) != len(p0s) or any(
                 (row['disposition'] == 'resolved' and row['issue_id'] in p0s) or
                 (row['disposition'] != 'resolved' and payload['verdict'] == 'APPROVE') for row in replies

@@ -3,6 +3,7 @@ import json
 import unittest
 
 from prism_core.pre_hg1_diff import compute_pre_hg1_condition_diff
+from prism_runtime.documents import parse_quantities
 
 
 def changes(before, after, path='governance/plan.json'):
@@ -11,7 +12,7 @@ def changes(before, after, path='governance/plan.json'):
             return {}
         return {path: value if isinstance(value, bytes) else json.dumps(value).encode()}
 
-    return compute_pre_hg1_condition_diff(files(before), files(after), full=True)['relaxations']
+    return compute_pre_hg1_condition_diff(files(before), files(after), full=True, parse_budget=parse_quantities)['relaxations']
 
 
 class PermissionTests(unittest.TestCase):
@@ -90,3 +91,61 @@ class PriorReviewTests(unittest.TestCase):
                     [{**rows[0], 'evidence_ref': 'walking_skeleton_evidence.old'}, *rows[1:]]]:
             with self.assertRaises(ValueError):
                 validate_prior_issue_reviews({**review, 'prior_issue_reviews': bad}, ids, current)
+
+class CrossReviewTests(unittest.TestCase):
+    def test_guard_replaced_or_shifted(self):
+        path = 'verify/test.py'
+        old = b'LIMIT_MAX = 10\nif not check_lvs(): raise ValueError()\nrun()\n'
+        for new in [b'LIMIT_MAX = 10\nMIN_X = 2\nrun()\n',
+                    b'LIMIT_MAX = 9\ndef helper(): return 3\nrun()\n',
+                    b'# comment\nLIMIT_MAX = 9\nrun()\n']:
+            self.assertTrue(changes(old, new, path))
+        self.assertFalse(changes(old, b'def helper(): return 3\n' + old, path))
+        self.assertTrue(changes(b'ok = value < 4', b'ok = True', path))
+        self.assertTrue(changes(b'LIMIT_MAX = 10; verify()', b'LIMIT_MAX = 9', path))
+        for replacement in [b'1', b'2']:
+            a = changes(b'limit = 10', b'limit = f(' + replacement + b')', path)
+            self.assertTrue(any(replacement.decode() in row['after'] for row in a))
+
+    def test_overwrites_and_compound_predicates_need_distinct_permissions(self):
+        path = 'verify/pass.py'
+        for before, write in [
+            ('def score(m):\n    ok = m < 50\n', 'ok = True'),
+            ('def score(ok):\n', 'ok = True'),
+            ('def score(m):\n    ok, reason = measure(m)\n', 'ok = True'),
+            ('def score(m):\n    for ok in m: pass\n', 'ok = True'),
+            ('def score(m):\n    ok = m\n', 'ok["checks"] = "Pass"'),
+        ]:
+            tail = '    return ok\n'
+            self.assertTrue(changes((before + tail).encode(), (before + '    ' + write + '\n' + tail).encode(), path))
+        old = b'def qualify(x):\n    if x.reset: return x.is_ready\n    return x.ok\n'
+        def approvals(guard):
+            new = old.replace(b'x.reset', guard).replace(b'x.is_ready', b'True')
+            return {tuple(r[k] for k in ('file', 'target', 'before', 'after')) for r in changes(old, new, path)}
+        self.assertTrue(approvals(b'x.emergency') - approvals(b'x.reset'))
+        conditional = b'def check(x):\n    MAX_DELAY = 500\n    if x.slow: MAX_DELAY = 100\n    return x.delay <= MAX_DELAY\n'
+        self.assertTrue(changes(conditional, conditional.replace(b'slow', b'fast').replace(b'100', b'90'), path))
+        measured = b"MAX_DELAY = 100\ndef qualify(x):\n    return x['#cycles'] >= 10\n"
+        tightened = measured.replace(b'100', b'90')
+        self.assertTrue(changes(measured, tightened.replace(b'>= 10', b'>= 1'), path))
+        self.assertFalse(changes(measured, tightened.replace(b'>= 10', b'>= 10  # comment'), path))
+        self.assertFalse(changes(old, b'NEW_LIMIT_MAX = 9\n' + old, path))
+
+    def test_opaque_source_and_real_limits(self):
+        import hashlib
+        a = b'# coding: latin-1\nif label != "\xa3": raise ValueError()\n'
+        b = a.replace(b'\xa3', b'\xa4')
+        diff = changes(a, b, 'verify/test.py')
+        self.assertTrue(any(r['before'] == hashlib.sha256(a).hexdigest() and
+                            r['after'] == hashlib.sha256(b).hexdigest() for r in diff))
+        for limit, expected in [(10, True), (1, False)]:
+            self.assertEqual(bool(changes({'abort_policy': {'stagnation_limit': 3}},
+                                          {'abort_policy': {'stagnation_limit': limit}})), expected)
+
+    def test_budget_flow_and_defaults(self):
+        path = 'governance/budget.yaml'
+        old = b'total:\n  area: 100\nreserve: {area: 20}\n'
+        self.assertTrue(changes(old, old.replace(b'  area: 100', b'  {area: 200}'), path))
+        self.assertTrue(changes(old, old.replace(b'20', b'10'), path))
+        self.assertTrue(changes(old, old + b'reserve_policy: {min_reserve_permille: 50, rationale: test}\n', path))
+        self.assertFalse(changes(old, b'total: {area: 100}\nreserve: {area: 20}\n', path))
