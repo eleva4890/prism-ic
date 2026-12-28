@@ -14,6 +14,40 @@ from test_hg2_dossier import MODELS, _audit, _layer0
 
 
 class HumanReviewTests(unittest.TestCase):
+    def test_design_notes_preserve_source_items_and_separate_their_timing(self):
+        from prism_runtime.hg1_review_sheet import _design_notes
+        adr = {'follow_ups': ['完了報告', '凍結前に仕様を照合', '承認後にジッタを測定'],
+               'consequences': ['端子は固定', '配置を再検討']}
+        before = deepcopy(adr)
+        note = _design_notes({'non_negotiable': ['安全', '消費電流']}, adr)
+        for item in [*adr['follow_ups'], *adr['consequences'], '安全', '消費電流']:
+            self.assertIn('* ' + item, note)
+        self.assertIn('計画作成時', '\n'.join(note))
+        self.assertEqual(adr, before)
+
+    def test_hash_locations_do_not_hide_evidence_or_measurements(self):
+        from prism_runtime.review_prose import review_with_appendix
+        first, second = 'a' * 64, 'B' * 64
+        paper = review_with_appendix(f'PLL 500 MHz {first} {second} {first}', '## Appendix. Evidence Manifest\n原文')
+        body, appendix = paper.split('## Appendix.')
+        self.assertIn('PLL 500 MHz', body)
+        self.assertEqual(body.count('〔照合値1〕'), 2)
+        self.assertEqual(body.count('〔照合値2〕'), 1)
+        for sha in (first, second):
+            self.assertNotIn(sha, body)
+            self.assertEqual(appendix.count(sha), 1)
+        self.assertIn('原文', appendix)
+
+    def test_hg2_embedded_digest_only_in_evidence(self):
+        audit = _audit(verdict='BLOCK')
+        sha = 'ab' * 32
+        audit['rationale'] = '発振の再現条件を確認 ' + sha
+        paper = hg2_review_md(build_manifest(_layer0(all_ok=False, hard_blockers=['failed']), audit, MODELS), audit)
+        body, appendix = paper.split('## Appendix.')
+        self.assertNotIn(sha, body)
+        self.assertIn('発振の再現条件を確認', body)
+        self.assertIn(sha, appendix)
+
     def test_absence_is_not_measurement(self):
         audit = _audit(verdict='BLOCK')
         manifest = build_manifest(_layer0(all_ok=False, hard_blockers=['failed']), audit, MODELS)

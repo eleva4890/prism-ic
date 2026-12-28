@@ -320,28 +320,32 @@ def _review_summary(ssot, record, comparison):
              '- 状態　' + ('人間の判断待ち' if ssot['freeze_allowed'] else '承認保留'),
              f"- HG2必須引継ぎ　{len(ssot['hg2_closure_items'])}件　検証先未確認・参考　{len(ssot['unconfirmed_items'])}件"]
     if owners:
-        lines.extend(['- 前提の受容は予算変更や必須検証の免除を含みません。',
-                      '- 異議・前提の一括裁定 SHA-256　' + review['review_acceptance_sha256']])
+        lines.append('- 前提を受け入れても、予算は増えず、必須検証も免除されません。')
     if not last['planner_blueprint']['pre_mortem']:
         lines.append('- Pre-Mortem リスク分析の提示なし')
     from .hg1_review_sheet import _cell_safe as cell
     ssot['decision_summary'] = [*lines, '']
     detail = ['### 重大異議と回答', '']
+    outcomes = {'resolved': '解消済み', 'unresolved': '未解決', 'disappeared': '再掲なし・解消根拠なし',
+                'interrupted': '再審議中断', 'deferred': '延期', 'rebutted': '反証', 'revised': '修正',
+                'pending': '人間の判断待ち'}
     for item in items:
         reply = item.get('planner_response') or {}
         if not isinstance(reply, dict):
             reply = {'explanation': reply}
-        detail.extend([f"#### {cell(item['issue_id'])} ・ {cell(item['role'])} ・ 第{item['iteration']}巡 ・ {cell(item['state'])}",
-                       f"* **対象**　{cell(item.get('scope', '—'))}　{cell(item['summary'])}",
+        decision = reply.get('response', '未提出')
+        detail.extend([f"#### {cell(item['issue_id'])} ・ {cell(item['role'])} ・ 第{item['iteration']}巡 ・ {cell(outcomes.get(item['state'], item['state']))}",
+                       f"* **対象**　{cell(item.get('scope') or '記載なし')}",
+                       f"* **監査側の懸念**　{cell(item['summary'])}",
                        f"* **根拠**　{cell(item.get('evidence_ref') or '記載なし')}（{LABELS[item.get('reference_status', 'unspecified')]}）",
-                       f"* **Architect の回答**　{cell(reply.get('response', '未提出'))}　{cell(reply.get('explanation', ''))}",
-                       f"* **再評価**　{cell(item.get('review_reason') or item.get('reason') or item['state'])}",
+                       f"* **Architect の回答**　{cell(outcomes.get(decision, decision))}　{cell(reply.get('explanation', ''))}",
+                       f"* **再評価**　{cell(item.get('review_reason') or item.get('reason') or '理由の記載なし')}",
                        f"* **解消に必要な確認**　{cell(item.get('required_bad_fixture') or '個別の解消条件は未提示')}", ''])
     if not items:
         detail.append('重大異議なし')
     detail.extend(['', '### 持ち主が判断する前提', ''])
     for item in owners:
-        detail.append(f"* **{cell(item['id'])}**　{cell(item['scope'])}　{cell(item['summary'])}（{cell(item['selected_state'])}）")
+        detail.append(f"* **{cell(item['id'])}**　{cell(item['scope'])}　{cell(item['summary'])}（{cell(outcomes.get(item['selected_state'], item['selected_state']))}）")
     if not owners:
         detail.append('該当なし')
     ssot['review_rows'] = [*detail, '']
@@ -381,7 +385,8 @@ def assemble_hg1_review(ssot, record, comparison, card, visuals):
     ssot['visual_names'] = list(visuals)
     appendix = _review_summary(ssot, record, comparison)
     body = hg1_pdr_review_md(ssot, manifest_link='./hg1_manifest.json')
-    return body + '\n\n' + card.replace('## [HG1]', '### [HG1]') + '\n\n' + appendix
+    from .review_prose import review_with_appendix
+    return review_with_appendix(body + '\n\n' + card.replace('## [HG1]', '### [HG1]'), appendix)
 
 
 def compile_hg1_pdr_bundle(

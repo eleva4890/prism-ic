@@ -656,11 +656,11 @@ def hg2_review_md(
     lines = [
         f'# [HG2] Pre-Tapeout Signoff Review: {manifest["project"]}',
         '',
-        f'* **Overall Gate Verdict (Evidence Graph SSOT)**: {status_banner}',
+        f'* **総合判定**: {status_banner}',
         f'* **Candidate**: `{cand}`{archive_note}　｜　**Spec Baseline**: `HG1 Rev. {manifest["parent_hg1"]["epoch"]}`',
-        f'* **Layer 0 · Automated Signoff**: {l0_badge}',
-        f'* **Mandatory Verification Scope**: {pnd_badge}　｜　**DUT Equivalence**: {dut_badge}',
-        f'* **Layer 1 · Independent Peer Review (`{l1["model_id"]}`)**: `{l1["verdict"]}`（P0: `{l1["p0_count"]}` ／ Waivable Risk: `{len(ev["waivable_risks"])}`）',
+        f'* **必須検査 · Automated Signoff**: {l0_badge}',
+        f'* **検証の進み具合**: {pnd_badge}　｜　**試験間での回路の一致**: {dut_badge}',
+        f'* **独立監査 (`{l1["model_id"]}`)**: `{l1["verdict"]}`（P0: `{l1["p0_count"]}` ／ Waivable Risk: `{len(ev["waivable_risks"])}`）',
         *objections,
         f'* **署名対象と測定証拠**　[HG2 manifest]({manifest_link})',
         '',
@@ -943,6 +943,8 @@ def hg2_review_md(
         lines.append('')
 
     lines.extend(['### 独立監査の指摘と根拠', ''])
+    if not audit.get('findings'):
+        lines.append('監査票に個別の指摘はありません。必須検証の結果は第1章を参照してください。')
     for finding in audit.get('findings', []):
         lines.extend([f"* **{_cell_safe(finding['id'])} ・ {finding['severity']}**　{_cell_safe(finding['node'])}　{_cell_safe(finding['summary'])}",
                       f"* 根拠　{_cell_safe(finding['evidence_ref'])}　対応する例外　{_cell_safe(finding.get('waiver_id') or 'なし')}"])
@@ -952,12 +954,12 @@ def hg2_review_md(
     # Cognitive Independence Protection: AI interpretations are placed AFTER all mechanical tables, plots, and waivers!
     ai_tag = 'COLLAPSED' if (ev.get('ai_commentary') or {}).get('collapse_by_default', True) else 'OPEN'
     lines.extend([
-        '### 4.3 AI Interpretation & Peer Review Commentary（`origin: ai_unverified` — 物理証拠の確認後に参照）',
+        '### 設計担当と監査担当の補足',
         f'<!-- AI_COMMENTARY_START:{ai_tag} -->',
-        '> ⚠️ **Cognitive Independence Guard (`origin: ai_unverified`)**: AI の説明・所見は機械的証拠（`verifies`）ではありません。上の図面・波形・境界条件からご自身の判断を形成した後に、見落とし確認の補助として参照してください。',
+        '> 以下はAIの所見です。測定結果と分けて確認してください。',
         '',
-        f'* **Architect Design Rationale (`ai_unverified`)**: {architect_rationale or "未提出（Architect の設計記録なし）"}',
-        f'* **Independent Peer Reviewer (`{l1["model_id"]}`, `ai_unverified`)**: {_cell_safe(audit["rationale"])}',
+        f'* **設計担当の説明**　{architect_rationale or "未提出（Architect の設計記録なし）"}',
+        f'* **監査担当の見解**　{_cell_safe(audit["rationale"])}',
         '<!-- AI_COMMENTARY_END -->',
         '',
     ])
@@ -1004,7 +1006,7 @@ def hg2_review_md(
             f'| **Loop 2 · Meso Transfer** | 隣接 Work 余剰移譲 ＋ Stale 再検証 (`σ_coupling`) | `{_regret_pts(me_act.get("evi_cents", 0))}` | `{_regret_pts(me_act.get("cost_cents", 0))}` | **`{_regret_pts(me_act.get("net_regret_reduction_cents", 0), signed=True)}`** | {"🟢 **早期昇格推奨**" if rec_tr == "ESCALATE_MESO_TRANSFER" else "移譲不要"} |',
             f'| **Loop 3 · Macro / ECO** | 別トポロジ探索または HG1 仕様再設定 | `{_regret_pts(ma_act.get("evi_cents", 0))}` | `{_regret_pts(ma_act.get("cost_cents", 0))}` | **`{_regret_pts(ma_act.get("net_regret_reduction_cents", 0), signed=True)}`** | {"🟢 **推奨**" if rec_tr in ("PROPOSE_SCRAP_AND_REBUILD", "ESCALATE_MACRO_ECO") else ("Fallback 保護可" if ma_act.get("fallback_protected") else "予備選択肢")} |',
             '',
-            '### 5.2 Sovereign Decision Feasibility（人間の最終決裁オプション）',
+            '### 持ち主が選べる対応',
         ])
 
     lines.extend([
@@ -1018,15 +1020,17 @@ def hg2_review_md(
         lines.append(f"| {action['label']} | {_cell_safe(action['reason'])} | {state} |")
     from prism_core.canonical import digest
     from prism_core.hg2_dossier import bind_signoff_state
+    from .review_prose import review_with_appendix
     lines.extend(['', '## 6. Human Sign-off（最終裁定）', '',
                   f"* 対象　{_cell_safe(cand)} ・ HG1 Epoch {manifest['parent_hg1']['epoch']}",
                   '* **APPROVE TAPEOUT（UNAVAILABLE）**　' + ev['headline_reason'] if not ev['tapeout_allowed'] else '* 署名・必要な受容を待っています。',
                   '* 必要な Waiver ID　' + ', '.join(manifest.get('required_waiver_ids') or ['なし']),
                   '* 外部台帳で対象を照合し、正式な署名手順で裁定してください。このページでは署名できません。',
-                  '', '## Appendix. Evidence Manifest（一次証拠と再現資料）', '',
+                  ''])
+    appendix = ['## Appendix. Evidence Manifest（一次証拠と再現資料）', '',
                   '* [HG2 manifest](./hg2_manifest.json)　' + _short_sha(digest(bind_signoff_state(manifest, ev))) if 'approval_authority' in manifest else '正式な署名対象は未提示',
                   '* HG1　' + _short_sha(manifest['parent_hg1'].get('manifest_sha256', '未提示')),
                   '* [検証詳細](./HG2_DOSSIER.md) ・ [独立監査票](./REVIEWER_AUDIT.md) ・ [Evidence Graph](./evidence_graph.json)',
                   '* 凍結元と候補を指定した再測定・出荷前再照合には prism hg2-decision の検証手順を使用。',
-                  ''])
-    return '\n'.join(lines)
+                  '']
+    return review_with_appendix('\n'.join(lines), '\n'.join(appendix))

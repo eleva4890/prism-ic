@@ -46,7 +46,7 @@ function renderMarkdown(container, src) {
       } else container.append(make('p',figure[1]+' ・ この資料には図が収録されていません'));
       i++;continue;
     }
-    if(line.startsWith('    {') || line.startsWith('    [')){
+    if(line.startsWith('    {') || line.startsWith('    [') || line.startsWith('    # ')){
       const buf=[];
       while(i<lines.length && lines[i].startsWith('    '))buf.push(lines[i++].slice(4));
       container.append(make('pre',buf.join('\n')));continue;
@@ -282,10 +282,11 @@ function article(section) {
     const wrap=make('div',null,'wide'); table.replaceWith(wrap);wrap.append(table);
   }
   for(const block of body.querySelectorAll('p,pre')){
-    if(!/^[{[]/.test(block.textContent.trim())||block.textContent.length<160)continue;
+    const source=block.matches('pre') && block.textContent.startsWith('# ');
+    if(!source && (!/^[{[]/.test(block.textContent.trim())||block.textContent.length<160))continue;
     const fold=make('details');let raw=block.textContent;
-    try { raw=JSON.stringify(JSON.parse(raw),null,2); }catch{}
-    fold.append(make('summary','構造化データを表示'),make('pre',raw));block.replaceWith(fold);
+    if(!source)try { raw=JSON.stringify(JSON.parse(raw),null,2); }catch{}
+    fold.append(make('summary',source?'編集前の原文を読む':'構造化データを表示'),make('pre',raw));block.replaceWith(fold);
   }
   const headings=[...body.querySelectorAll('h1,h2')];
   headings.forEach(h=>toc.append(toggle(h.textContent,()=>h.scrollIntoView())));

@@ -54,7 +54,7 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[
 
     while i < len(lines):
         line = lines[i]
-        if line.startswith(('    {', '    [')):
+        if line.startswith(('    {', '    [', '    # ')):
             start = i
             while i < len(lines) and lines[i].startswith('    '):
                 i += 1
@@ -69,7 +69,7 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[
             open_attr = '' if 'COLLAPSED' in stripped else ' open'
             out.append(
                 f'<details class="ai-commentary"{open_attr}>'
-                '<summary>AI 解釈・ピアレビュー所見を表示（origin: ai_unverified — 物理証拠を先に確認推奨）</summary>'
+                '<summary>設計担当と監査担当の説明を読む</summary>'
                 '<div class="ai-body">'
             )
             i += 1
@@ -144,25 +144,36 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[
     return '\n'.join(out), toc
 
 
+_ACTION_LABELS = {
+    'APPROVE_SPEC_FREEZE': '着工を承認', 'REJECT_TO_RALPLAN': '計画を差し戻す',
+    'REOPEN_INTERVIEW': '仕様を再検討', 'ABORT_PROJECT': '開発を中止',
+    'APPROVE_TAPEOUT': '製造提出を承認', 'REJECT_TO_ITERATE': '局所修正して再検証',
+    'SCRAP_AND_REBUILD': '候補を保存して再探索', 'ECO_ROLLBACK_TO_HG1': '着工審査に戻る',
+}
+
+
 def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
     st = ssot['overall_status']
     is_hg1 = (ssot.get('gate_stage') == 'HG1') or ('APPROVE_SPEC_FREEZE' in (ssot.get('allowed_actions') or {}))
     if is_hg1:
         cls = 'blocked' if st == 'EXPLORATION_BLOCKED' else ('waiver' if st == 'READY_WITH_ASSUMPTIONS' else 'ready')
-        badge_txt = st.replace('_', ' ')
+        badge_txt = '人間の判断待ち' if ssot['freeze_allowed'] else '承認保留'
         proj = (manifest or {}).get('project') or ssot.get('project') or 'PRISM Spec Freeze Review'
         ep = (manifest or {}).get('epoch') or ssot.get('epoch', 1)
         pdk = (manifest or {}).get('process_pdk') or ssot.get('process_pdk') or ''
-        wm = ssot.get('worst_metric') or {
-            'label': 'Pre-Freeze Readiness',
-            'value': badge_txt,
-            'sub': ssot['headline_reason'],
-            'tone': 'bad' if cls == 'blocked' else 'ok',
-        }
+        dissent = (manifest or {}).get('review_dissent_count')
+        owners = (manifest or {}).get('owner_assumption_count', 0)
+        if dissent is None:
+            wm = {'label': '審査状況', 'value': badge_txt, 'sub': '詳しくは審査概要を参照',
+                  'tone': 'bad' if cls == 'blocked' else 'ok'}
+        else:
+            wm = {'label': '持ち主が判断する項目', 'value': f'{dissent + owners}件',
+                  'sub': f'重大異議 {dissent}件 ・ 未確定前提 {owners}件',
+                  'tone': 'warn' if dissent or owners else 'ok'}
         bud = ssot['budget']
         pnd_cnt = len(ssot['pending_checks'])
         blk_cnt = len(ssot['hard_blockers'])
-        scope_val = '審査可能・人間の判断待ち' if ssot['freeze_allowed'] else f'Blocked ({blk_cnt + pnd_cnt})'
+        scope_val = '合格' if ssot['freeze_allowed'] else '保留'
         scope_tone = 'ok' if (blk_cnt == 0 and pnd_cnt == 0) else ('bad' if blk_cnt > 0 else 'warn')
         raw_pct = ssot.get('min_raw_reserve_permille', ssot.get('min_axis_reserve_permille', 0)) / 10.0
         eff_pct = ssot.get('min_axis_reserve_permille', 0) / 10.0
@@ -174,22 +185,22 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
         has_fixed_hero = any(int(r.get('fixed_committed_amount') or 0) > 0 for r in (ssot.get('axis_reserves') or []))
         if (ssot.get('reserve_policy') or {}).get('customized'):
             res_sub = (
-                f'Frozen per-axis policy (adj {eff_pct:.1f}%)'
+                f'固定部分を考慮した余裕 {eff_pct:.1f}%'
                 if has_fixed_hero
-                else 'Frozen per-axis policy (see table)'
+                else '項目ごとの基準を適用'
             )
         else:
-            res_sub = f'Minimum {req_res_pct:.1f}% headroom rule'
+            res_sub = f'必要な余裕は {req_res_pct:.1f}% 以上'
 
         chips = []
         for key in ('APPROVE_SPEC_FREEZE', 'REJECT_TO_RALPLAN', 'REOPEN_INTERVIEW', 'ABORT_PROJECT'):
             act = ssot['allowed_actions'][key]
             if not act['available']:
-                chips.append(f'<span class="act-chip unavailable">⛔ {_esc(act["label"])} · Unavailable</span>')
+                chips.append(f'<span class="act-chip unavailable">⛔ {_esc(_ACTION_LABELS.get(key, act["label"]))} · 選択不可</span>')
             elif act.get('recommended'):
-                chips.append(f'<span class="act-chip recommended">★ {_esc(act["label"])} · 推奨</span>')
+                chips.append(f'<span class="act-chip recommended">★ {_esc(_ACTION_LABELS.get(key, act["label"]))} · 推奨</span>')
             else:
-                chips.append(f'<span class="act-chip available">✓ {_esc(act["label"])}</span>')
+                chips.append(f'<span class="act-chip available">✓ {_esc(_ACTION_LABELS.get(key, act["label"]))}</span>')
 
         return (
             f'<section class="decision-hero {cls}" aria-label="Deterministic Spec Freeze Authorization Banner">'
@@ -200,23 +211,23 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
             '</div>'
             '<div class="kpi-grid">'
             f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
-            f'<div class="kpi {scope_tone}"><small>着工前の機械検査</small><b>{_esc(scope_val)}</b><span>Hard Blocker: {blk_cnt} / Pending: {pnd_cnt}</span></div>'
+            f'<div class="kpi {scope_tone}"><small>着工前の機械検査</small><b>{_esc(scope_val)}</b><span>違反 {blk_cnt}件 ・ 未完了 {pnd_cnt}件</span></div>'
             f'<div class="kpi {res_tone}"><small>物理予算の予備枠</small><b>{raw_pct:.1f}%</b><span>{_esc(res_sub)}</span></div>'
-            f'<div class="kpi ok"><small>探索上限</small><b>{bud["remaining_cpu_h"]:.1f} CPU-h</b><span>Auto-stop @ {bud.get("stop_pct", 100)}% · Reserve {bud.get("reserve_pct", 15)}%</span></div>'
+            f'<div class="kpi ok"><small>探索上限</small><b>{bud["remaining_cpu_h"]:.1f} CPU-h</b><span>{bud.get("stop_pct", 100)}%超で停止 · 予備 {bud.get("reserve_pct", 15)}%</span></div>'
             '</div>'
             f'<div class="hero-actions"><span class="act-lbl">裁定の選択肢</span>{"".join(chips)}</div>'
             '</section>'
         )
 
     cls = 'blocked' if st == 'TAPEOUT_BLOCKED' else ('waiver' if st == 'READY_WITH_WAIVERS' else 'ready')
-    badge_txt = st.replace('_', ' ')
+    badge_txt = '署名・裁定待ち' if ssot['tapeout_allowed'] else '製造提出不可'
     proj = (manifest or {}).get('project') or 'PRISM Signoff Review'
     cand = (manifest or {}).get('candidate_id') or ''
     ep = ((manifest or {}).get('parent_hg1') or {}).get('epoch', 1)
     wm = ssot.get('worst_metric') or {'label': 'Automated Signoff', 'value': badge_txt, 'sub': ssot['headline_reason'], 'tone': 'bad' if cls == 'blocked' else 'ok'}
     bud = ssot['budget']
     pnd_cnt = len(ssot['pending_checks'])
-    scope_val = '未完了記録 0 件' if pnd_cnt == 0 else f'Pending ({pnd_cnt})'
+    scope_val = '未完了記録 0 件' if pnd_cnt == 0 else f'未完了 {pnd_cnt}件'
     scope_tone = 'ok' if pnd_cnt == 0 else 'warn'
     att_val = f'{bud["attempts_used"]} / {bud["attempts_max"]}' if bud['attempts_max'] > 0 else '—'
     att_sub = '追加試行には裁定が必要' if bud['attempts_exhausted'] else '試行枠内'
@@ -226,13 +237,13 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
     for key in ssot['allowed_actions']:
         act = ssot['allowed_actions'][key]
         if not act['available']:
-            chips.append(f'<span class="act-chip unavailable">⛔ {_esc(act["label"])} · Unavailable</span>')
+            chips.append(f'<span class="act-chip unavailable">⛔ {_esc(_ACTION_LABELS.get(key, act["label"]))} · 選択不可</span>')
         elif act.get('requires_attempt_override'):
-            chips.append(f'<span class="act-chip">{_esc(act["label"])} · 追加試行に裁定が必要</span>')
+            chips.append(f'<span class="act-chip">{_esc(_ACTION_LABELS.get(key, act["label"]))} · 追加試行に裁定が必要</span>')
         elif act.get('recommended'):
-            chips.append(f'<span class="act-chip recommended">★ {_esc(act["label"])} · 推奨</span>')
+            chips.append(f'<span class="act-chip recommended">★ {_esc(_ACTION_LABELS.get(key, act["label"]))} · 推奨</span>')
         else:
-            chips.append(f'<span class="act-chip available">✓ {_esc(act["label"])}</span>')
+            chips.append(f'<span class="act-chip available">✓ {_esc(_ACTION_LABELS.get(key, act["label"]))}</span>')
 
     return (
         f'<section class="decision-hero {cls}" aria-label="Deterministic Signoff Decision Banner">'
@@ -243,7 +254,7 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
         '</div>'
         '<div class="kpi-grid">'
         f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
-        f'<div class="kpi {scope_tone}"><small>必須検証</small><b>{_esc(scope_val)}</b><span>Hard Blocker: {ssot.get("mechanical_blocker_count", len(ssot["hard_blockers"]))} / Pending: {pnd_cnt}</span></div>'
+        f'<div class="kpi {scope_tone}"><small>必須検証</small><b>{_esc(scope_val)}</b><span>違反 {ssot.get("mechanical_blocker_count", len(ssot["hard_blockers"]))}件 ・ 未完了 {pnd_cnt}件</span></div>'
         f'<div class="kpi ok"><small>残りの計算時間</small><b>{bud["remaining_cpu_h"]:.1f} CPU-h</b><span>CPU 残 {bud["remaining_pct"]}% · {"利用額未確認" if bud["remaining_usd_cents"] is None else "資源管理"}</span></div>'
         f'<div class="kpi {att_tone}"><small>試行枠</small><b>{_esc(att_val)}</b><span>{_esc(att_sub)}</span></div>'
         '</div>'
@@ -274,8 +285,11 @@ def compile_review_html(
 
     toc_links = ''.join(f'<a href="#{sid}">{_esc(lbl)}</a>' for sid, lbl in toc)
     if manifest is not None:
-        toc_links += '<a href="#appendix-manifest">Appendix · Manifest</a>'
+        toc_links += '<a href="#appendix-manifest">付録と照合値</a>'
     toc_nav = f'<nav class="toc" aria-label="Section Navigation">{toc_links}</nav>' if toc_links else ''
+
+    if toc_links:
+        toc_nav += f'<details class="mobile-contents"><summary>目次を開く</summary>{toc_links}</details>'
 
     manifest_block = ''
     if manifest is not None:
@@ -298,7 +312,7 @@ def compile_review_html(
         pretty = _esc(json.dumps(manifest_payload, ensure_ascii=False, indent=2))
         manifest_block = (
             '<details id="appendix-manifest" class="manifest-drawer">'
-            '<summary>Appendix · 機械正本・暗号ダイジェスト・SSOT 評価結果（Manifest 詳細を展開）</summary>'
+            '<summary>付録　原文・検査記録・署名用の照合値</summary>'
             f'{appendix_html}<pre>{pretty}</pre></details>'
         )
     return f"""<!doctype html>
@@ -313,7 +327,7 @@ def compile_review_html(
 html{{scroll-behavior:smooth}}
 body{{margin:0;padding:18px 20px 52px;background:radial-gradient(1100px 460px at 14% -4%,rgba(45,212,191,.13),transparent 62%),#060b10;color:#dce8ee;font:16px/1.7 "Segoe UI","Yu Gothic UI","Hiragino Sans",sans-serif}}
 .toc{{position:sticky;top:0;z-index:20;max-width:1360px;margin:0 auto 14px;padding:9px 16px;border-radius:12px;background:rgba(7,15,23,.90);backdrop-filter:blur(10px);border:1px solid rgba(118,176,204,.22);display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}}
-.toc a{{color:#9cc0d0;text-decoration:none;font:600 12px/1.4 Consolas,ui-monospace,monospace;padding:3px 8px;border-radius:6px;transition:background .12s,color .12s}}
+.toc a{{color:#9cc0d0;text-decoration:none;font-size:14px;line-height:1.6;font-weight:600;padding:3px 8px;border-radius:6px;transition:background .12s,color .12s}}
 .toc a:hover{{background:rgba(45,212,191,.14);color:#5eead4}}
 main{{max-width:1360px;margin:auto;background:rgba(11,20,28,.84);border:1px solid rgba(118,176,204,.22);border-top-color:rgba(125,224,235,.34);border-radius:16px;padding:28px 34px;box-shadow:0 16px 40px rgba(0,0,0,.45)}}
 .decision-hero{{margin-bottom:22px;padding:18px 22px;border-radius:14px;background:rgba(6,13,20,.88);border:1px solid rgba(118,176,204,.26)}}
@@ -344,10 +358,10 @@ main{{max-width:1360px;margin:auto;background:rgba(11,20,28,.84);border:1px soli
 .act-chip.recommended{{background:rgba(45,212,191,.18);border-color:rgba(45,212,191,.55);color:#99f6e4}}
 .act-chip.available{{background:rgba(56,189,248,.10);border-color:rgba(56,189,248,.34);color:#bae6fd}}
 h1{{font-size:23px;color:#f2fbff;margin:0 0 12px;padding-bottom:10px;border-bottom:1px solid rgba(118,176,204,.22)}}
-h2{{font-size:18px;color:#2dd4bf;margin:28px 0 10px;scroll-margin-top:64px}}
-h3{{font-size:15px;color:#7dd3fc;margin:18px 0 8px}}
+h2{{font-size:22px;color:#2dd4bf;margin:28px 0 10px;scroll-margin-top:64px}}
+h3{{font-size:18px;color:#7dd3fc;margin:18px 0 8px}}
 h4{{font-size:14px;color:#fcd34d;margin:14px 0 6px}}
-p{{margin:8px 0;color:#d2e6f0}}
+p{{margin:10px 0;color:#d2e6f0}}main>p,main>ul,main>ol,main>blockquote{{max-width:49em}}
 del{{color:#8aa3b2}}
 blockquote{{margin:12px 0;padding:12px 16px;border-left:3px solid #38bdf8;background:rgba(56,189,248,.09);border-radius:0 10px 10px 0;color:#d9f1fc}}
 hr{{border:0;border-top:1px solid rgba(118,176,204,.18);margin:22px 0}}
@@ -371,11 +385,20 @@ figcaption{{margin-top:7px;font-size:12px;color:#8aa3b2;text-align:center}}
 .ai-commentary .ai-body{{margin-top:10px}}
 footer{{text-align:center;margin-top:22px;font-size:12px;color:#6f8897}}
 @media(max-width:900px){{.kpi-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}main{{padding:18px 16px}}}}
-main,td,th,p,li,code{{overflow-wrap:anywhere;min-width:0}}.table-wrap{{max-width:100%}}table{{font-size:15px}}figure.visual{{overflow:auto;margin-inline:0}}figure.visual svg{{min-width:620px}}
+main,td,th,p,li,code{{overflow-wrap:anywhere;min-width:0}}.table-wrap{{max-width:100%}}table{{font-size:16px}}figure.visual{{overflow:auto;margin-inline:0}}figure.visual svg{{min-width:620px}}
 figure.visual:focus-within svg,figure.visual:target svg{{width:155%;max-width:none}}
 figure.visual>summary{{cursor:zoom-in}}.visual:focus{{outline:1px solid #5eead4}}
 @media(min-width:1100px){{body{{max-width:1650px;margin:auto;display:grid;grid-template-columns:222px minmax(0,1fr);gap:22px}}.toc{{display:grid;align-self:start;top:18px;max-height:94vh;overflow:auto;gap:10px}}main{{width:100%}}}}
-@media(max-width:760px){{body{{padding:8px}}.toc{{position:static}}.hero-top{{flex-wrap:wrap}}.kpi-grid{{grid-template-columns:minmax(0,1fr)}}}}
+.mobile-contents{{display:none}}
+@media(max-width:760px){{
+  body{{padding:8px}}.toc{{display:none}}.mobile-contents{{display:block;padding:8px 12px}}
+  .mobile-contents a{{display:block;padding:6px 0}}.mobile-contents summary{{cursor:pointer;color:#9cc0d0}}
+  .decision-hero{{padding:12px;margin-bottom:14px}}.hero-top{{gap:8px}}.hero-verdict{{text-align:left}}
+  .kpi-grid{{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}}.kpi{{padding:8px}}
+  .kpi b{{font-size:16px}}.hero-actions{{gap:5px}}.act-lbl{{width:100%}}.act-chip{{font-size:12px}}
+  main>h1{{font-size:19px}}main>h2{{margin-top:20px;font-size:19px}}
+  .table-wrap table:has(th:nth-child(3)){{min-width:38rem}}
+}}
 </style>
 </head>
 <body>
@@ -384,7 +407,7 @@ figure.visual>summary{{cursor:zoom-in}}.visual:focus{{outline:1px solid #5eead4}
 {hero_html}
 {body_html}
 {manifest_block}
-<footer>PRISM Read-Only Human Decision Interface · この画面単体では承認権限を持ちません（署名は外部台帳・YubiKey CLI で実行）</footer>
+<footer>この資料は閲覧専用です。正式な裁定と署名は外部の承認手順で行ってください。</footer>
 </main>
 </body>
 </html>

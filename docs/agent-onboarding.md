@@ -187,3 +187,5 @@ To switch models on an existing chip repository (outside an active review/freeze
 
 ### Preparing the human review
 Coordinate the existing role outputs. Have the Architect record rationale, alternatives, boundaries and the proposed mandatory figures in the verification plan. Verify the source of each drawing. Identify the responsible person for missing items. Distinguish check registration from DUT verification. The Builder explains implementation changes and the independent Reviewer cites primary evidence. Present both dissent and owner assumptions before external HG1 acceptance. Reconcile the verified archive and inspect all mandatory plots before HG2. Use the [measurement format](review-evidence.md).
+
+Edit the review in the owner’s language. Start with the decision and missing evidence. For each open question, explain who should verify it, by when, and what evidence would resolve it. Mark unknowns. Separate planning notes from the outcome of deliberation and give limits and stop rules their own section. Label editorial summaries or translations of earlier records and preserve original findings, responses, digests and signed inputs for reference.
