@@ -7,7 +7,7 @@ from typing import Any
 from .assurance import independent_reviewer
 from .canonical import canonical, commit_sha, digest, fields, hex_digest
 from .plan import chip_epoch_hold
-from .review_facts import closure_items, gates, negative_coverage, resolve_reference, review_dissent
+from .review_facts import closure_items, gates, negative_coverage, owner_assumptions, resolve_reference, review_dissent
 from .pre_hg1_feasibility import (
     RiskTiers,
     classify_mechanical_risks,
@@ -207,6 +207,8 @@ def _validate_planner_blueprint(bp: dict[str, Any], iter_idx: int) -> None:
             {'id', 'scope', 'summary', 'accepted_at_hg1', 'must_verify_in_work'},
             f'assumptions_and_exclusions[{a_idx}]',
         )
+        if not all(isinstance(asm[key], str) for key in ('id', 'scope', 'summary')):
+            raise ValueError('assumption id, scope and summary must be strings')
         _clean_line(asm['id'], 'assumption.id', 48)
         _clean_line(asm['scope'], 'assumption.scope', 64)
         _clean_line(asm['summary'], 'assumption.summary', 240)
@@ -644,7 +646,7 @@ def _classify_reviews(
 
 
 def _classify_assumptions(risks: RiskTiers, bp: dict[str, Any]) -> None:
-    pending_checks, waivable_risks = risks['pending_checks'], risks['waivable_risks']
+    waivable_risks = risks['waivable_risks']
     for asm in bp['assumptions_and_exclusions']:
         if asm['accepted_at_hg1']:
             waivable_risks.append({
@@ -657,14 +659,6 @@ def _classify_assumptions(risks: RiskTiers, bp: dict[str, Any]) -> None:
                     if asm['must_verify_in_work']
                     else '本テープアウトのモデル化対象外（人間が境界前提として受容）'
                 ),
-            })
-        elif not asm['must_verify_in_work']:
-            pending_checks.append({
-                'code': f'PND-ASM-{asm["id"]}',
-                'scope': asm['scope'],
-                'category': 'Unresolved Assumption',
-                'summary': f'前提条件 {asm["id"]} ({asm["summary"]}) が受容も検証計画化もされていません。',
-                'resolution': 'テストベンチの検証項目へ追加するか、着工時の明示的な境界前提として定義してください。',
             })
 
 
@@ -727,6 +721,9 @@ def validate_ralplan_record(
         keys = {'reason', 'iteration', 'snapshot_sha256'}
         if isinstance(part, dict) and 'challenger_review' in part:
             keys.add('challenger_review')
+        if isinstance(part, dict) and 'planner_blueprint' in part:
+            keys.add('planner_blueprint')
+            _validate_planner_blueprint(part['planner_blueprint'], 2)
         fields(part, keys, 'interruption')
         if (part['reason'] not in ('model_timeout', 'model_quota', 'model_transport')
                 or part['iteration'] != 2 or part['snapshot_sha256'] != iters[0]['snapshot_sha256']):
@@ -794,6 +791,7 @@ def validate_ralplan_record(
             if coverage['work'] != 'Top' and coverage['work'] not in available:
                 raise ValueError('unknown planned coverage node')
     _classify_assumptions(risks, bp)
+    owners = owner_assumptions(ralplan)
 
     hard_blockers, pending_checks = risks['hard_blockers'], risks['pending_checks']
     if status != 'REVIEW_COMPLETE' and not hard_blockers and not pending_checks:
@@ -811,6 +809,7 @@ def validate_ralplan_record(
         'status': status,
         'iterations_run': len(iters),
         'review_dissent': dissent,
+        **({'owner_assumptions': owners} if owners else {}),
         'selected_iteration': len(iters),
         'reconsideration': mode,
         'oracle_audit_requested': oracle,

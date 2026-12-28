@@ -241,3 +241,81 @@ class ReviewTests(unittest.TestCase):
                 self.assertIn(row['work'], output)
                 for key in row['receipt_inputs']:
                     self.assertIn(key, output)
+
+    @staticmethod
+    def assumption(n=0, accepted=False, verify=False):
+        return dict(id=f'PRE_{n}', scope='Top', summary=f'Owner choice {n}', accepted_at_hg1=accepted,
+                    must_verify_in_work=verify)
+
+    def test_owner_flags_and_unsigned_acceptance(self):
+        from prism_runtime.confirmation import _review_answer
+        from prism_core.review_facts import manifest_review
+        for a in (True, False):
+            for v in (True, False):
+                self.first['planner_blueprint']['assumptions_and_exclusions'] = [self.assumption(0, a, v)]
+                gate = self.evaluate()
+                self.assertTrue(gate['freeze_allowed'])
+                card = dict(action='Approve', **manifest_review(gate))
+                self.assertEqual(len(gate.get('owner_assumptions', [])), int(not (a or v)))
+                self.assertEqual('review_acceptance_sha256' in card, not (a or v))
+                if a or v:
+                    _review_answer(card, dict(confirm=True, feedback={}))
+                    continue
+                self.assertEqual(gate['overall_status'], 'READY_WITH_ASSUMPTIONS')
+                for wrong in ({}, dict(accept_review_dissent=card['review_dissent_sha256'])):
+                    with self.assertRaisesRegex(ValueError, 'acceptance'):
+                        _review_answer(card, dict(confirm=True, feedback={}, **wrong))
+                _review_answer(card, dict(confirm=True, feedback={}, accept_review_dissent=card['review_acceptance_sha256']))
+                gate['owner_assumptions'][0]['summary'] = 'tampered'
+                self.assertNotEqual(card['review_acceptance_sha256'], manifest_review(gate)['review_acceptance_sha256'])
+
+    def test_ble_shape_and_multiple_owner_requests(self):
+        self.ch.update(verdict='REVISE', kickoff_blockers=[f'concern {n}' for n in range(6)])
+        self.rp['reconsideration'] = 'not_run'
+        for n in (1, 6):
+            self.first['planner_blueprint']['assumptions_and_exclusions'] = [self.assumption(i) for i in range(n)]
+            bundle = compile_hg1_pdr_bundle(root=self.chip, intent_spec=self.intent, ralplan=self.rp)
+            self.assertTrue(bundle['ssot']['freeze_allowed'])
+            self.assertEqual(bundle['manifest']['owner_assumption_count'], n)
+            self.assertEqual(bundle['manifest']['review_dissent_count'], 6)
+            for output in (bundle['review_html'], bundle['review_md']):
+                self.assertIn(f'一括裁定対象　{6+n}件', output)
+                self.assertIn(f'Owner choice {n-1}', output)
+
+    def test_owner_requests_survive_revision_or_interruption(self):
+        self.first['planner_blueprint']['assumptions_and_exclusions'] = [self.assumption(i) for i in range(4)]
+        second = copy.deepcopy(self.first)
+        second['iteration'] = 2
+        bp = second['planner_blueprint']
+        bp['assumptions_and_exclusions'] = [self.assumption(), self.assumption(1, True),
+                                           dict(self.assumption(2), scope='other'), self.assumption(4)]
+        self.rp['iterations'].append(second)
+        self.rp.update(selected_iteration=2, reconsideration='completed')
+        rows = self.evaluate()['owner_assumptions']
+        self.assertEqual(len(rows), 6)
+        self.assertEqual([x['iteration'] for x in rows[0]['occurrences']], [1, 2])
+        self.assertEqual([x['selected_state'] for x in rows[:4]], ['pending', 'accepted', 'changed', 'removed'])
+        self.rp['iterations'].pop()
+        self.rp.update(selected_iteration=1, reconsideration='interrupted', interruption=dict(
+            reason='model_timeout', iteration=2, snapshot_sha256=self.first['snapshot_sha256'], planner_blueprint=bp))
+        gate = self.evaluate()
+        self.assertEqual(gate['selected_iteration'], 1)
+        self.assertEqual(len(gate['owner_assumptions']), 6)
+        self.assertTrue(gate['owner_assumptions'][-1]['occurrences'][0]['interrupted'])
+        bp['assumptions_and_exclusions'][0]['accepted_at_hg1'] = 'false'
+        with self.assertRaises(ValueError):
+            self.evaluate()
+
+    def test_same_id_in_one_plan_is_not_a_graph_collision(self):
+        a = self.assumption()
+        b = dict(a, summary='**untrusted** <script>')
+        self.first['planner_blueprint']['assumptions_and_exclusions'] = [a, b, a]
+        bundle = compile_hg1_pdr_bundle(root=self.chip, intent_spec=self.intent, ralplan=self.rp)
+        self.assertEqual(bundle['ssot']['overall_status'], 'READY_WITH_ASSUMPTIONS')
+        self.assertEqual(bundle['manifest']['owner_assumption_count'], 2)
+        self.assertIn('**untrusted** &lt;script&gt;', bundle['review_html'])
+        self.assertNotIn('**untrusted** <script>', bundle['review_html'])
+        self.first['walking_skeleton_evidence']['oracle_controls_passed'] = False
+        gate = self.evaluate()
+        self.assertFalse(gate['freeze_allowed'])
+        self.assertEqual(len(gate['owner_assumptions']), 2)

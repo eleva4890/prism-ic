@@ -1531,6 +1531,33 @@ class PreHg1Tests(unittest.TestCase):
                             ralplan_path=rp_path, hg1_manifest_path=bad_hm, intent_path=iv_path,
                         )
 
+                rp['iterations'][0]['planner_blueprint']['assumptions_and_exclusions'] = [
+                    dict(id='PRE_BUDGET', scope='Top', summary='owner choice', accepted_at_hg1=False,
+                         must_verify_in_work=False)]
+                rp_path.write_text(json.dumps(rp), encoding='utf-8')
+                dossier = compile_hg1_pdr_bundle(root=chip, intent_spec=intent, ralplan=rp)
+                manifest = dossier['manifest']
+                for change in ({}, {'owner_assumption_count': True}, {'review_acceptance_sha256': None},
+                               {'review_acceptance_sha256': manifest['review_dissent_sha256']}):
+                    card = {}
+                    doc = {**manifest, **change}
+                    if doc['review_acceptance_sha256'] is None:
+                        del doc['review_acceptance_sha256']
+                    hm_path.write_text(json.dumps(doc), encoding='utf-8')
+
+                    def subject_with_owner():
+                        return confirmation._v1_subject(
+                            owner, chip, root / 'eng', 'a' * 40, 'b' * 40, l1_path,
+                            ralplan_path=rp_path, hg1_manifest_path=hm_path, intent_path=iv_path, review_card=card)
+                    if change:
+                        with self.assertRaisesRegex(ValueError, 'hg1_manifest'):
+                            subject_with_owner()
+                    else:
+                        subject_with_owner()
+                        self.assertEqual(card['owner_assumptions'][0]['id'], 'PRE_BUDGET')
+                        self.assertEqual(card['review_acceptance_sha256'], manifest['review_acceptance_sha256'])
+
+
     def test_h09_h10_phy004_phy005_phy006_subscription_placeholder_dimensions_ambiguity_and_head_sha(self):
         from prism_core.pre_hg1 import check_planning_essentials
         from prism_runtime.progress import emit_interview_progress

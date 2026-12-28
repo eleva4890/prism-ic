@@ -1174,6 +1174,7 @@ test('v2: interrupted review preserves the first plan and late dissent without e
     assert.equal(result.report.interruption.reason, reason);
     const rp = JSON.parse(h.log.shell.filter(s => s.cmd.includes('ralplan-check')).at(-1).payloadText);
     assert.equal(rp.iterations.length, 1);
+    assert.ok(rp.interruption.planner_blueprint);
     assert.equal(rp.interruption.challenger_review.kickoff_blockers[0], 'corner B');
     assert.equal(rp.planner_responses.length, 1);
     assert.equal(h.log.shell.filter(s => s.cmd.includes('ralplan-evidence')).length, 1);

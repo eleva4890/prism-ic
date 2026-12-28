@@ -341,6 +341,8 @@ def _review_summary(ssot, record, comparison):
     from collections import Counter
 
     items = ssot['review_dissent']
+    owners = ssot.get('owner_assumptions', [])
+    review = manifest_review(ssot)
     states = Counter(row['state'] for row in items)
     last = record['iterations'][-1]
     reason = record.get('interruption', {}).get('reason', '')
@@ -351,12 +353,19 @@ def _review_summary(ssot, record, comparison):
              f"- 採用計画　第{ssot['selected_iteration']}巡　再審議　{ssot['reconsideration']} {reason}",
              f"- 重大異議　{len(items)}件　解消 {states['resolved']}　未解決 {states['unresolved']}　"
              f"説明なしに消失 {states['disappeared']}　中断 {states['interrupted']}",
-             f"- 一括裁定対象　{manifest_review(ssot)['review_dissent_count']}件",
+             '- 監査勧告　' + ('反対意見あり' if review['review_dissent_count'] else '賛成'),
+             f"- 持ち主の判断が必要な前提　{len(owners)}件",
+             f"- 一括裁定対象　{review['review_dissent_count'] + len(owners)}件",
+             '- 状態　' + ('人間の判断待ち' if ssot['freeze_allowed'] else '承認保留'),
              f"- HG2必須引継ぎ　{len(ssot['hg2_closure_items'])}件　検証先未確認・参考　{len(ssot['unconfirmed_items'])}件"]
+    if owners:
+        lines.extend(['- 前提の受容は予算変更や必須検証の免除を含みません。',
+                      '- 異議・前提の一括裁定 SHA-256　' + review['review_acceptance_sha256']])
     if not last['planner_blueprint']['pre_mortem']:
         lines.append('- Pre-Mortem リスク分析の提示なし')
     lines.extend(_binding_summary(comparison))
-    for title, rows in [('全巡の重大異議と回答（missing は根拠参照なし）', items),
+    for title, rows in [('持ち主の判断が必要な前提（全巡）', owners),
+                        ('全巡の重大異議と回答（missing は根拠参照なし）', items),
                         ('検証先未確認・中断巡の提案', ssot['unconfirmed_items']),
                         ('負例の失敗確認・未確認・記録不足（参考）', ssot['negative_coverage'])]:
         lines.extend(['', '## ' + title, ''])

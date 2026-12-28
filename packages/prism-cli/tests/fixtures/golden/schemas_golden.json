@@ -1290,7 +1290,7 @@
      "single_option_physical_rationale"
     ],
     "required": ["principles", "decision_drivers", "options", "adr", "meso_slack_plan", "plot_plan", "planned_coverage", "pre_mortem", "assumptions_and_exclusions"],
-    "sha256": "d8fc388ed56eaca01d59bdd81cf77cc07a40fdac5732f4af94a61430a0f27d3f"
+    "sha256": "7f7cac9de97f2a5188333906425372e63487c080b88d108e8a1012ed04a37f9e"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1341,7 +1341,7 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "accepted_at_hg1": {"type": "boolean"},
+        "accepted_at_hg1": {"description": "Both flags false requests owner judgment at HG1. Never infer human acceptance or change flags to imply it.", "type": "boolean"},
         "id": {"maxLength": 48, "minLength": 1, "type": "string"},
         "must_verify_in_work": {"type": "boolean"},
         "scope": {"maxLength": 64, "minLength": 1, "type": "string"},
@@ -1513,7 +1513,7 @@
     "title": "PRISM Stage-2 Ralplan PlannerBlueprint",
     "type": "object"
    },
-   "sha256": "2d8c93a6033662f01bb759e77c829149479d0f2ace14af06a37d02cf15edd29b"
+   "sha256": "55bcd863c93d114186c4ead7306a7a9f1341b8b63db259a4f0f208f5ecb5e425"
   },
   "pre_hg1_repo_patch": {
    "bound": {

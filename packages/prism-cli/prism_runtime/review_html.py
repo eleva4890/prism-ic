@@ -54,6 +54,13 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[
 
     while i < len(lines):
         line = lines[i]
+        if line == '    {':
+            start = i
+            while i < len(lines) and lines[i].startswith('    '):
+                i += 1
+            raw = '\n'.join(item[4:] for item in lines[start:i])
+            out.append('<pre style="white-space:pre-wrap;overflow-wrap:anywhere">' + _esc(raw) + '</pre>')
+            continue
         stripped = line.strip()
         if not stripped:
             i += 1

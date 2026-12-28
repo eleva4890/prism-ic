@@ -657,6 +657,8 @@ def hg1_pdr_review_md(
                 f'| **`{_cell_safe(w["id"])}`** | `{_cell_safe(w["category"])}` | {_cell_safe(w["summary"])} | {_cell_safe(w["impact"])} | `[ ] ACCEPT` / `[ ] REJECT` |'
             )
         lines.append('')
+    elif ssot.get('owner_assumptions'):
+        lines.extend(['持ち主の判断が必要な前提は、冒頭の全巡一覧に記載しています。', ''])
     else:
         lines.extend(['* 🟢 特段の検証除外前提はありません（全仕様項目を凍結テストベンチで評価）。', ''])
 

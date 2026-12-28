@@ -510,7 +510,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     )
     trustful.add_argument('--confirm-register', action='store_true', help='non-interactive confirmation for --register in trustful mode')
     trustful.add_argument('--confirm-subject', help='expected HG1 subject_sha256 for non-interactive Approve/Reject in trustful mode')
-    trustful.add_argument('--accept-review-dissent', help='accept the exact outstanding HG1 review dissent digest with --confirm-subject')
+    trustful.add_argument('--accept-review-dissent', help='accept the combined HG1 digest for owner assumptions and dissent, or the dissent digest alone when no assumptions remain with --confirm-subject')
     trustful.add_argument('--confirm-repo-id', type=int, help='expected repository ID for non-interactive --revoke in trustful mode')
     trustful.add_argument('--reason', help='Reject理由 (required with non-interactive Reject)')
     trustful.add_argument('--constraints', help='追加制約 (required with non-interactive Reject)')

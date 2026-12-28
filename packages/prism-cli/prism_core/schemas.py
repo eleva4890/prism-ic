@@ -398,7 +398,8 @@ def export_json_schema(
                         'id': _str(1, 48),
                         'scope': _str(1, 64),
                         'summary': _str(1, 240),
-                        'accepted_at_hg1': {'type': 'boolean'},
+                        'accepted_at_hg1': {'type': 'boolean', 'description': (
+                        'Both flags false requests owner judgment at HG1. Never infer human acceptance or change flags to imply it.')},
                         'must_verify_in_work': {'type': 'boolean'},
                     }),
                     0,

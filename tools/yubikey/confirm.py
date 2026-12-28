@@ -142,6 +142,10 @@ def describe(card):
         parts.append('重大異議と再評価（未受容対象 ' + str(card['review_dissent_count']) + '件）')
         parts.extend(json.dumps(row, ensure_ascii=False, indent=2) for row in card['review_dissent'])
         parts.append('異議一覧 SHA-256   ' + card['review_dissent_sha256'])
+    if card.get('owner_assumptions'):
+        parts.append('持ち主の判断が必要な前提 ' + str(card['owner_assumption_count']) + '件（予算変更を含みません）')
+        parts.extend(json.dumps(row, ensure_ascii=False, indent=2) for row in card['owner_assumptions'])
+        parts.append('一括裁定 SHA-256   ' + card['review_acceptance_sha256'])
     return '\n\n'.join(parts)
 
 
@@ -218,8 +222,14 @@ def card_window(run, *, check=False, test_view=None):
         status.config(text=tip)
         close.config(state='normal')
         root.protocol('WM_DELETE_WINDOW', cancel)
-        accept = card.get('review_dissent_sha256') if action == 'Approve' and card.get('review_dissent_count') else None
-        start.config(state='normal', text='重大異議を一括受容して承認' if accept else button,
+        accept = None
+        if action == 'Approve':
+            if card.get('owner_assumption_count'):
+                accept = card['review_acceptance_sha256']
+            elif card.get('review_dissent_count'):
+                accept = card['review_dissent_sha256']
+        label = '異議・前提を一括受容して承認' if card.get('owner_assumption_count') else '重大異議を一括受容して承認'
+        start.config(state='normal', text=label if accept else button,
                      command=lambda: submit(action, accept))
 
     def submit(action, accept=None):

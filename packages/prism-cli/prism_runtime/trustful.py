@@ -49,9 +49,10 @@ def _prompt(card):
     feedback = {key: answer(key) for key in REJECT_TAGS} if card['action'] == 'Reject' else {}
     expected = f"{card['action']} {card['repository_id']}"
     accepted = {}
-    if card['action'] == 'Approve' and card.get('review_dissent_count'):
-        expected += ' ACCEPT ' + card['review_dissent_sha256']
-        accepted['accept_review_dissent'] = card['review_dissent_sha256']
+    from prism_core.review_facts import acceptance_digest
+    if acceptance := acceptance_digest(card):
+        expected += ' ACCEPT ' + acceptance
+        accepted['accept_review_dissent'] = acceptance
     if answer(f'続行する場合は {expected} と入力（空欄で中止）') != expected:
         raise ValueError('cancelled')
     return {'confirm': True, 'feedback': feedback, **accepted}

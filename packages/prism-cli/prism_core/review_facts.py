@@ -232,9 +232,48 @@ def review_dissent(record: Row, macro: bool) -> list[Row]:
     return issues
 
 
+def owner_assumptions(record: Row) -> list[Row]:
+    """A validated request survives revision, removal and interrupted deliberation."""
+    grouped: dict[tuple[str, str, str], Row] = {}
+    selected = record['selected_iteration']
+    selected_ids = set()
+    partial = record.get('interruption', {})
+    for it in record['iterations'] + ([partial] if partial else []):
+        for asm in it.get('planner_blueprint', {}).get('assumptions_and_exclusions', []):
+            key = asm['id'], asm['scope'], asm['summary']
+            group = grouped.setdefault(key, dict(id=key[0], scope=key[1], summary=key[2], occurrences=[]))
+            accepted, verify = asm['accepted_at_hg1'], asm['must_verify_in_work']
+            group['occurrences'].append(dict(iteration=it['iteration'], interrupted=it is partial,
+                                             accepted_at_hg1=accepted, must_verify_in_work=verify))
+            if it is not partial and it['iteration'] == selected:
+                selected_ids.add(key[0])
+                group['selected_state'] = ('accepted_and_verify' if accepted and verify else 'accepted' if accepted
+                                           else 'verify_in_work' if verify else 'pending')
+    requests = []
+    for group in grouped.values():
+        if any(not o['accepted_at_hg1'] and not o['must_verify_in_work'] for o in group['occurrences']):
+            group.setdefault('selected_state', 'changed' if group['id'] in selected_ids else 'removed')
+            requests.append(group)
+    return requests
+
+
+def acceptance_digest(card: Row) -> str | None:
+    if card['action'] == 'Approve':
+        if card.get('owner_assumption_count'):
+            return card['review_acceptance_sha256']
+        if card.get('review_dissent_count'):
+            return card['review_dissent_sha256']
+    return None
+
+
 def manifest_review(gate: Row) -> Row:
     items = gate['review_dissent']
-    return {'review_dissent_sha256': digest(items),
+    owners = gate.get('owner_assumptions', [])
+    extra = {}
+    if owners:
+        extra = dict(owner_assumption_count=len(owners),
+                     review_acceptance_sha256=digest(dict(review_dissent=items, owner_assumptions=owners)))
+    return {**extra, 'review_dissent_sha256': digest(items),
             'review_dissent_count': sum(i['state'] != 'resolved' for i in items),
             'selected_iteration': gate['selected_iteration'],
             'reconsideration': gate['reconsideration'],

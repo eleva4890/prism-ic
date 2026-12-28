@@ -235,7 +235,7 @@ def evaluate_pre_hg1_gate(
     freeze_allowed = (len(hard_blockers) == 0) and (len(pending_checks) == 0)
     if not freeze_allowed:
         overall_status = 'EXPLORATION_BLOCKED'
-    elif waivable_risks:
+    elif waivable_risks or rp.get('owner_assumptions'):
         overall_status = 'READY_WITH_ASSUMPTIONS'
     else:
         overall_status = 'READY_TO_FREEZE'
@@ -254,6 +254,7 @@ def evaluate_pre_hg1_gate(
         **({'spec_traceability': spec_trace} if spec_trace is not None else {}),
         'interview': iv,
         'ralplan': rp,
+        **({'owner_assumptions': rp['owner_assumptions']} if rp.get('owner_assumptions') else {}),
         'review_status': {
             'mechanical': 'failed' if hard_blockers else ('pending' if pending_checks else 'passed'),
             'independent': 'complete' if rp['status'] == 'REVIEW_COMPLETE' and not any(

@@ -97,9 +97,11 @@ def _hg1_decision(
         if pending_checks:
             reasons_hg1.append(f'未完了準備（Pending Check）{len(pending_checks)} 件')
         headline_reason = ' / '.join(reasons_hg1) or '着工前プリチェックまたは独立監査未通過'
-    elif waivable_risks:
+    elif waivable_risks or meta.get('review', {}).get('owner_assumptions'):
         overall_status = 'READY_WITH_ASSUMPTIONS'
         headline_reason = f'全物理成立性・EDA貫通・テスト保護ロック確認済 ／ 明示受容する境界前提 {len(waivable_risks)} 件'
+        if owners := meta.get('review', {}).get('owner_assumptions'):
+            headline_reason += f' ／ 持ち主の判断が必要な前提 {len(owners)} 件'
     else:
         overall_status = 'READY_TO_FREEZE'
         headline_reason = '物理成立性・EDA貫通・テスト保護ロック確認、独立監査実施済み（人間の着工審査へ）'

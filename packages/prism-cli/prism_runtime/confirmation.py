@@ -216,6 +216,7 @@ def _v1_subject(
             f'blockers={len(gate["hard_blockers"])}, pending={len(gate["pending_checks"])})'
         )
 
+    expected_review = manifest_review(gate)
     ralplan_sha = digest(ralplan)
     if (not isinstance(hg1_manifest, dict)
             or hg1_manifest.get('schema') != 'prism.hg1-manifest/v1'
@@ -223,11 +224,15 @@ def _v1_subject(
             or hg1_manifest.get('snapshot_sha256') != snap_sha
             or hg1_manifest.get('ralplan_sha256') != ralplan_sha
             or hg1_manifest.get('hg2_closure_items', []) != gate['hg2_closure_items']
-            or any(hg1_manifest.get(key) != value for key, value in manifest_review(gate).items())
+            or any(canonical(hg1_manifest.get(key)) != canonical(value) for key, value in expected_review.items())
+            or any((key in hg1_manifest) != (key in expected_review)
+                   for key in ('review_acceptance_sha256', 'owner_assumption_count'))
             or hg1_manifest.get('freeze_allowed') is not True):
         raise ValueError('unbound, stale, or blocked hg1_manifest.json for target commit')
     if review_card is not None:
-        review_card.update(manifest_review(gate), review_dissent=gate['review_dissent'])
+        review_card.update(expected_review, review_dissent=gate['review_dissent'])
+        if gate.get('owner_assumptions'):
+            review_card['owner_assumptions'] = gate['owner_assumptions']
     hg1_manifest_sha = digest(hg1_manifest)
 
     work = sorted(n.id for n in nodes if n.kind == 'Work')
@@ -339,9 +344,10 @@ def inspect_v1_subject(
 
 
 def _review_answer(card, answer):
-    acceptance = card.get('review_dissent_sha256') if card['action'] == 'Approve' and card.get('review_dissent_count') else None
+    from prism_core.review_facts import acceptance_digest
+    acceptance = acceptance_digest(card)
     if acceptance and answer.get('accept_review_dissent') != acceptance:
-        raise ValueError('explicit acceptance of all outstanding review dissent is required')
+        raise ValueError('explicit acceptance of outstanding review dissent and owner assumptions is required')
     fields(answer, {'confirm', 'feedback'} | ({'accept_review_dissent'} if acceptance else set()), 'confirmation')
 
 

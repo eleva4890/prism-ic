@@ -106,7 +106,7 @@ async function runPlanner(run: PreHg1Run, round: Round): Promise<{ blueprint: Fi
     timeoutMs: remainingTime(run),
     wrapUpMs: run.stepWrapUpMs,
     allowTimeoutHandoff: true,
-    task:
+    task: ownerGuidance +
       'Produce a canonical PRISM planner_blueprint JSON grounded in the provided intent, governance files, ' +
       'compiled_graph, and deterministic feasibility/walking-skeleton evidence. Every pre_mortem mitigation_ref ' +
       'must target an existing check/corner/plot_plan/dut_equivalence/write_scope_lock. ' +
@@ -158,7 +158,7 @@ async function runSectionalPlanner(run: PreHg1Run, round: Round, startMs: number
       timeoutMs: remainingTime(run),
       wrapUpMs: run.stepWrapUpMs,
       allowTimeoutHandoff: true,
-      task:
+      task: ownerGuidance +
         `Produce ONLY the ${sec.label} section (${sec.keys.join(', ')}) of PRISM planner_blueprint JSON. ` +
         'Preserve completed sections. Address prior objections with changes or counter-evidence.',
       data: {
@@ -410,7 +410,7 @@ async function revise(run: PreHg1Run, round: Round, previous: Fields, issues: Fi
     schemaName: 'planner_blueprint', timeoutMs: remainingTime(run), wrapUpMs: run.stepWrapUpMs,
     outputSchema: { type: 'object', additionalProperties: false, required: ['updates', 'responses'],
       properties: { updates, responses } } as JsonSchema,
-    task: 'Answer each supplied issue_id individually using current evidence. Never edit files. ' +
+    task: ownerGuidance + 'Answer each supplied issue_id individually using current evidence. Never edit files. ' +
       (responseOnly ? 'Return empty updates. Explain repository changes for the owner.' :
         'Return only changed top-level fields in updates. Preserve unrelated content. Defer repository changes.'),
     data: { ...reviewContext(run, 'planner'), previous, issues, response_only: responseOnly, iteration: round.iteration },
@@ -442,7 +442,7 @@ async function reconsider(run: PreHg1Run, round: Round, blueprint: Fields, oracl
   if (!preliminary.freeze_allowed || round.iteration >= run.maxIterations ||
       issues.some(row => row.iteration === 0)) return 'not_run';
   const responseOnly = issues.every(issue => issue.requires_repo_edit === true);
-  let challenge: Fields | undefined;
+  let challenge: Fields | undefined, updated: Fields | undefined;
   const target = canonical(run.evidence);
   round.issues = issues;
   round.iteration++;
@@ -450,7 +450,7 @@ async function reconsider(run: PreHg1Run, round: Round, blueprint: Fields, oracl
   run.currentStepStartMs = Date.now();
   try {
     ensureTime(run);
-    const updated = await revise(run, round, blueprint, issues, responseOnly);
+    updated = await revise(run, round, blueprint, issues, responseOnly);
     ensureTime(run);
     if (responseOnly) return 'response_only';
     round.view.status = 'REVISED';
@@ -474,6 +474,7 @@ async function reconsider(run: PreHg1Run, round: Round, blueprint: Fields, oracl
     await checkTarget(run);
     requireArchived(run, 'RalplanRound1.json', stored);
     round.interruption = { reason, iteration: 2, snapshot_sha256: run.snapshotSha,
+      ...(updated ? { planner_blueprint: updated } : {}),
       ...(challenge ? { challenger_review: challenge } : {}) };
     run.lastBlueprintSha = createHash('sha256').update(canonical(blueprint)).digest('hex');
     return 'interrupted';
@@ -510,6 +511,7 @@ async function finishReview(run: PreHg1Run, round: Round, mode: string): Promise
   ensureTime(run);
   await run.save('Ralplan.json', ralplanDoc);
   const review = { review_status: gate.review_status ?? {}, review_dissent: gate.review_dissent ?? [], reconsideration: mode,
+    owner_assumptions: gate.owner_assumptions ?? [],
     selected_iteration: ralplanDoc.selected_iteration, oracle_audit_requested: opts.auditOracles,
     ...(round.interruption ? { interruption: round.interruption } : {}) };
   const durationS = run.secondsSince(startMs);
@@ -528,7 +530,7 @@ async function finishReview(run: PreHg1Run, round: Round, mode: string): Promise
       node: 'hg1',
       durationS,
       ralplanState: 'done',
-      hg1: 'READY_TO_FREEZE',
+      hg1: String(gate.overall_status ?? 'READY_TO_FREEZE'),
       preHg1: roundSummary(run, iteration, 'REVIEW_COMPLETE', blueprint, { review_status: review.review_status, freeze_allowed: true }),
     });
     return run.finish('READY_FOR_HG1_DOSSIER', null, { used: iteration, ralplanSha, reserve: true, freeze: true, tail: { ...review, review_handoff: run.review } });
@@ -690,3 +692,5 @@ export async function runOracleAudit(
   await run.save('PreHg1OracleAudit.json', reply.payload);
   return reply.payload;
 }
+
+const ownerGuidance = 'Both assumption flags false requests owner judgment at HG1. Never infer human acceptance or flip flags on that basis. ';
