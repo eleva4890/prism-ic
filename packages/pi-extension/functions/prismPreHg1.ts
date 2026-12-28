@@ -606,7 +606,7 @@ async function runInterviewGate(run: PreHg1Run): Promise<WorkflowResult | null> 
     run.setStage('interview', {
       status: skipped ? 'skipped' : 'done',
       elapsed_s: durationS,
-      detail: skipped ? '明示省略・必須条件確認済み' : '聞き取り完了。固有 governance・verify・対照例の機械検査へ',
+      detail: skipped ? '明示省略・必須項目を確認。証拠は機械検査で確認' : '設計意図を確認。固有の検証器と対照例は機械検査で確認',
     });
     return null;
   }

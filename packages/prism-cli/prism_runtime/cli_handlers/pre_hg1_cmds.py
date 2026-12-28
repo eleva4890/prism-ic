@@ -8,6 +8,7 @@ from typing import Any
 
 from prism_core.canonical import canonical
 from ..documents import load_json, parse_json, read_file
+from ..interview_session import interview_output
 
 
 def _interview_check(args: Any) -> int:
@@ -94,6 +95,7 @@ def _interview_check(args: Any) -> int:
             allow_skipped=False,
         )
 
+    report = interview_output(report)
     eff_progress = args.progress_out if getattr(args, 'progress_out', None) is not None else (
         resolve_default_progress_path(args.root) if getattr(args, 'root', None) is not None else None
     )
@@ -116,9 +118,8 @@ def _interview_check(args: Any) -> int:
         except (OSError, ValueError) as exc:
             print(f'WARNING: failed to write dashboard progress to {eff_progress}: {exc}', file=sys.stderr)
 
-    payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
-        print(canonical(payload).decode('utf-8'))
+        print(canonical(report).decode('utf-8'))
     else:
         from ..pre_hg1_runner import format_interview_report_text
         print(format_interview_report_text(report))
@@ -165,6 +166,7 @@ def _interview_cmd(args: Any) -> int:
         max_ambiguity_permille=args.max_ambiguity_permille,
         min_dimension_clarity_permille=args.min_dimension_clarity_permille,
     )
+    report = interview_output(report)
     eff_progress = args.progress_out if args.progress_out is not None else resolve_default_progress_path(args.root)
     if eff_progress is not None:
         try:
@@ -185,9 +187,8 @@ def _interview_cmd(args: Any) -> int:
         except (OSError, ValueError) as exc:
             print(f'WARNING: failed to write dashboard progress to {eff_progress}: {exc}', file=sys.stderr)
 
-    payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
-        print(canonical(payload).decode('utf-8'))
+        print(canonical(report).decode('utf-8'))
     else:
         print(format_interview_report_text(report))
         if report.get('turn_logged'):

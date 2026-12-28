@@ -667,6 +667,56 @@ class PreHg1Tests(unittest.TestCase):
                 self.assertNotEqual(main([*args, str(chip / 'forbidden.json')]), 0)
             self.assertFalse((chip / 'forbidden.json').exists())
 
+    def test_interview_handoff_is_advisory_and_shared_with_dashboard(self):
+        with TemporaryDirectory() as td:
+            chip, path, progress = (Path(td) / name for name in ('chip', 'intent.json', 'progress.json'))
+            _init_chip_repo(chip)
+            intent = _sample_intent()
+            path.write_text(json.dumps(intent))
+            args = ['--root', str(chip), '--intent', str(path), '--progress-out', str(progress)]
+            for cmd in (['interview-check'], ['interview'], ['interview', '--action', 'resume']):
+                with self.subTest(cmd=cmd):
+                    buf = StringIO()
+                    with redirect_stdout(buf):
+                        self.assertEqual(main([*cmd, *args, '--json']), 0)
+                    result = json.loads(buf.getvalue())
+                    self.assertEqual(result['intent_sha256'], digest(intent))
+                    self.assertIsNone(result['next_question'])
+                    self.assertFalse(result['can_promote'] or result['can_approve_from_file'])
+                    step = result['next_step']
+                    self.assertEqual((step['id'], step['owner']), ('prepare_evidence', 'host'))
+                    buf = StringIO()
+                    with redirect_stdout(buf):
+                        self.assertEqual(main([*cmd, *args]), 0)
+                    self.assertIn(step['detail'], buf.getvalue())
+                    view = project_dashboard('chip', json.loads(progress.read_text()))
+                    stages = {s['id']: s for s in view['pre_hg1_pipeline']['stages']}
+                    self.assertEqual(stages['interview']['detail'], step['detail'])
+                    self.assertEqual(stages['evidence']['status'], 'not_run')
+                    self.assertFalse(view['pre_hg1_summary']['freeze_allowed'])
+            intent['dimensions']['pvt_mc_verification_scope']['open_questions'] = ['Which corner?']
+            path.write_text(json.dumps(intent))
+            for cmd in ('interview', 'interview-check'):
+                buf = StringIO()
+                with redirect_stdout(buf):
+                    self.assertEqual(main([cmd, *args, '--json']), 1)
+                result = json.loads(buf.getvalue())
+                self.assertIsNotNone(result['next_question'])
+                self.assertNotIn('next_step', result)
+                self.assertNotIn('detail', json.loads(progress.read_text())['pre_hg1_pipeline']['stages'][0])
+
+            # Closing the last question must give the same guidance as resuming the saved intent.
+            buf = StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(main(['interview', *args, '--answer', 'Use the agreed corners.',
+                                       '--log', str(Path(td) / 'interview.jsonl'), '--json']), 0)
+            answered = json.loads(buf.getvalue())
+            self.assertTrue(answered['turn_logged'])
+            self.assertEqual(answered['next_step']['id'], 'prepare_evidence')
+            saved = json.loads(path.read_text())
+            self.assertNotIn('next_step', saved)
+            self.assertEqual(answered['intent_sha256'], digest(saved))
+
     def test_interview_ambiguity_gate_and_single_question_discipline(self):
         intent = _sample_intent()
         res = evaluate_interview_ambiguity(intent)
@@ -1404,6 +1454,7 @@ class PreHg1Tests(unittest.TestCase):
                 rc_miss = main(['interview-check', '--skip-interview', '--root', str(chip), '--json'])
             self.assertEqual(rc_miss, 1)
             miss_doc = json.loads(out_buf.getvalue())
+            self.assertNotIn('next_step', miss_doc)
             self.assertTrue(any(m['field'] == 'pdk' for m in miss_doc['missing_essentials']))
 
             # 2. Add process_pdk to governance/contract.json -> --skip-interview succeeds!
@@ -1422,6 +1473,14 @@ class PreHg1Tests(unittest.TestCase):
             ok_doc = json.loads(out_ok.getvalue())
             self.assertTrue(ok_doc['interview_skipped'])
             self.assertTrue(ok_doc['ready_for_ralplan'])
+            self.assertEqual(ok_doc['next_step']['id'], 'prepare_evidence')
+            stage = project_dashboard('chip', json.loads(prog.read_text()))['pre_hg1_pipeline']['stages'][0]
+            self.assertEqual(stage['status'], 'skipped')
+            self.assertEqual(stage['detail'], ok_doc['next_step']['detail'])
+            text = StringIO()
+            with redirect_stdout(text):
+                self.assertEqual(main(['interview-check', '--skip-interview', '--root', str(chip)]), 0)
+            self.assertIn(ok_doc['next_step']['detail'], text.getvalue())
 
             # 3. Compile HG1 dossier with skip_interview=True -> transparently recorded in manifest & MD.
             ev = run_ralplan_evidence_pass(chip, progress_out=prog)

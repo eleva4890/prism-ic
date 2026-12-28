@@ -265,7 +265,7 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
   const reported = extractBlockedReasons(evidence.blocked_reasons);
   if (evidence.status === 'ESCALATED_INFEASIBLE') return stopInfeasible(run, reported, startMs, durationS);
   if (evidence.status === 'MECHANICAL_BLOCKED') return stopOrRepair(run, reported, startMs, durationS);
-  run.setStage('evidence', { status: 'done', elapsed_s: durationS, started_at_ms: undefined, detail: '機械検査 PASS' });
+  run.setStage('evidence', { status: 'done', elapsed_s: durationS, started_at_ms: undefined, detail: '機械検査 PASS・証拠準備完了。独立審議へ' });
   run.emitLive({
     ...ORACLE,
     action: 'Mechanical Evidence Ready',

@@ -950,6 +950,10 @@ test('H-10, H-12a, PHY-005, PHY-006: interview stop uses real HEAD SHA, compares
       const okRes = await prismPreHg1Ralplan.run({ intent_path: intentFile }, okCtx);
       assert.equal(okRes.report.status, 'READY_FOR_HG1_DOSSIER');
       const progOk = JSON.parse(readFileSync(join(chipsDir, slug, 'progress.json'), 'utf8'));
+      const stages = Object.fromEntries(progOk.pre_hg1_pipeline.stages.map(s => [s.id, s]));
+      assert.equal(stages.interview.status, 'done');
+      assert.match(stages.interview.detail, /設計意図/);
+      assert.equal(stages.evidence.status, 'done');
       assert.ok(Array.isArray(progOk.trajectory) && progOk.trajectory.length >= 4);
       const leftoverRunning = progOk.trajectory.filter(row => row.outcome === 'RUNNING');
       assert.deepEqual(leftoverRunning, []);

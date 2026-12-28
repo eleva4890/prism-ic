@@ -345,7 +345,8 @@ def emit_interview_progress(
         'pre_hg1_pipeline': {
             'stages': [
                 {'id': 'interview', 'label': '聞き取り（曖昧なら必須）', 'optional': True,
-                 'status': 'skipped' if report.get('interview_skipped') else ('done' if report.get('ready_for_ralplan') else 'stopped')},
+                 'status': 'skipped' if report.get('interview_skipped') else ('done' if report.get('ready_for_ralplan') else 'stopped'),
+                 **({'detail': report['next_step']['detail']} if report.get('next_step') else {})},
                 {'id': 'plan', 'label': '計画（HG1 必須）', 'required': True, 'status': 'not_run'},
                 {'id': 'evidence', 'label': '機械検査', 'status': 'not_run'},
                 {'id': 'challenge', 'label': '反論', 'status': 'not_run'},

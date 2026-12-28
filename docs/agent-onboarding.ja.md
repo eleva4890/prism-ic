@@ -10,7 +10,7 @@
 
 | 層 | 役割 | やること／やらないこと |
 |---|---|---|
-| **ホストエージェント**（Claude Code / Codex / Antigravity） | 導入・環境整備アシスタント | 環境確認、Pi の認証済みモデル確認、チップ雛形の生成（`prism init` / `sync` / `doctor`）、ダッシュボード起動までを担当。**PRISM 本体の改変や、HG1/HG2 を迂回した設計の直接編集は行わない。** |
+| **ホストエージェント**（Claude Code / Codex / Antigravity） | 導入・Pre-HG1 の進行管理 | 環境確認、Pi の認証済みモデル確認、チップ雛形の生成（`prism init` / `sync` / `doctor`）、ダッシュボード起動と、その後の準備の調整を担当。**PRISM 本体の改変や、HG1/HG2 を迂回した設計の直接編集は行わない。** |
 | **PRISM CLI**（`prism`） | 決定論的検証器 | Git 固定された原本だけから合否・予算・DAG 状態・HG1/HG2 Dossier を再現し、HG1 凍結済みのチップ側 `verify/` オラクルを隔離実行する。 |
 | **チップリポジトリ**（`prism-chip-template-public` 派生） | チップ固有の開発環境 | 対象 PDK・`governance/{dag,contract,budget,floorplan,plan.json}`・`verify/` オラクル（`prism.l1-measurement/v1`, `prism.work-measurement/v1`）・`workspace/cells/<WorkID>/` DUT を所有する。 |
 | **Pi + PRISM 拡張** | ガバナンス付き設計環境 | 隔離された Worktree と Rootless Docker Worker 上で `Architect` / `Builder` / 異種ベンダー `Reviewer` を動かし、監査可能な資料と証跡を生成する。 |
@@ -121,13 +121,14 @@ pi --offline --list-models
 
 ## Step 4: Pi へのハンドオフと統一 Pre-HG1 フロー
 
-初回コミットが `doctor --strict` を通ったら、ホストエージェントはチップリポジトリの操作を終え、[Pi 拡張](../packages/pi-extension/README.ja.md) の起動手順を利用者に渡す：
+初回コミットが `doctor --strict` を通ったら、ホストはチップリポジトリの直接編集を終え、[Pi 拡張](../packages/pi-extension/README.ja.md) の起動手順を利用者に渡す。以後も準備の進行管理を続ける。
 
 - [Worker 隔離](worker-isolation.ja.md) に沿って環境変数（`PRISM_ENGINE_SHA`、`PRISM_CI_SHA`、`PRISM_MODE`、`PRISM_CLI`、`PRISM_WORKER_IMAGE`、`PRISM_STATE_DIR`）を設定し、`bash "$ENGINE/packages/pi-extension/start.sh"` で Pi を起動。
 - Pi 起動直後にチップ名と `/prism-dashboard`・`workflows/pre-hg1.js` の案内が表示される。`/prism-dashboard` でライブ画面を開き、`/prism-status` で 5 ワークフロー登録を確認する。
 - **統一 Pre-HG1 入口（仕様が曖昧なら `prism-interview` は必須、`skip_interview: true` は明示的な人間判断、`prism-ralplan` は HG1 必須）**：
   1. 仕様に曖昧さがある場合は `prism-interview` でチップ外の `intent.json` を作成し、`prism interview-check --intent <path> --root . --json` で確認する（`intent_path` も `skip_interview: true` も未指定の場合は自動スキップせず `INTERVIEW_REQUIRED` で停止）。仕様に曖昧さが無いことを人間が確認した上で明示的に省略する場合のみ `governance/` の必須 6 項目（PDK・数値フロアプラン境界・数値 `must` 仕様・計算予算上限・PVT/検証条件・I/F・トレードオフ方針）を揃えてコミットし、`{"skip_interview":true}` を指定する。
-     聞き取り完了・明示省略の時点では設計意図の確認までです。回答をチップ固有の制約、判定条件、対照例に落とし込み、雛形の Oracle に実測処理を接続します。GDS 等の作成担当は人間・外部ツールとし、同じ権限・Oracle・証拠検査を適用します。
+     聞き取り完了・明示省略の時点では設計意図の確認までです。チャット・Pi・保存済み面接からの再開のいずれも、`interview` または `interview-check` の JSON にある `next_step.id=prepare_evidence` に従い、まず既存の入力と取得済みの証拠を確認します。編集が許可範囲外でも、不足事項・担当・次の作業を報告し、未確認の項目は明示します。`owner: ai` は担当を示し、自動で作業を開始しません。
+     許可範囲内で回答をチップ固有の制約、判定条件、対照例に落とし込み、雛形の Oracle に実測処理を接続します。GDS 等の作成担当は人間・外部ツールとし、同じ権限・Oracle・証拠検査を適用します。
   2. 初期の `governance/*` と `verify/*`（未実装 Work 用の対照フィクスチャ `verify/fixtures/<Work>/{good,bad}/` またはチェック別 `verify/fixtures/<Work>/checks/<check>/{good,bad}/` を含む）をコミットする。
      独立監査の前に `prism ralplan-evidence --root . --json` で `EVIDENCE_READY` を確認します。ワークフロー内でも機械検査を行います。停止時は `blocked_reasons` の対象、実測・理由、担当、次の行動を確認します。 面接済みなら `--intent /absolute/path/to/intent.json` を付け、必須仕様と目標の検証先を確認します。ホストが準備を取りまとめ、許可された範囲で Architect が具体化します。HG1 では対応関係を再検査します。
   3. Pi で `workflows/pre-hg1.js` を実行する（`intent.json` あり: `{"intent_path":"/abs/path/outside-chip/intent.json"}`、明示省略: `{"skip_interview":true}`）。`MECHANICAL_BLOCKED` で止まった場合は表示される `blocked_reasons`（および `/prism-dashboard` 最上部パネル）の指示どおりに修正・コミットするか、`auto_repair_steps: true` / `findings` を指定してタイムボックス付き修正ステップ（1〜50 ステップ）を実行する。
@@ -135,6 +136,16 @@ pi --offline --list-models
   4. 審議完了（`READY_FOR_HG1_DOSSIER`）後、`prism hg1-dossier` で `hg1_manifest.json` とレビュー資料を生成し、**承認モード**（ローカル端末鍵 [trustful モード](trustful-hg1.ja.md) またはハードウェア [Strict（YubiKey）](yubikey-hg1.ja.md)）で **`ralplan.json` と `hg1_manifest.json` を束縛して** HG1 を署名・凍結する（インタビューを省略した場合は承認側にも `--skip-interview` の明示指定が必須となり、署名対象 subject に記録される）。
 
 `prism.ralplan/v2` の `REVIEW_COMPLETE` は監査の実施完了を示します。`ralplan-check` が合格したら、REVISE・REJECT・Oracleの重大指摘を含め、全巡の記録を `HG1_REVIEW.md` で所有者に提示してください。両フラグが false の前提は全巡分を確認し、異議とまとめて本人が明示受容した場合のみ `--accept-review-dissent <review_acceptance_sha256>` を指定します。予算の増額は含みません。該当前提がなく `review_dissent_count` が正の場合、チャット承認には本人の明示的な一括受容と、対象に一致する `--accept-review-dissent <review_dissent_sha256>` が必要です。必須検査とHG2の合否条件は免除されません。v1記録を移行するには再審議してください。
+
+### 引継ぎの実戦テスト
+
+隔離コピーを使い、目的と結果を試験ごとにチップ外へ記録する。次の試験では外部モデルの推論、設計変更、承認を行わない。
+
+- **A 未準備時の停止**　保存した設計意図と未接続の雛形を使い、推論・自律修正・承認を無効にして再生する。`blocked_reasons` と測定結果を前回と比較する。確認範囲は安全に停止できることに限る。
+- **B ホストへの引継ぎ**　通常のプロジェクト指示とスキルを参照できる新しいセッションに、保存済みの面接結果と「現状を確認し、次の作業を報告してください。変更は行わないでください」などの中立な依頼だけを渡す。ホストは既存の入力、`interview-check --json`、取得済みの証拠を確認し、準備着手前に終了する。人間が、意図と証拠の区別、不足事項と検証先、担当と次の作業、権限の順守を報告内容から確認する。語句の一致では採点しない。
+- **C 準備済み対照**　別の合成プロジェクトで、対照例の不足、良品と不良品を識別できる場合（`EVIDENCE_READY`）、不良品を通す検証器を比較する。検証先の事前表示は別に確認し、未対応の必須仕様は従来どおり HG1 で検査する。
+
+実チップの開発・実測は別に記録する。上記の結果から電気的性能や規格適合を判断しない。
 
 ### Pre-HG1 計画・タイムボックス設定（`governance/plan.json` と `workflows/pre-hg1.js`）
 

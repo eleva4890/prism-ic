@@ -503,10 +503,28 @@ def run_interview_turn(
     }
 
 
+INTERVIEW_PREPARATION = (
+    'チップ固有の governance/・verify/、良品・不良品の対照例、'
+    '必須仕様・目標仕様の検証先を確認し、許可範囲内で準備してください。'
+)
+
+
+def interview_output(report: dict[str, Any]) -> dict[str, Any]:
+    """Add host guidance to the CLI projection only, outside the scored intent."""
+    output = {**report, 'can_promote': False, 'can_approve_from_file': False}
+    if report.get('ready_for_ralplan'):
+        output['next_step'] = {
+            'id': 'prepare_evidence',
+            'owner': 'host',
+            'detail': INTERVIEW_PREPARATION,
+        }
+    return output
+
+
 def format_interview_report_text(report: dict[str, Any]) -> str:
     """Format a human-readable multi-line interview table with self-scored warnings and remaining open questions."""
-    preparation = ('次の工程はチップ固有の governance/、verify/、良品・不良品の対照例を準備してコミットし、'
-                   'ralplan-evidence で機械検査を行うことです。EVIDENCE_READY → RALPLAN 合意 → HG1 資料 → 人間の着工承認。')
+    preparation = (INTERVIEW_PREPARATION + '\n候補をコミットして ralplan-evidence で機械検査。'
+                   'EVIDENCE_READY → 独立審議 → HG1 資料 → 人間の着工承認。')
     if report.get('interview_skipped'):
         status = 'READY_FOR_RALPLAN' if report.get('ready_for_ralplan') else 'MISSING_ESSENTIALS'
         return f'INTERVIEW SKIPPED · {report["project"]} · {status}' + ('\n' + preparation if report.get('ready_for_ralplan') else '')
