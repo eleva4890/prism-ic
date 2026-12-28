@@ -23,6 +23,127 @@ from prism_core.dag import compile_dag
 from prism_runtime.cli import main
 from prism_runtime.documents import parse_dag
 from prism_runtime.oracle_runner import run_chip_dag, run_chip_pr_ci
+from prism_runtime.scaffold import initialize
+
+
+class TemplateDistributionTests(unittest.TestCase):
+    repo = 'eleva4890/prism-chip-template-public'
+    repo_id = '1509984911'
+    pin = 'a4' * 20
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cli = Path(__file__).resolve().parents[1]
+        workflow = self.cli.parents[1] / '.github/workflows/prism-chip-gate.yml'
+        steps = yaml.safe_load(workflow.read_text())['jobs']['chip-gate']['steps']
+        self.steps = {s['id']: s for s in steps if 'id' in s}
+        self.out = self.root / 'output'
+        self.env = dict(os.environ, GITHUB_REPOSITORY=self.repo, GITHUB_REPOSITORY_ID=self.repo_id,
+                        HEAD_REPO=self.repo, GITHUB_EVENT_NAME='pull_request', GITHUB_REF='refs/pull/2/merge',
+                        GITHUB_OUTPUT=str(self.out), GITHUB_WORKSPACE=str(self.root), RUNNER_TEMP=str(self.root),
+                        ENGINE_REPOSITORY='eleva4890/prism-ic', ENGINE_REF=self.pin, WORKFLOW_SHA=self.pin)
+        (self.root / 'prism-env').symlink_to(sys.prefix, target_is_directory=True)
+
+    def run_step(self, name, **env):
+        self.out.write_text('')
+        return subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', self.steps[name]['run']],
+                              cwd=self.cli, env={**self.env, **env}, capture_output=True, text=True)
+
+    def test_only_official_repository_uses_template_check(self):
+        self.assertEqual(self.steps['template']['if'], "steps.scope.outputs.template == 'true'")
+        self.assertEqual(self.steps['verify']['if'], "steps.scope.outputs.template != 'true'")
+        for name, repo_id, expected in [
+            (self.repo, self.repo_id, True), (self.repo, '42', False), (self.repo, '', False),
+            ('other/prism-chip-template-public', self.repo_id, False), ('eleva4890/chip', '42', False),
+        ]:
+            with self.subTest(name=name, repo_id=repo_id):
+                proc = self.run_step('scope', GITHUB_REPOSITORY=name, GITHUB_REPOSITORY_ID=repo_id, HEAD_REPO=name)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual('template=true' in self.out.read_text().splitlines(), expected)
+        for env in [{'HEAD_REPO': 'other/fork'}, {'WORKFLOW_SHA': ''}, {'ENGINE_REF': 'b' * 40},
+                    {'ENGINE_REPOSITORY': 'other/engine'}]:
+            self.assertNotEqual(self.run_step('scope', **env).returncode, 0)
+            self.assertEqual(self.out.read_text(), '')
+
+    def prepare_merge(self, change=None, folder=None, *, missing=None):
+        chip = (folder or self.root) / 'chip'
+        initialize(chip, 'chip', self.pin, {
+            'prism-architect': 'google-ai-ultra/gemini-3.1-pro:high',
+            'prism-builder': 'google-ai-ultra/gemini-3.1-pro:medium',
+            'prism-reviewer': 'anthropic/claude-opus-4-6:high',
+        })
+        if missing:
+            (chip / missing).unlink()
+        self.env['BASE_SHA'] = _commit(chip, 'template')
+        _git(chip, 'branch', '-m', 'main')
+        _git(chip, 'checkout', '-q', '-b', 'update')
+        (chip / 'README.md').write_text('distribution update')
+        if change:
+            change(chip)
+        self.env['HEAD_SHA'] = _commit(chip, 'candidate')
+        _git(chip, 'checkout', '-q', 'main')
+        _git(chip, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '--no-ff', '-q', 'update', '-m', 'merge')
+        self.env['MERGE_SHA'] = _git(chip, 'rev-parse', 'HEAD')
+        return chip
+
+    def test_template_sync_does_not_issue_an_oracle_result(self):
+        chip = self.prepare_merge()
+        proc = self.run_step('template')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.out.read_text(), '')
+        self.assertEqual(_git(chip, 'status', '--porcelain'), '')
+        mismatch = self.run_step('template', WORKFLOW_SHA='b' * 40)
+        self.assertEqual(mismatch.returncode, 2)
+        self.assertIn('CI pin differs from external expectation', mismatch.stderr)
+        self.assertNotEqual(self.run_step('template', BASE_SHA=self.env['HEAD_SHA']).returncode, 0)
+        # The very same unconfigured merge is still blocked on the chip path.
+        proc = self.run_step('verify')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('unfilled_pdk_declaration', proc.stdout)
+        self.assertEqual(self.out.read_text(), '')
+
+    def test_unconnected_eda_still_fails_with_configured_pdk(self):
+        from test_chip_mode import _install_stub_sky130_toolchain
+
+        self.prepare_merge(lambda chip: _install_stub_sky130_toolchain(chip, self.root))
+        proc = self.run_step('verify', PRISM_TOOLS_BASE=str(self.root / 'tools'), PRISM_PDK_BASE=str(self.root / 'pdk'))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn('unconnected_eda_oracle', proc.stdout)
+        self.assertEqual(self.out.read_text(), 'phase=pre_hg1_l1\nresult=Fail\n')
+
+    def test_rejects_modified_starter_inputs(self):
+        for key in ('verify/run_l1.py', 'governance/toolchain.json', 'workspace/cells/W_analog/design.json'):
+            with self.subTest(key=key), TemporaryDirectory(dir=self.root) as folder:
+                self.env['GITHUB_WORKSPACE'] = folder
+                self.prepare_merge(lambda chip: (chip / key).write_text('changed'), Path(folder))
+                proc = self.run_step('template')
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn('Starter inputs changed', proc.stdout)
+
+    def test_rejects_missing_starter_even_if_unchanged(self):
+        self.prepare_merge(missing='verify/run_l1.py')
+        proc = self.run_step('template')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('Missing starter input: verify/run_l1.py', proc.stderr)
+
+    def test_rejects_unsynced_wrapper(self):
+        self.prepare_merge(lambda chip: (chip / 'workflows/pre-hg1.js').write_text('changed'))
+        proc = self.run_step('template')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('changed: workflows/pre-hg1.js', proc.stdout)
+
+    def test_rejects_non_independent_reviewer(self):
+        def same_vendor(chip):
+            path = chip / 'prism.json'
+            config = json.loads(path.read_text())
+            config['models']['prism-reviewer'] = config['models']['prism-architect']
+            path.write_bytes(canonical(config))
+        self.prepare_merge(same_vendor)
+        proc = self.run_step('template')
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn('expected a known independent reviewer vendor', proc.stderr)
 
 
 class ChipWorkflowOutput(unittest.TestCase):
