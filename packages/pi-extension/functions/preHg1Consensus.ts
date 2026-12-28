@@ -110,7 +110,7 @@ async function runPlanner(run: PreHg1Run, round: Round): Promise<{ blueprint: Fi
       'Produce a canonical PRISM planner_blueprint JSON grounded in the provided intent, governance files, ' +
       'compiled_graph, and deterministic feasibility/walking-skeleton evidence. Every pre_mortem mitigation_ref ' +
       'must target an existing check/corner/plot_plan/dut_equivalence/write_scope_lock. ' +
-      'Use the ADR to explain trade-offs, alternative rejection and remaining risks to the owner. Map proposed figures to frozen checks. ' +
+      'Use the ADR to explain trade-offs, alternative rejection and remaining risks to the owner. Map proposed figures to frozen checks. State what evidence would change the choice and the next experiment. ' +
       'Address prior objections with concrete changes or counter-evidence. Never weaken the requirements.',
     data: {
       stage: 'pre_hg1_plan',
@@ -324,7 +324,7 @@ async function runCritic(
     timeoutMs: remainingTime(run),
     wrapUpMs: run.stepWrapUpMs,
     task:
-      'Distinguish planned coverage from completed measurements. State the impact and resolution of any material objection. ' +
+      'Distinguish planned coverage from completed measurements. State the impact and resolution of any material objection. Identify shared evidence and untested conditions. ' +
       'Independently audit the blueprint against current measurements and challenger claims. Empty findings are valid. ' +
       bindingGuidance +
       'Aim for 600 characters in rationale and 480 per P0 summary. Preserve the evidence within the schema limits. ' +

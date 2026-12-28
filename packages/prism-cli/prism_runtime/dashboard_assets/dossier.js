@@ -25,6 +25,15 @@ function renderMarkdown(container, src) {
   const splitRow = l => l.trim().replace(/^\|/, '').replace(/([^\\])\|$/, '$1').split(/(?<!\\)\|/).map(c => c.replace(/\\\|/g, '|').trim());
   while (i < lines.length) {
     const line = lines[i];
+    if (line==='<!-- ORIGINAL_ROWS_START -->'){
+      const end=lines.indexOf('<!-- ORIGINAL_ROWS_END -->',i+1);
+      if(end>i){
+        const fold=make('details'),body=make('div',null,'wide');
+        fold.append(make('summary','監査意見と未確定前提を原文で確認'),body);
+        renderMarkdown(body,lines.slice(i+1,end).join('\n'));
+        container.append(fold);i=end+1;continue;
+      }
+    }
     if (line.startsWith('<!-- AI_COMMENTARY_START:')) {
       const end=lines.indexOf('<!-- AI_COMMENTARY_END -->',i+1);
       if(end>i){
@@ -203,9 +212,9 @@ function overview() {
     const card=make('section',null,'card');
     card.append(make('h2','着工判断の前に'));
     line(card,'採用計画',m.selected ? '第'+m.selected+'巡' : '未確認');
-    line(card,'監査勧告',label(m.recommendation));
+    if(m.recommendation==='dissent')line(card,'独立監査','反対意見あり');
     line(card,'Oracle監査',label(r?.oracle??state.pre_hg1_summary?.review_status?.oracle));
-    card.append(make('p','一括受容には、未解決の異議と持ち主の判断が必要な前提が含まれます。予算変更や必須検証の免除は含みません。'));
+    card.append(make('p','一括受容には、未解決の異議と設計責任者の判断が必要な前提が含まれます。予算変更や必須検証の免除は含みません。'));
     output.append(card);
   }
   const card=make('section',null,'card');
@@ -215,10 +224,18 @@ function overview() {
     if(text){renderMarkdown(summary,text);output.append(summary)}
   }
   card.append(make('h2','資料の構成'));
-  const headings=current.markdown.split('\n').filter(l=>/^#{1,2} /.test(l));
+  const headings=technicalText().split('\n').filter(l=>/^#{1,2} /.test(l));
   headings.forEach((h,i)=>card.append(toggle(h.replace(/^#+ /,''),()=>{gotoPanel('document/'+i)})));
   if(!headings.length)card.append(toggle('本文を読む',()=>gotoPanel('document')));
   output.append(card);
+}
+function reviewStatus(){
+  if(!current.reader)return;
+  const brief=make('details',null,'card'),body=make('div',null,'summary-content');
+  brief.append(make('summary',current.reader.status+'　·　判断事項と前回差分'),body);
+  renderMarkdown(body,technicalText().split(/^## 1\. .*$/m)[0]);
+  output.append(brief);
+  if(!current.review?.allowed)output.append(make('p',current.review?.reason||'正式な判定は未確認です。','card verdict hold'));
 }
 function issueList() {
   const issues = panel==='issues', rows = current[panel] || [];
@@ -227,6 +244,7 @@ function issueList() {
     (!$('open').checked||row.state!=='resolved')))&&Object.values(row).some(v=>JSON.stringify(v).toLowerCase().includes(term)));
   $('count').textContent=chosen.length+' / '+rows.length+' 件';
   output.replaceChildren();
+  reviewStatus();
   if(!chosen.length) output.append(make('p','該当する項目はありません。'));
   const tools=make('div',null,'actions');
   for(const [name,open] of [['すべて展開',true],['すべて閉じる',false]]) tools.append(toggle(name,()=>{
@@ -245,6 +263,8 @@ function issueList() {
     const identity=issues ? [label(row.role),'第'+row.iteration+'巡',row.source_id || row.issue_id].join('  ·  ') : row.id;
     head.append(make('span',identity,'identifier'),make('span',label(row.state||row.selected_state),'pill'),
       make('b',row.scope), make('span',row.summary,'excerpt'));
+    const task=current.reader?.assignments.find(a=>a.ref===(issues?row.issue_id:row.id)&&a.role===(issues?row.role:'前提'));
+    if(task?.active)head.append(make('small','担当案　'+({research:'要調査',verify:'要検証',decide:'要裁定',unknown:'未分類'}[task.kind]||'未分類')));
     item.append(head);
     if (issues && !compare) {
       const pick=make('input'),caption=make('label');
@@ -273,11 +293,15 @@ function issueList() {
     output.append(item);
   }
 }
+function technicalText(){
+  return current.reader ? current.markdown.split('\n## Appendix. Evidence Manifest')[0] : current.markdown;
+}
 function article(section) {
   const layout=make('div',null,'layout'),toc=make('details',null,'toc'),body=make('article');
   toc.open=matchMedia('(min-width: 850px)').matches;
   toc.append(make('summary','目次'));
-  renderMarkdown(body,current.markdown);
+  const source=panel==='audit' ? current.markdown.slice(technicalText().length) : technicalText();
+  renderMarkdown(body,source);
   for(const table of body.querySelectorAll('table')){
     const wrap=make('div',null,'wide'); table.replaceWith(wrap);wrap.append(table);
   }
@@ -351,17 +375,18 @@ async function show(){
     }
     if(current.partial)$('notice').textContent='一部表示 · 旧形式の進捗です。全文は生成時の原本で確認してください。';
     for(const btn of tabs){
-      const k=btn.dataset.panel;btn.hidden=['issues','owners'].includes(k)&&!Array.isArray(current[k]);
+      const k=btn.dataset.panel;btn.hidden=(k==='audit'&&!current.reader)||['issues','owners'].includes(k)&&!Array.isArray(current[k]);
       if(k==='issues'||k==='owners')btn.textContent=(k==='issues'?'重大異議':'前提')+' '+(current[k]?.length??0);
     }
     panel=tabs.find(b=>b.dataset.panel===tab&&!b.hidden)?.dataset.panel||'overview';
     for(const b of tabs)b.setAttribute('aria-pressed',String(b.dataset.panel===panel));
     window.scrollTo(0,0);
+    if(panel!=='overview'&&!['issues','owners'].includes(panel))reviewStatus();
     if(panel==='overview')overview();
     else if(['issues','owners'].includes(panel)){
       compare=false;$('filter').hidden=false;$('only').hidden=$('role').hidden=panel==='owners';$('search').value='';issueList();
     }else if(panel==='raw')output.append(make('pre',current.markdown,'original'));
-    else if(panel==='document')article(section);
+    else if(panel==='document'||panel==='audit')article(section);
     else signing();
   }catch(e){
     if(id!==rev)return;

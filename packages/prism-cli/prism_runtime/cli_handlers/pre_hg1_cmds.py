@@ -364,6 +364,9 @@ def _hg1_dossier(args: Any) -> int:
         prior_guards=prior_guards,
         bayesian_priors=priors,
         extra_visuals=extra_vis,
+        review_notes=getattr(args, 'review_notes', None),
+        condition_diff=getattr(args, 'condition_diff', None),
+        previous_dossier=getattr(args, 'previous_dossier', None),
         max_ambiguity_permille=args.max_ambiguity_permille,
         min_dimension_clarity_permille=args.min_dimension_clarity_permille,
         min_reserve_permille=args.min_reserve_permille,
@@ -699,6 +702,9 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     rp_chk.set_defaults(handler=_ralplan_check)
 
     h1_doc = parsers['hg1-dossier']
+    h1_doc.add_argument('--review-notes', type=Path, help='optional external editorial notes for display only')
+    h1_doc.add_argument('--previous-dossier', type=Path, help='optional previous review directory for comparison only')
+    h1_doc.add_argument('--condition-diff', type=Path, help='optional full pre-hg1-diff JSON for display only')
     h1_doc.add_argument('--root', type=Path, default=Path.cwd())
     h1_doc.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v1); omit with --skip-interview')
     h1_doc.add_argument(

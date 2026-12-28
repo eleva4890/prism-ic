@@ -5,7 +5,7 @@ import re
 
 from prism_core.canonical import digest
 
-from .documents import load_json
+from .documents import parse_json
 
 KINDS = ('hg1', 'reviewer_audit', 'hg2', 'hg2_detail')
 SHA = re.compile(r'[0-9a-f]{64}')
@@ -39,6 +39,12 @@ def publish_documents(target, doc, texts, manifest, ssot, write):
                        if re.fullmatch(r'[a-zA-Z0-9_-]+\.svg', name) and (clean := safe_svg(svg))}
             if figures:
                 payload['visuals'] = figures
+            if ssot.get('reader'):
+                reader = ssot['reader']
+                payload['reader'] = reader
+                entry['tasks'] = reader['counts']
+                entry['verdict'] = reader['status']
+                entry['attention'] = reader['alerts'][0][:180] if reader['alerts'] else ''
             payload['review'] = {
                 'status': ssot.get('overall_status'), 'reason': ssot.get('headline_reason'),
                 'allowed': ssot.get('freeze_allowed' if kind == 'hg1' else 'tapeout_allowed'),
@@ -88,6 +94,13 @@ def project_index(report):
         for key in ('mechanical', 'independent', 'recommendation', 'acceptance'):
             if isinstance(entry.get(key), str) and len(entry[key]) <= 64:
                 clean[key] = entry[key]
+        tasks = entry.get('tasks')
+        if (isinstance(tasks, dict) and set(tasks) == {'research','verify','decide','unknown'}
+                and all(type(x) is int and 0 <= x < 2**53 for x in tasks.values())):
+            clean['tasks'] = tasks
+            for key in ('verdict', 'attention'):
+                if isinstance(entry.get(key), str) and len(entry[key]) <= 180:
+                    clean[key] = entry[key]
         result[kind] = clean
     return result
 
@@ -102,7 +115,12 @@ def document(report, view, kind):
         return None
     if not report:
         return None
-    payload = load_json(_file(report, kind, entry['digest']))
+    # The document includes figures and the full evidence appendix. Leave the
+    # smaller general JSON limit intact for the progress index and formal inputs.
+    file = _file(report, kind, entry['digest'])
+    if file.is_symlink() or not file.is_file() or file.stat().st_size > 64 * 1024**2:
+        return None
+    payload = parse_json(file.read_bytes())
     if not isinstance(payload, dict) or digest(payload) != entry['digest']:
         return None
     if payload.get('summary') != {k: v for k, v in entry.items() if k != 'digest'}:
@@ -112,5 +130,5 @@ def document(report, view, kind):
     text = payload.get('markdown')
     if not isinstance(text, str) or len(text) != entry.get('length') or sha256(text.encode()).hexdigest() != entry['sha256']:
         return None
-    return {**{k: payload[k] for k in ('kind', 'project', 'epoch', 'commit', 'markdown', 'issues', 'owners', 'review', 'visuals')
+    return {**{k: payload[k] for k in ('kind', 'project', 'epoch', 'commit', 'markdown', 'issues', 'owners', 'review', 'visuals', 'reader')
                if k in payload}, 'summary': entry, 'partial': False}

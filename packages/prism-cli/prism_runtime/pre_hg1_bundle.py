@@ -406,6 +406,9 @@ def compile_hg1_pdr_bundle(
     skip_interview: bool = False,
     progress_out: Path | None = None,
     pre_hg1_budget_ledger: Path | None = None,
+    review_notes: Path | None = None,
+    previous_dossier: Path | None = None,
+    condition_diff: Path | None = None,
 ) -> dict[str, Any]:
     """Compile SSOT-verified HG1 PDR Manifest, Evidence Graph, Markdown, SVGs, and standalone HTML."""
     root_path = Path(root)
@@ -562,6 +565,9 @@ def compile_hg1_pdr_bundle(
     if integration := (plan or {}).get('integration_gate'):
         ssot['test_gates'][integration['node']] = integration
     review_md = assemble_hg1_review(ssot, ralplan, comparison, kickoff_card_md, svg_map)
+    from .review_layout import compose
+    review_md = compose(ssot, manifest, review_md, svg_map, review_notes=review_notes,
+                        previous_dossier=previous_dossier, condition_diff=condition_diff)
     ssot['visuals'] = svg_map
     review_html = compile_review_html(
         f'[HG1] Architecture & Spec Freeze Review · {intent_spec["project"]}',

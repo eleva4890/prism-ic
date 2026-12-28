@@ -314,6 +314,11 @@ def _hg2_dossier(args: Any) -> int:
     audit_md = hg2_reviewer_audit(manifest, audit, ssot=ssot)
     dossier_md = hg2_dossier(manifest, audit, ssot=ssot)
     review_md = hg2_review_md(manifest, audit, trials=trials, ssot=ssot, **presentation)
+    from ..review_layout import compose
+    review_md = compose(ssot, manifest, review_md, svg_map, audit=audit,
+                        review_notes=getattr(args, 'review_notes', None),
+                        previous_dossier=getattr(args, 'previous_dossier', None),
+                        hg1_dossier=getattr(args, 'hg1_dossier', None))
     ssot['visuals'] = svg_map
     ssot['dossier_detail'] = dossier_md
     review_html = compile_review_html(
@@ -696,6 +701,9 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_dec.add_argument('--json', action='store_true', required=True)
 
     h2_doc = parsers['hg2-dossier']
+    h2_doc.add_argument('--review-notes', type=Path, help='optional external editorial notes for display only')
+    h2_doc.add_argument('--previous-dossier', type=Path, help='optional previous review directory for comparison only')
+    h2_doc.add_argument('--hg1-dossier', type=Path, help='optional frozen HG1 dossier directory for display only')
     h2_doc.add_argument('--layer0', type=Path, required=True, help='Layer-0 CI signoff JSON')
     h2_doc.add_argument('--audit', type=Path, required=True, help='Layer-1 Reviewer audit JSON')
     h2_doc.add_argument('--models', type=Path, required=True, help='prism.json or models JSON')

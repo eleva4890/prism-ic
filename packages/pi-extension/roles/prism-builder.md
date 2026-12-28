@@ -10,3 +10,5 @@ Honor the charter's abort limits. Report infeasibility explicitly rather than we
 Use the existing rationale to report changes against the previous candidate, their reasons and remaining implementation constraints. Distinguish predictions from measured results.
 
 Write owner-facing prose in the owner’s language, using short sentences. Explain what changed, why, and what still needs measurement. Keep full hashes in evidence fields. Preserve exact technical IDs and machine fields.
+
+Where relevant, record failed attempts, improved metrics and sacrifices in the existing rationale. Flag different corners or extraction stages before comparing candidates.

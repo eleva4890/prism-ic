@@ -65,6 +65,11 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[
         if not stripped:
             i += 1
             continue
+        if stripped in ('<!-- ORIGINAL_ROWS_START -->','<!-- ORIGINAL_ROWS_END -->'):
+            out.append('<details class="original-opinions"><summary>監査意見と未確定前提を原文で確認</summary>'
+                       if stripped.endswith('START -->') else '</details>')
+            i += 1
+            continue
         if stripped.startswith('<!-- AI_COMMENTARY_START:'):
             open_attr = '' if 'COLLAPSED' in stripped else ' open'
             out.append(
@@ -167,7 +172,7 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
             wm = {'label': '審査状況', 'value': badge_txt, 'sub': '詳しくは審査概要を参照',
                   'tone': 'bad' if cls == 'blocked' else 'ok'}
         else:
-            wm = {'label': '持ち主が判断する項目', 'value': f'{dissent + owners}件',
+            wm = {'label': '正式な一括受容対象', 'value': f'{dissent + owners}件',
                   'sub': f'重大異議 {dissent}件 ・ 未確定前提 {owners}件',
                   'tone': 'warn' if dissent or owners else 'ok'}
         bud = ssot['budget']
@@ -197,8 +202,7 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
             act = ssot['allowed_actions'][key]
             if not act['available']:
                 chips.append(f'<span class="act-chip unavailable">⛔ {_esc(_ACTION_LABELS.get(key, act["label"]))} · 選択不可</span>')
-            elif act.get('recommended'):
-                chips.append(f'<span class="act-chip recommended">★ {_esc(_ACTION_LABELS.get(key, act["label"]))} · 推奨</span>')
+
             else:
                 chips.append(f'<span class="act-chip available">✓ {_esc(_ACTION_LABELS.get(key, act["label"]))}</span>')
 
@@ -207,7 +211,7 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
             '<div class="hero-top">'
             f'<div><div class="hero-kicker">HG1 · ARCHITECTURE &amp; SPEC FREEZE REVIEW · Rev. {ep} · {_esc(pdk)}</div>'
             f'<div class="hero-title">{_esc(proj)}</div></div>'
-            f'<div class="hero-verdict {cls}"><strong>{_esc(badge_txt)}</strong><span>{_esc(ssot["headline_reason"])}</span></div>'
+            f'<div class="hero-verdict {cls}"><strong>{_esc(badge_txt)}</strong><span>{_esc(ssot["headline_reason"].replace("持ち主の判断", "設計責任者の判断"))}</span></div>'
             '</div>'
             '<div class="kpi-grid">'
             f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
@@ -240,8 +244,7 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
             chips.append(f'<span class="act-chip unavailable">⛔ {_esc(_ACTION_LABELS.get(key, act["label"]))} · 選択不可</span>')
         elif act.get('requires_attempt_override'):
             chips.append(f'<span class="act-chip">{_esc(_ACTION_LABELS.get(key, act["label"]))} · 追加試行に裁定が必要</span>')
-        elif act.get('recommended'):
-            chips.append(f'<span class="act-chip recommended">★ {_esc(_ACTION_LABELS.get(key, act["label"]))} · 推奨</span>')
+
         else:
             chips.append(f'<span class="act-chip available">✓ {_esc(_ACTION_LABELS.get(key, act["label"]))}</span>')
 
@@ -250,7 +253,7 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
         '<div class="hero-top">'
         f'<div><div class="hero-kicker">HG2 · PRE-TAPEOUT REVIEW · {_esc(cand)} / HG1 Rev. {ep}</div>'
         f'<div class="hero-title">{_esc(proj)}</div></div>'
-        f'<div class="hero-verdict {cls}"><strong>{_esc(badge_txt)}</strong><span>{_esc(ssot["headline_reason"])}</span></div>'
+        f'<div class="hero-verdict {cls}"><strong>{_esc(badge_txt)}</strong><span>{_esc(ssot["headline_reason"].replace("持ち主の判断", "設計責任者の判断"))}</span></div>'
         '</div>'
         '<div class="kpi-grid">'
         f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
@@ -261,6 +264,37 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
         f'<div class="hero-actions"><span class="act-lbl">裁定の選択肢</span>{"".join(chips)}</div>'
         '</section>'
     )
+
+
+_MODE_SCRIPT = """(() => {
+const buttons = document.querySelectorAll('.reader-modes button');
+const appendix = document.getElementById('appendix-manifest');
+if (!buttons.length) return;
+function setMode(name) {
+  document.body.dataset.mode = name;
+  for (const b of buttons) b.setAttribute('aria-pressed', String(b.dataset.mode===name));
+  if (appendix) appendix.open = name==='audit';
+}
+for (const b of buttons) b.onclick = () => {
+  setMode(b.dataset.mode);
+  window.scrollTo({top:0,behavior:'instant'});
+};
+function openSection(hash) {
+  if (hash==='#appendix-manifest') setMode('audit');
+  else if (hash.startsWith('#sec-') && hash!=='#sec-0' && document.body.dataset.mode==='decision') setMode('engineering');
+}
+document.querySelectorAll('a[href^="#"]').forEach(a => a.onclick = () => openSection(a.hash));
+for(const button of document.querySelectorAll('figure.visual button')){
+  button.onclick = () => {
+    const expanded = button.closest('figure').classList.toggle('enlarged');
+    button.textContent = expanded ? '縮小' : '拡大';
+    button.setAttribute('aria-pressed',String(expanded));
+  };
+}
+setMode('decision');
+openSection(location.hash);
+window.addEventListener('hashchange', () => openSection(location.hash));
+})();"""
 
 
 def compile_review_html(
@@ -278,9 +312,23 @@ def compile_review_html(
         lp = ssot.get('loop_posterior')
         if isinstance(lp, dict) and len(lp.get('uncertainty_trajectory') or []) >= 2:
             merged_visuals['hg2_uncertainty_regret.svg'] = render_uncertainty_regret_svg(lp)
-    body, _, appendix = review_md.partition('## Appendix. Evidence Manifest')
+    body, _, appendix = review_md.partition('\n## Appendix. Evidence Manifest')
     body_html, toc = _md_to_html(body, merged_visuals)
     appendix_html, _ = _md_to_html(appendix, {})
+    import base64
+    import hashlib
+    appendix_html = appendix_html.replace('id="sec-', 'id="audit-sec-')
+    modes = script = policy = ''
+    if ssot and ssot.get('reader'):
+        sha = base64.b64encode(hashlib.sha256(_MODE_SCRIPT.encode()).digest()).decode()
+        policy = f"script-src 'sha256-{sha}'; "
+        modes = ('<div class="reader-modes" role="group" aria-label="表示の切り替え">'
+                 '<button data-mode="decision">判断</button><button data-mode="engineering">技術</button>'
+                 '<button data-mode="audit">監査</button></div>')
+        script = f'<script>{_MODE_SCRIPT}</script>'
+        start = body_html.find('<h2 id="sec-1">')
+        if start >= 0:
+            body_html = body_html[:start] + '<div class="engineering">' + body_html[start:] + '</div>'
     hero_html = _render_decision_hero(ssot, manifest) if ssot is not None else ''
 
     toc_links = ''.join(f'<a href="#{sid}">{_esc(lbl)}</a>' for sid, lbl in toc)
@@ -319,7 +367,7 @@ def compile_review_html(
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; {policy}style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{_esc(title)}</title>
 <style>
@@ -386,7 +434,7 @@ figcaption{{margin-top:7px;font-size:12px;color:#8aa3b2;text-align:center}}
 footer{{text-align:center;margin-top:22px;font-size:12px;color:#6f8897}}
 @media(max-width:900px){{.kpi-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}main{{padding:18px 16px}}}}
 main,td,th,p,li,code{{overflow-wrap:anywhere;min-width:0}}.table-wrap{{max-width:100%}}table{{font-size:16px}}figure.visual{{overflow:auto;margin-inline:0}}figure.visual svg{{min-width:620px}}
-figure.visual:focus-within svg,figure.visual:target svg{{width:155%;max-width:none}}
+body[data-mode] figure.enlarged svg,body:not([data-mode]) figure.visual:focus-within svg,figure.visual:target svg{{width:155%;max-width:none}}
 figure.visual>summary{{cursor:zoom-in}}.visual:focus{{outline:1px solid #5eead4}}
 @media(min-width:1100px){{body{{max-width:1650px;margin:auto;display:grid;grid-template-columns:222px minmax(0,1fr);gap:22px}}.toc{{display:grid;align-self:start;top:18px;max-height:94vh;overflow:auto;gap:10px}}main{{width:100%}}}}
 .mobile-contents{{display:none}}
@@ -399,16 +447,28 @@ figure.visual>summary{{cursor:zoom-in}}.visual:focus{{outline:1px solid #5eead4}
   main>h1{{font-size:19px}}main>h2{{margin-top:20px;font-size:19px}}
   .table-wrap table:has(th:nth-child(3)){{min-width:38rem}}
 }}
+.reader-modes{{display:flex;position:sticky;top:8px;z-index:10;gap:5px;align-items:center;margin:0 0 16px;background:#091521;border:1px solid #283e4a;padding:4px;border-radius:10px}}
+.reader-modes button{{background:none;color:#b5cedc;border:0;font:inherit;font-weight:600;cursor:pointer;padding:9px 16px;border-radius:7px;flex:1}}
+.reader-modes [aria-pressed=true]{{background:#a3ecde;color:#062827;font-weight:700}}
+body[data-mode=decision] .engineering,body[data-mode=decision] .manifest-drawer,body[data-mode=engineering] .manifest-drawer{{display:none}}
+@media print{{body[data-mode] .engineering,body[data-mode] .manifest-drawer{{display:block}}.reader-modes,.toc{{display:none}}}}
+.original-opinions summary{{cursor:pointer;color:#92e1d0}}
+figure.visual button{{border:1px solid #357875;border-radius:6px;background:#123438;color:#b3eee1;padding:6px 14px;cursor:zoom-in}}
+body[data-mode] main>h1{{display:none}}
+body[data-mode] h2{{scroll-margin-top:90px}}
+@media(min-width:761px) and (max-width:1099px){{.toc{{position:static}}}}
 </style>
 </head>
 <body>
 {toc_nav}
 <main>
+{modes}
 {hero_html}
 {body_html}
 {manifest_block}
 <footer>この資料は閲覧専用です。正式な裁定と署名は外部の承認手順で行ってください。</footer>
 </main>
+{script}
 </body>
 </html>
 """

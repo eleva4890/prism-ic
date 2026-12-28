@@ -148,3 +148,62 @@ On retry, include the prior `retry` object on stdin and pass the host-held `retr
 ## Generic chip HG1 review
 
 `prism.ralplan/v2` records completed audits. `REVIEW_COMPLETE` allows human review only when `ralplan-check` also passes. REVISE, REJECT and serious Oracle findings remain visible to the owner. Read every round in `HG1_REVIEW.md`, including interrupted reviews and unresolved objections. If both flags are false on any assumption in any round, show all owner decisions and objections together. Require explicit acceptance of both lists with `--accept-review-dissent <review_acceptance_sha256>`. This cannot raise a budget. Otherwise, for chat approval with a nonzero `review_dissent_count`, obtain explicit human acceptance of the entire list and supply `--accept-review-dissent <review_dissent_sha256>` with the confirmed subject. Never infer acceptance. A human decision cannot waive a failed check or a required HG2 test. Re-run deliberation to migrate a v1 record.
+
+## Reading the design reviews
+
+Start with 判断 for the formal status, unresolved questions and changes since the last review.
+Use 技術 for circuit boundaries, experiment scope and results, and 監査 for the complete
+source records and digests. The same sections appear in Markdown and on the authenticated
+Dashboard. An approval still requires the external gate procedure.
+
+Both `hg1-dossier` and `hg2-dossier` accept optional display inputs. Keep these outside the
+chip. No comparison file or note is discovered implicitly. Missing or unrelated display
+inputs leave a warning in the report, without changing the verdict or signed documents.
+
+| Option | Source |
+| --- | --- |
+| `--review-notes FILE` | Host annotations in the project owner's language |
+| `--previous-dossier DIR` | Previous output directory of the same gate, project and Epoch |
+| `--condition-diff FILE` | HG1 only, full output of `pre-hg1-diff --full-out` for the reviewed HEAD |
+| `--hg1-dossier DIR` | HG2 only, frozen HG1 manifest and evidence graph named by the parent reference |
+
+The host can maintain an external `review_notes.json` as design work progresses.
+Summarize the question and evidence in short sentences, preserve disagreements and state
+which experiment would settle them. Reference the original issue or assumption ID,
+using its optional canonical `record_sha256` to detect revisions. For HG2 substitute
+`candidate_id` and `worktree_ref` from the manifest for `commit_sha` and use the audit finding ID.
+
+```json
+{
+  "project": "example",
+  "gate": "HG1",
+  "epoch": 1,
+  "commit_sha": "replace with the full candidate commit",
+  "items": [
+    {"id": "A1", "category": "verify", "topic": "端子の余裕",
+     "concern": "最小電源での電圧降下は未確認です。",
+     "evidence": "理想負荷で計算。端子の寄生を除外。",
+     "resolve": "端子モデルを加え最小電源で掃引する。"}
+  ]
+}
+```
+
+Use `research`, `verify`, or `decide` for a suggested assignment. For decisions include
+`question` and `timing` (`now` or `later`). These annotations cannot change the formal
+acceptance set. A common `topic` groups entries visually. `response` is editorial,
+and the original reply remains in the appendix. Put optional advice in `recommendation`.
+
+Optional diagram data in `architecture` has `blocks` (id, label, x, y, w, h, kind,
+domain, boundary, state) and `wires` (from, to). Use integer coordinates. This is a
+concept drawing only. Key each of the following lists by an explicit `id`.
+
+| Notes list | Reference | Optional descriptions |
+| --- | --- | --- |
+| limits | Feasibility result ID | origin, basis, formula, losses, unknown, experiment, ideal_reserve in the recorded unit |
+| alternatives | ADR option ID | title, performance, current, area, expansion, cost, reason, revisit |
+| conditions | Full difference ID | reason, impact, permission and its scope |
+| plots | Frozen plot ID | interpretation, hypothesis, experiment |
+
+Use strings for decimals. Evidence labels SILICON, POST-PEX, SCHEMATIC, ANALYTICAL,
+DOCUMENTED, HYPOTHESIS and UNKNOWN describe the cited source. A label does not certify
+a result. Comparisons show recorded differences. A missing finding does not prove closure.

@@ -227,8 +227,11 @@ def render_multi_trace_svg(plot: dict) -> str:
     traces = plot.get('traces') or []
     if not traces:
         return ''
-    w, h = 720, 260
+    measured = 'focus_x' in plot
+    w, h = 720, 292 if measured else 260
     pad_l, pad_r, pad_t, pad_b = 58, 20, 38, 36
+    if measured:
+        pad_b += 32
     log_x = bool(plot.get('log_x', False))
 
     def tx(v: float) -> float:
@@ -259,6 +262,8 @@ def render_multi_trace_svg(plot: dict) -> str:
         y_min, y_max = y_lo - pad, y_hi + pad
 
     def sx(xv: float) -> float:
+        if measured:
+            xv = max(x_min, min(x_max, xv))
         return pad_l + ((xv - x_min) / (x_max - x_min or 1.0)) * (w - pad_l - pad_r)
 
     def sy(yv: float) -> float:
@@ -327,7 +332,7 @@ def render_multi_trace_svg(plot: dict) -> str:
     )
     for tr in ordered:
         pts = tr.get('points') or []
-        if len(pts) == 1:
+        if len(pts) == 1 and not measured:
             parts.append(f'<circle cx="{sx(tx(_num(pts[0][0]))):.1f}" cy="{sy(_num(pts[0][1])):.1f}" r="3" fill="#f87171"/>')
             continue
         if not pts:
@@ -341,16 +346,40 @@ def render_multi_trace_svg(plot: dict) -> str:
             stroke, sw, dash, op = '#cbd5e1', '1.6', ' stroke-dasharray="3 3"', '0.85'
         else:
             stroke, sw, dash, op = '#7dd3fc', '1.15', '', '0.32'
+        if measured:
+            dash = ' stroke-dasharray="4 4"'
         parts.append(f'<path d="{d}" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-opacity="{op}"{dash} stroke-linejoin="round"/>')
+        if measured:
+            for point in pts:
+                x, y = map(_num, point[:2])
+                px, py = sx(tx(x)), sy(y)
+                if not x_min <= tx(x) <= x_max:
+                    tip_x = px + (7 if tx(x) > x_max else -7)
+                    parts.append(f'<polygon aria-label="軸外" points="{px:.1f},{py-6:.1f} {px:.1f},{py+6:.1f} {tip_x:.1f},{py:.1f}" fill="#ffbe70"/>')
+                elif y_min <= y <= y_max:
+                    parts.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="3" fill="{stroke}"/>')
+                else:
+                    tip = py + (7 if y < y_min else -7)
+                    parts.append(f'<polygon aria-label="軸外" points="{px-6:.1f},{py:.1f} {px+6:.1f},{py:.1f} {px:.1f},{tip:.1f}" fill="#ffbe70"/>')
+                if tr.get('worst') and x == plot['focus_x']:
+                    anchor, dx = ('end', -9) if px > w/2 else ('start', 9)
+                    label_y = py - 10 if py > pad_t + 25 else py + 18
+                    label = _esc(plot['annotations'][0])
+                    parts.append(f'<text x="{px+dx:.1f}" y="{label_y:.1f}" text-anchor="{anchor}" font-size="12" font-weight="700" fill="#ffbe70">{label}</text>')
 
     # Axis labels
     if plot.get('x_label'):
-        parts.append(f'<text x="{(pad_l + w - pad_r) / 2:.1f}" y="{h - 6}" text-anchor="middle" fill="#9cc0d0" font-size="10.2">{_esc(plot["x_label"])}</text>')
+        parts.append(f'<text x="{(pad_l + w - pad_r) / 2:.1f}" y="{h - pad_b + 30}" text-anchor="middle" fill="#9cc0d0" font-size="10.2">{_esc(plot["x_label"])}</text>')
     if plot.get('y_label'):
         parts.append(
             f'<text x="15" y="{(pad_t + h - pad_b) / 2:.1f}" text-anchor="middle" fill="#9cc0d0" '
             f'font-size="10.2" transform="rotate(-90 15 {(pad_t + h - pad_b) / 2:.1f})">{_esc(plot["y_label"])}</text>'
         )
+
+    if measured:
+        legend = '　'.join(plot['annotations'][1:] + ['● 測定点　┄ 点間の補助線　▼▲ 軸外'])
+        parts.append(f'<text x="{pad_l}" y="{h-12}" fill="#b9d7e5" font-size="11">{_esc(legend)}</text></svg>')
+        return ''.join(parts)
 
     # Machine-stamped annotation box (strictly clamped within plot viewport)
     align_right = plot.get('stamp_align', 'right') != 'left'

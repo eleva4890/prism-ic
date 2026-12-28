@@ -38,22 +38,32 @@ def safe_svg(svg):
     return ET.tostring(root, encoding='unicode').replace('<ns0:', '<').replace('</ns0:', '</').replace(' xmlns:ns0=', ' xmlns=')
 
 
-def plot_svg(row):
+def plot_svg(row, *, expanded=False):
     spec = row['spec']
     def y(value):
         return math.log10(float(value)) if spec['y_scale'] == 'log' else float(value)
     traces = [{'points': [[float(x), y(v)] for x, v in row['traces'][name]], 'worst': name == row['condition']}
               for name in spec['conditions']]
+    limits = list(map(y, spec['y_range']))
+    x_limits = list(map(float, spec['x_range']))
+    if expanded:
+        xs = [point[0] for trace in traces for point in trace['points']]
+        x_limits = [min(*xs, *x_limits), max(*xs, *x_limits)]
+        values = [point[1] for trace in traces for point in trace['points']]
+        lo, hi = min(*limits, *values), max(*limits, *values)
+        pad = (hi - lo) * 0.06
+        limits = [lo - pad, hi + pad]
     return render_multi_trace_svg({
+        'focus_x': float(row['x']), 'subtitle': '拡張軸' if expanded else '凍結軸',
         'title': spec['title'], 'x_label': spec['x_axis'],
         'y_label': ('log10 ' if spec['y_scale'] == 'log' else '') + spec['y_axis'],
-        'x_range': list(map(float, spec['x_range'])), 'log_x': spec['x_scale'] == 'log',
-        'y_range': list(map(y, spec['y_range'])), 'traces': traces,
+        'x_range': x_limits, 'log_x': spec['x_scale'] == 'log',
+        'y_range': limits, 'traces': traces,
         'spec_lines': [{'y': y(spec['limit']), 'label': str(spec['limit']) + ' ' + spec['unit'],
                         'forbid': 'below' if spec['direction'] == 'min' else 'above'}],
         'annotations': [f"WORST {row['worst']} {spec['unit']} @ {row['condition']}",
                         f"x = {row['x']}  /  {row['status'].upper()}",
-                        f"OUTSIDE AXES: {row['outside']}" if row['outside'] else ''],
+                        f"OUTSIDE AXES: {row['outside']}" if not expanded else f"凍結軸外 {row['outside']}点" if row['outside'] else ''],
     })
 
 
@@ -67,6 +77,8 @@ def figures(manifest, ssot, images, render_schematic_svg):
         spec = row['spec']
         name = f'hg2_plot_{index + 1:03}.svg'
         images[name] = plot_svg(row)
+        if row['outside']:
+            images[name[:-4] + '_expanded.svg'] = plot_svg(row, expanded=True)
         plots.append({'filename': name, 'title': safe(spec['id'] + ' ・ ' + spec['title']).replace(']', '］'),
                       'block': safe(spec['block']),
                       'sweep': safe(f"{spec['sweep_conditions']}　{len(row['traces'])} 条件　{spec['node']}.{spec['check']}"),

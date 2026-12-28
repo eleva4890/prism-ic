@@ -1676,6 +1676,11 @@ function renderDossier(data) {
       item.recommendation === 'dissent' ? '反対意見あり' : item.recommendation ?? '勧告未取得',
       data.states?.hg1 === 'READY_WITH_ASSUMPTIONS' ? '人間の判断待ち' : data.states?.hg1].filter(Boolean).join('　·　')));
   } else body.append(make('p', (item.length ?? '—').toLocaleString() + ' 文字　·　' + item.commit.slice(0, 10)));
+  if(item?.tasks){
+    const t=item.tasks;
+    body.append(make('strong',item.verdict),make('p','担当案　調査 '+t.research+' ・ 検証 '+t.verify+' ・ 裁定 '+t.decide+' ・ 未分類 '+t.unknown));
+    if(item.attention)body.append(make('p','確認事項　'+item.attention));
+  }
   for (const [key,label] of [['overview','審査資料を開く  →'],['sign','署名手順を確認']]) {
     const link = make('a', label, 'review-link');
     link.href = '/dossier#' + activeDossier + '/' + key;
