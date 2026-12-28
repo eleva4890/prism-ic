@@ -28,12 +28,25 @@ jobs:
       MERGE_SHA: ${{ github.sha }}
     steps:
       - name: Require a same-repository pull request
+        id: scope
         env:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          ENGINE_REPOSITORY: ${{ inputs.engine_repository }}
+          ENGINE_REF: ${{ inputs.engine_ref }}
+          # job.workflow_sha identifies the called workflow. actionlint 1.7.7 predates this field.
+          WORKFLOW_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           test "$GITHUB_EVENT_NAME" = pull_request
           test "$HEAD_REPO" = "$GITHUB_REPOSITORY"
           [[ "$GITHUB_REF" =~ ^refs/pull/[0-9]+/merge$ ]]
+          # GitHub supplies both values. Copies and missing IDs always take the Oracle path.
+          if [[ "$GITHUB_REPOSITORY" == eleva4890/prism-chip-template-public && "${GITHUB_REPOSITORY_ID:-}" == 1509984911 ]]; then
+            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+            test "$ENGINE_REPOSITORY" = eleva4890/prism-ic
+            test "$ENGINE_REF" = "$WORKFLOW_SHA"
+            echo "workflow_sha=$WORKFLOW_SHA" >> "$GITHUB_OUTPUT"
+            echo "template=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Check out trusted PRISM engine
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -55,8 +68,34 @@ jobs:
           fetch-depth: 0
           path: chip
           persist-credentials: false
-      - name: Run deterministic PRISM chip gate (Pre-HG1 L1 or Parallel Work DAG)
+      - name: Template integrity (distribution only, no chip verdict)
+        id: template
+        if: steps.scope.outputs.template == 'true'
+        working-directory: engine/packages/prism-cli
+        env:
+          WORKFLOW_SHA: ${{ steps.scope.outputs.workflow_sha }}
+        run: |
+          unset PYTHONPATH PYTHONHOME
+          py="$RUNNER_TEMP/prism-env/bin/python"
+          chip="$GITHUB_WORKSPACE/chip"
+          test "$(git -C "$chip" rev-list --parents -1 "$MERGE_SHA")" = "$MERGE_SHA $BASE_SHA $HEAD_SHA"
+          if ! git -C "$chip" diff --quiet "$BASE_SHA" "$MERGE_SHA" -- governance verify workspace; then
+            echo "::error::Starter inputs changed. Distribution checks cannot validate chip changes."
+            exit 1
+          fi
+          "$py" -m prism_runtime sync --check --root "$chip" --ci-sha "$WORKFLOW_SHA"
+          "$py" - "$chip" <<'PY'
+          from pathlib import Path
+          import sys
+          from prism_runtime.documents import safe_path
+          from prism_runtime.scaffold import chip_inputs
+          for key in chip_inputs():
+              if key.startswith(('governance/', 'verify/', 'workspace/')) and not safe_path(Path(sys.argv[1]), key).is_file():
+                  sys.exit(f'Missing starter input: {key}')
+          PY
+      - name: Run deterministic PRISM chip gate (Pre-HG1 L1 or Post-HG1 Work DAG)
         id: verify
+        if: steps.scope.outputs.template != 'true'
         working-directory: engine/packages/prism-cli
         run: |
           unset PYTHONPATH PYTHONHOME
