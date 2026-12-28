@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PRISM · 審査資料</title>
+<link rel="stylesheet" href="/dossier.css">
+<script defer src="/dossier.js"></script>
+</head>
+<body>
+<header><div class="row">
+<a href="/" class="back">← ダッシュボード</a>
+<span class="brand">PRISM <small>/ REVIEW</small></span>
+<span id="phase"></span>
+</div></header>
+<main>
+<div class="headline"><div><p id="project"></p><h1 id="title">審査資料</h1></div>
+<label>資料を選択 <select id="kind"><option value="hg1">HG1 着工審査</option><option value="reviewer_audit">独立監査票</option><option value="hg2">HG2 最終審査</option></select></label></div>
+<div id="notice" role="status"></div>
+<nav aria-label="資料内の表示" id="tabs">
+<button data-panel="overview">審査概要</button><button data-panel="issues">重大異議</button><button data-panel="owners">前提</button><button data-panel="document">審査資料</button><button data-panel="raw">原文</button><button data-panel="sign">署名手順</button>
+</nav>
+<section id="filter" hidden>
+<input type="search" id="search" aria-label="資料を検索" placeholder="ID・本文・根拠を検索">
+<select id="role" aria-label="役割"><option value="">すべての役割</option></select>
+<label id="only"><input type="checkbox" id="open">未解決のみ</label>
+<span id="count" aria-live="polite"></span>
+</section>
+<div id="body"></div>
+</main>
+</body></html>

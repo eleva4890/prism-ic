@@ -164,6 +164,62 @@ class DashboardTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_full_reader_authentication_identity_and_digest(self):
+        from prism_runtime.dashboard_documents import publish_documents
+        from prism_runtime.progress import _atomic_write_json
+        text = '# Test\n' + '資料' * 41000 + '\n## Final'
+        manifest = dict(selected_iteration=1, review_dissent_count=15, review_acceptance_sha256='f' * 64)
+        ssot = dict(review_dissent=[dict(issue_id=str(i)) for i in range(15)],
+                    owner_assumptions=[dict(id=str(i)) for i in range(8)],
+                    review_status=dict(mechanical='passed', independent='complete', recommendation='dissent'))
+        with TemporaryDirectory() as tmp:
+            report = Path(tmp) / 'progress.json'
+            self.monitor.report = report
+            self.monitor.mode = 'chip'
+            doc = dict(domain='chip', schema='prism.chip-progress/v1', can_promote=False, can_tapeout=False,
+                       project='test', epoch=1, profile='custom', commit_sha='a' * 40, work_nodes=['W_a'],
+                       states={'hg1': 'ready_for_review'}, charts=[], signing={'gate': 'HG1', 'approve_cmd': 'old'})
+            route = '/api/dossier/hg1'
+            for url in ('/dossier', '/dossier.js', '/dossier.css'):
+                self.assertEqual(self.request(url)[0], 200)
+            self.assertEqual(self.request(route, **{'X-Prism-Session': ''})[0], 403)
+            self.assertEqual(self.request(route + '/../progress.json')[0], 404)
+            doc['dossiers'] = {'hg1': text[:48000]}
+            _atomic_write_json(report, doc)
+            self.assertTrue(json.loads(self.request(route)[1])['partial'])
+            publish_documents(report, doc, {'hg1': text}, manifest, ssot, _atomic_write_json)
+            _atomic_write_json(report, doc)
+            self.assertNotIn('signing', doc)
+            self.assertNotIn('Final', self.request()[1].decode())
+            result = json.loads(self.request(route)[1])
+            self.assertEqual(result['markdown'], text)
+            self.assertEqual((len(result['issues']), len(result['owners']), result['summary']['accept_count']), (15, 8, 23))
+            for patch in [dict(epoch=2), dict(project='other'), dict(commit_sha='b'*40)]:
+                _atomic_write_json(report, {**doc, **patch})
+                self.assertEqual(self.request(route)[0], 404)
+            original = doc['dossier_index']['hg1']
+            for patch in [dict(accept_count=0), dict(acceptance='0'*64), dict(sha256='c'*64), dict(digest='../bad')]:
+                _atomic_write_json(report, {**doc, 'dossier_index': {'hg1': {**original, **patch}}})
+                self.assertEqual(self.request(route)[0], 404)
+            _atomic_write_json(report, doc)
+            publish_documents(report, doc.copy(), {'hg1': text + 'v2'}, manifest, ssot, _atomic_write_json)
+            self.assertEqual(json.loads(self.request(route)[1])['markdown'], text)
+            file = report.with_name(report.name + '.hg1.' + original['digest'] + '.json')
+            file.write_text('{}')
+            self.assertEqual(self.request(route)[0], 404)
+            publish_documents(report, doc, {'hg2': text, 'reviewer_audit': text}, manifest, ssot, _atomic_write_json)
+            _atomic_write_json(report, doc)
+            for key in ('reviewer_audit', 'hg2'):
+                self.assertEqual(json.loads(self.request('/api/dossier/' + key)[1])['markdown'], text)
+
+    def test_commands_are_never_silently_shortened(self):
+        from prism_runtime.dashboard_progress import _signing
+        for mode in ('strict', 'trustful'):
+            full = dict(mode=mode, gate='HG1', approve_cmd='a'*810, reject_cmd='b'*820)
+            self.assertEqual(_signing(full), full)
+            for flag in [dict(incomplete=True), dict(truncated=True), dict(approve_cmd='a'*18000), dict(approve_cmd='x\ny')]:
+                self.assertNotIn('approve_cmd', _signing({**full, **flag}))
+
     def test_routes_host_token_and_origin(self):
         for path in ('/', '/app.js', '/app.css'):
             status, body = self.request(path)

@@ -34,6 +34,17 @@ uv run --locked python -m examples.atomic.demo --output "$demo_dir/demo"
 uv run --locked prism dashboard --mode mock --report "$demo_dir/demo/over/GateResult.json"
 ```
 
+## 審査資料の閲覧
+
+ダッシュボードの「審査資料を開く」から同じタブで `/dossier` に移ります。重大異議を検索し、比較したい指摘を選んで並べられます。参照の照合は参照先の存在だけを示します。根拠の妥当性は原文で確認してください。署名手順は案内専用です。進捗を移すときは、隣接する `progress.json.*.json` も一緒に保護して移してください。
+
+旧進捗の抜粋は一部表示と明記されます。HG1 原本と別途確認した原文の SHA-256 がある場合は、エンジンのルートから次の手順で新しいチップ外の閲覧用コピーを作成できます。署名情報は引き継ぎません。
+
+```bash
+PYTHONPATH=packages/prism-cli python3 tools/dashboard_archive.py --progress "$OLD_PROGRESS" --gate "$GATE" --bundle "$HG1_BUNDLE" --review-sha256 "$REVIEW_SHA256" --output "$NEW_EXTERNAL_DIR"
+prism dashboard --mode chip --report "$NEW_EXTERNAL_DIR/progress.json"
+```
+
 ## 観測対象
 
 画面最上部の **「いま止まっている理由」** パネルに構造化ブロッカー（`AI 対応`／`人間判断` バッジ付き）を表示し、項目クリックで該当 DAG ノードへ移動します。その下に Walking Skeleton から HG1、G1 凍結、Work、予算監査、統合・物理検証、出荷審査 HG2、`can_tapeout` までをプロファイル別の **Atomic Gate DAG** で俯瞰します。現行版の `can_tapeout` は常に `false`。

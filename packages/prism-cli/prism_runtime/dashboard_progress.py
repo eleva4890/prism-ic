@@ -154,9 +154,16 @@ def _signing(raw):
     if not isinstance(raw, dict):
         return None
     sign: dict[str, object] = {}
-    for key in ('gate', 'mode', 'repo', 'subject_sha256', 'approve_cmd', 'reject_cmd', 'note',
+    for key in ('gate', 'mode', 'repo', 'subject_sha256', 'note',
                 'owner_status', 'owner_fingerprint'):
         _copy_text(sign, raw, key, 400)
+    for key in ('approve_cmd', 'reject_cmd'):
+        cmd = raw.get(key)
+        if isinstance(cmd, str) and cmd:
+            if len(cmd) <= 16384 and not any(ord(c) < 32 for c in cmd) and not raw.get('truncated') and not raw.get('incomplete'):
+                sign[key] = cmd
+            else:
+                sign['incomplete'] = True
     if type(raw.get('repo_id')) is int and raw['repo_id'] > 0:
         sign['repo_id'] = raw['repo_id']
     return sign or None
@@ -603,6 +610,12 @@ def _apply(view, report, sections):
 
 def add_progress_sections(view, report, work_nodes):
     """Copy every valid optional section into the view. A reported trajectory wins over the frontier trace."""
+    from .dashboard_documents import project_index
+    if type(report.get('epoch')) is int:
+        view['epoch'] = report['epoch']
+    index = project_index(report)
+    if index:
+        view['dossier_index'] = index
     _apply(view, report, _ACTIVITY_SECTIONS)
     trace, trajectory = project_frontier_trace(report.get('frontier_trace'), work_nodes)
     if trace:

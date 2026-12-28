@@ -12,12 +12,15 @@ import webbrowser
 from prism_core.canonical import commit_sha
 from prism_core.hg1 import MODES
 
+from .dashboard_documents import KINDS, document
 from .dashboard_view import INVALID, empty, project, snapshot
 from .documents import load_json, parse_json, parse_metadata
 from .progress import resolve_default_progress_path
 from .scaffold import read_declaration
 
-STATIC = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
+STATIC = {'/dossier': ('dossier.html', 'text/html'), '/dossier.js': ('dossier.js', 'text/javascript'),
+          '/dossier.css': ('dossier.css', 'text/css'),
+          '/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
           '/app.css': ('app.css', 'text/css')}
 AGENT_STATES = ('queued', 'running', 'waiting_for_child', 'paused', 'retrying', 'completed', 'failed', 'cancelled')
 
@@ -163,6 +166,13 @@ class Monitor:
             view = snapshot(self.mode, self.report, project_meta=self.project_meta)
         else:
             view = self.view
+            # A standalone dossier publisher can finish after the last Pi event.
+            # Never combine identities or replace a newer observation with an older one.
+            if self.report and view.get('commit') and view.get('epoch') and view.get('updated_utc'):
+                saved = snapshot(self.mode, self.report)
+                if (saved.get('dossier_index') and saved.get('updated_utc', '') >= view['updated_utc']
+                        and all(view.get(k) == saved.get(k) for k in ('project', 'commit', 'epoch'))):
+                    view = saved
         with self.lock:
             out = {**view,
                    'agents': view.get('agents') or list(self.agents.values()),
@@ -241,6 +251,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in STATIC:
             name, mime = STATIC[self.path]
             return self._reply(200, (Path(__file__).with_name('dashboard_assets') / name).read_bytes(), mime)
+        if self.path in ('/api/dossier/' + k for k in KINDS):
+            if not self._allowed():
+                return self._reply(403)
+            monitor = self.server.monitor
+            try:
+                data = document(monitor.report, monitor.state(), self.path.rsplit('/', 1)[1])
+            except INVALID:
+                data = None
+            return self._reply(200, data) if data else self._reply(404)
         if self.path != '/api/state':
             return self._reply(404)
         if not self._allowed():

@@ -3,29 +3,117 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { canonical, record } from './analysis.ts';
-import { validateSafeExternalPath } from './preHg1Cli.ts';
+import { filterUnapprovedRelaxations, validateSafeExternalPath } from './preHg1Cli.ts';
 import type { Fields, PreHg1Run } from './prismPreHg1.ts';
 
 const rows = (value: unknown): Fields[] => Array.isArray(value) ? value.filter(record) : [];
 const object = (value: unknown): Fields => record(value) ? value : {};
 const select = (source: Fields, keys: string[]) => Object.fromEntries(keys.filter(k => Object.hasOwn(source, k)).map(k => [k, source[k]]));
 
-export function conditionSummary(diff: Fields | null): Fields {
+const fingerprint = (value: string) => createHash('sha256').update(value).digest('hex');
+const excerpt = (value: unknown, max: number) => {
+  const text = String(value ?? '');
+  return text.length <= max ? text : Array.from(text).slice(0, max).join('') + '…';
+};
+
+export function conditionSummary(diff: Fields | null, opts?: PreHg1Run['opts']): Fields {
   if (!diff) return {};
   const changes = rows(diff.relaxations);
+  const approved = opts?.approvedRelaxations ?? [];
+  const exact = approved.filter(a => a.before !== undefined && a.after !== undefined);
+  const matched = new Set(filterUnapprovedRelaxations(changes, exact, false).matched);
+  const permitted = new Set(filterUnapprovedRelaxations(changes, approved, !!opts?.allowRelaxation).matched);
+  const entries: Fields[] = [];
+  const omitted: Fields[] = [];
+  let remaining = 65536;
+  let omittedBytes = 8192;
   const groups = new Map<string, number>();
-  for (const item of changes) {
-    const key = String(item.file) + ' / ' + String(item.kind);
+  for (const row of changes) {
+    const key = String(row.file) + ' / ' + String(row.kind);
     groups.set(key, (groups.get(key) ?? 0) + 1);
+    const file = excerpt(row.file, 256);
+    const entry: Fields = { id: row.id ?? null, file, kind: excerpt(row.kind, 96), target: excerpt(row.target, 256),
+      permission: matched.has(row) ? 'exact' : permitted.has(row) ? 'broad' : 'unmatched' };
+    for (const field of ['before','after']) {
+      const value = String(row[field] ?? '');
+      if (/^-?\d{1,20}(\.\d{1,20})?$/.test(value)) entry[field] = value;
+      else entry[field + '_sha256'] = /^[0-9a-f]{64}$/.test(value) ? value : fingerprint(value);
+    }
+    entry.summary = row.kind === 'predicate_replaced_with_true'
+      ? 'True/Pass return detected. Earlier checks or exceptions may still reject. Inspect the control evidence.'
+      : file.startsWith('verify/') ? 'Verifier change: ' + entry.kind + ' at ' + entry.target : excerpt(row.detail, 180);
+    const size = Buffer.byteLength(canonical(entry)) + 1;
+    if (size <= remaining) {
+      entries.push(entry);
+      remaining -= size;
+    } else {
+      const item = { id: entry.id, file, target: entry.target };
+      omittedBytes -= Buffer.byteLength(canonical(item)) + 1;
+      if (omittedBytes >= 0) omitted.push(item);
+    }
   }
   return {
     ...select(diff, ['base_revision','head_revision','relaxation_count','tightening_count','needs_review_count','other_change_count','unclassified_change_count']),
-    groups: [...groups].slice(0, 24), group_count: groups.size, omitted_relaxations: Math.max(0, changes.length - 8),
-    examples: changes.slice(0, 8).map(row => ({ ...select(row, ['id','file','kind','target']), detail: String(row.detail ?? '').slice(0, 180) })),
+    groups: [...groups].slice(0, 24), group_count: groups.size, changes: entries,
+    omitted_relaxations: changes.length - entries.length, omitted_targets: omitted,
+    unidentified_omissions: changes.length - entries.length - omitted.length,
+    permission_matches: { exact: matched.size, broad: permitted.size - matched.size, unmatched: changes.length - permitted.size },
     complete_record: 'PreHg1ConditionDiff.json or PreHg1ConditionDiff-stepN.json (archive, not available to tools)',
   };
 }
 
+function baselineContext(run: PreHg1Run): Fields {
+  const prior = run.baselineSummaries ?? [];
+  const index = prior.findIndex(row => !!run.lastConditionDiff?.base_revision &&
+    row.base_revision === run.lastConditionDiff.base_revision && row.head_revision === run.lastConditionDiff.head_revision);
+  // Keep the checked baseline and each accepted repair visible, even across subsequent edits.
+  // Budget the combined list and identify any records reduced to archive references.
+  let available = 160 * 1024;
+  const summaries = prior.map((item, i): Fields => {
+    const size = Buffer.byteLength(canonical(item));
+    if (i === index || size <= available) {
+      available -= size;
+      return item;
+    }
+    return { ...select(item, ['base_revision','head_revision','complete_record','relaxation_count','permission_matches']),
+      omitted_relaxations: item.relaxation_count, omitted_for_size: true };
+  });
+  return {
+    ...(prior.length ? { owner_baselines: summaries } : {}),
+    condition_diff: index >= 0 ? { same_as: '/owner_baselines/' + index } : conditionSummary(run.lastConditionDiff, run.opts),
+    permission_count: run.opts.approvedRelaxations.length,
+    decision_context: {
+      search_settings: select(object(object(run.chipContext.governance)['governance/plan.json']), ['regret_policy']),
+      meaning: 'max_defect_risk_ppm is a search stopping parameter, not an MC acceptance limit. ' +
+        'Use interview decision_provenance and exclusions for recorded decisions. Governance is declared, measurements are observations, and planner proposals are unverified. ' +
+        'Permission matches authorize this diff check only; never infer HG1 acceptance, physical validity or later spending authority. ' +
+        'unclassified_change_count counts lines. Treat change kinds as flags, not proof of weaker verification. Omitted items remain unreviewed.',
+    },
+  };
+}
+
+// JSON Pointers use the actual Critic payload. Keep display references separate from resolution evidence.
+export function citationGuide(data: Fields): string {
+  const pointers: string[] = [];
+  function add(path: string[], node: unknown) {
+    if (node == null) return;
+    pointers.push('/' + path.map(k => k.replaceAll('~','~0').replaceAll('/','~1')).join('/'));
+  }
+  for (const key of ['owner_baselines','condition_diff','kickoff_comparison','checks','constraints','measured','00_kickoff','decision_context','human_intent','blueprint','oracle_audit_review']) {
+    const part = data[key];
+    if (Array.isArray(part)) add([key,'0'], part[0]);
+    else if (part != null) {
+      add([key], part);
+      for (const sub of ['governance/contract.json','governance/budget.yaml','hard_specs','upstream','atomic_gates',
+        'negative_coverage','oracle_controls','walking_skeleton_evidence','exclusions','decision_provenance',
+        'assumptions_and_exclusions','planned_coverage','findings','bounded_loss','search_settings']) {
+        add([key,sub], object(part)[sub]);
+      }
+    }
+  }
+  return 'Give evidence_ref for each new finding where possible. Use JSON Pointers from the supplied roots, ' +
+    'extend with exact keys or numeric array indices, separate paths with semicolons. A citation confirms location only. ' + pointers.join(' ') + '. ';
+}
 function negatives(controls: Fields) {
   return Object.entries(object(controls.results)).flatMap(([work, raw]) => {
     const row = object(raw);
@@ -48,8 +136,7 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
   const skeleton = object(evidence.walking_skeleton_evidence);
   const controls = object(evidence.oracle_controls);
   const shared = {
-    ...(run.baselineSummaries?.length ? { owner_baselines: run.baselineSummaries } : {}),
-    condition_diff: conditionSummary(run.lastConditionDiff), permission_count: run.opts.approvedRelaxations.length,
+    ...baselineContext(run),
     ...(run.priorGuards ? { prior_guards: run.priorGuards } : {}),
   };
   if (role === 'planner') return { ...shared, ...chipContext, compiled_graph: compiledGraph, interview_check: interview,

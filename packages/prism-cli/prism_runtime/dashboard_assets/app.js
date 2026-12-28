@@ -1641,194 +1641,50 @@ function renderGantt(data) {
     make('span', cur.item.summary || '')
   );
 }
-function appendInlineMd(parent, text) {
-  const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
-  let last = 0, m;
-  while ((m = re.exec(text)) !== null) {
-    if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
-    const tok = m[0];
-    if (tok.startsWith('**')) parent.append(make('strong', tok.slice(2, -2)));
-    else parent.append(make('code', tok.slice(1, -1)));
-    last = re.lastIndex;
-  }
-  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
-}
-function renderMarkdown(container, src) {
-  container.replaceChildren();
-  const lines = String(src || '').replace(/\r\n?/g, '\n').split('\n');
-  let i = 0;
-  const splitRow = l => l.trim().replace(/^\|/, '').replace(/([^\\])\|$/, '$1').split(/(?<!\\)\|/).map(c => c.replace(/\\\|/g, '|').trim());
-  while (i < lines.length) {
-    const line = lines[i];
-    if (!line.trim() || line.trim().startsWith('<!--')) { i++; continue; }
-    if (line.trim().startsWith('```')) {
-      const buf = [];
-      i++;
-      while (i < lines.length && !lines[i].trim().startsWith('```')) { buf.push(lines[i++]); }
-      i++;
-      const pre = make('pre');
-      pre.append(make('code', buf.join('\n')));
-      container.append(pre);
-      continue;
-    }
-    const h = /^(#{1,3})\s+(.*)$/.exec(line);
-    if (h) {
-      const el = make('h' + h[1].length);
-      appendInlineMd(el, h[2]);
-      container.append(el);
-      i++;
-      continue;
-    }
-    if (/^---+$/.test(line.trim())) {
-      container.append(make('hr'));
-      i++;
-      continue;
-    }
-    if (line.trim().startsWith('>')) {
-      const bq = make('blockquote');
-      while (i < lines.length && lines[i].trim().startsWith('>')) {
-        const p = make('p');
-        appendInlineMd(p, lines[i].trim().replace(/^>\s?/, ''));
-        bq.append(p);
-        i++;
-      }
-      container.append(bq);
-      continue;
-    }
-    if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
-      const table = make('table');
-      const thead = make('thead'), trh = make('tr');
-      for (const cell of splitRow(line)) {
-        const th = make('th');
-        appendInlineMd(th, cell);
-        trh.append(th);
-      }
-      thead.append(trh);
-      table.append(thead);
-      i += 2;
-      const tbody = make('tbody');
-      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
-        const tr = make('tr');
-        for (const cell of splitRow(lines[i])) {
-          const td = make('td');
-          appendInlineMd(td, cell);
-          tr.append(td);
-        }
-        tbody.append(tr);
-        i++;
-      }
-      table.append(tbody);
-      container.append(table);
-      continue;
-    }
-    if (/^\s*[-*]\s+/.test(line)) {
-      const ul = make('ul');
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-        const txt = lines[i].replace(/^\s*[-*]\s+/, '');
-        const task = /^\[(x|X| )\]\s+(.*)$/.exec(txt);
-        const li = make('li', null, task ? 'task' : '');
-        if (task) {
-          const done = task[1].toLowerCase() === 'x';
-          li.append(make('span', done ? '✓' : '☐', 'chk' + (done ? '' : ' off')));
-          appendInlineMd(li, task[2]);
-        } else {
-          appendInlineMd(li, txt);
-        }
-        ul.append(li);
-        i++;
-      }
-      container.append(ul);
-      continue;
-    }
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const ol = make('ol');
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        const li = make('li');
-        appendInlineMd(li, lines[i].replace(/^\s*\d+\.\s+/, ''));
-        ol.append(li);
-        i++;
-      }
-      container.append(ol);
-      continue;
-    }
-    const p = make('p');
-    appendInlineMd(p, line.trim());
-    container.append(p);
-    i++;
-  }
-}
+let renderedDossier;
 function renderDossier(data) {
-  const dossiers = data.dossiers || {};
-  for (const btn of document.querySelectorAll('.tab-btn[data-dossier]')) {
-    const key = btn.dataset.dossier;
-    btn.setAttribute('aria-selected', String(key === activeDossier));
-    btn.disabled = !(key in dossiers);
+  const entries = data.dossier_index || {};
+  const available = key => !!(entries[key] || data.dossiers?.[key]);
+  const buttons = [...document.querySelectorAll('[data-dossier]')];
+  if (!available(activeDossier)) activeDossier = buttons.find(b => available(b.dataset.dossier))?.dataset.dossier || 'hg1';
+  for (const btn of buttons) {
+    btn.disabled = !available(btn.dataset.dossier);
+    btn.setAttribute('aria-selected', String(activeDossier === btn.dataset.dossier));
   }
-  const body = $('dossierBody');
-  if (body) {
-    if (dossiers[activeDossier]) renderMarkdown(body, dossiers[activeDossier]);
-    else body.textContent = 'このゲートの Dossier は未生成です。';
+  const key = JSON.stringify([activeDossier, entries[activeDossier], available(activeDossier), data.states?.hg1]);
+  if (key === renderedDossier) return;
+  renderedDossier = key;
+  const body = $('dossierSummary');
+  body.replaceChildren();
+  if (!available(activeDossier)) {
+    body.append(make('p', '審査資料はまだ生成されていません。'));
+    return;
   }
-  const sign = data.signing || null;
-  if ($('signMode')) {
-    $('signMode').textContent = sign?.mode || (data.approval_mode === 'strict' ? 'Strict / YubiKey' : data.approval_mode || '—');
-    $('signMode').className = sign?.owner_status ? 'tag active' : 'tag';
-  }
-  const summary = $('signSummary');
-  if (summary) {
-    summary.replaceChildren();
-    if (sign) {
-      const addKv = (k, v, ok) => {
-        const kv = make('div', null, 'sign-kv');
-        kv.append(make('span', k), make('b', v, ok ? 'ok' : ''));
-        summary.append(kv);
-      };
-      if (sign.gate) addKv('対象ゲート', sign.gate, false);
-      if (sign.repo) addKv('リポジトリ', sign.repo, false);
-      if (sign.owner_status) addKv('YubiKey 登録', sign.owner_status, /済|完了|OK/.test(sign.owner_status));
-    } else {
-      summary.append(make('div', '署名対象のゲート情報が届くとここに表示されます。', 'blank'));
+  const item = entries[activeDossier];
+  if (!item) body.append(make('p', '旧形式の資料 · 一部表示。全文は生成時の原本をご確認ください。'));
+  else if (activeDossier === 'hg1') {
+    const grid = make('div', null, 'review-grid');
+    const facts = [['機械検査', item.mechanical === 'passed' ? '合格' : item.mechanical || '未確認'],
+      ['独立監査', item.independent === 'complete' ? '完了' : '未完了'],
+      ['重大異議', item.issues], ['未確定前提', item.owners], ['一括裁定対象', item.accept_count]];
+    for (const [k,v] of facts) {
+      const cell = make('div');
+      cell.append(make('span', k), make('strong', typeof v === 'number' ? v + '件' : v ?? '未確認'));
+      grid.append(cell);
     }
-  }
-  const hashes = [];
-  if (sign?.subject_sha256) hashes.push('Subject SHA-256: ' + sign.subject_sha256);
-  if (sign?.owner_fingerprint) hashes.push('YubiKey Owner Fingerprint: ' + sign.owner_fingerprint);
-  if (sign?.repo_id) hashes.push('GitHub Repo ID: ' + sign.repo_id);
-  if ($('auditHashes') && $('signHashDetail')) {
-    $('auditHashes').hidden = !hashes.length;
-    $('signHashDetail').textContent = hashes.join('\n');
-  }
-  if ($('approveCmd')) {
-    $('approveCmd').textContent = sign?.approve_cmd || '—';
-    $('copyApprove').disabled = !sign?.approve_cmd;
-  }
-  if ($('rejectCmd')) {
-    $('rejectCmd').textContent = sign?.reject_cmd || '—';
-    $('copyReject').disabled = !sign?.reject_cmd;
-  }
-  if ($('signNote') && sign?.note) {
-    $('signNote').textContent = sign.note;
+    body.append(grid, make('p', ['採用計画  第' + (item.selected ?? '—') + '巡',
+      item.recommendation === 'dissent' ? '反対意見あり' : item.recommendation ?? '勧告未取得',
+      data.states?.hg1 === 'READY_WITH_ASSUMPTIONS' ? '人間の判断待ち' : data.states?.hg1].filter(Boolean).join('　·　')));
+  } else body.append(make('p', (item.length ?? '—').toLocaleString() + ' 文字　·　' + item.commit.slice(0, 10)));
+  for (const [key,label] of [['overview','審査資料を開く  →'],['sign','署名手順を確認']]) {
+    const link = make('a', label, 'review-link');
+    link.href = '/dossier#' + activeDossier + '/' + key;
+    body.append(link);
   }
 }
-for (const btn of document.querySelectorAll('.tab-btn[data-dossier]')) {
+for (const btn of document.querySelectorAll('[data-dossier]')) {
   btn.onclick = () => { activeDossier = btn.dataset.dossier; if (view) renderDossier(view); };
 }
-function bindCopy(btnId, preId) {
-  const btn = $(btnId);
-  if (!btn) return;
-  btn.onclick = async () => {
-    const text = $(preId)?.textContent || '';
-    if (!text || text === '—') return;
-    try {
-      await navigator.clipboard.writeText(text);
-      const prev = btn.textContent;
-      btn.textContent = 'コピーしました';
-      setTimeout(() => { btn.textContent = prev; }, 1400);
-    } catch (_) {}
-  };
-}
-bindCopy('copyApprove', 'approveCmd');
-bindCopy('copyReject', 'rejectCmd');
 $('refresh').onclick = refresh;
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 setInterval(() => { if (!document.hidden) refresh(); }, 1000);

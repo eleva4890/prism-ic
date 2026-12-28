@@ -184,35 +184,14 @@
 
   <section class="dossier-panel" aria-label="HG1 / HG2 Dossier 閲覧とゲート署名ガイド">
     <div class="title">
-      <h2>Dossier 閲覧 &amp; ゲート署名</h2>
+      <h2>審査資料と署名手順</h2>
       <div class="dossier-tabs" role="tablist" aria-label="Dossier 切替">
         <button type="button" class="tab-btn" data-dossier="hg1" aria-selected="true">HG1 Dossier</button>
         <button type="button" class="tab-btn" data-dossier="reviewer_audit" aria-selected="false">Reviewer Audit</button>
         <button type="button" class="tab-btn" data-dossier="hg2" aria-selected="false">HG2 Dossier</button>
       </div>
     </div>
-    <div class="dossier-layout">
-      <div id="dossierBody" class="dossier-md" aria-live="polite">Dossier データは未取得です。</div>
-      <aside class="sign-box">
-        <div class="title"><h3>外部台帳・YubiKey 署名</h3><span id="signMode" class="tag">—</span></div>
-        <div id="signSummary" class="sign-summary"></div>
-        <div class="sign-cmd-wrap">
-          <label for="approveCmd">承認 / 登録コマンド（Windows 側で実行）</label>
-          <pre id="approveCmd" class="sign-cmd">—</pre>
-          <button type="button" id="copyApprove" class="copy-btn" disabled>コマンドをコピー</button>
-        </div>
-        <div class="sign-cmd-wrap">
-          <label for="rejectCmd">差し戻し / 取消コマンド</label>
-          <pre id="rejectCmd" class="sign-cmd">—</pre>
-          <button type="button" id="copyReject" class="copy-btn" disabled>コマンドをコピー</button>
-        </div>
-        <details id="auditHashes" class="audit-details" hidden>
-          <summary>監査用ダイジェスト（SHA-256 詳細）</summary>
-          <pre id="signHashDetail" class="sign-hash"></pre>
-        </details>
-        <p id="signNote">ブラウザ単体では承認権限を持ちません。YubiKey または端末鍵で署名すると、この画面の DAG が自動で更新されます。</p>
-      </aside>
-    </div>
+    <div id="dossierSummary"></div>
   </section>
   <footer>ローカル観測専用　·　この画面から承認、マージ、提出はできません。</footer>
 </main>

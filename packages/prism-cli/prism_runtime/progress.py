@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Any
 
+from .dashboard_documents import publish_documents
 from .dashboard_progress import compute_stop_label
 from .dashboard_view import INVALID, project
 from .documents import load_json
@@ -27,7 +28,7 @@ _UNAPPROVED_HG1 = frozenset({
     'approved_pending_merge', 'rejected', 'blocked', 'vetoed', 'EXPLORATION_BLOCKED',
 })
 _CONTEXT_KEYS = (
-    'undine_ui', 'xschem', 'schematic', 'signing', 'dossiers',
+    'undine_ui', 'xschem', 'schematic', 'signing', 'dossiers', 'dossier_index',
     'interview_meta', 'interview_detail', 'ralplan_iterations', 'role_models',
 )
 
@@ -744,9 +745,6 @@ def emit_hg1_dossier_progress(
     target = Path(out_path)
     root = Path(chip_root)
     ctx = _load_same_epoch_context(target, manifest['project'], manifest.get('epoch'))
-    dossiers = dict(ctx.get('dossiers') or {})
-    dossiers['hg1'] = review_md[:48000]
-    ctx['dossiers'] = dossiers
     basis, charts = _safe_budget_charts(budget_doc, None)
     pms = ssot.get('pre_mortem') or []
     pm_bound = sum(1 for p in pms if isinstance(p, dict) and p.get('mitigation_ref'))
@@ -826,6 +824,9 @@ def emit_hg1_dossier_progress(
             'node': 'hg1',
         }],
     }
+    if root is not None:
+        require_external(Path(root), target)
+    publish_documents(target, doc, {'hg1': review_md}, manifest, ssot, _atomic_write_json)
     return write_progress_atomic(target, doc, chip_root=root)
 
 
@@ -843,10 +844,6 @@ def emit_hg2_dossier_progress(
     target = Path(out_path)
     epoch_num = (manifest.get('parent_hg1') or {}).get('epoch')
     ctx = _load_same_epoch_context(target, manifest['project'], epoch_num if isinstance(epoch_num, int) else None)
-    dossiers = dict(ctx.get('dossiers') or {})
-    dossiers['reviewer_audit'] = audit_md[:48000]
-    dossiers['hg2'] = review_md[:48000]
-    ctx['dossiers'] = dossiers
 
     # Extract real work node IDs and states directly from Layer-0 manifest nodes.
     layer0 = manifest.get('layer0_ci') or {}
@@ -974,6 +971,9 @@ def emit_hg2_dossier_progress(
     }
     if spec_margins:
         doc['spec_margins'] = spec_margins
+    if chip_root is not None:
+        require_external(Path(chip_root), target)
+    publish_documents(target, doc, {'reviewer_audit': audit_md, 'hg2': review_md}, manifest, ssot, _atomic_write_json)
     return write_progress_atomic(target, doc, chip_root=chip_root)
 
 

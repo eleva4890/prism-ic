@@ -1,0 +1,329 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const make = (tag, text, cls) => {
+  const element = document.createElement(tag);
+  if (text != null) element.textContent = text;
+  if (cls) element.className = cls;
+  return element;
+};
+function appendInlineMd(parent, text) {
+  const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    if (tok.startsWith('**')) parent.append(make('strong', tok.slice(2, -2)));
+    else parent.append(make('code', tok.slice(1, -1)));
+    last = re.lastIndex;
+  }
+  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+}
+function renderMarkdown(container, src) {
+  container.replaceChildren();
+  const lines = String(src || '').replace(/\r\n?/g, '\n').split('\n');
+  let i = 0;
+  const splitRow = l => l.trim().replace(/^\|/, '').replace(/([^\\])\|$/, '$1').split(/(?<!\\)\|/).map(c => c.replace(/\\\|/g, '|').trim());
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim() || line.trim().startsWith('<!--')) { i++; continue; }
+    if (line.trim().startsWith('```')) {
+      const buf = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) { buf.push(lines[i++]); }
+      i++;
+      const pre = make('pre');
+      pre.append(make('code', buf.join('\n')));
+      container.append(pre);
+      continue;
+    }
+    const h = /^(#{1,3})\s+(.*)$/.exec(line);
+    if (h) {
+      const el = make('h' + h[1].length);
+      appendInlineMd(el, h[2]);
+      container.append(el);
+      i++;
+      continue;
+    }
+    if (/^---+$/.test(line.trim())) {
+      container.append(make('hr'));
+      i++;
+      continue;
+    }
+    if (line.trim().startsWith('>')) {
+      const bq = make('blockquote');
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        const p = make('p');
+        appendInlineMd(p, lines[i].trim().replace(/^>\s?/, ''));
+        bq.append(p);
+        i++;
+      }
+      container.append(bq);
+      continue;
+    }
+    if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      const table = make('table');
+      const thead = make('thead'), trh = make('tr');
+      for (const cell of splitRow(line)) {
+        const th = make('th');
+        appendInlineMd(th, cell);
+        trh.append(th);
+      }
+      thead.append(trh);
+      table.append(thead);
+      i += 2;
+      const tbody = make('tbody');
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+        const tr = make('tr');
+        for (const cell of splitRow(lines[i])) {
+          const td = make('td');
+          appendInlineMd(td, cell);
+          tr.append(td);
+        }
+        tbody.append(tr);
+        i++;
+      }
+      table.append(tbody);
+      container.append(table);
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const ul = make('ul');
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const txt = lines[i].replace(/^\s*[-*]\s+/, '');
+        const task = /^\[(x|X| )\]\s+(.*)$/.exec(txt);
+        const li = make('li', null, task ? 'task' : '');
+        if (task) {
+          const done = task[1].toLowerCase() === 'x';
+          li.append(make('span', done ? '✓' : '☐', 'chk' + (done ? '' : ' off')));
+          appendInlineMd(li, task[2]);
+        } else {
+          appendInlineMd(li, txt);
+        }
+        ul.append(li);
+        i++;
+      }
+      container.append(ul);
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = make('ol');
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = make('li');
+        appendInlineMd(li, lines[i].replace(/^\s*\d+\.\s+/, ''));
+        ol.append(li);
+        i++;
+      }
+      container.append(ol);
+      continue;
+    }
+    const p = make('p');
+    appendInlineMd(p, line.trim());
+    container.append(p);
+    i++;
+  }
+}
+const tabs = [...document.querySelectorAll('[data-panel]')];
+const select = $('kind'), output = $('body');
+let current, state, panel, rev = 0;
+const selected = new Set();
+let compare = false;
+const session = sessionStorage.getItem('prism');
+const title = {hg1:'HG1 着工審査', reviewer_audit:'独立監査票', hg2:'HG2 最終審査'};
+const labels = {resolved:'解消済み', pending:'判断待ち', unresolved:'未解決', disappeared:'説明なしに消失',
+  interrupted:'審議中断', missing:'参照先なし', present:'参照確認済み', partial:'一部確認済み',
+  unspecified:'根拠参照の記載なし', unavailable:'照合不能', malformed:'書式不明', needs_human:'人間の判断待ち',
+  dissent:'反対意見あり', passed:'合格', complete:'完了', not_requested:'未要求',
+  challenger:'Challenger', critic:'Critic', oracle:'Oracle Auditor'};
+const label = val => Object.hasOwn(labels, val) ? labels[val] : val ?? '未確認';
+async function read(path) {
+  const response = await fetch('/api/' + path, {headers:{'X-Prism-Session':session || ''},cache:'no-store'});
+  if (!response.ok) throw Error(String(response.status));
+  return response.json();
+}
+function line(parent, name, value, cls='') {
+  if (value == null || value === '') return;
+  const el = make('div', null, 'field ' + cls);
+  el.append(make('strong', name),make('div',typeof value==='object'?JSON.stringify(value,null,2):value));
+  parent.append(el);
+}
+function toggle(text, action) {
+  const btn = make('button',text);
+  btn.onclick = action;
+  return btn;
+}
+function gotoPanel(name) {
+  location.hash = select.value + '/' + name;
+}
+function overview() {
+  const m=current.summary || {};
+  if(current.kind==='hg1' && !current.partial) {
+    const grid = make('div',null,'metrics');
+    for (const [k,v,tab] of [['機械検査',label(m.mechanical)],['独立監査',label(m.independent)],
+      ['重大異議',m.issues,'issues'],['未確定前提',m.owners,'owners'],['一括裁定対象',m.accept_count,'sign']]) {
+      const box=tab?toggle('',()=>gotoPanel(tab)):make('div');
+      box.append(make('span',k),make('b',typeof v==='number'?v+'件':v??'—'));
+      grid.append(box);
+    }
+    output.append(grid);
+    const card=make('section',null,'card');
+    card.append(make('h2','着工判断の前に'));
+    line(card,'採用計画',m.selected ? '第'+m.selected+'巡' : '未確認');
+    line(card,'監査勧告',label(m.recommendation));
+    line(card,'Oracle監査',label(state.pre_hg1_summary?.review_status?.oracle));
+    card.append(make('p','一括受容には、未解決の異議と持ち主の判断が必要な前提が含まれます。予算変更や必須検証の免除は含みません。'));
+    output.append(card);
+  }
+  const card=make('section',null,'card');
+  card.append(make('h2','資料の構成'));
+  const headings=current.markdown.split('\n').filter(l=>/^#{1,2} /.test(l));
+  headings.forEach((h,i)=>card.append(toggle(h.replace(/^#+ /,''),()=>{gotoPanel('document/'+i)})));
+  if(!headings.length)card.append(toggle('本文を読む',()=>gotoPanel('document')));
+  output.append(card);
+}
+function issueList() {
+  const issues = panel==='issues', rows = current[panel] || [];
+  const term=$('search').value.trim().toLowerCase();
+  const chosen = issues && compare ? rows.filter(row=>selected.has(row.issue_id)) : rows.filter(row=>(!issues||((!$('role').value||row.role===$('role').value)&&
+    (!$('open').checked||row.state!=='resolved')))&&Object.values(row).some(v=>JSON.stringify(v).toLowerCase().includes(term)));
+  $('count').textContent=chosen.length+' / '+rows.length+' 件';
+  output.replaceChildren();
+  if(!chosen.length) output.append(make('p','該当する項目はありません。'));
+  const tools=make('div',null,'actions');
+  for(const [name,open] of [['すべて展開',true],['すべて閉じる',false]]) tools.append(toggle(name,()=>{
+    for(const el of output.querySelectorAll('details')) el.open=open;
+  }));
+  if(issues) {
+    const compareBtn=toggle(compare?'一覧に戻る':'選択した異議を比較',()=>{compare=!compare;issueList()});
+    compareBtn.disabled=!compare && selected.size<2;
+    compareBtn.id='compare';
+    tools.prepend(compareBtn);
+  }
+  output.append(tools);
+  for(const row of chosen) {
+    const item=make('details',null,'card finding');
+    const head=make('summary');
+    const identity=issues ? [label(row.role),'第'+row.iteration+'巡',row.source_id || row.issue_id].join('  ·  ') : row.id;
+    head.append(make('span',identity,'identifier'),make('span',label(row.state||row.selected_state),'pill'),
+      make('b',row.scope), make('span',row.summary,'excerpt'));
+    item.append(head);
+    if (issues && !compare) {
+      const pick=make('input'),caption=make('label');
+      pick.type='checkbox';pick.checked=selected.has(row.issue_id);
+      pick.onchange=()=>{
+        if(pick.checked)selected.add(row.issue_id);else selected.delete(row.issue_id);
+        $('compare').disabled=selected.size<2;
+      };
+      caption.append(pick,' 比較に追加');item.append(caption);
+    }
+    if(issues && compare)item.open=true;
+    line(item,'記録ID',row.issue_id);
+    line(item,'根拠参照',row.evidence_ref);
+    if(issues)line(item,'参照照合',row.evidence_ref?label(row.reference_status):'根拠参照の記載なし');
+    for(const check of row.reference_checks||[])line(item,label(check.status),check.path);
+    const answer=row.planner_response;
+    if (answer) {
+      line(item,'Planner回答 · '+label(answer.response),answer.explanation,'reply');
+      line(item,'回答の根拠',answer.evidence_ref);
+    }
+    line(item,'検証すべき負例',row.required_bad_fixture);
+    if(row.occurrences)line(item,'発生巡',row.occurrences.map(v=>'第'+v.iteration+'巡'+(v.interrupted?'（中断）':'')).join('、'));
+    const raw=make('details');
+    raw.append(make('summary','記録の全項目'),make('pre',JSON.stringify(row,null,2)));
+    item.append(raw);
+    output.append(item);
+  }
+}
+function article(section) {
+  const layout=make('div',null,'layout'),toc=make('details',null,'toc'),body=make('article');
+  toc.open=matchMedia('(min-width: 850px)').matches;
+  toc.append(make('summary','目次'));
+  renderMarkdown(body,current.markdown);
+  for(const table of body.querySelectorAll('table')){
+    const wrap=make('div',null,'wide'); table.replaceWith(wrap);wrap.append(table);
+  }
+  for(const block of body.querySelectorAll('p,pre')){
+    if(!/^[{[]/.test(block.textContent.trim())||block.textContent.length<160)continue;
+    const fold=make('details');let raw=block.textContent;
+    try { raw=JSON.stringify(JSON.parse(raw),null,2); }catch{}
+    fold.append(make('summary','構造化データを表示'),make('pre',raw));block.replaceWith(fold);
+  }
+  const headings=[...body.querySelectorAll('h1,h2')];
+  headings.forEach(h=>toc.append(toggle(h.textContent,()=>h.scrollIntoView())));
+  layout.append(toc,body);output.append(layout);
+  if(section && headings[section])headings[section].scrollIntoView();
+}
+function signing(){
+  const m=current.summary || {},card=make('section',null,'card');
+  const gate=current.kind==='hg1'?'HG1':'HG2';
+  const s=state.signing;
+  card.append(make('h2','外部での署名手順'),make('p','この画面は閲覧専用です。審査資料と対象を照合し、所定の端末で裁定してください。'));
+  line(card,'対象ゲート',gate);line(card,'対象コミット',current.commit);
+  line(card,'署名方式',s?.mode||state.approval_mode||'未取得');
+  line(card,'一括裁定対象',m.accept_count!=null?m.accept_count+'件':null);
+  line(card,'受容ダイジェスト',m.acceptance);
+  line(card,'資料 SHA-256',m.sha256);
+  if(!s||s.gate!==gate||current.partial||current.kind==='reviewer_audit'){
+    card.append(make('p','この資料に対応する署名情報が進捗記録にありません。完全な対象ゲートの原本と外部台帳を確認してください。','notice'));
+  }else{
+    line(card,'署名対象 SHA-256',s.subject_sha256);
+    line(card,'鍵の登録',s.owner_status);line(card,'所有者',s.owner_fingerprint);
+    line(card,'リポジトリ',s.repo);line(card,'案内',s.note);
+    for(const [key,name] of [['approve_cmd','承認'],['reject_cmd','差戻し']]){
+      const cmd=s[key];card.append(make('h3',name));
+      if(!cmd || s.incomplete){card.append(make('p','完全なコマンドが取得できません。'));continue;}
+      card.append(make('pre',cmd),toggle(name+'コマンドをコピー',async e=>{
+        const btn=e.currentTarget;
+        try{
+          const [latest,checked]=await Promise.all([read('state'),read('dossier/'+current.kind)]);
+          if(checked.summary?.digest!==m.digest)throw Error();
+          if(latest.dossier_index?.[current.kind]?.digest!==m.digest||latest.signing?.[key]!==cmd||
+             latest.signing?.gate!==gate||latest.signing.incomplete)throw Error();
+          await navigator.clipboard.writeText(cmd);btn.textContent='コピーしました';
+        }catch{btn.textContent='コピーできません。対象を再確認してください。'}
+      }));
+    }
+  }
+  output.append(card);
+}
+async function show(){
+  const id=++rev;
+  const [requested,tab,section]=location.hash.slice(1).split('/');
+  const kind=Object.hasOwn(title,requested)?requested:'hg1';
+  $('notice').textContent='';output.replaceChildren();$('filter').hidden=true;
+  select.value=kind;$('title').textContent=title[kind];
+  try{
+    if(current?.kind!==kind){
+      const [view,doc]=await Promise.all([read('state'),read('dossier/'+kind)]);
+      if(id!==rev)return;
+      if(view.commit!==doc.commit||view.project!==doc.project||(!doc.partial&&view.dossier_index?.[kind]?.digest!==doc.summary.digest)) throw Error();
+      current=doc;state=view;selected.clear();compare=false;
+      $('role').length=1;
+      for(const role of new Set((doc.issues||[]).map(x=>x.role))) $('role').add(new Option(label(role),role));
+      $('project').textContent=[doc.project,doc.epoch?'Epoch '+doc.epoch:'',doc.commit?.slice(0,12)].filter(Boolean).join('   /   ');
+      $('phase').textContent=kind==='hg1'&&['READY_WITH_ASSUMPTIONS','READY_TO_FREEZE','ready_for_review','awaiting_human_signature'].includes(view.states?.hg1)?'人間の判断待ち':view.states?.[kind==='hg1'?'hg1':'hg2']||'閲覧専用';
+    }
+    if(current.partial)$('notice').textContent='一部表示 · 旧形式の進捗です。全文は生成時の原本で確認してください。';
+    for(const btn of tabs){
+      const k=btn.dataset.panel;btn.hidden=['issues','owners'].includes(k)&&!Array.isArray(current[k]);
+      if(k==='issues'||k==='owners')btn.textContent=(k==='issues'?'重大異議':'前提')+' '+(current[k]?.length??0);
+    }
+    panel=tabs.find(b=>b.dataset.panel===tab&&!b.hidden)?.dataset.panel||'overview';
+    for(const b of tabs)b.setAttribute('aria-pressed',String(b.dataset.panel===panel));
+    window.scrollTo(0,0);
+    if(panel==='overview')overview();
+    else if(['issues','owners'].includes(panel)){
+      compare=false;$('filter').hidden=false;$('only').hidden=$('role').hidden=panel==='owners';$('search').value='';issueList();
+    }else if(panel==='raw')output.append(make('pre',current.markdown,'original'));
+    else if(panel==='document')article(section);
+    else signing();
+  }catch(e){
+    if(id!==rev)return;
+    current=null;$('project').textContent='';$('phase').textContent='';
+    $('notice').textContent=e.message==='403'?'認証が必要です。ダッシュボードから開き直してください。':'資料が未生成、更新済み、または照合できません。ダッシュボードで状態をご確認ください。';
+  }
+}
+for(const btn of tabs)btn.onclick=()=>gotoPanel(btn.dataset.panel);
+$('role').onchange=$('open').onchange=$('search').oninput=issueList;
+select.onchange=()=>{location.hash=select.value+'/overview'};
+window.addEventListener('hashchange',show);
+show();

@@ -34,6 +34,17 @@ uv run --locked python -m examples.atomic.demo --output "$demo_dir/demo"
 uv run --locked prism dashboard --mode mock --report "$demo_dir/demo/over/GateResult.json"
 ```
 
+## Reading a dossier
+
+Open a review from the dashboard in the same tab at `/dossier`. Search and select objections for comparison. A resolved reference confirms the location exists. Check the original for evidential relevance. Signing instructions are informational only. Keep adjacent `progress.json.*.json` documents protected and together with the report when moving it.
+
+Old previews are labeled partial. With the original HG1 bundle and an independently verified SHA-256 of its Markdown, run the following from the engine root to create a new external viewing copy. Signing information is discarded.
+
+```bash
+PYTHONPATH=packages/prism-cli python3 tools/dashboard_archive.py --progress "$OLD_PROGRESS" --gate "$GATE" --bundle "$HG1_BUNDLE" --review-sha256 "$REVIEW_SHA256" --output "$NEW_EXTERNAL_DIR"
+prism dashboard --mode chip --report "$NEW_EXTERNAL_DIR/progress.json"
+```
+
 ## Observed Targets
 
 A top-of-page **"Why Stopped"** banner surfaces structured `blocked_reasons` with `AI` vs `Human` ownership badges and click-to-jump links to the relevant **Atomic Gate DAG** node. `can_tapeout` is always `false` in the current release.
