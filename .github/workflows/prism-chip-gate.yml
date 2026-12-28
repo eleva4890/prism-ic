@@ -61,6 +61,26 @@ jobs:
         run: |
           unset PYTHONPATH PYTHONHOME
           py="$RUNNER_TEMP/prism-env/bin/python"
-          out=$("$py" -m prism_runtime oracle-dag --root "$GITHUB_WORKSPACE/chip" --frozen "$BASE_SHA" --candidate "$HEAD_SHA" --pr-merge "$MERGE_SHA" --json)
-          printf '%s\n' "$out"
-          "$py" -I -c 'import json, os, sys; d = json.loads(sys.argv[1]); open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8").write(f"phase={d[\"phase\"]}\nresult={d[\"result\"]}\n")' "$out"
+          rc=0
+          out=$("$py" -m prism_runtime oracle-dag --root "$GITHUB_WORKSPACE/chip" --frozen "$BASE_SHA" --candidate "$HEAD_SHA" --pr-merge "$MERGE_SHA" --json) || rc=$?
+          if (( rc )); then printf 'Oracle exit %s\n' "$rc" >&2; fi
+          parse_rc=0
+          printf '%s\n' "$out" | "$py" -I -c '
+          import json, os, sys
+          d = json.load(sys.stdin)
+          if not isinstance(d, dict):
+              sys.exit("Expected a chip gate report")
+          phase, result = d.get("phase"), d.get("result")
+          keys = ("phase", "result", "error", "stop_reasons", "violations", "budget_stopped_works",
+                  "unverified_works", "unverified_integrations", "failed_works")
+          summary = {k: d[k] for k in keys if k in d}
+          if isinstance(d.get("l1"), dict) and isinstance(d["l1"].get("measurement"), dict):
+              summary["blockers"] = d["l1"]["measurement"].get("blockers")
+          print("Oracle report " + json.dumps(summary, ensure_ascii=True)[:8192])
+          if phase not in ("pre_hg1_l1", "post_hg1_work_dag") or result not in ("Pass", "Fail"):
+              sys.exit("Missing or invalid phase/result")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+              stream.write(f"phase={phase}\nresult={result}\n")
+          ' || parse_rc=$?
+          if (( rc )); then exit "$rc"; fi
+          exit "$parse_rc"

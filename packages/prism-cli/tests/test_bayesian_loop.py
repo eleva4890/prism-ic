@@ -59,6 +59,19 @@ class BayesianLoopRegretTests(unittest.TestCase):
         failed_post = margin_posterior(-1_000, fidelity_stage='full_pex', coverage_ratio_ppm=PPM, mc_executed=500)
         self.assertEqual(failed_post['defect_prob_ppm'], PPM)
 
+    def test_unknown_currency_does_not_recommend_aborting(self):
+        def advice(remaining):
+            return evaluate_loop_regret(
+                specs=[{'id': 'area', 'name': 'Area', 'block': 'W_a', 'tier': 'hard', 'margin_ppm': -100000}],
+                trials=[{'trial_id': 't1', 'result': 'Fail', 'worst_margin_ppm': -100000}],
+                hard_blocker_count=1, pending_check_count=0,
+                budget_state={'remaining_usd_cents': remaining, 'spent_usd_cents': None,
+                              'attempts_used': 1, 'attempts_max': 5},
+            )['decision']
+        self.assertEqual(advice(0)['recommended_transition'], 'RECOMMEND_ABORT')
+        self.assertIsNone(advice(None)['recommended_transition'])
+        self.assertFalse(advice(None)['can_auto_stop_within_envelope'])
+
     def test_optimal_early_stopping_when_evi_exhausted(self):
         # Even with 1/8 attempts used and $48 remaining, high verified margin + MC=200 + 0 target gap stops immediately!
         rep = evaluate_loop_regret(

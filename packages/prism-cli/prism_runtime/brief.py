@@ -376,10 +376,10 @@ def hg1_dossier(report, *, plan=None, models=None, manifest=None):
         lines.extend([
             f'- **全体ハードキャップ**: `{cb["max_tokens"]:,} tokens` / `{cb["max_cpu_minutes"]} CPU-min` / '
             f'`{_budget_units(cb["hard_cap_usd_cents"])}`（予備枠 `{cb["reserve_pct"]}%`・非課金管理）',
-            f'- **警告 / 強制停止閾値**: `{cb["warn_pct"]}%` で警告、`{cb["stop_pct"]}%` で即停止',
-            f'- **停滞検知（Stagnation）**: 同一 Work で `{ap["stagnation_limit"]}` 回連続 Must 改善なし → ECO/人間判断',
-            f'- **物理的不可能検知**: PEX 後の Must 乖離 `> {ap["physical_impossibility_pct"]}%` かつ余裕枯渇 → 撤退判定',
-            f'- **オラクル異常検知**: 連続 `{ap["max_oracle_failures"]}` 回非収束/失敗 → オラクル ECO',
+        f'- **探索予算**: `{cb["warn_pct"]}%` 到達で警告、`{cb["stop_pct"]}%` 超過で停止。試行回数は絶対上限、Pre-HG1 CPU は到達で停止。',
+        f'- **停滞検知**: 同一 Work の失敗パターン反復などを `{ap["stagnation_limit"]}` 回で停止',
+        f'- **人間の撤退判断の目安**: PEX 乖離 `{ap["physical_impossibility_pct"]}%`、Oracle 連続失敗 `{ap["max_oracle_failures"]}` 回。自動停止は保証しません。',
+        '- モデル利用トークン・実課金は未計測の場合があります。未計測の消費量は不明です。',
         ])
     else:
         lines.append('- 未定義（`governance/plan.json` の `compute_budget` / `abort_policy` が必要）')
@@ -533,7 +533,8 @@ def hg2_dossier(manifest, audit, *, fallback_comparison=None, rationale=None):
         '', '## 5. Budget & Runtime Accounting（探索継続判断の材料）',
         '| 項目 | HG1 承認上限 | 消費済み実績 | 残余 |',
         '|---|---:|---:|---:|',
-        f'| 探索予算枠（参考・非課金） | `{_budget_units(b["hard_cap_usd_cents"])}` | `{_budget_units(b["spent_usd_cents"])}` | `{_budget_units(rem_usd)}` |',
+        f'| 探索予算枠（参考・非課金） | `{_budget_units(b["hard_cap_usd_cents"])}` | '
+        + (f'`{_budget_units(b["spent_usd_cents"])}` | `{_budget_units(rem_usd)}` |' if b['spent_usd_cents'] else '未計測または申告なし | 不明 |'),
         f'| 計算時間 | `{b["max_cpu_minutes"]} CPU-min` | `{b["spent_cpu_minutes"]} CPU-min` | `{rem_cpu} CPU-min` |',
         f'| 反復回数 | `{b["max_attempts"]}` | `{b["attempts_used"]}` | `{rem_att}` |',
     ])

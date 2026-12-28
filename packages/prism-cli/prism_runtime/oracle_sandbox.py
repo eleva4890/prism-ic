@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 from tempfile import TemporaryDirectory
 import threading
 from threading import Lock
@@ -22,6 +21,7 @@ from prism_core.schemas import validate_structured_output
 from prism_core.work_contract import (
     evaluate_integration_gate, evaluate_work_gate, validate_l1_measurement, validate_oracle_path,
 )
+from .budget_paths import _external_sidecar, _resolve_budget_paths
 from .documents import file_hashes, load_json, parse_json
 from .git_snapshot import Revision, require_external
 from .oracle_artifacts import _collect_and_archive_artifacts
@@ -32,57 +32,6 @@ from .trials import materialize_patch_commit
 
 FIXTURES_PREFIX = 'verify/fixtures/'
 GOVERNANCE_PREFIX = 'governance/'
-
-
-def _external_sidecar(root_path: Path, raw: Path | str) -> Path:
-    base = Path(raw)
-    require_external(root_path, base)
-    sidecar = base.with_name(f'{base.name}.budget.json')
-    require_external(root_path, sidecar)
-    return sidecar
-
-
-def _fallback_receipts_budget_path(receipts_in_path: Path) -> Path:
-    key = digest({'schema': 'prism.readonly-receipts-budget/v1', 'receipts_in': str(receipts_in_path.resolve(strict=False))})[:24]
-    return Path(tempfile.gettempdir()) / 'prism-budget-accounting' / f'{key}.budget.json'
-
-
-def _checked_accounting_path(root_path: Path, path: Path, seen: set[str], dest: list[Path]) -> None:
-    if path.is_symlink():
-        raise ValueError('compute budget accounting file must not be a symlink')
-    require_external(root_path, path)
-    key = str(path.resolve(strict=False))
-    if key not in seen:
-        seen.add(key)
-        dest.append(path)
-
-
-def _resolve_budget_paths(
-    root_path: Path, *, budget_ledger: Path | str | None = None, trial_ledger: Path | str | None = None,
-    receipts_in: Path | str | None = None, receipts_out: Path | str | None = None,
-) -> tuple[list[Path], list[Path], dict[Path, Path]]:
-    """Resolve external read sources, write targets and read-only fallbacks for monotonic compute budget accounting.
-
-    Every source named by the caller is also a write target. A later run may name only one of them, for example
-    the same ``receipts_in`` without the trial ledger, and must still find the latest cumulative usage there.
-    """
-    read_paths: list[Path] = []
-    write_paths: list[Path] = []
-    seen_r: set[str] = set()
-    seen_w: set[str] = set()
-    budget_p = Path(budget_ledger) if budget_ledger is not None else None
-    trial_sc = _external_sidecar(root_path, trial_ledger) if trial_ledger is not None else None
-    ri_sc = _external_sidecar(root_path, receipts_in) if receipts_in is not None else None
-    ri_fb = _fallback_receipts_budget_path(Path(receipts_in)) if receipts_in is not None else None
-    ro_sc = _external_sidecar(root_path, receipts_out) if receipts_out is not None else None
-    for cand in (budget_p, trial_sc, ri_sc, ri_fb, ro_sc):
-        if cand is not None:
-            _checked_accounting_path(root_path, cand, seen_r, read_paths)
-    for cand in (ri_sc, budget_p, trial_sc, ro_sc):
-        if cand is not None:
-            _checked_accounting_path(root_path, cand, seen_w, write_paths)
-    fallbacks = {ri_sc: ri_fb} if ri_sc is not None and ri_fb is not None else {}
-    return read_paths, write_paths, fallbacks
 
 
 def _merge_epoch_monotonic(target: dict[str, Any], source: dict[str, Any]) -> None:
@@ -102,12 +51,15 @@ def _load_budget_accounting(
     }
     epochs_map: dict[str, dict[str, Any]] = {}
     paths = [] if read_paths is None else ([read_paths] if isinstance(read_paths, Path) else list(read_paths))
+    trial_state = None
     for read_path in paths:
         require_external(root_path, read_path)
         if read_path.is_symlink():
             raise ValueError('compute budget accounting file must not be a symlink')
         if read_path.exists():
             loaded_state, loaded_epochs = validate_accounting_document(load_json(read_path), epoch=epoch)
+            if trial_ledger and read_path.resolve() == _external_sidecar(root_path, trial_ledger).resolve():
+                trial_state = loaded_state
             _merge_epoch_monotonic(state, loaded_state)
             for ek, ev in loaded_epochs.items():
                 if ek not in epochs_map:
@@ -116,13 +68,15 @@ def _load_budget_accounting(
                     _merge_epoch_monotonic(epochs_map[ek], ev)
     if trial_ledger is not None:
         prior_trials = [r for r in load_trial_ledger(Path(trial_ledger), chip_root=root_path) if r['epoch'] == epoch]
-        state['attempts_used'] = max(state['attempts_used'], len(prior_trials))
+        if prior_trials and not _external_sidecar(root_path, trial_ledger).is_file():
+            raise ValueError('compute_budget_unverified:missing trial budget accounting')
         work_counts: dict[str, int] = {}
         for rec in prior_trials:
             wid = str(rec['work'])
             work_counts[wid] = work_counts.get(wid, 0) + 1
-        for wid, cnt in work_counts.items():
-            state['attempts_by_work'][wid] = max(state['attempts_by_work'].get(wid, 0), cnt)
+        if prior_trials and (trial_state is None or len(prior_trials) > trial_state['attempts_used'] or
+                             any(trial_state['attempts_by_work'].get(w, 0) < n for w, n in work_counts.items())):
+            raise ValueError('compute_budget_unverified:trial history exceeds budget accounting')
     return state, epochs_map
 
 
@@ -184,7 +138,8 @@ def _merge_budget_statuses(primary: dict[str, Any], secondary: dict[str, Any]) -
         status = 'WARN'
     else:
         status = 'OK'
-    return {**primary, 'status': status, 'hard_stop': hard_stop, 'warnings': warnings, 'violations': violations}
+    return {**primary, 'status': status, 'usage_verified': primary['usage_verified'] and secondary['usage_verified'],
+            'hard_stop': hard_stop or status == 'UNVERIFIED', 'warnings': warnings, 'violations': violations}
 
 
 class BudgetAccountant:
@@ -194,7 +149,7 @@ class BudgetAccountant:
         self, *, root_path: Path, plan: dict[str, Any], work_ids: list[str],
         budget_ledger: Path | str | None = None, trial_ledger: Path | str | None = None,
         receipts_in: Path | str | None = None, receipts_out: Path | str | None = None,
-        spent_usd_cents: int = 0, spent_tokens: int | None = None,
+        spent_usd_cents: int | None = None, spent_tokens: int | None = None,
         usage_verified: bool = True, status_only: bool = False, lock: Lock | None = None,
     ) -> None:
         self.root_path = root_path
@@ -203,7 +158,8 @@ class BudgetAccountant:
         self.lock = lock if lock is not None else Lock()
         self.total_policy = extract_plan_budget_policy(plan)
         self.work_policies = {wid: extract_plan_budget_policy(plan, work_id=wid) for wid in work_ids}
-        caller_usd = require_nonneg_int(spent_usd_cents, 'budget.spent_usd_cents')
+        self.usd_reported = spent_usd_cents is not None
+        caller_usd = 0 if spent_usd_cents is None else require_nonneg_int(spent_usd_cents, 'budget.spent_usd_cents')
         self.caller_tok = require_nonneg_int(spent_tokens, 'budget.spent_tokens') if spent_tokens is not None else None
         if type(usage_verified) is not bool:
             raise ValueError('expected bool for budget.usage_verified')
@@ -212,19 +168,27 @@ class BudgetAccountant:
             root_path, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
             receipts_in=receipts_in, receipts_out=receipts_out,
         )
-        self.state, self.prior_epochs = _load_budget_accounting(
-            root_path, read_paths, epoch=self.epoch, trial_ledger=trial_ledger,
-        )
+        try:
+            self.state, self.prior_epochs = _load_budget_accounting(root_path, read_paths, epoch=self.epoch, trial_ledger=trial_ledger)
+        except (ValueError, OSError) as exc:
+            if str(exc).startswith('compute_budget_unverified:'):
+                raise
+            raise ValueError(f'compute_budget_unverified: {exc}') from exc
         self.state['spent_usd_cents'] = max(self.state['spent_usd_cents'], caller_usd)
         if self.caller_tok is not None:
             self.state['spent_tokens'] = max(self.state['spent_tokens'], self.caller_tok)
         self.in_flight_start_ns: dict[str, int] = {}
+        self.failed_oracles: list[Exception] = []
+        self.pending_trials: set[str] = set()
         self.budget_stopped = False
         self.stop_statuses: list[dict[str, Any]] = []
 
     @property
-    def eff_usd(self) -> int:
-        return int(self.state['spent_usd_cents'])
+    def eff_usd(self) -> int | None:
+        amount = int(self.state['spent_usd_cents'])
+        if amount or self.usd_reported or self.total_policy.get('billing_mode') in ('subscription', 'included'):
+            return amount
+        return None
 
     def _persist_locked(self) -> None:
         if self.write_paths and not self.status_only:
@@ -252,14 +216,22 @@ class BudgetAccountant:
                 self.work_policies[pending_work], spent_cpu_ms=eff_cpu_ms, spent_usd_cents=self.state['spent_usd_cents'],
                 attempts_used=work_att, spent_tokens=eff_tok, usage_verified=self.usage_verified, enforce_stop_pct=True,
             )
-            return _merge_budget_statuses(work_st, total_st) if primary == 'work' else _merge_budget_statuses(total_st, work_st)
+            total_st = _merge_budget_statuses(work_st, total_st) if primary == 'work' else _merge_budget_statuses(total_st, work_st)
+        # Search still enforces measured axes. Missing charges are not a zero-cost attestation.
+        if self.eff_usd is None:
+            total_st['usage'].pop('spent_usd_cents', None)
+        total_st['unmeasured'] = [k for k in ('spent_usd_cents', 'spent_tokens') if k not in total_st['usage']]
+        if extra_attempts and total_st['hard_stop']:
+            total_st['usage']['attempts_used'] -= extra_attempts
         return total_st
 
     def require_single_work_admissible(self, work_id: str) -> None:
         with self.lock:
             pre_budget = self.evaluate_locked(pending_work=work_id, extra_attempts=1, primary='work')
         if pre_budget['hard_stop']:
-            raise ValueError('; '.join(pre_budget['violations']))
+            error = ValueError('; '.join(pre_budget['violations']))
+            setattr(error, 'compute_budget_status', pre_budget)
+            raise error
 
     def record_single_work_completion(self, work_id: str, exec_cpu_ms: int) -> dict[str, Any]:
         with self.lock:
@@ -296,12 +268,12 @@ class BudgetAccountant:
             return True
 
     def record_completion_locked(self, node_label: str, exec_ms: int, *, is_work: bool) -> None:
-        self.in_flight_start_ns.pop(node_label, None)
         self.state['spent_cpu_ms'] += max(0, exec_ms)
         if is_work:
             self.state['attempts_used'] += 1
             self.state['attempts_by_work'][node_label] = self.state['attempts_by_work'].get(node_label, 0) + 1
         self._persist_locked()
+        self.in_flight_start_ns.pop(node_label, None)
 
     def finalize_dag(self, *, has_stopped_works: bool = False) -> dict[str, Any]:
         with self.lock:

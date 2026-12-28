@@ -127,8 +127,11 @@ pi --offline --list-models
 - Pi 起動直後にチップ名と `/prism-dashboard`・`workflows/pre-hg1.js` の案内が表示される。`/prism-dashboard` でライブ画面を開き、`/prism-status` で 5 ワークフロー登録を確認する。
 - **統一 Pre-HG1 入口（仕様が曖昧なら `prism-interview` は必須、`skip_interview: true` は明示的な人間判断、`prism-ralplan` は HG1 必須）**：
   1. 仕様に曖昧さがある場合は `prism-interview` でチップ外の `intent.json` を作成し、`prism interview-check --intent <path> --root . --json` で確認する（`intent_path` も `skip_interview: true` も未指定の場合は自動スキップせず `INTERVIEW_REQUIRED` で停止）。仕様に曖昧さが無いことを人間が確認した上で明示的に省略する場合のみ `governance/` の必須 6 項目（PDK・数値フロアプラン境界・数値 `must` 仕様・計算予算上限・PVT/検証条件・I/F・トレードオフ方針）を揃えてコミットし、`{"skip_interview":true}` を指定する。
+     聞き取り完了・明示省略の時点では設計意図の確認までです。回答をチップ固有の制約、判定条件、対照例に落とし込み、雛形の Oracle に実測処理を接続します。GDS 等の作成担当は人間・外部ツールとし、同じ権限・Oracle・証拠検査を適用します。
   2. 初期の `governance/*` と `verify/*`（未実装 Work 用の対照フィクスチャ `verify/fixtures/<Work>/{good,bad}/` またはチェック別 `verify/fixtures/<Work>/checks/<check>/{good,bad}/` を含む）をコミットする。
+     合意形成の前に `prism ralplan-evidence --root . --json` で `EVIDENCE_READY` を確認します。ワークフロー内でも機械検査を行います。停止時は `blocked_reasons` の対象、実測・理由、担当、次の行動を確認します。
   3. Pi で `workflows/pre-hg1.js` を実行する（`intent.json` あり: `{"intent_path":"/abs/path/outside-chip/intent.json"}`、明示省略: `{"skip_interview":true}`）。`MECHANICAL_BLOCKED` で止まった場合は表示される `blocked_reasons`（および `/prism-dashboard` 最上部パネル）の指示どおりに修正・コミットするか、`auto_repair_steps: true` / `findings` を指定してタイムボックス付き修正ステップ（1〜50 ステップ）を実行する。
+     自律修正ではチップ外の `cache_dir` または `resume_dir` が必須です。Work 探索の `trial_ledger` を含め、継続時は同じ記録先を使います。Dashboard の受領表示は Pi への引渡しを示します。完了は処理結果で確認してください。
   4. 合意完了（`READY_FOR_HG1_DOSSIER`）後、`prism hg1-dossier` で `hg1_manifest.json` とレビュー資料を生成し、**承認モード**（ローカル端末鍵 [trustful モード](trustful-hg1.ja.md) またはハードウェア [Strict（YubiKey）](yubikey-hg1.ja.md)）で **`ralplan.json` と `hg1_manifest.json` を束縛して** HG1 を署名・凍結する（インタビューを省略した場合は承認側にも `--skip-interview` の明示指定が必須となり、署名対象 subject に記録される）。
 
 ### Pre-HG1 計画・タイムボックス設定（`governance/plan.json` と `workflows/pre-hg1.js`）

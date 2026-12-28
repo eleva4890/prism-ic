@@ -1,5 +1,7 @@
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
+import { conditionSummary } from './preHg1Review.ts';
 import { record } from './analysis.ts';
 import {
   type FindingItem,
@@ -8,9 +10,7 @@ import {
   filterUnapprovedRelaxations,
   quarantineAndResetCommit,
   readCommittedChipContext,
-  readHeadFile,
-  readPersistedOwnerBase,
-  resolveOwnerBaseStateFile,
+  readHeadFile, readPersistedOwnerBase, requireAncestor, resolveOwnerBaseStateFile, resolveHeadCommitSha,
   runCompileGraph,
   runDeterministicEvidence,
   runPreHg1Diff,
@@ -29,11 +29,9 @@ export type StepOutcome = 'next' | 'proceed' | WorkflowResult;
 
 /** Scope hint for findings that come from a blocker or a reviewer without naming files. */
 export const DEFAULT_REPAIR_FILES = ['governance/plan.json', 'governance/contract.json', 'verify/run_work.py'];
-
 const NO_COMMIT = '0'.repeat(40);
 const DIFF_MODEL = { role: 'Pre-HG1', model: 'prism.pre-hg1-diff/v1', node: 'ralplan', ralplanState: 'stopped' };
 const ORACLE = { role: 'Oracle', model: 'prism.ralplan-evidence/v1', node: 'skeleton' };
-
 const FALLBACK_REPAIR_SCHEMA: JsonSchema = {
   type: 'object',
   additionalProperties: false,
@@ -82,7 +80,6 @@ const FALLBACK_REPAIR_SCHEMA: JsonSchema = {
     rationale: { type: 'string', minLength: 1, maxLength: 300 },
   },
 };
-
 export async function loadRepairSchema(run: PreHg1Run): Promise<JsonSchema> {
   try {
     return await fetchPrismSchema(run.ctx, 'pre_hg1_repo_patch');
@@ -90,16 +87,12 @@ export async function loadRepairSchema(run: PreHg1Run): Promise<JsonSchema> {
     return FALLBACK_REPAIR_SCHEMA;
   }
 }
-
 const findingLabel = (finding: FindingItem) => `${finding.id}: ${finding.summary.slice(0, 80)}`;
-
 const cacheHits = (evidence: Fields) => {
   const skeleton = record(evidence.walking_skeleton_evidence) ? evidence.walking_skeleton_evidence : {};
   return Array.isArray(skeleton.cache_hits) ? skeleton.cache_hits.map(String) : [];
 };
-
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
-
 function diffFailure(target: string, err: unknown, next_action: string): BlockedReason[] {
   return [{
     code: 'DIFF_CHECK_FAILED',
@@ -118,7 +111,6 @@ function unapprovedRelaxations(run: PreHg1Run, diff: Fields): Fields[] {
   const found = Array.isArray(diff.relaxations) ? diff.relaxations.filter(record) : [];
   return filterUnapprovedRelaxations(found, run.opts.approvedRelaxations, run.opts.allowRelaxation).unapproved;
 }
-
 function relaxationBlockers(unapproved: Fields[], next_action: string): BlockedReason[] {
   return unapproved.slice(0, 8).map(r => ({
     code: 'CONDITION_RELAXED',
@@ -131,20 +123,30 @@ function relaxationBlockers(unapproved: Fields[], next_action: string): BlockedR
   }));
 }
 
-/** J-04 / J-05 / V-15 / V-21: fail-closed condition diff against explicit base_revision OR persisted owner baseline. */
+/** Check every distinct owner baseline before advancing the saved commit. */
 export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult | null> {
   const { ctx, opts, commitSha } = run;
-  if (!commitSha || commitSha === NO_COMMIT) return null;
-  const baseFile = resolveOwnerBaseStateFile(opts.cacheDir);
-  const base = opts.baseRevision ?? await readPersistedOwnerBase(ctx, baseFile, commitSha);
-  if (!base) {
-    // First observed clean commit -> establish owner baseline externally
-    writePersistedOwnerBase(baseFile, commitSha);
-    return null;
+  if (!commitSha || commitSha === NO_COMMIT) throw new Error('Cannot verify baseline HEAD');
+  const baseFile = resolveOwnerBaseStateFile(opts.cacheDir ?? opts.resumeDir);
+  const prior = await readPersistedOwnerBase(ctx, baseFile, commitSha);
+  const dir = opts.cacheDir ?? opts.resumeDir;
+  if (!prior && dir && existsSync(join(dir, 'pre_hg1_cpu_ledger.json'))) throw new Error('Missing owner baseline. Restore it before resuming.');
+  const bases = [...new Set([prior, opts.baseRevision].filter((b): b is string => !!b && b !== commitSha))];
+  for (const [index, base] of bases.entries()) {
+    const name = index + 1 === bases.length ? 'PreHg1ConditionDiff.json' : 'PreHg1ConditionDiff-saved.json';
+    const blocked = await checkBaseline(run, base, name, base !== prior);
+    if (blocked) return blocked;
   }
+  if (prior !== commitSha) writePersistedOwnerBase(baseFile, commitSha);
+  return null;
+}
+
+async function checkBaseline(run: PreHg1Run, base: string, name: string, verifyAncestor: boolean) {
+  const { ctx, commitSha } = run;
   let diff: Fields | null;
   try {
     diff = run.lastConditionDiff = await runPreHg1Diff(ctx, base, commitSha);
+    if (verifyAncestor && diff) await requireAncestor(ctx, String(diff.base_revision), commitSha);
   } catch (err) {
     const blocked = diffFailure(
       `base_revision (${base.slice(0, 16)})`, err,
@@ -154,14 +156,16 @@ export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult
     run.emitLive({ ...DIFF_MODEL, action: 'Condition Diff Guard Error', outcome: 'ERROR', summary, blocked });
     return run.finish('DIFF_CHECK_FAILED', 'condition_diff_error', { tail: { blocked_reasons: blocked, summary_text: summary } });
   }
-  if (!diff) return null;
-  await run.save('PreHg1ConditionDiff.json', diff);
+  if (!diff) throw new Error('Missing baseline comparison');
+  await run.save(name, diff);
+  if (!run.archive[name]) throw new Error('Missing baseline diff evidence');
+  run.baselineSummaries.push({ ...conditionSummary(diff), complete_record: name });
   const unapproved = unapprovedRelaxations(run, diff);
   if (unapproved.length > 0) {
     const blocked = relaxationBlockers(
-      unapproved, '緩和を元に戻すか、対象を approved_relaxations: [{file, target, before, after}] に明示して再実行してください',
+      unapproved, '緩和を戻すか、pre-hg1-diff --full-out で全件を確認し、許可する変更だけを approved_relaxations または approved_relaxations_path で指定してください',
     );
-    const summary = formatBlockedSummary(`Pre-HG1 は未承認の検査条件・上限緩和差分を検出したため停止しました（${inferenceNote(run)}）`, blocked);
+    const summary = formatBlockedSummary(`Pre-HG1 は未承認の検査条件・上限緩和差分を ${unapproved.length} 件検出したため停止しました（${inferenceNote(run)}）`, blocked);
     run.emitLive({ ...DIFF_MODEL, action: 'Condition Diff Relaxation Guard', outcome: 'BLOCKED', summary, blocked });
     return run.finish('RELAXATION_APPROVAL_REQUIRED', 'condition_diff_guard', {
       tail: {
@@ -173,8 +177,6 @@ export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult
       },
     });
   }
-  // Clean or explicitly approved against baseline -> advance persisted owner baseline
-  writePersistedOwnerBase(baseFile, commitSha);
   return null;
 }
 
@@ -188,6 +190,7 @@ async function measureEvidence(run: PreHg1Run, checkMode: 'full' | 'fast', noCac
     run.ctx, opts.cliMinReservePermille, opts.maxWorkers, run.timeouts,
     { checkMode, cacheDir: opts.cacheDir, noCache, preHg1BudgetLedger },
   );
+  if (evidence.commit_sha !== run.commitSha) throw new Error('Evidence HEAD differs from the checked baseline. Restart before review.');
   if (typeof evidence.snapshot_sha256 === 'string') run.snapshotSha = evidence.snapshot_sha256;
   run.lastCacheHits = cacheHits(evidence);
   return evidence;
@@ -208,7 +211,6 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
     startMs,
     durationS: null,
   });
-
   const verifyTreeSha = opts.resumeDir ? await resolveVerifyTreeSha(run.ctx) : '';
   const gov = record(run.chipContext.governance) ? run.chipContext.governance : {};
   const binding = opts.resumeDir
@@ -223,7 +225,11 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
     : null;
   const ckpt = binding ? loadValidCheckpoint(opts.resumeDir, binding) : null;
   let evidence: Fields;
-  if (ckpt?.evidence && ckpt.evidence.status === 'EVIDENCE_READY') {
+  // A cached success never substitutes for a fresh check of the cumulative cap.
+  const ledger = join(opts.cacheDir ?? opts.resumeDir ?? '', 'pre_hg1_cpu_ledger.json');
+  const mustRecheck = opts.autoRepairSteps || !!ckpt?.evidence?.pre_hg1_budget || existsSync(ledger);
+  if (ckpt?.evidence && mustRecheck && !existsSync(ledger)) throw new Error('Cannot resume without pre_hg1_cpu_ledger.json');
+  if (!mustRecheck && ckpt?.evidence && ckpt.evidence.status === 'EVIDENCE_READY') {
     evidence = run.evidence = ckpt.evidence;
     if (typeof evidence.snapshot_sha256 === 'string') run.snapshotSha = evidence.snapshot_sha256;
     run.lastCacheHits = cacheHits(evidence);
@@ -233,11 +239,13 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
   } else {
     evidence = await measureEvidence(run, checkMode, checkMode === 'full' && !opts.cacheDir);
     if (binding && evidence.status === 'EVIDENCE_READY') {
+      if (ckpt?.partial_blueprint) run.partialBlueprint = { ...ckpt.partial_blueprint };
+      if (ckpt?.completed_sections) run.completedSections = [...ckpt.completed_sections];
       saveCheckpoint(opts.resumeDir, binding, { evidence });
     }
   }
   const durationS = run.secondsSince(startMs);
-  if (typeof evidence.commit_sha === 'string' && /^[a-f0-9]{40}$/.test(evidence.commit_sha)) run.commitSha = evidence.commit_sha;
+  if (evidence.commit_sha !== run.commitSha) throw new Error('Checkpoint HEAD differs from the checked baseline. Restart before review.');
   run.budgetCharts = buildChartsFromEvidence(evidence, run.budgetCharts);
   run.effectiveMinReserve =
     typeof evidence.min_reserve_permille === 'number' && Number.isSafeInteger(evidence.min_reserve_permille)
@@ -249,7 +257,6 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
   if (reserves.length > 0) {
     run.minRawReservePermille = Math.min(...reserves.map(r => (typeof r.raw_reserve_permille === 'number' ? r.raw_reserve_permille : 0)));
   }
-
   const reported = extractBlockedReasons(evidence.blocked_reasons);
   if (evidence.status === 'ESCALATED_INFEASIBLE') return stopInfeasible(run, reported, startMs, durationS);
   if (evidence.status === 'MECHANICAL_BLOCKED') return stopOrRepair(run, reported, startMs, durationS);
@@ -268,7 +275,6 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
   });
   return null;
 }
-
 function stopInfeasible(run: PreHg1Run, reported: BlockedReason[], startMs: number, durationS: number): WorkflowResult {
   run.setStage('evidence', { status: 'stopped', elapsed_s: durationS, started_at_ms: undefined, detail: '物理不成立' });
   const blocked: BlockedReason[] = reported.length > 0 ? reported : [{
@@ -295,7 +301,8 @@ function stopInfeasible(run: PreHg1Run, reported: BlockedReason[], startMs: numb
   });
   return run.finish('ESCALATED_INFEASIBLE', 'feasibility_study', { tail: { blocked_reasons: blocked, summary_text: summary } });
 }
-
+const isHardStop = (b: BlockedReason) =>
+  ['FEASIBILITY_INFEASIBLE', 'RESERVE_BELOW_THRESHOLD', 'BUDGET_ALLOCATION_OVER', 'PRE_HG1_BUDGET_REACHED'].includes(b.code);
 function stopOrRepair(run: PreHg1Run, reported: BlockedReason[], startMs: number, durationS: number): WorkflowResult | null {
   const { findingQueue } = run;
   const blocked: BlockedReason[] = reported.length > 0 ? reported : [{
@@ -308,11 +315,7 @@ function stopOrRepair(run: PreHg1Run, reported: BlockedReason[], startMs: number
     owner: 'ai',
   }];
   const live = { ...ORACLE, startMs, durationS, skeleton: 'Fail', hg1: 'plan_incomplete', budget: run.budgetVerdict, blocked };
-  const humanOnly = blocked.some(
-    b => b.owner === 'human' && ['FEASIBILITY_INFEASIBLE', 'RESERVE_BELOW_THRESHOLD', 'BUDGET_OVERCOMMIT'].includes(b.code),
-  );
-  // J-03: When auto_repair_steps / findings are provided and blockers are AI-fixable (not human budget/feasibility),
-  // enter the scoped repair step loop directly instead of short-circuiting at iterations_used=0!
+  const humanOnly = blocked.some(isHardStop);
   if (run.opts.autoRepairSteps && !humanOnly && (findingQueue.length > 0 || blocked.some(b => b.owner === 'ai'))) {
     if (findingQueue.length === 0) {
       blocked.forEach((b, idx) => {
@@ -336,7 +339,6 @@ function stopOrRepair(run: PreHg1Run, reported: BlockedReason[], startMs: number
     });
     return null;
   }
-
   run.setStage('evidence', { status: 'stopped', elapsed_s: durationS, started_at_ms: undefined, detail: '機械検査で停止' });
   const summary = formatBlockedSummary(`Pre-HG1 は機械検査で止まりました（${inferenceNote(run)}）`, blocked);
   const skeleton = record(run.evidence.walking_skeleton_evidence) ? run.evidence.walking_skeleton_evidence : {};
@@ -389,7 +391,6 @@ export async function runRepairStep(run: PreHg1Run, iteration: number, schema: J
   if (run.findingRepeatCounts[finding.id] > run.stallSteps) {
     return run.finishStep('STALLED_ON_FINDING', 'stall_steps', iteration - 1, finding.id);
   }
-
   run.ctx.phase(`Pre-HG1 · step ${iteration}/${run.maxIterations} · Repair ${finding.id}`);
   const startMs = Date.now();
   const live = { role: 'Planner', model: architect.name, node: 'ralplan', startMs, hg1: 'plan_incomplete', budget: run.budgetVerdict };
@@ -412,7 +413,6 @@ export async function runRepairStep(run: PreHg1Run, iteration: number, schema: J
     durationS: null,
     skeleton: 'DryRunPass',
   });
-
   const reply = await requestRepair(run, iteration, finding, schema, startMs);
   run.activeRole = null;
   const durationS = run.secondsSince(startMs);
@@ -431,28 +431,33 @@ export async function runRepairStep(run: PreHg1Run, iteration: number, schema: J
     if (timeouts >= 2) return run.finishStep('STEP_TIMEOUT_ESCALATION', 'step_timeout_escalation', iteration, finding.id);
     return iteration < run.maxIterations ? 'next' : run.finishStep('MAX_STEPS_REACHED', 'max_steps', iteration);
   }
-
   run.consecutiveTimeouts[finding.id] = 0;
   const patch = reply.payload;
   const prevHead = run.commitSha;
+  if (await resolveHeadCommitSha(run.ctx) !== prevHead) throw new Error('HEAD changed before repair. Recheck the owner baseline.');
   const applied = await applyScopedPreHg1Patch(
     run.ctx,
     patch.files,
     typeof patch.commit_message === 'string' ? patch.commit_message : `fix(pre-hg1): ${finding.id}`,
     patch.edits,
   );
-  if (applied.newHead) run.commitSha = applied.newHead;
+  if (!applied.newHead || (applied.committed ? applied.newHead === prevHead : applied.newHead !== prevHead))
+    throw new Error('Unexpected repair HEAD. Check the commit against the saved baseline before resuming.');
+  run.commitSha = applied.newHead;
   run.lastHandoff = record(patch.handoff) ? patch.handoff : null;
   if (applied.committed && prevHead && run.commitSha && prevHead !== run.commitSha) {
     const rejected = await guardStepCommit(run, iteration, finding, prevHead);
     if (rejected) return rejected;
     run.repairedInRun = true;
   }
-
   // V-20: Re-run mechanical evidence OUTSIDE step_sec using per-Work cache (and optional fast mode during steps).
   run.chipContext = await readCommittedChipContext(run.ctx, run.opts.rawIntentPath);
   run.compiledGraph = await runCompileGraph(run.ctx);
   const evidence = await measureEvidence(run, run.opts.fastCheckSteps ? 'fast' : 'full', false);
+  const reasons = extractBlockedReasons(evidence.blocked_reasons);
+  if (reasons.some(isHardStop) || evidence.status === 'ESCALATED_INFEASIBLE')
+    return run.finish(evidence.status === 'ESCALATED_INFEASIBLE' ? 'ESCALATED_INFEASIBLE' : 'MECHANICAL_BLOCKED',
+      'repair_budget', { used: iteration, tail: { blocked_reasons: reasons } });
   const ready = evidence.status === 'EVIDENCE_READY';
   advanceFindings(run, iteration, record(patch.handoff) && patch.handoff.completed === true, ready);
   run.emitLive({
@@ -526,7 +531,6 @@ async function requestRepair(run: PreHg1Run, iteration: number, finding: Finding
     validateSemantic: payload => validateWithPrismCli(ctx, 'pre_hg1_repo_patch', payload, { root: '.' }),
   });
 }
-
 function recordRepairTimeout(
   run: PreHg1Run, iteration: number, finding: FindingItem,
   reply: Awaited<ReturnType<typeof runStructuredSubagent>>, elapsed_s: number,
@@ -581,13 +585,14 @@ async function guardStepCommit(run: PreHg1Run, iteration: number, finding: Findi
   if (!diff) return null;
   run.lastConditionDiff = diff;
   await run.save(`PreHg1ConditionDiff-step${iteration}.json`, diff);
+  if (!run.archive[`PreHg1ConditionDiff-step${iteration}.json`]) throw new Error('Missing step diff evidence');
   const unapproved = unapprovedRelaxations(run, diff);
   if (unapproved.length > 0) {
     // J-05: Never leave a rejected relaxation commit on HEAD; quarantine & reset to prevHead!
     const quar = await quarantine();
     const blocked = relaxationBlockers(
       unapproved,
-      `HEAD は ${prevHead.slice(0, 12)} へ巻き戻し済み（退避: ${quar.ref}）。許可する項目のみ approved_relaxations に明示してください`,
+      `HEAD は ${prevHead.slice(0, 12)} へ巻き戻し済み（退避: ${quar.ref}）。未許可 ${unapproved.length} 件。pre-hg1-diff --full-out で確認し、許可する変更だけを approved_relaxations または approved_relaxations_path に明示してください`,
     );
     const summary = formatBlockedSummary(
       `Step ${iteration}（${finding.id}）で未承認の条件緩和を検出したため HEAD を巻き戻して停止しました`, blocked,
@@ -602,10 +607,9 @@ async function guardStepCommit(run: PreHg1Run, iteration: number, finding: Findi
     });
   }
   // Step commit passed diff guard -> advance persisted owner baseline
-  writePersistedOwnerBase(resolveOwnerBaseStateFile(run.opts.cacheDir), run.commitSha);
+  writePersistedOwnerBase(resolveOwnerBaseStateFile(run.opts.cacheDir ?? run.opts.resumeDir), run.commitSha);
   return null;
 }
-
 const MODEL_PROBE_SCHEMA: JsonSchema = {
   type: 'object',
   additionalProperties: false,
@@ -621,7 +625,6 @@ export async function guardModelPolicy(run: PreHg1Run): Promise<WorkflowResult |
   run.emitLive({ role: 'Pre-HG1', model: 'model-policy', action: 'Model Policy Pre-Check', outcome: 'BLOCKED', summary, node: 'models', blocked });
   return run.finish('MODEL_POLICY_INVALID', 'model_policy_check', { tail: { blocked_reasons: blocked, summary_text: summary } });
 }
-
 const inferenceNote = (run: PreHg1Run) => (run.modelProbeCount > 0 ? `本推論 0 回・モデル確認 ${run.modelProbeCount} 回` : '推論 0 回');
 
 /** RB-02: Convert a pre-evidence or mid-run ModelQuotaError into a clean WorkflowResult preserving run.archive. */

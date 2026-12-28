@@ -87,6 +87,38 @@ def validate_l1_measurement(data):
     return digest(data)
 
 
+def _validate_bindings(bindings, label):
+    if not isinstance(bindings, list):
+        raise ValueError(f'{label}.check_bindings must be a list')
+    for item in bindings:
+        if not isinstance(item, dict):
+            raise ValueError(f'{label}.check_binding must be a dict')
+        req_keys = {'check', 'dut_sha256', 'planned', 'executed', 'failed'}
+        if 'tb_sha256' in item:
+            req_keys.add('tb_sha256')
+            hex_digest(item['tb_sha256'], f'{label}.check_binding.tb_sha256')
+        fields(item, req_keys, f'{label}.check_binding')
+        text(item['check'], f'{label}.check_binding.check')
+        hex_digest(item['dut_sha256'], f'{label}.check_binding.dut_sha256')
+        for cnt_key in ('planned', 'executed', 'failed'):
+            if type(item[cnt_key]) is not int or item[cnt_key] < 0:
+                raise ValueError(f'{label}.check_binding.{cnt_key} must be a nonnegative int')
+
+
+def binding_failures(bindings):
+    """Check supplied evidence within a single measured Work or Integration scope."""
+    _validate_bindings(bindings, 'measurement')
+    reasons = []
+    if len({item['dut_sha256'] for item in bindings}) > 1:
+        reasons.append('dut_mismatch')
+    for item in bindings:
+        if item['failed']:
+            reasons.append(f"binding_failed:{item['check']}")
+        elif item['executed'] < item['planned']:
+            reasons.append(f"binding_incomplete:{item['check']}")
+    return reasons
+
+
 def validate_work_measurement(data):
     """Validate chip-agnostic Work Atomic Gate output (prism.work-measurement/v1)."""
     allowed = {'schema', 'work', 'recipe', 'corners', 'checks', 'metrics', 'budget_usage', 'artifacts'}
@@ -132,23 +164,7 @@ def validate_work_measurement(data):
         text(key, 'work.artifact')
         hex_digest(val, f'work.artifacts.{key}')
 
-    if 'check_bindings' in data:
-        bindings = data['check_bindings']
-        if not isinstance(bindings, list):
-            raise ValueError('work.check_bindings must be a list')
-        for item in bindings:
-            if not isinstance(item, dict):
-                raise ValueError('work.check_binding must be a dict')
-            req_keys = {'check', 'dut_sha256', 'planned', 'executed', 'failed'}
-            if 'tb_sha256' in item:
-                req_keys.add('tb_sha256')
-                hex_digest(item['tb_sha256'], 'work.check_binding.tb_sha256')
-            fields(item, req_keys, 'work.check_binding')
-            text(item['check'], 'work.check_binding.check')
-            hex_digest(item['dut_sha256'], 'work.check_binding.dut_sha256')
-            for cnt_key in ('planned', 'executed', 'failed'):
-                if type(item[cnt_key]) is not int or item[cnt_key] < 0:
-                    raise ValueError(f'work.check_binding.{cnt_key} must be a nonnegative int')
+    _validate_bindings(data.get('check_bindings', []), 'work')
 
     if 'assumptions' in data:
         assumptions = data['assumptions']
@@ -184,7 +200,7 @@ def evaluate_work_gate(plan, budget, measurement):
 
     gate = plan['atomic_gates'][work_id]
     alloc = budget['allocations'][work_id]
-    reasons = []
+    reasons = binding_failures(measurement.get('check_bindings', []))
 
     if measurement['recipe'] != gate['recipe']:
         reasons.append(f'recipe_mismatch:{measurement["recipe"]}')
@@ -260,23 +276,7 @@ def validate_integration_measurement(data):
         text(key, 'integration.artifact')
         hex_digest(val, f'integration.artifacts.{key}')
 
-    if 'check_bindings' in data:
-        bindings = data['check_bindings']
-        if not isinstance(bindings, list):
-            raise ValueError('integration.check_bindings must be a list')
-        for item in bindings:
-            if not isinstance(item, dict):
-                raise ValueError('integration.check_binding must be a dict')
-            req_keys = {'check', 'dut_sha256', 'planned', 'executed', 'failed'}
-            if 'tb_sha256' in item:
-                req_keys.add('tb_sha256')
-                hex_digest(item['tb_sha256'], 'integration.check_binding.tb_sha256')
-            fields(item, req_keys, 'integration.check_binding')
-            text(item['check'], 'integration.check_binding.check')
-            hex_digest(item['dut_sha256'], 'integration.check_binding.dut_sha256')
-            for cnt_key in ('planned', 'executed', 'failed'):
-                if type(item[cnt_key]) is not int or item[cnt_key] < 0:
-                    raise ValueError(f'integration.check_binding.{cnt_key} must be a nonnegative int')
+    _validate_bindings(data.get('check_bindings', []), 'integration')
 
     if 'assumptions' in data:
         assumptions = data['assumptions']
@@ -328,7 +328,7 @@ def evaluate_integration_gate(plan, measurement):
     if measurement['node'] != expected_node:
         raise ValueError(f'integration oracle returned node {measurement["node"]!r}, expected {expected_node!r}')
 
-    reasons = []
+    reasons = binding_failures(measurement.get('check_bindings', []))
     if measurement['recipe'] != ig['recipe']:
         reasons.append(f'recipe_mismatch:{measurement["recipe"]}')
     missing_corners = sorted(set(ig['corners']) - set(measurement['corners']))

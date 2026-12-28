@@ -177,6 +177,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    budget_status = None
     try:
         return int(args.handler(args))
     except (KeyError, TypeError, IndexError, AttributeError) as exc:
@@ -184,8 +185,13 @@ def main(argv: list[str] | None = None) -> int:
         error = f'command could not process data ({type(exc).__name__})'
     except (OSError, ValueError, yaml.YAMLError, RecursionError, TimeoutExpired) as exc:
         error = str(exc)
+        budget_status = getattr(exc, 'compute_budget_status', None)
+        if budget_status is None and error.startswith('compute_budget_unverified:'):
+            budget_status = {'status': 'UNVERIFIED', 'hard_stop': True, 'usage_verified': False, 'violations': [error]}
     if args.json:
         failure: dict[str, object] = {'command': args.command, 'result': 'Blocked', 'can_promote': False, 'error': error}
+        if budget_status is not None:
+            failure['compute_budget_status'] = budget_status
         if args.handler != _setup and getattr(args, 'mode', None):
             failure['domain'] = args.mode
         print(canonical(failure).decode('utf-8'))

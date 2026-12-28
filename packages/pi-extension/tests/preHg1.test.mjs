@@ -6,6 +6,21 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, chmodSync, readFileSync 
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
+function fullDiff(opts, data) {
+  const doc = { schema: 'prism.pre-hg1-diff/v1', relaxations: [], needs_review: [], other_changes: [],
+    unclassified_changes: [], tightenings: [], ...data, base_revision: opts.env.PRISM_DIFF_BASE,
+    head_revision: opts.env.PRISM_DIFF_HEAD, truncated_counts: {} };
+  doc.relaxation_detected = doc.relaxations.length > 0;
+  for (const k of ['relaxations','needs_review','other_changes','tightenings','unclassified_changes']) {
+    doc.truncated_counts[k] = 0;
+    doc[k.replace(/s$/, '') + '_count'] = doc[k].length;
+  }
+  const raw = JSON.stringify(doc);
+  writeFileSync(opts.env.PRISM_DIFF_FULL, raw);
+  return raw;
+}
+
+
 // Stub Worker host before importing workflow modules (mirrors host.mjs).
 await import('./worker-fixture.mjs');
 const { prismPreHg1Ralplan: workflow } = await import('../functions/prismPreHg1.ts');
@@ -61,6 +76,7 @@ const MOCK_CRITIC_SCHEMA = {
     verdict: { type: 'string', enum: ['APPROVE', 'REJECT'] },
     requires_repo_edit: { type: 'boolean' },
     p0_loopholes: { type: 'array' },
+    prior_issue_reviews: { type: 'array' },
     p1_findings: { type: 'array' },
     macro_guards_verified: { type: 'boolean' },
     rationale: { type: 'string' },
@@ -164,7 +180,7 @@ function makeCtx({
     },
     async shell(cmd, opts) {
       calls.push({ kind: 'shell', cmd, env: opts?.env });
-      if (cmd.includes('git rev-parse HEAD')) {
+      if (cmd.includes('git rev-parse HEAD') || cmd.includes('git rev-parse --verify')) {
         return { exitCode: 0, stdout: 'e'.repeat(40) + '\n', stderr: '' };
       }
       if (cmd.includes('git status --porcelain')) {
@@ -241,6 +257,7 @@ function makeCtx({
       }
       const payload = {
         schema: 'prism.ralplan-evidence/v1',
+        commit_sha: 'e'.repeat(40),
         status: evidenceStatus,
         snapshot_sha256: SNAP,
         min_reserve_permille: evidenceMinReserve,
@@ -285,10 +302,13 @@ function makeCtx({
           snapshot_sha256: SNAP,
           verdict,
           requires_repo_edit: repoEdit,
+          prior_issue_reviews: (criticSeq[idx - 1] === 'REJECT' ? (criticLoopholesSeq?.[idx - 1] ?? [{ id: 'P0-1' }]) : [])
+            .map(row => ({ issue_id: row.id, disposition: verdict === 'APPROVE' ? 'resolved' : 'unresolved',
+              evidence_ref: 'planner_blueprint.adr.decision', reason: 'Rechecked the revised blueprint.' })),
           p0_loopholes: customLoopholes ?? (verdict === 'REJECT' ? [{ id: 'P0-1', scope: 'W_analog', summary: 'Missing ss corner check' }] : []),
           p1_findings: [],
           macro_guards_verified: macroVerified,
-          rationale: verdict === 'REJECT' ? 'Found P0 gap' : 'Checks look solid',
+          rationale: verdict === 'REJECT' ? 'Found P0 gap' : 'P0-1 and P0-PROSE resolved: corrected constraints in blueprint',
         };
       }
       throw new Error(`Unexpected prismMode: ${options.prismMode}`);
@@ -1052,8 +1072,7 @@ test('V-17..V-22 acceptance criteria: total timebox across retries, timeout hand
         if (cmd.includes('pre-hg1-diff')) {
           return {
             exitCode: 0,
-            stdout: JSON.stringify({
-              schema: 'prism.pre-hg1-diff/v1',
+            stdout: fullDiff(opts, { schema: 'prism.pre-hg1-diff/v1',
               base_revision: 'a'.repeat(40),
               head_revision: 'e'.repeat(40),
               changed_files: ['verify/run_div.py'],
@@ -1189,8 +1208,7 @@ test('r22 J-03/J-04/J-05/J-07/V-26/V-28: initial MECHANICAL_BLOCKED repair entry
         if (cmd.includes('pre-hg1-diff')) {
           return {
             exitCode: 0,
-            stdout: JSON.stringify({
-              schema: 'prism.pre-hg1-diff/v1',
+            stdout: fullDiff(opts, { schema: 'prism.pre-hg1-diff/v1',
               base_revision: 'a'.repeat(40),
               head_revision: 'e'.repeat(40),
               changed_files: ['verify/run_work.py'],
@@ -1258,10 +1276,10 @@ test('r22 J-03/J-04/J-05/J-07/V-26/V-28: initial MECHANICAL_BLOCKED repair entry
         const { ctx: j03Ctx } = makeCtx({ interviewReady: true });
         const origJ03Shell = j03Ctx.shell;
         j03Ctx.shell = async (cmd, opts) => {
-          if (cmd.includes('git rev-parse HEAD')) {
+          if (cmd.includes('git rev-parse HEAD') || cmd.includes('git rev-parse --verify')) {
             return { exitCode: 0, stdout: `${headSha}\n`, stderr: '' };
           }
-          if (cmd.includes('git add -- governance verify')) {
+          if (cmd.includes('git add -- ')) {
             gitOps.push('add');
             return { exitCode: 0, stdout: '', stderr: '' };
           }
@@ -1270,7 +1288,7 @@ test('r22 J-03/J-04/J-05/J-07/V-26/V-28: initial MECHANICAL_BLOCKED repair entry
             headSha = headSha === '1'.repeat(40) ? '2'.repeat(40) : '5'.repeat(40);
             return { exitCode: 0, stdout: '', stderr: '' };
           }
-          if (cmd.includes('git update-ref') || cmd.includes('git reset --hard')) {
+          if (cmd.includes('git update-ref') || cmd.includes('git reset --keep')) {
             gitOps.push(cmd.includes('reset') ? `reset:${opts?.env?.PRISM_PREV_HEAD}` : `quar:${opts?.env?.PRISM_QUAR_REF}`);
             if (cmd.includes('reset')) headSha = opts?.env?.PRISM_PREV_HEAD ?? headSha;
             return { exitCode: 0, stdout: '', stderr: '' };
@@ -1279,8 +1297,7 @@ test('r22 J-03/J-04/J-05/J-07/V-26/V-28: initial MECHANICAL_BLOCKED repair entry
             // Simulate clean non-relaxing edit
             return {
               exitCode: 0,
-              stdout: JSON.stringify({
-                schema: 'prism.pre-hg1-diff/v1',
+              stdout: fullDiff(opts, { schema: 'prism.pre-hg1-diff/v1',
                 base_revision: '1'.repeat(40),
                 head_revision: headSha,
                 changed_files: ['verify/run_work.py'],
@@ -1373,7 +1390,7 @@ test('r22 J-03/J-04/J-05/J-07/V-26/V-28: initial MECHANICAL_BLOCKED repair entry
         writeFileSync(join(repoDir, 'verify/run_work.py'), 'LIMIT_MIN = 20\n');
         const origRelStepShell = j03Ctx.shell;
         j03Ctx.shell = async (cmd, opts) => {
-          if (cmd.includes('git rev-parse HEAD')) return { exitCode: 0, stdout: `${headSha}\n`, stderr: '' };
+          if (cmd.includes('git rev-parse HEAD') || cmd.includes('git rev-parse --verify')) return { exitCode: 0, stdout: `${headSha}\n`, stderr: '' };
           if (cmd.includes('git commit -m')) {
             headSha = '4'.repeat(40);
             return { exitCode: 0, stdout: '', stderr: '' };
@@ -1382,7 +1399,7 @@ test('r22 J-03/J-04/J-05/J-07/V-26/V-28: initial MECHANICAL_BLOCKED repair entry
             gitOpsRel.push(`quar:${opts?.env?.PRISM_QUAR_REF}`);
             return { exitCode: 0, stdout: '', stderr: '' };
           }
-          if (cmd.includes('git reset --hard')) {
+          if (cmd.includes('git reset --keep')) {
             gitOpsRel.push(`reset:${opts?.env?.PRISM_PREV_HEAD}`);
             headSha = opts?.env?.PRISM_PREV_HEAD ?? headSha;
             return { exitCode: 0, stdout: '', stderr: '' };
@@ -1390,8 +1407,7 @@ test('r22 J-03/J-04/J-05/J-07/V-26/V-28: initial MECHANICAL_BLOCKED repair entry
           if (cmd.includes('pre-hg1-diff')) {
             return {
               exitCode: 0,
-              stdout: JSON.stringify({
-                schema: 'prism.pre-hg1-diff/v1',
+              stdout: fullDiff(opts, { schema: 'prism.pre-hg1-diff/v1',
                 base_revision: '3'.repeat(40),
                 head_revision: '4'.repeat(40),
                 changed_files: ['verify/run_work.py'],

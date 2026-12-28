@@ -80,6 +80,8 @@ def _audit(*, verdict='ESCALATE_WITH_WAIVERS', findings=None, waivers=None):
             'physical_sanity_ok': True,
             'no_margin_cliff': verdict == 'PASS_TO_HUMAN',
         },
+        **({'integrity_finding_ids': {'no_margin_cliff': [(findings or [{'id': 'F-01'}])[0]['id']]}}
+           if verdict != 'PASS_TO_HUMAN' and findings != [] else {}),
         'findings': findings if findings is not None else [
             {'id': 'F-01', 'severity': 'P1', 'node': 'W_analog', 'category': 'Margin / PVT',
              'evidence_ref': 'ci_signoff.json#C-01',
@@ -97,6 +99,124 @@ def _audit(*, verdict='ESCALATE_WITH_WAIVERS', findings=None, waivers=None):
 
 
 class HG2DossierTests(unittest.TestCase):
+    def test_signoff_pending_precedes_waiver_and_reviewer_override(self):
+        from prism_core.hg2_dossier import bind_signoff_state
+        from prism_runtime.review_sheet import evaluate_signoff_ssot
+        from prism_runtime.hg2_chip import _decision_matrix
+        for verdict in ('PASS_TO_HUMAN', 'ESCALATE_WITH_WAIVERS', 'BLOCK'):
+            audit = _audit() if verdict == 'ESCALATE_WITH_WAIVERS' else _audit(verdict=verdict, findings=[], waivers=[])
+            if verdict == 'BLOCK':
+                audit['findings'] = [dict(_audit()['findings'][0], severity='P0', waiver_id=None)]
+                audit['integrity_checks']['no_margin_cliff'] = True
+            for complete in (True, False):
+                layer = _layer0()
+                if not complete:
+                    layer['nodes'][-1]['covered_works'] = ['W_digital']
+                original = build_manifest(layer, audit, MODELS)
+                view = evaluate_signoff_ssot(original, audit)
+                manifest = bind_signoff_state(original, view)
+                decision = evaluate_human_decision(
+                    manifest, 'APPROVE_TAPEOUT', verified_hardware_signature=True, override_reviewer_block=True,
+                    override_reason='synthetic adjudication', accepted_waiver_ids=(
+                        manifest['required_waiver_ids'] + manifest['layer1_reviewer']['p0_ids']))
+                self.assertEqual(decision['allowed'], complete)
+                if not complete:
+                    self.assertEqual(manifest['escalation_state'], 'BLOCKED_PENDING_CHECKS')
+                    self.assertIsNone(_decision_matrix(manifest)['APPROVE_TAPEOUT']['effect_if_signed'])
+                for state in ('BLOCKED_LAYER0', 'BLOCKED_PENDING_CHECKS', 'unexpected'):
+                    self.assertFalse(evaluate_human_decision(
+                        dict(original, escalation_state=state), 'APPROVE_TAPEOUT', verified_hardware_signature=True,
+                        accepted_waiver_ids=original['required_waiver_ids'])['allowed'])
+
+    def test_stage_waiver_visible_and_requires_acceptance(self):
+        from prism_runtime.review_sheet import evaluate_signoff_ssot, hg2_review_md
+        layer = _layer0()
+        layer['nodes'][-1]['drc'] = 'WAIVED (missing layer, owner decision)'
+        wid = 'WAIVER-STAGE-I_sensor-drc'
+        layer['stage_waiver_ids'] = [wid]
+        audit = _audit(verdict='PASS_TO_HUMAN', findings=[], waivers=[])
+        manifest = build_manifest(layer, audit, MODELS)
+        view = evaluate_signoff_ssot(manifest, audit)
+        self.assertEqual(view['overall_status'], 'READY_WITH_WAIVERS')
+        self.assertIn(wid, hg2_review_md(manifest, audit))
+        self.assertFalse(evaluate_human_decision(manifest, 'APPROVE_TAPEOUT', verified_hardware_signature=True)['allowed'])
+        self.assertTrue(evaluate_human_decision(manifest, 'APPROVE_TAPEOUT', verified_hardware_signature=True,
+                                                accepted_waiver_ids=[wid])['allowed'])
+        layer.pop('stage_waiver_ids')
+        with self.assertRaises(ValueError):
+            build_manifest(layer, audit, MODELS)
+
+    def test_cpu_remaining_is_independent_of_unmeasured_charges(self):
+        from prism_runtime.review_sheet import evaluate_signoff_ssot, hg2_review_md
+        layer0 = _layer0(all_ok=False)
+        ledger = layer0['budget_accounting']
+        ledger.update(max_cpu_minutes=10, spent_cpu_minutes=9, usage_verified=False, spent_usd_cents=0)
+        audit = _audit(verdict='BLOCK', findings=[], waivers=[])
+        manifest = build_manifest(layer0, audit, MODELS)
+        budget = evaluate_signoff_ssot(manifest, audit)['budget']
+        self.assertIn('利用額未確認', hg2_review_md(manifest, audit))
+        self.assertEqual(budget['remaining_pct'], 10)
+        self.assertIsNone(budget['remaining_usd_cents'])
+        ledger['usage_verified'] = True
+        measured = evaluate_signoff_ssot(build_manifest(layer0, audit, MODELS), audit)['budget']
+        self.assertEqual(measured['remaining_usd_cents'], ledger['hard_cap_usd_cents'])
+
+    def test_integrity_warning_visible_even_with_malformed_links_at_layer0_stop(self):
+        from prism_runtime.review_sheet import hg2_review_md
+        for links in (7, {'no_margin_cliff': 7}, {'no_margin_cliff': [None]}):
+            audit = _audit(verdict='BLOCK', findings=[], waivers=[])
+            audit['integrity_finding_ids'] = links
+            manifest = build_manifest(_layer0(all_ok=False, hard_blockers=['must_C01_failed']), audit, MODELS)
+            self.assertEqual(manifest['escalation_state'], 'BLOCKED_LAYER0')
+            header = hg2_review_md(manifest, audit).split('## 0.')[0]
+            self.assertIn('TAPEOUT BLOCKED', header)
+            self.assertIn('no_margin_cliff', header)
+            self.assertIn('integrity_finding_ids', header)
+
+        audit = _audit(verdict='PASS_TO_HUMAN', waivers=[])
+        audit['findings'][0].update(severity='P2', waiver_id=None)
+        audit['integrity_checks']['hg1_oracle_intact'] = False
+        audit['integrity_finding_ids'] = {'hg1_oracle_intact': ['F-01']}
+        manifest = build_manifest(_layer0(), audit, MODELS)
+        header = hg2_review_md(manifest, audit).split('## 0.')[0]
+        for token in ('hg1_oracle_intact', 'F-01', 'ci_signoff.json#C-01', 'hg1_freeze_intact'):
+            self.assertIn(token, header)
+
+    def test_negative_integrity_needs_evidence_for_each_flag(self):
+        for key in _audit()['integrity_checks']:
+            clean = _audit(verdict='PASS_TO_HUMAN', findings=[], waivers=[])
+            clean['integrity_checks'][key] = False
+            with self.assertRaisesRegex(ValueError, 'negative integrity'):
+                build_manifest(_layer0(all_ok=True), clean, MODELS)
+            supported = _audit()
+            supported['integrity_checks'][key] = False
+            supported['integrity_finding_ids'] = {key: ['not-present']}
+            with self.assertRaisesRegex(ValueError, 'negative integrity'):
+                build_manifest(_layer0(all_ok=True), supported, MODELS)
+            supported['integrity_finding_ids'] = {k: ['F-01'] for k, value in supported['integrity_checks'].items() if not value}
+            self.assertEqual(build_manifest(_layer0(all_ok=True), supported, MODELS)['escalation_state'], 'READY_WITH_WAIVERS')
+
+    def test_schema_and_dossier_keep_layer0_stop(self):
+        from prism_core.schemas import validate_structured_output
+        audit = _audit(verdict='BLOCK', findings=[], waivers=[])
+        layer0 = _layer0(all_ok=False, hard_blockers=['must_C01_failed'])
+        self.assertFalse(validate_structured_output('hg2_reviewer_audit', audit)['valid'])
+        self.assertTrue(validate_structured_output('hg2_reviewer_audit', audit, layer0=layer0)['valid'])
+        self.assertEqual(build_manifest(layer0, audit, MODELS)['escalation_state'], 'BLOCKED_LAYER0')
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            src, l0 = Path(directory) / 'audit.json', Path(directory) / 'layer0.json'
+            src.write_bytes(canonical(audit))
+            l0.write_bytes(canonical(layer0))
+            cmd = ['schema', '--validate', 'hg2_reviewer_audit', '--input', str(src), '--json']
+            self.assertEqual(main(cmd), 1)
+            self.assertEqual(main([*cmd, '--layer0', str(l0)]), 0)
+            self.assertFalse(validate_structured_output('hg2_reviewer_audit', {**audit, 'candidate_id': 'other'}, layer0=layer0)['valid'])
+        supported = _audit()
+        supported['integrity_checks']['physical_sanity_ok'] = False
+        self.assertFalse(validate_structured_output('hg2_reviewer_audit', supported)['valid'])
+        supported['integrity_finding_ids']['physical_sanity_ok'] = ['F-01']
+        self.assertTrue(validate_structured_output('hg2_reviewer_audit', supported)['valid'])
+
     def test_waiver_escalation_requires_full_acceptance_and_hardware_signature(self):
         manifest = build_manifest(_layer0(), _audit(), MODELS)
         self.assertEqual(manifest['schema'], MANIFEST_SCHEMA)

@@ -10,6 +10,7 @@ _FRONTIER = {  # resolution -> (trajectory role, outcome)
     'early_cutoff': ('EarlyCutoff', '0ms CUTOFF'),
     'executed_pass': ('Frontier', 'PASS'),
     'executed_fail': ('Frontier', 'FAIL'),
+    'budget_stopped': ('Budget', 'BUDGET_STOPPED'),
     'quarantined': ('Quarantine', 'QUARANTINED'),
 }
 
@@ -94,6 +95,8 @@ def project_frontier_trace(raw_trace, work_nodes):
         role, outcome = _FRONTIER[res]
         if res == 'early_cutoff':
             summary = f'{wid}: Merkle Early Cutoff (0ms Valid reuse)'
+        elif res == 'budget_stopped':
+            summary = f'{wid}: compute budget stopped'
         elif res == 'quarantined':
             summary = f'{wid}: Quarantined due to upstream fail ({", ".join(q_by) or "upstream"})'
         else:
@@ -597,3 +600,19 @@ def add_progress_sections(view, report, work_nodes):
         if 'trajectory' not in view and trajectory:
             view['trajectory'] = trajectory
     _apply(view, report, _REVIEW_SECTIONS)
+    reasons = report.get('blocked_reasons')
+    if isinstance(reasons, list) and reasons:
+        total = report.get('blocked_reason_count')
+        count = max(len(reasons), total) if type(total) is int else len(reasons)
+        if count > 16 and view.get('blocked_reasons'):
+            view['blocked_reason_count'] = count
+
+
+def compute_stop_label(status, stopped_works):
+    """Translate Core's declared stop state for live and saved reports."""
+    if isinstance(status, dict):
+        if status.get('status') == 'UNVERIFIED' or status.get('usage_verified') is False:
+            return 'BUDGET_UNVERIFIED'
+        if status.get('hard_stop') is True or status.get('status') == 'STOP':
+            return 'BUDGET_STOPPED'
+    return 'BUDGET_STOPPED' if stopped_works else None

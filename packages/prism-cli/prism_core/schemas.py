@@ -3,7 +3,7 @@
 Localizes Oh-My-Pi's `structured-subagent` / `submit_result` / `--output-schema` architecture
 for PRISM's zero-trust Mixed-Signal IC workflows (zero external dependencies, zero floats):
 1. Exports strict LLM-tool-compatible JSON Schemas (`additionalProperties: False`, exact integers)
-   for all 9 PRISM agent deliverables across Pre-HG1, Post-HG1 Micro/Meso Loops, HG2, and Macro EDV.
+   for all 12 PRISM agent deliverables across Pre-HG1, Post-HG1 Micro/Meso Loops, HG2, and Macro EDV.
 2. Dynamically binds `enum` constraints to a chip's compiled `plan.json` (e.g. restricting Builder
    `work_design_patch` file paths strictly to `write_scope` and Pre-Mortem `mitigation_ref.work`
    to declared `Work` IDs).
@@ -17,7 +17,7 @@ from typing import Any
 
 from .analysis import AUDIT, EDV, HASH, ID, TEXT, validate_audit
 from .canonical import canonical, digest
-from .hg2_dossier import RECOMMENDATIONS, SEVERITIES, VERDICTS as HG2_VERDICTS, WAIVER_ASSESSMENTS
+from .hg2_dossier import RECOMMENDATIONS, SEVERITIES, VERDICTS as HG2_VERDICTS, WAIVER_ASSESSMENTS, unsupported_integrity_objection
 from .pre_hg1 import (
     DIMENSION_WEIGHTS,
     INTENT_SCHEMA,
@@ -456,6 +456,12 @@ def export_json_schema(
                 'verdict': {'type': 'string', 'enum': ['APPROVE', 'REJECT']},
                 'requires_repo_edit': {'type': 'boolean'},
                 'p0_loopholes': _arr(finding, 0, 24),
+                'prior_issue_reviews': _arr(_obj({
+                    'issue_id': _str(1, 48),
+                    'disposition': {'type': 'string', 'enum': ['resolved', 'unresolved', 'needs_human']},
+                    'evidence_ref': _str(1, 256),
+                    'reason': _str(1, 300),
+                }), 0, 24),
                 'p1_findings': _arr(finding, 0, 24),
                 'hg2_closure_items': _arr(hg2_item, 0, 32),
                 'macro_guards_verified': {'type': 'boolean'},
@@ -650,11 +656,17 @@ def export_json_schema(
                     'physical_sanity_ok': {'type': 'boolean'},
                     'no_margin_cliff': {'type': 'boolean'},
                 }),
+                'integrity_finding_ids': _obj({
+                    key: _arr(_str(1, 32), 1, 32, unique=True) for key in
+                    ('hg1_oracle_intact', 'test_conditions_valid', 'physical_sanity_ok', 'no_margin_cliff')
+                }, required=[]),
                 'findings': _arr(finding_item, 0, 32),
                 'waivers': _arr(waiver_item, 0, 16),
                 'recommendation': {'type': 'string', 'enum': list(RECOMMENDATIONS)},
                 'rationale': _str(1, 300),
             },
+            required=['schema', 'candidate_id', 'reviewer_model', 'verdict', 'integrity_checks', 'findings',
+                      'waivers', 'recommendation', 'rationale'],
             title='PRISM Layer-1 HG2 Reviewer Audit',
         )
 
@@ -774,6 +786,8 @@ def validate_structured_output(
     models: dict[str, str] | None = None,
     work_id: str | None = None,
     eligible_donors: list[str] | None = None,
+    review_context: dict[str, Any] | None = None,
+    layer0: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run two-stage (JSON Schema + prism_core semantic invariant) check on a `submit_result` payload."""
     schema = export_json_schema(
@@ -855,6 +869,34 @@ def validate_structured_output(
                 })
 
         elif schema_name == 'critic_review':
+            if review_context is not None:
+                from .pre_hg1_ralplan import validate_prior_issue_reviews
+                try:
+                    if not isinstance(review_context, dict) or not isinstance(review_context.get('current'), dict):
+                        raise ValueError('invalid current iteration')
+                    prior = review_context.get('prior_issue_ids')
+                    if not isinstance(prior, list) or not all(isinstance(i, str) for i in prior):
+                        raise ValueError('invalid prior issue IDs')
+                    validate_prior_issue_reviews(payload, prior, review_context['current'])
+                except ValueError as exc:
+                    errors.append({'path': '$.prior_issue_reviews', 'code': 'prior_reference_error', 'message': str(exc)})
+            replies = payload.get('prior_issue_reviews', [])
+            p0s = [item['id'] for item in payload['p0_loopholes']]
+            reviewed = [item['issue_id'] for item in replies]
+            from .pre_hg1_ralplan import review_token
+            try:
+                for ident in [*p0s, *reviewed, *(item['id'] for item in payload['p1_findings'])]:
+                    review_token(ident)
+                for reply in replies:
+                    review_token(reply['evidence_ref'], 256)
+            except ValueError as exc:
+                errors.append({'path': '$', 'code': 'review_identity', 'message': str(exc)})
+            if len(set(reviewed)) != len(reviewed) or len(set(p0s)) != len(p0s) or any(
+                (row['disposition'] == 'resolved' and row['issue_id'] in p0s) or
+                (row['disposition'] != 'resolved' and payload['verdict'] == 'APPROVE') for row in replies
+            ):
+                errors.append({'path': '$.prior_issue_reviews', 'code': 'prior_issue_conflict',
+                               'message': 'duplicate or contradictory prior P0 disposition'})
             if payload.get('verdict') == 'APPROVE' and payload.get('p0_loopholes'):
                 errors.append({
                     'path': '$.verdict',
@@ -1006,6 +1048,17 @@ def validate_structured_output(
                     })
 
         elif schema_name == 'hg2_reviewer_audit':
+            if layer0 is not None:
+                from .hg2_dossier import validate_layer0
+                validate_layer0(layer0)
+                if payload.get('candidate_id') != layer0['candidate_id']:
+                    errors.append({'path': '$.candidate_id', 'code': 'candidate_mismatch', 'message': 'different Layer-0 candidate'})
+            blocked = layer0 is not None and layer0.get('all_can_tapeout') is False
+            if blocked and payload['verdict'] != 'BLOCK':
+                errors.append({'path': '$.verdict', 'code': 'layer0_block', 'message': 'Layer-0 failure requires BLOCK'})
+            if not blocked and unsupported_integrity_objection(payload):
+                errors.append({'path': '$.findings', 'code': 'unsupported_integrity_objection',
+                               'message': 'negative integrity checks require explicit integrity_finding_ids with evidence_ref'})
             findings = payload.get('findings') or []
             waivers = payload.get('waivers') or []
             waiver_ids = {str(w.get('id') or '') for w in waivers}

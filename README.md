@@ -167,6 +167,8 @@ See [Agent Onboarding](docs/agent-onboarding.md) for the full 4-step handoff fro
 
 ## Current Scope
 
+Generic chip HG1 freeze and formal Work release cover Epoch 1. Later Epochs support investigation, planning and reference dossiers only. Mock and Undine reference transitions are unchanged.
+
 PRISM distinguishes **verified framework capabilities** from **production tapeout authority**:
 
 - **Formal Verification (Lean 4 v4.14.0)**: 4 proof packages (`hg1`, `hg2`, `budget`, `dag`) built and cross-checked against `prism_core` on every CI run.

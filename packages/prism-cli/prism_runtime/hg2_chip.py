@@ -21,6 +21,7 @@ from prism_core.compute_budget import (
 from prism_core.dag import compile_dag
 from prism_core.hg2_dossier import (
     HUMAN_TO_LEAN_CHOICE,
+    bind_signoff_state,
     build_chip_layer0_signoff,
     build_manifest,
     chip_hg2_challenge_sha256,
@@ -41,7 +42,7 @@ from .oracle_amendment_runner import load_verified_amendments
 from .oracle_runner import ARTIFACT_MANIFEST_SCHEMA, oracle_tree_digest
 from .oracle_sandbox import _load_budget_accounting, _merge_budget_statuses, _resolve_budget_paths
 from .review_sheet import evaluate_signoff_ssot
-from .trial_ledger import load_trial_ledger
+from .work_ledger import exclusive_work_ledgers
 
 CHIP_HG2_SUBJECT_SCHEMA = 'prism.chip-hg2-subject/v1'
 CHIP_HG2_BALLOT_SCHEMA = 'prism.chip-hg2-decision/v1'
@@ -286,21 +287,21 @@ def build_layer0_from_dag(
             raise ValueError(f'compute budget ledger not found: {budget_ledger}')
     if trial_ledger is not None:
         require_external(root_path, trial_ledger)
-        if trial_ledger.exists():
-            recs = [r for r in load_trial_ledger(trial_ledger, chip_root=root_path) if r['epoch'] == plan['epoch']]
-            eff_attempts = len(recs)
-    # RB-05 / RB2-05: Inherit monotonic cumulative CPU/USD/tokens/attempts from budget_ledger or trial_ledger sidecar.
     if budget_ledger is not None or trial_ledger is not None:
-        read_paths, _, _ = _resolve_budget_paths(
-            root_path, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
-        )
-        if any(p.exists() for p in read_paths):
+        with exclusive_work_ledgers(root_path, budget_ledger, trial_ledger, read_only=True):
+            read_paths, _, _ = _resolve_budget_paths(
+                root_path, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
+            )
+            if not any(p.exists() for p in read_paths):
+                raise ValueError('compute_budget_unverified:missing HG2 budget accounting')
             b_state, _ = _load_budget_accounting(
                 root_path, read_paths, epoch=int(plan['epoch']), trial_ledger=trial_ledger,
             )
             acc_cpu_min = (int(b_state['spent_cpu_ms']) + 59_999) // 60_000 if int(b_state['spent_cpu_ms']) > 0 else 0
             eff_cpu = max(eff_cpu, acc_cpu_min) if eff_cpu is not None else acc_cpu_min
-            eff_usd = max(eff_usd, int(b_state['spent_usd_cents'])) if eff_usd is not None else int(b_state['spent_usd_cents'])
+            # A legacy zero lower bound cannot establish measured metered spend.
+            if eff_usd is not None or b_state['spent_usd_cents'] or plan['compute_budget'].get('billing_mode') in ('subscription', 'included'):
+                eff_usd = max(eff_usd or 0, int(b_state['spent_usd_cents']))
             if int(b_state['spent_tokens']) > 0:
                 eff_tok = max(eff_tok, int(b_state['spent_tokens'])) if eff_tok is not None else int(b_state['spent_tokens'])
             eff_attempts = max(eff_attempts or 0, int(b_state['attempts_used']))
@@ -648,11 +649,7 @@ def _rebuild_and_bind(
 
     rebuilt = build_manifest(layer0, audit, models)
     ssot = evaluate_signoff_ssot(rebuilt, audit)
-    if not ssot['tapeout_allowed'] and rebuilt['escalation_state'] in ('READY_FOR_HUMAN', 'READY_WITH_WAIVERS'):
-        rebuilt = {
-            **rebuilt,
-            'escalation_state': 'BLOCKED_LAYER0' if ssot['hard_blockers'] else 'BLOCKED_PENDING_CHECKS',
-        }
+    rebuilt = bind_signoff_state(rebuilt, ssot)
     if canonical(rebuilt) != canonical(hg2_manifest):
         raise ValueError('hg2_manifest.json does not match deterministic rebuild from layer0 + audit + models')
 

@@ -17,7 +17,7 @@ from prism_core.attestation import (
 )
 from prism_core.canonical import canonical, commit_sha, digest, fields, hex_digest
 from prism_core.dag import compile_dag
-from prism_core.plan import PLAN_PATH, validate_plan
+from prism_core.plan import PLAN_PATH, require_chip_release_epoch, validate_plan
 
 from prism_runtime import intake, personal, release, webauthn
 from prism_runtime.documents import load_json, parse_dag, parse_json, parse_quantities, read_file, safe_path
@@ -136,6 +136,7 @@ def verify_oracle_freeze_locked(folder, owner, merged, work_id=None):
     vote = last['response']['signed']
     if vote['subject']['ci'].get('gate') == 'prism.v1-hg1/v1':
         hg1_part = vote['subject'].get('hg1') or {}
+        require_chip_release_epoch(hg1_part.get('epoch', 1))
         hex_digest(hg1_part.get('ralplan_sha256'), 'v1 HG1 ralplan_sha256')
         hex_digest(hg1_part.get('hg1_manifest_sha256'), 'v1 HG1 hg1_manifest_sha256')
     anchor = _anchor(owner['repo_id'], last, merged)
@@ -623,6 +624,7 @@ def export_freeze_attestation_locked(
     budget = parse_quantities(files['governance/budget.yaml'])
     plan = parse_json(files[PLAN_PATH])
     plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
+    require_chip_release_epoch(plan['epoch'])
     contract_sha = digest(parse_json(files['governance/contract.json']))
     if contract_sha != anchor['contract_sha256']:
         raise ValueError('frozen commit contract_sha256 disagrees with active HG1 Freeze')
@@ -766,6 +768,7 @@ def prepare_strict_freeze_attestation(
         budget = parse_quantities(files['governance/budget.yaml'])
         plan = parse_json(files[PLAN_PATH])
         plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
+        require_chip_release_epoch(plan['epoch'])
         contract_sha = digest(parse_json(files['governance/contract.json']))
         oracle_sha = oracle_tree_digest(files)
         work_scopes = {
@@ -998,6 +1001,7 @@ def verify_freeze_attestation(
     budget = parse_quantities(files['governance/budget.yaml'])
     plan = parse_json(files[PLAN_PATH])
     plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
+    require_chip_release_epoch(plan['epoch'])
     contract_sha = digest(parse_json(files['governance/contract.json']))
     oracle_sha = oracle_tree_digest(files)
 
@@ -1057,6 +1061,7 @@ def activate_v1_freeze(root, repo_id, merged, *, freeze_attestation_out=None, tt
         if vote['subject']['ci']['merge_sha'] != target:
             raise ValueError('signed HG1 commit differs from target commit')
         hg1_part = vote['subject'].get('hg1') or {}
+        require_chip_release_epoch(hg1_part.get('epoch', 1))
         hex_digest(hg1_part.get('ralplan_sha256'), 'v1 HG1 ralplan_sha256')
         hex_digest(hg1_part.get('hg1_manifest_sha256'), 'v1 HG1 hg1_manifest_sha256')
         anchor = _anchor(repo_id, last, target)

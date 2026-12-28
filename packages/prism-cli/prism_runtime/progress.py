@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Any
 
+from .dashboard_progress import compute_stop_label
 from .dashboard_view import INVALID, project
 from .documents import load_json
 from .git_snapshot import require_external
@@ -529,6 +530,8 @@ class ProgressEmitter:
         if self._pre_hg1 is not None:
             doc['pre_hg1_summary'] = dict(self._pre_hg1)
         if self._blocked_reasons:
+            if len(self._blocked_reasons) > 16:
+                doc['blocked_reason_count'] = len(self._blocked_reasons)
             doc['blocked_reasons'] = list(self._blocked_reasons[:16])
         write_progress_atomic(self.out_path, doc, chip_root=self.chip_root)
 
@@ -634,7 +637,8 @@ class ProgressEmitter:
             )
             self._flush_locked()
 
-    def finish_dag(self, *, final_dag: dict[str, Any], meso_count: int = 0) -> None:
+    def finish_dag(self, *, final_dag: dict[str, Any], meso_count: int = 0,
+                   compute_status: dict[str, Any] | None = None, stopped_works: list[str] | None = None) -> None:
         with self._lock:
             nodes = final_dag.get('nodes') or {}
             b_node = nodes.get('A_budget_check') or {}
@@ -652,11 +656,17 @@ class ProgressEmitter:
             self._basis, self._charts = _safe_budget_charts(self.budget_doc, b_node)
             failed_cnt = sum(1 for v in self._work_state.values() if v == 'Fail')
             budget_failed = b_raw == 'Fail'
+            stopped = compute_stop_label(compute_status, stopped_works)
+            if stopped:
+                self._states['budget'] = stopped
+                for wid in stopped_works or []:
+                    if wid in self._work_state:
+                        self._work_state[wid] = stopped
             self._record_step(
                 role='Budget',
                 action='A_budget_check & DAG settled',
-                outcome='FAIL' if (failed_cnt or budget_failed) else ('PASS' if self.freeze_verified else 'DRYRUN OK'),
-                summary=f'{done_ok}/{len(self.work_nodes)} passed, failed={failed_cnt}, budget={b_raw}, meso_proposals={meso_count}',
+                outcome=stopped or ('FAIL' if (failed_cnt or budget_failed) else ('PASS' if self.freeze_verified else 'DRYRUN OK')),
+                summary=f'{done_ok}/{len(self.work_nodes)} passed, failed={failed_cnt}, budget={stopped or b_raw}, meso_proposals={meso_count}',
                 duration_s=1,
                 node='budget',
                 model='prism.chip-dag/v1',
@@ -702,7 +712,7 @@ class ProgressEmitter:
             if pre_hg1_summary is not None:
                 self._pre_hg1 = dict(pre_hg1_summary)
             if blocked_reasons is not None:
-                self._blocked_reasons = list(blocked_reasons[:16])
+                self._blocked_reasons = list(blocked_reasons)
             self._record_step(
                 role='Pre-HG1',
                 action=stage_action,

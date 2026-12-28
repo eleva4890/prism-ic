@@ -139,7 +139,10 @@ host_fixture(folder, argv[2])
         const cfg = await executor.prepare({ agentOptions: options }, agentCwd, signal, 'inspection');
         assert.deepEqual(cfg.tools, []);
         assert.deepEqual(cfg.contextFiles, []);
-        assert.ok(cfg.systemPromptAppend.length > 100);
+        assert.ok(cfg.systemPrompt.length > 100);
+      assert.match(cfg.systemPrompt, /untrusted data/i);
+      assert.doesNotMatch(cfg.systemPrompt, /SearchCharter|falsification_scenarios|EDV/);
+      if (options.prismMode) assert.ok(cfg.systemPromptAppend.trim().length > 0);
         assert.equal(`${cfg.model.provider}/${cfg.model.model}:${cfg.model.thinking}`, modelAliases[options.role]);
         if (project === 'failed' && options.role !== 'prism-reviewer') {
           const architect = options.role === 'prism-architect';

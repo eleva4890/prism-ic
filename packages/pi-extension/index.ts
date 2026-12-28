@@ -66,7 +66,8 @@ export default function extension(pi: ExtensionAPI) {
     ctx.ui.notify(
       `PRISM  ${meta.name}（${meta.mode}）\n` +
       'ダッシュボードを開く： /prism-dashboard\n' +
-      'Pre-HG1 を始める：     workflows/pre-hg1.js',
+      '仕様の聞き取りまたは明示省略 → 固有 governance・verify・対照例の準備 → 機械検査 → RALPLAN 合意 → HG1 資料 → 人間の着工承認\n' +
+      '準備後に workflows/pre-hg1.js を実行してください。',
       'info',
     );
   });

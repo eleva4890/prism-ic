@@ -9,7 +9,7 @@ from prism_core.review import DISTILL, HG1, HG2
 
 from .dashboard_progress import (
     INVALID,
-    add_progress_sections,
+    add_progress_sections, compute_stop_label,
     number as _number,
     project_frontier_trace,
     require as _require,
@@ -262,6 +262,13 @@ def _chip_dag_report(view, report):
     view['states']['budget'] = str(b_node.get('verdict') or b_node.get('status') or 'Pending')[:40]
     if integ_ids:
         view['states']['physical'] = str((nodes.get(integ_ids[0]) or {}).get('status') or 'Unverified')[:40]
+    stopped_works = report.get('budget_stopped_works')
+    stopped = compute_stop_label(report.get('compute_budget_status'), stopped_works)
+    if stopped:
+        view['states']['budget'] = stopped
+        for wid in work_nodes:
+            if isinstance(stopped_works, list) and wid in stopped_works:
+                view['work'][wid] = stopped
     raw_fc = b_node.get('forecast')
     raw_al = b_node.get('allocated')
     forecast: dict = raw_fc if isinstance(raw_fc, dict) else {}

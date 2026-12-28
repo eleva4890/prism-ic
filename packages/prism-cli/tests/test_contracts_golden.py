@@ -1,10 +1,10 @@
-"""W1-L2 frozen contract goldens: 49 CLI surface, 11 schemas, deterministic digests, AST SCC / caller baseline.
+"""W1-L2 frozen contract goldens: CLI surface, 12 schemas, deterministic digests, AST SCC / caller baseline.
 
 Every golden under `tests/fixtures/golden/` is rebuilt from the running tree by the helpers in this
 module and compared with zero diff:
 
 * `cli_surface.json`    - all 49 `prism` subcommands with arguments, options, choices and defaults.
-* `schemas_golden.json` - all 11 `prism_core.schemas` JSON Schemas plus their `digest()` SHA-256.
+* `schemas_golden.json` - all 12 `prism_core.schemas` JSON Schemas plus their `digest()` SHA-256.
 * `digests_golden.json` - deterministic SHA-256 of the representative Freeze / Oracle / Receipt /
   Layer-0 / HG2 Manifest / Challenge / TT Precheck / TT Evidence / GDS / Evidence Graph outputs plus
   the `can_tapeout == False` manufacturing-authority separation.
@@ -54,6 +54,11 @@ def _render_json(value, depth):
     if isinstance(value, dict):
         if not value:
             return '{}'
+        if depth >= 10 and 'type' in value and all(isinstance(v, (str, int)) for v in value.values()):
+            # Keep deeply nested scalar schema declarations on one readable line.
+            inline = json.dumps(value, sort_keys=True, ensure_ascii=False)
+            if len(inline) + depth <= _INLINE_LIST_LIMIT:
+                return inline
         items = [
             f'{inner}{json.dumps(key, ensure_ascii=False)}: {_render_json(value[key], depth + 1)}'
             for key in sorted(value, key=str)

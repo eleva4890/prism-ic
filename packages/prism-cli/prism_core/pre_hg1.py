@@ -153,6 +153,8 @@ def evaluate_pre_hg1_gate(
         expected_interview_policy_sha256=iv['interview_policy_sha256'],
     )
 
+    if intent_spec['epoch'] != rp['epoch']:
+        raise ValueError('intent and ralplan epochs differ')
     last_iter = ralplan['iterations'][-1]
     fe_report = last_iter['feasibility_evidence']['report']
     spec_cov = evaluate_spec_coverage(

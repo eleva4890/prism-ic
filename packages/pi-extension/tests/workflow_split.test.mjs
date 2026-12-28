@@ -197,7 +197,7 @@ function host(builder, journal = []) {
       };
     },
   };
-  return { log, ctx, run: args => prismRefineBlock.run({ node: 'W_digital', base: head, dry_run_unfrozen: true, ...args }, ctx) };
+  return { log, ctx, run: args => prismRefineBlock.run({ node: 'W_digital', base: head, dry_run_unfrozen: true, trial_ledger: join(tmp, 'trials.jsonl'), ...args }, ctx) };
 }
 
 function progress() {
@@ -256,7 +256,7 @@ test('each mode rejects the input of the other, and a chip failure never falls b
   assert.equal(chipOnly.log.journal.length, 0, 'every rejection happens before the first command');
 });
 
-test('F3 #5: without trial_ledger one search still counts 1, 2, 3, 4 and stops before the fifth trial', real, async () => {
+test('F3 #5: an external ledger counts 1, 2, 3, 4 and stops before the fifth trial', real, async () => {
   const { log, run } = host(stillBroken);
   const { report } = await run({ max_attempts: 4 });
   assert.deepEqual(log.oracle.map(call => call.index), [1, 2, 3, 4, undefined]);
@@ -266,18 +266,16 @@ test('F3 #5: without trial_ledger one search still counts 1, 2, 3, 4 and stops b
   assert.deepEqual([report.can_promote, report.can_checkpoint], [false, false]);
   assert.equal(progress().status, 'BUDGET_STOPPED');
 
-  // One external ledger per search, removed afterwards; the chip repository stays untouched.
+  // The same ledger must survive across independent launches.
   const ledgers = new Set(log.oracle.map(call => call.ledger));
   assert.equal(ledgers.size, 1);
-  assert.ok([...ledgers][0].startsWith(join(tmp, 'prism-refine-trials.')));
-  assert.deepEqual(readdirSync(tmp), []);
+  assert.equal([...ledgers][0], join(tmp, 'trials.jsonl'));
+  assert.ok(readdirSync(tmp).includes('trials.jsonl'));
   assert.deepEqual([git('status', '--porcelain'), git('rev-parse', 'HEAD')], ['', head]);
 
-  // A second search is a new session and starts its own count.
   const second = host(stillBroken);
-  await second.run({ max_attempts: 1 });
-  assert.deepEqual(second.log.oracle.map(call => call.index), [1, 2]);
-  assert.notEqual(second.log.oracle[0].ledger, log.oracle[0].ledger);
+  assert.equal((await second.run({ max_attempts: 1 })).report.status, 'budget_stopped');
+  assert.equal(second.log.oracle[0].index, undefined);
 });
 
 test('an explicit trial_ledger is used as given and kept', real, async () => {
@@ -300,7 +298,7 @@ test('three cumulative trials keep commit_range and winning_tree_sha', real, asy
   assert.equal(report.audit.reviewer_model, REVIEWER);
   git('cherry-pick', `${head}..${report.candidate_commit}`);
   assert.equal(git('rev-parse', 'HEAD^{tree}'), report.winning_tree_sha);
-  assert.deepEqual(readdirSync(tmp), []);
+  assert.ok(readdirSync(tmp).includes('trials.jsonl'));
 });
 
 test('REG-02: a crash records FAILED, and the retried run continues the same count', real, async () => {
@@ -312,7 +310,7 @@ test('REG-02: a crash records FAILED, and the retried run continues the same cou
   const failed = progress();
   assert.deepEqual([failed.status, failed.commit_sha, failed.attempt], ['FAILED', head, 3]);
   assert.deepEqual(crashing.log.oracle.map(call => call.index), [1, 2, 3]);
-  assert.equal(readdirSync(tmp).length, 1, 'the ledger must survive for a resume or retry');
+  assert.ok(readdirSync(tmp).includes('trials.jsonl'), 'the ledger must survive for a resume or retry');
 
   const retried = host(stillBroken, crashing.log.journal);
   const { report } = await retried.run({ max_attempts: 4 });
@@ -320,10 +318,10 @@ test('REG-02: a crash records FAILED, and the retried run continues the same cou
     [true, 1], [true, 2], [true, 3], [false, 4], [false, undefined],
   ]);
   assert.equal(report.status, 'budget_stopped');
-  assert.deepEqual(readdirSync(tmp), []);
+  assert.ok(readdirSync(tmp).includes('trials.jsonl'));
 });
 
-test('a retried run whose temporary ledger is gone stops instead of counting from 1 again', real, async () => {
+test('a retried run whose external ledger is gone stops instead of counting from 1 again', real, async () => {
   const crashing = host(() => {
     throw new Error('simulated builder crash');
   });
@@ -333,11 +331,9 @@ test('a retried run whose temporary ledger is gone stops instead of counting fro
   assert.equal(progress().status, 'FAILED');
 });
 
-test('a temporary directory inside the chip repository is refused before any oracle runs', real, async () => {
-  process.env.TMPDIR = chip;
+test('missing and in-chip ledgers are refused before any oracle runs', real, async () => {
   const { log, run } = host(stillBroken);
-  await assert.rejects(run({}), /temporary trial_ledger \(TMPDIR\) must be outside the chip repository/);
+  await assert.rejects(run({ trial_ledger: undefined }), /requires an external trial_ledger/);
+  await assert.rejects(run({ trial_ledger: join(chip, 'trials.jsonl') }), /outside the chip repository/);
   assert.equal(log.oracle.length, 0);
-  assert.ok(!readdirSync(chip).some(name => name.startsWith('prism-refine-trials')), 'no directory may stay in the chip');
-  assert.equal(progress().status, 'FAILED');
 });

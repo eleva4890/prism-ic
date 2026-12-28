@@ -13,6 +13,23 @@ VALID_CHECK_TIERS = ('T0', 'T1', 'T2')
 VALID_CALIBRATION_EVIDENCE = ('full_good', 't1_worst_corner', 'small_reference', 'predicate_unit', 'negative_only')
 
 
+def chip_epoch_hold(epoch: int) -> dict[str, str] | None:
+    """Formal generic-chip release requires authenticated provenance beyond Epoch 1."""
+    if type(epoch) is int and epoch == 1:
+        return None
+    return {
+        'code': 'PND-MACRO-EPOCH', 'scope': 'PeerReview', 'category': 'Generic chip Epoch scope',
+        'summary': '汎用 chip の正式な HG1 凍結・Work 解放は Epoch 1 に限ります。',
+        'resolution': 'Epoch 2 以降の計画と証拠は参考審査専用です。世代間の出所確認に対応するまで凍結は保留です。',
+    }
+
+
+def require_chip_release_epoch(epoch: int) -> None:
+    hold = chip_epoch_hold(epoch)
+    if hold:
+        raise ValueError(hold['code'] + ': ' + hold['summary'])
+
+
 def _validate_check_stages(raw, required_checks, label):
     if not isinstance(raw, dict):
         raise ValueError(f'{label} must be an object mapping check IDs to stages')

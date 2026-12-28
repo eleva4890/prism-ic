@@ -49,11 +49,12 @@ export const ROLE_TIMEOUT_MS = 600_000;
 
 export function formatBlockedSummary(header: string, reasons: BlockedReason[]): string {
   const lines = [header];
-  reasons.forEach((r, idx) => {
+  reasons.slice(0, 16).forEach((r, idx) => {
     const vals = r.actual ? `${r.actual}${r.threshold ? `（${r.threshold}）` : ''}` : r.code;
-    lines.push(`  ${idx + 1}. ${r.target}：${vals}`);
+    lines.push(`  ${idx + 1}. [${r.owner === 'human' ? '人間判断' : 'AI 対応'}] ${r.target} · ${r.code} · ${vals}`);
     if (r.next_action) lines.push(`     → ${r.next_action}`);
   });
+  if (reasons.length > 16) lines.push(`全 ${reasons.length} 件。残りは ralplan-evidence の blocked_reasons を確認してください`);
   lines.push('詳しく見る： /prism-dashboard');
   return lines.join('\n');
 }
@@ -61,7 +62,7 @@ export function formatBlockedSummary(header: string, reasons: BlockedReason[]): 
 export function extractBlockedReasons(raw: unknown): BlockedReason[] {
   if (!Array.isArray(raw)) return [];
   const out: BlockedReason[] = [];
-  for (const item of raw.slice(0, 16)) {
+  for (const item of raw) {
     if (!record(item) || typeof item.code !== 'string') continue;
     out.push({
       code: item.code.slice(0, 48),

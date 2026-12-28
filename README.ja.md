@@ -161,6 +161,8 @@ Linux / WSL2 の本体ルートで Git、Python、uv を使う。版の条件は
 
 ## 現行版の到達点
 
+汎用 chip の HG1 凍結と正式な Work 解放は Epoch 1 が対象です。Epoch 2 以降は調査、計画、参考審査資料の作成まで利用できます。Mock と Undine の参照試験は従来の世代交代を維持します。
+
 Stage 0 と Stage 1 は設計題材、Phase 0 は初期の骨格審査を指す。HG1 は本人による裁定で、G1 は骨格の依存関係を表す DAG 上のゲート。承認後に手動取込と有効化が完了すると G1 が凍結され、対象の作業単位（Work）に着手できる。
 
 開発版の Personal HG1 では、登録時に **Strict**（YubiKey）または **trustful**（Gatekeeper の対話確認と専用ソフトウェア鍵）を選ぶ。裁定は Gatekeeper の[ローカル台帳](docs/personal.ja.md#対象と前提)だけに記録する。古い状態への復元は検出できず、取り消した承認が再び有効になり得る。配布済みの固定版で使えるコマンドは、その版の `prism --help` で確認する。

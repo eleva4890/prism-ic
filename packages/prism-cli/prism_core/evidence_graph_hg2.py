@@ -69,13 +69,15 @@ class GraphBuilder:
         return sum(1 for n in self.nodes if n['kind'] == 'Risk' and n['attrs'].get('risk_class') == risk_class)
 
 
-def _signoff_stage_gaps(n: dict[str, Any]) -> tuple[list[str], list[str]]:
+def _signoff_stage_gaps(n: dict[str, Any], waived: set[str]) -> tuple[list[str], list[str]]:
     """Return the failed and the incomplete signoff stages of one Layer-0 node."""
     stage_keys = [k for k in ('formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim') if k in n]
     failed_stages = []
     pending_stages = []
     for k in stage_keys:
         sv = str(n[k] or '').strip().upper()
+        if sv.startswith('WAIVED') and f"WAIVER-STAGE-{n['id']}-{k}" in waived:
+            continue
         if not sv:
             pending_stages.append(f'{k}=EMPTY')
         elif sv.startswith(('FAIL', 'BLOCK', 'ERROR')) or 'FAILED' in sv or 'VIOLATION' in sv:
@@ -114,9 +116,15 @@ def add_layer0_risks(g: GraphBuilder, l0: dict[str, Any]) -> None:
         )
     raw_nodes = l0.get('nodes') or l0.get('node_results') or []
     any_node_risk = False
+    waived = set(l0.get('stage_waiver_ids') or []) if l0.get('hg1_freeze_intact') is True else set()
+    for idx, wid in enumerate(sorted(waived), 1):
+        g.add_node(f'RSK:l0:waiver:{idx}', 'Risk', 'mechanical', 'Top', 'Open', wid, {
+            'risk_class': 'WAIVABLE_RISK', 'code': wid, 'category': 'Frozen stage waiver',
+            'impact': 'Declared in the frozen integration gate', 'reviewer_assessment': 'Requires human acceptance',
+        })
     for n in raw_nodes:
         nid = str(n.get('id') or n.get('node') or 'Node')
-        failed_stages, pending_stages = _signoff_stage_gaps(n)
+        failed_stages, pending_stages = _signoff_stage_gaps(n, waived)
         if failed_stages:
             any_node_risk = True
             g.add_node(
@@ -250,6 +258,8 @@ def _final_top_rejection(
         val = str(tn.get(fld) or '').strip().upper()
         if not val:
             continue
+        if val.startswith('WAIVED'):
+            continue  # The exact frozen stage ID is checked by add_layer0_risks above.
         if any(bad in val for bad in ('UNVERIFIED', 'PENDING', 'FAIL', 'STALE', 'SKIPPED', 'MISSING')):
             return f'{tid}.{fld}={tn.get(fld)} が未完了または不合格です'
         if val.startswith(('PASS', 'CLEAN', 'MATCH', 'OK')):

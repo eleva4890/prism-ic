@@ -6,6 +6,7 @@ import { canonical, record } from './analysis.ts';
 import { cliEnvironment } from './cli.ts';
 import { observePreHg1Progress } from './dashboard.ts';
 import { runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
+import { builderFiles, readBlob, changes } from './builderInputs.ts';
 
 type Data = Record<string, JsonValue>;
 type Context = Readonly<WorkflowFunctionContext>;
@@ -80,12 +81,14 @@ async function readRequest(args: Data, ctx: Context) {
     if (headRes.exitCode !== 0 || !commitHex(headStr)) throw new Error('Cannot resolve chip repository HEAD commit SHA');
     startCandidate = headStr;
   }
+  const trialLedger = optionalExternalPath(args, 'trial_ledger');
+  if (!trialLedger) throw new Error('Autonomous Work search requires an external trial_ledger');
   return {
     node, base, repoId, dryRunUnfrozen, startCandidate,
     maxAttempts: optionalInteger(args, 'max_attempts', 1, 12),
     timeoutSec: optionalInteger(args, 'timeout_sec', 10, 3600),
     stepTimeoutMs: optionalInteger(args, 'step_timeout_ms', 30_000, 1_800_000) ?? 600_000,
-    trialLedger: optionalExternalPath(args, 'trial_ledger'),
+    trialLedger,
     artifactsOut: optionalExternalPath(args, 'artifacts_out'),
     freezeAttestation: optionalExternalPath(args, 'freeze_attestation'),
   };
@@ -104,13 +107,9 @@ async function requireCleanWorktree(ctx: Context) {
 }
 
 async function gitShowOptional(ctx: Context, rev: string, relPath: string, maxBytes = 65536): Promise<string | null> {
-  const res = await ctx.shell('git show "$PRISM_GIT_SPEC"', {
-    timeoutMs: 15_000,
-    env: { PRISM_GIT_SPEC: `${rev}:${relPath}` },
-  });
-  if (res.exitCode !== 0) return null;
-  const out = res.stdout ?? '';
-  return Buffer.byteLength(out, 'utf8') > maxBytes ? out.slice(0, maxBytes) : out;
+  const { text, info } = await readBlob(ctx, rev, relPath, maxBytes);
+  if (info.omitted) throw new Error('Incomplete frozen input ' + relPath + ': ' + JSON.stringify(info));
+  return text;
 }
 
 function reviewerAlias(rawConfig: string | null): string {
@@ -150,11 +149,12 @@ async function loadFrozenWork(ctx: Context, { node, base, startCandidate, maxAtt
   const contract = rawContract ? (JSON.parse(rawContract) as JsonValue) : null;
   const budgetYaml = (await gitShowOptional(ctx, base, 'governance/budget.yaml', 65536)) ?? '';
   const oracleCmd = typeof gateSpec.oracle_cmd === 'string' ? gateSpec.oracle_cmd : '';
-  const oracleSnippet = oracleCmd ? ((await gitShowOptional(ctx, base, oracleCmd, 32768)) ?? '') : '';
+  const oracleInput = oracleCmd ? await readBlob(ctx, base, oracleCmd, 32768) : null;
   const rawConfig = (await gitShowOptional(ctx, startCandidate, 'prism.json', 65536))
     ?? (await gitShowOptional(ctx, base, 'prism.json', 65536));
   return {
-    gateSpec, writeScope, contract, budgetYaml, oracleSnippet,
+    gateSpec, writeScope, contract, budgetYaml, oracleInput,
+    oracleSec: record(plan.timeouts) && typeof plan.timeouts.oracle_sec === 'number' ? plan.timeouts.oracle_sec : 120,
     reviewerModelAlias: reviewerAlias(rawConfig),
     // Callers may tighten max_attempts below frozen plan.json, never loosen it.
     maxAttempts: maxAttempts !== undefined ? Math.min(maxAttempts, planMaxAttempts) : planMaxAttempts,
@@ -181,32 +181,13 @@ async function fetchWorkSchema(ctx: Context, schemaName: 'work_design_patch' | '
   return parsed as JsonSchema;
 }
 
-/**
- * Give one search its own external Trial Ledger when the caller names none, so every `oracle-work` process counts
- * against the same frozen limits. The host journals shell results: a resumed or retried run gets this same directory
- * back instead of a new one whose count restarts at 1.
- */
-async function createSessionLedgerDir(ctx: Context): Promise<string> {
-  const res = await ctx.shell('mktemp -d "${TMPDIR:-/tmp}/prism-refine-trials.XXXXXXXXXX"', { timeoutMs: 15_000 });
-  const dir = (res.stdout || '').trim();
-  if (res.exitCode !== 0 || !/[\\/]prism-refine-trials\.[A-Za-z0-9]{10}$/.test(dir)) {
-    throw new Error('Cannot create a temporary trial_ledger directory');
-  }
-  try {
-    return assertExternalPath(dir, 'temporary trial_ledger (TMPDIR)');
-  } catch (err) {
-    rmSync(dir, { recursive: true, force: true });
-    throw err;
-  }
-}
-
 type OracleResult =
   | { kind: 'ok'; report: Data }
   | { kind: 'unchanged'; error: string }
-  | { kind: 'budget_stopped'; error: string };
+  | { kind: 'budget_stopped' | 'budget_unverified'; error: string; status?: Data };
 
 async function runOracleWork(
-  ctx: Context, req: ChipRequest, trialLedger: string, candidate: string, patch?: Data,
+  ctx: Context, req: ChipRequest, trialLedger: string, candidate: string, oracleSec: number, patch?: Data,
 ): Promise<OracleResult> {
   const env = cliEnvironment();
   const shellEnv: Record<string, string> = {
@@ -245,13 +226,17 @@ async function runOracleWork(
       shellEnv.PRISM_PATCH_FILE = patchFile;
       cmd = `${cmd} --patch - < "$PRISM_PATCH_FILE"`;
     }
-    const timeoutMs = Math.max(120_000, ((req.timeoutSec ?? 120) + 30) * 1000);
+    const timeoutMs = Math.max(120_000, ((req.timeoutSec ?? oracleSec) + 30) * 1000);
     const result = await ctx.shell(cmd, { timeoutMs, env: shellEnv });
-    if (result.exitCode === 2) return classifyBlockedOracle(result.stdout, patch !== undefined);
-    if ((result.exitCode !== 0 && result.exitCode !== 1) || Buffer.byteLength(result.stdout, 'utf8') > 524288) {
+    if (result.exitCode === null || ![0, 1, 2].includes(result.exitCode) || Buffer.byteLength(result.stdout, 'utf8') > 524288) {
       throw new Error(`PRISM chip verification blocked: oracle-work (exit ${result.exitCode})`);
     }
     const data: JsonValue = JSON.parse(result.stdout);
+    // A post-run budget stop carries a complete Oracle report. Validate and
+    // archive it as usual before the existing stop check, never as a new pass.
+    if (result.exitCode === 2 && !(record(data) && isBudgetHardStop(data) && record(data.gate))) {
+      return classifyBlockedOracle(result.stdout, patch !== undefined);
+    }
     if (
       !record(data) ||
       data.work !== req.node ||
@@ -259,7 +244,7 @@ async function runOracleWork(
       !commitHex(data.candidate_commit) ||
       data.can_promote !== false ||
       !record(data.gate) ||
-      data.gate.result !== (result.exitCode === 0 ? 'Pass' : 'Fail')
+      (result.exitCode === 2 ? !['Pass','Fail'].includes(String(data.gate.result)) : data.gate.result !== (result.exitCode === 0 ? 'Pass' : 'Fail'))
     ) {
       throw new Error('Unexpected chip oracle-work response');
     }
@@ -273,27 +258,33 @@ async function runOracleWork(
 }
 
 /** Exit code 2 is a repeated patch, an exhausted compute budget, or a real fault that must stop the workflow. */
-function classifyBlockedOracle(stdout: string, patched: boolean): OracleResult {
+export function classifyBlockedOracle(stdout: string, patched: boolean): OracleResult {
   let error = 'oracle-work blocked';
   try {
     const parsed: unknown = JSON.parse(stdout || '{}');
+    if (record(parsed) && record(parsed.compute_budget_status) && isBudgetHardStop(parsed)) {
+      const status = parsed.compute_budget_status;
+      return { kind: (status.status === 'UNVERIFIED' || status.usage_verified === false) ? 'budget_unverified' : 'budget_stopped', status, error: budgetStopReason(parsed) };
+    }
     if (record(parsed) && typeof parsed.error === 'string' && parsed.error.trim()) error = parsed.error.trim();
   } catch { /* fallback */ }
-  if (patched && error.includes('unchanged work_design_patch')) return { kind: 'unchanged', error };
-  if (error.includes('compute_budget_exceeded:') || error.includes('compute_budget_unverified:')) {
+  if (error.startsWith('compute_budget_unverified:')) return { kind: 'budget_unverified', error };
+  if (error.startsWith('compute_budget_exceeded:')) {
     return { kind: 'budget_stopped', error };
   }
+  if (patched && error.includes('unchanged work_design_patch')) return { kind: 'unchanged', error };
   throw new Error(`PRISM chip verification blocked: ${error}`);
 }
 
 function isBudgetHardStop(report: Data): boolean {
-  return record(report.compute_budget_status) && report.compute_budget_status.hard_stop === true;
+  const status = report.compute_budget_status;
+  return record(status) && (status.hard_stop === true || status.usage_verified === false || status.status === 'STOP' || status.status === 'UNVERIFIED');
 }
 
 function budgetStopReason(report: Data): string {
   const status = record(report.compute_budget_status) ? report.compute_budget_status : null;
   const violations = status && Array.isArray(status.violations) ? status.violations.map(String).filter(Boolean) : [];
-  return violations.length > 0 ? violations.join('; ') : 'compute_budget_exceeded';
+  return violations.length > 0 ? violations.join('; ') : status?.status === 'UNVERIFIED' ? 'compute_budget_unverified' : 'compute_budget_exceeded';
 }
 
 function failureSignature(gate: Data): string {
@@ -317,7 +308,6 @@ class ChipSearch {
   candidate: string;
   latest: Data | null = null;
   stage1Ref: EvidenceRef | null = null;
-  sessionLedgerDir = '';
   private lastTrialIndex = 0;
 
   constructor(ctx: Context, req: ChipRequest, work: FrozenWork) {
@@ -333,14 +323,20 @@ class ChipSearch {
   }
 
   progress(status: string, summary: string, attempt: number, gate?: Data) {
-    const { node, startCandidate } = this.req;
+    const { node } = this.req;
     const result = gate && typeof gate.result === 'string' ? gate.result : 'Running';
     observePreHg1Progress(this.ctx, {
       project: this.work.projectName,
-      mode: 'chip',
+      mode: 'chip', domain: 'chip', profile: 'post_hg1_refine', work_nodes: [node],
+      states: {
+        freeze: this.latest?.freeze_verified === true ? 'frozen' : 'unfrozen',
+        work: status, budget: status.startsWith('BUDGET_') ? status : 'Pending',
+      },
+      work: { [node]: status === 'PASS' ? (this.latest?.freeze_verified === true ? 'Pass' : 'DryRunPass') : status },
       epoch: this.work.epoch,
       stage: 'post_hg1_refine',
-      commit_sha: startCandidate,
+      commit_sha: this.req.startCandidate,
+      candidate_commit: this.candidate,
       status,
       work_node: node,
       attempt,
@@ -353,16 +349,12 @@ class ChipSearch {
   }
 
   async oracle(patch?: Data): Promise<OracleResult> {
-    if (!this.req.trialLedger && !this.sessionLedgerDir) this.sessionLedgerDir = await createSessionLedgerDir(this.ctx);
-    const ledger = this.req.trialLedger ?? join(this.sessionLedgerDir, 'trials.jsonl');
-    const result = await runOracleWork(this.ctx, this.req, ledger, this.candidate, patch);
+    const result = await runOracleWork(this.ctx, this.req, this.req.trialLedger, this.candidate, this.work.oracleSec, patch);
     const index = result.kind === 'ok' ? result.report.trial_index : undefined;
-    if (this.sessionLedgerDir && typeof index === 'number') {
-      // The index can only fall when the temporary ledger was lost, for example between a crash and a resume.
+    if (typeof index === 'number') {
       if (index <= this.lastTrialIndex) {
         throw new Error(
-          `Temporary trial_ledger lost its history (trial ${index} after trial ${this.lastTrialIndex}); ` +
-          'start a new run with an explicit external trial_ledger',
+          `External trial_ledger lost its history (trial ${index} after trial ${this.lastTrialIndex}); recover the ledger`,
         );
       }
       this.lastTrialIndex = index;
@@ -393,18 +385,21 @@ class ChipSearch {
     };
   }
 
-  budgetStopped(reason: string): RefineResult {
+  budgetStopped(reason: string, status?: Data): RefineResult {
+    const unknown = status?.usage_verified === false || status?.status === 'UNVERIFIED' || (!status && reason.startsWith('compute_budget_unverified'));
+    const state = unknown ? 'budget_unverified' : 'budget_stopped';
     const { latest, history, candidate } = this;
     const gate = latest && record(latest.gate) ? latest.gate : undefined;
     this.progress(
-      'BUDGET_STOPPED', `${this.req.node} は計算資源予算上限により停止しました（${reason.slice(0, 120)}）`, history.length, gate,
+      state.toUpperCase(), `${this.req.node} は${unknown ? '使用量未確認' : '計算資源予算上限'}により停止しました（${reason.slice(0, 120)}）`, history.length, gate,
     );
     return {
       report: {
-        ...this.header({ candidate_commit: candidate }, 'budget_stopped', history.length, latest),
+        ...this.header({ candidate_commit: candidate }, state, history.length, latest),
         ...(gate ? { gate } : {}),
         ...(latest && record(latest.measurement) ? { measurement: latest.measurement } : {}),
-        ...(latest ? budgetStatus(latest) : {}),
+        ...(status ? { compute_budget_status: status } : {}),
+        ...(typeof latest?.trial_index === 'number' ? { trial_index: latest.trial_index } : {}),
         budget_stop_reason: reason,
         ...(latest ? { oracle_report: latest } : {}),
         history,
@@ -420,7 +415,7 @@ async function reverify(search: ChipSearch): Promise<{ done: RefineResult } | { 
   ctx.phase(`Stage 1 · chip oracle-work (${req.node})`);
   search.progress('RUNNING', `${req.node} の現行コミットを HG1 凍結オラクルで検証中`, 0);
   const result = await search.oracle();
-  if (result.kind === 'budget_stopped') return { done: search.budgetStopped(result.error) };
+  if (result.kind === 'budget_stopped' || result.kind === 'budget_unverified') return { done: search.budgetStopped(result.error, result.status) };
   if (result.kind !== 'ok') throw new Error('Unexpected unchanged result during Stage 1 verification');
   const stage1 = result.report;
   const gate = stage1.gate as Data;
@@ -428,7 +423,7 @@ async function reverify(search: ChipSearch): Promise<{ done: RefineResult } | { 
   search.gate = gate;
   search.latest = stage1;
   search.candidate = String(stage1.candidate_commit);
-  if (isBudgetHardStop(stage1)) return { done: search.budgetStopped(budgetStopReason(stage1)) };
+  if (isBudgetHardStop(stage1)) return { done: search.budgetStopped(budgetStopReason(stage1), stage1.compute_budget_status as Data) };
   if (gate.result !== 'Pass') return { stage1 };
   search.progress('PASS', `${req.node} は Stage 1 で既に合格（追加試行不要）`, 0, gate);
   const done: RefineResult = {
@@ -447,16 +442,7 @@ async function reverify(search: ChipSearch): Promise<{ done: RefineResult } | { 
 async function proposePatch(search: ChipSearch, attempt: number, latest: Data, outputSchema: JsonSchema): Promise<Data> {
   const { ctx, req, work, candidate } = search;
   const { node, base } = req;
-  const currentFiles: Record<string, string> = {};
-  let totalRead = 0;
-  for (const relPath of work.writeScope) {
-    if (totalRead >= 262144) break;
-    const body = await gitShowOptional(ctx, candidate, relPath, 65536);
-    if (body !== null) {
-      currentFiles[relPath] = body;
-      totalRead += Buffer.byteLength(body, 'utf8');
-    }
-  }
+  const inputs = await builderFiles(ctx, candidate, work.writeScope);
   const reply = await runStructuredSubagent(ctx, {
     role: 'prism-builder',
     mode: 'work_refine',
@@ -470,13 +456,13 @@ async function proposePatch(search: ChipSearch, attempt: number, latest: Data, o
       `and stay within budget allocations. Return ONLY a canonical work_design_patch JSON object with work="${node}" and ` +
       `complete file contents for each modified path in write_scope. Never modify governance/ or verify/, never repeat a prior failed attempt.`,
     data: {
-      work: node, attempt, max_attempts: work.maxAttempts,
+      '00_required_checks': work.gateSpec.required_checks ?? [], work: node, attempt, max_attempts: work.maxAttempts,
       frozen_commit: base,
       candidate_commit: candidate,
       write_scope: work.writeScope,
       atomic_gate: work.gateSpec, contract: work.contract, budget_yaml: work.budgetYaml,
-      oracle_script_readonly: work.oracleSnippet,
-      current_files: currentFiles,
+      oracle_script_readonly: work.oracleInput?.text ?? '', oracle_script_range: work.oracleInput?.info ?? null,
+      ...inputs,
       latest_gate: latest.gate,
       latest_measurement: latest.measurement,
       prior_attempts: search.history,
@@ -629,7 +615,7 @@ async function refine(search: ChipSearch, stage1: Data): Promise<RefineResult> {
     if (result.kind !== 'ok') {
       history.push({ attempt, status: result.kind, candidate_commit: search.candidate, rationale, error: result.error });
       attemptArchives.push({ attempt, status: result.kind, patch: { ...patchRef } });
-      if (result.kind === 'budget_stopped') return search.budgetStopped(result.error);
+      if (result.kind !== 'unchanged') return search.budgetStopped(result.error, result.status);
       stagnant++;
       continue;
     }
@@ -640,6 +626,7 @@ async function refine(search: ChipSearch, stage1: Data): Promise<RefineResult> {
     const parent = search.candidate;
     search.gate = gate;
     search.candidate = String(trial.candidate_commit);
+    const deltas = changes(latest.measurement, trial.measurement);
     search.latest = latest = trial;
     history.push({
       attempt,
@@ -647,7 +634,8 @@ async function refine(search: ChipSearch, stage1: Data): Promise<RefineResult> {
       parent_commit: parent,
       candidate_commit: search.candidate,
       patch_sha256: typeof trial.patch_sha256 === 'string' ? trial.patch_sha256 : '',
-      rationale,
+      rationale, changed_paths: Array.isArray(patch.files) ? patch.files.filter(record).map(f => f.path) : [],
+      measurement_changes: deltas.slice(0, 32), omitted_changes: Math.max(0, deltas.length - 32),
       reasons: Array.isArray(gate.reasons) ? gate.reasons : [],
       margins: record(gate.margins) ? gate.margins : {},
     });
@@ -658,7 +646,7 @@ async function refine(search: ChipSearch, stage1: Data): Promise<RefineResult> {
       patch: { ...patchRef },
       oracle_report: { ...trialRef },
     });
-    if (isBudgetHardStop(trial)) return search.budgetStopped(budgetStopReason(trial));
+    if (isBudgetHardStop(trial)) return search.budgetStopped(budgetStopReason(trial), trial.compute_budget_status as Data);
     if (gate.result === 'Pass') {
       return auditAndRecommend(search, attempt, stage1, trial, patch, { patch: patchRef, trial: trialRef }, auditSchema);
     }
@@ -699,11 +687,6 @@ export async function runChipRefineBlock(args: Data, ctx: Context): Promise<Refi
       search.progress('FAILED', `${req.node} 実行中に例外で中断: ${detail.slice(0, 140)}`, search.activeAttempt, gate);
     } catch { /* preserve original exception */ }
     throw err;
-  }
-  if (search.sessionLedgerDir) {
-    try {
-      rmSync(search.sessionLedgerDir, { recursive: true, force: true });
-    } catch { /* a leftover temporary ledger never changes the verdict */ }
   }
   return result;
 }

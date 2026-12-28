@@ -10,6 +10,25 @@ import { tmpdir } from 'node:os';
 await import('./worker-fixture.mjs');
 const { prismRefineBlock } = await import('../functions/prismRefineBlock.ts');
 
+test('Builder requires complete, decodable files and describes an omitted Oracle tail', async () => {
+  const { readBlob, builderFiles } = await import('../functions/builderInputs.ts');
+  const rev = 'a'.repeat(40);
+  const host = bytes => ({ shell: async (_, { env }) => ({ exitCode: 0,
+    stdout: bytes.length + '\n' + bytes.subarray(0, +env.PRISM_LIMIT).toString('base64') }) });
+  for (const size of [32768, 65536, 131072]) {
+    const data = await builderFiles(host(Buffer.alloc(size, 65)), rev, ['file.v']);
+    assert.equal(data.current_files['file.v'].length, size);
+    assert.equal(data.current_file_ranges['file.v'].omitted, false);
+  }
+  const shown = await readBlob(host(Buffer.from('語'.repeat(20000))), rev, 'oracle', 32768);
+  assert.equal(shown.info.bytes, 60000);
+  assert.equal(shown.info.end, 32766);
+  assert.equal(shown.info.omitted, true);
+  for (const blob of [Buffer.alloc(131073, 65), Buffer.from([0]), Buffer.from([0xff])])
+    await assert.rejects(builderFiles(host(blob), rev, ['file.v']), /incomplete input/);
+  await assert.rejects(builderFiles(host(Buffer.from('a')), rev, ['layout.gds']), /External tool/);
+});
+
 function resolveRealPrismCli() {
   const candidates = [
     process.env.PRISM_CLI,
@@ -278,7 +297,7 @@ test('chip mode prismRefineBlock: guardrails, Stage 1 Pass, Fail->Builder->Revie
   );
   // Fail closed when combining repo_id and dry_run_unfrozen
   await assert.rejects(
-    prismRefineBlock.run({ node: 'W_digital', base: passHead, repo_id: 1, dry_run_unfrozen: true }, passCtx),
+    prismRefineBlock.run({ node: 'W_digital', base: passHead, repo_id: 1, dry_run_unfrozen: true, trial_ledger: join(baseDir, 'case-1.jsonl') }, passCtx),
     /Cannot combine repo_id/,
   );
   // Fail closed when trial_ledger points inside chip repo
@@ -291,7 +310,7 @@ test('chip mode prismRefineBlock: guardrails, Stage 1 Pass, Fail->Builder->Revie
   );
 
   const stage1Out = await prismRefineBlock.run(
-    { node: 'W_digital', base: passHead, dry_run_unfrozen: true },
+    { node: 'W_digital', base: passHead, dry_run_unfrozen: true, trial_ledger: join(baseDir, 'case-2.jsonl') },
     passCtx,
   );
   assert.equal(stage1Out.report.schema, 'prism.chip-refine/v1');
@@ -303,7 +322,7 @@ test('chip mode prismRefineBlock: guardrails, Stage 1 Pass, Fail->Builder->Revie
   // Dirty worktree fails closed
   writeFileSync(join(passRepo, 'workspace/cells/W_digital/rtl/sar_ctrl.v'), '// dirty\n', 'utf8');
   await assert.rejects(
-    prismRefineBlock.run({ node: 'W_digital', base: passHead, dry_run_unfrozen: true }, passCtx),
+    prismRefineBlock.run({ node: 'W_digital', base: passHead, dry_run_unfrozen: true, trial_ledger: join(baseDir, 'case-3.jsonl') }, passCtx),
     /DIRTY_WORKTREE/,
   );
 
@@ -395,7 +414,7 @@ test('chip mode prismRefineBlock: guardrails, Stage 1 Pass, Fail->Builder->Revie
 
   // P1-02 single-trial check: 1 commit uses single-commit cherry-pick + exact winning_tree_sha
   const singleOut = await prismRefineBlock.run(
-    { node: 'W_digital', base: fixHead, dry_run_unfrozen: true, max_attempts: 2 },
+    { node: 'W_digital', base: fixHead, dry_run_unfrozen: true, trial_ledger: join(baseDir, 'case-4.jsonl'), max_attempts: 2 },
     makeShellCtx(fixRepo, (prompt, options) => {
       if (options.role === 'prism-builder') {
         return {
@@ -428,7 +447,7 @@ test('chip mode prismRefineBlock: guardrails, Stage 1 Pass, Fail->Builder->Revie
   // P1-01 guardrail: freeze_attestation must live outside the chip repository
   await assert.rejects(
     prismRefineBlock.run({
-      node: 'W_digital', base: fixHead, repo_id: 1,
+      node: 'W_digital', base: fixHead, repo_id: 1, trial_ledger: join(baseDir, 'att-trials.jsonl'),
       freeze_attestation: join(fixRepo, 'att.json'),
     }, passCtx),
     /outside the chip repository/,
@@ -460,7 +479,7 @@ test('chip mode prismRefineBlock: guardrails, Stage 1 Pass, Fail->Builder->Revie
     };
   });
   const vetoOut = await prismRefineBlock.run(
-    { node: 'W_digital', base: fixHead, dry_run_unfrozen: true, max_attempts: 2 },
+    { node: 'W_digital', base: fixHead, dry_run_unfrozen: true, trial_ledger: join(baseDir, 'case-5.jsonl'), max_attempts: 2 },
     vetoCtx,
   );
   assert.equal(vetoOut.report.status, 'vetoed');
@@ -479,9 +498,20 @@ test('chip mode prismRefineBlock: guardrails, Stage 1 Pass, Fail->Builder->Revie
     };
   });
   const stagOut = await prismRefineBlock.run(
-    { node: 'W_digital', base: fixHead, dry_run_unfrozen: true, max_attempts: 4 },
+    { node: 'W_digital', base: fixHead, dry_run_unfrozen: true, trial_ledger: join(baseDir, 'case-6.jsonl'), max_attempts: 4 },
     stagCtx,
   );
   assert.equal(stagOut.report.status, 'stagnated');
   assert.equal(stagOut.report.attempts, 2);
+});
+
+test('R-12 distinguish preflight and completion stops from execution errors', async () => {
+  const { classifyBlockedOracle } = await import('../functions/chipRefineBlock.ts');
+  const result = data => classifyBlockedOracle(JSON.stringify(data), false);
+  for (const status of ['STOP', 'UNVERIFIED']) {
+    const expected = status === 'STOP' ? 'budget_stopped' : 'budget_unverified';
+    assert.equal(result({ compute_budget_status: { status, hard_stop: true, violations: [] } }).kind, expected);
+    assert.equal(result({ error: status === 'STOP' ? 'compute_budget_exceeded:cpu' : 'compute_budget_unverified:cpu' }).kind, expected);
+  }
+  assert.throws(() => result({ error: 'actual fault' }), /actual fault/);
 });

@@ -352,8 +352,9 @@ def evaluate_loop_regret(
 
     # 2. Budget & Step Cost Calibration
     bud = budget_state or {}
-    rem_cents = max(0, int(bud.get('remaining_usd_cents', 4_000)))
-    spent_cents = max(0, int(bud.get('spent_usd_cents', 200)))
+    available = bud.get('remaining_usd_cents', 4_000)
+    rem_cents = None if available is None else max(0, int(available))
+    spent_cents = max(0, int(bud.get('spent_usd_cents', 200) or 0))
     att_used = max(0, int(bud.get('attempts_used', len(trials or []) or 1)))
     att_max = max(0, int(bud.get('attempts_max', 5)))
     att_exhausted = att_max > 0 and att_used >= att_max
@@ -472,10 +473,11 @@ def evaluate_loop_regret(
     net_macro_cents = evi_macro_cents - macro_epoch_cost
 
     # 6. Regret-Minimizing Optimal Stopping & Loop Escalation Decision
-    can_afford_step = rem_cents >= micro_step_cost
-    can_afford_epoch = rem_cents >= macro_epoch_cost
+    can_afford_step = rem_cents is not None and rem_cents >= micro_step_cost
+    can_afford_epoch = rem_cents is not None and rem_cents >= macro_epoch_cost
     hard_gates_clear = (hard_blocker_count == 0 and pending_check_count == 0)
 
+    transition: str | None
     if hard_gates_clear and joint_defect_ppm <= pol['max_defect_risk_ppm']:
         if fallback_shippable and can_afford_epoch and net_macro_cents >= pol['min_net_evi_usd_cents']:
             transition = 'PROPOSE_SCRAP_AND_REBUILD'
@@ -513,6 +515,10 @@ def evaluate_loop_regret(
     else:
         transition = 'RECOMMEND_ABORT'
         reason = '残予算内で正の純情報価値 (EVI > Cost) を持つループが存在しないため中止または人間介入を推奨'
+
+    if rem_cents is None and transition in ('RECOMMEND_ABORT', 'READY_FOR_HG2_SIGNOFF', 'CONVERGE_WORK_GATE'):
+        transition = None
+        reason = '利用額が未確認のため、残額に基づく停止・継続の推奨を保留'
 
     # 7. Reconstruct Trial-by-Trial Uncertainty & Regret Trajectory
     trajectory: list[dict[str, Any]] = []

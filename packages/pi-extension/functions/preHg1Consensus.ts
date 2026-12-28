@@ -9,7 +9,8 @@ import {
 import { DEFAULT_REPAIR_FILES, type StepOutcome, loadRepairSchema, recheckBeforeConsensus, runRepairStep } from './preHg1Repair.ts';
 import { PLANNER_SECTIONS, buildSectionSchema, mergePartialBlueprint } from './preHg1Resume.ts';
 import type { Fields, PreHg1Run, WorkflowResult } from './prismPreHg1.ts';
-import { runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
+import { DecisionChanged, runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
+import { reviewContext, recordReview, recordRebuttal, priorReview, openP0Ids, oracleAuditKey } from './preHg1Review.ts';
 
 type RoleId = 'planner' | 'challenger' | 'critic';
 
@@ -77,11 +78,13 @@ const timingOf = (run: PreHg1Run, startMs: number, attemptsUsed: number): RoleTi
 });
 
 /** Reviews must echo the evidence snapshot before the CLI validates their meaning. */
-const validateReview = (run: PreHg1Run, schemaName: string) => async (payload: Fields) => {
+const validateReview = (run: PreHg1Run, schemaName: string, current?: Fields) => async (payload: Fields) => {
   if (run.snapshotSha && payload.snapshot_sha256 !== run.snapshotSha) {
     return { valid: false, errors: ['$.snapshot_sha256 [snapshot_mismatch]: must match evidence snapshot_sha256'] };
   }
-  return validateWithPrismCli(run.ctx, schemaName, payload, { root: '.' });
+  const context = current && (openP0Ids(run).length || (Array.isArray(payload.prior_issue_reviews) && payload.prior_issue_reviews.length))
+    ? { prior_issue_ids: openP0Ids(run), current } : undefined;
+  return validateWithPrismCli(run.ctx, schemaName, payload, { root: '.', reviewContext: context });
 };
 
 /** Stage 2: Planner blueprint (E-02 explicit start & end events; V-18 total-step timebox). */
@@ -107,20 +110,15 @@ async function runPlanner(run: PreHg1Run, round: Round): Promise<{ blueprint: Fi
     task:
       'Produce a canonical PRISM planner_blueprint JSON grounded in the provided intent, governance files, ' +
       'compiled_graph, and deterministic feasibility/walking-skeleton evidence. Every pre_mortem mitigation_ref ' +
-      'must target an existing check/corner/plot_plan/dut_equivalence/write_scope_lock.',
+      'must target an existing check/corner/plot_plan/dut_equivalence/write_scope_lock. ' +
+      'Address prior objections with concrete changes or counter-evidence. Never weaken the requirements.',
     data: {
       stage: 'pre_hg1_plan',
       iteration,
       min_reserve_permille: run.effectiveMinReserve,
       snapshot_sha256: run.snapshotSha,
-      interview_check: run.interview,
-      ...run.chipContext,
-      compiled_graph: run.compiledGraph,
-      evidence: run.evidence,
-      prior_feedback: round.feedback,
-      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
+      ...reviewContext(run, 'planner'), prior_feedback: round.feedback, prior_objections: run.review,
       ...(run.lastHandoff ? { prior_handoff: run.lastHandoff } : {}),
-      ...(run.lastConditionDiff ? { condition_diff: run.lastConditionDiff } : {}),
     },
     validateSemantic: payload => validateWithPrismCli(run.ctx, 'planner_blueprint', payload, { root: '.' }),
   });
@@ -163,21 +161,16 @@ async function runSectionalPlanner(run: PreHg1Run, round: Round, startMs: number
       allowTimeoutHandoff: true,
       task:
         `Produce ONLY the ${sec.label} section (${sec.keys.join(', ')}) of PRISM planner_blueprint JSON. ` +
-        'Preserve and stay consistent with any already-completed sections provided in partial_blueprint.',
+        'Preserve completed sections. Address prior objections with changes or counter-evidence.',
       data: {
         stage: 'pre_hg1_plan',
         section: sec.id,
         iteration,
         min_reserve_permille: run.effectiveMinReserve,
         snapshot_sha256: run.snapshotSha,
-        interview_check: run.interview,
-        ...run.chipContext,
-        compiled_graph: run.compiledGraph,
-        evidence: run.evidence,
-        prior_feedback: round.feedback,
+        ...reviewContext(run, 'planner'), prior_feedback: round.feedback, prior_objections: run.review,
         partial_blueprint: run.partialBlueprint,
         completed_sections: run.completedSections,
-        ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
       },
     });
     totalAttempts += reply.attemptsUsed;
@@ -257,16 +250,10 @@ async function runChallenger(run: PreHg1Run, round: Round, blueprint: Fields): P
       'Set requires_repo_edit=true ONLY if a kickoff_blocker requires modifying committed governance/* or verify/* files.',
     data: {
       iteration,
-      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
+      ...reviewContext(run, 'challenger'), prior_objections: run.review,
       assigned_model: expectedModel,
       snapshot_sha256: run.snapshotSha,
-      interview_check: run.interview,
-      ...run.chipContext,
-      compiled_graph: run.compiledGraph,
       blueprint,
-      evidence: run.evidence,
-      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
-      ...(run.lastConditionDiff ? { condition_diff: run.lastConditionDiff } : {}),
     },
     normalizeBeforeValidate: alias ? payload => ({ ...payload, model: alias }) : undefined,
     validateSemantic: validateReview(run, 'challenger_review'),
@@ -293,6 +280,10 @@ function recordRound(
     planner_blueprint: blueprint,
     feasibility_evidence: run.evidence.feasibility_evidence ?? {},
     walking_skeleton_evidence: run.evidence.walking_skeleton_evidence ?? {},
+    ...(Array.isArray(critic_review.prior_issue_reviews) && critic_review.prior_issue_reviews.some(
+      row => record(row) && ['measured.oracle_controls.', '/measured/oracle_controls/'].some(prefix =>
+        String(row.evidence_ref).startsWith(prefix))) && record(run.evidence.oracle_controls)
+      ? { measured: { oracle_controls: run.evidence.oracle_controls } } : {}),
     challenger_review,
     critic_review,
     ...(oracle_audit_review ? { oracle_audit_review } : {}),
@@ -383,36 +374,40 @@ async function runCritic(
     timeoutMs: run.stepTimeoutMs,
     wrapUpMs: run.stepWrapUpMs,
     task:
-      'Independently audit the planner_blueprint, deterministic evidence, governance files, and challenger_review. ' +
+      'Independently audit the blueprint against current measurements and challenger claims. Empty findings are valid. ' +
+      'Every P0 needs a stable ID, scope and checkable evidence in summary. Explain promotions and new P0s by changes or prior oversight. ' +
+      'Reassess prior_objections. Answer each open_p0_id once in prior_issue_reviews. ' +
+      'Use resolved only for supported closure. Otherwise REJECT and use unresolved or needs_human. ' +
+      'Use a current evidence_ref, e.g. measured.oracle_controls.results.W_a.bad_failed_checks.0. Use JSON Pointer for dotted keys. ' +
+      '(measured.walking_skeleton_evidence, feasibility, blueprint, challenge, oracle_audit_review correspond to walking_skeleton_evidence, feasibility_evidence, planner_blueprint, challenger_review, oracle_audit_review). ' +
       'HG1 is kickoff authorization (4 questions: unambiguous spec, oracle discriminates good/bad, realistic budget, bounded loss). ' +
       'Use p0_loopholes and return REJECT ONLY for kickoff blockers (ambiguous spec, unguarded reward-hacking, impossible budget, or wasted exploration). ' +
       'Defer post-layout / statistical / full-corner / follow-up items to hg2_closure_items (each bound to node + check + rationale) WITHOUT rejecting HG1 kickoff. ' +
       'macro_guards_verified applies ONLY to prior-epoch promoted assertions (Epoch 1 has none; do not confuse with L1/Work controls). ' +
-      'If prior_critic_review is present, verify whether prior findings closed and explicitly state the reason in rationale if changing your verdict. ' +
       `Set "model" strictly to the exact literal string ${JSON.stringify(expectedModel)} ` +
       '(never copy challenger_review.model or prism-architect/prism-builder models) and echo the exact snapshot_sha256. ' +
       'Set requires_repo_edit=true ONLY if fixing a kickoff P0 defect requires modifying committed governance/* or verify/* files; ' +
       'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
     data: {
       iteration,
-      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
+      ...reviewContext(run, 'critic'), prior_objections: run.review, open_p0_ids: openP0Ids(run),
       assigned_model: expectedModel,
       snapshot_sha256: run.snapshotSha,
-      interview_check: run.interview,
-      ...run.chipContext,
-      compiled_graph: run.compiledGraph,
-      blueprint,
-      evidence: run.evidence,
-      challenge,
+      blueprint, challenge,
       ...(priorCritic ? { prior_critic_review: priorCritic } : {}),
       ...(oracleAudit ? { oracle_audit_review: oracleAudit } : {}),
-      ...(run.lastConditionDiff ? { condition_diff: run.lastConditionDiff } : {}),
     },
     // Host-authoritative model attribution: prismGuardHooks locks dispatch to HEAD:prism.json prism-reviewer,
     // preventing LLMs (e.g. Gemini) from triggering spurious same_vendor_critic retries by echoing challenge.model.
     // Cross-vendor enforcement stays 100% fail-closed because the alias comes from committed HEAD:prism.json.
     normalizeBeforeValidate: alias ? payload => ({ ...payload, model: alias }) : undefined,
-    validateSemantic: validateReview(run, 'critic_review'),
+    validateSemantic: validateReview(run, 'critic_review', {
+      planner_blueprint: blueprint, challenger_review: challenge,
+      walking_skeleton_evidence: run.evidence.walking_skeleton_evidence ?? {},
+      feasibility_evidence: run.evidence.feasibility_evidence ?? {},
+      measured: { oracle_controls: run.evidence.oracle_controls ?? {} },
+      ...(oracleAudit ? { oracle_audit_review: oracleAudit } : {}),
+    }),
   });
   const timing = timingOf(run, startMs, reply.attemptsUsed);
   run.lastCriticVerdict = String(reply.payload.verdict);
@@ -440,7 +435,7 @@ async function settleConsensus(run: PreHg1Run, round: Round, blueprint: Fields, 
   const ralplanDoc: Fields = {
     schema: 'prism.ralplan/v1',
     project: run.projectName,
-    epoch: typeof interview.epoch === 'number' && Number.isSafeInteger(interview.epoch) ? interview.epoch : 1,
+    epoch: typeof interview.epoch === 'number' && Number.isSafeInteger(interview.epoch) ? interview.epoch : run.planEpoch,
     intent_sha256: typeof interview.intent_sha256 === 'string' ? interview.intent_sha256 : '',
     interview_skipped: opts.interviewSkipped,
     ...(record(interview.scored_by) ? { interview_scored_by: interview.scored_by } : {}),
@@ -452,6 +447,7 @@ async function settleConsensus(run: PreHg1Run, round: Round, blueprint: Fields, 
     max_iterations: run.maxIterations,
     status: 'CONSENSUS_APPROVED',
     iterations: round.completed,
+    ...(run.priorIssueIds.length ? { prior_issue_ids: run.priorIssueIds } : {}),
   };
   const ralplanSha = createHash('sha256').update(canonical(ralplanDoc)).digest('hex');
   await run.save('Ralplan.json', ralplanDoc);
@@ -469,7 +465,7 @@ async function settleConsensus(run: PreHg1Run, round: Round, blueprint: Fields, 
     summary: '機械ゲート ralplan-check で合意・モデル独立性・事前制約を照合中',
     durationS: null,
   });
-  const gate = await runRalplanCheck(run.ctx, opts.rawIntentPath, ralplanDoc, opts.cliMinReservePermille);
+  const gate = await runRalplanCheck(run.ctx, opts.rawIntentPath, ralplanDoc, opts.cliMinReservePermille, run.priorGuards);
   const durationS = run.secondsSince(startMs);
   await run.save('RalplanCheck.json', gate);
 
@@ -502,23 +498,24 @@ async function settleConsensus(run: PreHg1Run, round: Round, blueprint: Fields, 
     preHg1: roundSummary(run, iteration, 'RALPLAN_CHECK_BLOCKED'),
   });
   round.feedback = { stage: 'ralplan_check', iteration, gate };
-  if (iteration < run.maxIterations) return 'next';
-  return run.finish('RALPLAN_CHECK_BLOCKED', 'ralplan_check', { used: iteration, interview: false, ralplanSha, reserve: true });
+  const pending = Array.isArray(gate.pending_checks) ? gate.pending_checks.filter(record) : [];
+  const macro = pending.some(p => String(p.code).startsWith('PND-MACRO-'));
+  if (!macro && iteration < run.maxIterations) return 'next';
+  return run.finish('RALPLAN_CHECK_BLOCKED', 'ralplan_check', { used: iteration, interview: false, ralplanSha, reserve: true,
+    tail: { pending_checks: pending, hard_blockers: gate.hard_blockers ?? [] } });
 }
 
 /** Critic REJECT (E-02 & E-03: emit live update and preserve full P0/P1 findings!). */
 function reviseAfterRejection(run: PreHg1Run, round: Round, blueprint: Fields, { payload: critic, timing }: Reviewed): StepOutcome {
   const { iteration, view } = round;
   const { findingQueue } = run;
-  const isMacroPending = critic.verdict === 'APPROVE';
-  view.status = isMacroPending ? 'REVISED' : 'REJECTED';
-  closeStage(run, 'critic', 'revised', timing, isMacroPending ? `${iteration} 周目 引き継ぎガード未確認` : `${iteration} 周目 REJECT`);
+  view.status = 'REJECTED';
+  closeStage(run, 'critic', 'revised', timing, `${iteration} 周目 REJECT`);
   const p0List = Array.isArray(view.critic?.p0_loopholes) ? view.critic.p0_loopholes : [];
   emitRole(run, 'critic', {
     model: String(view.critic?.model || run.reviewer.name),
-    action: isMacroPending ? `監査役 · ${iteration} 周目 引き継ぎガード未確認` : `監査役 · ${iteration} 周目 REJECT`,
-    outcome: isMacroPending ? 'MACRO_GUARD_PENDING' : 'REJECT',
-    summary: String(p0List[0] ?? view.critic?.rationale ?? (isMacroPending ? '前 Epoch 引き継ぎガードの組込み確認が未完了です' : '監査役が P0 指摘で差し戻しました')),
+    action: `監査役 · ${iteration} 周目 REJECT`, outcome: 'REJECT',
+    summary: String(p0List[0] ?? view.critic?.rationale ?? '監査役が P0 指摘で差し戻しました'),
     startMs: timing.startMs,
     durationS: timing.durationS,
     ralplanState: 'revised',
@@ -564,6 +561,7 @@ async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
   const planned = await runPlanner(run, round);
   if ('outcome' in planned) return planned.outcome;
   const { blueprint } = planned;
+  await recordRebuttal(run, blueprint);
 
   const challenged = await runChallenger(run, round, blueprint);
   if (challenged.payload.verdict === 'REVISE') return reviseAfterChallenge(run, round, blueprint, challenged);
@@ -579,22 +577,27 @@ async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
 
   const stopped = await recheckBeforeConsensus(run, round.iteration);
   if (stopped) return stopped;
-  // K-62: Reuse oracle_audit_review across iterations when committed verify/ tree SHA is unchanged.
+  // Reuse only the audit of these exact sources, evidence and assigned model.
   let oracleAudit: Fields | undefined;
   if (prefetchedVerify) {
-    if (round.cachedOracleAudit && round.cachedOracleAudit.oSha === prefetchedVerify.oSha) {
+    const key = oracleAuditKey(run, prefetchedVerify.oSha, run.reviewer.alias || run.reviewer.name);
+    if (round.cachedOracleAudit && round.cachedOracleAudit.oSha === key) {
       oracleAudit = round.cachedOracleAudit.review;
     } else {
       oracleAudit = await runOracleAudit(run, round.iteration, prefetchedVerify.oSha, prefetchedVerify.sources);
-      round.cachedOracleAudit = { oSha: prefetchedVerify.oSha, review: oracleAudit };
+      round.cachedOracleAudit = { oSha: key, review: oracleAudit };
     }
   }
   const audited = await runCritic(run, round, blueprint, challenged.payload, oracleAudit);
-  // K-61: Unify with pre_hg1_ralplan.py — Epoch 1 has no prior-epoch macro guards to verify.
-  const epoch = typeof run.interview.epoch === 'number' && Number.isSafeInteger(run.interview.epoch) ? run.interview.epoch : 1;
-  const p0Empty = !Array.isArray(audited.payload.p0_loopholes) || audited.payload.p0_loopholes.length === 0;
-  const macroOk = epoch <= 1 || audited.payload.macro_guards_verified === true;
-  return audited.payload.verdict === 'APPROVE' && p0Empty && macroOk
+  if (await recordReview(run, audited.payload, blueprint)) {
+    round.view.status = 'STOPPED';
+    run.setStage('critic', { status: 'stopped', detail: '重大指摘の根拠または反証を人間が確認してください' });
+    run.emitLive({ action: '監査差し戻し', outcome: 'HUMAN_REVIEW_REQUIRED', node: 'ralplan', role: 'Critic',
+      summary: '重大指摘の根拠と反証を確認してください。機械検査の免除はできません。', ralplanState: 'stopped', hg1: 'plan_incomplete' });
+    return run.finish('CRITIC_REJECTED', 'human_review_required', { used: round.iteration, reserve: true,
+      tail: { review_handoff: run.review, human_decision_required: true } });
+  }
+  return audited.payload.verdict === 'APPROVE' && Array.isArray(audited.payload.p0_loopholes) && !audited.payload.p0_loopholes.length
     ? settleConsensus(run, round, blueprint, audited)
     : reviseAfterRejection(run, round, blueprint, audited);
 }
@@ -605,7 +608,9 @@ export async function runConsensusLoop(run: PreHg1Run): Promise<WorkflowResult> 
   const schemas = { planner: await fetchPrismSchema(run.ctx, 'planner_blueprint'), challenger: await fetchPrismSchema(run.ctx, 'challenger_review'), critic: await fetchPrismSchema(run.ctx, 'critic_review') };
   const repairSchema = run.opts.autoRepairSteps ? await loadRepairSchema(run) : null;
   const completed: JsonValue[] = [];
-  let feedback: JsonValue | null = null;
+  run.review = priorReview(run);
+  run.priorIssueIds = openP0Ids(run);
+  let feedback: JsonValue | null = run.review;
   let cachedOracleAudit: { oSha: string; review: Fields } | null = null;
 
   for (let iteration = 1; iteration <= run.maxIterations; iteration++) {
@@ -621,7 +626,18 @@ export async function runConsensusLoop(run: PreHg1Run): Promise<WorkflowResult> 
       const view: IterationView = { iteration, status: 'RUNNING' };
       run.iterationViews.push(view);
       const round: Round = { iteration, view, schemas, completed, feedback, cachedOracleAudit };
-      outcome = await runRound(run, round);
+      try {
+        outcome = await runRound(run, round);
+      } catch (error) {
+        if (!(error instanceof DecisionChanged)) throw error;
+        view.status = 'STOPPED';
+        cachedOracleAudit = null;
+        run.completedSections = [];
+        run.partialBlueprint = {};
+        feedback = { stage: 'fresh_review_required', reason: error.message };
+        if (iteration === run.maxIterations) return run.finish('CRITIC_REJECTED', 'fresh_review_required', { used: iteration });
+        continue;
+      }
       feedback = round.feedback;
       cachedOracleAudit = round.cachedOracleAudit;
     }
@@ -657,7 +673,7 @@ export async function runOracleAudit(
       snapshot_sha256: run.snapshotSha,
       verify_tree_sha256: verifyTreeSha256,
       verify_sources: verifySources,
-      ...(run.opts.approvedRelaxations.length > 0 ? { approved_relaxations: run.opts.approvedRelaxations } : {}),
+      ...reviewContext(run, 'oracle'),
     },
     normalizeBeforeValidate: run.reviewer.alias ? payload => ({ ...payload, model: run.reviewer.alias }) : undefined,
     validateSemantic: async payload => {

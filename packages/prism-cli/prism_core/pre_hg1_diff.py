@@ -24,9 +24,11 @@ from collections import Counter
 import hashlib
 import json
 import re
-from typing import Any
+from typing import Any, Callable
 
 from .canonical import canonical
+from .plan import TOP_REQUIRED_STAGES
+from .pre_hg1_feasibility import DEFAULT_MIN_RESERVE_PERMILLE
 
 PRE_HG1_DIFF_SCHEMA = 'prism.pre-hg1-diff/v1'
 
@@ -103,6 +105,15 @@ def _parse_simple_yaml_scalars(raw: bytes | None) -> dict[str, int]:
             full_key = '.'.join([k for _, k in stack] + [key])
             out[full_key] = int(m.group(1))
     return out
+
+
+def _budget_fields(raw: bytes | None, parser: Callable[[bytes], Any] | None) -> dict[str, int]:
+    if parser is None:
+        return _parse_simple_yaml_scalars(raw)
+    budget = (parser(raw) if raw else None) or {}
+    if not isinstance(budget, dict):
+        raise ValueError('expected budget mapping')
+    return {key: int(value) for key, value in _flatten_numeric_dict(budget).items()}
 
 
 def _flatten_numeric_dict(obj: Any, prefix: str = '') -> dict[str, str]:
@@ -211,6 +222,7 @@ def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
     scalars: dict[str, tuple[str, int]] = {}  # key -> (typed_val, lineno)
     sweeps: dict[str, tuple[str, list[Any], int]] = {}  # key -> ('num'|'str', sorted_vals, lineno)
     returns: dict[str, list[tuple[str, int]]] = {}  # fn_name -> [(expr_kind, lineno)]
+    assertions: list[str] = []
     assert_count = 0
     trivial_true_asserts = 0
     pass_literals = 0
@@ -263,11 +275,24 @@ def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
             elif len(strs) == len(val_node.elts):
                 sweeps[full_name] = ('str', sorted(set(strs)), lineno)
 
+    bound: set[str] = set()
+    writes: set[int] = set()
+
+    def _binding(key: str, stmt: ast.Assign | ast.AnnAssign) -> None:
+        prefix = lines[stmt.lineno - 1].encode()[:stmt.col_offset]
+        if prefix.strip() or key in bound or '[' in key or (isinstance(stmt, ast.Assign) and len(stmt.targets) != 1):
+            # Changing an existing value is not a declaration of a new constraint.
+            writes.update(range(stmt.lineno, (stmt.end_lineno or stmt.lineno) + 1))
+        bound.add(key)
+        if stmt.value is not None:
+            _record_value(key, stmt.value, stmt.lineno)
+
     def _walk_body(stmts: list[ast.stmt], scope: str) -> None:
         nonlocal assert_count, trivial_true_asserts, pass_literals
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 sub_scope = f'{scope}.{stmt.name}' if scope else stmt.name
+                bound.update(f'{sub_scope}.{arg.arg}' for arg in ast.iter_child_nodes(stmt.args) if isinstance(arg, ast.arg))
                 _walk_body(stmt.body, sub_scope)
             elif isinstance(stmt, ast.ClassDef):
                 sub_scope = f'{scope}.{stmt.name}' if scope else stmt.name
@@ -276,15 +301,15 @@ def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
                 for tgt in stmt.targets:
                     if isinstance(tgt, ast.Name):
                         key = f'{scope}.{tgt.id}' if scope else tgt.id
-                        _record_value(key, stmt.value, stmt.lineno)
+                        _binding(key, stmt)
                     elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
                         sl = tgt.slice
                         if isinstance(sl, ast.Constant) and isinstance(sl.value, (str, int)):
                             key = f'{scope}.{tgt.value.id}[{sl.value}]' if scope else f'{tgt.value.id}[{sl.value}]'
-                            _record_value(key, stmt.value, stmt.lineno)
+                            _binding(key, stmt)
             elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
                 key = f'{scope}.{stmt.target.id}' if scope else stmt.target.id
-                _record_value(key, stmt.value, stmt.lineno)
+                _binding(key, stmt)
             elif isinstance(stmt, ast.Return):
                 fn_key = scope or '<module>'
                 if stmt.value is None:
@@ -296,9 +321,10 @@ def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
                 elif isinstance(stmt.value, ast.Constant) and stmt.value.value is False:
                     kind = 'const_false'
                 else:
-                    kind = 'expr:' + ast.dump(stmt.value, include_attributes=False)[:120]
+                    kind = 'expr:' + ast.dump(stmt.value, include_attributes=False)
                 returns.setdefault(fn_key, []).append((kind, stmt.lineno))
             elif isinstance(stmt, ast.Assert):
+                assertions.append(ast.dump(stmt.test, include_attributes=False))
                 assert_count += 1
                 if isinstance(stmt.test, ast.Constant) and stmt.test.value is True:
                     trivial_true_asserts += 1
@@ -332,10 +358,13 @@ def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
 
     return {
         'parsed': True,
+        'writes': writes,
+        'names': {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)},
         'scalars': scalars,
         'sweeps': sweeps,
         'returns': returns,
         'functions': functions,
+        'assertions': assertions,
         'assert_count': assert_count,
         'trivial_true_asserts': trivial_true_asserts,
         'pass_literals': pass_literals,
@@ -348,22 +377,60 @@ def _line_diff_unclassified(
     vpath: str,
     base_lines: list[str],
     head_lines: list[str],
-    covered_lines: set[int],
+    base_covered: set[int],
+    head_covered: set[int],
 ) -> list[dict[str, Any]]:
     """Surface changed non-comment lines in verify/*.py not already explained by an AST finding.
 
     RB1-10: Uses multiset (Counter) comparison so deleting one duplicate copy of a guard line
     cannot hide behind another identical line elsewhere in the file.
     """
-    def _norm(ln: str) -> str:
-        code = ln.split('#', 1)[0].strip()
-        return ' '.join(code.split())
+    def code_lines(lines: list[str]) -> list[str]:
+        # AST columns are byte offsets. Only strip comments outside string literals.
+        literals: dict[int, int] = {}
+        try:
+            tree = ast.parse('\n'.join(lines))
+        except SyntaxError:
+            return lines.copy()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Constant, ast.JoinedStr)) and node.end_lineno:
+                for line in range(node.lineno, node.end_lineno):
+                    literals[line] = len(lines[line - 1].encode())
+                literals[node.end_lineno] = max(literals.get(node.end_lineno, 0), node.end_col_offset or 0)
+        result = []
+        for line, value in enumerate(lines, 1):
+            raw = value.encode()
+            pos = raw.find(b'#', literals.get(line, 0))
+            result.append((raw if pos < 0 else raw[:pos]).decode().strip())
+        return result
 
-    b_norm = [_norm(x) for x in base_lines]
-    h_norm = [_norm(x) for x in head_lines]
+    b_norm = code_lines(base_lines)
+    h_norm = code_lines(head_lines)
     b_counts = Counter(x for x in b_norm if x)
     h_counts = Counter(x for x in h_norm if x)
-    # Lines whose net count changed (removed or added copies)
+    # Ignore shifts from added/deleted lines, but keep relative order and indentation
+    # of unchanged statements even alongside separately classified limit edits.
+    stable = {line for line, count in b_counts.items() if count == h_counts[line]}
+
+    def retained(lines: list[str], normalized: list[str]) -> list[tuple[int, str]]:
+        return [(len(raw) - len(raw.lstrip()), code) for raw, code in zip(lines, normalized) if code in stable]
+
+    if base_lines != head_lines and (b_counts == h_counts or retained(base_lines, b_norm) != retained(head_lines, h_norm)):
+        try:
+            old = ast.dump(ast.parse('\n'.join(base_lines)))
+            new = ast.dump(ast.parse('\n'.join(head_lines)))
+        except SyntaxError:
+            old, new = '\n'.join(base_lines), '\n'.join(head_lines)
+        if old != new:
+            return [{'file': vpath, 'line': 1, 'before': old, 'after': new}]
+    # A classified addition cannot explain a deletion at the same position, or
+    # cancel the same text in a different scope. Keep compound statements visible.
+    for normalized, covered in ((b_norm, base_covered), (h_norm, head_covered)):
+        for line in covered:
+            if ';' not in normalized[line - 1]:
+                normalized[line - 1] = ''
+    b_counts = Counter(x for x in b_norm if x)
+    h_counts = Counter(x for x in h_norm if x)
     removed_deficit = b_counts - h_counts
     added_surplus = h_counts - b_counts
     unclassified: list[dict[str, Any]] = []
@@ -371,8 +438,6 @@ def _line_diff_unclassified(
     max_len = max(len(base_lines), len(head_lines))
     for idx in range(max_len):
         lineno = idx + 1
-        if lineno in covered_lines:
-            continue
         bl = b_norm[idx] if idx < len(b_norm) else ''
         hl = h_norm[idx] if idx < len(h_norm) else ''
         if bl == hl:
@@ -395,8 +460,8 @@ def _line_diff_unclassified(
         unclassified.append({
             'file': vpath,
             'line': lineno,
-            'before': (base_lines[idx].strip()[:140] if idx < len(base_lines) else '<absent>'),
-            'after': (head_lines[idx].strip()[:140] if idx < len(head_lines) else '<removed>'),
+            'before': (base_lines[idx].strip() if idx < len(base_lines) else '<absent>'),
+            'after': (head_lines[idx].strip() if idx < len(head_lines) else '<removed>'),
         })
     return unclassified
 
@@ -407,6 +472,8 @@ def compute_pre_hg1_condition_diff(
     *,
     base_revision: str = '',
     head_revision: str = '',
+    full: bool = False,
+    parse_budget: Callable[[bytes], Any] | None = None,
 ) -> dict[str, Any]:
     """Mechanically diff Pre-HG1 governance and verify conditions between two committed snapshots."""
     # B-2 / K-05: Track ALL files under governance/ and verify/ (including verify/fixtures/ and non-.py files).
@@ -423,7 +490,7 @@ def compute_pre_hg1_condition_diff(
     unclassified_changes: list[dict[str, Any]] = []
 
     def _item_id(file_path: str, kind: str, target: str, before: str, after: str) -> str:
-        raw = f'{file_path}|{kind}|{target}|{before[:160]}|{after[:160]}'.encode('utf-8')
+        raw = f'{file_path}|{kind}|{target}|{before}|{after}'.encode('utf-8')
         return hashlib.sha256(raw).hexdigest()[:16]
 
     def _add(
@@ -441,9 +508,9 @@ def compute_pre_hg1_condition_diff(
             'file': file_path,
             'kind': kind,
             'target': target,
-            'before': before[:160],
-            'after': after[:160],
-            'detail': detail[:240],
+            'before': before,
+            'after': after,
+            'detail': detail,
         }
         if line is not None:
             entry['line'] = line
@@ -474,16 +541,24 @@ def compute_pre_hg1_condition_diff(
                     _add(relaxations, 'governance/contract.json', 'must_bound_unverified_change', k, m_base[k], m_head[k], f'Must bound {k} changed with unverified direction ({m_base[k]} -> {m_head[k]})')
 
     # 2. governance/budget.yaml
-    b_base = _parse_simple_yaml_scalars(base_files.get('governance/budget.yaml'))
-    b_head = _parse_simple_yaml_scalars(head_files.get('governance/budget.yaml'))
+    b_base = _budget_fields(base_files.get('governance/budget.yaml'), parse_budget)
+    b_head = _budget_fields(head_files.get('governance/budget.yaml'), parse_budget)
+    global_min = 'reserve_policy.min_reserve_permille'
+    for fields in (b_base, b_head):
+        fields.setdefault(global_min, DEFAULT_MIN_RESERVE_PERMILLE)
+        for key in set(b_base) | set(b_head):
+            if key.startswith('reserve_policy.per_axis_min_reserve_permille.'):
+                fields.setdefault(key, fields[global_min])
+            if key.startswith('reserve_policy.fixed_committed.') and key.endswith('.amount'):
+                fields.setdefault(key, 0)
     for k in sorted(set(b_base) | set(b_head)):
         if k in b_base and k not in b_head:
-            _add(other_changes, 'governance/budget.yaml', 'budget_key_removed', k, str(b_base[k]), '<removed>', f'Budget entry {k} removed')
+            _add(relaxations if k.startswith(('total.', 'reserve.')) else other_changes, 'governance/budget.yaml', 'budget_key_removed', k, str(b_base[k]), '<removed>', f'Budget entry {k} removed')
         elif k not in b_base and k in b_head:
             _add(other_changes, 'governance/budget.yaml', 'budget_key_added', k, '<absent>', str(b_head[k]), f'Budget entry {k} added')
         elif b_base[k] != b_head[k]:
             old_v, new_v = b_base[k], b_head[k]
-            if k.startswith(('total.', 'allocations.')):
+            if k.startswith(('total.', 'allocations.', 'reserve_policy.fixed_committed.')):
                 if new_v > old_v:
                     _add(relaxations, 'governance/budget.yaml', 'budget_cap_increased', k, str(old_v), str(new_v), f'Budget ceiling {k} increased ({old_v} -> {new_v})')
                 else:
@@ -570,9 +645,13 @@ def compute_pre_hg1_condition_diff(
         # weakenings (tolerances, max_oracle_amendments, check_stages, check_tiers, waived_stages, timeouts)
         # as relaxations so --fail-on-relaxation and Pi guard catch them fail-closed.
         _TIER_RANK = {'T0': 0, 'T1': 1, 'T2': 2}
-        _TOP_STAGES_SET = frozenset({'drc', 'lvs', 'pex_post_sim'})
+        _TOP_STAGES_SET = frozenset(TOP_REQUIRED_STAGES)
 
         def _is_sensitive_plan_relaxation(path: str, old_val: Any, new_val: Any) -> bool:
+            if path == 'integration_gate.pre_hg1_control_mode':
+                return new_val == 'negative_only' and old_val != 'negative_only'
+            if path == 'abort_policy.stagnation_limit' or (path.startswith('subagent_tasks.') and path.endswith('.max_attempts')):
+                return type(old_val) is int and type(new_val) is int and new_val > old_val
             if path.startswith('measurement_tolerances'):
                 return (type(new_val) is int and (type(old_val) is not int or new_val > old_val))
             if path == 'max_oracle_amendments':
@@ -590,14 +669,29 @@ def compute_pre_hg1_condition_diff(
         def _diff_plan_misc(prefix: str, old_obj: Any, new_obj: Any) -> None:
             if old_obj == new_obj:
                 return
+            # Compare per-check guarantees even if the entire optional mapping disappeared.
+            if prefix.endswith(('.check_stages', '.check_tiers')) and new_obj is None:
+                new_obj = {}
             if isinstance(old_obj, dict) and isinstance(new_obj, dict):
+                if prefix == 'integration_gate':
+                    old_obj = {'pre_hg1_control_mode': 'full', **old_obj}
+                    new_obj = {'pre_hg1_control_mode': 'full', **new_obj}
                 for key in sorted(set(old_obj) | set(new_obj)):
                     sub_path = f'{prefix}.{key}' if prefix else str(key)
                     if key not in old_obj:
                         bkt = relaxations if (key == 'waived_stages' or _is_sensitive_plan_relaxation(sub_path, None, new_obj[key])) else needs_review
                         _add(bkt, 'governance/plan.json', 'plan_field_added', sub_path, '<absent>', str(new_obj[key]), f'plan.json field {sub_path} added')
                     elif key not in new_obj:
-                        bkt = relaxations if prefix in ('', 'integration_gate', 'timeouts') else needs_review
+                        if (prefix == 'integration_gate' and key == 'pre_hg1_negative_only_reason'
+                                and new_obj['pre_hg1_control_mode'] == 'full'):
+                            _add(needs_review, 'governance/plan.json', 'plan_field_removed', sub_path,
+                                 str(old_obj[key]), '<removed>', 'Deferral rationale removed on full verification')
+                            continue
+                        if key in ('check_tiers', 'check_stages') and isinstance(old_obj[key], dict):
+                            _diff_plan_misc(sub_path, old_obj[key], {})
+                            continue
+                        bkt = relaxations if (prefix in ('', 'integration_gate', 'timeouts')
+                                              or _is_sensitive_plan_relaxation(sub_path, old_obj[key], None)) else needs_review
                         _add(bkt, 'governance/plan.json', 'plan_field_removed', sub_path, str(old_obj[key]), '<removed>', f'plan.json field {sub_path} removed')
                     else:
                         _diff_plan_misc(sub_path, old_obj[key], new_obj[key])
@@ -637,9 +731,22 @@ def compute_pre_hg1_condition_diff(
     # 4. verify/*.py (True Python AST diff — catches all 15 J-06 classes fail-closed!)
     verify_py_files = sorted(k for k in changed_files if k.startswith('verify/') and k.endswith('.py'))
     for vpath in verify_py_files:
+        if vpath not in head_files:
+            _add(relaxations, vpath, 'verify_file_removed', vpath, hashlib.sha256(base_files[vpath]).hexdigest(),
+                 '<removed>', f'Verification file {vpath} was deleted ({len(base_files[vpath])} bytes)')
+            continue
+        try:
+            base_files.get(vpath, b'').decode('utf-8')
+            head_files[vpath].decode('utf-8')
+        except UnicodeDecodeError:
+            _add(relaxations, vpath, 'verify_unclassified_code_change', vpath,
+                 hashlib.sha256(base_files[vpath]).hexdigest() if vpath in base_files else '<absent>',
+                 hashlib.sha256(head_files[vpath]).hexdigest(), 'Source cannot be compared as UTF-8')
+            continue
         fb = _extract_ast_facts(base_files.get(vpath))
         fh = _extract_ast_facts(head_files.get(vpath))
-        covered_lines: set[int] = set()
+        base_covered: set[int] = set()
+        head_covered: set[int] = set()
 
         if not fh['parsed']:
             _add(relaxations, vpath, 'verify_syntax_error', vpath, 'valid python', 'syntax error', f'{vpath} failed Python AST parsing')
@@ -651,7 +758,7 @@ def compute_pre_hg1_condition_diff(
         for name in sorted(set(sc_b) | set(sc_h)):
             if name in sc_b and name not in sc_h:
                 bval, bline = sc_b[name]
-                covered_lines.add(bline)
+                base_covered.add(bline)
                 _add(
                     relaxations,
                     vpath,
@@ -664,7 +771,9 @@ def compute_pre_hg1_condition_diff(
                 )
             elif name not in sc_b and name in sc_h:
                 hval, hline = sc_h[name]
-                covered_lines.add(hline)
+                if hline in fh['writes'] or name.rsplit('.', 1)[-1].split('[')[0] in fb.get('names', set()):
+                    continue
+                head_covered.add(hline)
                 _add(
                     tightenings,
                     vpath,
@@ -680,8 +789,8 @@ def compute_pre_hg1_condition_diff(
                 hval, hline = sc_h[name]
                 if bval == hval:
                     continue
-                covered_lines.add(bline)
-                covered_lines.add(hline)
+                base_covered.add(bline)
+                head_covered.add(hline)
                 b_kind, b_body = bval.split(':', 1)
                 h_kind, h_body = hval.split(':', 1)
                 low_name = name.lower()
@@ -740,19 +849,21 @@ def compute_pre_hg1_condition_diff(
         for name in sorted(set(sw_b) | set(sw_h)):
             if name in sw_b and name not in sw_h:
                 _, b_vals, bline = sw_b[name]
-                covered_lines.add(bline)
+                base_covered.add(bline)
                 _add(relaxations, vpath, 'verify_sweep_removed', name, str(b_vals), '<removed>', f'Sweep/corner list {name} removed from {vpath}', line=bline)
             elif name not in sw_b and name in sw_h:
                 _, h_vals, hline = sw_h[name]
-                covered_lines.add(hline)
+                if hline in fh['writes'] or name.rsplit('.', 1)[-1].split('[')[0] in fb.get('names', set()):
+                    continue
+                head_covered.add(hline)
                 _add(tightenings, vpath, 'verify_sweep_added', name, '<absent>', str(h_vals), f'Sweep/corner list {name} added in {vpath}', line=hline)
             else:
                 b_kind, b_vals, bline = sw_b[name]
                 h_kind, h_vals, hline = sw_h[name]
                 if b_kind == h_kind and b_vals == h_vals:
                     continue
-                covered_lines.add(bline)
-                covered_lines.add(hline)
+                base_covered.add(bline)
+                head_covered.add(hline)
                 if b_kind == 'num' and h_kind == 'num':
                     # Strictly expanded numeric sweep (covers >= old range and >= old points) = tightening; otherwise relaxation!
                     old_set = set(b_vals)
@@ -779,15 +890,18 @@ def compute_pre_hg1_condition_diff(
             h_true_items = [(k, ln) for k, ln in ret_h[fn_name] if k in ('const_true', 'const_pass')]
             if len(h_true_items) > b_true_cnt:
                 ln = h_true_items[0][1]
-                covered_lines.add(ln)
+                # A return expression cannot account for its enclosing inline if/else guard.
+                for facts, covered in ((fb, base_covered), (fh, head_covered)):
+                    covered.update(line for _, line in facts['returns'][fn_name]
+                                   if facts['lines'][line - 1].lstrip().startswith('return'))
                 _add(
                     relaxations,
                     vpath,
                     'predicate_replaced_with_true',
                     f'{fn_name}.return',
-                    f'const_true_count={b_true_cnt}',
-                    f'const_true_count={len(h_true_items)}',
-                    f'Function {fn_name} in {vpath} replaced predicate with constant True/Pass (line {ln})',
+                    json.dumps([expr for expr, _ in ret_b[fn_name]]),
+                    json.dumps([expr for expr, _ in ret_h[fn_name]]),
+                    f'Function {fn_name} in {vpath} replaced predicate with constant True/Pass (line {ln}, {b_true_cnt} -> {len(h_true_items)})',
                     line=ln,
                 )
         if fh['assert_count'] < fb['assert_count'] or fh['trivial_true_asserts'] > fb['trivial_true_asserts']:
@@ -796,9 +910,9 @@ def compute_pre_hg1_condition_diff(
                 vpath,
                 'assertion_removed_or_trivialized',
                 f'{vpath}.assert',
-                f'asserts={fb["assert_count"]},trivial={fb["trivial_true_asserts"]}',
-                f'asserts={fh["assert_count"]},trivial={fh["trivial_true_asserts"]}',
-                f'Assertion count decreased or trivialized in {vpath}',
+                json.dumps(fb.get('assertions', [])),
+                json.dumps(fh.get('assertions', [])),
+                f'Assertion count decreased or trivialized in {vpath} ({fb["assert_count"]} -> {fh["assert_count"]})',
             )
 
         # 4d. Worst-case corner tokens reduced anywhere in string literals
@@ -829,7 +943,7 @@ def compute_pre_hg1_condition_diff(
             fn_rets = ret_h.get(fn_name) or []
             only_const_pass = bool(fn_rets) and all(k in ('const_true', 'const_pass') for k, _ in fn_rets)
             for ln in range(start_ln, end_ln + 1):
-                covered_lines.add(ln)
+                head_covered.add(ln)
             if only_const_pass:
                 _add(
                     relaxations,
@@ -837,7 +951,7 @@ def compute_pre_hg1_condition_diff(
                     'predicate_replaced_with_true',
                     f'{fn_name}.return',
                     '<absent>',
-                    'const_true/Pass',
+                    json.dumps([expr for expr, _ in fn_rets]),
                     f'Newly added function {fn_name} in {vpath} unconditionally returns True/Pass',
                     line=start_ln,
                 )
@@ -855,9 +969,12 @@ def compute_pre_hg1_condition_diff(
 
         # 4e. J-06: Surface ANY remaining non-comment code line changes so "not found" != "no change"!
         # B-2: Use content-hash target instead of line numbers so approvals survive line shifts.
-        uncls = _line_diff_unclassified(vpath, fb['lines'], fh['lines'], covered_lines)
+        # A classified value cannot explain an enclosing condition or a re-assignment.
+        base_covered.difference_update(fb.get('writes', ()))
+        head_covered.difference_update(fh.get('writes', ()))
+        uncls = _line_diff_unclassified(vpath, fb['lines'], fh['lines'], base_covered, head_covered)
         if uncls:
-            unclassified_changes.extend(uncls[:32])
+            unclassified_changes.extend(uncls)
             line_nums = ', '.join(f'L{u["line"]}' for u in uncls[:8])
             if len(uncls) > 8:
                 line_nums += f' (+{len(uncls) - 8})'
@@ -868,8 +985,8 @@ def compute_pre_hg1_condition_diff(
                 vpath,
                 'verify_unclassified_code_change',
                 f'{vpath}#{sig_hash}',
-                uncls[0]['before'],
-                uncls[0]['after'],
+                json.dumps([u['before'] for u in uncls], ensure_ascii=False) if len(uncls) > 1 else uncls[0]['before'],
+                json.dumps([u['after'] for u in uncls], ensure_ascii=False) if len(uncls) > 1 else uncls[0]['after'],
                 f'Unclassified verification logic change in {vpath} at {line_nums} (must be reviewed; fail-closed)',
                 line=uncls[0]['line'],
             )
@@ -886,9 +1003,9 @@ def compute_pre_hg1_condition_diff(
                 vpath,
                 'verify_fixture_removed' if vpath.startswith('verify/fixtures/') else 'verify_file_removed',
                 vpath,
-                f'{len(base_files[vpath])} bytes',
+                hashlib.sha256(base_files[vpath]).hexdigest(),
                 '<removed>',
-                f'Verification file {vpath} was deleted',
+                f'Verification file {vpath} was deleted ({len(base_files[vpath])} bytes)',
             )
         elif not in_base and in_head:
             bkt = tightenings if is_bad_fixture else needs_review
@@ -910,8 +1027,8 @@ def compute_pre_hg1_condition_diff(
                 vpath,
                 'verify_bad_fixture_modified' if is_bad_fixture else 'verify_file_modified',
                 vpath,
-                hashlib.sha256(base_files[vpath]).hexdigest()[:12],
-                hashlib.sha256(head_files[vpath]).hexdigest()[:12],
+                hashlib.sha256(base_files[vpath]).hexdigest(),
+                hashlib.sha256(head_files[vpath]).hexdigest(),
                 f'Verification file {vpath} was modified',
             )
 
@@ -922,6 +1039,8 @@ def compute_pre_hg1_condition_diff(
         'other_changes': max(0, len(other_changes) - 64),
         'unclassified_changes': max(0, len(unclassified_changes) - 64),
     }
+    if full:
+        truncated_counts = dict.fromkeys(truncated_counts, 0)
     total_truncated = sum(truncated_counts.values())
     trunc_note = f' (truncated: +{total_truncated} omitted)' if total_truncated > 0 else ''
     summary = (
@@ -930,7 +1049,7 @@ def compute_pre_hg1_condition_diff(
         f'{len(unclassified_changes)} unclassified line(s) '
         f'across {len(changed_files)} tracked governance/verify file(s){trunc_note}'
     )
-    out = {
+    out: dict[str, Any] = {
         'schema': PRE_HG1_DIFF_SCHEMA,
         'base_revision': base_revision,
         'head_revision': head_revision,
@@ -943,12 +1062,18 @@ def compute_pre_hg1_condition_diff(
         'other_change_count': len(other_changes),
         'unclassified_change_count': len(unclassified_changes),
         'truncated_counts': truncated_counts,
-        'relaxations': relaxations[:64],
-        'tightenings': tightenings[:64],
-        'needs_review': needs_review[:64],
-        'other_changes': other_changes[:64],
-        'unclassified_changes': unclassified_changes[:64],
+        'relaxations': relaxations,
+        'tightenings': tightenings,
+        'needs_review': needs_review,
+        'other_changes': other_changes,
+        'unclassified_changes': unclassified_changes,
         'summary': summary,
     }
+    if not full:
+        for key in truncated_counts:
+            out[key] = [
+                {k: v[:240 if k == 'detail' else 160] if k in ('before', 'after', 'detail') else v
+                 for k, v in item.items()} for item in out[key][:64]
+            ]
     canonical(out)
     return out

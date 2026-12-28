@@ -5,6 +5,7 @@ without introducing any dependency cycles.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from hashlib import sha256
 import hmac
 import os
@@ -56,12 +57,41 @@ def compute_runtime_hmac(domain: bytes, body: dict[str, Any]) -> str:
     return hmac.new(resolve_runtime_hmac_key(), domain + canonical(body), sha256).hexdigest()
 
 
+@contextmanager
+def exclusive_cpu_ledger(ledger: Path | None):
+    """Serialize the check, measurement and debit. Never silently restart a known ledger."""
+    if ledger is None:
+        yield
+        return
+    import fcntl
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    marker = ledger.with_name(ledger.name + '.lock')
+    fd = os.open(marker, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, 'r+b') as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError('invalid Pre-HG1 budget lock')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError('Pre-HG1 budget ledger already in use') from exc
+        if stream.read(1) and not ledger.is_file():
+            raise ValueError('missing previously used Pre-HG1 budget ledger')
+        try:
+            yield
+        finally:
+            if not info.st_size and ledger.is_file():
+                stream.write(b'1')
+
+
 def read_pre_hg1_cpu_ledger(ledger: Path) -> int:
     """RA3-01 / K-50: Read and HMAC-verify cumulative Pre-HG1 CPU ledger (fail-closed on tamper/symlink)."""
     if ledger.is_symlink():
         raise ValueError(f'refusing symlinked Pre-HG1 budget ledger: {ledger}')
-    if not ledger.is_file():
+    if not ledger.exists():
         return 0
+    if not ledger.is_file():
+        raise ValueError('invalid Pre-HG1 budget ledger path')
     doc = parse_json(ledger.read_bytes())
     if not isinstance(doc, dict) or doc.get('schema') != PRE_HG1_CPU_LEDGER_SCHEMA:
         raise ValueError('corrupted Pre-HG1 budget ledger schema')
@@ -82,10 +112,11 @@ def write_pre_hg1_cpu_ledger(ledger: Path, total_ms: int) -> None:
     body = {'schema': PRE_HG1_CPU_LEDGER_SCHEMA, 'spent_cpu_ms': int(total_ms)}
     doc = {**body, 'entry_hmac_sha256': compute_runtime_hmac(b'prism-pre-hg1-cpu-ledger-v1:', body)}
     ledger.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ledger.with_name(f'.{ledger.name}.tmp.{os.getpid()}')
-    tmp.write_bytes(canonical(doc) + b'\n')
+    from tempfile import NamedTemporaryFile
+    with NamedTemporaryFile(dir=ledger.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        stream.write(canonical(doc) + b'\n')
     try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    tmp.replace(ledger)
+        tmp.replace(ledger)
+    finally:
+        tmp.unlink(missing_ok=True)

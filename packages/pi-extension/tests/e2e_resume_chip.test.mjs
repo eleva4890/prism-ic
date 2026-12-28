@@ -310,7 +310,18 @@ function readProgress(stateDir) {
   assert.ok(existsSync(chipsDir), 'progress state dir must exist');
   const slug = readdirSync(chipsDir)[0];
   assert.ok(slug, 'a persisted progress.json must exist');
-  return JSON.parse(readFileSync(join(chipsDir, slug, 'progress.json'), 'utf8'));
+  const report = JSON.parse(readFileSync(join(chipsDir, slug, 'progress.json'), 'utf8'));
+  const projection = execFileSync('python3', ['-c', [
+    'import json, sys',
+    'sys.path.insert(0, sys.argv[1])',
+    'from prism_runtime.dashboard_view import project',
+    'print(json.dumps(project("chip", json.load(sys.stdin))))',
+  ].join('\n'), new URL('../../prism-cli/', import.meta.url).pathname], { input: JSON.stringify(report) });
+  const view = JSON.parse(projection);
+  assert.equal(view.states.work, report.status);
+  assert.equal(view.work[report.work_node], report.work[report.work_node]);
+  if (report.status.startsWith('BUDGET_')) assert.equal(view.states.budget, report.status);
+  return report;
 }
 
 test('P1-02: three cumulative single-file trials produce range/cherry-pick/tree and reproduce winning tree', async t => {
@@ -395,7 +406,7 @@ test('P1-02: winning candidate grafted onto an unrelated base is rejected (base 
   });
 
   await assert.rejects(
-    prismRefineBlock.run({ node: 'W_digital', base: head, dry_run_unfrozen: true }, ctx),
+    prismRefineBlock.run({ node: 'W_digital', base: head, dry_run_unfrozen: true, trial_ledger: join(baseDir, 'case-1.jsonl') }, ctx),
     /not a clean descendant of start commit/,
   );
   assert.equal(state.turn, 3, 'all three cumulative trials ran before the drift check');
@@ -422,7 +433,7 @@ test('REG-02: exhausted refine ends in a terminal progress state with the real c
   });
 
   const out = await prismRefineBlock.run(
-    { node: 'W_digital', base: head, dry_run_unfrozen: true, max_attempts: 2 },
+    { node: 'W_digital', base: head, dry_run_unfrozen: true, trial_ledger: join(baseDir, 'case-2.jsonl'), max_attempts: 2 },
     ctx,
   );
   assert.equal(out.report.status, 'exhausted');
@@ -452,7 +463,7 @@ test('REG-02: builder exception must not leave progress stuck at RUNNING with a 
   });
 
   await assert.rejects(
-    prismRefineBlock.run({ node: 'W_digital', base: head, dry_run_unfrozen: true, max_attempts: 2 }, ctx),
+    prismRefineBlock.run({ node: 'W_digital', base: head, dry_run_unfrozen: true, trial_ledger: join(baseDir, 'case-3.jsonl'), max_attempts: 2 }, ctx),
     /simulated builder crash/,
   );
 
@@ -497,14 +508,14 @@ test('W2-F1B: refine stops immediately with status=budget_stopped on compute_bud
           hard_stop: true,
           violations: ['compute_budget_exceeded:cpu_minutes (6120001ms > 120m * 85%)'],
         };
-        return { ...res, stdout: JSON.stringify(parsed) };
+        return { ...res, exitCode: 2, stdout: JSON.stringify(parsed) };
       }
     }
     return res;
   };
 
   const outHardStop = await prismRefineBlock.run(
-    { node: 'W_digital', base: head, dry_run_unfrozen: true, max_attempts: 4 },
+    { node: 'W_digital', base: head, dry_run_unfrozen: true, trial_ledger: join(baseDir, 'case-4.jsonl'), max_attempts: 4 },
     hardStopCtx,
   );
   assert.equal(outHardStop.report.status, 'budget_stopped');
@@ -515,6 +526,10 @@ test('W2-F1B: refine stops immediately with status=budget_stopped on compute_bud
   assert.match(String(outHardStop.report.budget_stop_reason), /compute_budget_exceeded:cpu_minutes/);
   const prog1 = readProgress(stateDir);
   assert.equal(prog1.commit_sha, head);
+  assert.equal(prog1.candidate_commit, outHardStop.report.candidate_commit);
+  assert.notEqual(prog1.candidate_commit, head);
+  assert.equal(outHardStop.report.attempts, 1);
+  assert.equal(outHardStop.report.history.at(-1).candidate_commit, prog1.candidate_commit);
   assert.equal(String(prog1.status).toUpperCase(), 'BUDGET_STOPPED');
 
   // Case 2: real CLI pre-dispatch cap via shared trial_ledger already at max_attempts=4 -> Stage 1 stops with 0 Builder calls.

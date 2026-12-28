@@ -570,6 +570,19 @@ class R16FindingsTests(unittest.TestCase):
                 self.assertEqual(rc, 0, reg)
                 self.assertEqual(reg['status'], 'registered')
 
+                # A manifest cannot change deferred verification obligations before signing.
+                altered = ext / 'altered-manifest.json'
+                altered.write_bytes(canonical({**json.loads(hg1_manifest_path.read_bytes()),
+                                               'hg2_closure_items': [{'id': 'different'}]}))
+                rc, denied = _run_cli(
+                    'hg1-trustful', '--mode', 'chip', '--root', str(repo), '--repo-id', '77',
+                    '--engine-root', str(engine_root), '--engine-sha', engine_sha, '--ci-sha', ci_sha,
+                    '--inspect', '--l1-report', str(l1_path), '--ralplan', str(ralplan_path),
+                    '--hg1-manifest', str(altered), '--skip-interview', '--json',
+                )
+                self.assertEqual(rc, 2)
+                self.assertIn('unbound', denied['error'])
+
                 # F-20: Non-interactive read-only --inspect
                 rc, insp = _run_cli(
                     'hg1-trustful', '--mode', 'chip', '--root', str(repo),
@@ -619,9 +632,10 @@ class R16FindingsTests(unittest.TestCase):
 
                 # F-21 & F-23: Run oracle-dag with verified HG1 Freeze, I_top integration gate, and --artifacts-out
                 art_dir = ext / 'archived_artifacts'
+                trials = ext / 'trial.jsonl'
                 rc, dag_rep = _run_cli(
                     'oracle-dag', '--root', str(repo), '--frozen', head, '--candidate', head,
-                    '--repo-id', '77', '--artifacts-out', str(art_dir), '--json',
+                    '--repo-id', '77', '--artifacts-out', str(art_dir), '--trial-ledger', str(trials), '--json',
                 )
                 self.assertEqual(rc, 0, dag_rep)
                 self.assertTrue(dag_rep['freeze_verified'])
@@ -651,6 +665,30 @@ class R16FindingsTests(unittest.TestCase):
                 self.assertEqual(l0_out['verified_archived_artifacts'], 3)
                 expected_gds_sha = sha256((art_dir / 'I_top/final_gds.gds').read_bytes()).hexdigest()
                 self.assertEqual(l0_out['layer0']['tapeout_artifacts']['final_gds_sha256'], expected_gds_sha)
+
+                self.assertTrue(trials.stat().st_size)
+                sidecar = ext / 'trial.jsonl.budget.json'
+                marker = ext / 'trial.jsonl.budget.json.lock'
+                marker_before = marker.read_bytes()
+                hg2_chip.build_layer0_from_dag(
+                    repo, dag_report_path, hg1_manifest_path, artifacts_dir=art_dir, budget_ledger=sidecar,
+                    spent_cpu_minutes=0, spent_usd_cents=0,
+                )
+                self.assertEqual(marker_before, marker.read_bytes())
+                sidecar.unlink()
+                with self.assertRaisesRegex(ValueError, 'unverified'):
+                    hg2_chip.build_layer0_from_dag(
+                        repo, dag_report_path, hg1_manifest_path, artifacts_dir=art_dir, trial_ledger=trials,
+                        spent_cpu_minutes=0, spent_usd_cents=0,
+                    )
+                self.assertEqual(marker_before, marker.read_bytes())
+                marker.unlink()  # Legacy ledgers also require an intact sidecar. Reading never creates a lock.
+                with self.assertRaisesRegex(ValueError, 'unverified'):
+                    hg2_chip.build_layer0_from_dag(
+                        repo, dag_report_path, hg1_manifest_path, artifacts_dir=art_dir, trial_ledger=trials,
+                        spent_cpu_minutes=0, spent_usd_cents=0,
+                    )
+                self.assertFalse(marker.exists())
 
                 # Build Layer-1 Reviewer audit (with 1 waivable P1 W-01) and run hg2-dossier
                 audit_doc = {

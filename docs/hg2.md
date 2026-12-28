@@ -10,6 +10,8 @@
 
 ## Shared Decision Rules
 
+When a generic chip audit marks an integrity check false, add its name to `integrity_finding_ids` with the IDs of the supporting findings. Each finding needs an `evidence_ref`. A finding may support more than one check if listed for each. All-positive audits need no map. A Layer 0 hard failure still blocks shipment even if the audit is incomplete.
+
 [gates.py](../packages/prism-cli/prism_core/gates.py) recomputes node validity (`Valid`, `Fail`, `Unverified`, `Stale`, `Blocked`) from protected measurements and the frozen DAG, requiring all measurement nodes to descend from Frozen G1 and reach final Integration (separate from search-time [merkle.py](../packages/prism-cli/prism_core/merkle.py)). [decision.py](../packages/prism-cli/prism_core/decision.py) enforces latest-CI agreement, `CanTapeout`, human decision authority, and exact role/SHA-256 agreement across all reviewed artifacts (3 ZIPs for DAC: submission, test, independent LVS). Multi-Work DAG branching/merging is verified in [test_gates.py](../packages/prism-cli/tests/test_gates.py).
 
 ## Isolated Evaluation and Signing
