@@ -15,7 +15,7 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 import yaml
 
 from prism_core.canonical import digest
@@ -80,7 +80,7 @@ def exec_in_sandbox(
         return _exec_oracle(scratch, oracle_cmd, env, timeout=timeout, toolchain_env=toolchain_env)
 
 
-def probe_l1_oracle_controls(files: Files, l1_cmd: str, commit: str, *, timeout: int = 120) -> dict[str, Any]:
+def probe_l1_oracle_controls(files: Files, l1_cmd: str, commit: str, *, timeout: int = 120, check_cpu: Callable[[], None] | None = None) -> dict[str, Any]:
     """Optional frozen positive/negative fixture controls for `verify/run_l1.py` under `verify/fixtures/L1/{good,bad}/`."""
     l1_prefix = f'{FIXTURES_PREFIX}L1/'
     if not any(k.startswith(l1_prefix) for k in files):
@@ -109,6 +109,8 @@ def probe_l1_oracle_controls(files: Files, l1_cmd: str, commit: str, *, timeout:
 
     tc_env = resolve_oracle_toolchain_env(files)
     for variant, expect_clean in (('good', True), ('bad', False)):
+        if check_cpu:
+            check_cpu()
         try:
             meas = exec_in_sandbox(
                 files, overlays[variant], l1_cmd, {'PRISM_STAGE': 'L1', 'PRISM_COMMIT': commit},
@@ -656,18 +658,10 @@ def probe_work_oracle_controls(
     check_mode: str = 'full',
     cache_dir: Path | None = None,
     use_cache: bool = False,
+    check_cpu: Callable[[], None] | None = None,
     progress_emitter: Any = None,
 ) -> dict[str, Any]:
-    """Verify every Work oracle discriminates frozen positive (`good/`) vs negative (`bad/`) fixtures.
-
-    Supports:
-    - Whole-Work controls (`verify/fixtures/<WorkID>/{good,bad}/`)
-    - Per-check controls (`verify/fixtures/<WorkID>/checks/<check_id>/{good,bad}/`)
-    - Formal downstream `negative_only` controls (V-14): when `pre_hg1_control_mode == "negative_only"`
-      on a Work bound to an upstream Work, only `bad/` fixtures are required before HG1 while `good/`
-      is explicitly recorded as deferred until post-HG1 implementation.
-    - Per-Work content-hash caching (V-20) when `use_cache=True` and `cache_dir` is provided.
-    """
+    """Check whole-Work/per-check fixtures, including downstream negative_only and sampled cache hits."""
     work_prefixes = tuple(f'{FIXTURES_PREFIX}{wid}/' for wid in work_ids)
     if not any(k.startswith(work_prefixes) for k in files):
         return {'present': False, 'passed': False, 'results': {}, 'failures': [], 'negative_only_works': {}, 'cache_hits': []}
@@ -704,6 +698,8 @@ def probe_work_oracle_controls(
                 sig_to_rep[sig] = job
 
         def _exec_raw(job: _Job) -> tuple[dict[str, Any] | None, str | None]:
+            if check_cpu:
+                check_cpu()
             if job.variant == 'bad':
                 trivial = _trivial_fixture_error(job.fixture)
                 if trivial:
@@ -849,6 +845,7 @@ def probe_integration_oracle_controls(
     *,
     timeout: int = 120,
     check_mode: str = 'full',
+    check_cpu: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Verify frozen `integration_gate` oracle discriminates `verify/fixtures/<TopIntegrationID>/{good,bad}/` (A-1 / K-11)."""
     ig = plan.get('integration_gate')
@@ -943,6 +940,8 @@ def probe_integration_oracle_controls(
         'bad': 'Unrun',
     }
     for variant in variants:
+        if check_cpu:
+            check_cpu()
         expected = 'Pass' if variant == 'good' else 'Fail'
         try:
             meas = exec_in_sandbox(

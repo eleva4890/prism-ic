@@ -5,7 +5,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import os
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Callable
 
 from prism_core.assurance import independent_reviewer
 from prism_core.canonical import canonical, commit_sha, digest, hex_digest
@@ -46,7 +46,6 @@ from .progress import ProgressEmitter
 from .work_ledger import exclusive_work_ledgers
 from .toolchain_runner import resolve_oracle_toolchain_env
 
-
 def _verify_hg1_freeze(
     root_path: Path | str, *, repo_id: int | None, freeze_attestation: Path | str | None, allow_unfrozen_dry_run: bool,
     frozen_commit: str, work_ids: list[str], frozen_files: dict[str, bytes],
@@ -76,7 +75,6 @@ def _verify_hg1_freeze(
         )
     return False
 
-
 def _load_frozen_governance(
     frozen_files: dict[str, bytes], *, timeout: int | None, include_models: bool = False,
     duration_hints_ms: dict[str, int] | None = None,
@@ -93,7 +91,6 @@ def _load_frozen_governance(
             models_cfg = p_doc['models']
     compiled = compile_execution_graph(nodes, plan, budget, models=models_cfg, duration_hints_ms=duration_hints_ms)
     return nodes, budget, plan, eff_timeout, compiled
-
 
 def run_work_oracle(
     root: Path | str, frozen_revision: str, candidate_revision: str, work_id: str, *,
@@ -188,7 +185,6 @@ def run_work_oracle(
             ))
         return out
 
-
 def _run_frontier_scheduler(ctx: DagRunState, *, max_workers: int, evi_by_work: dict[str, int]) -> None:
     """Execute ready Works asynchronously via the Dependency-Frontier scheduler."""
     f_state = init_frontier_state(ctx.compiled_graph)
@@ -255,7 +251,6 @@ def _run_frontier_scheduler(ctx: DagRunState, *, max_workers: int, evi_by_work: 
                     ctx.quarantined_works[q_wid] = q_roots
                     ctx.trace(q_wid, 'quarantined', done_ms, done_ms, quarantined_by=q_roots, emitter=ctx.emitter)
 
-
 def _run_wave_scheduler(ctx: DagRunState, *, max_workers: int) -> None:
     """Execute ready Works wave-by-wave via the static Wave scheduler with bounded concurrency."""
     for wave in parallel_work_waves(ctx.nodes):
@@ -316,9 +311,9 @@ def _run_wave_scheduler(ctx: DagRunState, *, max_workers: int) -> None:
                 emitter=ctx.emitter, reasons=None if passed else list(res['gate']['reasons']),
             )
 
-
 def run_chip_dag(
     root: Path | str, frozen_revision: str, candidate_revision: str | None = None, *,
+    pre_hg1_cpu_ms: Callable[[], int] | None = None,
     repo_id: int | None = None, allow_unfrozen_dry_run: bool = False, status_only: bool = False,
     receipts_in: Path | str | None = None, receipts_out: Path | str | None = None,
     trial_ledger: Path | str | None = None, budget_ledger: Path | str | None = None,
@@ -333,6 +328,11 @@ def run_chip_dag(
     root_path = Path(root)
     frozen_commit = commit_sha(frozen_revision)
     candidate_commit = commit_sha(candidate_revision or frozen_revision)
+    if pre_hg1_cpu_ms is not None and (
+        not allow_unfrozen_dry_run or candidate_commit != frozen_commit
+        or any(p is not None for p in (repo_id, trial_ledger, budget_ledger, receipts_in, receipts_out))
+    ):
+        raise ValueError('Pre-HG1 CPU accounting requires a standalone unfrozen evidence pass')
     if not 1 <= int(max_workers) <= 8:
         raise ValueError('max_workers must be in [1, 8]')
     if scheduler not in ('frontier', 'wave'):
@@ -393,7 +393,7 @@ def run_chip_dag(
         accountant = BudgetAccountant(
             root_path=root_path, plan=plan, work_ids=work_ids, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
             receipts_in=receipts_in, receipts_out=receipts_out, spent_usd_cents=spent_usd_cents,
-            spent_tokens=spent_tokens, usage_verified=usage_verified, status_only=status_only,
+            spent_tokens=spent_tokens, usage_verified=usage_verified, status_only=status_only, pre_hg1_cpu_ms=pre_hg1_cpu_ms,
         )
         emitter = init_progress_emitter(
             progress_emitter=progress_emitter, progress_out=progress_out, root_path=root_path, frozen_files=frozen_files,
@@ -495,7 +495,6 @@ def run_chip_dag(
         if applied_amendments:
             out_report.update(applied_amendments=applied_amendments, amended_stale_nodes=amended_stale_nodes)
         return out_report
-
 
 def run_chip_pr_ci(
     root: Path | str, base_revision: str, head_revision: str, merge_revision: str, *,
