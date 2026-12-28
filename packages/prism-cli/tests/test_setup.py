@@ -420,6 +420,53 @@ class ScaffoldTests(unittest.TestCase):
             self.assertFalse(conflict['ok'])
             self.assertTrue({'sync', 'vendors'} <= {c['name'] for c in conflict['checks'] if c['status'] == 'FAIL'})
 
+    def test_diagnostics_separate_cascades_and_hide_untrusted_messages(self):
+        self.init()
+        secret = 'https://user:SECRET@example.invalid/ TOKEN=SECRET subprocess stderr'
+        for reason in ('unexpected engine origin', 'installed file differs from pin',
+                       'Git snapshot check failed: cat-file (exit 128)', secret):
+            with (patch('prism_runtime.doctor._pi_rpc', return_value=AVAILABLE),
+                  patch('prism_runtime.doctor._toolchain', side_effect=ValueError(secret)),
+                  patch('prism_runtime.doctor.release.identity', side_effect=ValueError(reason))):
+                code, report = self.cli('doctor', '--strict', '--ci-sha', PIN, '--engine-sha', 'a' * 40)
+                self.assertEqual(code, 1)
+                detail = next(r['detail'] for r in report['checks'] if r['name'] == 'engine')
+                with self.assertRaises(ValueError) as exc:
+                    launch(self.root, self.folder, 'a' * 40, PIN, [], mode='mock')
+                message = str(exc.exception)
+                self.assertNotIn('SECRET', str(report) + message)
+                if reason != secret:
+                    self.assertIn(reason, detail)
+                    self.assertIn(reason, message)
+                causes, effects = message.split('確認できなかった項目')
+                self.assertIn('toolchain', causes)
+                self.assertNotIn('workflow_host', causes)
+                self.assertIn('workflow_host', effects)
+                self.assertIn('entrypoints', effects)
+
+        with (patch('prism_runtime.doctor._pi_rpc', return_value=AVAILABLE),
+              patch('prism_runtime.doctor.release.identity'),
+              patch('prism_runtime.doctor.release.locked', side_effect=ValueError('installed versions differ from pin')),
+              patch('prism_runtime.doctor.release.workflow', side_effect=ValueError(secret)),
+              patch('prism_runtime.doctor.release.extensions', side_effect=ValueError(secret))):
+            with self.assertRaises(ValueError) as exc:
+                launch(self.root, self.folder, 'a' * 40, PIN, [], mode='mock')
+            self.assertIn('installed versions differ from pin', str(exc.exception))
+            self.assertIn('workflow', str(exc.exception))
+            self.assertNotIn('SECRET', str(exc.exception))
+
+        with (patch('prism_runtime.doctor._pi_rpc', side_effect=ValueError(secret)),
+              patch('prism_runtime.doctor.release.identity'), patch('prism_runtime.doctor.release.locked'),
+              patch('prism_runtime.doctor.release.workflow'),
+              patch('prism_runtime.doctor.release.extensions', side_effect=ValueError(secret))):
+            with self.assertRaises(ValueError) as exc:
+                launch(self.root, self.folder, 'a' * 40, PIN, [], mode='mock')
+            causes, effects = str(exc.exception).split('確認できなかった項目')
+            self.assertIn('workflow_host', causes)
+            self.assertIn('  pi', causes)
+            self.assertIn('prism_extension', effects)
+            self.assertNotIn('SECRET', str(exc.exception))
+
     def test_no_interactive_launch_without_worker_preflight(self):
         with (patch('prism_runtime.doctor.sys.argv', ['/bin/true']),
               patch('prism_runtime.doctor._diagnose', return_value=({'ok': True}, [self.folder])),

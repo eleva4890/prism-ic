@@ -312,6 +312,63 @@ def doctor(root, *, mode=None, strict=False, expected_ci=None, engine=None, engi
                          engine=engine, engine_sha=engine_sha)[0]
 
 
+# Only these exact, data-free diagnoses may cross from doctor into launch output.
+_PIN_REASONS = {
+    'unexpected engine origin': 'Engineの取得元が許可されたPRISMリポジトリと一致しません。取得元と配布手順を確認してください。',
+    'separate PRISM checkout and installation required': 'Engineとインストール先をチップから分離してください。',
+    'invalid engine checkout or commit': 'Engineのルートと指定したコミットを確認してください。',
+    'invalid Git commit SHA: expected 40 lowercase hex digits, non-null': '配布版のEngine SHAを指定してください。',
+    'Git snapshot check failed: cat-file (exit 128)': 'Engineに指定SHAのオブジェクトが存在するか確認してください。',
+    'Git snapshot check failed: config (exit 1)': 'Engineの取得元設定を確認してください。',
+    'installed file differs from pin': 'CLIのファイルがEngine SHAと一致しません。固定版を再インストールしてください。',
+    'installed file set differs from pin': 'CLIのファイル構成がEngine SHAと一致しません。固定版を再インストールしてください。',
+    'modified package or dependency declaration': 'パッケージまたは依存関係の宣言を固定版と照合してください。',
+    'missing pinned package': '指定SHAの配布パッケージを確認してください。',
+    'unexpected package link': 'インストール済みパッケージのリンクを確認してください。',
+    'unsupported engine source entry': '配布版のEngineファイル構成を確認してください。',
+    'installed versions differ from pin': 'CLIとPyYAMLの版をuv.lockに合わせてください。',
+    'invalid uv.lock': '配布版の依存関係ファイルを確認してください。',
+}
+_EXTENSION_FAILURE = 'check extension pin and offline npm cache'
+_PIN_DETAILS = {reason: f'{hint} ({reason})' for reason, hint in _PIN_REASONS.items()}
+
+
+def _launch_failure(report):
+    failed = {c['name']: c['detail'] for c in report['checks'] if c['status'] == 'FAIL'}
+    deferred: set[str] = set()
+    if 'engine' in failed:
+        deferred.update(('workflow', 'workflow_host', 'prism_extension', 'entrypoints'))
+    elif 'ci_pin' in failed:
+        deferred.add('workflow')
+    if 'workflow_host' in failed:
+        deferred.update(('prism_extension', 'entrypoints'))
+    elif 'prism_extension' in failed:
+        deferred.add('entrypoints')
+    if 'pi' in failed:
+        deferred.add('models')
+        if failed.get('workflow_host') != _EXTENSION_FAILURE:
+            deferred.add('workflow_host')
+    lines = ['PRISMの起動を中止しました。', '原因']
+    for name, detail in failed.items():
+        if name in deferred:
+            continue
+        if name in ('engine', 'dependencies') and detail in _PIN_DETAILS.values():
+            lines.append(f'  {name} — {detail}')
+        elif name == 'workflow_host' and detail == _EXTENSION_FAILURE:
+            lines.append('  workflow_host — 拡張の固定版とオフラインnpmキャッシュを確認してください。')
+        elif name == 'engine':
+            lines.append('  engine — Engineの取得元・権限・指定SHAを確認してください。')
+        elif name == 'dependencies':
+            lines.append('  dependencies — CLIとPyYAMLのインストール状態を確認してください。')
+        else:
+            lines.append('  ' + name)
+    effects = [name for name in failed if name in deferred]
+    if effects:
+        lines.append('確認できなかった項目　' + ', '.join(effects))
+    lines.append('次の操作　prism doctor --strict で再確認してください。')
+    return '\n'.join(lines)
+
+
 def launch(root, engine, engine_sha, ci_sha, args, *, mode):
     """Keep the exact offline RPC probe tree alive for the interactive child."""
     if mode not in SUPPORTED_MODES:
@@ -323,8 +380,7 @@ def launch(root, engine, engine_sha, ci_sha, args, *, mode):
                                   engine=engine, engine_sha=engine_sha,
                                   trust_override=_parse_pi_trust_override(args))
         if not report['ok'] or not paths:
-            failures = ', '.join(c['name'] for c in report['checks'] if c['status'] == 'FAIL')
-            raise ValueError(f'strict launch check failed: {failures}; run doctor --strict')
+            raise ValueError(_launch_failure(report))
         executable = Path(sys.argv[0]).resolve(strict=True)
         if executable.is_relative_to(root.resolve()) or not os.access(executable, os.X_OK):
             raise ValueError('launch requires an installed external prism executable')
@@ -372,8 +428,9 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
         try:
             fn()
         except ERRORS as exc:
-            # Avoid printing file contents, arbitrary document keys, environment values or child stderr.
-            if 'dubious ownership' in str(exc):
+            if key in ('engine', 'dependencies') and isinstance(exc, ValueError) and str(exc) in _PIN_DETAILS:
+                detail = _PIN_DETAILS[str(exc)]
+            elif 'dubious ownership' in str(exc):
                 detail = (
                     f'{failure}: Git dubious ownership (checkout owned by another UID; '
                     'provision with tools/worker/provision-release.sh read-only bind-mount)'
@@ -517,8 +574,8 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
         try:
             paths = release.extensions(engine, engine_sha, scratch)
             host_error = 'check workflow and role registration'
-        except ERRORS as exc:
-            host_error = f'check extension pin and offline npm cache ({type(exc).__name__})'
+        except ERRORS:
+            host_error = _EXTENSION_FAILURE
     try:
         available, registered = _pi_rpc(paths)
         live = True
