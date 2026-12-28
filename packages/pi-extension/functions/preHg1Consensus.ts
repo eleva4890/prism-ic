@@ -10,7 +10,7 @@ import { type StepOutcome, loadRepairSchema, recheckBeforeConsensus, runRepairSt
 import { PLANNER_SECTIONS, buildSectionSchema, mergePartialBlueprint } from './preHg1Resume.ts';
 import type { Fields, PreHg1Run, WorkflowResult } from './prismPreHg1.ts';
 import { DecisionChanged, modelInterruption, runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
-import { TotalTimeExceeded, ensureTime, remainingTime, bindingGuidance, reviewContext, recordReview, priorReview, openP0Ids, oracleAuditKey } from './preHg1Review.ts';
+import { TotalTimeExceeded, ensureTime, remainingTime, bindingGuidance, citedMaterial, reviewContext, recordReview, priorReview, openP0Ids, oracleAuditKey } from './preHg1Review.ts';
 
 type RoleId = 'planner' | 'challenger' | 'critic';
 
@@ -272,7 +272,7 @@ function recordRound(
   round: Round,
   blueprint: Fields,
   challenger_review: Fields,
-  critic_review: Fields,
+  critic_review: Fields, review_material: Fields,
   oracle_audit_review?: Fields,
 ) {
   round.completed.push({
@@ -283,7 +283,7 @@ function recordRound(
     walking_skeleton_evidence: run.evidence.walking_skeleton_evidence ?? {},
     measured: { oracle_controls: run.evidence.oracle_controls ?? {} },
     challenger_review,
-    critic_review,
+    critic_review, review_material,
     ...(oracle_audit_review ? { oracle_audit_review } : {}),
   });
 }
@@ -304,6 +304,16 @@ async function runCritic(
   );
   const expectedModel = alias || name;
   const priorCritic = [...round.completed].reverse().map(c => (record(c) && record(c.critic_review) ? c.critic_review : null)).find(Boolean) ?? null;
+  const data = {
+    iteration,
+    ...reviewContext(run, 'critic'), prior_objections: run.review, open_p0_ids: openP0Ids(run),
+    ...(round.issues ? { issues: round.issues, planner_responses: round.responses ?? [] } : {}),
+    assigned_model: expectedModel,
+    snapshot_sha256: run.snapshotSha,
+    blueprint, challenge,
+    ...(priorCritic ? { prior_critic_review: priorCritic } : {}),
+    ...(oracleAudit ? { oracle_audit_review: oracleAudit } : {}),
+  };
   const reply = await runStructuredSubagent(run.ctx, {
     role: 'prism-reviewer',
     mode: 'pre_hg1_critic',
@@ -318,7 +328,7 @@ async function runCritic(
       'Aim for 600 characters in rationale and 480 per P0 summary. Preserve the evidence within the schema limits. ' +
       'Every P0 needs a stable ID, scope and checkable evidence in summary. Explain promotions and new P0s by changes or prior oversight. ' +
       (openP0Ids(run).length ? 'Answer each open_p0_id once in prior_issue_reviews. Resolve only with a current evidence_ref, otherwise use unresolved or needs_human and REJECT. ' : '') +
-      'Give evidence_ref for new findings where possible. JSON Pointer supports dotted keys. ' +
+      'Give evidence_ref for new findings where possible. Use /measured/negative_coverage/0/failed or oracle_audit_review.findings[ORC-02]. Separate paths with semicolons. ' +
       '(measured.walking_skeleton_evidence, feasibility, blueprint, oracle_audit_review correspond to walking_skeleton_evidence, feasibility_evidence, planner_blueprint, oracle_audit_review). ' +
       'HG1 is kickoff authorization (4 questions: unambiguous spec, oracle discriminates good/bad, realistic budget, bounded loss). ' +
       'APPROVE recommends kickoff with no serious objection. REJECT recommends against kickoff on supported substantial grounds. ' +
@@ -329,16 +339,7 @@ async function runCritic(
       '(never copy challenger_review.model or prism-architect/prism-builder models) and echo the exact snapshot_sha256. ' +
       'Set requires_repo_edit=true ONLY if fixing a kickoff P0 defect requires modifying committed governance/* or verify/* files; ' +
       'set requires_repo_edit=false when revising planner_blueprint alone suffices.',
-    data: {
-      iteration,
-      ...reviewContext(run, 'critic'), prior_objections: run.review, open_p0_ids: openP0Ids(run),
-      ...(round.issues ? { issues: round.issues, planner_responses: round.responses ?? [] } : {}),
-      assigned_model: expectedModel,
-      snapshot_sha256: run.snapshotSha,
-      blueprint, challenge,
-      ...(priorCritic ? { prior_critic_review: priorCritic } : {}),
-      ...(oracleAudit ? { oracle_audit_review: oracleAudit } : {}),
-    },
+    data,
     // Host-authoritative model attribution: prismGuardHooks locks dispatch to HEAD:prism.json prism-reviewer,
     // preventing LLMs (e.g. Gemini) from triggering spurious same_vendor_critic retries by echoing challenge.model.
     // Cross-vendor enforcement stays 100% fail-closed because the alias comes from committed HEAD:prism.json.
@@ -358,7 +359,7 @@ async function runCritic(
   endRole(run, 'critic', iteration);
   emitRole(run, 'critic', { action: '監査票を記録', outcome: String(reply.payload.verdict),
     summary: String(reply.payload.rationale), startMs, durationS: timing.durationS });
-  recordRound(run, round, blueprint, challenge, reply.payload, oracleAudit);
+  recordRound(run, round, blueprint, challenge, reply.payload, citedMaterial(data, reply.payload), oracleAudit);
   return { payload: reply.payload, timing };
 }
 
@@ -613,7 +614,7 @@ export async function runConsensusLoop(run: PreHg1Run): Promise<WorkflowResult> 
   run.review = priorReview(run);
   run.priorIssueIds = openP0Ids(run);
   const prior = rows(run.review?.issues).filter(i => run.priorIssueIds.includes(String(i.id)) && i.severity === 'P0')
-    .map(({ id, scope, summary }) => ({ id, scope, summary }));
+    .map(({ id, scope, summary, evidence_ref }) => ({ id, scope, summary, ...(evidence_ref ? { evidence_ref } : {}) }));
   let feedback: JsonValue | null = run.review;
   let cachedOracleAudit: { oSha: string; review: Fields } | null = null;
 

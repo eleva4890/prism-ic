@@ -129,7 +129,7 @@ export function priorReview(run: PreHg1Run): Fields | null {
   const background = rows(data.issues).filter(row => row.state === 'resolved_by_evidence')
     .map(row => select(row, ['id','severity','scope','summary','evidence']));
   const issues: Fields[] = rows(data.issues).filter(row => row.state !== 'resolved_by_evidence').map(row => ({
-    ...select(row, ['id','severity','scope','summary','evidence','reason','rebuttal']),
+    ...select(row, ['id','severity','scope','summary','evidence','evidence_ref','reason','rebuttal']),
     state: 'unresolved',
   }));
   const ids = issues.filter(row => row.severity === 'P0').map(row => row.id);
@@ -165,7 +165,7 @@ export async function recordReview(run: PreHg1Run, critic: Fields, responses: Fi
     const addressed = answer?.disposition === 'resolved' && !p0.some(row => row.id === item.id);
     hold ||= !addressed;
     issues.push({ ...item, state: addressed ? 'resolved_by_evidence' : 'human_decision',
-      reason: answer?.reason ?? reason, evidence_ref: answer?.evidence_ref ?? null, rebuttal: responses.find(r => r.issue_id === 'critic:1:' + item.id) ?? null });
+      reason: answer?.reason ?? reason, response_evidence_ref: answer?.evidence_ref ?? null, rebuttal: responses.find(r => r.issue_id === 'critic:1:' + item.id) ?? null });
   }
   for (const row of p0) {
     if (active.has(String(row.id))) continue;
@@ -220,4 +220,19 @@ export function applyPlanLimits(run: PreHg1Run, plan: Fields) {
   if (opts.wrapUpSec === null) {
     run.wrapUpSec = limit(null, 'wrap_up_sec', 600) ?? Math.min(120, Math.max(1, Math.floor(run.stepSec / 3)));
   }
+}
+
+// Preserve only cited input sections. Canonical plan, ballots and controls are already in the round.
+export function citedMaterial(data: Fields, ballot: Fields): Fields {
+  const refs = rows(ballot.p0_loopholes).map(row => String(row.evidence_ref ?? ''));
+  const recorded = new Set(['iteration', 'snapshot_sha256', 'feasibility', 'blueprint', 'challenge', 'oracle_audit_review']);
+  const material: Fields = {};
+  for (const [key, value] of Object.entries(data)) {
+    if (recorded.has(key) || !refs.some(ref => ref.includes(key))) continue;
+    if (key === 'measured') {
+      const { walking_skeleton_evidence, oracle_controls, ...rest } = object(value);
+      material.measured = rest;
+    } else material[key] = value;
+  }
+  return material;
 }

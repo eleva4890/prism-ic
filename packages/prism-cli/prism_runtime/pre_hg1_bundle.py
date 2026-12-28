@@ -340,6 +340,7 @@ def _review_summary(ssot, record, comparison):
     import json
     from collections import Counter
 
+    from prism_core.review_references import LABELS
     items = ssot['review_dissent']
     owners = ssot.get('owner_assumptions', [])
     review = manifest_review(ssot)
@@ -364,8 +365,13 @@ def _review_summary(ssot, record, comparison):
     if not last['planner_blueprint']['pre_mortem']:
         lines.append('- Pre-Mortem リスク分析の提示なし')
     lines.extend(_binding_summary(comparison))
+    displayed = []
+    for item in items:
+        status = item['reference_status'] if item['evidence_ref'] else 'unspecified'
+        checks = [{**c, '照合': LABELS[c['status']]} for c in item.get('reference_checks', [])]
+        displayed.append({**item, 'reference_status': status, '参照照合': LABELS[status], 'reference_checks': checks})
     for title, rows in [('持ち主の判断が必要な前提（全巡）', owners),
-                        ('全巡の重大異議と回答（missing は根拠参照なし）', items),
+                        ('全巡の重大異議と回答（参照先の確認は指摘の妥当性を保証しません）', displayed),
                         ('検証先未確認・中断巡の提案', ssot['unconfirmed_items']),
                         ('負例の失敗確認・未確認・記録不足（参考）', ssot['negative_coverage'])]:
         lines.extend(['', '## ' + title, ''])

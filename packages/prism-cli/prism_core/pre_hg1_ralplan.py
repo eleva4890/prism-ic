@@ -380,6 +380,11 @@ def _validate_iteration(it: dict[str, Any], idx: int, policy: dict[str, Any]) ->
     }
     if isinstance(it, dict) and 'oracle_audit_review' in it:
         allowed_it.add('oracle_audit_review')
+    if isinstance(it, dict) and 'review_material' in it:
+        allowed_it.add('review_material')
+        saved = it['review_material']
+        if not isinstance(saved, dict) or not isinstance(saved.get('measured', {}), dict):
+            raise ValueError('invalid review display material')
     if isinstance(it, dict) and 'measured' in it:
         allowed_it.add('measured')
         fields(it['measured'], {'oracle_controls'}, 'measured')
@@ -782,9 +787,11 @@ def validate_ralplan_record(
     if fe_eval['feasible']:
         for reviewed in iters:
             _classify_reviews(risks, reviewed, ep, models, prior_guards)
-    dissent = review_dissent(ralplan, bool(ep > 1 and prior_guards and prior_guards.get('promoted_assertions')))
+    macro = bool(ep > 1 and prior_guards and prior_guards.get('promoted_assertions'))
     closures, notes = closure_items(iters, plan, ralplan.get('interruption', {}))
     controls = last.get('measured', {}).get('oracle_controls', {})
+    negative_rows = negative_coverage(plan, controls)
+    dissent = review_dissent(ralplan, macro, negative_rows if plan and 'measured' in last else None)
     if plan:
         available = gates(plan)
         for coverage in bp['planned_coverage']:
@@ -815,7 +822,7 @@ def validate_ralplan_record(
         'oracle_audit_requested': oracle,
         'hg2_closure_items': closures,
         'unconfirmed_items': notes,
-        'negative_coverage': negative_coverage(plan, controls),
+        'negative_coverage': negative_rows,
         'max_iterations': max_iters,
         'snapshot_sha256': last['snapshot_sha256'],
         'min_reserve_permille': policy['min_reserve_permille'],

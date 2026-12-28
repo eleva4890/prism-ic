@@ -319,3 +319,48 @@ class ReviewTests(unittest.TestCase):
         gate = self.evaluate()
         self.assertFalse(gate['freeze_allowed'])
         self.assertEqual(len(gate['owner_assumptions']), 2)
+
+    def test_critic_citations_are_distinct_from_resolution_evidence(self):
+        from prism_core.review_facts import resolve_reference
+        from prism_core.review_references import display_reference
+        it = dict(planner_blueprint={'options': [{'id': 'opt'}]},
+                  oracle_audit_review={'findings': [{'id': 'ORC-02', 'file.name': 'verify'}]},
+                  review_material={'kickoff_comparison': {'upstream': [{'receipt_inputs': []}]},
+                                   'measured': {'negative_coverage': [{'failed': []}, {'failed': ['DRC']}]}})
+        for ref, status in [
+            ('/measured/negative_coverage/0/failed', 'present'),
+            ('/facts/measured/negative_coverage/0/failed', 'present'),
+            ('measured.negative_coverage[0,1].failed', 'present'),
+            ('blueprint.options[0] / measured.negative_coverage', 'present'),
+            ('kickoff_comparison.upstream[0] vs blueprint.options', 'present'),
+            ('not a path vs blueprint.options', 'malformed'),
+            ('/oracle_audit_review/findings/0/file.name', 'present'),
+            ('oracle_audit_review.findings[ORC-02] (verify/check.py); blueprint.options.0', 'present'),
+            ('kickoff_comparison.upstream[0].receipt_inputs; unknown.path', 'partial'),
+            ('measured.negative_coverage[0]; concerns remain', 'partial'),
+            ('oracle_audit_review.findings[ORC-03]', 'missing'),
+            ('not a path', 'malformed'), ('/a~3b', 'malformed'), ('', 'unspecified')]:
+            with self.subTest(ref=ref):
+                self.assertEqual(display_reference(it, ref, None)['reference_status'], status)
+        it['oracle_audit_review']['findings'].append({'id': 'ORC-02'})
+        self.assertEqual(display_reference(it, 'oracle_audit_review.findings[ORC-02]', None)['reference_status'],
+                         'malformed')
+        for ref in ('measured.negative_coverage.0.failed', 'kickoff_comparison.upstream.0',
+                    'review_material.measured.negative_coverage.0', 'challenge.verdict'):
+            self.assertFalse(resolve_reference(it, ref))
+        for incomplete in ({}, {'review_material': {'kickoff_comparison': None}}, {'iteration': 0}):
+            self.assertEqual(display_reference(incomplete, 'kickoff_comparison.upstream', None)['reference_status'],
+                             'unavailable')
+
+    def test_reference_text_and_results_survive_dossier(self):
+        ref = 'measured.negative_coverage[0].failed; no such path'
+        self.first['measured'] = dict(oracle_controls={'results': {}})
+        self.cr.update(verdict='REJECT', p0_loopholes=[dict(id='C', scope='Top', summary='review', evidence_ref=ref)])
+        b = compile_hg1_pdr_bundle(root=self.chip, intent_spec=self.intent, ralplan=self.rp)
+        self.assertIsInstance(self.evaluate()['negative_coverage'], list)
+        self.assertEqual(self.evaluate()['negative_coverage'], b['ssot']['negative_coverage'])
+        issue = b['ssot']['review_dissent'][0]
+        self.assertEqual(issue['evidence_ref'], ref)
+        self.assertEqual([r['status'] for r in issue['reference_checks']], ['present', 'malformed'])
+        self.assertIn('一部確認済み', b['review_html'])
+        self.assertTrue(b['ssot']['freeze_allowed'])

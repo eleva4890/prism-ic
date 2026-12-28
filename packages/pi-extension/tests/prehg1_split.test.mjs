@@ -264,7 +264,7 @@ test('86 full permissions bind long values, including the last item. Missing rec
 
 test('same issue has one reconsideration, survives explicit handoff, and never grants approval', async () => {
   const reject = { ...APPROVE, verdict: 'REJECT', rationale: 'required negative missing at W_a'.padEnd(1024, '長'),
-    p0_loopholes: [{ id: 'C7', scope: 'W_a', summary: 'oracle_controls.results.W_a lacks a negative check'.padEnd(1024, '長') }] };
+    p0_loopholes: [{ id: 'C7', scope: 'W_a', evidence_ref: 'measured.negative_coverage[0]', summary: 'oracle_controls.results.W_a lacks a negative check'.padEnd(1024, '長') }] };
   const plan = { options: [], pre_mortem: [], adr: { decision: 'A', why_chosen: 'C7 rebuttal: inspect bad_failed_checks' } };
   const first = host({ replies: { pre_hg1_critic: [reject], pre_hg1_plan: [plan] } });
   const held = await first.run({ max_iterations: 5 });
@@ -285,6 +285,7 @@ test('same issue has one reconsideration, survives explicit handoff, and never g
   assert.deepEqual(second.modes(), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
   const sent = JSON.parse(second.log.shell.find(c => c.cmd.includes('ralplan-check')).payloadText);
   assert.equal(sent.prior_issues[0].summary, reject.p0_loopholes[0].summary);
+  assert.equal(sent.prior_issues[0].evidence_ref, reject.p0_loopholes[0].evidence_ref);
   assert.deepEqual(sent.iterations[0].measured.oracle_controls, controls);
   assert.equal(resumed.report.freeze_allowed, true);
   assert.ok(second.log.shell.some(c => c.cmd.includes('--review-context') && c.env.PRISM_SCHEMA_NAME === 'critic_review'));
@@ -1268,4 +1269,13 @@ test('Pi and Core count characters in the Critic text limits', async () => {
   const schema = { type: 'string', maxLength: 1024 };
   assert.deepEqual(validateJsonSchemaSubset(schema, text), []);
   assert.ok(validateJsonSchemaSubset(schema, text + '字').length);
+});
+
+test('Critic reference material keeps the exact cited context without duplicating canonical measurements', async () => {
+  const { citedMaterial } = await import('../functions/preHg1Review.ts');
+  const data = { kickoff_comparison: { upstream: [{ receipt_inputs: [] }] }, blueprint: { options: [] },
+    measured: { negative_coverage: [{ failed: ['DRC'] }], oracle_controls: { results: {} } }, human_intent: {} };
+  const ballot = { p0_loopholes: [{ evidence_ref: '/kickoff_comparison/upstream/0; measured.negative_coverage[0]' }] };
+  assert.deepEqual(citedMaterial(data, ballot), { kickoff_comparison: data.kickoff_comparison,
+    measured: { negative_coverage: data.measured.negative_coverage } });
 });

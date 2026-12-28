@@ -2,6 +2,7 @@
 from typing import Any
 
 from .canonical import digest, fields
+from .review_references import display_reference
 
 CRITIC_TEXT_LIMIT = 1024
 
@@ -142,7 +143,7 @@ def closure_items(rounds: list[Row], plan: Row | None, incomplete: Row) -> tuple
     return required, notes
 
 
-def review_dissent(record: Row, macro: bool) -> list[Row]:
+def review_dissent(record: Row, macro: bool, coverage: list[Row] | None = None) -> list[Row]:
     """Keep every origin. Only the corresponding completed reviewer can close an issue."""
     rounds = record['iterations']
     partial = record.get('interruption', {})
@@ -155,18 +156,22 @@ def review_dissent(record: Row, macro: bool) -> list[Row]:
         if any(old['issue_id'] == key for old in issues):
             raise ValueError('duplicate review issue ID')
         status = 'interrupted' if it is partial else 'unresolved'
+        # Recommendations and boolean objections have no citation field in their ballot.
+        reference = (display_reference(it, ref, coverage) if role in ('critic', 'oracle')
+                     else {'reference_status': 'missing'})
         issues.append(dict(issue_id=key, source_id=ident, iteration=number, role=role, scope=scope,
                            summary=text, severity=severity, evidence_ref=ref, required_bad_fixture=fixture,
-                           reference_status='present' if resolve_reference(it, ref) else 'missing',
+                           **reference,
                            requires_repo_edit=edit, state=status))
 
     prior = record.get('prior_issues', [])
     if not isinstance(prior, list) or [p['id'] for p in prior] != record.get('prior_issue_ids', []):
         raise ValueError('handoff must include the original P0 issues')
     for p in prior:
-        fields(p, {'id', 'scope', 'summary'}, 'prior P0')
+        fields(p, {'id', 'scope', 'summary'} | ({'evidence_ref'} if 'evidence_ref' in p else set()), 'prior P0')
+        ref = review_line(p['evidence_ref'], 'prior reference', 256) if 'evidence_ref' in p else ''
         add('critic', {'iteration': 0}, p['id'], review_line(p['scope'], 'scope', 64),
-            review_line(p['summary'], 'summary', CRITIC_TEXT_LIMIT))
+            review_line(p['summary'], 'summary', CRITIC_TEXT_LIMIT), ref=ref)
     for it in rounds + ([partial] if partial else []):
         num = it['iteration']
         ch = it.get('challenger_review', {})

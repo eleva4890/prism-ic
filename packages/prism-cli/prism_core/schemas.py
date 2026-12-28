@@ -450,7 +450,10 @@ def export_json_schema(
 
     elif schema_name == 'critic_review':
         finding = _obj({'id': _str(1, 48), 'scope': _str(1, 64), 'summary': _str(1, 480)})
-        major = _obj({**finding['properties'], 'summary': _str(1, CRITIC_TEXT_LIMIT), 'evidence_ref': _str(1, 256)},
+        major = _obj({**finding['properties'], 'summary': _str(1, CRITIC_TEXT_LIMIT),
+                      'evidence_ref': {**_str(1, 256), 'description': (
+                          'Cite input locations, e.g. /measured/negative_coverage/0/failed or '
+                          'oracle_audit_review.findings[ORC-02]. Separate paths with a semicolon.')}},
                      required=['id', 'scope', 'summary'])
         cr_model_field: dict[str, Any] = _str(1, 120)
         if isinstance(models, dict):
