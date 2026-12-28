@@ -54,7 +54,7 @@ def _render_json(value, depth):
     if isinstance(value, dict):
         if not value:
             return '{}'
-        if depth >= 10 and 'type' in value and all(isinstance(v, (str, int)) for v in value.values()):
+        if depth >= 8 and 'type' in value and all(isinstance(v, (str, int)) for v in value.values()):
             # Keep deeply nested scalar schema declarations on one readable line.
             inline = json.dumps(value, sort_keys=True, ensure_ascii=False)
             if len(inline) + depth <= _INLINE_LIST_LIMIT:

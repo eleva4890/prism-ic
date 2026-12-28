@@ -47,8 +47,11 @@ export type IterationView = {
 
 export const ROLE_TIMEOUT_MS = 600_000;
 
-export function formatBlockedSummary(header: string, reasons: BlockedReason[]): string {
-  const lines = [header];
+export function formatBlockedSummary(header: string, reasons: BlockedReason[], coverage?: unknown): string {
+  const preview = record(coverage)
+    ? ` 仕様の検証先（参考） 必須 ${coverage.bound_hard_specs}/${coverage.hard_specs}、目標 ${coverage.bound_target_specs}/${coverage.target_specs}`
+    : '';
+  const lines = [header + preview];
   reasons.slice(0, 16).forEach((r, idx) => {
     const vals = r.actual ? `${r.actual}${r.threshold ? `（${r.threshold}）` : ''}` : r.code;
     lines.push(`  ${idx + 1}. [${r.owner === 'human' ? '人間判断' : 'AI 対応'}] ${r.target} · ${r.code} · ${vals}`);

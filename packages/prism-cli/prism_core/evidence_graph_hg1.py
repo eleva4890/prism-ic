@@ -292,18 +292,20 @@ def _planned_coverage_rows(bp: dict[str, Any], ws_ev: dict[str, Any]) -> list[di
 
 def _add_assumptions(g: GraphBuilder, bp: dict[str, Any], intent_spec: dict[str, Any], cur_art_id: str) -> None:
     seen_asm: set[str] = set()
-    for asm in bp['assumptions_and_exclusions']:
+    for idx, asm in enumerate(bp['assumptions_and_exclusions'], 1):
         aid = asm['id']
+        node_id = f'ASM_DUP:{idx}' if aid in seen_asm else f'ASM:{aid}'
         seen_asm.add(aid)
         st = 'Verified' if (not asm['accepted_at_hg1'] and asm['must_verify_in_work']) else 'Unverified'
         asm_node = g.add_node(
-            f'ASM:{aid}',
+            node_id,
             'Assumption',
             'mechanical',
             asm['scope'],
             st,
             asm['summary'],
-            {'accepted_at_hg1': asm['accepted_at_hg1'], 'must_verify_in_work': asm['must_verify_in_work']},
+            {**({'source_id': aid} if node_id.startswith('ASM_DUP:') else {}),
+             'accepted_at_hg1': asm['accepted_at_hg1'], 'must_verify_in_work': asm['must_verify_in_work']},
         )
         g.add_edge(cur_art_id, asm_node, 'assumes')
     for ex in intent_spec.get('exclusions') or []:
@@ -533,6 +535,9 @@ def compile_hg1_evidence_graph(
             'tradeoff_hierarchy': intent_spec['tradeoff_hierarchy'],
             'eco_context': intent_spec.get('eco_context'),
             'pre_hg1_clear': gate['freeze_allowed'],
+            'review': {k: gate[k] for k in ('review_status', 'review_dissent', 'selected_iteration', 'reconsideration',
+                                            'oracle_audit_requested', 'hg2_closure_items', 'unconfirmed_items',
+                                            'negative_coverage', 'owner_assumptions') if k in gate},
             'infeasible': not feasibility['feasible'],
             'min_raw_reserve_permille': int(feasibility.get('min_raw_reserve_permille', min_ax_pm)),
             'min_axis_reserve_permille': feasibility['min_axis_reserve_permille'],
@@ -553,7 +558,7 @@ def compile_hg1_evidence_graph(
             'ralplan_sha256': ralplan_gate['ralplan_sha256'],
             'all_can_tapeout': False,
             'hg1_freeze_intact': gate['freeze_allowed'],
-            'reviewer_verdict': 'PASS_TO_HUMAN' if cr_rev['verdict'] == 'APPROVE' else 'BLOCK',
+            'reviewer_verdict': 'PASS_TO_HUMAN' if cr_rev['verdict'] == 'APPROVE' else 'DISSENT',
             'reviewer_model': cr_rev['model'],
             'reviewer_p0_count': len(cr_rev['p0_loopholes']),
             'stale_scopes': [],

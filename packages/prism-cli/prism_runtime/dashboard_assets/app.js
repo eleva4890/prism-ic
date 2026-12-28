@@ -186,7 +186,7 @@ function nodeState(node) {
   if (node.id === 'ralplan') {
     if (view.states?.ralplan) return view.states.ralplan;
     const st = view.pre_hg1_summary?.ralplan_status;
-    if (st === 'CONSENSUS_APPROVED') return 'done';
+    if (st === 'REVIEW_COMPLETE') return 'done';
     if (st === 'RUNNING') return 'running';
     if (st === 'REVISE_REQUIRED' || st === 'CRITIC_REJECTED' || st === 'COMMIT_REVISION_REQUIRED') return 'revised';
     if (st === 'MECHANICAL_BLOCKED' || st === 'ESCALATED_INFEASIBLE') return 'stopped';
@@ -196,7 +196,7 @@ function nodeState(node) {
     const raw = view.states?.hg1;
     const approvedSet = new Set(['frozen', 'READY_TO_FREEZE', 'READY_WITH_ASSUMPTIONS', 'ready_for_review', 'ready_for_checkpoint', 'awaiting_human_signature', 'approved_pending_merge']);
     if (hasPreHg1DagNodes(view) && (!raw || !approvedSet.has(raw))) {
-      const consensusOk = view.pre_hg1_summary?.ralplan_status === 'CONSENSUS_APPROVED' && view.pre_hg1_summary?.freeze_allowed === true;
+      const consensusOk = view.pre_hg1_summary?.ralplan_status === 'REVIEW_COMPLETE' && view.pre_hg1_summary?.freeze_allowed === true;
       if (!consensusOk) return raw === 'EXPLORATION_BLOCKED' ? 'EXPLORATION_BLOCKED' : 'plan_incomplete';
     }
     return raw;
@@ -1099,6 +1099,12 @@ function renderPreHg1(data) {
     } else if (typeof pre.min_reserve_pct === 'number') {
       resLabel = pre.min_reserve_pct + '%';
       resBad = pre.min_reserve_pct * 10 < reqPm;
+    }
+    const review = pre.review_status;
+    if (review?.independent) {
+      addKpi('機械検査 / 独立監査 / Oracle', [review.mechanical, review.independent, review.oracle].join(' · '));
+      addKpi('AI勧告 / 再審議 / HG1', [review.recommendation, review.reconsideration, view.states?.hg1 === 'frozen' ? 'approved' : review.hg1].join(' · '));
+      addKpi('異議　解消 / 未解決 / 説明なし / 中断', [review.resolved, review.unresolved, review.disappeared, review.interrupted].join(' / '));
     }
     addKpi('抜け穴ロック / 最小実余白', `${pre.pre_mortem_bound}/${pre.pre_mortem_total} 件 · 余白 ${resLabel}`,
       (pre.pre_mortem_bound < pre.pre_mortem_total || resBad) ? 'bad' : '');

@@ -58,7 +58,7 @@
 4. **決定論的 CI/CD・Hooks・構造化出力・Evidence Graph による AI 主観リスクの排除**:
    Pi の Guard Hooks がサブエージェントから任意のシェル・ファイル操作ツールを剥奪し、終端結果（`prism schema`）は整数限定 JSON Schema と意味論不変条件で二段階検疫（構造エラーのみ最大 2 回有界修復、`VETO`/`BLOCK` の緩和禁止）する。さらに HG1 凍結コミットから読取専用（`0o400`/`0o500`）で展開した `verify/` オラクルと独立 CI だけが合否を判定し、2 階層 **Evidence Graph $G$**（`P = T(G, Q, H)`）が AI 未検証テキスト（`origin: ai_unverified`）による自己証明やリスク隠蔽を構造的に禁止する。
 5. **Walking Skeleton（`G1`）と二層 Budget 管理による手戻り低減**:
-   全 `Work` の解放経路を `G1_walking_skeleton`（最小構成による PDK/EDA フロー貫通確認＋物理予備余白 `>= 15%` の Feasibility Study）の支配下に置くことで環境・境界起因の序盤手戻りを防ぎ、厳密整数保存則（線形 `Sum` / 二乗和平方根 `RSS`・予備枠保護）に基づく **物理リソース予算** と **計算・時間予算**（トークン・CPU・USD 上限と撤退閾値）で終盤の破綻を防ぐ。
+   全 `Work` の解放経路を `G1_walking_skeleton`（最小構成による PDK/EDA フロー貫通確認＋物理予備余白 `>= 15%` の Feasibility Study）の支配下に置くことで環境・境界起因の序盤手戻りを防ぎ、厳密整数保存則（線形 `Sum` / 二乗和平方根 `RSS`・予備枠保護）に基づく **物理リソース予算** と **計算・時間予算**（トークン・CPU・USD 上限と撤退閾値）で面積・電力・費用が予算を超えるリスクを抑える。
 6. **DAG 上の明示的な 3 ループ（ベイズ不確実性低減と期待後悔最小化）**:
    外側 DAG の非巡回性を保ったまま、**Micro ループ**（単一 Work 内のサイジング・回路↔PEX 反復と外部ハッシュ連鎖台帳への失敗蓄積）、**Meso ループ**（下流 `Stale` 再検証コストを考慮した Work 間 Level-1 余剰バジェット移譲）、**Macro ループ**（世代間トポロジ転換・EDV 反証ガード昇格・キラーコーナー事前分布較正）を定義する。各ループの継続・終了・上位昇格は、共役ベイズ学習による不確実性低減と **期待後悔最小化（$\Delta \mathfrak{R} = \text{EVI} - c$）** で統一制御する。
 7. **サブエージェントの明確な権限分離**:
@@ -83,7 +83,7 @@ AI エージェントの暴走、プロンプトインジェクション、ま�
 
 ```mermaid
 flowchart LR
-    subgraph PRE["Pre-HG1: 仕様明確化・合意形成"]
+    subgraph PRE["Pre-HG1: 仕様明確化・独立監査"]
         IV["prism-interview (曖昧度 <= 15%)"]
         RP["prism-ralplan (Feasibility 余白 >= 15% + G1 + Graph Compiler)"]
         IV --> RP
@@ -117,7 +117,7 @@ flowchart LR
 
 1. **ローカルで最小デモを動かす**: 下記「[最初に試す](#最初に試す)」のコマンドで、チップ・Pi・EDA・モデル認証なしに Atomic Gate の検出〜再測定を体験する。
 2. **`prism-chip-template-public` から新規チップリポジトリを作る**: チップ固有の PDK・検証オラクル（`verify/`）・契約（`governance/`）・設計対象（`workspace/cells/<WorkID>/`）はすべてチップ側リポジトリへ置き、PRISM 本体はチップ非依存に保つ（[エージェント起点ガイド](docs/agent-onboarding.ja.md)・[Bootstrap](BOOTSTRAP.ja.md)）。
-3. **Pre-HG1（`prism-interview` → `prism-ralplan`）と HG1 着工・凍結決裁**: 6 次元の IC 仕様明確度検査（`prism interview-check`、曖昧度 `<= 15%`）を通過後、**Feasibility Study**（物理余白 `>= 15%`）・**Walking Skeleton**（1 バイト改ざん拒否テスト含む `prism ralplan-evidence`）・Pre-Mortem 抜け穴対策のテストベンチ機械束縛・異ベンダー Critic 監査を一体化した合意ループを回し、PDR 形式の着工決裁シート（`prism hg1-dossier`）を確認して [trustful](docs/trustful-hg1.ja.md) または [Strict](docs/yubikey-hg1.ja.md)（YubiKey）で凍結・着工権限を付与する。
+3. **Pre-HG1（`prism-interview` → `prism-ralplan`）と HG1 着工・凍結決裁**: 6 次元の IC 仕様明確度検査（`prism interview-check`、曖昧度 `<= 15%`）を通過後、**Feasibility Study**（物理余白 `>= 15%`）・**Walking Skeleton**（1 バイト改ざん拒否テスト含む `prism ralplan-evidence`）・Pre-Mortem 抜け穴対策のテストベンチ機械束縛・異ベンダー Critic 監査を一体化した審議を回し、PDR 形式の着工決裁シート（`prism hg1-dossier`）を確認して [trustful](docs/trustful-hg1.ja.md) または [Strict](docs/yubikey-hg1.ja.md)（YubiKey）で凍結・着工権限を付与する。
 4. **Micro / Meso ループと 3 層 HG2**: Builder は `write_scope` 内のみを編集し、PRISM が HG1 凍結コミットの `verify/` オラクルを隔離実行して Atomic Gate・[Budget / Level 1 ECO](packages/prism-cli/examples/atomic/BUDGET.ja.md) を判定する。最終段階では 3 層 [HG2](docs/hg2.ja.md)（決定論的 CI → 異ベンダー Reviewer Veto → 人間ハードウェア署名）で最終裁定を行う。
 
 ## 最初に試す
@@ -133,6 +133,8 @@ Linux / WSL2 の本体ルートで Git、Python、uv を使う。版の条件は
 承認前の判断資料を見るには、同じデモの [Walking Skeleton](packages/prism-cli/examples/atomic/README.ja.md#walking-skeleton) を使う。合成信号、予算、未検証項目と停止理由を表示する。
 
 ### コーディングエージェント（Claude Code / Codex / Antigravity）から始める
+
+> **計算資源と費用に関する注意**　PRISM で予算を設定しても、AI による設計探索や検証の繰り返しで計算資源を浪費し、想定外の API 料金が発生するおそれがあるため、各サービスの利用上限を事前に確認し、実行中も使用量を監視してください。
 
 エージェント経由でこのリポジトリを開いている場合は、次のような指示をそのまま渡せます：
 

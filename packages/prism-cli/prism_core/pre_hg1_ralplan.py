@@ -1,22 +1,24 @@
-"""Ralplan consensus record (`prism.ralplan/v1`): structure, reviewer independence and risk classification.
+"""Ralplan consensus record (`prism.ralplan/v2`): structure, reviewer independence and risk classification.
 
 Pure: no I/O, no floats, chip/PDK-agnostic. Mechanical evidence rules live in `pre_hg1_feasibility.py`.
 """
 from typing import Any
 
 from .assurance import independent_reviewer
-from .canonical import canonical, digest, fields, hex_digest
+from .canonical import canonical, commit_sha, digest, fields, hex_digest
 from .plan import chip_epoch_hold
+from .review_facts import closure_items, gates, negative_coverage, owner_assumptions, resolve_reference, review_dissent
 from .pre_hg1_feasibility import (
     RiskTiers,
     classify_mechanical_risks,
     resolve_reserve_policy,
     validate_iteration_evidence,
 )
+from .review_facts import CRITIC_TEXT_LIMIT, review_line, review_strings
 from .pre_hg1_interview import _clean_line, _opt_line, _resolve_vendor, _safe_int, _string_list
 
-RALPLAN_SCHEMA = 'prism.ralplan/v1'
-RALPLAN_STATUSES = ('CONSENSUS_APPROVED', 'ITERATING', 'ESCALATED_INFEASIBLE', 'BLOCKED')
+RALPLAN_SCHEMA = 'prism.ralplan/v2'
+RALPLAN_STATUSES = ('REVIEW_COMPLETE', 'ITERATING', 'ESCALATED_INFEASIBLE', 'BLOCKED')
 PRE_MORTEM_CATEGORIES = ('physics_cliff', 'reward_hacking', 'integration_drift')
 MITIGATION_REF_KINDS = ('work_check', 'work_corner', 'plot_plan', 'dut_equivalence', 'write_scope_lock')
 
@@ -39,17 +41,8 @@ def verify_pre_mortem_binding(
     if kind not in MITIGATION_REF_KINDS or not target:
         return False, f'invalid mitigation_ref ({kind}:{target})'
 
-    gates = (plan or {}).get('atomic_gates') if isinstance(plan, dict) else None
-    ig_cfg = (plan or {}).get('integration_gate') if isinstance(plan, dict) else None
-    ig_nodes = list(((plan or {}).get('dag') or {}).get('integration_nodes') or []) if isinstance(plan, dict) else []
-
     def _resolve_gate(node_id: str) -> dict[str, Any] | None:
-        if isinstance(gates, dict) and node_id in gates and isinstance(gates[node_id], dict):
-            return gates[node_id]
-        if isinstance(ig_cfg, dict):
-            if ig_cfg.get('node') == node_id or (ig_cfg.get('node') is None and node_id in ig_nodes):
-                return ig_cfg
-        return None
+        return gates(plan).get(node_id)
 
     if kind == 'work_check':
         gate = _resolve_gate(work)
@@ -214,6 +207,8 @@ def _validate_planner_blueprint(bp: dict[str, Any], iter_idx: int) -> None:
             {'id', 'scope', 'summary', 'accepted_at_hg1', 'must_verify_in_work'},
             f'assumptions_and_exclusions[{a_idx}]',
         )
+        if not all(isinstance(asm[key], str) for key in ('id', 'scope', 'summary')):
+            raise ValueError('assumption id, scope and summary must be strings')
         _clean_line(asm['id'], 'assumption.id', 48)
         _clean_line(asm['scope'], 'assumption.scope', 64)
         _clean_line(asm['summary'], 'assumption.summary', 240)
@@ -224,14 +219,15 @@ def _validate_planner_blueprint(bp: dict[str, Any], iter_idx: int) -> None:
 def _validate_header(ralplan: dict[str, Any]) -> None:
     if not isinstance(ralplan, dict) or ralplan.get('schema') != RALPLAN_SCHEMA:
         raise ValueError('unsupported ralplan schema')
-    allowed_rp_keys = {'schema', 'project', 'epoch', 'intent_sha256', 'max_iterations', 'status', 'iterations'}
+    allowed_rp_keys = {'commit_sha', 'schema', 'project', 'epoch', 'intent_sha256', 'max_iterations', 'status', 'iterations',
+                       'selected_iteration', 'reconsideration', 'oracle_audit_requested'}
     for opt_rp in (
         'min_reserve_permille',
         'reserve_policy',
         'interview_skipped',
         'interview_scored_by',
         'interview_policy_sha256',
-        'prior_issue_ids',
+        'prior_issue_ids', 'prior_issues', 'interruption', 'planner_responses',
     ):
         if opt_rp in ralplan:
             allowed_rp_keys.add(opt_rp)
@@ -252,10 +248,10 @@ def _validate_header(ralplan: dict[str, Any]) -> None:
 
 def _validate_hg2_closure_items(items: Any, label: str) -> None:
     """RB1-02 / RB2-03 / H-4 / K-59: Validate structured HG2 closure items matching schemas.py."""
-    if not isinstance(items, list):
+    if not isinstance(items, list) or len(items) > 32:
         raise ValueError(f'{label}.hg2_closure_items must be a list')
     for c_item in items:
-        c_allowed = {'id', 'node', 'check', 'summary'}
+        c_allowed = {'id', 'node', 'check', 'summary', 'rationale'}
         if isinstance(c_item, dict) and 'rationale' in c_item:
             c_allowed.add('rationale')
         fields(c_item, c_allowed, 'hg2_closure_item')
@@ -270,37 +266,37 @@ def _validate_hg2_closure_items(items: Any, label: str) -> None:
 def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
     """Both reviews must bind to the iteration snapshot, and an approval cannot carry a P0 loophole."""
     ch = it['challenger_review']
-    ch_allowed = {'model', 'snapshot_sha256', 'verdict', 'steelman_summary', 'work_convergence_ok', 'concerns'}
+    ch_allowed = {'requires_repo_edit', 'model', 'snapshot_sha256', 'verdict', 'steelman_summary', 'work_convergence_ok', 'concerns'}
     if isinstance(ch, dict):
-        for opt_k in ('requires_repo_edit', 'kickoff_blockers', 'blueprint_revisions', 'hg2_closure_items'):
+        for opt_k in ('requires_repo_edit', 'kickoff_blockers', 'blueprint_revisions', 'hg2_closure_items', 'prior_issue_reviews', 'unconfirmed_items'):
             if opt_k in ch:
                 ch_allowed.add(opt_k)
     fields(ch, ch_allowed, f'iterations[{idx}].challenger_review')
     if 'requires_repo_edit' in ch and type(ch['requires_repo_edit']) is not bool:
         raise ValueError('challenger.requires_repo_edit must be bool')
-    _clean_line(ch['model'], 'challenger.model', 120)
+    review_line(ch['model'], 'challenger.model', 120)
     if hex_digest(ch['snapshot_sha256'], 'challenger.snapshot_sha256') != snap:
         raise ValueError(f'iterations[{idx}].challenger_review snapshot_sha256 mismatch')
-    if ch['verdict'] not in ('PASS', 'REVISE', 'SKIPPED_INFEASIBLE'):
+    if ch['verdict'] not in ('PASS', 'REVISE'):
         raise ValueError(f'invalid challenger verdict: {ch["verdict"]!r}')
-    _clean_line(ch['steelman_summary'], 'challenger.steelman_summary', 300)
+    review_line(ch['steelman_summary'], 'challenger.steelman_summary', 600)
     if type(ch['work_convergence_ok']) is not bool:
         raise ValueError('challenger.work_convergence_ok must be bool')
-    _string_list(ch['concerns'], 'challenger.concerns', allow_empty=True, max_items=16)
+    review_strings(ch['concerns'], 'challenger.concerns', max_items=16)
     if 'kickoff_blockers' in ch:
-        _string_list(ch['kickoff_blockers'], 'challenger.kickoff_blockers', allow_empty=True, max_items=16)
+        review_strings(ch['kickoff_blockers'], 'challenger.kickoff_blockers', max_items=16)
         if ch['verdict'] == 'PASS' and ch['kickoff_blockers']:
             raise ValueError('challenger verdict PASS cannot carry non-empty kickoff_blockers')
         if ch['verdict'] == 'REVISE' and not ch['kickoff_blockers']:
             raise ValueError('challenger verdict REVISE cannot carry empty kickoff_blockers')
     if 'blueprint_revisions' in ch:
-        _string_list(ch['blueprint_revisions'], 'challenger.blueprint_revisions', allow_empty=True, max_items=16)
+        review_strings(ch['blueprint_revisions'], 'challenger.blueprint_revisions', max_items=16)
     if 'hg2_closure_items' in ch:
         _validate_hg2_closure_items(ch['hg2_closure_items'], 'challenger')
 
     cr = it['critic_review']
     cr_allowed = {
-        'model', 'snapshot_sha256', 'verdict', 'p0_loopholes', 'p1_findings', 'macro_guards_verified',
+        'requires_repo_edit', 'model', 'snapshot_sha256', 'verdict', 'p0_loopholes', 'p1_findings', 'macro_guards_verified',
         'rationale',
     }
     if isinstance(cr, dict) and 'prior_issue_reviews' in cr:
@@ -309,34 +305,39 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
         cr_allowed.add('requires_repo_edit')
     if isinstance(cr, dict) and 'hg2_closure_items' in cr:
         cr_allowed.add('hg2_closure_items')
+    if isinstance(cr, dict) and 'unconfirmed_items' in cr:
+        cr_allowed.add('unconfirmed_items')
     fields(cr, cr_allowed, f'iterations[{idx}].critic_review')
     if 'requires_repo_edit' in cr and type(cr['requires_repo_edit']) is not bool:
         raise ValueError('critic.requires_repo_edit must be bool')
     if 'hg2_closure_items' in cr:
         _validate_hg2_closure_items(cr['hg2_closure_items'], 'critic')
-    _clean_line(cr['model'], 'critic.model', 120)
+    review_line(cr['model'], 'critic.model', 120)
     if hex_digest(cr['snapshot_sha256'], 'critic.snapshot_sha256') != snap:
         raise ValueError(f'iterations[{idx}].critic_review snapshot_sha256 mismatch')
-    if cr['verdict'] not in ('APPROVE', 'REJECT', 'SKIPPED_INFEASIBLE', 'SKIPPED_CHALLENGER_REVISE'):
+    if cr['verdict'] not in ('APPROVE', 'REJECT'):
         raise ValueError(f'invalid critic verdict: {cr["verdict"]!r}')
-    if cr['verdict'] == 'SKIPPED_CHALLENGER_REVISE':
-        if ch['verdict'] != 'REVISE':
-            raise ValueError('critic SKIPPED_CHALLENGER_REVISE requires challenger verdict REVISE')
-        if cr['p0_loopholes']:
-            raise ValueError('critic SKIPPED_CHALLENGER_REVISE cannot carry p0_loopholes')
     if not isinstance(cr['p0_loopholes'], list) or not isinstance(cr['p1_findings'], list):
         raise ValueError('critic p0_loopholes and p1_findings must be lists')
     for f_list, f_lbl in ((cr['p0_loopholes'], 'p0_loophole'), (cr['p1_findings'], 'p1_finding')):
+        if len(f_list) > 24:
+            raise ValueError('too many findings')
         for f_item in f_list:
-            fields(f_item, {'id', 'scope', 'summary'}, f_lbl)
+            allowed = {'id', 'scope', 'summary'}
+            if f_lbl == 'p0_loophole' and isinstance(f_item, dict) and 'evidence_ref' in f_item:
+                allowed.add('evidence_ref')
+                review_line(f_item['evidence_ref'], 'evidence_ref', 256)
+            fields(f_item, allowed, f_lbl)
             review_token(f_item['id'])
-            _clean_line(f_item['scope'], f'{f_lbl}.scope', 64)
-            _clean_line(f_item['summary'], f'{f_lbl}.summary', 240)
+            review_line(f_item['scope'], f'{f_lbl}.scope', 64)
+            review_line(f_item['summary'], f'{f_lbl}.summary', CRITIC_TEXT_LIMIT if f_lbl == 'p0_loophole' else 480)
     if cr['verdict'] == 'APPROVE' and cr['p0_loopholes']:
         raise ValueError('critic_review cannot APPROVE while p0_loopholes is non-empty')
     if type(cr['macro_guards_verified']) is not bool:
         raise ValueError('critic.macro_guards_verified must be bool')
-    _clean_line(cr['rationale'], 'critic.rationale', 300)
+    review_line(cr['rationale'], 'critic.rationale', CRITIC_TEXT_LIMIT)
+    for review in (ch, cr):
+        review_strings(review.get('unconfirmed_items', []), 'unconfirmed_items', max_items=32)
 
 
 def review_token(value: Any, limit: int = 48) -> str:
@@ -361,28 +362,14 @@ def validate_prior_issue_reviews(critic: dict[str, Any], prior_ids: list[str], c
         if issue not in remaining:
             raise ValueError('duplicate or unknown prior P0 ID')
         remaining.remove(issue)
-        _clean_line(row['reason'], 'prior P0 reason', 300)
+        review_line(row['reason'], 'prior P0 reason', 600)
         disposition = row['disposition']
         if disposition not in ('resolved', 'unresolved', 'needs_human'):
             raise ValueError('invalid prior P0 disposition')
         if (disposition == 'resolved' and issue in now) or (disposition != 'resolved' and critic['verdict'] == 'APPROVE'):
             raise ValueError('contradictory prior P0 disposition')
         ref = review_token(row['evidence_ref'], 256)
-        # JSON Pointer preserves literal names such as "drc.width". No URL or file lookup.
-        parts = ([token.replace('~1', '/').replace('~0', '~') for token in ref[1:].split('/')]
-                 if ref.startswith('/') else ref.split('.'))
-        direct = ('walking_skeleton_evidence', 'feasibility_evidence', 'planner_blueprint', 'oracle_audit_review', 'challenger_review')
-        if not ((len(parts) >= 2 and parts[0] in direct) or (len(parts) >= 3 and parts[:2] == ['measured', 'oracle_controls'])):
-            raise ValueError('prior P0 requires a current iteration evidence reference')
-        node: Any = current
-        for part in parts:
-            if isinstance(node, dict) and part in node:
-                node = node[part]
-            elif isinstance(node, list) and part.isascii() and part.isdigit() and str(int(part)) == part and int(part) < len(node):
-                node = node[int(part)]
-            else:
-                raise ValueError('unknown current evidence_ref for prior P0')
-        if node is None or (isinstance(node, str) and not node.strip()):
+        if disposition == 'resolved' and not resolve_reference(current, ref):
             raise ValueError('missing current evidence for prior P0')
 
 
@@ -393,6 +380,11 @@ def _validate_iteration(it: dict[str, Any], idx: int, policy: dict[str, Any]) ->
     }
     if isinstance(it, dict) and 'oracle_audit_review' in it:
         allowed_it.add('oracle_audit_review')
+    if isinstance(it, dict) and 'review_material' in it:
+        allowed_it.add('review_material')
+        saved = it['review_material']
+        if not isinstance(saved, dict) or not isinstance(saved.get('measured', {}), dict):
+            raise ValueError('invalid review display material')
     if isinstance(it, dict) and 'measured' in it:
         allowed_it.add('measured')
         fields(it['measured'], {'oracle_controls'}, 'measured')
@@ -410,28 +402,36 @@ def _validate_iteration(it: dict[str, Any], idx: int, policy: dict[str, Any]) ->
         if not isinstance(oa, dict):
             raise ValueError(f'iterations[{idx}].oracle_audit_review must be an object')
         # RB1-08 / RB2-02 / RC2-02: Validate full oracle_audit_review matching schemas.py (PASS | FINDINGS)
-        oa_allowed = {'model', 'verify_tree_sha256', 'verdict', 'findings', 'rationale'}
+        oa_allowed = {'adversarial_checks_summary', 'snapshot_sha256', 'model', 'verify_tree_sha256', 'verdict', 'findings', 'rationale'}
         for opt_oa in ('snapshot_sha256', 'adversarial_checks_summary'):
             if opt_oa in oa:
                 oa_allowed.add(opt_oa)
         fields(oa, oa_allowed, f'iterations[{idx}].oracle_audit_review')
-        _clean_line(oa['model'], f'iterations[{idx}].oracle_audit_review.model', 120)
+        review_line(oa['model'], f'iterations[{idx}].oracle_audit_review.model', 120)
         hex_digest(oa['verify_tree_sha256'], f'iterations[{idx}].oracle_audit_review.verify_tree_sha256')
         if 'snapshot_sha256' in oa:
             if hex_digest(oa['snapshot_sha256'], f'iterations[{idx}].oracle_audit_review.snapshot_sha256') != snap:
                 raise ValueError(f'iterations[{idx}].oracle_audit_review snapshot_sha256 mismatch')
         if oa['verdict'] not in ('PASS', 'FINDINGS'):
             raise ValueError(f'iterations[{idx}].oracle_audit_review.verdict must be PASS or FINDINGS')
-        if not isinstance(oa['findings'], list):
+        if not isinstance(oa['findings'], list) or len(oa['findings']) > 24:
             raise ValueError(f'iterations[{idx}].oracle_audit_review.findings must be a list')
         if 'adversarial_checks_summary' in oa:
             raw_acs = oa['adversarial_checks_summary']
-            if not isinstance(raw_acs, str) or not (1 <= len(raw_acs.strip()) <= 300):
+            if not isinstance(raw_acs, str) or not (1 <= len(raw_acs.strip()) <= 600):
                 raise ValueError(
-                    f'iterations[{idx}].oracle_audit_review.adversarial_checks_summary must be 1..300 chars'
+                    f'iterations[{idx}].oracle_audit_review.adversarial_checks_summary must be 1..600 chars'
                 )
-            _clean_line(raw_acs, f'iterations[{idx}].oracle_audit_review.adversarial_checks_summary', 300)
-        _clean_line(oa['rationale'], f'iterations[{idx}].oracle_audit_review.rationale', 300)
+            review_line(raw_acs, f'iterations[{idx}].oracle_audit_review.adversarial_checks_summary', 600)
+        review_line(oa['rationale'], f'iterations[{idx}].oracle_audit_review.rationale', 600)
+        for finding in oa['findings']:
+            fields(finding, {'id', 'severity', 'target_file', 'loophole', 'required_bad_fixture'}, 'oracle finding')
+            review_token(finding['id'])
+            if finding['severity'] not in ('P0', 'P1', 'P2'):
+                raise ValueError('invalid Oracle severity')
+            review_line(finding['target_file'], 'target', 220)
+            review_line(finding['loophole'], 'loophole', 480)
+            review_line(finding['required_bad_fixture'], 'fixture', 480)
         if oa['verdict'] == 'PASS' and any(
             isinstance(f, dict) and f.get('severity') in ('P0', 'P1') for f in oa['findings']
         ):
@@ -493,16 +493,6 @@ def _classify_drift(
                 'summary': 'Oracle 監査後の verify/ ツリー変更または oracle_tree_sha256 欠落を検出しました。',
                 'resolution': '変更後の verify/ に対して Oracle 監査を再実行してください（免除不可）。',
             })
-        if oa.get('verdict') != 'PASS' or any(
-            isinstance(f, dict) and f.get('severity') in ('P0', 'P1') for f in (oa.get('findings') or [])
-        ):
-            hard_blockers.append({
-                'code': 'BLK-ORACLE-AUDIT-FINDINGS',
-                'scope': 'verify/',
-                'category': 'Unresolved Oracle Audit Findings (A-2)',
-                'summary': 'Oracle 監査で P0/P1 の抜け穴指摘が未解消のまま残っています。',
-                'resolution': '指摘に対応する bad fixture を追加して Fail 確認後、Oracle 再監査で PASS を取得してください。',
-            })
 
 
 def _classify_pre_mortem(
@@ -524,17 +514,6 @@ def _classify_pre_mortem(
         })
 
     pms = bp['pre_mortem']
-    phys_cnt = sum(1 for p in pms if p['category'] == 'physics_cliff')
-    hack_cnt = sum(1 for p in pms if p['category'] == 'reward_hacking')
-    if len(pms) < 3 or phys_cnt < 1 or hack_cnt < 2:
-        pending_checks.append({
-            'code': 'PND-PM-COVERAGE',
-            'scope': 'Verification',
-            'category': 'Insufficient Pre-Mortem Analysis',
-            'summary': f'Pre-Mortem 分析が不足しています（合計 {len(pms)}/3 件、物理崖 {phys_cnt}/1 件、抜け穴想定 {hack_cnt}/2 件）。',
-            'resolution': '最低 1 件の物理・寄生崖と 2 件以上のテスト抜け穴シナリオを洗い出しテストベンチへ束縛してください。',
-        })
-
     pre_mortem_bindings: list[dict[str, Any]] = []
     for pm in pms:
         ok, detail = verify_pre_mortem_binding(
@@ -591,20 +570,20 @@ def _classify_reviews(
     models: dict[str, str] | None,
     prior_guards: dict[str, Any] | None,
 ) -> None:
-    """Challenger convergence and an approving critic from a vendor other than the designers."""
-    hard_blockers, pending_checks, advisories = risks['hard_blockers'], risks['pending_checks'], risks['advisories']
-    ch, cr = last['challenger_review'], last['critic_review']
-    if ch['verdict'] != 'PASS' or not ch['work_convergence_ok']:
-        pending_checks.append({
-            'code': 'PND-CHALLENGER',
-            'scope': 'Architecture',
-            'category': 'Architecture Challenger Revision Needed',
-            'summary': f'アーキテクチャ対案検証（Challenger）が未収束です ({ch["verdict"]})。',
-            'resolution': '対案トレードオフまたは Work 分割の収束性を修正し Challenger PASS を得てください。',
-        })
-
+    """Role independence remains mandatory for every completed ballot."""
+    hard_blockers, advisories = risks['hard_blockers'], risks['advisories']
+    cr = last['critic_review']
     critic_vendor = _resolve_vendor(cr['model'])
     if models is not None:
+        if isinstance(models, dict):
+            expected = models.get('prism-challenger') or models.get('prism-architect')
+            def same(actual, assigned):
+                return actual == assigned or (':' not in str(assigned) and actual == f'{assigned}:high')
+            if (not same(last['challenger_review']['model'], expected)
+                    or not same(cr['model'], models.get('prism-reviewer'))
+                    or ('oracle_audit_review' in last and not same(last['oracle_audit_review']['model'], models.get('prism-reviewer')))):
+                hard_blockers.append(dict(code='BLK-MODEL-ROLES', scope='PeerReview', category='Role binding',
+                                          summary='監査票のモデルが設定と異なります。', resolution='設定済みの役割で再審議してください。'))
         # RA-03: Never skip independent_reviewer() when a role omits `:thinking`; validate all roles unconditionally.
         norm_models = {
             k: (str(v) if ':' in str(v) else f'{v}:high')
@@ -639,23 +618,6 @@ def _classify_reviews(
             'resolution': '検証可能な既知プロバイダ／モデルファミリを指定してください。',
         })
 
-    if cr['verdict'] != 'APPROVE' or cr['p0_loopholes']:
-        p0_summary = '; '.join(x['summary'] for x in cr['p0_loopholes'][:2]) or cr['rationale'][:140]
-        hard_blockers.append({
-            'code': 'BLK-CRITIC-REJECT',
-            'scope': 'PeerReview',
-            'category': 'Independent Peer Review Block',
-            'summary': f'異種ベンダー独立監査が仕様・テスト抜け穴を検出し差し戻しました ({p0_summary})。',
-            'resolution': '指摘されたテストベンチ抜け穴・物理崖を塞いで次の Ralplan イテレーションを実行してください。',
-        })
-    if ep > 1 and isinstance(prior_guards, dict) and (prior_guards.get('promoted_assertions')) and not cr['macro_guards_verified']:
-        pending_checks.append({
-            'code': 'PND-MACRO-CRITIC',
-            'scope': 'PeerReview',
-            'category': 'Prior-Epoch Guard Audit Pending',
-            'summary': '独立監査による前 Epoch 失敗ガードの組込み確認が未完了です。',
-            'resolution': 'Critic に macro_compiled_guards の反映有無を監査させてください。',
-        })
     for p1 in cr['p1_findings']:
         advisories.append({
             'code': p1['id'],
@@ -689,7 +651,7 @@ def _classify_reviews(
 
 
 def _classify_assumptions(risks: RiskTiers, bp: dict[str, Any]) -> None:
-    pending_checks, waivable_risks = risks['pending_checks'], risks['waivable_risks']
+    waivable_risks = risks['waivable_risks']
     for asm in bp['assumptions_and_exclusions']:
         if asm['accepted_at_hg1']:
             waivable_risks.append({
@@ -702,14 +664,6 @@ def _classify_assumptions(risks: RiskTiers, bp: dict[str, Any]) -> None:
                     if asm['must_verify_in_work']
                     else '本テープアウトのモデル化対象外（人間が境界前提として受容）'
                 ),
-            })
-        elif not asm['must_verify_in_work']:
-            pending_checks.append({
-                'code': f'PND-ASM-{asm["id"]}',
-                'scope': asm['scope'],
-                'category': 'Unresolved Assumption',
-                'summary': f'前提条件 {asm["id"]} ({asm["summary"]}) が受容も検証計画化もされていません。',
-                'resolution': 'テストベンチの検証項目へ追加するか、着工時の明示的な境界前提として定義してください。',
             })
 
 
@@ -725,7 +679,7 @@ def validate_ralplan_record(
     min_reserve_permille: int | None = None,
     expected_interview_policy_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Validate Stage-2 Ralplan consensus record (`prism.ralplan/v1`) and classify 4-tier risks."""
+    """Validate Stage-2 Ralplan consensus record (`prism.ralplan/v2`) and classify 4-tier risks."""
     _validate_header(ralplan)
     policy = resolve_reserve_policy(budget, min_reserve_permille)
     if 'min_reserve_permille' in ralplan:
@@ -739,6 +693,7 @@ def validate_ralplan_record(
         if ralplan['reserve_policy'] != policy:
             raise ValueError('ralplan.reserve_policy does not match enforced frozen governance/budget.yaml policy')
 
+    commit_sha(ralplan['commit_sha'])
     _clean_line(ralplan['project'], 'ralplan.project', 120)
     ep = _safe_int(ralplan['epoch'], 'ralplan.epoch', 1, 10_000)
     hex_digest(ralplan['intent_sha256'], 'ralplan.intent_sha256')
@@ -758,14 +713,41 @@ def validate_ralplan_record(
     pending = [review_token(x) for x in pending]
     if len(set(pending)) != len(pending):
         raise ValueError('duplicate handoff P0 ID')
+    mode = ralplan['reconsideration']
+    oracle = ralplan['oracle_audit_requested']
+    if type(oracle) is not bool or _safe_int(ralplan['selected_iteration'], 'selected_iteration', 1, 2) != len(iters):
+        raise ValueError('invalid selected iteration or Oracle audit requirement')
+    if mode not in ('not_needed', 'not_run', 'response_only', 'completed', 'interrupted') or (
+        (mode == 'completed') != (len(iters) == 2) or (mode == 'interrupted') != ('interruption' in ralplan)
+    ):
+        raise ValueError('inconsistent reconsideration')
+    if mode == 'interrupted':
+        part = ralplan['interruption']
+        keys = {'reason', 'iteration', 'snapshot_sha256'}
+        if isinstance(part, dict) and 'challenger_review' in part:
+            keys.add('challenger_review')
+        if isinstance(part, dict) and 'planner_blueprint' in part:
+            keys.add('planner_blueprint')
+            _validate_planner_blueprint(part['planner_blueprint'], 2)
+        fields(part, keys, 'interruption')
+        if (part['reason'] not in ('model_timeout', 'model_quota', 'model_transport')
+                or part['iteration'] != 2 or part['snapshot_sha256'] != iters[0]['snapshot_sha256']):
+            raise ValueError('unbound or unsafe interrupted review')
+        if 'challenger_review' in part:
+            if part['challenger_review'].get('model') != iters[0]['challenger_review'].get('model'):
+                raise ValueError('interrupted Challenger model changed')
+            _validate_reviews({**iters[0], 'challenger_review': part['challenger_review']}, 2, part['snapshot_sha256'])
     held = False
     for idx, it in enumerate(iters, 1):
         fe_eval = _validate_iteration(it, idx, policy)
         critic = it['critic_review']
-        if critic['verdict'].startswith('SKIPPED'):
-            if critic.get('prior_issue_reviews'):
-                raise ValueError('skipped critic cannot resolve prior P0s')
-            continue
+        if ('oracle_audit_review' in it) != oracle:
+            raise ValueError('Oracle audit request and completed ballots differ')
+        if idx > 1 and any(it.get(k) != iters[0].get(k) for k in (
+                'snapshot_sha256', 'walking_skeleton_evidence', 'feasibility_evidence', 'measured')):
+            raise ValueError('measurements changed during reconsideration')
+        if idx > 1 and it.get('oracle_audit_review') != iters[0].get('oracle_audit_review'):
+            raise ValueError('unchanged Oracle inputs require the original audit')
         if held:
             raise ValueError('prior P0 requires human review after one reconsideration')
         validate_prior_issue_reviews(critic, pending, it)
@@ -803,17 +785,29 @@ def validate_ralplan_record(
         risks['pending_checks'].append(hold)
     pre_mortem_bindings = _classify_pre_mortem(risks, bp, ws, plan, prior_guards)
     if fe_eval['feasible']:
-        _classify_reviews(risks, last, ep, models, prior_guards)
+        for reviewed in iters:
+            _classify_reviews(risks, reviewed, ep, models, prior_guards)
+    macro = bool(ep > 1 and prior_guards and prior_guards.get('promoted_assertions'))
+    closures, notes = closure_items(iters, plan, ralplan.get('interruption', {}))
+    controls = last.get('measured', {}).get('oracle_controls', {})
+    negative_rows = negative_coverage(plan, controls)
+    dissent = review_dissent(ralplan, macro, negative_rows if plan and 'measured' in last else None)
+    if plan:
+        available = gates(plan)
+        for coverage in bp['planned_coverage']:
+            if coverage['work'] != 'Top' and coverage['work'] not in available:
+                raise ValueError('unknown planned coverage node')
     _classify_assumptions(risks, bp)
+    owners = owner_assumptions(ralplan)
 
     hard_blockers, pending_checks = risks['hard_blockers'], risks['pending_checks']
-    if status != 'CONSENSUS_APPROVED' and not hard_blockers and not pending_checks:
+    if status != 'REVIEW_COMPLETE' and not hard_blockers and not pending_checks:
         pending_checks.append({
             'code': 'PND-RALPLAN-STATUS',
             'scope': 'Governance',
             'category': 'Consensus Incomplete',
-            'summary': f'Ralplan ステータスが CONSENSUS_APPROVED に到達していません ({status})。',
-            'resolution': '合意ループを完了させステータスを CONSENSUS_APPROVED に確定してください。',
+            'summary': f'Ralplan ステータスが REVIEW_COMPLETE に到達していません ({status})。',
+            'resolution': '独立監査を完了させステータスを REVIEW_COMPLETE に確定してください。',
         })
 
     out = {
@@ -821,6 +815,14 @@ def validate_ralplan_record(
         'epoch': ep,
         'status': status,
         'iterations_run': len(iters),
+        'review_dissent': dissent,
+        **({'owner_assumptions': owners} if owners else {}),
+        'selected_iteration': len(iters),
+        'reconsideration': mode,
+        'oracle_audit_requested': oracle,
+        'hg2_closure_items': closures,
+        'unconfirmed_items': notes,
+        'negative_coverage': negative_rows,
         'max_iterations': max_iters,
         'snapshot_sha256': last['snapshot_sha256'],
         'min_reserve_permille': policy['min_reserve_permille'],

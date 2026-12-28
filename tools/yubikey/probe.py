@@ -26,6 +26,7 @@ TIMEOUT = 120
 HINTS = [PublicKeyCredentialHint.SECURITY_KEY]
 UV = UserVerificationRequirement.REQUIRED
 LIMIT = 65536
+REVIEW_LIMIT = 2 * 1024 * 1024  # outward-only full HG1 review cards
 
 
 class Stopped(ValueError):

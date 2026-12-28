@@ -26,14 +26,16 @@
      "hg2_closure_items",
      "kickoff_blockers",
      "model",
+     "prior_issue_reviews",
      "requires_repo_edit",
      "snapshot_sha256",
      "steelman_summary",
+     "unconfirmed_items",
      "verdict",
      "work_convergence_ok"
     ],
     "required": ["model", "snapshot_sha256", "verdict", "requires_repo_edit", "steelman_summary", "work_convergence_ok", "concerns"],
-    "sha256": "68d533033f29b9d5233cb2525e55fb44bb989f64ad8c1ea699c7f88aa0311bd6"
+    "sha256": "abc4268c4317b177ffc89c30367d2f6a0500a6ad5a94a3b6ef87cd286c48ad9e"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -41,7 +43,7 @@
     "properties": {
      "blueprint_revisions": {
       "items": {
-       "maxLength": 240,
+       "maxLength": 480,
        "minLength": 1,
        "type": "string"
       },
@@ -51,7 +53,7 @@
      },
      "concerns": {
       "items": {
-       "maxLength": 240,
+       "maxLength": 480,
        "minLength": 1,
        "type": "string"
       },
@@ -63,31 +65,11 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "check": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
-        "id": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "node": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
-        "rationale": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
-        "summary": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        }
+        "check": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "id": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "node": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "rationale": {"maxLength": 240, "minLength": 1, "type": "string"},
+        "summary": {"maxLength": 240, "minLength": 1, "type": "string"}
        },
        "required": ["id", "node", "check", "summary", "rationale"],
        "type": "object"
@@ -98,7 +80,7 @@
      },
      "kickoff_blockers": {
       "items": {
-       "maxLength": 240,
+       "maxLength": 480,
        "minLength": 1,
        "type": "string"
       },
@@ -111,6 +93,25 @@
       "minLength": 1,
       "type": "string"
      },
+     "prior_issue_reviews": {
+      "items": {
+       "additionalProperties": false,
+       "properties": {
+        "disposition": {
+         "enum": ["resolved", "unresolved", "needs_human"],
+         "type": "string"
+        },
+        "evidence_ref": {"maxLength": 256, "minLength": 1, "type": "string"},
+        "issue_id": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "reason": {"maxLength": 600, "minLength": 1, "type": "string"}
+       },
+       "required": ["issue_id", "disposition", "evidence_ref", "reason"],
+       "type": "object"
+      },
+      "maxItems": 24,
+      "minItems": 0,
+      "type": "array"
+     },
      "requires_repo_edit": {
       "type": "boolean"
      },
@@ -119,9 +120,19 @@
       "type": "string"
      },
      "steelman_summary": {
-      "maxLength": 300,
+      "maxLength": 600,
       "minLength": 1,
       "type": "string"
+     },
+     "unconfirmed_items": {
+      "items": {
+       "maxLength": 480,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 32,
+      "minItems": 0,
+      "type": "array"
      },
      "verdict": {
       "enum": ["PASS", "REVISE"],
@@ -135,7 +146,7 @@
     "title": "PRISM Stage-2 ChallengerReview",
     "type": "object"
    },
-   "sha256": "582c0b3ade19dddacbcac46c959927e3d3fa0a9a6d77af4ff2d96c1c14a00785"
+   "sha256": "45542944f9b36b23aa8e66065a364a99139b29fad4355cbe835d2cd760f9a108"
   },
   "critic_review": {
    "bound": {
@@ -149,10 +160,11 @@
      "rationale",
      "requires_repo_edit",
      "snapshot_sha256",
+     "unconfirmed_items",
      "verdict"
     ],
     "required": ["model", "snapshot_sha256", "verdict", "requires_repo_edit", "p0_loopholes", "p1_findings", "macro_guards_verified", "rationale"],
-    "sha256": "851451781cd1cb62862f19f9f2748c6abb54b15285005bf28f80029f1a1de6bc"
+    "sha256": "ee25b5ea8f695ccf113eca2cab4ebde44a4bdd3d5bfc6bfe55178aca25dccc98"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -162,31 +174,11 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "check": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
-        "id": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "node": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
-        "rationale": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
-        "summary": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        }
+        "check": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "id": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "node": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "rationale": {"maxLength": 240, "minLength": 1, "type": "string"},
+        "summary": {"maxLength": 240, "minLength": 1, "type": "string"}
        },
        "required": ["id", "node", "check", "summary", "rationale"],
        "type": "object"
@@ -207,21 +199,15 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "id": {
-         "maxLength": 48,
+        "evidence_ref": {
+         "description": "Cite input locations, e.g. /measured/negative_coverage/0/failed or oracle_audit_review.findings[ORC-02]. Separate paths with a semicolon.",
+         "maxLength": 256,
          "minLength": 1,
          "type": "string"
         },
-        "scope": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
-        "summary": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        }
+        "id": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "scope": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "summary": {"maxLength": 1024, "minLength": 1, "type": "string"}
        },
        "required": ["id", "scope", "summary"],
        "type": "object"
@@ -234,21 +220,9 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "id": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "scope": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
-        "summary": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        }
+        "id": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "scope": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "summary": {"maxLength": 480, "minLength": 1, "type": "string"}
        },
        "required": ["id", "scope", "summary"],
        "type": "object"
@@ -265,21 +239,9 @@
          "enum": ["resolved", "unresolved", "needs_human"],
          "type": "string"
         },
-        "evidence_ref": {
-         "maxLength": 256,
-         "minLength": 1,
-         "type": "string"
-        },
-        "issue_id": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "reason": {
-         "maxLength": 300,
-         "minLength": 1,
-         "type": "string"
-        }
+        "evidence_ref": {"maxLength": 256, "minLength": 1, "type": "string"},
+        "issue_id": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "reason": {"maxLength": 600, "minLength": 1, "type": "string"}
        },
        "required": ["issue_id", "disposition", "evidence_ref", "reason"],
        "type": "object"
@@ -289,7 +251,7 @@
       "type": "array"
      },
      "rationale": {
-      "maxLength": 300,
+      "maxLength": 1024,
       "minLength": 1,
       "type": "string"
      },
@@ -300,6 +262,16 @@
       "pattern": "^[a-f0-9]{64}$",
       "type": "string"
      },
+     "unconfirmed_items": {
+      "items": {
+       "maxLength": 480,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 32,
+      "minItems": 0,
+      "type": "array"
+     },
      "verdict": {
       "enum": ["APPROVE", "REJECT"],
       "type": "string"
@@ -309,7 +281,7 @@
     "title": "PRISM Stage-2 Cross-Vendor CriticReview",
     "type": "object"
    },
-   "sha256": "480c9355229c5021e5fe65eb0f8a494e6ed9b7c69b1950d2263d7aa7810acc86"
+   "sha256": "36ea14240241c9f247ca931bc310e9ff9bbf3f6008f60355578952b0c652ca17"
   },
   "edv_ballot": {
    "bound": {
@@ -325,19 +297,10 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "duplicate_or_conflict": {
-         "type": "boolean"
-        },
-        "id": {
-         "pattern": "^[A-Za-z][A-Za-z0-9_]{0,95}$",
-         "type": "string"
-        },
-        "not_actionable": {
-         "type": "boolean"
-        },
-        "overgeneralization": {
-         "type": "boolean"
-        },
+        "duplicate_or_conflict": {"type": "boolean"},
+        "id": {"pattern": "^[A-Za-z][A-Za-z0-9_]{0,95}$", "type": "string"},
+        "not_actionable": {"type": "boolean"},
+        "overgeneralization": {"type": "boolean"},
         "reason": {
          "description": "One nonblank printable line. List entries must differ after trimming and case folding.",
          "maxLength": 320,
@@ -345,9 +308,7 @@
          "pattern": "^ *[^\\s\\u0000-\\u001f\\u007f-\\u00a0\\u00ad\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff][^\\u0000-\\u001f\\u007f-\\u00a0\\u00ad\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff]*$",
          "type": "string"
         },
-        "unsupported_causality": {
-         "type": "boolean"
-        }
+        "unsupported_causality": {"type": "boolean"}
        },
        "required": ["id", "reason", "unsupported_causality", "overgeneralization", "not_actionable", "duplicate_or_conflict"],
        "type": "object"
@@ -385,41 +346,25 @@
          "type": "string"
         },
         "evidence_refs": {
-         "items": {
-          "pattern": "^[a-f0-9]{64}$",
-          "type": "string"
-         },
+         "items": {"pattern": "^[a-f0-9]{64}$", "type": "string"},
          "maxItems": 1,
          "minItems": 1,
          "type": "array"
         },
-        "id": {
-         "pattern": "^[A-Za-z][A-Za-z0-9_]{0,95}$",
-         "type": "string"
-        },
+        "id": {"pattern": "^[A-Za-z][A-Za-z0-9_]{0,95}$", "type": "string"},
         "op": {
          "enum": ["ADD", "SUPERSEDE", "EXPIRE"],
          "type": "string"
         },
-        "scope": {
-         "pattern": "^[A-Za-z][A-Za-z0-9_]{0,95}$",
-         "type": "string"
-        },
+        "scope": {"pattern": "^[A-Za-z][A-Za-z0-9_]{0,95}$", "type": "string"},
         "target": {
          "anyOf": [
           {"pattern": "^[A-Za-z][A-Za-z0-9_]{0,95}$", "type": "string"},
           {"type": "null"}
          ]
         },
-        "ttl_epochs": {
-         "maximum": 10,
-         "minimum": 1,
-         "type": "integer"
-        },
-        "valid_while": {
-         "pattern": "^[a-f0-9]{64}$",
-         "type": "string"
-        }
+        "ttl_epochs": {"maximum": 10, "minimum": 1, "type": "integer"},
+        "valid_while": {"pattern": "^[a-f0-9]{64}$", "type": "string"}
        },
        "required": ["id", "scope", "op", "target", "valid_while", "ttl_epochs", "evidence_refs", "action"],
        "type": "object"
@@ -455,35 +400,15 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "category": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
-        "evidence_ref": {
-         "maxLength": 120,
-         "minLength": 1,
-         "type": "string"
-        },
-        "id": {
-         "maxLength": 32,
-         "minLength": 1,
-         "type": "string"
-        },
-        "node": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
+        "category": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "evidence_ref": {"maxLength": 120, "minLength": 1, "type": "string"},
+        "id": {"maxLength": 32, "minLength": 1, "type": "string"},
+        "node": {"maxLength": 64, "minLength": 1, "type": "string"},
         "severity": {
          "enum": ["P0", "P1", "P2", "P3"],
          "type": "string"
         },
-        "summary": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "summary": {"maxLength": 240, "minLength": 1, "type": "string"},
         "waiver_id": {
          "anyOf": [
           {"maxLength": 32, "minLength": 1, "type": "string"},
@@ -521,44 +446,28 @@
       "additionalProperties": false,
       "properties": {
        "hg1_oracle_intact": {
-        "items": {
-         "maxLength": 32,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 32, "minLength": 1, "type": "string"},
         "maxItems": 32,
         "minItems": 1,
         "type": "array",
         "uniqueItems": true
        },
        "no_margin_cliff": {
-        "items": {
-         "maxLength": 32,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 32, "minLength": 1, "type": "string"},
         "maxItems": 32,
         "minItems": 1,
         "type": "array",
         "uniqueItems": true
        },
        "physical_sanity_ok": {
-        "items": {
-         "maxLength": 32,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 32, "minLength": 1, "type": "string"},
         "maxItems": 32,
         "minItems": 1,
         "type": "array",
         "uniqueItems": true
        },
        "test_conditions_valid": {
-        "items": {
-         "maxLength": 32,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 32, "minLength": 1, "type": "string"},
         "maxItems": 32,
         "minItems": 1,
         "type": "array",
@@ -594,30 +503,14 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "id": {
-         "maxLength": 32,
-         "minLength": 1,
-         "type": "string"
-        },
-        "impact": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "id": {"maxLength": 32, "minLength": 1, "type": "string"},
+        "impact": {"maxLength": 240, "minLength": 1, "type": "string"},
         "reviewer_assessment": {
          "enum": ["ACCEPTABLE", "ACCEPTABLE_WITH_CAUTION", "REJECT_RECOMMENDED"],
          "type": "string"
         },
-        "rule": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
-        "source": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        }
+        "rule": {"maxLength": 240, "minLength": 1, "type": "string"},
+        "source": {"maxLength": 64, "minLength": 1, "type": "string"}
        },
        "required": ["id", "source", "rule", "impact", "reviewer_assessment"],
        "type": "object"
@@ -665,11 +558,7 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "answer": {
-         "maxLength": 300,
-         "minLength": 1,
-         "type": "string"
-        },
+        "answer": {"maxLength": 300, "minLength": 1, "type": "string"},
         "dimension": {
          "enum": [
           "process_shuttle_boundary",
@@ -682,25 +571,13 @@
          ],
          "type": "string"
         },
-        "id": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "question": {
-         "maxLength": 240,
-         "minLength": 0,
-         "type": "string"
-        },
+        "id": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "question": {"maxLength": 240, "minLength": 0, "type": "string"},
         "source": {
          "enum": ["human", "ai_recommended", "delegated"],
          "type": "string"
         },
-        "ts": {
-         "maxLength": 64,
-         "minLength": 0,
-         "type": "string"
-        }
+        "ts": {"maxLength": 64, "minLength": 0, "type": "string"}
        },
        "required": ["id", "dimension", "source", "answer"],
        "type": "object"
@@ -715,16 +592,8 @@
        "hard_must_vs_target_specs": {
         "additionalProperties": false,
         "properties": {
-         "clarity_permille": {
-          "maximum": 1000,
-          "minimum": 0,
-          "type": "integer"
-         },
-         "evidence_basis": {
-          "maxLength": 240,
-          "minLength": 0,
-          "type": "string"
-         },
+         "clarity_permille": {"maximum": 1000, "minimum": 0, "type": "integer"},
+         "evidence_basis": {"maxLength": 240, "minLength": 0, "type": "string"},
          "open_questions": {
           "items": {
            "anyOf": [
@@ -755,11 +624,7 @@
           "minItems": 0,
           "type": "array"
          },
-         "summary": {
-          "maxLength": 300,
-          "minLength": 0,
-          "type": "string"
-         }
+         "summary": {"maxLength": 300, "minLength": 0, "type": "string"}
         },
         "required": ["clarity_permille", "summary", "open_questions"],
         "type": "object"
@@ -767,16 +632,8 @@
        "power_clock_interface": {
         "additionalProperties": false,
         "properties": {
-         "clarity_permille": {
-          "maximum": 1000,
-          "minimum": 0,
-          "type": "integer"
-         },
-         "evidence_basis": {
-          "maxLength": 240,
-          "minLength": 0,
-          "type": "string"
-         },
+         "clarity_permille": {"maximum": 1000, "minimum": 0, "type": "integer"},
+         "evidence_basis": {"maxLength": 240, "minLength": 0, "type": "string"},
          "open_questions": {
           "items": {
            "anyOf": [
@@ -807,11 +664,7 @@
           "minItems": 0,
           "type": "array"
          },
-         "summary": {
-          "maxLength": 300,
-          "minLength": 0,
-          "type": "string"
-         }
+         "summary": {"maxLength": 300, "minLength": 0, "type": "string"}
         },
         "required": ["clarity_permille", "summary", "open_questions"],
         "type": "object"
@@ -819,16 +672,8 @@
        "process_shuttle_boundary": {
         "additionalProperties": false,
         "properties": {
-         "clarity_permille": {
-          "maximum": 1000,
-          "minimum": 0,
-          "type": "integer"
-         },
-         "evidence_basis": {
-          "maxLength": 240,
-          "minLength": 0,
-          "type": "string"
-         },
+         "clarity_permille": {"maximum": 1000, "minimum": 0, "type": "integer"},
+         "evidence_basis": {"maxLength": 240, "minLength": 0, "type": "string"},
          "open_questions": {
           "items": {
            "anyOf": [
@@ -859,11 +704,7 @@
           "minItems": 0,
           "type": "array"
          },
-         "summary": {
-          "maxLength": 300,
-          "minLength": 0,
-          "type": "string"
-         }
+         "summary": {"maxLength": 300, "minLength": 0, "type": "string"}
         },
         "required": ["clarity_permille", "summary", "open_questions"],
         "type": "object"
@@ -871,16 +712,8 @@
        "pvt_mc_verification_scope": {
         "additionalProperties": false,
         "properties": {
-         "clarity_permille": {
-          "maximum": 1000,
-          "minimum": 0,
-          "type": "integer"
-         },
-         "evidence_basis": {
-          "maxLength": 240,
-          "minLength": 0,
-          "type": "string"
-         },
+         "clarity_permille": {"maximum": 1000, "minimum": 0, "type": "integer"},
+         "evidence_basis": {"maxLength": 240, "minLength": 0, "type": "string"},
          "open_questions": {
           "items": {
            "anyOf": [
@@ -911,11 +744,7 @@
           "minItems": 0,
           "type": "array"
          },
-         "summary": {
-          "maxLength": 300,
-          "minLength": 0,
-          "type": "string"
-         }
+         "summary": {"maxLength": 300, "minLength": 0, "type": "string"}
         },
         "required": ["clarity_permille", "summary", "open_questions"],
         "type": "object"
@@ -923,16 +752,8 @@
        "resource_abort_policy": {
         "additionalProperties": false,
         "properties": {
-         "clarity_permille": {
-          "maximum": 1000,
-          "minimum": 0,
-          "type": "integer"
-         },
-         "evidence_basis": {
-          "maxLength": 240,
-          "minLength": 0,
-          "type": "string"
-         },
+         "clarity_permille": {"maximum": 1000, "minimum": 0, "type": "integer"},
+         "evidence_basis": {"maxLength": 240, "minLength": 0, "type": "string"},
          "open_questions": {
           "items": {
            "anyOf": [
@@ -963,11 +784,7 @@
           "minItems": 0,
           "type": "array"
          },
-         "summary": {
-          "maxLength": 300,
-          "minLength": 0,
-          "type": "string"
-         }
+         "summary": {"maxLength": 300, "minLength": 0, "type": "string"}
         },
         "required": ["clarity_permille", "summary", "open_questions"],
         "type": "object"
@@ -975,16 +792,8 @@
        "tradeoff_hierarchy": {
         "additionalProperties": false,
         "properties": {
-         "clarity_permille": {
-          "maximum": 1000,
-          "minimum": 0,
-          "type": "integer"
-         },
-         "evidence_basis": {
-          "maxLength": 240,
-          "minLength": 0,
-          "type": "string"
-         },
+         "clarity_permille": {"maximum": 1000, "minimum": 0, "type": "integer"},
+         "evidence_basis": {"maxLength": 240, "minLength": 0, "type": "string"},
          "open_questions": {
           "items": {
            "anyOf": [
@@ -1015,11 +824,7 @@
           "minItems": 0,
           "type": "array"
          },
-         "summary": {
-          "maxLength": 300,
-          "minLength": 0,
-          "type": "string"
-         }
+         "summary": {"maxLength": 300, "minLength": 0, "type": "string"}
         },
         "required": ["clarity_permille", "summary", "open_questions"],
         "type": "object"
@@ -1044,31 +849,19 @@
         "type": "integer"
        },
        "reused_works": {
-        "items": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 64, "minLength": 1, "type": "string"},
         "maxItems": 32,
         "minItems": 0,
         "type": "array"
        },
        "spec_changes": {
-        "items": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 240, "minLength": 1, "type": "string"},
         "maxItems": 24,
         "minItems": 1,
         "type": "array"
        },
        "stale_works": {
-        "items": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 64, "minLength": 1, "type": "string"},
         "maxItems": 32,
         "minItems": 0,
         "type": "array"
@@ -1091,35 +884,12 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "commit": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
-        "id": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "kind": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "sha256": {
-         "pattern": "^[a-f0-9]{64}$",
-         "type": "string"
-        },
-        "summary": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
-        "url": {
-         "maxLength": 300,
-         "minLength": 1,
-         "type": "string"
-        }
+        "commit": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "id": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "kind": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "sha256": {"pattern": "^[a-f0-9]{64}$", "type": "string"},
+        "summary": {"maxLength": 240, "minLength": 1, "type": "string"},
+        "url": {"maxLength": 300, "minLength": 1, "type": "string"}
        },
        "required": ["id", "kind", "sha256"],
        "type": "object"
@@ -1132,21 +902,9 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "id": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "scope": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
-        "summary": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        }
+        "id": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "scope": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "summary": {"maxLength": 240, "minLength": 1, "type": "string"}
        },
        "required": ["id", "scope", "summary"],
        "type": "object"
@@ -1207,21 +965,13 @@
         "type": "string"
        },
        "excluded_pdk_ids": {
-        "items": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 64, "minLength": 1, "type": "string"},
         "maxItems": 16,
         "minItems": 0,
         "type": "array"
        },
        "excluded_shuttle_ids": {
-        "items": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 64, "minLength": 1, "type": "string"},
         "maxItems": 16,
         "minItems": 0,
         "type": "array"
@@ -1292,53 +1042,25 @@
        "additionalProperties": false,
        "properties": {
         "allowed_values": {
-         "items": {
-          "maxLength": 64,
-          "minLength": 1,
-          "type": "string"
-         },
+         "items": {"maxLength": 64, "minLength": 1, "type": "string"},
          "maxItems": 32,
          "minItems": 1,
          "type": "array"
         },
-        "block": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
+        "block": {"maxLength": 64, "minLength": 1, "type": "string"},
         "comparator": {
          "enum": ["min", "max", "eq", "range", "enum"],
          "type": "string"
         },
-        "conditions": {
-         "maxLength": 200,
-         "minLength": 1,
-         "type": "string"
-        },
+        "conditions": {"maxLength": 200, "minLength": 1, "type": "string"},
         "direction": {
          "enum": ["min", "max", "eq", "range", "enum"],
          "type": "string"
         },
-        "id": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "limit_scaled": {
-         "maximum": 4503599627370496,
-         "minimum": -4503599627370496,
-         "type": "integer"
-        },
-        "limit_text": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "max_scaled": {
-         "maximum": 4503599627370496,
-         "minimum": -4503599627370496,
-         "type": "integer"
-        },
+        "id": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "limit_scaled": {"maximum": 4503599627370496, "minimum": -4503599627370496, "type": "integer"},
+        "limit_text": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "max_scaled": {"maximum": 4503599627370496, "minimum": -4503599627370496, "type": "integer"},
         "measurement": {
          "additionalProperties": false,
          "properties": {
@@ -1356,35 +1078,15 @@
          "required": ["stimulus", "measurement_method", "acceptance", "aggregation"],
          "type": "object"
         },
-        "min_scaled": {
-         "maximum": 4503599627370496,
-         "minimum": -4503599627370496,
-         "type": "integer"
-        },
-        "parameter": {
-         "maxLength": 96,
-         "minLength": 1,
-         "type": "string"
-        },
-        "scale": {
-         "maximum": 1000000000000,
-         "minimum": 1,
-         "type": "integer"
-        },
-        "target_text": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
+        "min_scaled": {"maximum": 4503599627370496, "minimum": -4503599627370496, "type": "integer"},
+        "parameter": {"maxLength": 96, "minLength": 1, "type": "string"},
+        "scale": {"maximum": 1000000000000, "minimum": 1, "type": "integer"},
+        "target_text": {"maxLength": 48, "minLength": 1, "type": "string"},
         "tier": {
          "enum": ["hard", "target"],
          "type": "string"
         },
-        "unit": {
-         "maxLength": 32,
-         "minLength": 0,
-         "type": "string"
-        },
+        "unit": {"maxLength": 32, "minLength": 0, "type": "string"},
         "verification_bindings": {
          "items": {
           "additionalProperties": false,
@@ -1445,41 +1147,25 @@
       "additionalProperties": false,
       "properties": {
        "acceptable_compromises": {
-        "items": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 240, "minLength": 1, "type": "string"},
         "maxItems": 24,
         "minItems": 0,
         "type": "array"
        },
        "delegated_to_ai": {
-        "items": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 240, "minLength": 1, "type": "string"},
         "maxItems": 24,
         "minItems": 0,
         "type": "array"
        },
        "frozen_at_hg1": {
-        "items": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 240, "minLength": 1, "type": "string"},
         "maxItems": 24,
         "minItems": 0,
         "type": "array"
        },
        "non_negotiable": {
-        "items": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 240, "minLength": 1, "type": "string"},
         "maxItems": 24,
         "minItems": 1,
         "type": "array"
@@ -1534,14 +1220,14 @@
    "bound": {
     "properties": ["adversarial_checks_summary", "findings", "model", "rationale", "snapshot_sha256", "verdict", "verify_tree_sha256"],
     "required": ["model", "snapshot_sha256", "verify_tree_sha256", "verdict", "findings", "adversarial_checks_summary", "rationale"],
-    "sha256": "61f5a2c12e5cdefc0a995589b936c49748b0f1cc0e5551b55ad599952a50ebf6"
+    "sha256": "bb27234c32b5c7d03baa0385732e8826b6911dbabfc5a0348004dd22aef09ccf"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,
     "properties": {
      "adversarial_checks_summary": {
-      "maxLength": 300,
+      "maxLength": 600,
       "minLength": 1,
       "type": "string"
      },
@@ -1549,31 +1235,14 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "id": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "loophole": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
-        "required_bad_fixture": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "id": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "loophole": {"maxLength": 480, "minLength": 1, "type": "string"},
+        "required_bad_fixture": {"maxLength": 480, "minLength": 1, "type": "string"},
         "severity": {
          "enum": ["P0", "P1", "P2"],
          "type": "string"
         },
-        "target_file": {
-         "maxLength": 220,
-         "minLength": 1,
-         "pattern": "^verify/[A-Za-z0-9_./-]+$",
-         "type": "string"
-        }
+        "target_file": {"maxLength": 220, "minLength": 1, "pattern": "^verify/[A-Za-z0-9_./-]+$", "type": "string"}
        },
        "required": ["id", "severity", "target_file", "loophole", "required_bad_fixture"],
        "type": "object"
@@ -1588,7 +1257,7 @@
       "type": "string"
      },
      "rationale": {
-      "maxLength": 300,
+      "maxLength": 600,
       "minLength": 1,
       "type": "string"
      },
@@ -1609,7 +1278,7 @@
     "title": "PRISM Stage-2 Cross-Vendor OracleAuditReview (A-2)",
     "type": "object"
    },
-   "sha256": "b187d5f76434a5bb4b8f9722105c8d8d4c08e4f4a1a6aba9c664dddf82946c09"
+   "sha256": "89c1611b406d9da945f32bb0ca0eeafe43da5b08be502fb99d5c49662f058271"
   },
   "planner_blueprint": {
    "bound": {
@@ -1626,7 +1295,7 @@
      "single_option_physical_rationale"
     ],
     "required": ["principles", "decision_drivers", "options", "adr", "meso_slack_plan", "plot_plan", "planned_coverage", "pre_mortem", "assumptions_and_exclusions"],
-    "sha256": "5c6ffad9ed8ed401c47414affd0955959c99928744deeb87f87d1aa89ab25fa1"
+    "sha256": "7f7cac9de97f2a5188333906425372e63487c080b88d108e8a1012ed04a37f9e"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1636,21 +1305,13 @@
       "additionalProperties": false,
       "properties": {
        "alternatives_considered": {
-        "items": {
-         "maxLength": 140,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 140, "minLength": 1, "type": "string"},
         "maxItems": 12,
         "minItems": 1,
         "type": "array"
        },
        "consequences": {
-        "items": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 240, "minLength": 1, "type": "string"},
         "maxItems": 12,
         "minItems": 1,
         "type": "array"
@@ -1661,21 +1322,13 @@
         "type": "string"
        },
        "drivers": {
-        "items": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 240, "minLength": 1, "type": "string"},
         "maxItems": 8,
         "minItems": 1,
         "type": "array"
        },
        "follow_ups": {
-        "items": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 240, "minLength": 1, "type": "string"},
         "maxItems": 12,
         "minItems": 0,
         "type": "array"
@@ -1693,27 +1346,11 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "accepted_at_hg1": {
-         "type": "boolean"
-        },
-        "id": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "must_verify_in_work": {
-         "type": "boolean"
-        },
-        "scope": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
-        "summary": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        }
+        "accepted_at_hg1": {"description": "Both flags false requests owner judgment at HG1. Never infer human acceptance or change flags to imply it.", "type": "boolean"},
+        "id": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "must_verify_in_work": {"type": "boolean"},
+        "scope": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "summary": {"maxLength": 240, "minLength": 1, "type": "string"}
        },
        "required": ["id", "scope", "summary", "accepted_at_hg1", "must_verify_in_work"],
        "type": "object"
@@ -1737,32 +1374,20 @@
        "additionalProperties": false,
        "properties": {
         "axes": {
-         "items": {
-          "maxLength": 64,
-          "minLength": 1,
-          "type": "string"
-         },
+         "items": {"maxLength": 64, "minLength": 1, "type": "string"},
          "maxItems": 8,
          "minItems": 1,
          "type": "array",
          "uniqueItems": true
         },
         "pair": {
-         "items": {
-          "maxLength": 64,
-          "minLength": 1,
-          "type": "string"
-         },
+         "items": {"maxLength": 64, "minLength": 1, "type": "string"},
          "maxItems": 2,
          "minItems": 2,
          "type": "array",
          "uniqueItems": true
         },
-        "rationale": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        }
+        "rationale": {"maxLength": 240, "minLength": 1, "type": "string"}
        },
        "required": ["pair", "axes", "rationale"],
        "type": "object"
@@ -1776,44 +1401,24 @@
        "additionalProperties": false,
        "properties": {
         "cons": {
-         "items": {
-          "maxLength": 240,
-          "minLength": 1,
-          "type": "string"
-         },
+         "items": {"maxLength": 240, "minLength": 1, "type": "string"},
          "maxItems": 12,
          "minItems": 1,
          "type": "array"
         },
-        "option_id": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
+        "option_id": {"maxLength": 64, "minLength": 1, "type": "string"},
         "pros": {
-         "items": {
-          "maxLength": 240,
-          "minLength": 1,
-          "type": "string"
-         },
+         "items": {"maxLength": 240, "minLength": 1, "type": "string"},
          "maxItems": 12,
          "minItems": 1,
          "type": "array"
         },
-        "rationale": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "rationale": {"maxLength": 240, "minLength": 1, "type": "string"},
         "status": {
          "enum": ["SELECTED", "RULED_OUT"],
          "type": "string"
         },
-        "title": {
-         "maxLength": 140,
-         "minLength": 1,
-         "type": "string"
-        }
+        "title": {"maxLength": 140, "minLength": 1, "type": "string"}
        },
        "required": ["option_id", "title", "pros", "cons", "status", "rationale"],
        "type": "object"
@@ -1826,34 +1431,12 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "note": {
-         "maxLength": 200,
-         "minLength": 0,
-         "type": "string"
-        },
-        "planned": {
-         "maximum": 10000000,
-         "minimum": 1,
-         "type": "integer"
-        },
-        "require_dut_sha256": {
-         "type": "boolean"
-        },
-        "test": {
-         "maxLength": 120,
-         "minLength": 1,
-         "type": "string"
-        },
-        "test_id": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
-        "work": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        }
+        "note": {"maxLength": 200, "minLength": 0, "type": "string"},
+        "planned": {"maximum": 10000000, "minimum": 1, "type": "integer"},
+        "require_dut_sha256": {"type": "boolean"},
+        "test": {"maxLength": 120, "minLength": 1, "type": "string"},
+        "test_id": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "work": {"maxLength": 64, "minLength": 1, "type": "string"}
        },
        "required": ["test_id", "test", "work", "planned", "require_dut_sha256", "note"],
        "type": "object"
@@ -1866,41 +1449,13 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "kind": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "plot_id": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
-        "spec_limit_overlay": {
-         "maxLength": 160,
-         "minLength": 1,
-         "type": "string"
-        },
-        "sweeps_planned": {
-         "maximum": 1000000,
-         "minimum": 1,
-         "type": "integer"
-        },
-        "title": {
-         "maxLength": 140,
-         "minLength": 1,
-         "type": "string"
-        },
-        "x_axis": {
-         "maxLength": 80,
-         "minLength": 1,
-         "type": "string"
-        },
-        "y_axis": {
-         "maxLength": 80,
-         "minLength": 1,
-         "type": "string"
-        }
+        "kind": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "plot_id": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "spec_limit_overlay": {"maxLength": 160, "minLength": 1, "type": "string"},
+        "sweeps_planned": {"maximum": 1000000, "minimum": 1, "type": "integer"},
+        "title": {"maxLength": 140, "minLength": 1, "type": "string"},
+        "x_axis": {"maxLength": 80, "minLength": 1, "type": "string"},
+        "y_axis": {"maxLength": 80, "minLength": 1, "type": "string"}
        },
        "required": ["plot_id", "title", "kind", "x_axis", "y_axis", "sweeps_planned", "spec_limit_overlay"],
        "type": "object"
@@ -1917,16 +1472,8 @@
          "enum": ["physics_cliff", "reward_hacking", "integration_drift"],
          "type": "string"
         },
-        "id": {
-         "maxLength": 48,
-         "minLength": 1,
-         "type": "string"
-        },
-        "impact": {
-         "maxLength": 200,
-         "minLength": 1,
-         "type": "string"
-        },
+        "id": {"maxLength": 48, "minLength": 1, "type": "string"},
+        "impact": {"maxLength": 200, "minLength": 1, "type": "string"},
         "mitigation_ref": {
          "additionalProperties": false,
          "properties": {
@@ -1940,27 +1487,15 @@
          "required": ["kind", "work", "target"],
          "type": "object"
         },
-        "mitigation_summary": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
-        "promoted_from_guard_id": {
-         "maxLength": 64,
-         "minLength": 1,
-         "type": "string"
-        },
-        "scenario": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        }
+        "mitigation_summary": {"maxLength": 240, "minLength": 1, "type": "string"},
+        "promoted_from_guard_id": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "scenario": {"maxLength": 240, "minLength": 1, "type": "string"}
        },
        "required": ["id", "category", "scenario", "impact", "mitigation_summary", "mitigation_ref"],
        "type": "object"
       },
       "maxItems": 24,
-      "minItems": 3,
+      "minItems": 0,
       "type": "array"
      },
      "principles": {
@@ -1983,7 +1518,7 @@
     "title": "PRISM Stage-2 Ralplan PlannerBlueprint",
     "type": "object"
    },
-   "sha256": "7c71ca74073b96d13f08e95b106defe87a3a2e0c9ee107cad99a1d2edf7889a1"
+   "sha256": "55bcd863c93d114186c4ead7306a7a9f1341b8b63db259a4f0f208f5ecb5e425"
   },
   "pre_hg1_repo_patch": {
    "bound": {
@@ -2004,22 +1539,9 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "path": {
-         "maxLength": 220,
-         "minLength": 1,
-         "pattern": "^(governance|verify)/[A-Za-z0-9_./-]+$",
-         "type": "string"
-        },
-        "replacement": {
-         "maxLength": 32768,
-         "minLength": 0,
-         "type": "string"
-        },
-        "target": {
-         "maxLength": 32768,
-         "minLength": 1,
-         "type": "string"
-        }
+        "path": {"maxLength": 220, "minLength": 1, "pattern": "^(governance|verify)/[A-Za-z0-9_./-]+$", "type": "string"},
+        "replacement": {"maxLength": 32768, "minLength": 0, "type": "string"},
+        "target": {"maxLength": 32768, "minLength": 1, "type": "string"}
        },
        "required": ["path", "target", "replacement"],
        "type": "object"
@@ -2032,17 +1554,8 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "content": {
-         "maxLength": 131072,
-         "minLength": 0,
-         "type": "string"
-        },
-        "path": {
-         "maxLength": 220,
-         "minLength": 1,
-         "pattern": "^(governance|verify)/[A-Za-z0-9_./-]+$",
-         "type": "string"
-        }
+        "content": {"maxLength": 131072, "minLength": 0, "type": "string"},
+        "path": {"maxLength": 220, "minLength": 1, "pattern": "^(governance|verify)/[A-Za-z0-9_./-]+$", "type": "string"}
        },
        "required": ["path", "content"],
        "type": "object"
@@ -2063,11 +1576,7 @@
         "type": "boolean"
        },
        "done": {
-        "items": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 240, "minLength": 1, "type": "string"},
         "maxItems": 12,
         "minItems": 0,
         "type": "array"
@@ -2078,11 +1587,7 @@
         "type": "string"
        },
        "remaining": {
-        "items": {
-         "maxLength": 240,
-         "minLength": 1,
-         "type": "string"
-        },
+        "items": {"maxLength": 240, "minLength": 1, "type": "string"},
         "maxItems": 12,
         "minItems": 0,
         "type": "array"
@@ -2184,11 +1689,7 @@
       "items": {
        "additionalProperties": false,
        "properties": {
-        "content": {
-         "maxLength": 131072,
-         "minLength": 1,
-         "type": "string"
-        },
+        "content": {"maxLength": 131072, "minLength": 1, "type": "string"},
         "path": {
          "maxLength": 180,
          "minLength": 1,

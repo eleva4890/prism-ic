@@ -256,6 +256,10 @@ class GraphCompilerAndFrontierTests(unittest.TestCase):
                     'W_dig_integ': 600,
                 },
             )
+            from prism_core.review_facts import kickoff_comparison
+            rows = kickoff_comparison(plan, cg, None, None)['upstream']
+            self.assertEqual(next(r['receipt_inputs'] for r in rows if r['work'] == 'W_top'),
+                             ['W_bandgap.@design', 'W_afe.@design'])
             self.assertTrue(cg['write_scope_disjoint'])
             self.assertEqual(cg['critical_path_works'], ['W_bandgap', 'W_afe', 'W_top'])
             self.assertEqual(cg['critical_path_ms'], 12000)

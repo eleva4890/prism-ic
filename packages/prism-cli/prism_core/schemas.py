@@ -110,7 +110,21 @@ def export_json_schema(
         raise ValueError(f'unknown PRISM structured schema: {schema_name!r}')
 
     work_ids = sorted(((plan or {}).get('atomic_gates') or {}).keys()) if isinstance(plan, dict) else []
-    work_or_top_enum = sorted(set(work_ids) | {'Top'}) if work_ids else None
+    from .review_facts import CRITIC_TEXT_LIMIT, gates
+    nodes = gates(plan)
+    work_or_top_enum = sorted(set(nodes) | {'Top'}) if nodes else None
+
+    if schema_name in ('challenger_review', 'critic_review'):
+        hg2_item = _obj({
+            'id': _str(1, 48),
+            'node': _str(1, 64),
+            'check': _str(1, 64),
+            'summary': _str(1, 240),
+            'rationale': _str(1, 240),
+        })
+        if nodes:
+            checks = {name: gate.get('required_checks', []) for name, gate in sorted(nodes.items())}
+            hg2_item['description'] = f'Required checks by node (project data only): {checks!r}. Other proposals are advisory.'
 
     if schema_name == 'intent_spec':
         dim_entry = _obj(
@@ -376,7 +390,7 @@ def export_json_schema(
                         },
                         required=['id', 'category', 'scenario', 'impact', 'mitigation_summary', 'mitigation_ref'],
                     ),
-                    3,
+                    0,
                     24,
                 ),
                 'assumptions_and_exclusions': _arr(
@@ -384,7 +398,8 @@ def export_json_schema(
                         'id': _str(1, 48),
                         'scope': _str(1, 64),
                         'summary': _str(1, 240),
-                        'accepted_at_hg1': {'type': 'boolean'},
+                        'accepted_at_hg1': {'type': 'boolean', 'description': (
+                        'Both flags false requests owner judgment at HG1. Never infer human acceptance or change flags to imply it.')},
                         'must_verify_in_work': {'type': 'boolean'},
                     }),
                     0,
@@ -405,25 +420,26 @@ def export_json_schema(
             ch_alias = str(models.get('prism-challenger') or models.get('prism-architect') or '').strip()
             if ch_alias and _resolve_vendor(ch_alias):
                 ch_model_field = _pinned_model_schema(ch_alias, 'challenger')
-        ch_hg2_item = _obj({
-            'id': _str(1, 48),
-            'node': _str(1, 64),
-            'check': _str(1, 64),
-            'summary': _str(1, 240),
-            'rationale': _str(1, 240),
-        })
+
         root = _obj(
             {
                 'model': ch_model_field,
                 'snapshot_sha256': HASH,
                 'verdict': {'type': 'string', 'enum': ['PASS', 'REVISE']},
                 'requires_repo_edit': {'type': 'boolean'},
-                'steelman_summary': _str(1, 300),
+                'steelman_summary': _str(1, 600),
                 'work_convergence_ok': {'type': 'boolean'},
-                'concerns': _arr(_str(1, 240), 0, 16),
-                'kickoff_blockers': _arr(_str(1, 240), 0, 16),
-                'blueprint_revisions': _arr(_str(1, 240), 0, 16),
-                'hg2_closure_items': _arr(ch_hg2_item, 0, 32),
+                'concerns': _arr(_str(1, 480), 0, 16),
+                'kickoff_blockers': _arr(_str(1, 480), 0, 16),
+                'blueprint_revisions': _arr(_str(1, 480), 0, 16),
+                'hg2_closure_items': _arr(hg2_item, 0, 32),
+                'unconfirmed_items': _arr(_str(1, 480), 0, 32),
+                'prior_issue_reviews': _arr(_obj({
+                    'issue_id': _str(1, 48),
+                    'disposition': {'type': 'string', 'enum': ['resolved', 'unresolved', 'needs_human']},
+                    'evidence_ref': _str(1, 256),
+                    'reason': _str(1, 600),
+                }), 0, 24),
             },
             required=[
                 'model', 'snapshot_sha256', 'verdict', 'requires_repo_edit',
@@ -433,7 +449,12 @@ def export_json_schema(
         )
 
     elif schema_name == 'critic_review':
-        finding = _obj({'id': _str(1, 48), 'scope': _str(1, 64), 'summary': _str(1, 240)})
+        finding = _obj({'id': _str(1, 48), 'scope': _str(1, 64), 'summary': _str(1, 480)})
+        major = _obj({**finding['properties'], 'summary': _str(1, CRITIC_TEXT_LIMIT),
+                      'evidence_ref': {**_str(1, 256), 'description': (
+                          'Cite input locations, e.g. /measured/negative_coverage/0/failed or '
+                          'oracle_audit_review.findings[ORC-02]. Separate paths with a semicolon.')}},
+                     required=['id', 'scope', 'summary'])
         cr_model_field: dict[str, Any] = _str(1, 120)
         if isinstance(models, dict):
             rev_alias = str(models.get('prism-reviewer') or '').strip()
@@ -442,30 +463,25 @@ def export_json_schema(
             bld_v = _resolve_vendor(str(models.get('prism-builder') or ''))
             if rev_alias and rev_v and rev_v not in (arch_v, bld_v):
                 cr_model_field = _pinned_model_schema(rev_alias, 'reviewer')
-        hg2_item = _obj({
-            'id': _str(1, 48),
-            'node': _str(1, 64),
-            'check': _str(1, 64),
-            'summary': _str(1, 240),
-            'rationale': _str(1, 240),
-        })
+
         root = _obj(
             {
                 'model': cr_model_field,
                 'snapshot_sha256': HASH,
                 'verdict': {'type': 'string', 'enum': ['APPROVE', 'REJECT']},
                 'requires_repo_edit': {'type': 'boolean'},
-                'p0_loopholes': _arr(finding, 0, 24),
+                'p0_loopholes': _arr(major, 0, 24),
                 'prior_issue_reviews': _arr(_obj({
                     'issue_id': _str(1, 48),
                     'disposition': {'type': 'string', 'enum': ['resolved', 'unresolved', 'needs_human']},
                     'evidence_ref': _str(1, 256),
-                    'reason': _str(1, 300),
+                    'reason': _str(1, 600),
                 }), 0, 24),
                 'p1_findings': _arr(finding, 0, 24),
                 'hg2_closure_items': _arr(hg2_item, 0, 32),
+                'unconfirmed_items': _arr(_str(1, 480), 0, 32),
                 'macro_guards_verified': {'type': 'boolean'},
-                'rationale': _str(1, 300),
+                'rationale': _str(1, CRITIC_TEXT_LIMIT),
             },
             required=[
                 'model', 'snapshot_sha256', 'verdict', 'requires_repo_edit',
@@ -479,8 +495,8 @@ def export_json_schema(
             'id': _str(1, 48),
             'severity': {'type': 'string', 'enum': ['P0', 'P1', 'P2']},
             'target_file': _str(1, 220, pattern=r'^verify/[A-Za-z0-9_./-]+$'),
-            'loophole': _str(1, 240),
-            'required_bad_fixture': _str(1, 240),
+            'loophole': _str(1, 480),
+            'required_bad_fixture': _str(1, 480),
         })
         oa_model_field: dict[str, Any] = _str(1, 120)
         if isinstance(models, dict):
@@ -497,8 +513,8 @@ def export_json_schema(
                 'verify_tree_sha256': HASH,
                 'verdict': {'type': 'string', 'enum': ['PASS', 'FINDINGS']},
                 'findings': _arr(audit_finding, 0, 24),
-                'adversarial_checks_summary': _str(1, 300),
-                'rationale': _str(1, 300),
+                'adversarial_checks_summary': _str(1, 600),
+                'rationale': _str(1, 600),
             },
             title='PRISM Stage-2 Cross-Vendor OracleAuditReview (A-2)',
         )
@@ -820,20 +836,6 @@ def validate_structured_output(
             except ValueError as exc:
                 errors.append({'path': '$', 'code': 'semantic_blueprint_error', 'message': str(exc)})
             pms = payload.get('pre_mortem') or []
-            phys = sum(1 for p in pms if p.get('category') == 'physics_cliff')
-            hack = sum(1 for p in pms if p.get('category') == 'reward_hacking')
-            if phys < 1:
-                errors.append({
-                    'path': '$.pre_mortem',
-                    'code': 'missing_physics_cliff',
-                    'message': 'pre_mortem must include at least 1 physics_cliff scenario',
-                })
-            if hack < 2:
-                errors.append({
-                    'path': '$.pre_mortem',
-                    'code': 'missing_reward_hacking',
-                    'message': 'pre_mortem must include at least 2 reward_hacking scenarios',
-                })
             if isinstance(plan, dict):
                 skel_stub = {'write_scope_tamper_rejected': True}
                 for idx, pm in enumerate(pms):

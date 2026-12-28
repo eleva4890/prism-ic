@@ -24,14 +24,14 @@ RUNTIME = ('pre_hg1_runner', 'pre_hg1_controls', 'pre_hg1_bundle')
 SPLIT = [f'prism_core/{name}.py' for name in CORE] + [f'prism_runtime/{name}.py' for name in RUNTIME]
 
 PINNED = {
-    'evidence_ready': 'f7b260c867ad5c7de8c364b2711381d60eab2779595aadf38251e8680ac7193d',
-    'gate_ready': '9fa7630090cf661050b903762341b852377620e3965f33151e5b1013370efc46',
-    'gate_blocked': 'c2ae0299ce9cfba36dbc26fef1b77e1564095344fcc9721e66d692889e17f7b4',
-    'manifest': '092c508d336d0ecbfaa07744d2867d3801faf53e3bc0e7955a6a30269b38f920',
+    'evidence_ready': 'd943c4c445c0f3fc11e6c28699cffd3a19f4f6bee27765290de99ec3ec8a56ba',
+    'gate_ready': 'e650a88ae8cf7008d8bd9df8b5e07ff50a7aa826bc5bd2cec5cb15e726fa45f4',
+    'gate_blocked': 'fd368c0b3730762c1120627ff723da56d070fc5bcfcbc13a73cc7778c1cafe2c',
+    'manifest': 'bb3a6ec71c607d8badb20331d886a33fb0a7106d057fa781dd54277ec0bad8a4',
     'visuals': 'd74562deace8ad0503be548af2f823fa180a36a1c2f1c5a05a74470b62dfdf32',
-    'controls_cold': '9189b40560d40491db5678c6dd8327e45128c880769e0b102d9e32c217607ac6',
-    'controls_cached': '3b24e5eaaeba6dff121ddf1edc0d2508949989c952412cf8cbf1fa7cc46a4f5c',
-    'controls_failed': 'b841694a9b43971356b36a2105058f977410c14c6704bc66cf3becbf15c5c79d',
+    'controls_cold': '52f281ca78381494bf21f420aa6c8c92d8bc1ebd01ef2370d4680e66fec0435e',
+    'controls_cached': 'd247eab2ca983c7074305006b823d7a9b417ecda19d22dd6af28346aa509cf2f',
+    'controls_failed': '4ee6dd9504db30e16c0b46df733f636601edf39dff5bb3ab3edcfcb7e52a5127',
     'contract_invalid': 'fc127f5b0746470fb4f34fbe16d969df0e975cf22dab60b0f5633c12aee57ee4',
     'infeasible': 'bdedac12cd50b36734b8ed2126843d4ba490b029370ed672c704f19d140135a1',
 }

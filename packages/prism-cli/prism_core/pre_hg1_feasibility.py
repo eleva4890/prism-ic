@@ -419,7 +419,7 @@ def validate_iteration_evidence(it: dict[str, Any], idx: int, snap: str, policy:
     for bkey in ('l1_passed', 'dag_dry_run_passed', 'write_scope_tamper_rejected'):
         if type(ws[bkey]) is not bool:
             raise ValueError(f'walking_skeleton_evidence.{bkey} must be bool')
-    for opt_bkey in ('oracle_controls_passed', 'l1_controls_passed'):
+    for opt_bkey in ('oracle_controls_passed', 'l1_controls_passed', 'integration_controls_present', 'integration_controls_passed'):
         if opt_bkey in ws and type(ws[opt_bkey]) is not bool:
             raise ValueError(f'walking_skeleton_evidence.{opt_bkey} must be bool')
     if 'unimplemented_works' in ws:
@@ -515,6 +515,11 @@ def classify_mechanical_risks(
 
     # 2. Walking Skeleton & Write-Scope Tamper Lock checks
     if fe_eval['feasible']:
+        if (ws.get('integration_controls_present') and ws.get('integration_controls_passed') is not True
+                or ws.get('oracle_controls_passed') is False or ws.get('l1_controls_passed') is False):
+            hard_blockers.append(dict(code='BLK-SKEL-CONTROLS', scope='EDA Flow', category='Control failure',
+                                      summary='実施対象の必須対照検査が未合格です。',
+                                      resolution='対照試験の結果を確認して再測定してください。'))
         if not ws['l1_passed'] or ws['l1_blockers']:
             blk_txt = ', '.join(ws['l1_blockers']) or 'l1_passed=false'
             hard_blockers.append({

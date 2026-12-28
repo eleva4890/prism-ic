@@ -1,3 +1,4 @@
+import { opinions, response as replyToIssues } from './reviewFixture.mjs';
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -100,6 +101,7 @@ function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS, mod
       mode: 'chip',
       models: models ?? { 'prism-architect': ARCHITECT, 'prism-builder': ARCHITECT, 'prism-reviewer': REVIEWER },
     }),
+    'verify/run_l1.py': 'L1_STUB = True',
     'governance/plan.json': JSON.stringify({ epoch: 1, atomic_gates: { W_analog: { required_checks: ['headroom','pex','drc_clean'] } } }),
     'governance/contract.json': JSON.stringify({ chip_name: 'Split Chip', epoch: 1 }),
     'governance/dag.yaml': 'epoch: 1\n',
@@ -142,7 +144,7 @@ function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS, mod
       if (cmd.includes('pre-hg1-diff')) {
         return diff === 'error' ? ok('', 2) : ok(fullDiff(opts, diff));
       }
-      if (cmd.includes('ralplan-check')) return ok({ freeze_allowed: true, hard_blockers: [] });
+      if (cmd.includes('ralplan-check')) return ok({ freeze_allowed: true, hard_blockers: [], review_dissent: opinions(opts) });
       const doc = next(evidence, used.evidence ?? 0);
       used.evidence = (used.evidence ?? 0) + 1;
       return ok({ schema: 'prism.ralplan-evidence/v1', commit_sha: log.head, status: 'EVIDENCE_READY', snapshot_sha256: SNAP, min_reserve_permille: 180, ...doc },
@@ -152,6 +154,7 @@ function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS, mod
       const mode = options.prismMode;
       const sent = JSON.parse(prompt.split('\n').at(-1));
       log.agent.push({ mode, role: options.role, prompt, data: sent.facts ?? sent });
+      if (mode === 'pre_hg1_plan' && (sent.facts ?? sent).previous) return replyToIssues(sent);
       const list = {
         pre_hg1_model_probe: [{ ok: true }],
         pre_hg1_plan: [{ options: [{ option_id: 'A', status: 'SELECTED' }], pre_mortem: [], adr: { decision: 'A', why_chosen: 'w' } }],
@@ -172,7 +175,7 @@ function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS, mod
 const samples = JSON.parse(readFileSync(new URL('./kickoff-cases.json', import.meta.url), 'utf8'));
 test('ten synthetic kickoff cases traverse role, guard, task, evidence and mock response', async () => {
   const { prismGuardHooks } = await import('../hooks/prismGuardHooks.ts');
-  for (const { id, evidence, anchor, graph, expected, rationale, mock } of samples) {
+  for (const { id, evidence, anchor, expected, rationale, mock } of samples) {
     forgetBaseline();
     const blocked = ['P0', 'HOLD'].includes(expected);
     const item = { id, scope: 'W_a', summary: rationale };
@@ -180,10 +183,6 @@ test('ten synthetic kickoff cases traverse role, guard, task, evidence and mock 
       p0_loopholes: mock.verdict === 'REJECT' ? [item] : [], hg2_closure_items: mock.hg2
         ? [{ id, node: 'W_a', check: id, summary: rationale, rationale }] : [] };
     const h = host({ evidence: [evidence], replies: { pre_hg1_critic: [response] } });
-    const shell = h.ctx.shell;
-    h.ctx.shell = async (cmd, opts) => cmd.includes('compile-graph') && graph
-      ? { exitCode: 0, stdout: JSON.stringify({ ...JSON.parse((await shell(cmd, opts)).stdout), ...graph }), stderr: '' }
-      : shell(cmd, opts);
     const { report } = await h.run({ max_iterations: 1 });
     for (const { mode, role, prompt } of h.log.agent) {
       const md = readFileSync(new URL('../roles/' + role + '.md', import.meta.url), 'utf8');
@@ -205,12 +204,12 @@ test('ten synthetic kickoff cases traverse role, guard, task, evidence and mock 
     if (process.env.PRISM_SYNTHETIC_KICKOFF_SNAPSHOT) {
       const call = h.log.shell.find(x => x.cmd.includes('schema --validate') && x.env.PRISM_SCHEMA_NAME === 'critic_review');
       const data = h.log.agent.find(x => x.mode === 'pre_hg1_critic').data;
-      const record = { id, measured: data.measured, answer: JSON.parse(call.payloadText) };
+      const record = { id, kickoff_comparison: data.kickoff_comparison, measured: data.measured, answer: JSON.parse(call.payloadText) };
       console.log('PRISM-SYNTHETIC', Buffer.from(JSON.stringify(record)).toString('base64'));
     }
     assert.equal(report.critic_verdict, blocked ? 'REJECT' : 'APPROVE', id);
     assert.equal(response.hg2_closure_items.length, Number(expected === 'HG2'), id);
-    assert.equal(report.freeze_allowed, !blocked, id);
+    assert.equal(report.freeze_allowed, true, id);
   }
 });
 
@@ -264,16 +263,18 @@ test('86 full permissions bind long values, including the last item. Missing rec
 });
 
 test('same issue has one reconsideration, survives explicit handoff, and never grants approval', async () => {
-  const reject = { ...APPROVE, verdict: 'REJECT', rationale: 'required negative missing at W_a',
-    p0_loopholes: [{ id: 'C7', scope: 'W_a', summary: 'oracle_controls.results.W_a lacks a negative check' }] };
+  const reject = { ...APPROVE, verdict: 'REJECT', rationale: 'required negative missing at W_a'.padEnd(1024, '長'),
+    p0_loopholes: [{ id: 'C7', scope: 'W_a', evidence_ref: 'measured.negative_coverage[0]', summary: 'oracle_controls.results.W_a lacks a negative check'.padEnd(1024, '長') }] };
   const plan = { options: [], pre_mortem: [], adr: { decision: 'A', why_chosen: 'C7 rebuttal: inspect bad_failed_checks' } };
   const first = host({ replies: { pre_hg1_critic: [reject], pre_hg1_plan: [plan] } });
   const held = await first.run({ max_iterations: 5 });
-  assert.equal(held.report.human_decision_required, true);
+  assert.equal(held.report.status, 'READY_FOR_HG1_DOSSIER');
   assert.equal(first.modes().filter(x => x === 'pre_hg1_critic').length, 2);
   assert.equal(held.report.review_handoff.issues[0].state, 'human_decision');
-  assert.equal(held.report.review_handoff.issues[0].rebuttal, plan.adr.why_chosen);
+  assert.equal(held.report.review_handoff.issues[0].rebuttal.explanation, 'Response 0');
   const saved = JSON.parse(readFileSync(join(root, 'cache', 'review_handoff.json'), 'utf8'));
+  assert.equal(saved.issues[0].summary, reject.p0_loopholes[0].summary);
+  assert.equal(saved.reason, reject.rationale);
   const path = join(root, 'prior.json');
   writeFileSync(path, JSON.stringify({ ...saved, snapshot_sha256: 'a'.repeat(64) }));
   const controls = { checks: { 'drc.width': { bad: 'Fail' } } };
@@ -283,6 +284,8 @@ test('same issue has one reconsideration, survives explicit handoff, and never g
   assert.equal(second.log.agent[0].data.prior_objections.stale, true);
   assert.deepEqual(second.modes(), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
   const sent = JSON.parse(second.log.shell.find(c => c.cmd.includes('ralplan-check')).payloadText);
+  assert.equal(sent.prior_issues[0].summary, reject.p0_loopholes[0].summary);
+  assert.equal(sent.prior_issues[0].evidence_ref, reject.p0_loopholes[0].evidence_ref);
   assert.deepEqual(sent.iterations[0].measured.oracle_controls, controls);
   assert.equal(resumed.report.freeze_allowed, true);
   assert.ok(second.log.shell.some(c => c.cmd.includes('--review-context') && c.env.PRISM_SCHEMA_NAME === 'critic_review'));
@@ -290,7 +293,7 @@ test('same issue has one reconsideration, survives explicit handoff, and never g
   const history = Array.from({ length: 24 }, (_, index) => ({ ...saved.issues[0], id: 'old-' + index, state: 'resolved_by_evidence' }));
   writeFileSync(path, JSON.stringify({ ...saved, issues: [...history, ...saved.issues] }));
   const ambiguous = host({ replies: { pre_hg1_critic: [{ ...APPROVE, rationale: 'C7 unresolved. More evidence needed.' }] } });
-  assert.equal((await ambiguous.run({ prior_review_path: path })).report.human_decision_required, true);
+  assert.equal((await ambiguous.run({ prior_review_path: path })).report.review_handoff.human_decision_required, true);
   const critic = ambiguous.log.agent.find(call => call.mode === 'pre_hg1_critic');
   assert.deepEqual(critic.data.open_p0_ids, ['C7']);
   assert.equal(critic.data.prior_objections.background.length, 24);
@@ -316,14 +319,15 @@ test('BLE-sized evidence retains controls and distinguishes measured and declare
     'governance/plan.json': { subagent_tasks: { W_a: { write_scope: ['text.v'] } }, atomic_gates: { W_a: { required_checks: ['DRC', 'PEX'] } } },
     'governance/contract.json': { epoch: 1 } } },
     compiledGraph: { works: { W_a: { bind_upstream_works: ['W_b'] } } },
-    evidence: { walking_skeleton_evidence: { write_scope_tamper_rejected: true }, oracle_controls: { results: { W_a: work } } },
+    evidence: { kickoff_comparison: { upstream: [{ work: 'W_a', declared_dependencies: ['W_b'], receipt_inputs: ['W_b.@design'] }] },
+      walking_skeleton_evidence: { write_scope_tamper_rejected: true }, oracle_controls: { results: { W_a: work } } },
     lastConditionDiff: { relaxation_count: 86, relaxations: Array.from({ length: 86 }, (_, id) => ({ ...RELAXED, id, detail: 'Limit change ' + id })) },
     opts: { approvedRelaxations: [] } };
   const data = reviewContext(run, 'critic');
   assert.equal(data['01_negative_controls'][1].failed_checks[0], 'PEX-C1');
   assert.equal(data['01_negative_controls'][0].bad_failed_checks[0], 'DRC');
   assert.equal(data['00_kickoff'].observed.write_scope_tamper_rejected, true);
-  assert.deepEqual(data.upstream[0].declared_dependencies, ['W_b']);
+  assert.deepEqual(data.kickoff_comparison.upstream[0].declared_dependencies, ['W_b']);
   assert.deepEqual(data.checks.atomic_gates.W_a.required_checks, ['DRC', 'PEX']);
   assert.equal(data.condition_diff.relaxation_count, 86);
   assert.equal(data.condition_diff.examples.length, 8);
@@ -353,7 +357,7 @@ test('the facade keeps the registered workflow contract', () => {
   }
   assert.equal(
     createHash('sha256').update(JSON.stringify({ description, input, output })).digest('hex'),
-    '5d59f2c94c4c4b8138b8d598e4a2cc52a4f3586497ffb5ba50884c4a65609205',
+    '92b54f7f4d19c492f9e171022bce7a03b350af920aa593e54f22a272f39c6895',
     'description, input and output must match the workflow contract',
   );
 });
@@ -385,10 +389,9 @@ test('consensus records the committed reviewer model and never lets the report a
   const { log, run, modes } = host();
   const { report } = await run({});
   assert.deepEqual(modes(), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
-  assert.deepEqual(Object.keys(report), [
-    'schema', 'status', 'interview_skipped', 'iterations_used', 'snapshot_sha256', 'blueprint_sha256', 'ralplan_sha256',
-    'min_reserve_permille', 'challenge_verdict', 'critic_verdict', ...TERMINAL_KEYS,
-  ]);
+  assert.ok(TERMINAL_KEYS.every(key => Object.hasOwn(report, key)));
+  assert.equal(report.selected_iteration, 1);
+  assert.deepEqual(report.review_dissent, []);
   assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
   assert.deepEqual([report.freeze_allowed, report.can_promote, report.can_approve_from_file], [true, false, false]);
   const submitted = JSON.parse(log.shell.find(call => call.cmd.includes('ralplan-check')).payloadText);
@@ -413,20 +416,20 @@ test('a review of another snapshot is retried and never accepted', async () => {
   assert.equal(blocked[0].code, 'PRE_HG1_RUNTIME_ERROR');
 });
 
-test('a challenger revision skips the critic and reaches the next planner', async () => {
+test('a challenger revision reaches both the critic and one partial planner update', async () => {
   const revise = { ...PASS, verdict: 'REVISE', concerns: ['unbound corner'] };
   const { log, run, modes } = host({ replies: { pre_hg1_challenge: [revise, PASS] } });
   const { report } = await run({ max_iterations: 2 });
   assert.equal(report.iterations_used, 2);
-  assert.deepEqual(modes(), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
+  assert.deepEqual(modes(), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic', 'pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
   const plans = log.agent.filter(call => call.mode === 'pre_hg1_plan');
   assert.equal(plans[0].data.prior_feedback, null);
-  assert.deepEqual(plans[1].data.prior_feedback.report.concerns, ['unbound corner']);
+  assert.equal(plans[1].data.issues[0].summary, 'unbound corner');
 
   const last = host({ replies: { pre_hg1_challenge: [{ ...revise, requires_repo_edit: true }] } });
   const stopped = (await last.run({ max_iterations: 1 })).report;
-  assert.deepEqual([stopped.status, stopped.short_circuited_at], ['COMMIT_REVISION_REQUIRED', 'challenger_repo_fix']);
-  assert.deepEqual(Object.keys(stopped).slice(0, 4), ['schema', 'status', 'requires_repo_edit', 'iterations_used']);
+  assert.equal(stopped.status, 'READY_FOR_HG1_DOSSIER');
+  assert.equal(stopped.reconsideration, 'not_run');
 });
 
 test('Core alone classifies macro guards, including the Epoch hold for empty sets', async () => {
@@ -465,6 +468,25 @@ test('Core alone classifies macro guards, including the Epoch hold for empty set
   const unavailable = await ep2.run({ prior_guards_path: path + '.missing' });
   assert.equal(unavailable.report.pending_checks[0].code, 'PND-MACRO-SOURCE');
 });
+
+test('a mechanical L1 repair receives the committed verifier and the external interview with its preview', async () => {
+  const path = join(root, 'intent.json');
+  const intent = { project: 'Split Chip', epoch: 1, specifications: [{ id: 'SPEC-1' }] };
+  writeFileSync(path, JSON.stringify(intent));
+  const preview = { hard_specs: 1, bound_hard_specs: 0, unbound_hard_spec_ids: ['SPEC-1'], target_specs: 0, bound_target_specs: 0 };
+  const blocked = { status: 'MECHANICAL_BLOCKED', spec_coverage: preview,
+    blocked_reasons: [{ code: 'L1_FAILED', target: 'verify/run_l1.py', owner: 'ai', actual: 'stub', next_action: 'connect' }] };
+  const { log, run } = host({ evidence: [blocked, {}], replies: { pre_hg1_repair: [fix(10, 12)] } });
+  await run({ skip_interview: false, intent_path: path, auto_repair_steps: true });
+  const call = evidenceCalls(log)[0];
+  assert.match(call.cmd, /--intent "\$PRISM_INTENT_PATH"/);
+  assert.equal(call.env.PRISM_INTENT_PATH, path);
+  const repair = log.agent.find(item => item.mode === 'pre_hg1_repair').data;
+  assert.deepEqual(repair.intent, intent);
+  assert.deepEqual(repair.evidence_summary.spec_coverage, preview);
+  assert.equal(repair.relevant_files['verify/run_l1.py'], 'L1_STUB = True');
+});
+
 
 test('a scoped repair commits once, then everything is re-measured without cache before the critic', async () => {
   const { log, run, modes } = host({ replies: { pre_hg1_repair: [fix(10, 12)] } });
@@ -549,7 +571,7 @@ test('the owner baseline guard runs on its own and compares before any inference
 
 test('C-4 (K-18): ralplan-check passes >200 KiB payloads via temp file instead of env vars', async () => {
   const { runRalplanCheck } = await import('../functions/preHg1Cli.ts');
-  const huge = { schema: 'prism.ralplan/v1', blob: 'x'.repeat(220_000) };
+  const huge = { schema: 'prism.ralplan/v2', blob: 'x'.repeat(220_000) };
   let capturedEnv = null;
   let capturedBytes = 0;
   const ctx = {
@@ -946,8 +968,8 @@ test('K-59: Challenger gets HG1 kickoff criteria and advances to Critic when kic
     },
   });
   const res3 = await h3.run({ max_iterations: 1 });
-  assert.equal(res3.report.status, 'COMMIT_REVISION_REQUIRED');
-  assert.deepEqual(h3.modes(), ['pre_hg1_plan', 'pre_hg1_challenge']);
+  assert.equal(res3.report.status, 'READY_FOR_HG1_DOSSIER');
+  assert.deepEqual(h3.modes(), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
   assert.ok(progress().ralplan_iterations[0].challenger.concerns.includes('Spec limit missing'));
 });
 
@@ -1136,4 +1158,124 @@ test('late local edits stop a repair before any file write', async () => {
     return { exitCode: 0, stdout: ' M verify/human.txt' };
   } };
   await assert.rejects(applyScopedPreHg1Patch(ctx, [{ path: 'verify/late.txt', content: 'new' }], 'fix'), /Local edits/);
+});
+
+const dispute = { ...PASS, verdict: 'REVISE', concerns: ['corner A'], kickoff_blockers: ['corner A'] };
+const repeated = { ...dispute, concerns: ['corner B'], kickoff_blockers: ['corner B'] };
+
+test('v2: interrupted review preserves the first plan and late dissent without extra EDA', async () => {
+  for (const [error, reason] of [[new Error('Request timeout exceeded'), 'model_timeout'],
+    [new Error('HTTP 429: monthly allowance'), 'model_quota'],
+    [Object.assign(new Error('socket closed'), { code: 'ECONNRESET' }), 'model_transport']]) {
+    forgetBaseline();
+    const h = host({ replies: { pre_hg1_challenge: [dispute, repeated], pre_hg1_critic: [APPROVE, error] } });
+    const result = await h.run({ max_iterations: 5 });
+    assert.equal(result.report.status, 'READY_FOR_HG1_DOSSIER');
+    assert.equal(result.report.selected_iteration, 1);
+    assert.equal(result.report.interruption.reason, reason);
+    const rp = JSON.parse(h.log.shell.filter(s => s.cmd.includes('ralplan-check')).at(-1).payloadText);
+    assert.equal(rp.iterations.length, 1);
+    assert.ok(rp.interruption.planner_blueprint);
+    assert.equal(rp.interruption.challenger_review.kickoff_blockers[0], 'corner B');
+    assert.equal(rp.planner_responses.length, 1);
+    assert.equal(h.log.shell.filter(s => s.cmd.includes('ralplan-evidence')).length, 1);
+    assert.ok(result.archive['RalplanRound1.json']);
+  }
+});
+
+test('v2: archive failure, changed commit, permission errors and time cap cannot select the original review', async () => {
+  const bad = host();
+  bad.ctx.evidence = async () => undefined;
+  await assert.rejects(bad.run({}), /archive/);
+  for (const kind of ['head','permission','total']) {
+    forgetBaseline();
+    const h = host({ replies: { pre_hg1_challenge: [dispute, PASS] } });
+    const original = h.ctx.agent;
+    const now = Date.now;
+    h.ctx.agent = async (prompt, opts) => {
+      if (opts.prismMode === 'pre_hg1_critic' && h.modes().includes('pre_hg1_critic')) {
+        if (kind === 'head') h.log.head = '9'.repeat(40);
+        if (kind === 'permission') throw new Error('Guard rejected workflow: invalid timeout setting');
+        if (kind === 'total') Date.now = () => now() + 99999999;
+        throw new Error('Request timeout exceeded');
+      }
+      return original(prompt, opts);
+    };
+    try {
+      if (kind === 'total') assert.equal((await h.run({})).report.status, 'TOTAL_TIME_EXCEEDED');
+      else await assert.rejects(h.run({}), /Review target changed|Guard rejected/);
+    } finally { Date.now = now; }
+  }
+});
+
+test('v2: Oracle-only objections get distinct responses with no second audit', async () => {
+  const hash = 'f'.repeat(64);
+  const audit = { model: REVIEWER, snapshot_sha256: SNAP, verify_tree_sha256: hash, verdict: 'FINDINGS',
+    findings: [1,2,3].map(i => ({ id: 'A' + i, severity: i === 1 ? 'P1' : 'P0', target_file: 'verify/run_work.py',
+      loophole: 'case ' + i, required_bad_fixture: 'sample ' + i })),
+    rationale: 'see cases', adversarial_checks_summary: 'reviewed three checks' };
+  const h = host({ evidence: [{ walking_skeleton_evidence: { oracle_tree_sha256: hash } }],
+    replies: { pre_hg1_oracle_audit: [audit] } });
+  const shell = h.ctx.shell;
+  h.ctx.shell = async (cmd, opts) => cmd.includes('git ls-tree')
+    ? { exitCode: 0, stdout: 'verify/run_work.py\n', stderr: '' }
+    : cmd.includes('git show') && opts?.env?.PRISM_HEAD_FILE === 'verify/run_work.py'
+      ? { exitCode: 0, stdout: 'print("ok")\n', stderr: '' } : shell(cmd, opts);
+  const result = await h.run({ audit_oracles: true });
+  assert.equal(result.report.reconsideration, 'response_only');
+  assert.deepEqual(h.modes(), ['pre_hg1_plan','pre_hg1_challenge','pre_hg1_oracle_audit','pre_hg1_critic','pre_hg1_plan']);
+  const rp = JSON.parse(h.log.shell.filter(s => s.cmd.includes('ralplan-check')).at(-1).payloadText);
+  assert.equal(new Set(rp.planner_responses.map(row => row.explanation)).size, 3);
+  assert.equal(rp.selected_iteration, 1);
+});
+
+test('an expired repair is never applied to the working tree', async () => {
+  const h = host({ replies: { pre_hg1_repair: [fix(10, 12)] } });
+  const original = h.ctx.agent;
+  const now = Date.now;
+  h.ctx.agent = async (prompt, opts) => {
+    const reply = await original(prompt, opts);
+    if (opts.prismMode === 'pre_hg1_repair') Date.now = () => now() + 99999999;
+    return reply;
+  };
+  try {
+    assert.equal((await h.run({ findings: FINDINGS })).report.status, 'TOTAL_TIME_EXCEEDED');
+    assert.equal(h.log.commits, 0);
+    assert.equal(readFileSync('verify/run_work.py', 'utf8'), 'LIMIT_MIN = 10\n');
+  } finally { Date.now = now; }
+});
+
+test('both reviewers see the same kickoff obligations and empty dependencies before the blueprint', async () => {
+  const kickoff_comparison = { contract: { kickoff_requirement: 'W_a consumes W_b before kickoff' },
+    hard_specs: [{ id: 'H1' }], non_negotiable: ['H1'], upstream: [
+      { work: 'W_a', state: 'none', declared_dependencies: [], receipt_inputs: [] },
+      { work: 'W_b', state: 'unavailable', declared_dependencies: null, receipt_inputs: null }] };
+  const h = host({ evidence: [{ kickoff_comparison }] });
+  const { report } = await h.run({ max_iterations: 1 });
+  assert.equal(report.freeze_allowed, true);
+  for (const mode of ['pre_hg1_challenge', 'pre_hg1_critic']) {
+    const { data, prompt } = h.log.agent.find(x => x.mode === mode);
+    assert.deepEqual(data.kickoff_comparison, kickoff_comparison);
+    assert.ok(Object.keys(data).indexOf('kickoff_comparison') < Object.keys(data).indexOf('blueprint'));
+    assert.match(prompt, /A future HG2 check cannot satisfy it/);
+    assert.match(prompt, /An empty list is normal without an upstream requirement/);
+    if (mode === 'pre_hg1_critic') assert.match(prompt, /Aim for 600 characters in rationale and 480 per P0 summary/);
+  }
+});
+
+test('Pi and Core count characters in the Critic text limits', async () => {
+  const { validateJsonSchemaSubset } = await import('../functions/structuredSubagent.ts');
+  const text = '𠮷'.repeat(1024);
+  const schema = { type: 'string', maxLength: 1024 };
+  assert.deepEqual(validateJsonSchemaSubset(schema, text), []);
+  assert.ok(validateJsonSchemaSubset(schema, text + '字').length);
+});
+
+test('Critic reference material keeps the exact cited context without duplicating canonical measurements', async () => {
+  const { citedMaterial } = await import('../functions/preHg1Review.ts');
+  const data = { kickoff_comparison: { upstream: [{ receipt_inputs: [] }] }, blueprint: { options: [] },
+    measured: { negative_coverage: [{ failed: ['DRC'] }], oracle_controls: { results: {} } }, human_intent: {} };
+  const ballot = { p0_loopholes: [{ evidence_ref: '/kickoff_comparison/upstream/0; measured.negative_coverage[0]' }] };
+  assert.deepEqual(citedMaterial(data, ballot), { kickoff_comparison: data.kickoff_comparison,
+    measured: { negative_coverage: data.measured.negative_coverage } });
 });

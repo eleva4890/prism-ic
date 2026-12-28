@@ -48,6 +48,33 @@ class PermissionTests(unittest.TestCase):
         self.assertFalse(changes(b'LIMIT_MAX = 20\n' + old, b'LIMIT_MAX = 19\n' + old, 'verify/order.py'))
         self.assertFalse(changes(old, b'# comment\n' + old, 'verify/order.py'))
 
+    def test_code_approval_is_bound_to_original_bytes(self):
+        import hashlib
+        path = 'verify/order.py'
+        before = b'def check(m):\r\n    assert m < 50\r\n    return m > 0\r\n'
+        for kind, after in (
+            ('verify_unclassified_code_change', b'def check(m):\n    return m > 0\n    assert m < 50\n'),
+            ('predicate_replaced_with_true', before.replace(b'm > 0', b'True')),
+            ('assertion_removed_or_trivialized', before.replace(b'm < 50', b'True')),
+        ):
+            full = changes(before, after, path)
+            item = next(x for x in full if x['kind'] == kind)
+            self.assertEqual(item['before'], hashlib.sha256(before).hexdigest())
+            self.assertEqual(item['after'], hashlib.sha256(after).hexdigest())
+            regular = compute_pre_hg1_condition_diff({path: before}, {path: after})
+            self.assertEqual(regular['relaxations'], full)
+            self.assertNotIn('FunctionDef(', json.dumps(regular))
+            altered = next(x for x in changes(before, after + b'# changed', path) if x['kind'] == kind)
+            self.assertNotEqual(item['id'], altered['id'])
+
+    def test_constant_function_added_to_existing_source(self):
+        after = b'def permit(): return True\n'
+        values = [next(i for i in changes(src, after, 'verify/a.py')
+                       if i['kind'] == 'predicate_replaced_with_true')['before']
+                  for src in (None, b'# prior\n', b'# different\n')]
+        self.assertEqual(len(set(values)), 3)
+        self.assertEqual(values[0], '<absent>')
+
     def test_exact_identity(self):
         import hashlib
         for filename in ['verify/fixtures/W/bad/sample', 'verify/test.py']:

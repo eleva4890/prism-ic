@@ -31,7 +31,8 @@ HERE = Path(__file__).resolve().parent
 
 def emit(value):
     line = canonical(value)
-    if len(line) > probe.LIMIT - 1:
+    limit = probe.REVIEW_LIMIT if value.get('step') == 'confirm' else probe.LIMIT
+    if len(line) > limit - 1:
         raise probe.Stopped('message')
     sys.stdout.buffer.write(line + b'\n')
     sys.stdout.buffer.flush()

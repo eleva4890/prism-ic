@@ -200,3 +200,14 @@ class TrustfulTests(TestCase):
         with self.assertRaisesRegex(ValueError, 'missing foreground'):
             c.query(activate=True)
         self.cli('--status', command='undine-work', code=2)
+
+    def test_owner_only_terminal_requires_combined_digest(self):
+        card = dict(action='Approve', repository_id=123, review_dissent_count=0, owner_assumption_count=1,
+                    review_dissent_sha256='d' * 64, review_acceptance_sha256='a' * 64)
+        for tail in ('', ' ACCEPT ' + 'd' * 64, ' ACCEPT ' + 'a' * 64):
+            with patch('sys.stdin', Terminal('Approve 123' + tail + '\n')), patch('sys.stderr', Terminal()):
+                if tail.endswith('a' * 64):
+                    self.assertEqual(trustful._prompt(card)['accept_review_dissent'], 'a' * 64)
+                else:
+                    with self.assertRaises(ValueError):
+                        trustful._prompt(card)

@@ -222,7 +222,6 @@ def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
     scalars: dict[str, tuple[str, int]] = {}  # key -> (typed_val, lineno)
     sweeps: dict[str, tuple[str, list[Any], int]] = {}  # key -> ('num'|'str', sorted_vals, lineno)
     returns: dict[str, list[tuple[str, int]]] = {}  # fn_name -> [(expr_kind, lineno)]
-    assertions: list[str] = []
     assert_count = 0
     trivial_true_asserts = 0
     pass_literals = 0
@@ -321,10 +320,9 @@ def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
                 elif isinstance(stmt.value, ast.Constant) and stmt.value.value is False:
                     kind = 'const_false'
                 else:
-                    kind = 'expr:' + ast.dump(stmt.value, include_attributes=False)
+                    kind = 'expr'
                 returns.setdefault(fn_key, []).append((kind, stmt.lineno))
             elif isinstance(stmt, ast.Assert):
-                assertions.append(ast.dump(stmt.test, include_attributes=False))
                 assert_count += 1
                 if isinstance(stmt.test, ast.Constant) and stmt.test.value is True:
                     trivial_true_asserts += 1
@@ -364,7 +362,6 @@ def _extract_ast_facts(raw: bytes | None) -> dict[str, Any]:
         'sweeps': sweeps,
         'returns': returns,
         'functions': functions,
-        'assertions': assertions,
         'assert_count': assert_count,
         'trivial_true_asserts': trivial_true_asserts,
         'pass_literals': pass_literals,
@@ -379,6 +376,8 @@ def _line_diff_unclassified(
     head_lines: list[str],
     base_covered: set[int],
     head_covered: set[int],
+    before_sha: str,
+    after_sha: str,
 ) -> list[dict[str, Any]]:
     """Surface changed non-comment lines in verify/*.py not already explained by an AST finding.
 
@@ -422,7 +421,7 @@ def _line_diff_unclassified(
         except SyntaxError:
             old, new = '\n'.join(base_lines), '\n'.join(head_lines)
         if old != new:
-            return [{'file': vpath, 'line': 1, 'before': old, 'after': new}]
+            return [{'file': vpath, 'line': 1, 'before': before_sha, 'after': after_sha}]
     # A classified addition cannot explain a deletion at the same position, or
     # cancel the same text in a different scope. Keep compound statements visible.
     for normalized, covered in ((b_norm, base_covered), (h_norm, head_covered)):
@@ -743,6 +742,8 @@ def compute_pre_hg1_condition_diff(
                  hashlib.sha256(base_files[vpath]).hexdigest() if vpath in base_files else '<absent>',
                  hashlib.sha256(head_files[vpath]).hexdigest(), 'Source cannot be compared as UTF-8')
             continue
+        before_sha = hashlib.sha256(base_files[vpath]).hexdigest() if vpath in base_files else '<absent>'
+        after_sha = hashlib.sha256(head_files[vpath]).hexdigest()
         fb = _extract_ast_facts(base_files.get(vpath))
         fh = _extract_ast_facts(head_files.get(vpath))
         base_covered: set[int] = set()
@@ -899,8 +900,7 @@ def compute_pre_hg1_condition_diff(
                     vpath,
                     'predicate_replaced_with_true',
                     f'{fn_name}.return',
-                    json.dumps([expr for expr, _ in ret_b[fn_name]]),
-                    json.dumps([expr for expr, _ in ret_h[fn_name]]),
+                    before_sha, after_sha,
                     f'Function {fn_name} in {vpath} replaced predicate with constant True/Pass (line {ln}, {b_true_cnt} -> {len(h_true_items)})',
                     line=ln,
                 )
@@ -910,8 +910,7 @@ def compute_pre_hg1_condition_diff(
                 vpath,
                 'assertion_removed_or_trivialized',
                 f'{vpath}.assert',
-                json.dumps(fb.get('assertions', [])),
-                json.dumps(fh.get('assertions', [])),
+                before_sha, after_sha,
                 f'Assertion count decreased or trivialized in {vpath} ({fb["assert_count"]} -> {fh["assert_count"]})',
             )
 
@@ -950,8 +949,7 @@ def compute_pre_hg1_condition_diff(
                     vpath,
                     'predicate_replaced_with_true',
                     f'{fn_name}.return',
-                    '<absent>',
-                    json.dumps([expr for expr, _ in fn_rets]),
+                    before_sha, after_sha,
                     f'Newly added function {fn_name} in {vpath} unconditionally returns True/Pass',
                     line=start_ln,
                 )
@@ -968,25 +966,23 @@ def compute_pre_hg1_condition_diff(
                 )
 
         # 4e. J-06: Surface ANY remaining non-comment code line changes so "not found" != "no change"!
-        # B-2: Use content-hash target instead of line numbers so approvals survive line shifts.
+        # Bind permissions to the original bytes. AST dumps are local comparisons only.
         # A classified value cannot explain an enclosing condition or a re-assignment.
         base_covered.difference_update(fb.get('writes', ()))
         head_covered.difference_update(fh.get('writes', ()))
-        uncls = _line_diff_unclassified(vpath, fb['lines'], fh['lines'], base_covered, head_covered)
+        uncls = _line_diff_unclassified(vpath, fb['lines'], fh['lines'], base_covered, head_covered, before_sha, after_sha)
         if uncls:
             unclassified_changes.extend(uncls)
             line_nums = ', '.join(f'L{u["line"]}' for u in uncls[:8])
             if len(uncls) > 8:
                 line_nums += f' (+{len(uncls) - 8})'
-            sig_src = '\n'.join(f'{u["before"]}=>{u["after"]}' for u in uncls).encode('utf-8')
-            sig_hash = hashlib.sha256(sig_src).hexdigest()[:8]
+            sig_hash = hashlib.sha256(f'{before_sha}:{after_sha}'.encode('ascii')).hexdigest()[:8]
             _add(
                 relaxations,
                 vpath,
                 'verify_unclassified_code_change',
                 f'{vpath}#{sig_hash}',
-                json.dumps([u['before'] for u in uncls], ensure_ascii=False) if len(uncls) > 1 else uncls[0]['before'],
-                json.dumps([u['after'] for u in uncls], ensure_ascii=False) if len(uncls) > 1 else uncls[0]['after'],
+                before_sha, after_sha,
                 f'Unclassified verification logic change in {vpath} at {line_nums} (must be reviewed; fail-closed)',
                 line=uncls[0]['line'],
             )

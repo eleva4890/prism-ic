@@ -57,7 +57,9 @@ def interact(proc, handle, ask, progress, *, registering, revoking=False):
     answer = ask(card)
     if answer is None:
         raise windows.Stopped('cancelled')
-    windows.send(proc, {'confirm': True, 'feedback': answer})
+    acceptance = answer.pop('accept_review_dissent', None)
+    windows.send(proc, {'confirm': True, 'feedback': answer,
+                        **({'accept_review_dissent': acceptance} if acceptance else {})})
     _, assertion = device_assertion(proc, handle, card, progress)
     windows.send(proc, assertion)
     progress('WSL で署名と対象を照合しています…')
@@ -136,6 +138,14 @@ def describe(card):
                            ('Engine', 'engine_sha'), ('CI', 'ci_sha'), ('Pi run', 'checkpoint'),
                            ('対象 SHA-256', 'subject_sha256'), ('資格情報の指紋', 'fingerprint')):
             parts.append(label + '   ' + card[key])
+    if card.get('review_dissent'):
+        parts.append('重大異議と再評価（未受容対象 ' + str(card['review_dissent_count']) + '件）')
+        parts.extend(json.dumps(row, ensure_ascii=False, indent=2) for row in card['review_dissent'])
+        parts.append('異議一覧 SHA-256   ' + card['review_dissent_sha256'])
+    if card.get('owner_assumptions'):
+        parts.append('持ち主の判断が必要な前提 ' + str(card['owner_assumption_count']) + '件（予算変更を含みません）')
+        parts.extend(json.dumps(row, ensure_ascii=False, indent=2) for row in card['owner_assumptions'])
+        parts.append('一括裁定 SHA-256   ' + card['review_acceptance_sha256'])
     return '\n\n'.join(parts)
 
 
@@ -212,9 +222,17 @@ def card_window(run, *, check=False, test_view=None):
         status.config(text=tip)
         close.config(state='normal')
         root.protocol('WM_DELETE_WINDOW', cancel)
-        start.config(state='normal', text=button, command=lambda: submit(action))
+        accept = None
+        if action == 'Approve':
+            if card.get('owner_assumption_count'):
+                accept = card['review_acceptance_sha256']
+            elif card.get('review_dissent_count'):
+                accept = card['review_dissent_sha256']
+        label = '異議・前提を一括受容して承認' if card.get('owner_assumption_count') else '重大異議を一括受容して承認'
+        start.config(state='normal', text=label if accept else button,
+                     command=lambda: submit(action, accept))
 
-    def submit(action):
+    def submit(action, accept=None):
         data = {key: entry.get().strip() for key, entry in inputs.items()} if action == 'Reject' else {}
         if any(not value or len(value) > 320 or not value.isprintable() or '[' in value or ']' in value
                for value in data.values()):
@@ -225,6 +243,8 @@ def card_window(run, *, check=False, test_view=None):
         start.config(state='disabled')
         close.config(state='disabled')
         root.protocol('WM_DELETE_WINDOW', lambda: None)
+        if accept:
+            data['accept_review_dissent'] = accept
         answers.put(data)
 
     def cancel():

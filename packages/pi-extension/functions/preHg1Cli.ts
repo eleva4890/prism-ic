@@ -270,7 +270,7 @@ export async function runDeterministicEvidence(
   minReservePermille: number | null,
   maxWorkers: number,
   timeouts: { oracleSec: number; evidenceMs: number },
-  opts?: { checkMode?: 'full' | 'fast'; cacheDir?: string | null; noCache?: boolean; preHg1BudgetLedger?: string | null },
+  opts?: { checkMode?: 'full' | 'fast'; cacheDir?: string | null; noCache?: boolean; preHg1BudgetLedger?: string | null; intentPath?: string | null },
 ): Promise<Record<string, JsonValue>> {
   const baseEnv = cliEnvironment();
   const env: Record<string, string> = {
@@ -294,6 +294,10 @@ export async function runDeterministicEvidence(
   }
   if (opts?.noCache) {
     cmd += ' --no-cache';
+  }
+  if (opts?.intentPath) {
+    env.PRISM_INTENT_PATH = opts.intentPath;
+    cmd += ' --intent "$PRISM_INTENT_PATH"';
   }
   if (opts?.preHg1BudgetLedger) {
     env.PRISM_PRE_HG1_BUDGET_LEDGER = opts.preHg1BudgetLedger;
@@ -486,6 +490,20 @@ export type FindingItem = {
   line_hint?: string;
   files: string[];
 };
+
+export async function readRepairFiles(ctx: Context, files: string[]) {
+  const relevantFiles: Record<string, string> = {};
+  for (const rel of files) {
+    try {
+      validateScopedPreHg1Path(rel);
+      const content = await readHeadFile(ctx, rel, false);
+      if (content !== null) relevantFiles[rel] = content;
+    } catch {
+      // Ignore non-scoped path hints
+    }
+  }
+  return relevantFiles;
+}
 
 export function validateScopedPreHg1Path(rel: string): void {
   if (

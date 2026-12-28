@@ -21,7 +21,7 @@ PRISM 本体は **チップ・PDK 非依存** のガバナンスエンジンで�
 
 1. **チップリポジトリ作成**: ネイティブ Linux 領域に `prism-chip-template-public` から独立したチップリポジトリを作成する。
 2. **Pre-HG1 準備**: `governance/{dag.yaml, contract.json, budget.yaml, floorplan.yaml, plan.json}`（`compute_budget`・`abort_policy`・各 Work の `oracle_cmd` を含む）と `prism.json`（異ベンダーモデル）を定義し、`verify/run_l1.py` / `verify/run_work.py` に対象 PDK/EDA を接続する。
-3. **HG1 審査と凍結**: 決定論的に生成された `HG1_DOSSIER.md` と `hg1_manifest.json` を確認し、チャット承認 `trustful`（`prism hg1-trustful --mode chip --decision Approve --confirm-subject <subject_sha256>` → `prism hg1-trustful --mode chip --activate`）または YubiKey `Strict` で署名後、`prism hg1-decision --mode chip --activate` で `governance/` と `verify/` を凍結する。
+3. **HG1 審査と凍結**: 決定論的に生成された `HG1_REVIEW.md` と `hg1_manifest.json` を確認し、チャット承認 `trustful`（`prism hg1-trustful --mode chip --decision Approve --confirm-subject <subject_sha256>` → `prism hg1-trustful --mode chip --activate`）または YubiKey `Strict` で署名後、`prism hg1-decision --mode chip --activate` で `governance/` と `verify/` を凍結する。
 4. **Micro / Meso ループ**: Pi の `workflows/refine-block.js`（`{"node":"<WorkID>","base":"<HG1凍結SHA>","repo_id":<REPO_ID>}`）または `prism oracle-work` / `prism oracle-dag` で反復改良する。Builder は `workspace/cells/<WorkID>/` のみ編集可能で、PRISM 本体は HG1 凍結コミットの `verify/` だけを読出専用で隔離実行して Atomic Gate・予算保存則・別ベンダー Reviewer 監査・Level 1 ECO を判定する（`verify/` や `governance/` への変更は実行前に fail-closed 拒否）。
 5. **3 層 HG2 テープアウト裁定**: Layer 0 決定論的 CI（`CanTapeout`）→ Layer 1 異ベンダー Reviewer（`REVIEWER_AUDIT.md`, Veto 権のみ）→ Layer 2 人間最終裁定（`HG2_DOSSIER.md`: `APPROVE_TAPEOUT` / `SCRAP_AND_REBUILD` / `ECO_ROLLBACK_TO_HG1` / `REJECT_TO_ITERATE` / `ABORT_PROJECT`、チップ外 YubiKey 署名）。
 
@@ -129,10 +129,12 @@ pi --offline --list-models
   1. 仕様に曖昧さがある場合は `prism-interview` でチップ外の `intent.json` を作成し、`prism interview-check --intent <path> --root . --json` で確認する（`intent_path` も `skip_interview: true` も未指定の場合は自動スキップせず `INTERVIEW_REQUIRED` で停止）。仕様に曖昧さが無いことを人間が確認した上で明示的に省略する場合のみ `governance/` の必須 6 項目（PDK・数値フロアプラン境界・数値 `must` 仕様・計算予算上限・PVT/検証条件・I/F・トレードオフ方針）を揃えてコミットし、`{"skip_interview":true}` を指定する。
      聞き取り完了・明示省略の時点では設計意図の確認までです。回答をチップ固有の制約、判定条件、対照例に落とし込み、雛形の Oracle に実測処理を接続します。GDS 等の作成担当は人間・外部ツールとし、同じ権限・Oracle・証拠検査を適用します。
   2. 初期の `governance/*` と `verify/*`（未実装 Work 用の対照フィクスチャ `verify/fixtures/<Work>/{good,bad}/` またはチェック別 `verify/fixtures/<Work>/checks/<check>/{good,bad}/` を含む）をコミットする。
-     合意形成の前に `prism ralplan-evidence --root . --json` で `EVIDENCE_READY` を確認します。ワークフロー内でも機械検査を行います。停止時は `blocked_reasons` の対象、実測・理由、担当、次の行動を確認します。
+     独立監査の前に `prism ralplan-evidence --root . --json` で `EVIDENCE_READY` を確認します。ワークフロー内でも機械検査を行います。停止時は `blocked_reasons` の対象、実測・理由、担当、次の行動を確認します。 面接済みなら `--intent /absolute/path/to/intent.json` を付け、必須仕様と目標の検証先を確認します。ホストが準備を取りまとめ、許可された範囲で Architect が具体化します。HG1 では対応関係を再検査します。
   3. Pi で `workflows/pre-hg1.js` を実行する（`intent.json` あり: `{"intent_path":"/abs/path/outside-chip/intent.json"}`、明示省略: `{"skip_interview":true}`）。`MECHANICAL_BLOCKED` で止まった場合は表示される `blocked_reasons`（および `/prism-dashboard` 最上部パネル）の指示どおりに修正・コミットするか、`auto_repair_steps: true` / `findings` を指定してタイムボックス付き修正ステップ（1〜50 ステップ）を実行する。
      自律修正ではチップ外の `cache_dir` または `resume_dir` が必須です。Work 探索の `trial_ledger` を含め、継続時は同じ記録先を使います。Dashboard の受領表示は Pi への引渡しを示します。完了は処理結果で確認してください。
-  4. 合意完了（`READY_FOR_HG1_DOSSIER`）後、`prism hg1-dossier` で `hg1_manifest.json` とレビュー資料を生成し、**承認モード**（ローカル端末鍵 [trustful モード](trustful-hg1.ja.md) またはハードウェア [Strict（YubiKey）](yubikey-hg1.ja.md)）で **`ralplan.json` と `hg1_manifest.json` を束縛して** HG1 を署名・凍結する（インタビューを省略した場合は承認側にも `--skip-interview` の明示指定が必須となり、署名対象 subject に記録される）。
+  4. 審議完了（`READY_FOR_HG1_DOSSIER`）後、`prism hg1-dossier` で `hg1_manifest.json` とレビュー資料を生成し、**承認モード**（ローカル端末鍵 [trustful モード](trustful-hg1.ja.md) またはハードウェア [Strict（YubiKey）](yubikey-hg1.ja.md)）で **`ralplan.json` と `hg1_manifest.json` を束縛して** HG1 を署名・凍結する（インタビューを省略した場合は承認側にも `--skip-interview` の明示指定が必須となり、署名対象 subject に記録される）。
+
+`prism.ralplan/v2` の `REVIEW_COMPLETE` は監査の実施完了を示します。`ralplan-check` が合格したら、REVISE・REJECT・Oracleの重大指摘を含め、全巡の記録を `HG1_REVIEW.md` で所有者に提示してください。両フラグが false の前提は全巡分を確認し、異議とまとめて本人が明示受容した場合のみ `--accept-review-dissent <review_acceptance_sha256>` を指定します。予算の増額は含みません。該当前提がなく `review_dissent_count` が正の場合、チャット承認には本人の明示的な一括受容と、対象に一致する `--accept-review-dissent <review_dissent_sha256>` が必要です。必須検査とHG2の合否条件は免除されません。v1記録を移行するには再審議してください。
 
 ### Pre-HG1 計画・タイムボックス設定（`governance/plan.json` と `workflows/pre-hg1.js`）
 

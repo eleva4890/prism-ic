@@ -176,8 +176,6 @@ class EvidenceGraphSplitTests(unittest.TestCase):
         intent = _sample_intent()
         ralplan = _build_ralplan_from_evidence(intent, evidence)
         ralplan['status'] = 'ESCALATED_INFEASIBLE'
-        for review in ('challenger_review', 'critic_review'):
-            ralplan['iterations'][0][review]['verdict'] = 'SKIPPED_INFEASIBLE'
         graph = evidence_graph.compile_hg1_evidence_graph(intent_spec=intent, ralplan=ralplan)
         sections: list[str] = []
         for node in graph['nodes']:

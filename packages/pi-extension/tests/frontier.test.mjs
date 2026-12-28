@@ -305,3 +305,25 @@ test('common review: repairs consume each row once and archive changed decisions
   assert.equal((await review('findings', [x], [{ ...x, severity: 'P1' }])).attemptsUsed, 2);
   assert.equal((await review('prior_issue_reviews', [], [{ issue_id: 'X', disposition: 'unresolved' }])).attemptsUsed, 2);
 });
+
+test('Critic format repair retains 24 full multilingual findings and the original decision', async () => {
+  const p0_loopholes = Array.from({ length: 24 }, (_, n) => ({
+    id: 'C' + n, scope: 'W_a', summary: '検'.repeat(1023) + '証',
+  }));
+  const first = { verdict: 'REJECT', p0_loopholes, rationale: '根'.repeat(1024) };
+  assert.ok(Buffer.byteLength(JSON.stringify(first)) > 65536);
+  let calls = 0;
+  const result = await runStructuredSubagent(mkCtx(), {
+    role: 'prism-reviewer', label: 'Critic', schemaName: 'critic_review',
+    outputSchema: { type: 'object', additionalProperties: false, required: ['requires_repo_edit'],
+      properties: { verdict: {}, p0_loopholes: {}, rationale: {}, requires_repo_edit: { type: 'boolean' } } },
+    task: 'Review', data: {}, invoke: async prompt => {
+      if (!calls++) return first;
+      assert.deepEqual(JSON.parse(prompt.split('\n').at(-1)).previous_response, first);
+      return { ...first, requires_repo_edit: false };
+    },
+  });
+  assert.equal(result.attemptsUsed, 2);
+  assert.equal(result.payload.verdict, 'REJECT');
+  assert.deepEqual(result.payload.p0_loopholes, p0_loopholes);
+});

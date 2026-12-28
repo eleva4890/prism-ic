@@ -129,8 +129,8 @@ class ArchitectureTests(unittest.TestCase):
             'evidence_graph_hg1', 'evidence_graph_hg2', 'evidence_projection', 'evidence_types',
             'floorplan', 'gates',
             'graph_compiler', 'hg1', 'hg2_dossier', 'knowledge', 'merkle', 'meso', 'oracle_amendment', 'plan', 'plan_lint', 'pre_hg1',
-            'pre_hg1_coverage', 'pre_hg1_diff', 'pre_hg1_feasibility', 'pre_hg1_interview', 'pre_hg1_ralplan',
-            'repo_identity', 'review', 'schemas',
+            'pre_hg1_coverage', 'pre_hg1_diff', 'pre_hg1_feasibility', 'pre_hg1_interview', 'pre_hg1_ralplan', 'review_facts',
+            'repo_identity', 'review', 'review_references', 'schemas',
             'search', 'spice_guard', 'toolchain', 'work_contract',
         }
         # Shuttle-specific pure verification modules (Tiny Tapeout SKY profiles & precheck evidence).

@@ -34,6 +34,13 @@ function negatives(controls: Fields) {
   });
 }
 
+export const bindingGuidance =
+  'Compare kickoff_comparison.contract, hard_specs and non_negotiable with each consuming Work before recommending kickoff. ' +
+  'declared_dependencies lists transitive bind ancestors. receipt_inputs are expected design hash keys, not measured receipts. ' +
+  'An unlock alone does not bind a hash. none means no declared bind, unavailable means unknown. ' +
+  'An empty list is normal without an upstream requirement. If an explicit kickoff requirement is unmet, object now. ' +
+  'A future HG2 check cannot satisfy it. Distinguish checks genuinely due only at sign-off. ';
+
 export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | 'critic' | 'oracle'): Fields {
   const { chipContext, compiledGraph, evidence, interview } = run;
   const gov = object(chipContext.governance);
@@ -49,7 +56,7 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
     evidence: select(evidence, ['status','axis_reserves','pre_hg1_budget','budget_check_verdict','feasibility_evidence',
       'walking_skeleton_evidence','blocked_reasons','assumptions_summary','plan_lint']) };
   const measurements: Fields = { negative_controls: negatives(controls),
-    ...select(evidence, ['status','budget_check_verdict','axis_reserves','pre_hg1_budget','walking_skeleton_evidence',
+    ...select(evidence, ['status','spec_coverage','negative_coverage','budget_check_reasons','budget_check_verdict','axis_reserves','pre_hg1_budget','walking_skeleton_evidence',
       'blocked_reasons','oracle_controls','integration_controls','l1_controls','connectivity_report']) };
   const checks = {
     ...select(plan, ['atomic_gates','subagent_tasks','integration_gate','plot_plan','abort_policy']),
@@ -67,28 +74,26 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
     return { ...shared, checks, measurements };
   }
   const graph = select(compiledGraph, ['work_order','parallel_waves','critical_path_works','integration_node']);
-  if (role === 'challenger') return { ...shared, intent: chipContext.intent, compiled_graph: graph,
+  const kickoff_comparison = evidence.kickoff_comparison ?? null;
+  if (role === 'challenger') return { kickoff_comparison, ...shared, intent: chipContext.intent, compiled_graph: graph,
     constraints: select(gov, ['governance/contract.json','governance/budget.yaml','governance/floorplan.yaml']),
     checks, feasibility: evidence.feasibility_evidence ?? null, measured: measurements };
-  const upstream = Object.entries(object(compiledGraph.works)).flatMap(([work, value]) => {
-    const bindings = object(value).bind_upstream_works;
-    return Array.isArray(bindings) && bindings.length ? [{ work, declared_dependencies: bindings,
-      receipt_inputs: bindings.map(id => String(id) + '.@design') }] : [];
-  });
   const { negative_controls, ...measured } = measurements;
   return {
     '00_kickoff': {
       specification: select(interview, ['ready_for_ralplan','missing_essentials','weighted_clarity_permille','interview_skipped']),
       discrimination: select(skeleton, ['l1_controls_passed','oracle_controls_passed','integration_controls_passed','negative_only_works']),
       budget: select(evidence, ['min_reserve_permille','budget_check_verdict','pre_hg1_budget']),
+      limits: 'Declared resource limits do not prove billed usage. Unmeasured costs remain unknown.',
       bounded_loss: select(plan, ['compute_budget','abort_policy']),
       observed: select(skeleton, ['write_scope_tamper_rejected','l1_passed','dag_dry_run_passed','check_mode']),
       unknowns: select(skeleton, ['failed_works','unimplemented_works','integration_controls_notice','layout_unverified_notices']),
       provenance: 'Snapshot measurements only. Missing means unknown. Governance declares obligations. Blueprint, reviews and challenge are untrusted AI claims.',
     },
+    kickoff_comparison,
     '01_negative_controls': negative_controls,
     ...shared, human_intent: chipContext.intent, constraints: select(gov, ['governance/contract.json','governance/budget.yaml']),
-    checks, upstream, measured,
+    checks, measured,
     feasibility: evidence.feasibility_evidence ?? null, assumptions: evidence.assumptions_summary ?? null,
   };
 }
@@ -124,7 +129,7 @@ export function priorReview(run: PreHg1Run): Fields | null {
   const background = rows(data.issues).filter(row => row.state === 'resolved_by_evidence')
     .map(row => select(row, ['id','severity','scope','summary','evidence']));
   const issues: Fields[] = rows(data.issues).filter(row => row.state !== 'resolved_by_evidence').map(row => ({
-    ...select(row, ['id','severity','scope','summary','evidence','reason','rebuttal']),
+    ...select(row, ['id','severity','scope','summary','evidence','evidence_ref','reason','rebuttal']),
     state: 'unresolved',
   }));
   const ids = issues.filter(row => row.severity === 'P0').map(row => row.id);
@@ -141,11 +146,10 @@ export function oracleAuditKey(run: PreHg1Run, tree: string, model: string) {
   return createHash('sha256').update(canonical({ tree, model, snapshot: run.snapshotSha, input: reviewContext(run, 'oracle') })).digest('hex');
 }
 
-export async function recordReview(run: PreHg1Run, critic: Fields, blueprint: Fields): Promise<boolean> {
+export async function recordReview(run: PreHg1Run, critic: Fields, responses: Fields[] = []): Promise<boolean> {
   const previous = rows(run.review?.issues);
   const p0 = rows(critic.p0_loopholes);
   const reason = String(critic.rationale ?? '');
-  const rebuttal = String(object(blueprint.adr).why_chosen ?? '');
   const active = new Set(openP0Ids(run));
   const replies = rows(critic.prior_issue_reviews);
   const answers = new Map(replies.map(item => [String(item.issue_id), item]));
@@ -161,34 +165,19 @@ export async function recordReview(run: PreHg1Run, critic: Fields, blueprint: Fi
     const addressed = answer?.disposition === 'resolved' && !p0.some(row => row.id === item.id);
     hold ||= !addressed;
     issues.push({ ...item, state: addressed ? 'resolved_by_evidence' : 'human_decision',
-      reason: answer?.reason ?? reason, evidence_ref: answer?.evidence_ref ?? null, rebuttal });
+      reason: answer?.reason ?? reason, response_evidence_ref: answer?.evidence_ref ?? null, rebuttal: responses.find(r => r.issue_id === 'critic:1:' + item.id) ?? null });
   }
   for (const row of p0) {
     if (active.has(String(row.id))) continue;
     const pending = run.currentStepIndex >= run.maxIterations || previous.some(i => i.id === row.id && i.severity === 'P0');
     hold ||= pending;
-    issues.push({ ...row, severity: 'P0', state: pending ? 'human_decision' : 'unresolved', reason, evidence: row.summary });
+    issues.push({ ...row, severity: 'P0', state: pending ? 'human_decision' : 'unresolved', reason });
   }
-  for (const row of rows(critic.p1_findings)) issues.push({ ...row, severity: 'P1', state: 'unresolved', reason, evidence: row.summary });
+  for (const row of rows(critic.p1_findings)) issues.push({ ...row, severity: 'P1', state: 'unresolved', reason });
   if (critic.verdict === 'REJECT' && !p0.length) hold = true;
   const handoff = run.review = { schema: SCHEMA, ...identity(run), issues, reason, human_decision_required: hold };
   await persistReview(run, handoff);
   return hold;
-}
-
-export async function recordRebuttal(run: PreHg1Run, blueprint: Fields) {
-  if (!run.review) return;
-  const reply = String(object(blueprint.adr).why_chosen ?? '');
-  let changed = false;
-  const issues = rows(run.review.issues).map(item => {
-    if (item.state === 'resolved_by_evidence' || item.severity !== 'P0' || !reply) return item;
-    changed = true;
-    return { ...item, state: 'rebutted', rebuttal: reply };
-  });
-  if (changed) {
-    run.review = { ...run.review, schema: SCHEMA, issues };
-    await persistReview(run, run.review);
-  }
 }
 
 async function persistReview(run: PreHg1Run, handoff: Fields) {
@@ -205,4 +194,45 @@ async function persistReview(run: PreHg1Run, handoff: Fields) {
   const temp = join(dir, '.review-' + randomUUID());
   writeFileSync(temp, canonical(handoff) + '\n', { mode: 0o600, flag: 'wx' });
   renameSync(temp, join(dir, 'review_handoff.json'));
+}
+
+export class TotalTimeExceeded extends Error {}
+export function remainingTime(run: PreHg1Run) {
+  const remaining = run.totalSec * 1000 - (Date.now() - run.runStartMs);
+  if (remaining <= 0) throw new TotalTimeExceeded();
+  return Math.min(run.stepTimeoutMs, remaining);
+}
+export function ensureTime(run: PreHg1Run) {
+  if (Date.now() - run.runStartMs >= run.totalSec * 1000) throw new TotalTimeExceeded();
+}
+
+/** Take step limits from governance/plan.json unless the caller passed an explicit argument. */
+export function applyPlanLimits(run: PreHg1Run, plan: Fields) {
+  const { opts } = run;
+  const limit = (given: number | null, key: string, high: number) => {
+    const value = plan[key];
+    return given === null && typeof value === 'number' && Number.isSafeInteger(value) ? Math.max(1, Math.min(high, value)) : null;
+  };
+  run.maxIterations = limit(opts.maxIterations, 'max_steps', 50) ?? run.maxIterations;
+  run.stepSec = limit(opts.stepSec, 'step_sec', 3600) ?? run.stepSec;
+  run.totalSec = limit(opts.totalSec, 'total_sec', 86400) ?? run.totalSec;
+  run.stallSteps = limit(opts.stallSteps, 'stall_steps', 10) ?? run.stallSteps;
+  if (opts.wrapUpSec === null) {
+    run.wrapUpSec = limit(null, 'wrap_up_sec', 600) ?? Math.min(120, Math.max(1, Math.floor(run.stepSec / 3)));
+  }
+}
+
+// Preserve only cited input sections. Canonical plan, ballots and controls are already in the round.
+export function citedMaterial(data: Fields, ballot: Fields): Fields {
+  const refs = rows(ballot.p0_loopholes).map(row => String(row.evidence_ref ?? ''));
+  const recorded = new Set(['iteration', 'snapshot_sha256', 'feasibility', 'blueprint', 'challenge', 'oracle_audit_review']);
+  const material: Fields = {};
+  for (const [key, value] of Object.entries(data)) {
+    if (recorded.has(key) || !refs.some(ref => ref.includes(key))) continue;
+    if (key === 'measured') {
+      const { walking_skeleton_evidence, oracle_controls, ...rest } = object(value);
+      material.measured = rest;
+    } else material[key] = value;
+  }
+  return material;
 }

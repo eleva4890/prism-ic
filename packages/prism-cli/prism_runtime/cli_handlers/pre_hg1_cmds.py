@@ -200,6 +200,7 @@ def _ralplan_evidence(args: Any) -> int:
     report = run_ralplan_evidence_pass(
         args.root,
         args.revision,
+        intent_spec=load_json(args.intent) if args.intent is not None else None,
         feasibility_cmd=args.feasibility_cmd,
         l1_cmd=args.l1_cmd,
         min_reserve_permille=args.min_reserve_permille,
@@ -220,6 +221,11 @@ def _ralplan_evidence(args: Any) -> int:
             f'RALPLAN EVIDENCE · {report["commit_sha"][:12]} · {report["status"]} '
             f'· snapshot={report["snapshot_sha256"][:12]}'
         )
+        if coverage := report.get('spec_coverage'):
+            print(f'  仕様の検証先（参考） 必須 {coverage["bound_hard_specs"]}/{coverage["hard_specs"]} · '
+                  f'目標 {coverage["bound_target_specs"]}/{coverage["target_specs"]}')
+            if coverage['unbound_hard_spec_ids']:
+                print('  未対応の必須仕様 ' + ', '.join(coverage['unbound_hard_spec_ids']))
         for item in report.get('blocked_reasons', []):
             owner = '人間判断' if item.get('owner') == 'human' else 'AI 対応'
             print(f'  [{owner}] {item.get("target")} · {item.get("code")} · {item.get("actual")} → {item.get("next_action")}')
@@ -273,6 +279,8 @@ def _ralplan_check(args: Any) -> int:
         ralplan = parse_json(raw_ralplan)
     else:
         ralplan = load_json(args.ralplan)
+    if not isinstance(ralplan, dict) or ralplan.get('commit_sha') != rev:
+        raise ValueError('ralplan commit differs from checked revision')
 
     if args.intent is not None and args.skip_interview:
         raise ValueError('--intent and --skip-interview are mutually exclusive')
@@ -321,6 +329,7 @@ def _ralplan_check(args: Any) -> int:
             f'freeze_allowed={gate["freeze_allowed"]} · blockers={len(gate["hard_blockers"])} '
             f'· pending={len(gate["pending_checks"])}'
         )
+        print('  ' + '  '.join(f'{k}={v}' for k, v in gate['review_status'].items()))
         for item in gate['hard_blockers'] + gate['pending_checks']:
             print(f'  [{item["code"]}] {item["scope"]} · {item["summary"]} → {item["resolution"]}')
     return 0 if gate['freeze_allowed'] else 1
@@ -631,6 +640,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
 
     rp_ev = parsers['ralplan-evidence']
     rp_ev.add_argument('--root', type=Path, default=Path.cwd())
+    rp_ev.add_argument('--intent', type=Path, help='Preview coverage of an external IntentSpec without changing evidence status')
     rp_ev.add_argument('--revision', help='Git commit SHA (default: HEAD)')
     rp_ev.add_argument('--feasibility-cmd', default='verify/run_feasibility.py')
     rp_ev.add_argument('--l1-cmd', default='verify/run_l1.py')
@@ -672,7 +682,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
         action='store_true',
         help='allow skipped prism-interview when mandatory governance fields are present',
     )
-    rp_chk.add_argument('--ralplan', type=Path, required=True, help='Ralplan record JSON (prism.ralplan/v1)')
+    rp_chk.add_argument('--ralplan', type=Path, required=True, help='Ralplan record JSON (prism.ralplan/v2)')
     rp_chk.add_argument('--models', type=Path, help='optional prism.json or models JSON')
     rp_chk.add_argument('--prior-guards', type=Path, help='optional prior Epoch macro_compiled_guards.json')
     rp_chk.add_argument('--revision', help='Git commit SHA (default: HEAD)')
@@ -695,7 +705,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
         action='store_true',
         help='compile HG1 PDR dossier without prism-interview (recorded transparently)',
     )
-    h1_doc.add_argument('--ralplan', type=Path, required=True, help='Ralplan record JSON (prism.ralplan/v1)')
+    h1_doc.add_argument('--ralplan', type=Path, required=True, help='Ralplan record JSON (prism.ralplan/v2)')
     h1_doc.add_argument('--models', type=Path, help='optional prism.json or models JSON')
     h1_doc.add_argument('--prior-guards', type=Path, help='optional prior Epoch macro_compiled_guards.json')
     h1_doc.add_argument('--bayesian-priors', type=Path, help='optional prior Epoch bayesian_priors.json')

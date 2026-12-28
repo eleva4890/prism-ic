@@ -740,15 +740,17 @@ class Round3AndRetest8SecurityTests(unittest.TestCase):
             sha = _init_chip_repo(root)
             ev = run_ralplan_evidence_pass(root, sha)
             ral = _build_ralplan_from_evidence(_sample_intent(1), ev)
+            ral['oracle_audit_requested'] = True
             ral['iterations'][-1]['oracle_audit_review'] = {
+                'snapshot_sha256': ev['snapshot_sha256'],
                 'model': 'openai-codex/gpt-6.3-astra:high',
                 'verify_tree_sha256': ev['walking_skeleton_evidence']['oracle_tree_sha256'],
                 'verdict': 'PASS',
                 'findings': [],
-                'adversarial_checks_summary': 'x' * 301,
+                'adversarial_checks_summary': 'x' * 601,
                 'rationale': 'summary exceeds schema limit',
             }
-            with self.assertRaisesRegex(ValueError, '1..300'):
+            with self.assertRaisesRegex(ValueError, '1..600'):
                 validate_ralplan_record(ral)
 
     def test_ra4_01_03_04_05_round4_hardening(self) -> None:
@@ -1066,7 +1068,7 @@ class Round3AndRetest8SecurityTests(unittest.TestCase):
         )
         self.assertTrue(v_rev_ok['valid'], v_rev_ok)
 
-        # Challenger hg2_closure_items are carried into hg1_manifest.json alongside Critic items
+        # Unknown follow-ups remain visible and cannot create HG2 obligations.
         with tempfile.TemporaryDirectory(prefix='prism-k59-', dir='/tmp') as td:
             root = Path(td) / 'chip'
             out_dir = Path(td) / 'bundle'
@@ -1079,8 +1081,11 @@ class Round3AndRetest8SecurityTests(unittest.TestCase):
             ralplan['iterations'][-1]['challenger_review']['hg2_closure_items'] = base_payload['hg2_closure_items']
             bundle = compile_hg1_pdr_bundle(root=root, intent_spec=intent, ralplan=ralplan, output_dir=out_dir)
             manifest = bundle['manifest']
-            self.assertIn('hg2_closure_items', manifest)
-            self.assertEqual(manifest['hg2_closure_items'][0]['id'], 'HG2-PEX-01')
+            self.assertNotIn('hg2_closure_items', manifest)
+            self.assertIn('HG2-PEX-01', bundle['review_md'])
+            base_payload['hg2_closure_items'][0].update(node='W_analog', check='drc')
+            real = compile_hg1_pdr_bundle(root=root, intent_spec=intent, ralplan=ralplan, output_dir=Path(td) / 'actual')
+            self.assertEqual(real['manifest']['hg2_closure_items'][0]['id'], 'HG2-PEX-01')
 
     def test_r1_review_fixes_ra03_ra04_rb01(self) -> None:
         from prism_core.pre_hg1 import evaluate_pre_hg1_gate
