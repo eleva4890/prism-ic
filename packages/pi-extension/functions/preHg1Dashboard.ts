@@ -1,5 +1,6 @@
 import type { JsonValue } from 'pi-extensible-workflows/types';
 import { record } from './analysis.ts';
+import type { PreHg1Run } from './prismPreHg1.ts';
 
 export type BlockedReason = {
   code: string;
@@ -597,3 +598,41 @@ export function summarizeCriticForDashboard(
   };
 }
 
+/** Project the latest evidence on every stopped path, including a forced recheck. */
+export function publishMechanicalStop(run: PreHg1Run, blocked: BlockedReason[], startMs: number, durationS: number, note = '') {
+  const ev = run.evidence;
+  const skel = record(ev.walking_skeleton_evidence) ? ev.walking_skeleton_evidence : {};
+  const ids = (value: unknown) => new Set(Array.isArray(value) ? value.map(String) : []);
+  const failed = ids(skel.failed_works), executed = ids(skel.executed_works), missing = ids(ev.unverified_works);
+  const pending = ids(skel.unimplemented_works);
+  const workMap = Object.fromEntries(run.workNodes.map(w => {
+    if (failed.has(w)) return [w, skel.oracle_controls_passed === false ? 'ControlsFail' : 'Fail'];
+    if (missing.has(w) || !executed.has(w)) return [w, 'Unverified'];
+    if (skel.oracle_controls_passed === true) return [w, pending.has(w) ? 'Unimplemented' : 'ControlsPass'];
+    return [w, skel.oracle_controls_passed === false ? 'Unverified' : 'DryRunPass'];
+  }));
+  const reason = blocked.find(b => b.code.startsWith('PRE_HG1_BUDGET_'));
+  run.budgetVerdict = typeof ev.budget_check_verdict === 'string' ? ev.budget_check_verdict : 'Pending';
+  run.activeRole = null;
+  for (const stage of run.pipelineStages) {
+    if (stage.status === 'running') run.setStage(stage.id, { status: 'stopped', started_at_ms: undefined, detail: '機械検査で停止' });
+  }
+  for (const row of run.iterationViews) if (row.status === 'RUNNING') row.status = 'STOPPED';
+  const report = record(ev.feasibility_evidence) ? ev.feasibility_evidence.report : null;
+  const feasibility = record(report) && typeof report.verdict === 'string' ? report.verdict : 'PENDING';
+  const title = 'Pre-HG1 は機械検査で止まりました' + (note ? '（' + note + '）' : '');
+  const summary = formatBlockedSummary(reason ? title + '・持ち主が計算予算を確認 ' + reason.actual : title, blocked, ev.spec_coverage);
+  run.setStage('evidence', { status: 'stopped', elapsed_s: durationS, started_at_ms: undefined, detail: reason?.actual || '機械検査で停止' });
+  run.emitLive({
+    role: 'Oracle', model: 'prism.ralplan-evidence/v1', node: 'skeleton', startMs, durationS, blocked, workMap,
+    action: 'Mechanical Evidence Blocked', outcome: 'BLOCKED', summary, skeleton: 'Fail',
+    hg1: 'plan_incomplete', budget: run.budgetVerdict,
+    preHg1: run.preHg1Summary({ feasibility_verdict: feasibility, ralplan_status: 'MECHANICAL_BLOCKED', skeleton_status: 'FAIL' }),
+  });
+  return {
+    blocked_reasons: blocked, summary_text: summary,
+    ...(Array.isArray(ev.unverified_works) ? { unverified_works: ev.unverified_works } : {}),
+    ...(record(ev.pre_hg1_estimate) ? { pre_hg1_estimate: ev.pre_hg1_estimate } : {}),
+    ...(record(ev.pre_hg1_budget) ? { pre_hg1_budget: ev.pre_hg1_budget } : {}),
+  };
+}

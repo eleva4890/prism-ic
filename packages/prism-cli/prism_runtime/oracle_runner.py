@@ -19,6 +19,7 @@ from prism_core.work_contract import evaluate_work_gate, validate_oracle_path
 from . import approval
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities
 from .git_snapshot import Revision, commit_parents
+from .oracle_cpu import Samples, observe
 from .oracle_artifacts import (
     ARTIFACT_MANIFEST_SCHEMA as ARTIFACT_MANIFEST_SCHEMA,
     _collect_and_archive_artifacts as _collect_and_archive_artifacts,
@@ -313,7 +314,7 @@ def _run_wave_scheduler(ctx: DagRunState, *, max_workers: int) -> None:
 
 def run_chip_dag(
     root: Path | str, frozen_revision: str, candidate_revision: str | None = None, *,
-    pre_hg1_cpu_ms: Callable[[], int] | None = None,
+    pre_hg1_cpu_ms: Callable[[], int] | None = None, cpu_samples: Samples | None = None,
     repo_id: int | None = None, allow_unfrozen_dry_run: bool = False, status_only: bool = False,
     receipts_in: Path | str | None = None, receipts_out: Path | str | None = None,
     trial_ledger: Path | str | None = None, budget_ledger: Path | str | None = None,
@@ -328,10 +329,8 @@ def run_chip_dag(
     root_path = Path(root)
     frozen_commit = commit_sha(frozen_revision)
     candidate_commit = commit_sha(candidate_revision or frozen_revision)
-    if pre_hg1_cpu_ms is not None and (
-        not allow_unfrozen_dry_run or candidate_commit != frozen_commit
-        or any(p is not None for p in (repo_id, trial_ledger, budget_ledger, receipts_in, receipts_out))
-    ):
+    if pre_hg1_cpu_ms is not None and (not allow_unfrozen_dry_run or candidate_commit != frozen_commit or repo_id is not None
+        or any(p is not None for p in (trial_ledger, budget_ledger, receipts_in, receipts_out))):
         raise ValueError('Pre-HG1 CPU accounting requires a standalone unfrozen evidence pass')
     if not 1 <= int(max_workers) <= 8:
         raise ValueError('max_workers must be in [1, 8]')
@@ -359,8 +358,7 @@ def run_chip_dag(
     tc_env = resolve_oracle_toolchain_env(frozen_files)
     with exclusive_work_ledgers(root_path, budget_ledger, trial_ledger, receipts_in, receipts_out, read_only=status_only) as session:
         active_receipts, active_integration_receipts, receipt_archived_artifacts = load_receipt_bundle(root_path, receipts_in)
-        # K-51: Apply verified owner-signed post-HG1 Oracle Amendments so ONLY affected stale_nodes re-run
-        # (and optionally switch verify/ to the approved amended_oracle_revision verified against new_oracle_tree_sha256).
+        # Restrict remeasurement to stale nodes of verified Oracle Amendments.
         applied_amendments: list[dict[str, Any]] = []
         amended_stale_nodes: list[str] = []
         acceptable_prior_oracles: set[str] = set()
@@ -402,21 +400,23 @@ def run_chip_dag(
         )
 
         def _worker(wid: str) -> dict[str, Any]:
-            return execute_timed_dag_work(
-                root_path=root_path, work_id=wid, plan=plan, budget=budget, compiled_graph=compiled_graph,
-                frozen_commit=frozen_commit, candidate_commit=candidate_commit, frozen_files=frozen_files,
-                candidate_files=candidate_files, changed_files=changed_files, oracle_sha=oracle_sha,
-                timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant, trial_ledger=trial_ledger,
-                exec_work_fn=_execute_work_in_isolated_scratch,
-            )
+            with observe(cpu_samples, 'dag_work:' + wid):
+                return execute_timed_dag_work(
+                    root_path=root_path, work_id=wid, plan=plan, budget=budget, compiled_graph=compiled_graph,
+                    frozen_commit=frozen_commit, candidate_commit=candidate_commit, frozen_files=frozen_files,
+                    candidate_files=candidate_files, changed_files=changed_files, oracle_sha=oracle_sha,
+                    timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant, trial_ledger=trial_ledger,
+                    exec_work_fn=_execute_work_in_isolated_scratch,
+                )
 
         def _execute_integration(ig_node: str) -> dict[str, Any]:
-            return execute_timed_dag_integration(
-                node_id=ig_node, plan=plan, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
-                frozen_files=frozen_files, candidate_files=candidate_files, union_scope=union_scope,
-                timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant,
-                exec_integ_fn=_execute_integration_in_isolated_scratch,
-            )
+            with observe(cpu_samples, 'dag_integration:' + ig_node):
+                return execute_timed_dag_integration(
+                    node_id=ig_node, plan=plan, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
+                    frozen_files=frozen_files, candidate_files=candidate_files, union_scope=union_scope,
+                    timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant,
+                    exec_integ_fn=_execute_integration_in_isolated_scratch,
+                )
 
         ctx = DagRunState(
             nodes=nodes, plan=plan, budget=budget, compiled_graph=compiled_graph, work_ids=work_ids,

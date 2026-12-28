@@ -795,3 +795,25 @@ def evaluate_dag_completion(
         'unverified_integrations': unverified_integrations,
         'compute_budget_status': cbs,
     }
+
+
+def evaluate_pre_hg1_dag(dag_run: dict[str, Any], nodes: tuple[Node, ...], *, integration_id: str | None) -> dict[str, Any]:
+    """Use the real Work and physical checks. G1 is the L1 sentinel, not a budget verdict."""
+    declared = tuple(n for n in nodes if n.id != G1)
+    status = dag_run['dag_status']
+    actual = {k: v for k, v in status['nodes'].items() if k != G1}
+    result = evaluate_dag_completion(
+        {**dag_run, 'dag_status': {**status, 'nodes': actual}}, dag_nodes_def=declared,
+    )
+    result['budget_ok'] &= any(n.kind == 'Check' or n.id == CHECK for n in declared)
+    required = sorted(n.id for n in declared if n.kind == 'Work')
+    # Structural joins are pending until implementation. Configured integration gates require a real result.
+    result['passed'] = bool(
+        not result['compute_budget_stopped'] and result['budget_ok'] and not result['unverified_works']
+        and not dag_run['failed_works'] and sorted(dag_run['executed_works']) == required
+        and (integration_id is None or (
+            integration_id not in result['unverified_integrations']
+            and _valid_integration_result(dag_run['integration_results'].get(integration_id))
+        ))
+    )
+    return result

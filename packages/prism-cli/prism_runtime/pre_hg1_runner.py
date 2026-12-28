@@ -23,7 +23,7 @@ from prism_core.analysis import model_alias
 from prism_core.assurance import OPTIONAL_MODEL_ROLES, REQUIRED_MODEL_ROLES
 from prism_core.assumptions import ASSUMPTIONS_PATH, validate_assumptions
 from prism_core.canonical import canonical, commit_sha
-from prism_core.chip_dag import evaluate_dag_completion
+from prism_core.chip_dag import evaluate_pre_hg1_dag
 from prism_core.compute_budget import evaluate_pre_hg1_budget
 from prism_core.connectivity import CONNECTIVITY_PATH, validate_connectivity
 from prism_core.dag import compile_dag
@@ -32,7 +32,8 @@ from prism_core.plan import PLAN_PATH
 from prism_core.plan_lint import lint_unreferenced_numeric_prose
 from prism_core.review_facts import kickoff_comparison, negative_coverage
 from prism_core.pre_hg1 import evaluate_spec_coverage, resolve_reserve_policy, validate_feasibility_study, validate_intent_spec
-from prism_core.work_contract import validate_oracle_path
+from prism_core.work_contract import resolve_top_integration_node, validate_oracle_path
+from .oracle_cpu import observe
 
 from .documents import parse_dag, parse_json, parse_quantities
 from .git_snapshot import Revision, check_snapshot_capacity, git, require_external
@@ -50,7 +51,7 @@ from .pre_hg1_bundle import (
     compute_pre_hg1_snapshot_sha256,
 )
 from .pre_hg1_controls import (
-    _read_work_cache,
+    _cached_control, _input_digest, scheduled_costs,
     _write_work_cache,
     exec_in_sandbox,
     probe_integration_oracle_controls,
@@ -58,8 +59,8 @@ from .pre_hg1_controls import (
     probe_work_oracle_controls,
     probe_write_scope_tamper_lock,
 )
-from .pre_hg1_cpu import _CapReached, _PassMeter
-from .pre_hg1_ledger import exclusive_cpu_ledger, read_pre_hg1_cpu_ledger
+from .pre_hg1_cpu import _CapReached, _PassMeter, _forecast
+from .pre_hg1_ledger import exclusive_cpu_ledger, read_cpu_state
 from .progress import ProgressEmitter, resolve_default_progress_path
 from .scaffold import check_model_policy
 from .toolchain_runner import check_toolchain, has_toolchain_declaration, resolve_oracle_toolchain_env
@@ -196,6 +197,8 @@ class _EvidencePass:
                 payload['pre_hg1_budget'] = usage
                 if usage['budget_reached']:
                     payload.setdefault('blocked_reasons', []).append(_cap_reason(usage))
+        if self.meter and self.meter.estimate is not None:
+            payload['pre_hg1_estimate'] = self.meter.estimate
         canonical(payload)
         if self.output_path is not None:
             require_external(self.root, self.output_path)
@@ -226,7 +229,7 @@ class _EvidencePass:
         """Stop before the Feasibility Study with zero inference spent."""
         self.emit(
             stage_action=action, outcome='BLOCKED', summary=summary, skeleton_status='Fail', hg1_state='pre_hg1',
-            blocked_reasons=reasons,
+            blocked_reasons=reasons, work_states={w: 'Unverified' for w in extra.get('unverified_works', [])},
         )
         return self.publish({
             **self.header(),
@@ -432,10 +435,16 @@ def _probe_real_works(
     use_cache: bool,
 ) -> dict[str, str]:
     """Run every real Work whose controls pass. A failure means "not implemented yet", not a broken oracle."""
+    inputs = _input_digest(ctx.files, timeout, ctx.commit)
+
     def probe(wid: str) -> tuple[bool, str]:
+        with observe(ctx.meter.samples if ctx.meter else None, 'probes:' + wid):
+            return run_probe(wid)
+
+    def run_probe(wid: str) -> tuple[bool, str]:
         ck = (controls.get('cache_keys') or {}).get(wid)
-        if use_cache and cache_dir is not None and ck:
-            cached = _read_work_cache(cache_dir, wid, ck)
+        if use_cache and cache_dir is not None and ck and wid in controls['cache_hits']:
+            cached = _cached_control(cache_dir, wid, ck, inputs)
             if cached and 'real_probe_passed' in cached and isinstance(cached.get('real_probe_detail'), str):
                 return bool(cached['real_probe_passed']), str(cached['real_probe_detail'])
         if ctx.meter:
@@ -455,12 +464,16 @@ def _probe_real_works(
             passed = gate['result'] == 'Pass'
             detail = 'Pass' if passed else 'gate_fail: ' + ', '.join(gate['reasons'])
         except TimeoutExpired:
-            passed, detail = False, f'oracle_timeout ({timeout}s)'
+            if ctx.meter:
+                ctx.meter.samples.pop('probes:' + wid, None)
+            return False, f'oracle_timeout ({timeout}s)'
         except ValueError as exc:
-            passed, detail = False, f'oracle_error: {" ".join(str(exc).split())[:512]}'
+            if ctx.meter:
+                ctx.meter.samples.pop('probes:' + wid, None)
+            return False, f'oracle_error: {" ".join(str(exc).split())[:512]}'
         if cache_dir is not None and ck and wid in (controls.get('results') or {}):
             _write_work_cache(cache_dir, wid, ck, {
-                'control_passed': wid not in (controls.get('failures') or []),
+                'input_digest': inputs, 'control_passed': wid not in (controls.get('failures') or []),
                 'control_result': controls['results'][wid],
                 'real_probe_passed': passed,
                 'real_probe_detail': detail,
@@ -547,17 +560,20 @@ def run_ralplan_evidence_pass(
     """Count unsuccessful probes as well as successful evidence passes."""
     if intent_spec is not None:
         validate_intent_spec(intent_spec)
+    if cache_dir is not None:
+        require_external(Path(root), cache_dir)
     if pre_hg1_budget_ledger is not None:
         require_external(Path(root), pre_hg1_budget_ledger)
     with exclusive_cpu_ledger(pre_hg1_budget_ledger):
         meter = _PassMeter(pre_hg1_budget_ledger)
         try:
-            return _run_evidence(
-                root, revision, feasibility_cmd=feasibility_cmd, l1_cmd=l1_cmd, min_reserve_permille=min_reserve_permille,
-                max_workers=max_workers, timeout=timeout, output_path=output_path, progress_out=progress_out,
-                intent_spec=intent_spec,
-                check_mode=check_mode, cache_dir=cache_dir, use_cache=use_cache, meter=meter,
-            )
+            with observe(meter.samples, None):
+                return _run_evidence(
+                    root, revision, feasibility_cmd=feasibility_cmd, l1_cmd=l1_cmd, min_reserve_permille=min_reserve_permille,
+                    max_workers=max_workers, timeout=timeout, output_path=output_path, progress_out=progress_out,
+                    intent_spec=intent_spec,
+                    check_mode=check_mode, cache_dir=cache_dir, use_cache=use_cache, meter=meter,
+                )
         finally:
             meter.charge()
 
@@ -570,51 +586,48 @@ def _halt_at_cap(ctx: _EvidencePass, meter: _PassMeter, work_ids: list[str]) -> 
     )
 
 
-def _start_meter(ctx: _EvidencePass, meter: _PassMeter, plan_for_cap: dict[str, Any]) -> dict[str, Any] | None:
-    pre_hg1_budget_ledger = meter.ledger
-    # K-50 / RA3-01: Pre-check HMAC-verified cumulative Pre-HG1 CPU budget BEFORE running Feasibility/L1/Work controls!
-    prior_pre_hg1_ms = 0
-    if pre_hg1_budget_ledger is not None:
-        prior_pre_hg1_ms = read_pre_hg1_cpu_ledger(pre_hg1_budget_ledger)
-        cb_pre = plan_for_cap.get('compute_budget') if isinstance(plan_for_cap.get('compute_budget'), dict) else {}
-        if cb_pre and prior_pre_hg1_ms > 0:
-            pre_check_bud = evaluate_pre_hg1_budget(cb_pre, spent_pre_hg1_cpu_ms=prior_pre_hg1_ms)
-            if pre_check_bud.get('budget_reached'):
-                dag = plan_for_cap.get('dag')
-                nodes_in_plan = dag.get('work_nodes') if isinstance(dag, dict) else None
-                planned_works = [w for w in nodes_in_plan if isinstance(w, str)] if isinstance(nodes_in_plan, list) else []
-                return ctx.halt(
-                    'Pre-HG1 CPU Budget Check',
-                    f'Pre-HG1 CPU cap already reached ({pre_check_bud["spent_cpu_minutes"]}/{pre_check_bud["pre_hg1_max_cpu_minutes"]} min)',
-                    [{
-                        'code': 'PRE_HG1_BUDGET_REACHED',
-                        'target': 'compute_budget.pre_hg1_max_cpu_minutes',
-                        'node': 'budget',
-                        'actual': f'{pre_check_bud["spent_cpu_minutes"]} min (unverified: {", ".join(planned_works)})'[:180],
-                        'threshold': f'< {pre_check_bud["pre_hg1_max_cpu_minutes"]} min',
-                        'next_action': 'Pre-HG1 CPU 予算上限に到達したため検査開始前に停止しました。計画を見直すか上限を確認してください',
-                        'owner': 'human',
-                    }],
-                    'pre_hg1_budget_reached',
-                    f'Pre-HG1 CPU cap already reached ({pre_check_bud["spent_cpu_minutes"]}/{pre_check_bud["pre_hg1_max_cpu_minutes"]} min); unverified works: {planned_works}',
-                    pre_hg1_budget=pre_check_bud,
-                    unverified_works=planned_works,
-                )
-    meter.prior = prior_pre_hg1_ms
-    meter.active = pre_hg1_budget_ledger is not None
+def _start_meter(ctx: _EvidencePass, meter: _PassMeter, plan: dict[str, Any]) -> dict[str, Any] | None:
+    meter.policy = plan.get('compute_budget') or {}
+    if meter.ledger is not None:
+        state = read_cpu_state(meter.ledger)
+        meter.prior = state['spent_cpu_ms']
+        meter.history = state.get('timings', {})
+        if meter.policy:
+            usage = evaluate_pre_hg1_budget(meter.policy, spent_pre_hg1_cpu_ms=meter.prior)
+            if usage['budget_reached']:
+                planned = (plan.get('dag') or {}).get('work_nodes', [])
+                detail = f'Pre-HG1 CPU cap already reached; unverified works: {planned}'
+                reason = _cap_reason(usage)
+                reason['actual'] += f' (unverified: {", ".join(planned)})'[:150]
+                return ctx.halt('Pre-HG1 CPU Budget Check', detail, [reason], 'pre_hg1_budget_reached',
+                                detail, pre_hg1_budget=usage, unverified_works=planned)
+        meter.active = True
     ctx.meter = meter
-    meter.policy = plan_for_cap.get('compute_budget') or {}
     return None
 
 
-def _dry_run_complete(completion: dict[str, Any], executed: list[str], required: list[str], has_gate: bool) -> bool:
-    # Structural joins are still Pending before implementation. Only a configured
-    # integration oracle requires a passing integration result at this point.
-    return bool(
-        not completion['compute_budget_stopped'] and completion['budget_ok']
-        and not completion['unverified_works'] and sorted(executed) == sorted(required)
-        and (not has_gate or completion['passed'])
+def _preflight(ctx: _EvidencePass, meter: _PassMeter, plan: dict[str, Any], check_mode: str,
+               cache_dir: Path | None, use_cache: bool, timeout: int):
+    if not meter.active or not meter.policy or not {BUDGET_PATH, 'governance/dag.yaml'} <= ctx.files.keys():
+        return None, None
+    schedule = _compile_schedule(ctx.files, plan)
+    _, _, compiled_graph, work_ids = schedule
+    usage = evaluate_pre_hg1_budget(meter.policy, spent_pre_hg1_cpu_ms=meter.prior)
+    meter.mode, spot, costs = scheduled_costs(
+        ctx.files, plan, compiled_graph, work_ids, check_mode=check_mode, cache_dir=cache_dir,
+        use_cache=use_cache, timeout=timeout, commit=ctx.commit, history=meter.history,
     )
+    return schedule, _forecast(ctx, meter, usage, work_ids, spot, costs)
+
+
+def _compile_schedule(files: Files, plan: dict[str, Any]):
+    nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
+    budget = parse_quantities(files[BUDGET_PATH])
+    prism_cfg = parse_json(files['prism.json']) if 'prism.json' in files else None
+    models = prism_cfg.get('models') if isinstance(prism_cfg, dict) else None
+    compiled_graph = compile_execution_graph(nodes, plan, budget, models=models if isinstance(models, dict) else None)
+    work_ids = [n.id for n in nodes if n.kind == 'Work']
+    return nodes, budget, compiled_graph, work_ids
 
 
 def _run_evidence(
@@ -637,7 +650,6 @@ def _run_evidence(
     """Run deterministic Feasibility Study + Walking Skeleton + Write-Scope Tamper Probe for one ralplan iteration."""
     if check_mode not in ('full', 'fast'):
         raise ValueError('check_mode must be full or fast')
-    pre_hg1_budget_ledger = meter.ledger
     root_path = Path(root)
     commit = _resolve_commit(root_path, revision)
     files = Revision.at(root_path, commit).read_head()
@@ -679,6 +691,12 @@ def _run_evidence(
             '; '.join(cap['blockers']),
             snapshot_capacity=cap,
         )
+    plan = plan_for_cap
+    eff_timeout = _resolve_oracle_timeout(files, timeout)
+    schedule, halted = _preflight(ctx, meter, plan, check_mode, cache_dir, use_cache, eff_timeout)
+    if halted is not None:
+        return halted
+    samples = meter.samples
     try:
         meter.check_cpu()
         toolchain_provenance, halted = _check_toolchain(ctx)
@@ -693,9 +711,7 @@ def _run_evidence(
     if not feas['evaluation']['feasible']:
         return _escalate_infeasible(ctx, feas, feas_ev)
 
-    nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
-    budget = parse_quantities(files[BUDGET_PATH])
-    plan = parse_json(files[PLAN_PATH])
+    nodes, budget, compiled_graph, work_ids = schedule or _compile_schedule(files, plan)
     assumptions_summary: dict[str, Any] | None = None
     if ASSUMPTIONS_PATH in files:
         try:
@@ -762,9 +778,6 @@ def _run_evidence(
                 first_blk['detail'][:180],
                 connectivity_report=connectivity_report,
             )
-    prism_cfg = parse_json(files['prism.json']) if 'prism.json' in files else None
-    models = prism_cfg.get('models') if isinstance(prism_cfg, dict) else None
-    compiled_graph = compile_execution_graph(nodes, plan, budget, models=models if isinstance(models, dict) else None)
     ctx.emit(
         stage_action='L1 Walking Skeleton',
         outcome='RUNNING',
@@ -772,9 +785,6 @@ def _run_evidence(
         skeleton_status='Running',
     )
 
-    work_ids = [n.id for n in nodes if n.kind == 'Work']
-
-    eff_timeout = _resolve_oracle_timeout(files, timeout)
     try:
         meter.check_cpu()
         l1_res = run_l1_oracle(root_path, commit, oracle_cmd=l1_cmd, timeout=eff_timeout)
@@ -784,20 +794,26 @@ def _run_evidence(
             l1_blockers.append(f'l1_controls_failed:{l1_ctrl["detail"]}')
         l1_ok = len(l1_blockers) == 0
 
+        if l1_ok:
+            samples['other'] = [meter.elapsed_ms()]
         controls = probe_work_oracle_controls(
             files, plan, budget, compiled_graph, commit, work_ids,
             max_workers=max_workers, timeout=eff_timeout, check_mode=check_mode, cache_dir=cache_dir, use_cache=use_cache,
-            progress_emitter=emitter, check_cpu=meter.check_cpu,
+            progress_emitter=emitter, check_cpu=meter.check_cpu, cpu_samples=samples,
         )
-        integ_ctrl = probe_integration_oracle_controls(
-            files, plan, commit, timeout=eff_timeout, check_mode=check_mode, check_cpu=meter.check_cpu,
-        )
+        iid = resolve_top_integration_node(plan, require_unambiguous=True) if plan.get('integration_gate') else None
+        with observe(samples if iid else None, 'integration:' + (iid or '')):
+            integ_ctrl = probe_integration_oracle_controls(
+                files, plan, commit, timeout=eff_timeout, check_mode=check_mode, check_cpu=meter.check_cpu,
+            )
         ig_ok = (not integ_ctrl['present']) or bool(integ_ctrl['passed'])
+        if not ig_ok:
+            samples.pop('integration:' + (iid or ''), None)
         # With controls, only the A_budget_check conservation is evaluated: unimplemented real Works must not crash the pass.
         dag_options: dict[str, Any] = (
             {'status_only': True} if controls['present'] else {'max_workers': max_workers, 'progress_emitter': emitter}
         )
-        dag_res = run_chip_dag(root_path, commit, commit, allow_unfrozen_dry_run=True, timeout=eff_timeout, pre_hg1_cpu_ms=meter.spent_ms, **dag_options)
+        dag_res = run_chip_dag(root_path, commit, commit, allow_unfrozen_dry_run=True, timeout=eff_timeout, pre_hg1_cpu_ms=meter.spent_ms, cpu_samples=samples, **dag_options)
         b_node = dag_res['dag_status']['nodes'].get('A_budget_check') or {}
         b_verdict = str(b_node.get('verdict') or 'Unverified')
         b_reasons = [str(r) for r in (b_node.get('reasons') or [])]
@@ -813,10 +829,10 @@ def _run_evidence(
         else:
             executed, failed = list(dag_res['executed_works']), sorted(dag_res['failed_works'].keys())
             # Only configured integration oracles produce a receipt; structural joins have none.
-            completion = evaluate_dag_completion(dag_res, dag_nodes_def=nodes)
+            completion = evaluate_pre_hg1_dag(dag_res, nodes, integration_id=iid)
             compute = completion['compute_budget_status']
             stopped = completion['compute_budget_stopped']
-            dag_ok = not failed and _dry_run_complete(completion, executed, work_ids, bool(plan.get('integration_gate')))
+            dag_ok = completion['passed']
             if completion['budget_ok'] and not b_node:
                 b_verdict = 'Pass'
     except _CapReached:
@@ -871,14 +887,7 @@ def _run_evidence(
     contract_doc = parse_json(files[CONTRACT_PATH]) if CONTRACT_PATH in files else None
     budget_text = files[BUDGET_PATH].decode('utf-8', errors='replace') if BUDGET_PATH in files else ''
     plan_lint = lint_unreferenced_numeric_prose(plan=plan, budget_text=budget_text, contract=contract_doc)
-    # RC1-03 / RB2-05 / RB2-07 / K-50 (H-1): Accumulate real process+children CPU time (or wall fallback)
-    # into HMAC-authenticated external ledger when provided; omit when unconfigured so payload stays deterministic.
-    pre_hg1_budget: dict[str, Any] | None = None
-    total_ms = meter.charge() if meter.active else meter.spent_ms()
-    if plan.get('compute_budget'):
-        usage = evaluate_pre_hg1_budget(plan['compute_budget'], spent_pre_hg1_cpu_ms=total_ms)
-        if pre_hg1_budget_ledger is not None or usage['budget_reached']:
-            pre_hg1_budget = usage
+    pre_hg1_budget = meter.finish_usage()
     budget_ok = not bool(pre_hg1_budget and pre_hg1_budget.get('budget_reached'))
 
     status = 'EVIDENCE_READY' if feas['evaluation']['reserve_ok'] and skeleton_ok and budget_ok else 'MECHANICAL_BLOCKED'
@@ -897,7 +906,7 @@ def _run_evidence(
     )
     if not budget_ok and pre_hg1_budget is not None:
         blocked_reasons.append(_cap_reason(pre_hg1_budget))
-        skel_ev['dag_dry_run_passed'] = False
+        skeleton_ok = skel_ev['dag_dry_run_passed'] = False
     missing = sorted(set(work_ids) - set(executed))
     if not controls['present']:
         missing = sorted(set(missing).union(completion['unverified_works']))

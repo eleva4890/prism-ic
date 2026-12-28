@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import errno
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import threading
@@ -24,6 +24,7 @@ from prism_core.work_contract import (
 from .budget_paths import _external_sidecar, _resolve_budget_paths
 from .documents import file_hashes, load_json, parse_json
 from .git_snapshot import Revision, require_external
+from .oracle_cpu import run_oracle_process
 from .oracle_artifacts import _collect_and_archive_artifacts
 from .oracle_tree import ORACLE_PREFIX, oracle_tree_digest
 from .toolchain_runner import resolve_oracle_toolchain_env, verify_measurement_toolchain_provenance
@@ -361,7 +362,7 @@ def _exec_oracle(
         'PATH': tc_path or os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'),
         'LC_ALL': 'C', 'HOME': str(fake_home), **tc_env, **art_env, **extra_env,
     }
-    proc = subprocess.run(cmd, cwd=scratch, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    proc = run_oracle_process(cmd, cwd=scratch, env=env, stdin=subprocess.DEVNULL, timeout=timeout)
     if proc.returncode != 0:
         raw_err = proc.stderr.decode('utf-8', errors='replace').strip()
         detail = ('...' + raw_err[-300:]) if len(raw_err) > 300 else raw_err
