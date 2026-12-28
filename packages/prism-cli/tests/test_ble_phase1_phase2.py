@@ -1,6 +1,7 @@
 """Regression and adversarial tests for BLE Field Proposal Phase 1 & Phase 2 (D-1, C-1, B-1, B-2)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import tarfile
@@ -258,7 +259,13 @@ class Phase2B2PreHg1DiffTests(unittest.TestCase):
         diff = compute_pre_hg1_condition_diff(
             {'verify/run.py': prefix + b'a")'}, {'verify/run.py': prefix + b'b")'}, full=True)
         change = diff['relaxations'][0]
-        self.assertGreater(len(change['before']), 320)
+        # The unabridged line remains visible, while permission values bind all file bytes.
+        line = diff['unclassified_changes'][0]
+        self.assertGreater(len(line['before']), 320)
+        for side, suffix in [('before', b'a")'), ('after', b'b")')]:
+            raw = prefix + suffix
+            self.assertEqual(line[side], raw.decode())
+            self.assertEqual(change[side], hashlib.sha256(raw).hexdigest())
         self.assertNotEqual(change['before'], change['after'])
 
     def test_k02_predicate_assigned_true_is_relaxation(self) -> None:

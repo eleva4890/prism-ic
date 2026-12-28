@@ -168,7 +168,7 @@ async function checkBaseline(run: PreHg1Run, base: string, name: string, verifyA
   const unapproved = unapprovedRelaxations(run, diff);
   if (unapproved.length > 0) {
     const blocked = relaxationBlockers(
-      unapproved, '緩和を戻すか、pre-hg1-diff --full-out で全件を確認し、許可する変更だけを approved_relaxations または approved_relaxations_path で指定してください',
+      unapproved, '緩和を戻すか、旧許可は読み替えず、pre-hg1-diff --full-out で最新の照合値を再取得して全件を確認し、許可する変更だけを approved_relaxations または approved_relaxations_path で指定してください',
     );
     const summary = formatBlockedSummary(`Pre-HG1 は未承認の検査条件・上限緩和差分を ${unapproved.length} 件検出したため停止しました（${inferenceNote(run)}）`, blocked);
     run.emitLive({ ...DIFF_MODEL, action: 'Condition Diff Relaxation Guard', outcome: 'BLOCKED', summary, blocked });
@@ -593,7 +593,7 @@ async function guardStepCommit(run: PreHg1Run, iteration: number, finding: Findi
     const quar = await quarantine();
     const blocked = relaxationBlockers(
       unapproved,
-      `HEAD は ${prevHead.slice(0, 12)} へ巻き戻し済み（退避: ${quar.ref}）。未許可 ${unapproved.length} 件。pre-hg1-diff --full-out で確認し、許可する変更だけを approved_relaxations または approved_relaxations_path に明示してください`,
+      `HEAD は ${prevHead.slice(0, 12)} へ巻き戻し済み（退避: ${quar.ref}）。未許可 ${unapproved.length} 件。旧許可は読み替えず、pre-hg1-diff --full-out で最新の照合値を再取得して確認し、許可する変更だけを approved_relaxations または approved_relaxations_path に明示してください`,
     );
     const summary = formatBlockedSummary(
       `Step ${iteration}（${finding.id}）で未承認の条件緩和を検出したため HEAD を巻き戻して停止しました`, blocked,

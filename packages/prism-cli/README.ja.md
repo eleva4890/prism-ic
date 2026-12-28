@@ -72,7 +72,7 @@ Undine の `review` は Epoch 1 の `hg1_skeleton` のみ。`--dac-numerics` は
 - 読み取り専用の `--receipts-in` には `~/.local/state/prism/receipt-budgets` を使います。同じ実行ユーザーとホームを維持してください。旧版の一時領域にだけ記録がある場合は、移行前にその記録を保全してください。
 - `oracle-work` と `oracle-dag` の予算停止は終了値 2 です。`oracle-dag --status-only` の照会成功は 0 です。実行可否は JSON の `compute_budget_status` で確認します。探索は取得した使用量を検査します。未計測の従量料金は `usage` から省き `unmeasured` に示します。正式な HG2 では必要な使用量の確認が必要です。
 - Pi は `schema --validate critic_review --review-context <file>` で前回の指摘 ID と今回の証拠を渡します。Layer 0 失敗時は `schema --validate hg2_reviewer_audit --input <audit> --layer0 <layer0>` で同じ候補の停止状態を照合します。
-- 同じキャッシュまたは再開ディレクトリを維持してください。`prism pre-hg1-diff --root . --base <commit> --full-out <新規の外部ファイル> --json` で全件を取得できます。許可する変更の `file`、`target`、`before`、`after` を省略せず JSON 配列にし、その外部ファイルを Pi の `approved_relaxations_path` に指定します。
+- 同じキャッシュまたは再開ディレクトリを維持してください。`prism pre-hg1-diff --root . --base <commit> --full-out <新規の外部ファイル> --json` で全件を取得できます。許可する変更の `file`、`target`、`before`、`after` を省略せず JSON 配列にし、その外部ファイルを Pi の `approved_relaxations_path` に指定します。未分類の検証コード変更、述語の無条件合格化、assert の撤去・無効化には変更前後のファイル全体の SHA-256 を使用します。旧許可が一致しない場合は全件を再取得し、変更内容を確認してから許可し直してください。
 
 ## 設定と失効の読み方
 
