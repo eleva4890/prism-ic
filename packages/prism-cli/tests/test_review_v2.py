@@ -1,0 +1,187 @@
+"""Owner review of complete, independent Pre-HG1 rounds."""
+import copy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from prism_core.pre_hg1 import evaluate_pre_hg1_gate
+from prism_runtime.pre_hg1_bundle import compile_hg1_pdr_bundle
+from test_pre_hg1 import _init_chip_repo, _sample_intent, _build_ralplan_from_evidence, run_ralplan_evidence_pass
+
+
+class ReviewTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.chip = Path(tmp.name) / 'chip'
+        _init_chip_repo(cls.chip)
+        cls.ev = run_ralplan_evidence_pass(cls.chip)
+        cls.intent = _sample_intent()
+        cls.plan = json.loads((cls.chip / 'governance/plan.json').read_text())
+        cls.models = json.loads((cls.chip / 'prism.json').read_text())['models']
+
+    def setUp(self):
+        self.rp = _build_ralplan_from_evidence(self.intent, copy.deepcopy(self.ev))
+        self.first = self.rp['iterations'][0]
+        self.cr = self.first['critic_review']
+        self.ch = self.first['challenger_review']
+
+    def evaluate(self):
+        return evaluate_pre_hg1_gate(intent_spec=self.intent, ralplan=self.rp, plan=self.plan,
+                                     models=self.models, expected_snapshot_sha256=self.ev['snapshot_sha256'])
+
+    def test_no_veto_and_coverage(self):
+        self.cr.update(verdict='REJECT', rationale='x' * 600,
+                       p0_loopholes=[dict(id='P1', scope='amp', summary='z' * 480, evidence_ref='absent')])
+        self.first['planner_blueprint']['pre_mortem'] = []
+        self.first['measured'] = {'oracle_controls': {'results': {
+            'W_analog': {'bad': 'Fail', 'bad_failed_checks': ['drc_clean']}}}}
+        self.rp['reconsideration'] = 'not_run'
+        gate = self.evaluate()
+        self.assertTrue(gate['freeze_allowed'])
+        self.assertEqual(gate['review_dissent'][0]['reference_status'], 'missing')
+        out = compile_hg1_pdr_bundle(root=self.chip, intent_spec=self.intent, ralplan=self.rp)
+        self.assertTrue(out['ssot']['freeze_allowed'])
+        self.assertEqual(out['manifest']['review_dissent_count'], 1)
+
+    def test_skips_and_missing_oracle(self):
+        for verdict in ('SKIPPED_CHALLENGER_REVISE', 'SKIPPED_INFEASIBLE'):
+            self.cr['verdict'] = verdict
+            with self.assertRaises(ValueError):
+                self.evaluate()
+        self.cr['verdict'] = 'APPROVE'
+        self.rp['oracle_audit_requested'] = True
+        with self.assertRaises(ValueError):
+            self.evaluate()
+
+    def test_disappeared(self):
+        second = copy.deepcopy(self.first)
+        self.ch.update(verdict='REVISE', kickoff_blockers=['corner risk'])
+        second['iteration'] = 2
+        self.rp['iterations'].append(second)
+        self.rp.update(selected_iteration=2, reconsideration='completed')
+        with self.assertRaisesRegex(ValueError, 'planner must answer'):
+            self.evaluate()
+        self.rp['planner_responses'] = [dict(issue_id='challenger:1:1', response='deferred',
+                                             explanation='Repeat corner sweep', evidence_ref='')]
+        gate = self.evaluate()
+        self.assertEqual(gate['review_dissent'][0]['state'], 'disappeared')
+        self.assertTrue(gate['freeze_allowed'])
+
+    def test_integration_node_and_unknown_controls(self):
+        from prism_core.review_facts import negative_coverage
+        from prism_core.schemas import export_json_schema, validate_schema_instance
+
+        plan = copy.deepcopy(self.plan)
+        plan['integration_gate'] = {'node': 'I_top', 'required_checks': ['top_lvs']}
+        bp = self.first['planner_blueprint']
+        bp['pre_mortem'][0]['mitigation_ref'] = {'kind': 'work_check', 'work': 'I_top', 'target': 'top_lvs'}
+        schema = export_json_schema('planner_blueprint', plan=plan)
+        self.assertEqual(validate_schema_instance(schema, bp), [])
+        self.plan = plan
+        self.assertTrue(self.evaluate()['freeze_allowed'])
+        bp['pre_mortem'][0]['mitigation_ref']['target'] = 'absent'
+        self.assertFalse(self.evaluate()['freeze_allowed'])
+        rows = negative_coverage(plan, {'results': {'W_analog': {'checks': {
+            'drc': {'bad': 'Pass', 'failed_checks': []}}}}})
+        self.assertEqual(rows[0]['not_observed'], ['drc'])
+        self.assertIn('lvs', rows[0]['unknown'])
+
+    def test_closures(self):
+        check = self.plan['atomic_gates']['W_analog']['required_checks'][0]
+        self.cr['hg2_closure_items'] = [
+            dict(id='T1', node='L1 and verify controls', check='negative controls', summary='not in plan', rationale='review'),
+            dict(id='T2', node='W_analog', check=check, summary='keep', rationale='review')]
+        gate = self.evaluate()
+        self.assertEqual([item['id'] for item in gate['hg2_closure_items']], ['T2'])
+        self.assertEqual(gate['unconfirmed_items'][0]['id'], 'T1')
+
+    def test_v1_or_renamed_v1_never_accepted(self):
+        self.rp['schema'] = 'prism.ralplan/v1'
+        self.rp['status'] = 'REVIEW_COMPLETE'
+        with self.assertRaises(ValueError):
+            self.evaluate()
+
+    def test_failed_controls_block_even_with_a_passing_dag(self):
+        for bad in [dict(l1_controls_passed=False), dict(oracle_controls_passed=False),
+                    dict(integration_controls_present=True, integration_controls_passed=False),
+                    dict(integration_controls_present=True)]:
+            self.setUp()
+            self.first['walking_skeleton_evidence'].update(bad)
+            gate = self.evaluate()
+            self.assertFalse(gate['freeze_allowed'])
+            self.assertIn('BLK-SKEL-CONTROLS', [b['code'] for b in gate['hard_blockers']])
+
+    def test_resolution_must_use_external_current_facts(self):
+        self.test_disappeared()
+        ch = self.rp['iterations'][1]['challenger_review']
+        answer = dict(issue_id='challenger:1:1', disposition='resolved', reason='Current fixture', evidence_ref='')
+        ch['prior_issue_reviews'] = [answer]
+        self.rp['iterations'][1]['measured'] = {'oracle_controls': {
+            'fake': {}, 'results': {'W_analog': {'good': 'Pass', 'bad': 'Fail', 'bad_failed_checks': []}}}}
+        self.first['measured'] = copy.deepcopy(self.rp['iterations'][1]['measured'])
+        for ref in ('measured.oracle_controls.fake', 'measured.oracle_controls.results.W_analog.unknown',
+                    'challenger_review.prior_issue_reviews.0.reason',
+                    '/challenger_review/prior_issue_reviews/0/evidence_ref', 'planner_blueprint.missing'):
+            answer['evidence_ref'] = ref
+            with self.assertRaisesRegex(ValueError, 'unbound'):
+                self.evaluate()
+        answer['evidence_ref'] = 'measured.oracle_controls.results.W_analog.bad_failed_checks'
+        self.assertEqual(self.evaluate()['review_dissent'][0]['state'], 'resolved')
+        answer['evidence_ref'] = 'walking_skeleton_evidence.l1_passed'
+        self.assertEqual(self.evaluate()['review_dissent'][0]['state'], 'resolved')
+
+    def test_interrupted_closure_is_only_advisory(self):
+        self.ch.update(verdict='REVISE', kickoff_blockers=['concern'])
+        later = copy.deepcopy(self.ch)
+        later.update(kickoff_blockers=['new concern'], hg2_closure_items=[
+            dict(id='X', node='W_analog', check='drc', summary='D', rationale='Safety')])
+        self.rp.update(reconsideration='interrupted', interruption=dict(iteration=2, reason='model_timeout',
+                       snapshot_sha256=self.first['snapshot_sha256'], challenger_review=later))
+        out = self.evaluate()
+        self.assertEqual([row['state'] for row in out['review_dissent']], ['unresolved', 'interrupted'])
+        self.assertEqual(out['hg2_closure_items'], [])
+        self.assertEqual(out['unconfirmed_items'][0]['id'], 'X')
+        self.rp['interruption']['reason'] = 'total_time_cap'
+        with self.assertRaises(ValueError):
+            self.evaluate()
+
+    def test_owner_acceptance_and_text_bounds(self):
+        from prism_runtime.confirmation import _review_answer
+        self.cr.update(verdict='REJECT', rationale='長' * 600, p0_loopholes=[
+            dict(id='X', scope='review', summary='長' * 480)])
+        gate = self.evaluate()
+        from prism_core.review_facts import manifest_review
+        card = dict(action='Approve', **manifest_review(gate))
+        answer = dict(confirm=True, feedback={})
+        for extra in ({}, {'accept_review_dissent': '0' * 64}):
+            with self.assertRaisesRegex(ValueError, 'acceptance'):
+                _review_answer(card, {**answer, **extra})
+        _review_answer(card, dict(**answer, accept_review_dissent=card['review_dissent_sha256']))
+        _review_answer(dict(card, action='Reject'), answer)
+        _review_answer(dict(card, review_dissent_count=0), answer)
+        self.cr['rationale'] += '長'
+        with self.assertRaises(ValueError):
+            self.evaluate()
+        self.cr['rationale'] = 'risk'
+        self.cr['p0_loopholes'][0]['summary'] += '長'
+        with self.assertRaises(ValueError):
+            self.evaluate()
+
+    def test_oracle_reuse_does_not_duplicate_or_erase_advice(self):
+        self.rp.update(oracle_audit_requested=True, reconsideration='completed', selected_iteration=2)
+        self.first['oracle_audit_review'] = dict(
+            snapshot_sha256=self.first['snapshot_sha256'], model=self.cr['model'],
+            verify_tree_sha256=self.first['walking_skeleton_evidence']['oracle_tree_sha256'],
+            verdict='FINDINGS', rationale='Review', adversarial_checks_summary='Review',
+            findings=[dict(id='O', severity='P1', target_file='verify/run_work.py',
+                           loophole='wrong DUT', required_bad_fixture='swap')])
+        self.rp['planner_responses'] = [dict(issue_id='oracle:1:O', response='deferred',
+                                            explanation='requires verify change', evidence_ref='')]
+        self.rp['iterations'].append(dict(copy.deepcopy(self.first), iteration=2))
+        self.assertEqual(len(self.evaluate()['review_dissent']), 1)
+        self.rp['iterations'][1]['walking_skeleton_evidence']['l1_passed'] = False
+        with self.assertRaisesRegex(ValueError, 'measurements changed'):
+            self.evaluate()

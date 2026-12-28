@@ -254,6 +254,20 @@ def evaluate_pre_hg1_gate(
         **({'spec_traceability': spec_trace} if spec_trace is not None else {}),
         'interview': iv,
         'ralplan': rp,
+        'review_status': {
+            'mechanical': 'failed' if hard_blockers else ('pending' if pending_checks else 'passed'),
+            'independent': 'complete' if rp['status'] == 'REVIEW_COMPLETE' and not any(
+                b['code'] in ('BLK-MODEL-ROLES', 'BLK-CRITIC-VENDOR', 'BLK-ORACLE-AUDIT-VENDOR')
+                for b in hard_blockers) else 'incomplete',
+            'oracle': 'performed' if rp['oracle_audit_requested'] else 'not_requested',
+            'recommendation': 'dissent' if any(x['state'] != 'resolved' for x in rp['review_dissent']) else 'support',
+            'reconsideration': rp['reconsideration'],
+            'hg1': 'ready' if freeze_allowed else 'held',
+            **{state: sum(x['state'] == state for x in rp['review_dissent'])
+               for state in ('resolved', 'unresolved', 'disappeared', 'interrupted')},
+        },
+        **{k: rp[k] for k in ('review_dissent', 'selected_iteration', 'reconsideration', 'oracle_audit_requested',
+                               'hg2_closure_items', 'unconfirmed_items', 'negative_coverage')},
         'hard_blockers': hard_blockers,
         'pending_checks': pending_checks,
         'waivable_risks': waivable_risks,

@@ -31,7 +31,7 @@ const run = {
       captured = prompt;
       throw stop;
     } },
-  stepTimeoutMs: 600000, stepWrapUpMs: 120000, reviewer: { alias, name: alias, vendor: 'openai' },
+  runStartMs: Date.now(), totalSec: 1200, stepTimeoutMs: 600000, stepWrapUpMs: 120000, reviewer: { alias, name: alias, vendor: 'openai' },
   setStage: noop, upsertWorker: noop, emitLive: noop, preHg1Summary: () => ({}),
   evidence, snapshotSha: snapshot_sha256, interview, compiledGraph, chipContext,
   review: { issues: [objection] }, lastConditionDiff: version === 'e0704ac' ? preview : full,
@@ -39,13 +39,26 @@ const run = {
 };
 const round = { iteration: 2, view: {}, completed: [{ critic_review: prior }],
   schemas: { critic: critic_schema } };
+const pair = version === 'paired';
+if (pair) {
+  round.iteration = 1;
+  round.completed = [];
+  run.review = null;
+}
 try {
-  await runCritic(run, round, planner_blueprint, challenger_review, oracle);
+  await runCritic(run, round, planner_blueprint, challenger_review, pair ? undefined : oracle);
 } catch (err) {
   if (!captured || err.message !== stop.message) throw err;
 }
 assert.ok(captured);
 const sent = JSON.parse(captured.split('\n').at(-1));
+if (pair) {
+  assert.deepEqual(sent.blueprint, planner_blueprint);
+  assert.deepEqual(sent.measured.negative_coverage, evidence.negative_coverage);
+  assert.deepEqual(sent.measured.oracle_controls, evidence.oracle_controls);
+  const system = readFileSync(folder + '/roles/' + role + '.md', 'utf8').split('---')[2] + config.systemPromptAppend;
+  process.stdout.write(JSON.stringify({ system, prompt: captured }));
+} else {
 for (const [key, value] of Object.entries({ blueprint: planner_blueprint, challenge: challenger_review,
   prior_critic_review: prior, oracle_audit_review: oracle })) assert.deepEqual(sent[key], value);
 assert.deepEqual((sent.measured ?? sent.evidence).oracle_controls, evidence.oracle_controls);
@@ -55,3 +68,4 @@ const roleBody = readFileSync(folder + '/roles/' + role + '.md', 'utf8').split('
 const prefix = roleBody + config.systemPromptAppend + '\n';
 process.stdout.write(JSON.stringify({ bytes: Buffer.byteLength(prefix + captured),
   system: Buffer.byteLength(prefix), task_and_data: Buffer.byteLength(captured) }));
+}

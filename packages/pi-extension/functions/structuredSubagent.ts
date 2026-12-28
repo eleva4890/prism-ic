@@ -55,6 +55,8 @@ export type StructuredSubagentResult = {
   readonly lastErrors?: readonly string[];
 };
 
+class ModelTimeout extends Error {}
+class ModelTransport extends Error {}
 export class ModelQuotaError extends Error {
   readonly role: string;
   readonly reason: string;
@@ -64,6 +66,29 @@ export class ModelQuotaError extends Error {
     this.name = 'ModelQuotaError';
     this.role = role;
     this.reason = reason;
+  }
+}
+
+class ModelCapacity extends ModelQuotaError {}
+export function modelInterruption(error: unknown): string | null {
+  if (error instanceof ModelTimeout) return 'model_timeout';
+  if (error instanceof ModelTransport) return 'model_transport';
+  if (error instanceof ModelCapacity) return 'model_quota';
+  return null;
+}
+
+// Restrict optional recovery to the provider call, never the Worker, validator, or Guard.
+async function requestModel<T>(role: string, invoke: () => Promise<T>): Promise<T> {
+  try { return await invoke(); }
+  catch (err) {
+    if (!(err instanceof Error) || /401|403|forbidden|unauthorized|authentication|invalid api key|guard|permission/i.test(err.message)) throw err;
+    const code = 'code' in err ? String(err.code) : '';
+    if (err.name === 'TimeoutError' || code === 'ETIMEDOUT' || /^(?:request |model )?time(?:d )?out(?: exceeded)?$/i.test(err.message)) {
+      throw new ModelTimeout(err.message);
+    }
+    if (['ECONNRESET','ENETUNREACH','ECONNREFUSED','EAI_AGAIN'].includes(code)) throw new ModelTransport(err.message);
+    if (isNonRetryableModelError(err) && /429|quota|allowance|billing limit/i.test(err.message)) throw new ModelCapacity(role, err.message);
+    throw err;
   }
 }
 
@@ -451,15 +476,16 @@ export async function runStructuredSubagent(
       const workerRole = (spec.role === 'prism-builder' || spec.role === 'prism-challenger') ? 'prism-architect' : spec.role;
       const workerTimeoutMs = Math.min(3_720_000, Math.max(1, remainingMs) + 60_000);
       rawReply = spec.invoke
-        ? await spec.invoke(`${instruction}\n${JSON.stringify(attemptData)}`, options, attemptData)
-        : await work(ctx, { role: workerRole, instruction, data: attemptData, limit: 1 }, prompt => ctx.agent(prompt, options), undefined, { timeoutMs: workerTimeoutMs });
+        ? await requestModel(spec.role, () => spec.invoke!(`${instruction}\n${JSON.stringify(attemptData)}`, options, attemptData))
+        : await work(ctx, { role: workerRole, instruction, data: attemptData, limit: 1 }, prompt => requestModel(spec.role, async () => ctx.agent(prompt, options)), undefined, { timeoutMs: workerTimeoutMs });
     } catch (err) {
+      if (err instanceof ModelCapacity || err instanceof ModelTransport) throw err;
       if (isNonRetryableModelError(err)) {
         throw err instanceof ModelQuotaError
           ? err
           : new ModelQuotaError(spec.role, err instanceof Error ? err.message : String(err));
       }
-      if (!ctx.run.signal.aborted && (isTimeoutErr(err) || nowFn() >= deadlineMs)) {
+      if (!ctx.run.signal.aborted && (err instanceof ModelTimeout || (spec.allowTimeoutHandoff && isTimeoutErr(err)))) {
         if (spec.allowTimeoutHandoff) {
           return {
             payload: {},
@@ -472,11 +498,12 @@ export async function runStructuredSubagent(
             wrapUpNotified,
           };
         }
-        throw new Error(
+        throw new ModelTimeout(
           `Structured output timed out for ${spec.schemaName} after ${Math.max(0, nowFn() - startedMs)}ms ` +
           `(total step budget ${totalTimeoutMs}ms)`,
         );
       }
+
       throw err;
     }
 
@@ -495,7 +522,7 @@ export async function runStructuredSubagent(
           lastErrors,
         };
       }
-      throw new Error(
+      throw new ModelTimeout(
         `Structured output exceeded total step timebox (${totalTimeoutMs}ms) for ${spec.schemaName}`,
       );
     }

@@ -13,7 +13,7 @@ CLI = ROOT / 'packages/prism-cli'
 sys.path[:0] = [str(CLI), str(CLI / 'tests')]
 
 
-def fixture(root):
+def fixture(root, *, paired=False):
     from test_pre_hg1 import _build_ralplan_from_evidence, _git, _init_chip_repo, _install_control_oracle, _sample_intent
 
     from prism_core.dag import compile_dag
@@ -39,7 +39,13 @@ def fixture(root):
     _git(root, 'add', 'verify', 'workspace')
     _git(root, 'commit', '-qm', 'Synthetic controls')
     intent = _sample_intent()
-    evidence = run_ralplan_evidence_pass(root)
+    if paired:
+        intent['project'] = 'Synthetic paired audit'
+        intent['specifications'][0]['conditions'] = 'tt, ss, ff each at -40, 27 and 125 degC'
+        intent['tradeoff_hierarchy'].update(
+            non_negotiable=['SPEC-01 headroom and SPEC-02 area limits'],
+            frozen_at_hg1=['C_if port map', 'PVT/PEX testbenches', 'Total spend cap'])
+    evidence = run_ralplan_evidence_pass(root, intent_spec=intent)
     assert evidence['status'] == 'EVIDENCE_READY'
     iteration = _build_ralplan_from_evidence(intent, evidence)['iterations'][0]
     gov = {}
@@ -92,7 +98,8 @@ def check_captured_cases(sample):
         rp = _build_ralplan_from_evidence(intent, ev)
         rp['iterations'][0]['critic_review'] = answer
         gate = evaluate_pre_hg1_gate(intent_spec=intent, ralplan=rp, plan=plan, expected_snapshot_sha256=snapshot)
-        assert gate['freeze_allowed'] == (case['expected'] not in ('P0', 'HOLD')), case['id']
+        assert bool(gate['review_dissent']) == (answer['verdict'] == 'REJECT'), case['id']
+        assert gate['freeze_allowed'] == (not gate['pending_checks'] and not gate['hard_blockers']), case['id']
     assert not cases, cases.keys()
     print(f'{len(items)} synthetic cases: evidence delivery and mock ballot wiring only (no model inference)')
 

@@ -15,6 +15,7 @@ from prism_core.dag import compile_dag
 from prism_core.graph_compiler import compile_execution_graph
 from prism_core.plan import PLAN_PATH
 from prism_core.pre_hg1 import synthesize_skipped_intent
+from prism_core.review_facts import manifest_review
 
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities, publish
 from .git_snapshot import Revision, git, require_external
@@ -310,20 +311,36 @@ def _build_kickoff_card(
     ])
 
 
-def collect_hg2_closure_items(last_iter: dict[str, Any]) -> list[Any]:
-    # RB1-02 / RC1-10 / H-4 / K-59: Carry critic_review + challenger_review hg2_closure_items into hg1_manifest.json
-    hg2_closure_items: list[Any] = []
-    seen_closure: set[tuple[str, str, str]] = set()
-    for review_key in ('critic_review', 'challenger_review'):
-        raw_items = last_iter.get(review_key, {}).get('hg2_closure_items')
-        if isinstance(raw_items, list):
-            for c_item in raw_items:
-                if isinstance(c_item, dict):
-                    key = (str(c_item.get('id', '')), str(c_item.get('node', '')), str(c_item.get('check', '')))
-                    if key not in seen_closure:
-                        seen_closure.add(key)
-                        hg2_closure_items.append(c_item)
-    return hg2_closure_items
+def _review_summary(ssot, record):
+    """Render trusted counters separately from untrusted, fully preserved review text."""
+    import json
+    from collections import Counter
+
+    items = ssot['review_dissent']
+    states = Counter(row['state'] for row in items)
+    last = record['iterations'][-1]
+    reason = record.get('interruption', {}).get('reason', '')
+    ora = '実施済み' if 'oracle_audit_review' in last else ('欠落' if ssot['oracle_audit_requested'] else '未要求')
+    lines = ['# HG1 着工審査', '',
+             '- 機械的必須条件　' + ('合格' if ssot['freeze_allowed'] else '保留'),
+             f'- 独立監査　実施済み　Oracle監査　{ora}',
+             f"- 採用計画　第{ssot['selected_iteration']}巡　再審議　{ssot['reconsideration']} {reason}",
+             f"- 重大異議　{len(items)}件　解消 {states['resolved']}　未解決 {states['unresolved']}　"
+             f"説明なしに消失 {states['disappeared']}　中断 {states['interrupted']}",
+             f"- 一括裁定対象　{manifest_review(ssot)['review_dissent_count']}件",
+             f"- HG2必須引継ぎ　{len(ssot['hg2_closure_items'])}件　検証先未確認・参考　{len(ssot['unconfirmed_items'])}件"]
+    if not last['planner_blueprint']['pre_mortem']:
+        lines.append('- Pre-Mortem リスク分析の提示なし')
+    for title, rows in [('全巡の重大異議と回答（missing は根拠参照なし）', items),
+                        ('検証先未確認・中断巡の提案', ssot['unconfirmed_items']),
+                        ('負例の失敗確認・未確認・記録不足（参考）', ssot['negative_coverage'])]:
+        lines.extend(['', '## ' + title, ''])
+        for row in rows:
+            lines.extend('    ' + line for line in json.dumps(row, ensure_ascii=False, indent=2).split('\n'))
+            lines.append('')
+        if not rows:
+            lines.append('該当記録なし')
+    return '\n'.join(lines) + '\n\n'
 
 
 def compile_hg1_pdr_bundle(
@@ -348,6 +365,8 @@ def compile_hg1_pdr_bundle(
     root_path = Path(root)
     rev_str = revision or git(root_path, 'rev-parse', 'HEAD').decode().strip()
     commit = commit_sha(rev_str)
+    if not isinstance(ralplan, dict) or ralplan.get('commit_sha') != commit:
+        raise ValueError('ralplan commit differs from dossier target')
     files = Revision.at(root_path, commit).read_head()
     snap_sha = compute_pre_hg1_snapshot_sha256(files)
 
@@ -444,8 +463,9 @@ def compile_hg1_pdr_bundle(
 
     last_iter = ralplan['iterations'][-1]
     spec_cov = ssot.get('spec_coverage') or {}
-    hg2_closure_items = collect_hg2_closure_items(last_iter)
+    hg2_closure_items = ssot['hg2_closure_items']
     manifest = {
+        **manifest_review(ssot),
         'schema': HG1_MANIFEST_SCHEMA,
         'project': intent_spec['project'],
         'epoch': intent_spec['epoch'],
@@ -491,7 +511,7 @@ def compile_hg1_pdr_bundle(
     canonical(manifest)
 
     kickoff_card_md = _build_kickoff_card(intent_spec, plan, last_iter, hg2_closure_items, pre_hg1_budget_ledger)
-    review_md = kickoff_card_md.rstrip() + '\n\n---\n\n' + hg1_pdr_review_md(ssot, manifest_link='./hg1_manifest.json')
+    review_md = _review_summary(ssot, ralplan) + kickoff_card_md.rstrip() + '\n\n---\n\n' + hg1_pdr_review_md(ssot, manifest_link='./hg1_manifest.json')
     review_html = compile_review_html(
         f'[HG1] Architecture & Spec Freeze Review · {intent_spec["project"]}',
         review_md,

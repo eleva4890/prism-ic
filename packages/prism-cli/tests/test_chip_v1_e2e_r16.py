@@ -472,7 +472,7 @@ class R16FindingsTests(unittest.TestCase):
                 ev = pre_hg1_runner.run_ralplan_evidence_pass(repo, head)
                 self.assertEqual(ev['status'], 'EVIDENCE_READY', ev)
 
-                # Build valid prism.ralplan/v1 + hg1_manifest for HG1 Freeze
+                # Build valid prism.ralplan/v2 + hg1_manifest for HG1 Freeze
                 from prism_core.pre_hg1 import synthesize_skipped_intent
                 synth_intent = synthesize_skipped_intent(
                     project_name=repo.name,
@@ -507,13 +507,14 @@ class R16FindingsTests(unittest.TestCase):
                     'assumptions_and_exclusions': [],
                 }
                 ralplan_doc = {
-                    'schema': 'prism.ralplan/v1',
+                    'schema': 'prism.ralplan/v2', 'commit_sha': ev['commit_sha'],
+                    'selected_iteration': 1, 'reconsideration': 'not_needed', 'oracle_audit_requested': False,
                     'project': synth_intent['project'],
                     'epoch': 1,
                     'intent_sha256': digest(synth_intent),
                     'interview_skipped': True,
                     'max_iterations': 5,
-                    'status': 'CONSENSUS_APPROVED',
+                    'status': 'REVIEW_COMPLETE',
                     'iterations': [
                         {
                             'iteration': 1,
@@ -522,6 +523,7 @@ class R16FindingsTests(unittest.TestCase):
                             'feasibility_evidence': ev['feasibility_evidence'],
                             'walking_skeleton_evidence': ev['walking_skeleton_evidence'],
                             'challenger_review': {
+                                'requires_repo_edit': False,
                                 'model': 'google-ai-ultra/gemini-4-carbon:high',
                                 'snapshot_sha256': ev['snapshot_sha256'],
                                 'verdict': 'PASS',
@@ -530,6 +532,7 @@ class R16FindingsTests(unittest.TestCase):
                                 'concerns': [],
                             },
                             'critic_review': {
+                                'requires_repo_edit': False,
                                 'model': 'openai-codex/gpt-6.3-astra:high',
                                 'snapshot_sha256': ev['snapshot_sha256'],
                                 'verdict': 'APPROVE',
@@ -988,13 +991,14 @@ class R16FindingsTests(unittest.TestCase):
                     plan=json.loads((repo / 'governance/plan.json').read_text(encoding='utf-8')),
                 )
                 ralplan = {
-                    'schema': 'prism.ralplan/v1',
+                    'schema': 'prism.ralplan/v2', 'commit_sha': ev['commit_sha'],
+                    'selected_iteration': 1, 'reconsideration': 'not_needed', 'oracle_audit_requested': False,
                     'project': synth_intent['project'],
                     'epoch': 1,
                     'intent_sha256': digest(synth_intent),
                     'interview_skipped': True,
                     'max_iterations': 5,
-                    'status': 'CONSENSUS_APPROVED',
+                    'status': 'REVIEW_COMPLETE',
                     'iterations': [{
                         'iteration': 1,
                         'snapshot_sha256': ev['snapshot_sha256'],
@@ -1027,6 +1031,7 @@ class R16FindingsTests(unittest.TestCase):
                         'feasibility_evidence': ev['feasibility_evidence'],
                         'walking_skeleton_evidence': ev['walking_skeleton_evidence'],
                         'challenger_review': {
+                            'requires_repo_edit': False,
                             'model': 'google-ai-ultra/gemini-4-carbon:high',
                             'snapshot_sha256': ev['snapshot_sha256'],
                             'verdict': 'PASS',
@@ -1035,6 +1040,7 @@ class R16FindingsTests(unittest.TestCase):
                             'concerns': [],
                         },
                         'critic_review': {
+                            'requires_repo_edit': False,
                             'model': 'openai-codex/gpt-6.3-astra:high',
                             'snapshot_sha256': ev['snapshot_sha256'],
                             'verdict': 'APPROVE',

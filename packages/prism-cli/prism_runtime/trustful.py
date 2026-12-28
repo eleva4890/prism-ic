@@ -48,9 +48,13 @@ def _prompt(card):
 
     feedback = {key: answer(key) for key in REJECT_TAGS} if card['action'] == 'Reject' else {}
     expected = f"{card['action']} {card['repository_id']}"
+    accepted = {}
+    if card['action'] == 'Approve' and card.get('review_dissent_count'):
+        expected += ' ACCEPT ' + card['review_dissent_sha256']
+        accepted['accept_review_dissent'] = card['review_dissent_sha256']
     if answer(f'続行する場合は {expected} と入力（空欄で中止）') != expected:
         raise ValueError('cancelled')
-    return {'confirm': True, 'feedback': feedback}
+    return {'confirm': True, 'feedback': feedback, **accepted}
 
 
 def _feedback_args(args, *, required):
@@ -164,7 +168,10 @@ def run(args):
             def chip_prompt(card):
                 if card['subject_sha256'] != expected_sha:
                     raise ValueError('HG1 subject_sha256 mismatch')
-                return {'confirm': True, 'feedback': _feedback_args(args, required=args.decision == 'Reject')}
+                answer = {'confirm': True, 'feedback': _feedback_args(args, required=args.decision == 'Reject')}
+                if getattr(args, 'accept_review_dissent', None):
+                    answer['accept_review_dissent'] = args.accept_review_dissent
+                return answer
 
             v1_prompt = chip_prompt
         else:

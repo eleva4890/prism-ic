@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { opinions, response as replyToIssues } from './reviewFixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -253,7 +255,7 @@ test('E-09: simulated-model pre-hg1 connected to real chip dashboard across all 
     return {
       run: { runId: `run-${sessionId}`, sessionId, signal: ac.signal },
       phase() {},
-      async evidence(body) { return { sha256: '1'.repeat(64), bytes: body.length }; },
+      async evidence(body) { return { sha256: createHash('sha256').update(typeof body === 'string' ? body : JSON.stringify(body)).digest('hex'), bytes: body.length }; },
       async shell(cmd, opts = {}) {
         if (cmd.startsWith('git rev-parse HEAD')) return { exitCode: 0, stdout: COMMIT + '\n', stderr: '' };
         if (cmd.startsWith('git status --porcelain')) return { exitCode: 0, stdout: '', stderr: '' };
@@ -372,12 +374,14 @@ test('E-09: simulated-model pre-hg1 connected to real chip dashboard across all 
           return { exitCode: 0, stdout: JSON.stringify({ valid: true, errors: [], payload_sha256: '4'.repeat(64) }), stderr: '' };
         }
         if (cmd.includes('ralplan-check')) {
-          return { exitCode: 0, stdout: JSON.stringify({ freeze_allowed: true, hard_blockers: [], pending_checks: [] }), stderr: '' };
+          return { exitCode: 0, stdout: JSON.stringify({ review_dissent: opinions(opts), freeze_allowed: true, hard_blockers: [], pending_checks: [] }), stderr: '' };
         }
         throw new Error(`Unexpected shell cmd: ${cmd}`);
       },
       async agent(_prompt, options) {
         const mode = options?.prismMode;
+        const input = JSON.parse(_prompt.split('\n').at(-1));
+        if (mode === 'pre_hg1_plan' && input.previous) return replyToIssues(input);
         if (mode === 'pre_hg1_plan') return BLUEPRINT;
         if (mode === 'pre_hg1_challenge') {
           const verdict = challengeSeq[Math.min(chIdx++, challengeSeq.length - 1)];
@@ -473,10 +477,10 @@ test('E-09: simulated-model pre-hg1 connected to real chip dashboard across all 
   const s3 = await runWithRealDashboard('e09-s3', { skip_interview: true, max_iterations: 1 }, {
     evidenceStatus: 'EVIDENCE_READY', challengeSeq: ['PASS'], criticSeq: ['REJECT'], criticP0: ['P0: missing worst-corner noise check'],
   });
-  assert.equal(s3.res.report.status, 'CRITIC_REJECTED');
+  assert.equal(s3.res.report.status, 'READY_FOR_HG1_DOSSIER');
   assert.equal(s3.snap.ralplan_iterations[0].critic.verdict, 'REJECT');
   assert.match(s3.snap.ralplan_iterations[0].critic.p0_loopholes[0], /missing worst-corner/);
-  assert.equal(s3.snap.states.hg1, 'plan_incomplete');
+  assert.equal(s3.snap.states.hg1, 'READY_TO_FREEZE');
 
   // Scenario 4: MECHANICAL_BLOCKED (0 LLM calls, pipeline evidence stopped, blocked_reasons visible)
   const s4 = await runWithRealDashboard('e09-s4', { skip_interview: true, max_iterations: 2 }, {

@@ -53,9 +53,9 @@
 | `hg2-dossier` | — | 任意 | 3 層 HG2 マニフェスト・`REVIEWER_AUDIT.md`・`HG2_DOSSIER.md` を生成 | 承認状態を持たない純粋投影。上程可能は 0、BLOCK は 1 |
 | `interview` | — | 任意 | Stage 1 仕様ヒアリングを 1 ターン実行（`--init` / `--answer` / `--decision-source human\|ai_recommended\|delegated`）し、`intent_spec.json` 更新と外部 `interview_log.jsonl` 追記を行う | チップ外へ対話ログを保存。6 次元内訳・自己採点警告・残質問を表示。準備完了で 0、継続中で 1 |
 | `interview-check` | — | 任意 | Stage 1 要求仕様書（`prism.intent-spec/v1`）の 6 次元曖昧度を整数採点 | 読み取りのみ。未回答の `open_questions` がある次元は必ずブロック。6 次元表と自己採点警告を表示。曖昧度 `<= 15%` かつ全次元通過で 0、不足時は最優先質問を返して 1 |
-| `ralplan-evidence` | — | 任意 | `verify/run_feasibility.py`・L1 Walking Skeleton・Work DAG 疎通・1 バイト改ざん拒否テストを隔離実行 | 任意の `--output` はチップ外限定。物理不成立時は即停止。全通過は 0、阻害ありは 1 |
-| `ralplan-check` | — | 任意 | Stage 2 `prism.ralplan/v1` の合意記録・Pre-Mortem 機械束縛・異ベンダー Critic・前世代ガード引継ぎを検証 | コミットスナップショットと照合。`freeze_allowed: true` は 0、阻害ありは 1 |
-| `ralplan` | — | 任意 | 端末なしで Pre-HG1 合意審査を起動・状態確認・結果回収（`run` / `status` / `collect`）。`--args <file>` をモデルを経由せず直接読み込み | チップ外フォルダへ `blueprint.json`/`challenger.json`/`critic.json`/`evidence.json`/`report.json` を出力。終了コード 0=合意, 1=差戻し/ブロック, 2=時間切れ/停滞, 3=内部エラー |
+| `ralplan-evidence` | — | 任意 | `verify/run_feasibility.py`・L1 Walking Skeleton・Work DAG 疎通・1 バイト改ざん拒否テストを隔離実行 | 任意の `--output` はチップ外限定。物理不成立時は即停止。全通過は 0、阻害ありは 1 任意の `--intent <外部ファイル>` で検証先の対応件数と未対応の必須仕様 ID を表示。対応件数は終了判定に影響しません。 |
+| `ralplan-check` | — | 任意 | Stage 2 `prism.ralplan/v2` の審議記録・Pre-Mortem 機械束縛・異ベンダー Critic・前世代ガード引継ぎを検証 | コミットスナップショットと照合。`freeze_allowed: true` は 0、阻害ありは 1 |
+| `ralplan` | — | 任意 | 端末なしで Pre-HG1 着工審査を起動・状態確認・結果回収（`run` / `status` / `collect`）。`--args <file>` をモデルを経由せず直接読み込み | チップ外フォルダへ `blueprint.json`/`challenger.json`/`critic.json`/`evidence.json`/`report.json` を出力。終了コード 0=合意, 1=差戻し/ブロック, 2=時間切れ/停滞, 3=内部エラー |
 | `hg1-dossier` | — | 任意 | Evidence Graph SSOT（`hg1_pdr`）から `[HG1]` PDR 着工決裁 HTML・`HG1_REVIEW.md`・`hg1_manifest.json` を生成 | 承認権限を持たない純粋投影。`freeze_allowed: true` は 0、着工不可は 1 |
 | `compile-graph` | — | 任意 | `dag.yaml`・`plan.json`・`budget.yaml` を静的コンパイルし、推移的 `write_scope`・爆発半径・クリティカルパス（`prism.compiled-graph/v1`）を出力 | 読み取りのみ（`--revision` または作業ツリー）。`write_scope` 重複や不整合で即停止 |
 | `pre-hg1-diff` | — | 任意 | 2 コミット間の `governance/`・`verify/` の上限・コーナー・検証定数の差分を機械抽出し緩和を検知（`prism.pre-hg1-diff/v1`） | 読取専用。`--fail-on-relaxation` 指定時は緩和検知で終了コード 2 |
@@ -128,3 +128,7 @@ Epoch は 1〜32。例として `epoch-init --mode mock --epoch 2 --root "$CHIP"
 再提案時は直前の `retry` オブジェクトを標準入力に加え、同じ応答でホストが保持した `retry_sha256` を別引数 `--retry-sha256` で渡す。前の失敗だけを保存 trace から再投影する。Stage 1 と履歴の再確認は各呼出しで行い、選抜・Work PR はこのキャッシュを受け取らず全試行を再測定する。
 
 [選抜規則](prism_core/search.py) は全条件に合格した終端レーンだけを比較する。4 軸コストと最悪相対余裕でパレート集合を作り、最悪相対余裕が最大の案を選ぶ。同点なら面積・電流・電力・雑音・構造名の昇順。最終回の全条件 Fail が予算違反だけなら同じ測定から ECO 候補を算出する。合格の代用にはしない。
+
+## 汎用チップのHG1審議
+
+`prism.ralplan/v2` の `REVIEW_COMPLETE` は監査の実施完了を示します。`ralplan-check` が合格したら、REVISE・REJECT・Oracleの重大指摘を含め、全巡の記録を `HG1_REVIEW.md` で所有者に提示してください。`review_dissent_count` が正の場合、チャット承認には本人の明示的な一括受容と、対象に一致する `--accept-review-dissent <review_dissent_sha256>` が必要です。必須検査とHG2の合否条件は免除されません。v1記録を移行するには再審議してください。

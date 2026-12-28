@@ -1,3 +1,4 @@
+import { opinions, response as replyToIssues } from './reviewFixture.mjs';
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -48,7 +49,7 @@ const MOCK_PLANNER_SCHEMA = {
     meso_slack_plan: { type: 'array' },
     plot_plan: { type: 'array', minItems: 1 },
     planned_coverage: { type: 'array', minItems: 1 },
-    pre_mortem: { type: 'array', minItems: 3 },
+    pre_mortem: { type: 'array', minItems: 0 },
     assumptions_and_exclusions: { type: 'array' },
   },
 };
@@ -248,6 +249,7 @@ function makeCtx({
         return {
           exitCode: ralplanFreezeAllowed ? 0 : 1,
           stdout: JSON.stringify({
+            review_dissent: opinions(opts),
             overall_status: ralplanFreezeAllowed ? 'READY_FOR_HG1_FREEZE' : 'BLOCKED',
             freeze_allowed: ralplanFreezeAllowed,
             hard_blockers: ralplanFreezeAllowed ? [] : [{ id: 'BLK', summary: 'unbound' }],
@@ -274,6 +276,7 @@ function makeCtx({
       const parsedInput = JSON.parse(dataLine);
       if (options.prismMode === 'pre_hg1_plan') {
         lastPlanInput = parsedInput;
+        if (parsedInput.previous) return replyToIssues(parsedInput);
         return VALID_BLUEPRINT;
       }
       if (options.prismMode === 'pre_hg1_challenge') {
@@ -432,12 +435,12 @@ test('prismPreHg1Ralplan passes HEAD chip context, uses 600s chip timeout, valid
       assert.equal(planIn.intent.project, 'Test Chip');
       assert.ok(planIn.compiled_graph && planIn.evidence && planIn.governance['governance/dag.yaml']);
       const rp = getLastRalplan();
-      assert.equal(rp.schema, 'prism.ralplan/v1');
+      assert.equal(rp.schema, 'prism.ralplan/v2');
       assert.equal(rp.intent_sha256, INTENT_SHA);
       assert.equal(rp.min_reserve_permille, 150);
       assert.equal(rp.iterations.length, 1);
       assert.equal(calls.filter(c => c.kind === 'shell' && c.cmd.includes('schema --validate')).length, 3);
-      assert.equal(calls.filter(c => c.kind === 'shell' && c.cmd.includes('ralplan-check')).length, 1);
+      assert.equal(calls.filter(c => c.kind === 'shell' && c.cmd.includes('ralplan-check')).length, 2);
       assert.ok(calls.filter(c => c.kind === 'agent').every(c => c.timeoutMs === 600_000));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
@@ -456,12 +459,12 @@ test('prismPreHg1Ralplan preserves Challenger REVISE round in Ralplan.json and s
       assert.equal(report.iterations_used, 2);
       assert.deepEqual(
         calls.filter(c => c.kind === 'agent').map(c => c.mode),
-        ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic'],
+        ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic', 'pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic'],
       );
       const rp = getLastRalplan();
       assert.equal(rp.iterations.length, 2);
       assert.equal(rp.iterations[0].challenger_review.verdict, 'REVISE');
-      assert.equal(rp.iterations[0].critic_review.verdict, 'SKIPPED_CHALLENGER_REVISE');
+      assert.equal(rp.iterations[0].critic_review.verdict, 'APPROVE');
       assert.equal(rp.iterations[1].challenger_review.verdict, 'PASS');
       assert.equal(rp.iterations[1].critic_review.verdict, 'APPROVE');
     } finally {
@@ -475,7 +478,7 @@ test('prismPreHg1Ralplan uses explicit requires_repo_edit boolean on Critic and 
     const intentFile = join(tmp, 'intent.json');
     writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Test Chip', epoch: 1 }));
     try {
-      // 1. Critic REJECT with requires_repo_edit=true (no filenames in text!) -> immediate COMMIT_REVISION_REQUIRED
+      // Repository edits need owner review. The Planner can only respond.
       const c1 = makeCtx({
         criticSeq: ['REJECT'],
         criticRepoEditSeq: [true],
@@ -483,10 +486,9 @@ test('prismPreHg1Ralplan uses explicit requires_repo_edit boolean on Critic and 
         macroSeq: [false],
       });
       const r1 = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 4 }, c1.ctx);
-      assert.equal(r1.report.status, 'COMMIT_REVISION_REQUIRED');
-      assert.equal(r1.report.requires_repo_edit, true);
-      assert.equal(r1.report.short_circuited_at, 'critic_repo_fix');
-      assert.equal(r1.report.iterations_used, 1);
+      assert.equal(r1.report.status, 'READY_FOR_HG1_DOSSIER');
+      assert.equal(r1.report.reconsideration, 'response_only');
+      assert.equal(r1.report.selected_iteration, 1);
 
       // 2. Critic REJECT with requires_repo_edit=false (even mentioning governance/budget.yaml) -> continues iterating!
       const c2 = makeCtx({
@@ -499,16 +501,15 @@ test('prismPreHg1Ralplan uses explicit requires_repo_edit boolean on Critic and 
       assert.equal(r2.report.status, 'READY_FOR_HG1_DOSSIER');
       assert.equal(r2.report.iterations_used, 2);
 
-      // 3. Challenger REVISE with requires_repo_edit=true -> immediate COMMIT_REVISION_REQUIRED (0 Critic calls)
+      // Challenger dissent still goes to the independent Critic.
       const c3 = makeCtx({
         challengeSeq: ['REVISE'],
         challengeRepoEditSeq: [true],
       });
       const r3 = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 3 }, c3.ctx);
-      assert.equal(r3.report.status, 'COMMIT_REVISION_REQUIRED');
-      assert.equal(r3.report.short_circuited_at, 'challenger_repo_fix');
-      assert.equal(r3.report.iterations_used, 1);
-      assert.equal(c3.calls.filter(c => c.kind === 'agent' && c.mode === 'pre_hg1_critic').length, 0);
+      assert.equal(r3.report.status, 'READY_FOR_HG1_DOSSIER');
+      assert.equal(r3.report.reconsideration, 'response_only');
+      assert.equal(c3.calls.filter(c => c.kind === 'agent' && c.mode === 'pre_hg1_critic').length, 1);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -522,7 +523,8 @@ test('prismPreHg1Ralplan exhausts cleanly on Critic REJECT when max_iterations i
     try {
       const { ctx, calls } = makeCtx({ criticSeq: ['REJECT'], macroSeq: [false] });
       const { report } = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 1 }, ctx);
-      assert.equal(report.status, 'CRITIC_REJECTED');
+      assert.equal(report.status, 'READY_FOR_HG1_DOSSIER');
+      assert.equal(report.reconsideration, 'not_run');
       assert.equal(report.iterations_used, 1);
       assert.equal(report.critic_verdict, 'REJECT');
       assert.equal(report.can_promote, false);
@@ -797,6 +799,7 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
           agentCalls++;
           const parsedInput = JSON.parse(prompt.split('\n').at(-1));
           const snap = parsedInput.snapshot_sha256;
+          if (options.prismMode === 'pre_hg1_plan' && parsedInput.previous) return replyToIssues(parsedInput);
           if (options.prismMode === 'pre_hg1_plan') return VALID_BLUEPRINT;
           if (options.prismMode === 'pre_hg1_challenge') {
             chCount++;
@@ -853,7 +856,7 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
       const rpDoc = JSON.parse(archivedPayloads.get(archive['Ralplan.json'].sha256));
       assert.equal(rpDoc.iterations.length, 2);
       assert.equal(rpDoc.iterations[0].challenger_review.verdict, 'REVISE');
-      assert.equal(rpDoc.iterations[0].critic_review.verdict, 'SKIPPED_CHALLENGER_REVISE');
+      assert.equal(rpDoc.iterations[0].critic_review.verdict, 'APPROVE');
       assert.equal(rpDoc.iterations[1].critic_review.verdict, 'APPROVE');
       assert.equal(rpDoc.iterations[1].walking_skeleton_evidence.oracle_controls_passed, true);
       assert.deepEqual(rpDoc.iterations[1].walking_skeleton_evidence.unimplemented_works, ['W_analog', 'W_digital']);
@@ -1046,8 +1049,8 @@ test('V-17..V-22 acceptance criteria: total timebox across retries, timeout hand
         loopCtx,
       );
       assert.equal(loopRes.report.status, 'READY_FOR_HG1_DOSSIER');
-      assert.equal(loopRes.report.iterations_used, 13); // 1 timeout handoff + 11 REVISE + 1 PASS/APPROVE!
-      assert.equal(plannerCalls, 13);
+      assert.equal(loopRes.report.iterations_used, 3); // timeout, first completed review, one reconsideration
+      assert.equal(plannerCalls, 3);
 
       // Criterion 4: Fast-check mode forces full uncached re-verification before Critic/consensus!
       const { ctx: fastCtx, calls: fastCalls } = makeCtx({ interviewReady: true });

@@ -127,9 +127,10 @@ def _v1_subject(
     hg1_manifest_path: Path,
     intent_path: Path | None = None,
     skip_interview: bool = False,
+    review_card: dict | None = None,
 ):
     from prism_core.pre_hg1 import evaluate_pre_hg1_gate, synthesize_skipped_intent
-    from .pre_hg1_bundle import collect_hg2_closure_items
+    from prism_core.review_facts import manifest_review
     from .pre_hg1_runner import compute_pre_hg1_snapshot_sha256
 
     release.verify_local(root, engine, revision, ci)
@@ -145,6 +146,8 @@ def _v1_subject(
 
     source = Source.current(root)
     head = source.head
+    if not isinstance(ralplan, dict) or ralplan.get('commit_sha') != head:
+        raise ValueError('ralplan commit differs from HEAD')
     files = source.read_head()
     meas = l1.get('measurement')
     if (not isinstance(meas, dict) or l1.get('commit_sha') != head
@@ -164,8 +167,8 @@ def _v1_subject(
 
     # Mandatory prism-ralplan consensus & hg1_manifest cryptographic binding for HG1 approval/freeze.
     snap_sha = compute_pre_hg1_snapshot_sha256(files)
-    if not isinstance(ralplan, dict) or ralplan.get('status') != 'CONSENSUS_APPROVED':
-        raise ValueError('HG1 approval requires a CONSENSUS_APPROVED prism.ralplan/v1 record')
+    if not isinstance(ralplan, dict) or ralplan.get('status') != 'REVIEW_COMPLETE':
+        raise ValueError('HG1 approval requires a REVIEW_COMPLETE prism.ralplan/v2 record')
     if intent_path is not None and skip_interview:
         raise ValueError('--intent and --skip-interview are mutually exclusive')
     if intent_path is not None:
@@ -219,9 +222,12 @@ def _v1_subject(
             or hg1_manifest.get('commit_sha') != head
             or hg1_manifest.get('snapshot_sha256') != snap_sha
             or hg1_manifest.get('ralplan_sha256') != ralplan_sha
-            or hg1_manifest.get('hg2_closure_items', []) != collect_hg2_closure_items(ralplan['iterations'][-1])
+            or hg1_manifest.get('hg2_closure_items', []) != gate['hg2_closure_items']
+            or any(hg1_manifest.get(key) != value for key, value in manifest_review(gate).items())
             or hg1_manifest.get('freeze_allowed') is not True):
         raise ValueError('unbound, stale, or blocked hg1_manifest.json for target commit')
+    if review_card is not None:
+        review_card.update(manifest_review(gate), review_dissent=gate['review_dissent'])
     hg1_manifest_sha = digest(hg1_manifest)
 
     work = sorted(n.id for n in nodes if n.kind == 'Work')
@@ -289,9 +295,11 @@ def inspect_v1_subject(
             _require_method(owner, method)
         last, seen, phase = personal.history(folder, owner)
         prior = last['response']['signed'] if last else None
+        review_card: dict = {}
         subject, _l1, manifest_sha, context = _v1_subject(
             owner, root, engine, revision, ci, l1_report_path,
             ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
+            review_card=review_card,
             intent_path=eff_intent, skip_interview=skip_interview,
         )
         seq = prior['sequence'] + 1 if prior else 1
@@ -299,6 +307,7 @@ def inspect_v1_subject(
         ci_part = subject['ci']
         hg1_part = subject['hg1']
         card = {
+            **review_card,
             'action': decision,
             'approver': subject['approver'],
             'sequence': seq,
@@ -327,6 +336,13 @@ def inspect_v1_subject(
             'work_released': False,
             'can_tapeout': False,
         }
+
+
+def _review_answer(card, answer):
+    acceptance = card.get('review_dissent_sha256') if card['action'] == 'Approve' and card.get('review_dissent_count') else None
+    if acceptance and answer.get('accept_review_dissent') != acceptance:
+        raise ValueError('explicit acceptance of all outstanding review dissent is required')
+    fields(answer, {'confirm', 'feedback'} | ({'accept_review_dissent'} if acceptance else set()), 'confirmation')
 
 
 def _confirm_v1_impl(
@@ -359,9 +375,11 @@ def _confirm_v1_impl(
         prior = last['response']['signed'] if last else None
         if prior and prior['decision'] == 'Approve':
             raise ValueError('HG1 already approved')
+        review_card: dict = {}
         subject, l1, manifest_sha, context = _v1_subject(
             owner, root, engine, revision, ci, l1_report_path,
             ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
+            review_card=review_card,
             intent_path=eff_intent, skip_interview=skip_interview,
         )
         if subject['ci']['base_sha'] in seen:
@@ -373,9 +391,9 @@ def _confirm_v1_impl(
         vote = {**intent, 'decision': decision, 'checkpoint_run_id': str(uuid4()),
                 **(dict.fromkeys(REJECT_TAGS, '') if decision == 'Reject' else {})}
         proof = {'journal_sha256': manifest_sha, 'vote': vote}
-    card = _card(vote, context)
+    card = {**_card(vote, context), **review_card}
     answer = prompt(card)
-    fields(answer, {'confirm', 'feedback'}, 'confirmation')
+    _review_answer(review_card | {'action': decision}, answer)
     if answer['confirm'] is not True:
         raise ValueError('cancelled')
     feedback = answer['feedback']

@@ -61,7 +61,7 @@ Conventional Stage-Gate flows place human sign-off gates after every sub-phase, 
 4. **Deterministic CI/CD, Guard Hooks, Structured Output & Evidence Graph**:
    Subjective AI judgment is excluded from pass/fail decisions. Runtime Pi Guard Hooks strip arbitrary shell and filesystem tools from subagents; terminating results are quarantined through **canonical integer JSON Schemas** with bounded schema-only repair (`prism schema`); frozen `verify/` testbenches execute read-only (`0o400`/`0o500`) in isolated sandboxes and CI; and the 2-tier **Evidence Graph $G$** (`P = T(G, Q, H)`) structurally forbids `origin: ai_unverified` prose from emitting `verifies` edges or hiding risks.
 5. **Walking Skeleton (`G1`) & Dual-Layer Budget Governance**:
-   Early-to-late rework risk is mitigated before exploration begins. Every `Work` unlock path is dominated by `G1_walking_skeleton` (end-to-end PDK/EDA flow readiness check + Feasibility Study requiring `>= 15%` physical reserve), while exact integer **Physical Budgets** (`Sum` / `RSS` conservation with protected reserves) and **Compute Budgets** (token / CPU / USD caps and abort thresholds) prevent late-stage area, power, or cost blowups.
+   Early-to-late rework risk is mitigated before exploration begins. Every `Work` unlock path is dominated by `G1_walking_skeleton` (end-to-end PDK/EDA flow readiness check + Feasibility Study requiring `>= 15%` physical reserve), while exact integer **Physical Budgets** (`Sum` / `RSS` conservation with protected reserves) and **Compute Budgets** (token / CPU / USD caps and abort thresholds) help reduce the risk of exceeding area, power, or cost limits.
 6. **Explicit 3-Tier Loops on the DAG (Bayesian Uncertainty Reduction & Regret Minimization)**:
    Three nested loops improve quality iteratively without introducing cycles into the outer DAG: **Micro Loop** (intra-Work sizing & layout↔PEX convergence recorded in an external hash-chained Trial Ledger), **Meso Loop** (bounded Level-1 inter-Work budget slack transfer accounting for downstream `Stale` rework cost), and **Macro Loop** (cross-Epoch architecture pivot, EDV guard distillation, and killer-corner prior calibration). Loop termination and escalation are governed by conjugate Bayesian uncertainty reduction and **Expected Regret Minimization** ($\Delta \mathfrak{R} = \text{EVI} - c$).
 7. **Strict Subagent Privilege Separation**:
@@ -86,7 +86,7 @@ The seven pillars rest on three concrete, tamper-resistant security and verifica
 
 ```mermaid
 flowchart LR
-    subgraph PRE["Pre-HG1: Disambiguation & Consensus"]
+    subgraph PRE["Pre-HG1: Disambiguation & Independent Review"]
         IV["prism-interview (Ambiguity <= 15%)"]
         RP["prism-ralplan (Feasibility >= 15% + G1 Skeleton + Graph Compiler)"]
         IV --> RP
@@ -120,7 +120,7 @@ flowchart LR
 
 1. **Try the zero-dependency local demo**: Run the command in [Quick Start](#quick-start) below to experience Atomic Gate budget overflow detection and re-measurement without a chip repo, Pi, EDA tools, or model credentials.
 2. **Create a chip repository from `prism-chip-template-public`**: Keep chip-specific PDKs, testbenches (`verify/`), contracts (`governance/`), and DUTs (`workspace/cells/<WorkID>/`) in your own chip repo — PRISM Core stays chip-agnostic (see [Agent Onboarding](docs/agent-onboarding.md) and [Bootstrap](BOOTSTRAP.md)).
-3. **Pre-HG1 (`prism-interview` → `prism-ralplan`) & HG1 Freeze**: Disambiguate the 6 IC specification dimensions (`prism interview-check`, ambiguity `<= 15%`), run the adversarial `ralplan` consensus loop coupling deterministic **Feasibility Study** (`>= 15%` physical budget reserve), **Walking Skeleton** + 1-byte `write_scope` tamper probe (`prism ralplan-evidence`), executable Pre-Mortem testbench locks, and cross-vendor Critic audit, then inspect the cognitive PDR review sheet (`prism hg1-dossier`) and approve Exploration Authorization via [trustful](docs/trustful-hg1.md) or [Strict](docs/yubikey-hg1.md) (YubiKey) to freeze `G1`.
+3. **Pre-HG1 (`prism-interview` → `prism-ralplan`) & HG1 Freeze**: Disambiguate the 6 IC specification dimensions (`prism interview-check`, ambiguity `<= 15%`), run the independent `ralplan` review coupling deterministic **Feasibility Study** (`>= 15%` physical budget reserve), **Walking Skeleton** + 1-byte `write_scope` tamper probe (`prism ralplan-evidence`), executable Pre-Mortem testbench locks, and cross-vendor Critic audit, then inspect the cognitive PDR review sheet (`prism hg1-dossier`) and approve Exploration Authorization via [trustful](docs/trustful-hg1.md) or [Strict](docs/yubikey-hg1.md) (YubiKey) to freeze `G1`.
 4. **Micro / Meso Loops & 3-Layer HG2**: Run Work exploration strictly inside `write_scope` against frozen `verify/` oracles (`prism.work-measurement/v1`), audit physical budgets / [Level 1 ECO](packages/prism-cli/examples/atomic/BUDGET.md), and conclude with the 3-layer [HG2](docs/hg2.md) gate (CI → cross-vendor Reviewer Veto → human hardware sign-off).
 
 ## Quick Start
@@ -136,6 +136,8 @@ Expected sequence: `fast: Pass` → `over: Fail` → `pass: Pass`. The demo catc
 To inspect the pre-approval decision brief, see the [Walking Skeleton demo](packages/prism-cli/examples/atomic/README.md#walking-skeleton).
 
 ### Start with Your Coding Agent (Claude Code / Codex / Antigravity)
+
+> **Compute usage and costs** — Even with a PRISM budget, repeated AI design iterations and verification runs can waste computing resources and incur unexpected API charges, so check each provider’s limits and monitor usage.
 
 If you opened PRISM through a coding agent, paste a prompt like:
 

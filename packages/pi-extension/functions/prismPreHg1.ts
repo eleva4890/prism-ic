@@ -28,7 +28,7 @@ import {
   parseBudgetChartsFromYaml,
 } from './preHg1Dashboard.ts';
 import { collectInitialEvidence, guardModelPolicy, guardOwnerBaseline, handleQuotaError, probeRoleModels } from './preHg1Repair.ts';
-import { externalRecord } from './preHg1Review.ts';
+import { TotalTimeExceeded, applyPlanLimits, externalRecord } from './preHg1Review.ts';
 import { persistHeadlessReport, resolveHeadlessArgs } from './preHg1Resume.ts';
 import { isNonRetryableModelError } from './structuredSubagent.ts';
 export type Fields = Record<string, JsonValue>;
@@ -53,7 +53,7 @@ type LiveRow = {
 };
 export const prismPreHg1Ralplan: WorkflowFunction = {
   description:
-    'Pre-HG1 ralplan (1-50 timeboxed steps): clean-worktree guard -> mandatory intent_path or explicit skip_interview: true -> HEAD compile-graph & cached/full ralplan-evidence -> optional 1-finding-per-step scoped repair & relaxation diff guard -> CLI-schema Planner/Challenger/Critic -> prism.ralplan/v1 & ralplan-check. No HG1 freeze or approval.',
+    'Pre-HG1 ralplan (1-50 timeboxed steps): clean-worktree guard -> mandatory intent_path or explicit skip_interview: true -> HEAD compile-graph & cached/full ralplan-evidence -> optional 1-finding-per-step scoped repair & relaxation diff guard -> CLI-schema Planner/Challenger/Critic -> prism.ralplan/v2 & ralplan-check. No HG1 freeze or approval.',
   input: {
     type: 'object',
     additionalProperties: false,
@@ -323,6 +323,7 @@ export class PreHg1Run {
       report: {
         schema: 'prism.pre-hg1-ralplan/v1',
         status,
+        ...(record(this.evidence.spec_coverage) ? { spec_coverage: this.evidence.spec_coverage } : {}),
         ...(parts.interview === false ? {} : { interview_skipped: this.opts.interviewSkipped }),
         ...(parts.repoEdit ? { requires_repo_edit: true } : {}),
         iterations_used: parts.used ?? 0,
@@ -623,22 +624,6 @@ async function runInterviewGate(run: PreHg1Run): Promise<WorkflowResult | null> 
   });
 }
 
-/** Take step limits from governance/plan.json unless the caller passed an explicit argument. */
-function applyPlanLimits(run: PreHg1Run, plan: Fields) {
-  const { opts } = run;
-  const limit = (given: number | null, key: string, high: number) => {
-    const value = plan[key];
-    return given === null && typeof value === 'number' && Number.isSafeInteger(value) ? Math.max(1, Math.min(high, value)) : null;
-  };
-  run.maxIterations = limit(opts.maxIterations, 'max_steps', 50) ?? run.maxIterations;
-  run.stepSec = limit(opts.stepSec, 'step_sec', 3600) ?? run.stepSec;
-  run.totalSec = limit(opts.totalSec, 'total_sec', 86400) ?? run.totalSec;
-  run.stallSteps = limit(opts.stallSteps, 'stall_steps', 10) ?? run.stallSteps;
-  if (opts.wrapUpSec === null) {
-    run.wrapUpSec = limit(null, 'wrap_up_sec', 600) ?? Math.min(120, Math.max(1, Math.floor(run.stepSec / 3)));
-  }
-}
-
 /** Stage 1: deterministic HEAD context and compile-graph BEFORE spending LLM tokens. */
 async function loadChipContext(run: PreHg1Run) {
   run.ctx.phase('Pre-HG1 · 1/4 Deterministic compile-graph & ralplan-evidence');
@@ -691,6 +676,11 @@ async function runPreHg1Workflow(run: PreHg1Run): Promise<WorkflowResult> {
     persistHeadlessReport(res);
     return res;
   } catch (err) {
+    if (err instanceof TotalTimeExceeded) {
+      const stopped = run.finishStep('TOTAL_TIME_EXCEEDED', 'total_time_cap', run.currentStepIndex);
+      persistHeadlessReport(stopped);
+      return stopped;
+    }
     if (isNonRetryableModelError(err)) { const qRes = handleQuotaError(run, err); persistHeadlessReport(qRes); return qRes; }
     run.emitFatalError(err);
     throw err;

@@ -237,6 +237,7 @@ def evaluate_hg1_ssot(
         'gate_stage': 'HG1',
         'project': graph['project'],
         'epoch': graph['epoch'],
+        **meta['review'],
         'process_pdk': meta['process_pdk'],
         'project_summary': meta['project_summary'],
         'tradeoff_hierarchy': meta['tradeoff_hierarchy'],
@@ -343,11 +344,9 @@ def hg1_pdr_review_md(
         if pre_ok
         else f'🔴 **BLOCKED**（Hard Blocker: `{len(ssot["hard_blockers"])} 件` ／ Pending Check: `{len(ssot["pending_checks"])} 件`）'
     )
-    rev_badge = (
-        '🟢 **PASS**（致命的抜け穴 P0: `0 件`）'
-        if ssot['reviewer_verdict'] != 'BLOCK' and ssot['reviewer_p0_count'] == 0
-        else f'🔴 **BLOCK**（指摘 P0: `{ssot["reviewer_p0_count"]} 件`）'
-    )
+    rev_badge = ('🟠 **重大異議あり**（人間の一括裁定が必要）'
+                 if ssot['review_status']['recommendation'] == 'dissent'
+                 else '🟢 **独立監査実施済み**（未解決の重大異議なし）')
 
     lines = [
         f'# [HG1] Architecture & Spec Freeze Review: {ssot["project"]}',

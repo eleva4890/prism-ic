@@ -88,7 +88,6 @@ def _hg1_decision(
         len(hard_blockers) == 0
         and len(pending_checks) == 0
         and bool(meta.get('pre_hg1_clear', False))
-        and meta.get('reviewer_verdict') != 'BLOCK'
     )
     if not freeze_allowed:
         overall_status = 'EXPLORATION_BLOCKED'
@@ -103,7 +102,7 @@ def _hg1_decision(
         headline_reason = f'全物理成立性・EDA貫通・テスト保護ロック確認済 ／ 明示受容する境界前提 {len(waivable_risks)} 件'
     else:
         overall_status = 'READY_TO_FREEZE'
-        headline_reason = '全物理成立性・EDA貫通・テスト保護ロック・独立監査通過（着工・仕様凍結可能）'
+        headline_reason = '物理成立性・EDA貫通・テスト保護ロック確認、独立監査実施済み（人間の着工審査へ）'
 
     infeasible_flag = bool(meta.get('infeasible', False))
     return {
@@ -289,6 +288,8 @@ def project_view(
         'loop_posterior': meta.get('loop_posterior'),
         'allowed_actions': decision['allowed_actions'],
     }
+    if 'review' in meta:
+        view['review'] = meta['review']
     verify_lossless_risk(graph, view)
     canonical(view)
     return view

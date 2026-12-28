@@ -41,7 +41,7 @@ Undine HG1 の Architect と Reviewer は各 600 秒、測定と回答照合の 
 
 | scriptPath | 登録関数 | args 例 | 開始条件と目的 |
 |---|---|---|---|
-| `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{"intent_path":"/tmp/pre-hg1/intent.json","step_sec":600,"max_iterations":10,"total_sec":6000}` | 必須 `interview-check`（または明示 `skip_interview:true`）→ 決定論的 `compile-graph`・`ralplan-evidence` → 1 指摘 1 ステップの有界修正・条件緩和差分ガード（fail-closed）→ 本体スキーマ検証付き Planner/Challenger/Critic（1〜50 ステップ）→ `prism.ralplan/v1` と `ralplan-check` |
+| `workflows/pre-hg1.js` | `prismPreHg1Ralplan` | `{"intent_path":"/tmp/pre-hg1/intent.json","step_sec":600,"max_iterations":10,"total_sec":6000}` | 必須 `interview-check`（または明示 `skip_interview:true`）→ 決定論的 `compile-graph`・`ralplan-evidence` → 1 指摘 1 ステップの有界修正・条件緩和差分ガード（fail-closed）→ 本体スキーマ検証付き Planner/Challenger/Critic（1〜50 ステップ）→ `prism.ralplan/v2` と `ralplan-check` |
 | `workflows/phase0-skeleton.js` | `prismSkeletonGate` | `{"epoch":1}` | 初回コミット後の入口。G1 凍結前に L1 疎通・配置・見積収支・Watchlist を審査 |
 | `workflows/refine-block.js` | `prismRefineBlock` | Mock: `{"node":"W_frontend","base":"<SHA>"}`<br>Chip: `{"node":"W_digital","base":"<HG1凍結SHA>","repo_id":1}` | 解放済み Work の再検証。Fail のときだけ有界改良（`chip` では `work_design_patch` を `oracle-work --patch -` で隔離コミット評価、`mock` では並列 Type A 探索）と別ベンダー Reviewer 監査（`work_audit`）を実行。自動マージや `HEAD` 移動は行わない |
 | `workflows/distill-epoch.js` | `prismDistillEpoch` | `{"epoch":1}` | 有効な全条件測定が 1 Work 以上あれば知見の草案を作成 |
@@ -120,3 +120,9 @@ Work の実行には [外部の宣言照合](../../docs/work-pr.ja.md) が必要
 - [Reviewer](roles/prism-reviewer.md)：独立監査・EDV 投票。`hg1_audit` / `hg2_audit` / `edv_verify`。HG / 探索監査は 5 軸、異なる反証 3 件以上、未確認の死角 1 件以上、アサーション候補が必要。
 
 3 ロールと各呼出しは `tools: ['!*']`。[フック](hooks/prismGuardHooks.ts) は信頼・モデル・モード所有者を確認し、組み込み・カスタムツールを除く。ホストの別枠の結果送信だけを使い、`read` / `grep` も付与しない。このフックはツールを絞り、別途 Worker コンテナがプロセスを隔離する。Trajectory はローカル監視専用。外部共有・ポート転送はしない。
+
+## RALPLAN v2
+
+`prism.ralplan/v2` の `REVIEW_COMPLETE` は監査の実施完了を示します。`ralplan-check` が合格したら、REVISE・REJECT・Oracleの重大指摘を含め、全巡の記録を `HG1_REVIEW.md` で所有者に提示してください。`review_dissent_count` が正の場合、チャット承認には本人の明示的な一括受容と、対象に一致する `--accept-review-dissent <review_dissent_sha256>` が必要です。必須検査とHG2の合否条件は免除されません。v1記録を移行するには再審議してください。
+
+Challenger が反対しても Critic が独立監査します。計画の部分修正・再監査は最大1回です。検証器側の異議のみなら Planner が回答します。同一証拠の再審議でモデル障害が起きた場合、保存済みの初回計画と中断理由を提示します。Pre-Mortem は件数任意で、提示した検証先は実在が必要です。負例の検査別一覧は判断材料です。

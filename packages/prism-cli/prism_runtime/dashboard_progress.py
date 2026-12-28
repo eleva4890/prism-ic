@@ -363,6 +363,15 @@ def _blocked_reasons(raw):
     return blocked or None
 
 
+def _review_status(raw):
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    result = {key: _text(raw, key, 32, 'pending') for key in (
+        'mechanical', 'independent', 'oracle', 'recommendation', 'reconsideration', 'hg1')}
+    return {**result, **{key: number(raw.get(key, 0))
+                         for key in ('resolved', 'unresolved', 'disappeared', 'interrupted')}}
+
+
 def _pre_hg1_summary(raw):
     if not isinstance(raw, dict):
         return None
@@ -373,6 +382,7 @@ def _pre_hg1_summary(raw):
         'interview_skipped': raw.get('interview_skipped') is True,
         'interview_scored_by': _text(raw, 'interview_scored_by', 80),
         'feasibility_verdict': _text(raw, 'feasibility_verdict', 32, 'PENDING'),
+        **({'review_status': _review_status(raw['review_status'])} if 'review_status' in raw else {}),
         'ralplan_status': _text(raw, 'ralplan_status', 32, 'PENDING'),
         'ralplan_iteration': number(raw.get('ralplan_iteration', 0)),
         'ralplan_max_iterations': number(raw.get('ralplan_max_iterations', 5)),

@@ -10,7 +10,7 @@ from threading import Thread, Timer
 import tkinter as tk
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from probe import HOME, LIMIT, ORIGIN, RP, TIMEOUT, Stopped
+from probe import HOME, LIMIT, REVIEW_LIMIT, ORIGIN, RP, TIMEOUT, Stopped
 from fido2.client import ClientError, DefaultClientDataCollector
 from fido2.client.windows import WEBAUTHN_API_VERSION, WindowsClient
 from fido2.webauthn import PublicKeyCredentialCreationOptions, PublicKeyCredentialRequestOptions
@@ -43,8 +43,9 @@ ERRORS = {
 
 
 def receive(proc, step):
-    raw = proc.stdout.readline(LIMIT + 1)
-    if not raw or len(raw) > LIMIT or not raw.endswith(b'\n'):
+    limit = REVIEW_LIMIT if step == 'confirm' else LIMIT
+    raw = proc.stdout.readline(limit + 1)
+    if not raw or len(raw) > limit or not raw.endswith(b'\n'):
         raise Stopped('bridge')
     message = json.loads(raw)
     if message.get('step') == 'stopped' and message.get('reason') in ERRORS:

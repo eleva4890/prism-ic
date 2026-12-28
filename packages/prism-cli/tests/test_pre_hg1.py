@@ -384,6 +384,7 @@ def _init_chip_repo(root: Path, *, headroom_uv: int = 62000, area_analog: int = 
     )
 
     git_env = {
+        'GIT_AUTHOR_DATE': '2000-01-01T00:00:00Z', 'GIT_COMMITTER_DATE': '2000-01-01T00:00:00Z',
         'PATH': '/usr/local/bin:/usr/bin:/bin',
         'GIT_AUTHOR_NAME': 'PRISM Test',
         'GIT_AUTHOR_EMAIL': '359151946+eleva4890@users.noreply.github.com',
@@ -540,12 +541,13 @@ def _build_ralplan_from_evidence(intent: dict, ev_pass: dict, *, promoted_guard_
     }
 
     return {
-        'schema': 'prism.ralplan/v1',
+        'schema': 'prism.ralplan/v2', 'commit_sha': ev_pass['commit_sha'],
+        'selected_iteration': 1, 'reconsideration': 'not_needed', 'oracle_audit_requested': False,
         'project': intent['project'],
         'epoch': intent['epoch'],
         'intent_sha256': digest(intent),
         'max_iterations': 5,
-        'status': 'CONSENSUS_APPROVED',
+        'status': 'REVIEW_COMPLETE',
         'iterations': [
             {
                 'iteration': 1,
@@ -554,6 +556,7 @@ def _build_ralplan_from_evidence(intent: dict, ev_pass: dict, *, promoted_guard_
                 'feasibility_evidence': ev_pass['feasibility_evidence'],
                 'walking_skeleton_evidence': ev_pass['walking_skeleton_evidence'],
                 'challenger_review': {
+                    'requires_repo_edit': False,
                     'model': 'google-ai-ultra/gemini-4-carbon:high',
                     'snapshot_sha256': snap,
                     'verdict': 'PASS',
@@ -562,6 +565,7 @@ def _build_ralplan_from_evidence(intent: dict, ev_pass: dict, *, promoted_guard_
                     'concerns': [],
                 },
                 'critic_review': {
+                    'requires_repo_edit': False,
                     'model': 'openai-codex/gpt-6.3-astra:high',
                     'snapshot_sha256': snap,
                     'verdict': 'APPROVE',
@@ -582,6 +586,29 @@ def _build_ralplan_from_evidence(intent: dict, ev_pass: dict, *, promoted_guard_
 
 
 class PreHg1Tests(unittest.TestCase):
+    def test_evidence_previews_external_intent_without_changing_mechanical_status(self) -> None:
+        with TemporaryDirectory() as tmp:
+            chip, path, output = (Path(tmp) / name for name in ('chip', 'intent.json', 'report.json'))
+            _init_chip_repo(chip)
+            baseline = run_ralplan_evidence_pass(chip)
+            self.assertNotIn('spec_coverage', baseline)
+            intent = _sample_intent()
+            intent['specifications'][0]['parameter'] = 'Unconnected measurement'
+            path.write_text(json.dumps(intent))
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc = main(['ralplan-evidence', '--root', str(chip), '--intent', str(path), '--output', str(output), '--json'])
+            report = json.loads(buf.getvalue())
+            self.assertEqual((rc, report['status']), (0, 'EVIDENCE_READY'))
+            self.assertEqual(report['blocked_reasons'], baseline['blocked_reasons'])
+            preview = report['spec_coverage']
+            self.assertEqual(preview, json.loads(output.read_bytes())['spec_coverage'])
+            self.assertEqual(preview['intent_sha256'], digest(intent))
+            self.assertIn('SPEC-01', preview['unbound_hard_spec_ids'])
+            self.assertLess(preview['bound_hard_specs'], preview['hard_specs'])
+            self.assertFalse(report['can_promote'])
+
+
     def test_kickoff_evaluation_mock_responses_satisfy_real_critic_schema(self) -> None:
         from collections import Counter
 
@@ -613,7 +640,8 @@ class PreHg1Tests(unittest.TestCase):
             rp = _build_ralplan_from_evidence(intent, ev)
             rp['iterations'][0]['critic_review'] = response
             gate = evaluate_pre_hg1_gate(intent_spec=intent, ralplan=rp, plan=plan, expected_snapshot_sha256=ev['snapshot_sha256'])
-            self.assertEqual(gate['freeze_allowed'], case['expected'] not in ('HOLD', 'P0'), key)
+            self.assertTrue(gate['freeze_allowed'], key)
+            self.assertEqual(bool(gate['review_dissent']), mock['verdict'] == 'REJECT', key)
 
     def test_diff_full_file_is_external_and_not_a_permission(self):
         with TemporaryDirectory() as tmp:
@@ -694,8 +722,6 @@ class PreHg1Tests(unittest.TestCase):
             intent = _sample_intent()
             rp = _build_ralplan_from_evidence(intent, ev_pass)
             rp['status'] = 'ESCALATED_INFEASIBLE'
-            rp['iterations'][0]['challenger_review']['verdict'] = 'SKIPPED_INFEASIBLE'
-            rp['iterations'][0]['critic_review']['verdict'] = 'SKIPPED_INFEASIBLE'
             graph = compile_hg1_evidence_graph(intent_spec=intent, ralplan=rp)
             view = project_view(graph, 'hg1_pdr')
             self.assertEqual(view['overall_status'], 'EXPLORATION_BLOCKED')
@@ -727,11 +753,16 @@ class PreHg1Tests(unittest.TestCase):
                 'issue_id': 'P0-1', 'disposition': 'resolved', 'evidence_ref': 'planner_blueprint.pre_mortem.1.mitigation_ref',
                 'reason': 'The current plan binds DUT identity to the measured netlist.',
             }]
+            rp['planner_responses'] = [dict(issue_id='critic:1:P0-1', response='revised',
+                                            explanation='Bind the DUT', evidence_ref='planner_blueprint.pre_mortem')]
             rp['iterations'] = [iter1, iter2]
+            rp.update(selected_iteration=2, reconsideration='completed')
 
             # Check Iteration-1-only state is blocked
             rp_iter1_only = copy.deepcopy(rp)
+            rp_iter1_only.pop('planner_responses')
             rp_iter1_only['iterations'] = [iter1]
+            rp_iter1_only.update(selected_iteration=1, reconsideration='not_run')
             rp_iter1_only['status'] = 'ITERATING'
             blocked_bundle = compile_hg1_pdr_bundle(root=chip, intent_spec=intent, ralplan=rp_iter1_only)
             self.assertFalse(blocked_bundle['ssot']['freeze_allowed'])
@@ -890,7 +921,7 @@ class PreHg1Tests(unittest.TestCase):
             rp_path.write_text(json.dumps(record))
             empty = {'promoted_assertions': [], 'proven_infeasibilities': []}
             for source, expected in [(None, 'PND-MACRO-SOURCE'), ({}, 'PND-MACRO-SOURCE'),
-                                     (guards, 'PND-MACRO-CRITIC'), (empty, 'PND-MACRO-EPOCH')]:
+                                     (guards, 'PND-MACRO-EPOCH'), (empty, 'PND-MACRO-EPOCH')]:
                 argv = ['ralplan-check', '--root', str(chip), '--intent', str(intent_path), '--ralplan', str(rp_path), '--json']
                 if source is not None:
                     guards_path.write_text(json.dumps(source))
@@ -955,7 +986,7 @@ class PreHg1Tests(unittest.TestCase):
             'pre_hg1_summary': {
                 'interview_clarity_pct': 94,
                 'feasibility_verdict': 'FEASIBLE',
-                'ralplan_status': 'CONSENSUS_APPROVED',
+                'ralplan_status': 'REVIEW_COMPLETE',
                 'ralplan_iteration': 2,
                 'ralplan_max_iterations': 5,
                 'skeleton_status': 'PASS',
@@ -1221,7 +1252,7 @@ class PreHg1Tests(unittest.TestCase):
             ws = ev['walking_skeleton_evidence']
             self.assertEqual(ws['unimplemented_works'], ['W_analog', 'W_digital'])
             self.assertIn('missing GDS', ws['unimplemented_work_details']['W_analog'])
-            self.assertFalse(ws['l1_controls_passed'])
+            self.assertNotIn('l1_controls_passed', ws)
 
             # T-09: without L1 controls, HG1_REVIEW.md explicitly discloses L1 negative control is unconfigured
             intent = _sample_intent()
@@ -1279,7 +1310,7 @@ class PreHg1Tests(unittest.TestCase):
             iter1['challenger_review']['work_convergence_ok'] = False
             iter1['challenger_review']['concerns'] = ['Tighten ss corner check']
             iter1['critic_review'] = {
-                'model': 'skipped/challenger-revise',
+                'requires_repo_edit': False, 'model': 'skipped/challenger-revise',
                 'snapshot_sha256': ev['snapshot_sha256'],
                 'verdict': 'SKIPPED_CHALLENGER_REVISE',
                 'p0_loopholes': [],
@@ -1290,17 +1321,9 @@ class PreHg1Tests(unittest.TestCase):
             iter2 = copy.deepcopy(rp['iterations'][0])
             iter2['iteration'] = 2
             rp['iterations'] = [iter1, iter2]
-            rp['min_reserve_permille'] = ev['min_reserve_permille']
-
-            gate = evaluate_pre_hg1_gate(
-                intent_spec=intent,
-                ralplan=rp,
-                plan=json.loads((chip / 'governance/plan.json').read_text(encoding='utf-8')),
-                models=json.loads((chip / 'prism.json').read_text(encoding='utf-8'))['models'],
-                expected_snapshot_sha256=ev['snapshot_sha256'],
-            )
-            self.assertTrue(gate['freeze_allowed'])
-            self.assertEqual(gate['ralplan']['iterations_run'], 2)
+            rp.update(selected_iteration=2, reconsideration='completed')
+            with self.assertRaisesRegex(ValueError, 'invalid critic verdict'):
+                evaluate_pre_hg1_gate(intent_spec=intent, ralplan=rp)
 
     def test_ux1_oracle_stderr_preserves_traceback_tail(self):
         from prism_runtime.oracle_runner import _exec_oracle
@@ -1492,20 +1515,21 @@ class PreHg1Tests(unittest.TestCase):
                 # Tampering with ralplan status -> rejected fail-closed!
                 bad_rp = root / 'bad_ralplan.json'
                 bad_rp.write_text(json.dumps({**rp, 'status': 'ITERATING'}), encoding='utf-8')
-                with self.assertRaisesRegex(ValueError, 'CONSENSUS_APPROVED'):
+                with self.assertRaisesRegex(ValueError, 'REVIEW_COMPLETE'):
                     confirmation._v1_subject(
                         owner, chip, root / 'eng', 'a' * 40, 'b' * 40, l1_path,
                         ralplan_path=bad_rp, hg1_manifest_path=hm_path, intent_path=iv_path,
                     )
 
-                # Tampering with hg1_manifest commit_sha -> rejected fail-closed!
-                bad_hm = root / 'bad_manifest.json'
-                bad_hm.write_text(json.dumps({**bundle['manifest'], 'commit_sha': '0' * 40}), encoding='utf-8')
-                with self.assertRaisesRegex(ValueError, 'hg1_manifest'):
-                    confirmation._v1_subject(
-                        owner, chip, root / 'eng', 'a' * 40, 'b' * 40, l1_path,
-                        ralplan_path=rp_path, hg1_manifest_path=bad_hm, intent_path=iv_path,
-                    )
+                # Signing must re-derive both the target and the complete dissent list.
+                for key in ('commit_sha', 'review_dissent_sha256'):
+                    bad_hm = root / 'bad_manifest.json'
+                    bad_hm.write_text(json.dumps({**bundle['manifest'], key: '0' * 40}), encoding='utf-8')
+                    with self.assertRaisesRegex(ValueError, 'hg1_manifest'):
+                        confirmation._v1_subject(
+                            owner, chip, root / 'eng', 'a' * 40, 'b' * 40, l1_path,
+                            ralplan_path=rp_path, hg1_manifest_path=bad_hm, intent_path=iv_path,
+                        )
 
     def test_h09_h10_phy004_phy005_phy006_subscription_placeholder_dimensions_ambiguity_and_head_sha(self):
         from prism_core.pre_hg1 import check_planning_essentials

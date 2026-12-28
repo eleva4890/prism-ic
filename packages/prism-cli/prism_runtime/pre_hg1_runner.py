@@ -31,7 +31,8 @@ from prism_core.dag import compile_dag
 from prism_core.graph_compiler import compile_execution_graph
 from prism_core.plan import PLAN_PATH
 from prism_core.plan_lint import lint_unreferenced_numeric_prose
-from prism_core.pre_hg1 import resolve_reserve_policy, validate_feasibility_study
+from prism_core.review_facts import negative_coverage
+from prism_core.pre_hg1 import evaluate_spec_coverage, resolve_reserve_policy, validate_feasibility_study, validate_intent_spec
 from prism_core.work_contract import validate_oracle_path
 
 from .documents import parse_dag, parse_json, parse_quantities
@@ -560,11 +561,14 @@ def run_ralplan_evidence_pass(
     output_path: Path | None = None,
     progress_out: Path | None = None,
     check_mode: str = 'full',
+    intent_spec: dict[str, Any] | None = None,
     cache_dir: Path | None = None,
     use_cache: bool = False,
     pre_hg1_budget_ledger: Path | None = None,
 ) -> dict[str, Any]:
     """Count unsuccessful probes as well as successful evidence passes."""
+    if intent_spec is not None:
+        validate_intent_spec(intent_spec)
     if pre_hg1_budget_ledger is not None:
         require_external(Path(root), pre_hg1_budget_ledger)
     with exclusive_cpu_ledger(pre_hg1_budget_ledger):
@@ -573,6 +577,7 @@ def run_ralplan_evidence_pass(
             return _run_evidence(
                 root, revision, feasibility_cmd=feasibility_cmd, l1_cmd=l1_cmd, min_reserve_permille=min_reserve_permille,
                 max_workers=max_workers, timeout=timeout, output_path=output_path, progress_out=progress_out,
+                intent_spec=intent_spec,
                 check_mode=check_mode, cache_dir=cache_dir, use_cache=use_cache, meter=meter,
             )
         finally:
@@ -591,6 +596,7 @@ def _run_evidence(
     output_path: Path | None = None,
     progress_out: Path | None = None,
     check_mode: str = 'full',
+    intent_spec: dict[str, Any] | None = None,
     cache_dir: Path | None = None,
     use_cache: bool = False,
     meter: _PassMeter,
@@ -801,7 +807,9 @@ def _run_evidence(
     skel_ev: dict[str, Any] = {
         'snapshot_sha256': snap_sha,
         'l1_passed': l1_ok,
-        'l1_controls_passed': bool(l1_ctrl['present'] and l1_ctrl['passed']),
+        # Explicit False means a failed control and is always a hard blocker.
+        # An absent optional fixture has no measurement to report.
+        **({'l1_controls_passed': bool(l1_ctrl['passed'])} if l1_ctrl['present'] else {}),
         'l1_measurement_sha256': l1_res['measurement_sha256'],
         'l1_blockers': l1_blockers,
         'dag_dry_run_passed': dag_ok,
@@ -887,6 +895,7 @@ def _run_evidence(
         'snapshot_capacity': cap,
         'plan_lint': plan_lint,
         **({'pre_hg1_budget': pre_hg1_budget} if pre_hg1_budget is not None else {}),
+        'negative_coverage': negative_coverage(plan, controls),
         **({'oracle_controls': controls} if controls['present'] else {}),
         **({'integration_controls': integ_ctrl} if integ_ctrl['configured'] else {}),
         **({'connectivity_report': connectivity_report} if connectivity_report is not None else {}),
@@ -894,6 +903,14 @@ def _run_evidence(
         **({'l1_controls': l1_ctrl} if l1_ctrl['present'] else {}),
         **({'toolchain_provenance': toolchain_provenance} if toolchain_provenance is not None else {}),
     }
+    if intent_spec is not None:
+        # Preview only. Formal HG1 still evaluates coverage against the final iteration.
+        coverage = evaluate_spec_coverage(
+            intent_spec, contract=contract_doc, plan=plan, feasibility_report=feas['report'],
+        )
+        payload['spec_coverage'] = {key: coverage[key] for key in (
+            'intent_sha256', 'hard_specs', 'bound_hard_specs', 'unbound_hard_spec_ids', 'target_specs', 'bound_target_specs',
+        )}
     canonical(payload)
     ctx.emit(
         stage_action='Ralplan Evidence Complete',

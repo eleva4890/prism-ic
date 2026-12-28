@@ -331,6 +331,7 @@
     ["_StoreAction", null, null, null, "freeze_attestation_out", null, null, ["--freeze-attestation-out"], false, "Path"],
     ["_StoreTrueAction", null, true, false, "confirm_register", null, 0, ["--confirm-register"], false, null],
     ["_StoreAction", null, null, null, "confirm_subject", null, null, ["--confirm-subject"], false, null],
+    ["_StoreAction", null, null, null, "accept_review_dissent", null, null, ["--accept-review-dissent"], false, null],
     ["_StoreAction", null, null, null, "confirm_repo_id", null, null, ["--confirm-repo-id"], false, "int"],
     ["_StoreAction", null, null, null, "reason", null, null, ["--reason"], false, null],
     ["_StoreAction", null, null, null, "constraints", null, null, ["--constraints"], false, null],
@@ -696,6 +697,7 @@
    "options": [
     ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
     ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "intent", null, null, ["--intent"], false, "Path"],
     ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
     ["_StoreAction", null, null, "verify/run_feasibility.py", "feasibility_cmd", null, null, ["--feasibility-cmd"], false, null],
     ["_StoreAction", null, null, "verify/run_l1.py", "l1_cmd", null, null, ["--l1-cmd"], false, null],
