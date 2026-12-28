@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import sys
 from prism_runtime.oracle_sandbox import BudgetAccountant
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -114,7 +115,7 @@ class PreHg1CpuTests(unittest.TestCase):
             elif partial:
                 ev['walking_skeleton_evidence']['executed_works'].pop()
             rp = _build_ralplan_from_evidence(intent, ev)
-            proc = subprocess.run([os.environ['PRISM_CLI'], 'ralplan-check', '--root', str(self.root),
+            proc = subprocess.run([sys.executable, '-m', 'prism_runtime', 'ralplan-check', '--root', str(self.root),
                 '--intent', str(ip), '--ralplan', '-', '--json'], input=json.dumps(rp), text=True, capture_output=True)
             self.assertTrue(proc.stdout, proc.stderr)
             self.assertEqual(json.loads(proc.stdout)['freeze_allowed'], not partial)
@@ -142,7 +143,7 @@ class PreHg1CpuTests(unittest.TestCase):
             else:
                 del ws['budget_check_verdict']
             rp = _build_ralplan_from_evidence(intent, ev)
-            proc = subprocess.run([os.environ['PRISM_CLI'], 'ralplan-check', '--root', str(self.root),
+            proc = subprocess.run([sys.executable, '-m', 'prism_runtime', 'ralplan-check', '--root', str(self.root),
                 '--intent', str(ip), '--ralplan', '-', '--json'], input=json.dumps(rp), text=True, capture_output=True)
             self.assertFalse(json.loads(proc.stdout)['freeze_allowed'])
 
@@ -345,7 +346,7 @@ class PreHg1CpuTests(unittest.TestCase):
         data = {'full/dag': {'dag_work:W_digital': 187 * 60000, 'other': 0}}
         write_pre_hg1_cpu_ledger(self.ledger, 689 * 60000, timings=data)
         output = self.ledger.parent / 'result.json'
-        proc = subprocess.run([os.environ['PRISM_CLI'], 'ralplan-evidence', '--root', str(self.root),
+        proc = subprocess.run([sys.executable, '-m', 'prism_runtime', 'ralplan-evidence', '--root', str(self.root),
             '--pre-hg1-budget-ledger', str(self.ledger), '--output', str(output), '--json'], text=True, capture_output=True)
         self.assertEqual(proc.returncode, 1, proc.stderr)
         report = json.loads(proc.stdout)
