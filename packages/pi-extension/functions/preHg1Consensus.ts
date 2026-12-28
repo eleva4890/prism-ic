@@ -10,7 +10,7 @@ import { type StepOutcome, loadRepairSchema, recheckBeforeConsensus, runRepairSt
 import { PLANNER_SECTIONS, buildSectionSchema, mergePartialBlueprint } from './preHg1Resume.ts';
 import type { Fields, PreHg1Run, WorkflowResult } from './prismPreHg1.ts';
 import { DecisionChanged, modelInterruption, runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
-import { TotalTimeExceeded, ensureTime, remainingTime, reviewContext, recordReview, priorReview, openP0Ids, oracleAuditKey } from './preHg1Review.ts';
+import { TotalTimeExceeded, ensureTime, remainingTime, bindingGuidance, reviewContext, recordReview, priorReview, openP0Ids, oracleAuditKey } from './preHg1Review.ts';
 
 type RoleId = 'planner' | 'challenger' | 'critic';
 
@@ -242,6 +242,7 @@ async function runChallenger(run: PreHg1Run, round: Round, blueprint: Fields): P
     task:
       'Challenge the planner_blueprint against the deterministic Feasibility Study, Walking Skeleton evidence, and governance files. ' +
       'HG1 is kickoff authorization (4 questions: unambiguous spec, oracle discriminates good/bad, realistic budget, bounded loss). ' +
+      bindingGuidance +
       'PASS recommends kickoff. REVISE states substantive objections in kickoff_blockers. Both go to Critic and human review. ' +
       'Suggest nonblocking blueprint_revisions. Use hg2_closure_items only for required checks. Other proposals go in unconfirmed_items. ' +
       (round.issues?.some(i => i.role === 'challenger') ? 'Reassess your earlier objections by issue_id in prior_issue_reviews using current evidence. ' : '') +
@@ -313,6 +314,8 @@ async function runCritic(
     wrapUpMs: run.stepWrapUpMs,
     task:
       'Independently audit the blueprint against current measurements and challenger claims. Empty findings are valid. ' +
+      bindingGuidance +
+      'Aim for 600 characters in rationale and 480 per P0 summary. Preserve the evidence within the schema limits. ' +
       'Every P0 needs a stable ID, scope and checkable evidence in summary. Explain promotions and new P0s by changes or prior oversight. ' +
       (openP0Ids(run).length ? 'Answer each open_p0_id once in prior_issue_reviews. Resolve only with a current evidence_ref, otherwise use unresolved or needs_human and REJECT. ' : '') +
       'Give evidence_ref for new findings where possible. JSON Pointer supports dotted keys. ' +

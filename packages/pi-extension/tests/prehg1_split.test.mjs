@@ -175,7 +175,7 @@ function host({ replies = {}, evidence = [{}], diff = {}, schemas = SCHEMAS, mod
 const samples = JSON.parse(readFileSync(new URL('./kickoff-cases.json', import.meta.url), 'utf8'));
 test('ten synthetic kickoff cases traverse role, guard, task, evidence and mock response', async () => {
   const { prismGuardHooks } = await import('../hooks/prismGuardHooks.ts');
-  for (const { id, evidence, anchor, graph, expected, rationale, mock } of samples) {
+  for (const { id, evidence, anchor, expected, rationale, mock } of samples) {
     forgetBaseline();
     const blocked = ['P0', 'HOLD'].includes(expected);
     const item = { id, scope: 'W_a', summary: rationale };
@@ -183,10 +183,6 @@ test('ten synthetic kickoff cases traverse role, guard, task, evidence and mock 
       p0_loopholes: mock.verdict === 'REJECT' ? [item] : [], hg2_closure_items: mock.hg2
         ? [{ id, node: 'W_a', check: id, summary: rationale, rationale }] : [] };
     const h = host({ evidence: [evidence], replies: { pre_hg1_critic: [response] } });
-    const shell = h.ctx.shell;
-    h.ctx.shell = async (cmd, opts) => cmd.includes('compile-graph') && graph
-      ? { exitCode: 0, stdout: JSON.stringify({ ...JSON.parse((await shell(cmd, opts)).stdout), ...graph }), stderr: '' }
-      : shell(cmd, opts);
     const { report } = await h.run({ max_iterations: 1 });
     for (const { mode, role, prompt } of h.log.agent) {
       const md = readFileSync(new URL('../roles/' + role + '.md', import.meta.url), 'utf8');
@@ -208,7 +204,7 @@ test('ten synthetic kickoff cases traverse role, guard, task, evidence and mock 
     if (process.env.PRISM_SYNTHETIC_KICKOFF_SNAPSHOT) {
       const call = h.log.shell.find(x => x.cmd.includes('schema --validate') && x.env.PRISM_SCHEMA_NAME === 'critic_review');
       const data = h.log.agent.find(x => x.mode === 'pre_hg1_critic').data;
-      const record = { id, measured: data.measured, answer: JSON.parse(call.payloadText) };
+      const record = { id, kickoff_comparison: data.kickoff_comparison, measured: data.measured, answer: JSON.parse(call.payloadText) };
       console.log('PRISM-SYNTHETIC', Buffer.from(JSON.stringify(record)).toString('base64'));
     }
     assert.equal(report.critic_verdict, blocked ? 'REJECT' : 'APPROVE', id);
@@ -267,8 +263,8 @@ test('86 full permissions bind long values, including the last item. Missing rec
 });
 
 test('same issue has one reconsideration, survives explicit handoff, and never grants approval', async () => {
-  const reject = { ...APPROVE, verdict: 'REJECT', rationale: 'required negative missing at W_a',
-    p0_loopholes: [{ id: 'C7', scope: 'W_a', summary: 'oracle_controls.results.W_a lacks a negative check' }] };
+  const reject = { ...APPROVE, verdict: 'REJECT', rationale: 'required negative missing at W_a'.padEnd(1024, '長'),
+    p0_loopholes: [{ id: 'C7', scope: 'W_a', summary: 'oracle_controls.results.W_a lacks a negative check'.padEnd(1024, '長') }] };
   const plan = { options: [], pre_mortem: [], adr: { decision: 'A', why_chosen: 'C7 rebuttal: inspect bad_failed_checks' } };
   const first = host({ replies: { pre_hg1_critic: [reject], pre_hg1_plan: [plan] } });
   const held = await first.run({ max_iterations: 5 });
@@ -277,6 +273,8 @@ test('same issue has one reconsideration, survives explicit handoff, and never g
   assert.equal(held.report.review_handoff.issues[0].state, 'human_decision');
   assert.equal(held.report.review_handoff.issues[0].rebuttal.explanation, 'Response 0');
   const saved = JSON.parse(readFileSync(join(root, 'cache', 'review_handoff.json'), 'utf8'));
+  assert.equal(saved.issues[0].summary, reject.p0_loopholes[0].summary);
+  assert.equal(saved.reason, reject.rationale);
   const path = join(root, 'prior.json');
   writeFileSync(path, JSON.stringify({ ...saved, snapshot_sha256: 'a'.repeat(64) }));
   const controls = { checks: { 'drc.width': { bad: 'Fail' } } };
@@ -286,6 +284,7 @@ test('same issue has one reconsideration, survives explicit handoff, and never g
   assert.equal(second.log.agent[0].data.prior_objections.stale, true);
   assert.deepEqual(second.modes(), ['pre_hg1_plan', 'pre_hg1_challenge', 'pre_hg1_critic']);
   const sent = JSON.parse(second.log.shell.find(c => c.cmd.includes('ralplan-check')).payloadText);
+  assert.equal(sent.prior_issues[0].summary, reject.p0_loopholes[0].summary);
   assert.deepEqual(sent.iterations[0].measured.oracle_controls, controls);
   assert.equal(resumed.report.freeze_allowed, true);
   assert.ok(second.log.shell.some(c => c.cmd.includes('--review-context') && c.env.PRISM_SCHEMA_NAME === 'critic_review'));
@@ -319,14 +318,15 @@ test('BLE-sized evidence retains controls and distinguishes measured and declare
     'governance/plan.json': { subagent_tasks: { W_a: { write_scope: ['text.v'] } }, atomic_gates: { W_a: { required_checks: ['DRC', 'PEX'] } } },
     'governance/contract.json': { epoch: 1 } } },
     compiledGraph: { works: { W_a: { bind_upstream_works: ['W_b'] } } },
-    evidence: { walking_skeleton_evidence: { write_scope_tamper_rejected: true }, oracle_controls: { results: { W_a: work } } },
+    evidence: { kickoff_comparison: { upstream: [{ work: 'W_a', declared_dependencies: ['W_b'], receipt_inputs: ['W_b.@design'] }] },
+      walking_skeleton_evidence: { write_scope_tamper_rejected: true }, oracle_controls: { results: { W_a: work } } },
     lastConditionDiff: { relaxation_count: 86, relaxations: Array.from({ length: 86 }, (_, id) => ({ ...RELAXED, id, detail: 'Limit change ' + id })) },
     opts: { approvedRelaxations: [] } };
   const data = reviewContext(run, 'critic');
   assert.equal(data['01_negative_controls'][1].failed_checks[0], 'PEX-C1');
   assert.equal(data['01_negative_controls'][0].bad_failed_checks[0], 'DRC');
   assert.equal(data['00_kickoff'].observed.write_scope_tamper_rejected, true);
-  assert.deepEqual(data.upstream[0].declared_dependencies, ['W_b']);
+  assert.deepEqual(data.kickoff_comparison.upstream[0].declared_dependencies, ['W_b']);
   assert.deepEqual(data.checks.atomic_gates.W_a.required_checks, ['DRC', 'PEX']);
   assert.equal(data.condition_diff.relaxation_count, 86);
   assert.equal(data.condition_diff.examples.length, 8);
@@ -1241,4 +1241,30 @@ test('an expired repair is never applied to the working tree', async () => {
     assert.equal(h.log.commits, 0);
     assert.equal(readFileSync('verify/run_work.py', 'utf8'), 'LIMIT_MIN = 10\n');
   } finally { Date.now = now; }
+});
+
+test('both reviewers see the same kickoff obligations and empty dependencies before the blueprint', async () => {
+  const kickoff_comparison = { contract: { kickoff_requirement: 'W_a consumes W_b before kickoff' },
+    hard_specs: [{ id: 'H1' }], non_negotiable: ['H1'], upstream: [
+      { work: 'W_a', state: 'none', declared_dependencies: [], receipt_inputs: [] },
+      { work: 'W_b', state: 'unavailable', declared_dependencies: null, receipt_inputs: null }] };
+  const h = host({ evidence: [{ kickoff_comparison }] });
+  const { report } = await h.run({ max_iterations: 1 });
+  assert.equal(report.freeze_allowed, true);
+  for (const mode of ['pre_hg1_challenge', 'pre_hg1_critic']) {
+    const { data, prompt } = h.log.agent.find(x => x.mode === mode);
+    assert.deepEqual(data.kickoff_comparison, kickoff_comparison);
+    assert.ok(Object.keys(data).indexOf('kickoff_comparison') < Object.keys(data).indexOf('blueprint'));
+    assert.match(prompt, /A future HG2 check cannot satisfy it/);
+    assert.match(prompt, /An empty list is normal without an upstream requirement/);
+    if (mode === 'pre_hg1_critic') assert.match(prompt, /Aim for 600 characters in rationale and 480 per P0 summary/);
+  }
+});
+
+test('Pi and Core count characters in the Critic text limits', async () => {
+  const { validateJsonSchemaSubset } = await import('../functions/structuredSubagent.ts');
+  const text = '𠮷'.repeat(1024);
+  const schema = { type: 'string', maxLength: 1024 };
+  assert.deepEqual(validateJsonSchemaSubset(schema, text), []);
+  assert.ok(validateJsonSchemaSubset(schema, text + '字').length);
 });

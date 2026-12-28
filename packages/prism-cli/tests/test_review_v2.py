@@ -150,8 +150,8 @@ class ReviewTests(unittest.TestCase):
 
     def test_owner_acceptance_and_text_bounds(self):
         from prism_runtime.confirmation import _review_answer
-        self.cr.update(verdict='REJECT', rationale='長' * 600, p0_loopholes=[
-            dict(id='X', scope='review', summary='長' * 480)])
+        self.cr.update(verdict='REJECT', rationale='長' * 1024, p0_loopholes=[
+            dict(id='X', scope='review', summary='長' * 1024)])
         gate = self.evaluate()
         from prism_core.review_facts import manifest_review
         card = dict(action='Approve', **manifest_review(gate))
@@ -185,3 +185,59 @@ class ReviewTests(unittest.TestCase):
         self.rp['iterations'][1]['walking_skeleton_evidence']['l1_passed'] = False
         with self.assertRaisesRegex(ValueError, 'measurements changed'):
             self.evaluate()
+
+    def test_critic_limits_preserve_ballots_and_handoff(self):
+        from prism_core.schemas import validate_structured_output
+        long_text = '長' * 1023 + '尾'
+        issue = dict(id='C', scope='W', summary=long_text)
+        self.cr.update(verdict='REJECT', rationale=long_text, p0_loopholes=[issue],
+                       p1_findings=[dict(id='P1', scope='W', summary='軽' * 480)])
+        self.assertTrue(validate_structured_output('critic_review', self.cr)['valid'])
+        self.rp.update(prior_issue_ids=['prior'], prior_issues=[dict(issue, id='prior')])
+        self.cr['prior_issue_reviews'] = [dict(issue_id='prior', disposition='unresolved',
+                                               evidence_ref='walking_skeleton_evidence.l1_passed', reason='review')]
+        before = compile_hg1_pdr_bundle(root=self.chip, intent_spec=self.intent, ralplan=self.rp)
+        self.assertEqual([d['summary'] for d in before['ssot']['review_dissent']], [long_text] * 2)
+        self.assertIn(long_text, before['review_md'])
+        issue['summary'] = long_text[:-1] + '終'
+        after = compile_hg1_pdr_bundle(root=self.chip, intent_spec=self.intent, ralplan=self.rp)
+        self.assertNotEqual(before['manifest']['review_dissent_sha256'], after['manifest']['review_dissent_sha256'])
+        for row, field in [(issue, 'summary'), (self.cr, 'rationale'), (self.cr['p1_findings'][0], 'summary')]:
+            row[field] += '超'
+            self.assertFalse(validate_structured_output('critic_review', self.cr)['valid'])
+            with self.assertRaises(ValueError):
+                self.evaluate()
+            row[field] = row[field][:-1]
+
+    def test_kickoff_comparison_preserves_absence_and_binding_scope(self):
+        from prism_core.review_facts import kickoff_comparison
+        graph = {'works': {'W_a': {'bind_upstream_works': []},
+                           'W_b': {'upstream_works': ['W_a'], 'bind_upstream_works': []},
+                           'W_c': {'bind_upstream_works': ['W_a', 'W_b']}, 'W_d': {}}}
+        contract = {'kickoff_requirement': 'W_b consumes W_a at kickoff', 'must': {'limit': 10},
+                    'interfaces': ['W_a to W_b'], 'ports': {'W_a': ['out']}}
+        plan = {'atomic_gates': {w: {} for w in ('W_a', 'W_b', 'W_c', 'W_d', 'W_e')}}
+        info = kickoff_comparison(plan, graph, contract, self.intent)
+        self.assertEqual(info['contract'], contract)
+        self.assertEqual(info['non_negotiable'], self.intent['tradeoff_hierarchy']['non_negotiable'])
+        self.assertEqual(info['hard_specs'], [s for s in self.intent['specifications'] if s['tier'] == 'hard'])
+        a, b, c, d, e = info['upstream']
+        self.assertEqual([r['receipt_inputs'] for r in (a, b, c, d, e)],
+                         [[], [], ['W_a.@design', 'W_b.@design'], None, None])
+        self.assertEqual([r['state'] for r in (a, b, c, d, e)],
+                         ['none', 'none', 'declared', 'unavailable', 'unavailable'])
+        self.assertIsNone(kickoff_comparison(plan, None, None, None)['hard_specs'])
+
+    def test_approved_review_still_shows_owner_comparison(self):
+        self.assertEqual(self.cr['verdict'], 'APPROVE')
+        ev = run_ralplan_evidence_pass(self.chip, intent_spec=self.intent)
+        bundle = compile_hg1_pdr_bundle(root=self.chip, intent_spec=self.intent, ralplan=self.rp)
+        self.assertTrue(bundle['ssot']['freeze_allowed'])
+        self.assertEqual(bundle['manifest']['review_dissent_count'], 0)
+        for output in (bundle['review_html'], bundle['review_md']):
+            self.assertIn('上流設計ハッシュ', output)
+            self.assertIn('Worst-Corner Headroom', output)
+            for row in ev['kickoff_comparison']['upstream']:
+                self.assertIn(row['work'], output)
+                for key in row['receipt_inputs']:
+                    self.assertIn(key, output)

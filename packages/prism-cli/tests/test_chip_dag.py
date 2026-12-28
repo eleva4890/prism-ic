@@ -605,6 +605,23 @@ class GenericChipDagAndMesoTests(unittest.TestCase):
             bundle_a = json.loads(rec_file.read_text(encoding='utf-8'))
             bundle_b = json.loads((base / 'receipts_b.json').read_text(encoding='utf-8'))
             design_b = {w: bundle_b['receipts'][w]['receipt']['design_sha256'] for w in bundle_b['receipts']}
+            # A declared bind must still be enforced on actual Work receipts, independently of AI advice.
+            work = 'W_top_analog'
+            rec = bundle_b['receipts'][work]['receipt']
+            inputs = dict(rec['recorded_inputs'])
+            self.assertEqual(inputs.pop('W_analog.@design'), design_b['W_analog'])
+            incomplete = build_work_receipt(
+                epoch=1, work_id=work, oracle_tree_sha256=bundle_b['oracle_tree_sha256'],
+                design_sha256=design_b[work], recorded_inputs=inputs, measurement=rec['measurement'],
+                plan=plan_doc, budget_doc=budget_doc,
+            )
+            stale = evaluate_chip_dag(
+                nodes=nodes, plan=plan_doc, budget_doc=budget_doc, contract_digests={}, design_digests=design_b,
+                oracle_tree_sha256=bundle_b['oracle_tree_sha256'], skeleton_frozen=True, l1_passed=True,
+                work_receipts={**bundle_b['receipts'], work: incomplete},
+            )['nodes'][work]
+            self.assertEqual(stale['status'], 'Stale')
+            self.assertIn('bind_changed:W_analog.@design', stale['reasons'])
             mixed_eval = evaluate_chip_dag(
                 nodes=nodes, plan=plan_doc, budget_doc=budget_doc, contract_digests={},
                 design_digests=design_b, oracle_tree_sha256=bundle_b['oracle_tree_sha256'],

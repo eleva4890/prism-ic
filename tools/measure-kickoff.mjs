@@ -54,6 +54,7 @@ assert.ok(captured);
 const sent = JSON.parse(captured.split('\n').at(-1));
 if (pair) {
   assert.deepEqual(sent.blueprint, planner_blueprint);
+  assert.deepEqual(sent.kickoff_comparison, evidence.kickoff_comparison);
   assert.deepEqual(sent.measured.negative_coverage, evidence.negative_coverage);
   assert.deepEqual(sent.measured.oracle_controls, evidence.oracle_controls);
   const system = readFileSync(folder + '/roles/' + role + '.md', 'utf8').split('---')[2] + config.systemPromptAppend;

@@ -31,7 +31,7 @@ from prism_core.dag import compile_dag
 from prism_core.graph_compiler import compile_execution_graph
 from prism_core.plan import PLAN_PATH
 from prism_core.plan_lint import lint_unreferenced_numeric_prose
-from prism_core.review_facts import negative_coverage
+from prism_core.review_facts import kickoff_comparison, negative_coverage
 from prism_core.pre_hg1 import evaluate_spec_coverage, resolve_reserve_policy, validate_feasibility_study, validate_intent_spec
 from prism_core.work_contract import validate_oracle_path
 
@@ -895,6 +895,7 @@ def _run_evidence(
         'snapshot_capacity': cap,
         'plan_lint': plan_lint,
         **({'pre_hg1_budget': pre_hg1_budget} if pre_hg1_budget is not None else {}),
+        'kickoff_comparison': kickoff_comparison(plan, compiled_graph, contract_doc, intent_spec),
         'negative_coverage': negative_coverage(plan, controls),
         **({'oracle_controls': controls} if controls['present'] else {}),
         **({'integration_controls': integ_ctrl} if integ_ctrl['configured'] else {}),

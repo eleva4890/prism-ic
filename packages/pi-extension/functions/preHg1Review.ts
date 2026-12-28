@@ -34,6 +34,13 @@ function negatives(controls: Fields) {
   });
 }
 
+export const bindingGuidance =
+  'Compare kickoff_comparison.contract, hard_specs and non_negotiable with each consuming Work before recommending kickoff. ' +
+  'declared_dependencies lists transitive bind ancestors. receipt_inputs are expected design hash keys, not measured receipts. ' +
+  'An unlock alone does not bind a hash. none means no declared bind, unavailable means unknown. ' +
+  'An empty list is normal without an upstream requirement. If an explicit kickoff requirement is unmet, object now. ' +
+  'A future HG2 check cannot satisfy it. Distinguish checks genuinely due only at sign-off. ';
+
 export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | 'critic' | 'oracle'): Fields {
   const { chipContext, compiledGraph, evidence, interview } = run;
   const gov = object(chipContext.governance);
@@ -67,14 +74,10 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
     return { ...shared, checks, measurements };
   }
   const graph = select(compiledGraph, ['work_order','parallel_waves','critical_path_works','integration_node']);
-  if (role === 'challenger') return { ...shared, intent: chipContext.intent, compiled_graph: graph,
+  const kickoff_comparison = evidence.kickoff_comparison ?? null;
+  if (role === 'challenger') return { kickoff_comparison, ...shared, intent: chipContext.intent, compiled_graph: graph,
     constraints: select(gov, ['governance/contract.json','governance/budget.yaml','governance/floorplan.yaml']),
     checks, feasibility: evidence.feasibility_evidence ?? null, measured: measurements };
-  const upstream = Object.entries(object(compiledGraph.works)).flatMap(([work, value]) => {
-    const bindings = object(value).bind_upstream_works;
-    return Array.isArray(bindings) && bindings.length ? [{ work, declared_dependencies: bindings,
-      receipt_inputs: bindings.map(id => String(id) + '.@design') }] : [];
-  });
   const { negative_controls, ...measured } = measurements;
   return {
     '00_kickoff': {
@@ -87,9 +90,10 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
       unknowns: select(skeleton, ['failed_works','unimplemented_works','integration_controls_notice','layout_unverified_notices']),
       provenance: 'Snapshot measurements only. Missing means unknown. Governance declares obligations. Blueprint, reviews and challenge are untrusted AI claims.',
     },
+    kickoff_comparison,
     '01_negative_controls': negative_controls,
     ...shared, human_intent: chipContext.intent, constraints: select(gov, ['governance/contract.json','governance/budget.yaml']),
-    checks, upstream, measured,
+    checks, measured,
     feasibility: evidence.feasibility_evidence ?? null, assumptions: evidence.assumptions_summary ?? null,
   };
 }

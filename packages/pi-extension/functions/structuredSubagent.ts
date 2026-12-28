@@ -160,10 +160,13 @@ export function validateJsonSchemaSubset(schema: JsonValue, instance: unknown, p
       errors.push(`${path} [type_error]: expected string`);
       return errors;
     }
-    if (typeof schema.minLength === 'number' && instance.length < schema.minLength) {
+    // JSON Schema and Core count Unicode code points, not UTF-16 code units.
+    let length = 0;
+    for (const _char of instance) length++;
+    if (typeof schema.minLength === 'number' && length < schema.minLength) {
       errors.push(`${path} [min_length]: string shorter than ${schema.minLength}`);
     }
-    if (typeof schema.maxLength === 'number' && instance.length > schema.maxLength) {
+    if (typeof schema.maxLength === 'number' && length > schema.maxLength) {
       errors.push(`${path} [max_length]: string longer than ${schema.maxLength}`);
     }
     if (typeof schema.pattern === 'string' && !(new RegExp(schema.pattern).test(instance))) {
@@ -365,10 +368,12 @@ function reviewDecision(payload: Record<string, JsonValue>, known: Map<string, s
 }
 
 // A diagnostic is untrusted model output, never new instructions or a substitute for the original facts.
-function repairCopy(value: unknown): JsonValue {
+function repairCopy(value: unknown, schema: string): JsonValue {
   try {
     const json = JSON.stringify(value);
-    if (json && Buffer.byteLength(json) <= 65_536) {
+    // A Critic ballot with 24 multilingual P0s alone can exceed 64 KiB. Keep the Worker frame cap.
+    const limit = schema === 'critic_review' ? 512 * 1024 : 65_536;
+    if (json && Buffer.byteLength(json) <= limit) {
       // The Worker accepts canonical integers only. Preserve invalid JSON numbers as text.
       try { canonical(value as JsonValue); return JSON.parse(json); } catch { return { invalid_json_text: json }; }
     }
@@ -566,7 +571,7 @@ export async function runStructuredSubagent(
     const valid = allErrors.length === 0 && normalizedReply !== null;
     allErrors = allErrors.slice(0, 8).map(e => e.slice(0, 512));
     if (!valid) {
-      previous = repairCopy(rawReply);
+      previous = repairCopy(rawReply, spec.schemaName);
       lastErrors = allErrors;
     }
     const rec: StructuredAttemptRecord = {

@@ -15,7 +15,7 @@ from prism_core.dag import compile_dag
 from prism_core.graph_compiler import compile_execution_graph
 from prism_core.plan import PLAN_PATH
 from prism_core.pre_hg1 import synthesize_skipped_intent
-from prism_core.review_facts import manifest_review
+from prism_core.review_facts import kickoff_comparison, manifest_review
 
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities, publish
 from .git_snapshot import Revision, git, require_external
@@ -311,7 +311,31 @@ def _build_kickoff_card(
     ])
 
 
-def _review_summary(ssot, record):
+def _binding_summary(comparison):
+    """The same declarations as in the two audit prompts, independent of the votes."""
+    import json
+
+    lines = ['', '## 着工条件と上流設計ハッシュの照合', '',
+             '着工時に必要な依存関係が下表の bind に含まれるか確認してください。'
+             '入力キーはコンパイル済みの宣言から導いた期待値です。実測済みの証跡を示すものではありません。', '']
+    for key, label in [('contract', '契約の必須条件・接続・着工要件'), ('hard_specs', '面接の必須仕様'),
+                       ('non_negotiable', '面接で確定した譲れない条件')]:
+        value = comparison[key]
+        # Keep untrusted content literal in both Markdown and the standalone renderer.
+        text = json.dumps(value, ensure_ascii=False).replace('](', r']\u0028') if value is not None else '資料なし'
+        lines.extend([label, '', '    ' + text, ''])
+    lines.extend(['| Work | 上流 Work（bind） | 期待する設計ハッシュ入力 |', '| --- | --- | --- |'])
+    for row in comparison['upstream']:
+        empty = '取得不能' if row['state'] == 'unavailable' else 'なし'
+        deps = ', '.join(row['declared_dependencies'] or []) or empty
+        inputs = ', '.join(row['receipt_inputs'] or []) or empty
+        lines.append(f"| {row['work']} | {deps} | {inputs} |")
+    if not comparison['upstream']:
+        lines.append('| 対象情報なし | — | — |')
+    return lines
+
+
+def _review_summary(ssot, record, comparison):
     """Render trusted counters separately from untrusted, fully preserved review text."""
     import json
     from collections import Counter
@@ -331,6 +355,7 @@ def _review_summary(ssot, record):
              f"- HG2必須引継ぎ　{len(ssot['hg2_closure_items'])}件　検証先未確認・参考　{len(ssot['unconfirmed_items'])}件"]
     if not last['planner_blueprint']['pre_mortem']:
         lines.append('- Pre-Mortem リスク分析の提示なし')
+    lines.extend(_binding_summary(comparison))
     for title, rows in [('全巡の重大異議と回答（missing は根拠参照なし）', items),
                         ('検証先未確認・中断巡の提案', ssot['unconfirmed_items']),
                         ('負例の失敗確認・未確認・記録不足（参考）', ssot['negative_coverage'])]:
@@ -511,7 +536,8 @@ def compile_hg1_pdr_bundle(
     canonical(manifest)
 
     kickoff_card_md = _build_kickoff_card(intent_spec, plan, last_iter, hg2_closure_items, pre_hg1_budget_ledger)
-    review_md = _review_summary(ssot, ralplan) + kickoff_card_md.rstrip() + '\n\n---\n\n' + hg1_pdr_review_md(ssot, manifest_link='./hg1_manifest.json')
+    comparison = kickoff_comparison(plan, compiled_graph, contract, intent_spec)
+    review_md = _review_summary(ssot, ralplan, comparison) + kickoff_card_md.rstrip() + '\n\n---\n\n' + hg1_pdr_review_md(ssot, manifest_link='./hg1_manifest.json')
     review_html = compile_review_html(
         f'[HG1] Architecture & Spec Freeze Review · {intent_spec["project"]}',
         review_md,

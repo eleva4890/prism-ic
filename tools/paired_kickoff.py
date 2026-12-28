@@ -9,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from measure_kickoff import ROOT, fixture
-from prism_core.review_facts import negative_coverage
+from prism_core.review_facts import kickoff_comparison, negative_coverage
 from prism_core.schemas import export_json_schema
 
 
@@ -61,6 +61,9 @@ def examples(root, cli, reviewer):
                 if faulty:
                     del checks['pex']
             doc['chipContext']['governance']['governance/contract.json']['kickoff_requirement'] = requirement
+            ev['kickoff_comparison'] = kickoff_comparison(
+                plan, doc['compiledGraph'], doc['chipContext']['governance']['governance/contract.json'],
+                doc['chipContext']['intent'])
             ev['negative_coverage'] = negative_coverage(plan, ev['oracle_controls'])
             # Do not supply a stale overall verdict or plan hashes for the deliberately modified cases.
             for name in ('status', 'blocked_reasons'):

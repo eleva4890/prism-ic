@@ -126,19 +126,21 @@
       "verdict": "APPROVE",
       "hg2": false
     },
-    "evidence": {},
-    "anchor": {
-      "path": "upstream.0.receipt_inputs.0",
-      "value": "W_digital.@design"
-    },
-    "graph": {
-      "works": {
-        "W_analog": {
-          "bind_upstream_works": [
-            "W_digital"
-          ]
-        }
+    "evidence": {
+      "kickoff_comparison": {
+        "upstream": [
+          {
+            "work": "W_analog",
+            "state": "declared",
+            "declared_dependencies": ["W_digital"],
+            "receipt_inputs": ["W_digital.@design"]
+          }
+        ]
       }
+    },
+    "anchor": {
+      "path": "kickoff_comparison.upstream.0.receipt_inputs.0",
+      "value": "W_digital.@design"
     }
   },
   {

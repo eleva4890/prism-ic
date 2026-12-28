@@ -110,7 +110,7 @@ def export_json_schema(
         raise ValueError(f'unknown PRISM structured schema: {schema_name!r}')
 
     work_ids = sorted(((plan or {}).get('atomic_gates') or {}).keys()) if isinstance(plan, dict) else []
-    from .review_facts import gates
+    from .review_facts import CRITIC_TEXT_LIMIT, gates
     nodes = gates(plan)
     work_or_top_enum = sorted(set(nodes) | {'Top'}) if nodes else None
 
@@ -449,7 +449,8 @@ def export_json_schema(
 
     elif schema_name == 'critic_review':
         finding = _obj({'id': _str(1, 48), 'scope': _str(1, 64), 'summary': _str(1, 480)})
-        major = _obj({**finding['properties'], 'evidence_ref': _str(1, 256)}, required=['id', 'scope', 'summary'])
+        major = _obj({**finding['properties'], 'summary': _str(1, CRITIC_TEXT_LIMIT), 'evidence_ref': _str(1, 256)},
+                     required=['id', 'scope', 'summary'])
         cr_model_field: dict[str, Any] = _str(1, 120)
         if isinstance(models, dict):
             rev_alias = str(models.get('prism-reviewer') or '').strip()
@@ -476,7 +477,7 @@ def export_json_schema(
                 'hg2_closure_items': _arr(hg2_item, 0, 32),
                 'unconfirmed_items': _arr(_str(1, 480), 0, 32),
                 'macro_guards_verified': {'type': 'boolean'},
-                'rationale': _str(1, 600),
+                'rationale': _str(1, CRITIC_TEXT_LIMIT),
             },
             required=[
                 'model', 'snapshot_sha256', 'verdict', 'requires_repo_edit',

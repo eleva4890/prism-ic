@@ -3,6 +3,9 @@ from typing import Any
 
 from .canonical import digest, fields
 
+CRITIC_TEXT_LIMIT = 1024
+
+
 def review_line(value: Any, label: str, limit: int) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > limit or not value.replace('　', ' ').isprintable():
         raise ValueError(f'{label} must be a nonempty single line of at most {limit} characters')
@@ -16,6 +19,30 @@ def review_strings(values, label, *, max_items=16):
 
 
 Row = dict[str, Any]
+
+
+def kickoff_comparison(plan: Row | None, graph: Row | None, contract: Row | None, intent: Row | None) -> Row:
+    """Declared obligations and expected Work receipt keys, never a receipt or a verdict."""
+    works = (graph or {}).get('works') or {}
+    upstream = []
+    for work in sorted((plan or {}).get('atomic_gates') or {}):
+        binds = works.get(work, {}).get('bind_upstream_works')
+        # Only bind ancestry propagates design hashes. Unlock edges just constrain scheduling.
+        if not isinstance(binds, list) or not all(isinstance(w, str) and w for w in binds):
+            binds = None
+        upstream.append({
+            'work': work, 'state': 'unavailable' if binds is None else ('declared' if binds else 'none'),
+            'declared_dependencies': binds,
+            'receipt_inputs': None if binds is None else [f'{w}.@design' for w in binds],
+        })
+    interviewed = intent if intent and not intent.get('interview_skipped') else None
+    return {
+        'contract': {k: contract[k] for k in ('must', 'C_if', 'interfaces', 'ports', 'kickoff_requirement')
+                     if k in contract} if isinstance(contract, dict) else None,
+        'hard_specs': [s for s in interviewed['specifications'] if s['tier'] == 'hard'] if interviewed else None,
+        'non_negotiable': interviewed['tradeoff_hierarchy']['non_negotiable'] if interviewed else None,
+        'upstream': upstream,
+    }
 
 
 def gates(plan: Row | None) -> dict[str, Row]:
@@ -139,7 +166,7 @@ def review_dissent(record: Row, macro: bool) -> list[Row]:
     for p in prior:
         fields(p, {'id', 'scope', 'summary'}, 'prior P0')
         add('critic', {'iteration': 0}, p['id'], review_line(p['scope'], 'scope', 64),
-            review_line(p['summary'], 'summary', 480))
+            review_line(p['summary'], 'summary', CRITIC_TEXT_LIMIT))
     for it in rounds + ([partial] if partial else []):
         num = it['iteration']
         ch = it.get('challenger_review', {})

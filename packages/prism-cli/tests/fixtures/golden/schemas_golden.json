@@ -164,7 +164,7 @@
      "verdict"
     ],
     "required": ["model", "snapshot_sha256", "verdict", "requires_repo_edit", "p0_loopholes", "p1_findings", "macro_guards_verified", "rationale"],
-    "sha256": "6bc82402b033d95c8a65aab9c4a53d329640725133f8ba39bd6129ddf9cccb7e"
+    "sha256": "c8cb2cfca6c8d33f4c21f2fe787499074893c8dad04cd6819667902f4be55587"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -202,7 +202,7 @@
         "evidence_ref": {"maxLength": 256, "minLength": 1, "type": "string"},
         "id": {"maxLength": 48, "minLength": 1, "type": "string"},
         "scope": {"maxLength": 64, "minLength": 1, "type": "string"},
-        "summary": {"maxLength": 480, "minLength": 1, "type": "string"}
+        "summary": {"maxLength": 1024, "minLength": 1, "type": "string"}
        },
        "required": ["id", "scope", "summary"],
        "type": "object"
@@ -246,7 +246,7 @@
       "type": "array"
      },
      "rationale": {
-      "maxLength": 600,
+      "maxLength": 1024,
       "minLength": 1,
       "type": "string"
      },
@@ -276,7 +276,7 @@
     "title": "PRISM Stage-2 Cross-Vendor CriticReview",
     "type": "object"
    },
-   "sha256": "e09ffedeb58bdd8ee7926e9754a9b3d1e8b67b29909568adc0c603db32968173"
+   "sha256": "921c590d33ca05aca09f3d810df075445e7b617b96efc1d583e694df5d180506"
   },
   "edv_ballot": {
    "bound": {

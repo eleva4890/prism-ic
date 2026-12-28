@@ -14,7 +14,7 @@ from .pre_hg1_feasibility import (
     resolve_reserve_policy,
     validate_iteration_evidence,
 )
-from .review_facts import review_line, review_strings
+from .review_facts import CRITIC_TEXT_LIMIT, review_line, review_strings
 from .pre_hg1_interview import _clean_line, _opt_line, _resolve_vendor, _safe_int, _string_list
 
 RALPLAN_SCHEMA = 'prism.ralplan/v2'
@@ -328,12 +328,12 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
             fields(f_item, allowed, f_lbl)
             review_token(f_item['id'])
             review_line(f_item['scope'], f'{f_lbl}.scope', 64)
-            review_line(f_item['summary'], f'{f_lbl}.summary', 480)
+            review_line(f_item['summary'], f'{f_lbl}.summary', CRITIC_TEXT_LIMIT if f_lbl == 'p0_loophole' else 480)
     if cr['verdict'] == 'APPROVE' and cr['p0_loopholes']:
         raise ValueError('critic_review cannot APPROVE while p0_loopholes is non-empty')
     if type(cr['macro_guards_verified']) is not bool:
         raise ValueError('critic.macro_guards_verified must be bool')
-    review_line(cr['rationale'], 'critic.rationale', 600)
+    review_line(cr['rationale'], 'critic.rationale', CRITIC_TEXT_LIMIT)
     for review in (ch, cr):
         review_strings(review.get('unconfirmed_items', []), 'unconfirmed_items', max_items=32)
 
