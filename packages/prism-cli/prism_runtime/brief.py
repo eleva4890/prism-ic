@@ -416,22 +416,20 @@ def hg1_dossier(report, *, plan=None, models=None, manifest=None):
     return '\n'.join(lines)
 
 
-def hg2_reviewer_audit(manifest, audit):
+def hg2_reviewer_audit(manifest, audit, *, ssot=None):
     """Deterministic Layer-1 REVIEWER_AUDIT.md rendered from validated manifest + escaped audit text."""
-    l0 = manifest['layer0_ci']
     l1 = manifest['layer1_reviewer']
-    ci_status = 'ALL_PASS' if l0['all_can_tapeout'] else 'HARD_FAIL'
-    if l0['all_can_tapeout'] and manifest['required_waiver_ids']:
-        ci_status = 'PASS_WITH_WAIVER_CANDIDATES'
+    ci_status = manifest['escalation_state']
     ic = audit['integrity_checks']
     lines = [
         '# HG2 Layer-1 Reviewer Audit Report', '',
+        ssot['headline_reason'] if ssot else ci_status, '',
         '## 0. Audit Metadata',
         '| Field | Value |', '|---|---|',
         f'| **Target Candidate** | `epoch_{manifest["parent_hg1"]["epoch"]:03d} / {manifest["candidate_id"]}` '
         f'(`{manifest["worktree_ref"]}`) |',
         f'| **Reviewer Model** | `{l1["model_id"]}` (Excluded Builder Vendors: `{l1["builder_vendors_excluded"]}`) |',
-        f'| **Layer-0 CI Status** | `{ci_status}` |',
+        f'| **Gate Status** | `{ci_status}` |',
         f'| **Reviewer Verdict** | `{l1["verdict"]}` (P0: {l1["p0_count"]} / P1: {l1["p1_count"]}) |',
         f'| **Audit Digest (SHA-256)** | `{l1["audit_sha256"]}` |',
         '', '## 1. Anti-Reward-Hacking & Integrity Audit',
@@ -458,7 +456,7 @@ def hg2_reviewer_audit(manifest, audit):
     return '\n'.join(lines)
 
 
-def hg2_dossier(manifest, audit, *, fallback_comparison=None, rationale=None):
+def hg2_dossier(manifest, audit, *, fallback_comparison=None, rationale=None, ssot=None):
     """Deterministic Layer-2 HG2_DOSSIER.md rendered from Layer-0 CI + Layer-1 Audit + escaped AI rationale."""
     l0 = manifest['layer0_ci']
     l1 = manifest['layer1_reviewer']
@@ -479,7 +477,8 @@ def hg2_dossier(manifest, audit, *, fallback_comparison=None, rationale=None):
         f'| **Escalation State** | `{manifest["escalation_state"]}` |',
         f'| **Manifest SHA-256** | `{manifest_sha}` |',
         '', '## 1. Executive Tapeout Readiness（1分で読む結論）',
-        f'- **Layer-0 CanTapeout**: `{"PASS" if l0["all_can_tapeout"] else "HARD_FAIL"}` / '
+        ssot['headline_reason'] if ssot else manifest['escalation_state'],
+        f'- **CIノード単体の検査**　全ノード通過 `{l0["all_can_tapeout"]}` / '
         f'Hard Blockers: `{l0["hard_blockers"]}`',
         f'- **Layer-1 Audit**: P0 `{l1["p0_count"]}` 件 / P1 `{l1["p1_count"]}` 件 / '
         f'要人間裁定 Waiver `{len(manifest["required_waiver_ids"])}` 件',
@@ -543,12 +542,12 @@ def hg2_dossier(manifest, audit, *, fallback_comparison=None, rationale=None):
         '', '## 6. Two-Layer Pre-Check & External Hardware Sign-Off',
         '### 6.1 自動・Layer 1 プリチェック',
         f'- {_check_box(l0["all_can_tapeout"] and l0["hg1_freeze_intact"])} **Layer 0 (CI)**: 全ノード `CanTapeout == TRUE`、HG1 凍結ハッシュ一致',
-        f'- {_check_box(bool(arts["final_gds_sha256"] and arts["extracted_netlist_sha256"]))} **Layer 0 (Artifact)**: 最終 GDSII・ネットリスト SHA-256 確定済み',
+        f'- {_check_box(all(re.fullmatch("[0-9a-f]{64}", arts.get(key) or "") for key in ("final_gds_sha256", "extracted_netlist_sha256")))} **Layer 0 (Artifact)**: 最終 GDSII・ネットリスト SHA-256 確定済み',
         f'- {_check_box(l1["verdict"] != "BLOCK" and l1["p0_count"] == 0)} **Layer 1 (Reviewer)**: クロスベンダー監査完了、P0 指摘 0 件',
         f'- {_check_box(bool(l0["visuals"]))} **Layer 1 (Evidence)**: Visual Pack 同梱済み',
         '', '### 6.2 Layer 2 Human Final Decision（チップ外ハードウェア署名のみ有効）',
-        '- **選択可能な裁定**: `APPROVE_TAPEOUT`（→ `Ship`） / `SCRAP_AND_REBUILD`（→ `NextEpoch`, フォールバック保持） / '
-        '`ECO_ROLLBACK_TO_HG1`（→ `EarlyPivot`） / `REJECT_TO_ITERATE`（→ `Reject`） / `ABORT_PROJECT`（→ `Hold`）',
+        *([f"- **{key}**　{'外部裁定可' if action['available'] else '選択不可'} ・ {_quote(action['reason'])}"
+           for key, action in ssot['allowed_actions'].items()] if ssot else ['裁定の種類（現在の選択可否は審査資料を参照）　APPROVE_TAPEOUT / SCRAP_AND_REBUILD / ECO_ROLLBACK_TO_HG1 / REJECT_TO_ITERATE / ABORT_PROJECT']),
         '- **条件付き承認は禁止**: 微修正でも必ず `REJECT_TO_ITERATE` して新 Candidate として再検証・再署名する。',
         '- **承認の正本はチップ外台帳（YubiKey / WebAuthn）**: 本ファイルやマニフェストへの追記は一切の承認効力を持たない。',
         '',

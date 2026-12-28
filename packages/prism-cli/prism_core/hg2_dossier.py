@@ -93,6 +93,7 @@ def validate_layer0(layer0):
     }
     for opt_key in (
         'missing_artifacts',
+        'review_evidence',
         'artifact_manifest_sha256',
         'integration_policy',
         'diagnostic_reused_receipts',
@@ -102,6 +103,9 @@ def validate_layer0(layer0):
         if isinstance(layer0, dict) and opt_key in layer0:
             allowed_top.add(opt_key)
     fields(layer0, allowed_top, 'hg2 layer0')
+    if 'review_evidence' in layer0:
+        from .review_plots import verify_evidence
+        verify_evidence(layer0)
     text(layer0['project'], 'layer0.project')
     _check_id(layer0['candidate_id'], 'layer0.candidate_id')
     text(layer0['worktree_ref'], 'layer0.worktree_ref')
@@ -360,6 +364,7 @@ def build_manifest(layer0, audit, models):
 
     merged_waiver_ids = sorted(set(summary['waiver_ids']) | set(layer0.get('stage_waiver_ids') or ()))
 
+    from .review_plots import pending_plots
     if not layer0_ok:
         has_hard_fail = (
             (not layer0['hg1_freeze_intact'])
@@ -372,6 +377,11 @@ def build_manifest(layer0, audit, models):
             )
         )
         escalation_state = 'BLOCKED_LAYER0' if has_hard_fail else 'BLOCKED_PENDING_CHECKS'
+    elif any(r['spec']['required'] and r['status'] == 'fail'
+             for r in layer0.get('review_evidence', {}).get('plots', [])):
+        escalation_state = 'BLOCKED_LAYER0'
+    elif pending_plots(layer0.get('review_evidence', {}).get('plots', [])):
+        escalation_state = 'BLOCKED_PENDING_CHECKS'
     elif audit['verdict'] == 'BLOCK':
         escalation_state = 'BLOCKED_REVIEWER'
     elif audit['verdict'] == 'ESCALATE_WITH_WAIVERS' or merged_waiver_ids:
@@ -399,6 +409,7 @@ def build_manifest(layer0, audit, models):
             'must_checks': [dict(c) for c in layer0['must_checks']],
             'budget_accounting': dict(layer0['budget_accounting']),
             'visuals': list(layer0['visuals']),
+            **({'review_evidence': layer0['review_evidence']} if 'review_evidence' in layer0 else {}),
             **({'missing_artifacts': list(layer0['missing_artifacts'])} if layer0.get('missing_artifacts') else {}),
             **({'artifact_manifest_sha256': layer0['artifact_manifest_sha256']} if layer0.get('artifact_manifest_sha256') else {}),
             **({'integration_policy': dict(layer0['integration_policy'])} if 'integration_policy' in layer0 else {}),
@@ -421,11 +432,15 @@ def build_manifest(layer0, audit, models):
     }
 
 
+def mechanical_blockers(ssot):
+    return [row for row in ssot['hard_blockers'] if row['node_id'] != 'RSK:l1:p0']
+
+
 def bind_signoff_state(manifest, ssot):
     """Mechanical evidence precedes reviewer adjudication, including a requested P0 override."""
     if not manifest['layer0_ci']['all_can_tapeout']:
         return manifest
-    if any(row['node_id'] != 'RSK:l1:p0' for row in ssot['hard_blockers']):
+    if mechanical_blockers(ssot):
         return {**manifest, 'escalation_state': 'BLOCKED_LAYER0'}
     if ssot['pending_checks']:
         return {**manifest, 'escalation_state': 'BLOCKED_PENDING_CHECKS'}
@@ -733,6 +748,7 @@ def build_chip_layer0_signoff(
     candidate_id,
     official_ci_run_id,
     artifact_manifest=None,
+    review_documents=None,
     artifact_manifest_sha256=None,
     archive_verification_error=None,
     contract=None,
@@ -1272,6 +1288,14 @@ def build_chip_layer0_signoff(
         'visuals': list(visuals),
         'hard_blockers': hard_blockers,
     }
+    from .review_plots import assess_plots, verify_freeze
+    binding = verify_freeze(plan, hg1_manifest)
+    if binding or review_documents:
+        documents = review_documents or {}
+        layer0['review_evidence'] = {
+            **binding, 'frozen_commit': frozen_commit, 'documents': documents,
+            'plots': assess_plots(binding.get('signoff_plot_plan', {}), documents),
+        }
     validate_layer0(layer0)
     return layer0
 

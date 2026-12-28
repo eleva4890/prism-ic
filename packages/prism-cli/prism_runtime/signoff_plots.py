@@ -189,11 +189,7 @@ def _fmt_eng(val: float, log_axis: bool) -> str:
         if v >= 1e3:
             return f'{v / 1e3:g}k'
         return f'{v:g}'
-    if abs(val) >= 1000:
-        return f'{val:.0f}'
-    if abs(val - round(val)) < 1e-6:
-        return f'{int(round(val))}'
-    return f'{val:.1f}'
+    return f'{val:.6g}'
 
 
 def _stamp_box(
@@ -236,7 +232,7 @@ def render_multi_trace_svg(plot: dict) -> str:
     log_x = bool(plot.get('log_x', False))
 
     def tx(v: float) -> float:
-        return math.log10(max(v, 1e-18)) if log_x else v
+        return math.log10(v) if log_x else v
 
     all_x: list[float] = []
     all_y: list[float] = []
@@ -263,11 +259,11 @@ def render_multi_trace_svg(plot: dict) -> str:
         y_min, y_max = y_lo - pad, y_hi + pad
 
     def sx(xv: float) -> float:
-        return pad_l + ((xv - x_min) / max(x_max - x_min, 1e-9)) * (w - pad_l - pad_r)
+        return pad_l + ((xv - x_min) / (x_max - x_min or 1.0)) * (w - pad_l - pad_r)
 
     def sy(yv: float) -> float:
         clamped = max(y_min, min(y_max, yv))
-        return pad_t + (1.0 - (clamped - y_min) / max(y_max - y_min, 1e-9)) * (h - pad_t - pad_b)
+        return pad_t + (1.0 - (clamped - y_min) / (y_max - y_min or 1.0)) * (h - pad_t - pad_b)
 
     title = str(plot.get('title') or 'Signature Plot')
     subtitle = str(plot.get('subtitle') or '')
@@ -331,7 +327,10 @@ def render_multi_trace_svg(plot: dict) -> str:
     )
     for tr in ordered:
         pts = tr.get('points') or []
-        if len(pts) < 2:
+        if len(pts) == 1:
+            parts.append(f'<circle cx="{sx(tx(_num(pts[0][0]))):.1f}" cy="{sy(_num(pts[0][1])):.1f}" r="3" fill="#f87171"/>')
+            continue
+        if not pts:
             continue
         d = ' '.join(('L' if i else 'M') + f' {sx(tx(_num(p[0]))):.1f} {sy(_num(p[1])):.1f}' for i, p in enumerate(pts))
         if tr.get('worst'):

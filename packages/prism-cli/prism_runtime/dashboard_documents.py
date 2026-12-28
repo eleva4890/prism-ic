@@ -7,7 +7,7 @@ from prism_core.canonical import digest
 
 from .documents import load_json
 
-KINDS = ('hg1', 'reviewer_audit', 'hg2')
+KINDS = ('hg1', 'reviewer_audit', 'hg2', 'hg2_detail')
 SHA = re.compile(r'[0-9a-f]{64}')
 
 
@@ -27,10 +27,25 @@ def publish_documents(target, doc, texts, manifest, ssot, write):
     """The progress file carries only the index. Publish it after the document files."""
     doc.pop('signing', None)
     index = dict(doc.get('dossier_index') or {})
+    if 'hg2' in texts and ssot.get('dossier_detail'):
+        texts = {**texts, 'hg2_detail': ssot['dossier_detail']}
     for kind, markdown in texts.items():
         identity = _identity(doc, kind)
         entry = {**identity, 'length': len(markdown), 'sha256': sha256(markdown.encode()).hexdigest()}
         payload = {**identity, 'markdown': markdown}
+        if kind in ('hg1', 'hg2'):
+            from .review_figures import safe_svg
+            figures = {name: clean for name, svg in ssot.get('visuals', {}).items()
+                       if re.fullmatch(r'[a-zA-Z0-9_-]+\.svg', name) and (clean := safe_svg(svg))}
+            if figures:
+                payload['visuals'] = figures
+            payload['review'] = {
+                'status': ssot.get('overall_status'), 'reason': ssot.get('headline_reason'),
+                'allowed': ssot.get('freeze_allowed' if kind == 'hg1' else 'tapeout_allowed'),
+                'blockers': ssot.get('mechanical_blocker_count', len(ssot.get('hard_blockers', []))), 'pending': len(ssot.get('pending_checks', [])),
+                'waivers': manifest.get('required_waiver_ids', []), 'oracle': (ssot.get('review_status') or {}).get('oracle'),
+                'manifest_sha256': digest(manifest),
+            }
         if kind == 'hg1':
             issues = ssot.get('review_dissent', [])
             owners = ssot.get('owner_assumptions', [])
@@ -97,5 +112,5 @@ def document(report, view, kind):
     text = payload.get('markdown')
     if not isinstance(text, str) or len(text) != entry.get('length') or sha256(text.encode()).hexdigest() != entry['sha256']:
         return None
-    return {**{k: payload[k] for k in ('kind', 'project', 'epoch', 'commit', 'markdown', 'issues', 'owners')
+    return {**{k: payload[k] for k in ('kind', 'project', 'epoch', 'commit', 'markdown', 'issues', 'owners', 'review', 'visuals')
                if k in payload}, 'summary': entry, 'partial': False}

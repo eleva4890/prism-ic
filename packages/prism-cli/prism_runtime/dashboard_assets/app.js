@@ -1121,8 +1121,8 @@ function renderEvidence(data) {
   panel.hidden = false;
   const dutBadge = $('evDutBadge');
   if (dutBadge) {
-    dutBadge.textContent = ev.dut_equivalence_ok ? 'DUT 同一性: VERIFIED' : 'DUT 同一性: MISMATCH';
-    dutBadge.className = 'tag ' + (ev.dut_equivalence_ok ? 'active' : 'bad');
+    dutBadge.textContent = ev.dut_equivalence_ok == null ? 'DUT 同一性: 未確認' : ev.dut_equivalence_ok ? 'DUT 同一性: VERIFIED' : 'DUT 同一性: MISMATCH';
+    dutBadge.className = 'tag ' + (ev.dut_equivalence_ok == null ? '' : ev.dut_equivalence_ok ? 'active' : 'bad');
   }
   const clmBadge = $('evClaimBadge');
   if (clmBadge) {

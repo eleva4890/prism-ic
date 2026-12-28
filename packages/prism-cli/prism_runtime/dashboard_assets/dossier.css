@@ -2,7 +2,7 @@
 :root{color-scheme:dark;font:16px/1.7 "Segoe UI","Yu Gothic UI",sans-serif;background:#081118;color:#e4edf4;--ink:#eff8ff;--muted:#abc0cd;--line:#243846;--mint:#60e3cc;--card:#101e28;--mono:Consolas,monospace}
 body{margin:0;background:radial-gradient(ellipse 85% 280px at 30% 0,#102f34,transparent);min-height:100vh}
 header{background:#09141bdd;border-bottom:1px solid var(--line)}
-main,.row{width:min(1440px,92%);margin:auto}
+main,.row{width:min(1360px,92%);margin:auto}
 main{padding:30px 0 90px}
 .row,.headline,nav,#filter,.actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
 .row{padding:13px 0;font-size:14px}
@@ -71,3 +71,12 @@ tr:nth-child(even){background:#102632}
 
 .finding>label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:10px 0;font-size:14px}
 .finding>label input{accent-color:var(--mint)}
+
+figure{margin:24px 0;background:#081118;border:1px solid var(--line);padding:14px;border-radius:12px}
+figure img{display:block;min-width:580px;width:100%}
+figure img.zoom{width:175%;min-width:1260px}
+figcaption{color:var(--muted);display:inline-block;margin:10px 14px 0 0}
+.verdict{border-left:4px solid var(--mint)}.verdict.hold{border-color:#ff9687}
+.summary-content{overflow-x:auto;overflow-wrap:anywhere;padding:0 4px}
+article h4{color:var(--mint);margin-top:28px}
+article pre,article code{white-space:pre-wrap;overflow-wrap:anywhere}

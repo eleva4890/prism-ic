@@ -859,10 +859,13 @@ def emit_hg2_dossier_progress(
     }
     valid_cnt = sum(1 for v in work_map.values() if v == 'Valid')
     wt_ref = str(manifest.get('worktree_ref') or '')
-    sha_cand = wt_ref.rsplit('@', 1)[-1] if '@' in wt_ref else ''
+    sha_cand = wt_ref.rsplit('@', 1)[-1]
     commit = sha_cand if len(sha_cand) == 40 and all(c in '0123456789abcdef' for c in sha_cand) else '0' * 40
     # Respect dashboard_view freeze invariant: HG2 dossier only exists post-HG1 freeze.
     hg1_ok = layer0.get('hg1_freeze_intact') is True
+    from prism_core.hg2_dossier import evaluate_compute_budget_compliance
+    budget = layer0.get('budget_accounting')
+    budget_state = ('Fail' if evaluate_compute_budget_compliance(budget) else 'Pass') if budget and hg1_ok else 'Unverified'
     all_pass = bool(ssot.get('tapeout_allowed')) and hg1_ok
 
     scorecard = ssot.get('derived_scorecard') or []
@@ -870,6 +873,13 @@ def emit_hg2_dossier_progress(
     spec_margins: list[dict[str, Any]] = []
     for row in scorecard:
         if not isinstance(row, dict):
+            continue
+        if 'tone' in row:
+            measured, limit = float(row['measured']), float(row['limit'])
+            if max(abs(measured), abs(limit)) <= 1e12:
+                spec_margins.append({'name': row['name'], 'unit': row.get('unit', ''),
+                                     'measured': str(row['measured']), 'limit': str(row['limit']), 'direction': row['direction'],
+                                     'corner': row.get('corner', ''), 'status': row['tone'].upper()})
             continue
         passed = row.get('passed') is True
         tone = 'pass' if passed else 'fail'
@@ -929,8 +939,8 @@ def emit_hg2_dossier_progress(
             'hg1': 'frozen' if hg1_ok else 'unfrozen',
             'freeze': 'frozen' if hg1_ok else 'unfrozen',
             'work': f'{valid_cnt} / {len(work_ids)} Valid' if hg1_ok else f'0 / {len(work_ids)} Pending',
-            'budget': 'Pass' if (hg1_ok and not ssot.get('hard_blockers')) else 'Fail',
-            'physical': 'Valid' if all_pass else 'Fail',
+            'budget': budget_state,
+            'physical': 'Valid' if raw_nodes and all(n.get('can_tapeout') for n in raw_nodes) else 'Unverified',
             'hg2': str(manifest['escalation_state'])[:40],
         },
         'work': work_map if hg1_ok else {w: 'Unverified' for w in work_ids},
@@ -940,10 +950,12 @@ def emit_hg2_dossier_progress(
             'claims_verified': sum(1 for n in eg_nodes if n.get('kind') == 'Claim' and n.get('status') == 'Verified'),
             'claims_total': sum(1 for n in eg_nodes if n.get('kind') == 'Claim'),
             'unverified_assumptions': sum(1 for n in eg_nodes if n.get('kind') == 'Assumption' and n.get('status') != 'Verified'),
-            'dut_equivalence_ok': bool(ssot.get('dut_equivalence_ok', True)),
+            'dut_equivalence_ok': ssot.get('dut_equivalence_ok'),
             'hard_blockers': len(ssot.get('hard_blockers') or []),
             'pending_checks': len(ssot.get('pending_checks') or []),
-            'near_cliffs': near_cliffs,
+            'near_cliffs': [{'name': r['name'], 'measured': r['measured_str'], 'limit': r['limit_str'],
+                             'margin': r['margin_text'], 'corner': r['corner'], 'tone': r['tone']}
+                            for r in ssot['near_cliff_top3']] if 'near_cliff_top3' in ssot else near_cliffs,
             'trials': trial_rows,
             'regret_summary': {
                 'recommended_transition': str((lp.get('decision') or {}).get('recommended_transition') or '')[:48],

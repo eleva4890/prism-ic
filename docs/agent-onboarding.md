@@ -184,3 +184,6 @@ To switch models on an existing chip repository (outside an active review/freeze
 2. Update `models` (and replace any placeholder `ci_sha` with your pinned workflow commit SHA) in `prism.json` (keeping cross-vendor Reviewer separation; `governance/project.json` is legacy fallback only, and differing duplicates fail closed).
 3. Run `"$PRISM_CLI" sync --root "$CHIP"` to regenerate `.pi/pi-extensible-workflows/settings.json` (`modelAliases`), workflows, and CI caller.
 4. Re-verify with `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode "$PRISM_MODE" --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json`.
+
+### Preparing the human review
+Coordinate the existing role outputs. Have the Architect record rationale, alternatives, boundaries and the proposed mandatory figures in the verification plan. Verify the source of each drawing. Identify the responsible person for missing items. Distinguish check registration from DUT verification. The Builder explains implementation changes and the independent Reviewer cites primary evidence. Present both dissent and owner assumptions before external HG1 acceptance. Reconcile the verified archive and inspect all mandatory plots before HG2. Use the [measurement format](review-evidence.md).

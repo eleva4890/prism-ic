@@ -423,6 +423,8 @@ class HG2DossierTests(unittest.TestCase):
         }
         norm = normalize_xschem_render(raw, title='Top <sch>')
         svg = render_xschem_svg(norm)
+        from prism_runtime.review_figures import safe_svg
+        self.assertIn('<pattern ', safe_svg(svg))
         self.assertTrue(svg.startswith('<svg '))
         self.assertTrue(svg.endswith('</svg>'))
         self.assertNotIn('<script>bad</script>', svg)
@@ -551,7 +553,8 @@ class HG2DossierTests(unittest.TestCase):
             soa_summary='All FETs in saturation',
         )
         self.assertIn('[HG2] Pre-Tapeout Signoff Review', trr)
-        self.assertIn('Typ (`tt/27°C`)', trr)
+        self.assertIn('Typ（記録時のみ）', trr)
+        self.assertNotIn('Typ (`tt/27°C`)', trr)
         self.assertIn('Operating Point & SOA Check', trr)
         self.assertIn('🔴 FAIL', trr)
 

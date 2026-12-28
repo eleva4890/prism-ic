@@ -187,3 +187,6 @@ pi --offline --list-models
 2. `prism.json` の `models`（および仮文字列の `ci_sha` があれば固定ワークフロー SHA）を更新する（異種ベンダー Reviewer 制約を維持。`governance/project.json` は互換フォールバックのみで、両方あって内容が異なると停止する）。
 3. `"$PRISM_CLI" sync --root "$CHIP"` で `.pi/pi-extensible-workflows/settings.json`（`modelAliases`）・ラッパー・CI caller を再生成する。
 4. `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode "$PRISM_MODE" --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` で再確認する。
+
+### 人間向け審査資料の取りまとめ
+ホストは Architect の設計理由・代替案・境界条件・必須図計画を検証先と照合し、不足資料と担当を示します。HG1 では検証先の登録と実 DUT の測定を区別し、重大異議と未確定前提を一括で提示します。HG2 では Builder の変更理由、一次証拠に基づく独立監査票、検証済みアーカイブの必須図を確認します。[測定資料の形式](review-evidence.md)を参照してください。

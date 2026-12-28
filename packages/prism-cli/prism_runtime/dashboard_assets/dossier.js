@@ -25,6 +25,32 @@ function renderMarkdown(container, src) {
   const splitRow = l => l.trim().replace(/^\|/, '').replace(/([^\\])\|$/, '$1').split(/(?<!\\)\|/).map(c => c.replace(/\\\|/g, '|').trim());
   while (i < lines.length) {
     const line = lines[i];
+    if (line.startsWith('<!-- AI_COMMENTARY_START:')) {
+      const end=lines.indexOf('<!-- AI_COMMENTARY_END -->',i+1);
+      if(end>i){
+        const fold=make('details'),body=make('div');
+        fold.append(make('summary','AI所見を読む ・ 測定事実とは別に確認'),body);
+        renderMarkdown(body,lines.slice(i+1,end).join('\n'));
+        container.append(fold);i=end+1;continue;
+      }
+    }
+    const figure=/^!\[([^\]]*)\]\(\.\/visuals\/([a-zA-Z0-9_-]+\.svg)\)$/.exec(line);
+    if (figure) {
+      const svg=current.visuals?.[figure[2]];
+      if(typeof svg==='string'){
+        const image=make('img'),frame=make('figure'),box=make('div',null,'wide');
+        image.alt=figure[1];image.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);
+        const zoom=toggle('拡大',()=>{zoom.textContent=image.classList.toggle('zoom')?'縮小':'拡大'});
+        box.append(image);frame.append(box,make('figcaption',figure[1]),zoom);
+        container.append(frame);
+      } else container.append(make('p',figure[1]+' ・ この資料には図が収録されていません'));
+      i++;continue;
+    }
+    if(line.startsWith('    {') || line.startsWith('    [')){
+      const buf=[];
+      while(i<lines.length && lines[i].startsWith('    '))buf.push(lines[i++].slice(4));
+      container.append(make('pre',buf.join('\n')));continue;
+    }
     if (!line.trim() || line.trim().startsWith('<!--')) { i++; continue; }
     if (line.trim().startsWith('```')) {
       const buf = [];
@@ -36,7 +62,7 @@ function renderMarkdown(container, src) {
       container.append(pre);
       continue;
     }
-    const h = /^(#{1,3})\s+(.*)$/.exec(line);
+    const h = /^(#{1,4})\s+(.*)$/.exec(line);
     if (h) {
       const el = make('h' + h[1].length);
       appendInlineMd(el, h[2]);
@@ -128,7 +154,7 @@ let current, state, panel, rev = 0;
 const selected = new Set();
 let compare = false;
 const session = sessionStorage.getItem('prism');
-const title = {hg1:'HG1 着工審査', reviewer_audit:'独立監査票', hg2:'HG2 最終審査'};
+const title = {hg1:'HG1 着工審査', reviewer_audit:'独立監査票', hg2:'HG2 最終審査', hg2_detail:'HG2 検証詳細'};
 const labels = {resolved:'解消済み', pending:'判断待ち', unresolved:'未解決', disappeared:'説明なしに消失',
   interrupted:'審議中断', missing:'参照先なし', present:'参照確認済み', partial:'一部確認済み',
   unspecified:'根拠参照の記載なし', unavailable:'照合不能', malformed:'書式不明', needs_human:'人間の判断待ち',
@@ -156,6 +182,15 @@ function gotoPanel(name) {
 }
 function overview() {
   const m=current.summary || {};
+  const r=current.review;
+  if(r){
+    const stop=r.allowed===false;
+    const status=make('section',null,'card verdict '+(stop?'hold':'reviewable'));
+    status.append(make('h2',stop?(current.kind==='hg1'?'承認保留':'製造提出不可'):'審査可能 ・ 人間の判断待ち'),
+                  make('p',r.reason));
+    if(current.kind==='hg2')line(status,'必須検査と例外','停止 '+r.blockers+' 件 ・ 未完了 '+r.pending+' 件 ・ Waiver '+r.waivers.length+' 件');
+    output.append(status);
+  }
   if(current.kind==='hg1' && !current.partial) {
     const grid = make('div',null,'metrics');
     for (const [k,v,tab] of [['機械検査',label(m.mechanical)],['独立監査',label(m.independent)],
@@ -169,11 +204,16 @@ function overview() {
     card.append(make('h2','着工判断の前に'));
     line(card,'採用計画',m.selected ? '第'+m.selected+'巡' : '未確認');
     line(card,'監査勧告',label(m.recommendation));
-    line(card,'Oracle監査',label(state.pre_hg1_summary?.review_status?.oracle));
+    line(card,'Oracle監査',label(r?.oracle??state.pre_hg1_summary?.review_status?.oracle));
     card.append(make('p','一括受容には、未解決の異議と持ち主の判断が必要な前提が含まれます。予算変更や必須検証の免除は含みません。'));
     output.append(card);
   }
   const card=make('section',null,'card');
+  if(r){
+    const summary=make('div',null,'summary-content');
+    const text=current.markdown.split(/^## 0\. .*$/m)[1]?.split(/^## 1\. .*$/m)[0];
+    if(text){renderMarkdown(summary,text);output.append(summary)}
+  }
   card.append(make('h2','資料の構成'));
   const headings=current.markdown.split('\n').filter(l=>/^#{1,2} /.test(l));
   headings.forEach((h,i)=>card.append(toggle(h.replace(/^#+ /,''),()=>{gotoPanel('document/'+i)})));
@@ -262,13 +302,19 @@ function signing(){
   line(card,'一括裁定対象',m.accept_count!=null?m.accept_count+'件':null);
   line(card,'受容ダイジェスト',m.acceptance);
   line(card,'資料 SHA-256',m.sha256);
-  if(!s||s.gate!==gate||current.partial||current.kind==='reviewer_audit'){
+  if(current.review){
+    line(card,'Manifest SHA-256',current.review.manifest_sha256);
+    if(gate==='HG2')line(card,'必要な Waiver ID',current.review.waivers.join('、')||'なし');
+    if(!current.review.allowed)line(card,'承認保留',current.review.reason);
+  }
+  if(!s||s.gate!==gate||current.partial||!['hg1','hg2'].includes(current.kind)){
     card.append(make('p','この資料に対応する署名情報が進捗記録にありません。完全な対象ゲートの原本と外部台帳を確認してください。','notice'));
   }else{
     line(card,'署名対象 SHA-256',s.subject_sha256);
     line(card,'鍵の登録',s.owner_status);line(card,'所有者',s.owner_fingerprint);
     line(card,'リポジトリ',s.repo);line(card,'案内',s.note);
     for(const [key,name] of [['approve_cmd','承認'],['reject_cmd','差戻し']]){
+      if(key==='approve_cmd'&&current.review?.allowed!==true)continue;
       const cmd=s[key];card.append(make('h3',name));
       if(!cmd || s.incomplete){card.append(make('p','完全なコマンドが取得できません。'));continue;}
       card.append(make('pre',cmd),toggle(name+'コマンドをコピー',async e=>{
@@ -326,4 +372,16 @@ for(const btn of tabs)btn.onclick=()=>gotoPanel(btn.dataset.panel);
 $('role').onchange=$('open').onchange=$('search').oninput=issueList;
 select.onchange=()=>{location.hash=select.value+'/overview'};
 window.addEventListener('hashchange',show);
+// Reading an archived report is stable. Signal a replacement without replacing the DOM.
+setInterval(async()=>{
+  const old=current;
+  if(!old?.summary?.digest)return;
+  try{
+    const next=await read('state');
+    if(old===current&&next.dossier_index?.[old.kind]?.digest!==old.summary.digest){
+      $('notice').textContent='資料が更新されました。表示中は旧記録です。';
+      $('notice').append(toggle('再読込',()=>{current=null;show()}));
+    }
+  }catch{ /* preserve scroll, selection and open details while offline */ }
+},15000);
 show();

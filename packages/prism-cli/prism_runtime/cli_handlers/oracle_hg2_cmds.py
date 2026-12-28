@@ -300,10 +300,9 @@ def _hg2_dossier(args: Any) -> int:
     ssot = evaluate_signoff_ssot(manifest, audit, trials=trials, bayesian_priors=priors)
     manifest = bind_signoff_state(manifest, ssot)
     svg_map: dict[str, str] = {}
-    vis_dir = args.layer0.parent / 'visuals'
-    if vis_dir.is_dir():
-        for svg_file in sorted(vis_dir.glob('*.svg')):
-            svg_map[svg_file.name] = svg_file.read_text(encoding='utf-8')
+    from ..review_figures import figures
+    from ..review_sheet import render_schematic_svg
+    presentation = figures(manifest, ssot, svg_map, render_schematic_svg)
     if 'hg2_margin_dashboard.svg' not in svg_map and ssot.get('derived_scorecard'):
         svg_map['hg2_margin_dashboard.svg'] = render_margin_heatmap_svg(ssot['derived_scorecard'])
     lp_traj = ssot['loop_posterior'].get('uncertainty_trajectory') or []
@@ -312,9 +311,11 @@ def _hg2_dossier(args: Any) -> int:
 
     compiled_guards = extract_compiled_guards(ssot['evidence_graph'])
     next_priors = extract_bayesian_priors(ssot['evidence_graph'])
-    audit_md = hg2_reviewer_audit(manifest, audit)
-    dossier_md = hg2_dossier(manifest, audit)
-    review_md = hg2_review_md(manifest, audit, trials=trials, ssot=ssot)
+    audit_md = hg2_reviewer_audit(manifest, audit, ssot=ssot)
+    dossier_md = hg2_dossier(manifest, audit, ssot=ssot)
+    review_md = hg2_review_md(manifest, audit, trials=trials, ssot=ssot, **presentation)
+    ssot['visuals'] = svg_map
+    ssot['dossier_detail'] = dossier_md
     review_html = compile_review_html(
         f'[HG2] Pre-Tapeout Signoff Review · {manifest["project"]}',
         review_md,

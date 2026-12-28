@@ -240,6 +240,13 @@ def _trajectory(raw):
     return traj or None
 
 
+def _margin_value(value):
+    # Standalone progress files must keep decimals as strings for the canonical reader.
+    if type(value) is str and len(value) <= 256:
+        return float_num(float(value))
+    return float_num(value)
+
+
 def _spec_margins(raw):
     if not isinstance(raw, list):
         return None
@@ -251,8 +258,8 @@ def _spec_margins(raw):
         margin: dict[str, object] = {
             'name': m['name'][:60],
             'unit': _text(m, 'unit', 20),
-            'measured': float_num(m['measured']),
-            'limit': float_num(m['limit']),
+            'measured': _margin_value(m['measured']),
+            'limit': _margin_value(m['limit']),
             'direction': direction,
             'corner': _text(m, 'corner', 32),
             'status': _text(m, 'status', 16, 'PASS'),
@@ -330,7 +337,7 @@ def _evidence_summary(raw):
         'claims_verified': number(raw.get('claims_verified', 0)),
         'claims_total': number(raw.get('claims_total', 0)),
         'unverified_assumptions': number(raw.get('unverified_assumptions', 0)),
-        'dut_equivalence_ok': raw.get('dut_equivalence_ok') is not False,
+        'dut_equivalence_ok': raw.get('dut_equivalence_ok') if type(raw.get('dut_equivalence_ok')) is bool else None,
         'hard_blockers': number(raw.get('hard_blockers', 0)),
         'pending_checks': number(raw.get('pending_checks', 0)),
         'near_cliffs': cliffs,
