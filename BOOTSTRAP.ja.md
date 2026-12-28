@@ -18,8 +18,8 @@ git --no-replace-objects show "$RUNBOOK_SHA:BOOTSTRAP.md"
 - `PRISM_ENGINE_TOKEN` は Actions 専用。ローカルで要求・表示・保存しない。
 - トークン付き URL、`curl | sh`、認証ファイルの読み出し、対話履歴の転送は禁止。
 ```bash
-export PRISM_ENGINE_SHA=e5b3b071936870a0336254024742449b570926a4
-export PRISM_CI_SHA=93bfc0d81bd7adbab97f42f1ab7298afde2b0f8e
+export PRISM_ENGINE_SHA=ded0167442357dc723acfba6dd0e7252ee95abb3
+export PRISM_CI_SHA=17e256703d73220478e5ca7f78c4e4a90e295737
 ```
 
 ## 1 環境を確認する
