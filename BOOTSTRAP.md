@@ -17,7 +17,7 @@ git --no-replace-objects show "$RUNBOOK_SHA:BOOTSTRAP.md"
 - Tokenized URLs, `curl | sh`, reading credential files, and exfiltrating transcripts are forbidden.
 ```bash
 export PRISM_ENGINE_SHA=e5b3b071936870a0336254024742449b570926a4
-export PRISM_CI_SHA=044aa591f6361344b975b0bb0fd9dfb62c6e4fd0
+export PRISM_CI_SHA=93bfc0d81bd7adbab97f42f1ab7298afde2b0f8e
 ```
 
 ## 1 Check Environment
