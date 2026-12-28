@@ -35,7 +35,10 @@ class Phase1ProvisionAndSnapshotTests(unittest.TestCase):
         self.assertNotIn('tar -tzf "$HFILE" | grep -q', script)
         self.assertIn('TAR_LIST="$(tar -tzf "$HFILE")"', script)
 
-        # Verify large tar archive with >5000 entries does not fail with SIGPIPE under set -euo pipefail.
+        check = r'''grep -qE '^(\./)?(bin|lib)/' <<<"$TAR_LIST"'''
+        self.assertIn(check, script)
+
+        # Exercise the production here-string under pipefail with a large archive.
         with tempfile.TemporaryDirectory() as td:
             archive = Path(td) / 'helper.tar.gz'
             with tarfile.open(archive, 'w:gz') as tf:
@@ -46,7 +49,7 @@ class Phase1ProvisionAndSnapshotTests(unittest.TestCase):
             res = subprocess.run(
                 [
                     'bash', '-c',
-                    'set -euo pipefail; TAR_LIST="$(tar -tzf "$1")"; printf "%s\\n" "$TAR_LIST" | grep -qE "^(\\./)?(bin|lib)/"',
+                    'set -euo pipefail; TAR_LIST="$(tar -tzf "$1")"; ' + check,
                     '--', str(archive),
                 ],
                 capture_output=True,
