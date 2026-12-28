@@ -216,7 +216,7 @@ test('ten synthetic kickoff cases traverse role, guard, task, evidence and mock 
 
 test('auto repair checks all blockers including #17, before probes and after a patch', async () => {
   const fixes = Array.from({ length: 16 }, (_, i) => ({ code: 'REPAIR_' + i, owner: 'ai' }));
-  for (const code of ['BUDGET_ALLOCATION_OVER', 'PRE_HG1_BUDGET_REACHED']) {
+  for (const code of ['BUDGET_ALLOCATION_OVER', 'PRE_HG1_BUDGET_REACHED', 'PRE_HG1_BUDGET_INSUFFICIENT']) {
     const blocked = { status: 'MECHANICAL_BLOCKED', blocked_reasons: [...fixes, { code, owner: 'human' }] };
     const direct = host({ evidence: [blocked] });
     const r = await direct.run({ findings: FINDINGS, probe_models: true });
@@ -226,6 +226,8 @@ test('auto repair checks all blockers including #17, before probes and after a p
     const repair = host({ evidence: [{}, blocked], replies: { pre_hg1_repair: [fix(10, 12)] } });
     const next = await repair.run({ findings: [...FINDINGS, { ...FINDINGS[0], id: 'F2' }] });
     assert.equal(next.report.short_circuited_at, 'repair_budget');
+    assert.equal(next.report.blocked_reasons[16].code, code);
+    assert.ok(next.archive['RalplanEvidence.json']);
     assert.deepEqual(repair.modes(), ['pre_hg1_repair']);
     writeFileSync('verify/run_work.py', 'LIMIT_MIN = 10\n');
     forgetBaseline();
@@ -500,10 +502,16 @@ test('a scoped repair commits once, then everything is re-measured without cache
   assert.ok(calls.at(-1).cmd.includes('--no-cache') && !calls[1].cmd.includes('--no-cache'));
 
   forgetBaseline();
-  const failing = host({ replies: { pre_hg1_repair: [fix(12, 13)] }, evidence: [{}, {}, { status: 'MECHANICAL_BLOCKED' }] });
+  const final = { status: 'MECHANICAL_BLOCKED', unverified_works: ['W_core'],
+    pre_hg1_estimate: { known_cpu_ms: 11220000, insufficient: true },
+    blocked_reasons: [{ code: 'PRE_HG1_BUDGET_INSUFFICIENT', actual: '187 / 91', owner: 'human' }] };
+  const failing = host({ replies: { pre_hg1_repair: [fix(12, 13)] }, evidence: [{}, {}, final] });
   const stopped = (await failing.run({ findings: FINDINGS, fast_check_steps: true })).report;
   assert.deepEqual([stopped.status, stopped.short_circuited_at], ['MECHANICAL_BLOCKED', 'pre_consensus_full_check']);
   assert.ok(!failing.modes().includes('pre_hg1_critic'));
+  assert.deepEqual(stopped.unverified_works, ['W_core']);
+  assert.deepEqual(stopped.pre_hg1_estimate, final.pre_hg1_estimate);
+  assert.equal(stopped.blocked_reasons[0].code, 'PRE_HG1_BUDGET_INSUFFICIENT');
 });
 
 test('an unapproved relaxation or an unreadable diff quarantines the step commit and restores HEAD', async () => {
@@ -712,6 +720,17 @@ test('K-48 / RC3-03 / RC3-01: base_revision with full spot-checked cache skips r
   const evCalls2 = evidenceCalls(repaired.log);
   assert.equal(evCalls2.length, 3, 'repaired run must still run full uncached verification before Critic');
   assert.ok(evCalls2.at(-1).cmd.includes('--no-cache'));
+
+  forgetBaseline();
+  const blocked = { status: 'MECHANICAL_BLOCKED', unverified_works: ['W_a'],
+    blocked_reasons: [{ code: 'PRE_HG1_BUDGET_REACHED', owner: 'human', actual: '780 / 780' }] };
+  const stopped = host({ replies: { pre_hg1_repair: [fix(12, 14)] }, evidence: [spotEvidence, spotEvidence, blocked] });
+  const result = await stopped.run({ findings: FINDINGS, fast_check_steps: false });
+  assert.equal(result.report.short_circuited_at, 'pre_consensus_full_check');
+  assert.equal(result.report.blocked_reasons[0].code, 'PRE_HG1_BUDGET_REACHED');
+  assert.deepEqual(result.report.unverified_works, ['W_a']);
+  assert.deepEqual(stopped.modes(), ['pre_hg1_repair']);
+  assert.ok(result.archive['RalplanEvidence.json']);
 });
 
 test('RB3-02 / K-47 / RC3-02: audit_oracles pre-validates verify/ before Planner, attaches audit on iter 1, and handles large text + binary GDS', async () => {

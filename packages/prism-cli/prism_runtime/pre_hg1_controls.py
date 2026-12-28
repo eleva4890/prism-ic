@@ -15,8 +15,7 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Any, NamedTuple
-import yaml
+from typing import Any, Callable, NamedTuple
 
 from prism_core.canonical import digest
 from prism_core.work_contract import (
@@ -27,7 +26,9 @@ from prism_core.work_contract import (
     validate_oracle_path,
 )
 
-from .documents import parse_json, parse_quantities
+from .documents import parse_json
+from .oracle_cpu import Samples, observe
+from .pre_hg1_cache_keys import _compute_work_control_cache_key
 from .pre_hg1_ledger import compute_runtime_hmac, resolve_runtime_hmac_key
 from .oracle_runner import (
     FIXTURES_PREFIX,
@@ -80,7 +81,7 @@ def exec_in_sandbox(
         return _exec_oracle(scratch, oracle_cmd, env, timeout=timeout, toolchain_env=toolchain_env)
 
 
-def probe_l1_oracle_controls(files: Files, l1_cmd: str, commit: str, *, timeout: int = 120) -> dict[str, Any]:
+def probe_l1_oracle_controls(files: Files, l1_cmd: str, commit: str, *, timeout: int = 120, check_cpu: Callable[[], None] | None = None) -> dict[str, Any]:
     """Optional frozen positive/negative fixture controls for `verify/run_l1.py` under `verify/fixtures/L1/{good,bad}/`."""
     l1_prefix = f'{FIXTURES_PREFIX}L1/'
     if not any(k.startswith(l1_prefix) for k in files):
@@ -109,6 +110,8 @@ def probe_l1_oracle_controls(files: Files, l1_cmd: str, commit: str, *, timeout:
 
     tc_env = resolve_oracle_toolchain_env(files)
     for variant, expect_clean in (('good', True), ('bad', False)):
+        if check_cpu:
+            check_cpu()
         try:
             meas = exec_in_sandbox(
                 files, overlays[variant], l1_cmd, {'PRISM_STAGE': 'L1', 'PRISM_COMMIT': commit},
@@ -155,103 +158,6 @@ def _map_fixture_overlay(
     return overlay
 
 
-_PROSE_ONLY_KEYS = frozenset({'description', 'note', 'notes', 'comment', 'comments', 'rationale', 'summary', 'title'})
-
-
-def _strip_top_prose_keys(obj: Any) -> Any:
-    """RA1-11: Strip prose-only keys ONLY at the top level of an object (never inside must/checks/fixtures)."""
-    if isinstance(obj, dict):
-        return {k: v for k, v in obj.items() if k not in _PROSE_ONLY_KEYS}
-    return obj
-
-
-def _hash_governance_file(path: str, raw: bytes) -> str:
-    """K-46 / RA3-03: Parse YAML governance files via yaml.safe_load so comments are stripped while quoted `#` stays."""
-    if path.endswith(('.yaml', '.yml')):
-        try:
-            parsed_y = yaml.safe_load(raw.decode('utf-8'))
-            return sha256(json.dumps(parsed_y, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
-        except (UnicodeDecodeError, yaml.YAMLError, TypeError, ValueError):
-            return sha256(raw).hexdigest()
-    return sha256(raw).hexdigest()
-
-
-def _compute_work_control_cache_key(
-    wid: str,
-    files: Files,
-    plan: dict[str, Any],
-    compiled_graph: dict[str, Any],
-    *,
-    check_mode: str,
-) -> str:
-    """Semantic content hash for per-Work Pre-HG1 control/probe caching (V-20 / H-5).
-
-    Excludes top-level prose/comments in `governance/budget.yaml`, `governance/plan.json`, and
-    `governance/contract.json` so editing descriptions never invalidates Work caches, while
-    binding full semantic governance (must, reserve, reserve_policy, write_scope, timeouts,
-    upstream workspace/fixtures) so any functional edit always invalidates the cache (RA1-10/RA1-11).
-    """
-    up_works = list((compiled_graph['works'][wid].get('bind_upstream_works') or []))
-    gate_cfg = plan['atomic_gates'][wid]
-    sub_task = (plan.get('subagent_tasks') or {}).get(wid) or {}
-    prefixes = [
-        f'{FIXTURES_PREFIX}{wid}/',
-        f'workspace/cells/{wid}/',
-    ] + [f'{FIXTURES_PREFIX}{up}/' for up in up_works] + [f'workspace/cells/{up}/' for up in up_works]
-    oracle_runtime = _oracle_runtime_files(files)
-    relevant: dict[str, str] = {}
-    for k, v in sorted(oracle_runtime.items()):
-        relevant[k] = sha256(v).hexdigest()
-    for k, v in sorted(files.items()):
-        if any(k.startswith(pref) for pref in prefixes) or (
-            k.startswith('workspace/') and not k.startswith('workspace/cells/')
-        ):
-            relevant[k] = sha256(v).hexdigest()
-
-    # Semantic governance slice (top-level prose/comments excluded; other Works' allocations excluded)
-    sem_gov: dict[str, Any] = {
-        'write_scope': list(sub_task.get('write_scope') or []),
-        'timeouts': plan.get('timeouts'),
-    }
-    # K-46 / RA3-03: Hash ALL remaining governance/* files (connections.json, rf_wiring.json, floorplan.yaml,
-    # dag.yaml, connectivity.yaml, assumptions.yaml, toolchain.json, etc.). For YAML files, parse with
-    # yaml.safe_load so YAML comments are stripped accurately while `#` inside quoted scalars is preserved!
-    _handled_gov = {'governance/contract.json', 'governance/budget.yaml', 'governance/plan.json'}
-    for k, v in sorted(files.items()):
-        if not k.startswith(GOVERNANCE_PREFIX) or k in _handled_gov:
-            continue
-        relevant[k] = _hash_governance_file(k, v)
-    if 'governance/contract.json' in files:
-        try:
-            c_doc = parse_json(files['governance/contract.json'])
-            # RA2-05: Hash full parsed contract (top-level prose only stripped), not just pdk/must
-            sem_gov['contract'] = _strip_top_prose_keys(c_doc)
-        except ValueError:
-            relevant['governance/contract.json'] = sha256(files['governance/contract.json']).hexdigest()
-    if 'governance/budget.yaml' in files:
-        try:
-            b_doc = parse_quantities(files['governance/budget.yaml'])
-            allocs = b_doc.get('allocations') if isinstance(b_doc.get('allocations'), dict) else {}
-            watched_works = [wid, *(str(r) for r in (gate_cfg.get('reads_allocations_of') or []))]
-            sem_gov['budget'] = {
-                'total': b_doc.get('total'),
-                'reserve': b_doc.get('reserve'),
-                'reserve_policy': b_doc.get('reserve_policy'),
-                'allocations': {w: allocs.get(w) for w in sorted(set(watched_works)) if w in allocs},
-            }
-        except ValueError:
-            relevant['governance/budget.yaml'] = sha256(files['governance/budget.yaml']).hexdigest()
-
-    return digest({
-        'schema': 'prism.pre-hg1-work-cache-key/v2',
-        'work': wid,
-        'check_mode': check_mode,
-        'gate': _strip_top_prose_keys(gate_cfg),
-        'governance_semantic': sem_gov,
-        'files': relevant,
-    })
-
-
 def select_spot_check_work(work_ids: list[str], *, seed: str) -> str:
     """Deterministically select 1 Work for H-5 pre-Critic spot re-verification."""
     if not work_ids:
@@ -286,6 +192,17 @@ def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str) -> dict[s
         return doc
     except (OSError, ValueError):
         return None
+
+
+def _cached_control(cache_dir: Path | None, wid: str, key: str, inputs: str) -> dict[str, Any] | None:
+    entry = _read_work_cache(cache_dir, wid, key)
+    if entry and entry.get('input_digest') == inputs and entry.get('control_passed') is True and isinstance(entry.get('control_result'), dict):
+        return entry
+    return None
+
+
+def has_cached_probe(entry: dict[str, Any] | None) -> bool:
+    return bool(entry and 'real_probe_passed' in entry and isinstance(entry.get('real_probe_detail'), str))
 
 
 def _write_work_cache(cache_dir: Path | None, wid: str, cache_key: str, entry: dict[str, Any]) -> None:
@@ -333,6 +250,7 @@ class _Controls:
     commit: str
     timeout: int
     check_mode: str
+    input_digest: str = ''
     toolchain_env: Any = None
     good: dict[str, Files] = field(default_factory=dict)
     bad: dict[str, Files] = field(default_factory=dict)
@@ -375,8 +293,8 @@ def _load_fixtures(run: _Controls, wid: str, *, cache_dir: Path | None, use_cach
     ck = _compute_work_control_cache_key(wid, run.files, run.plan, run.compiled_graph, check_mode=run.check_mode)
     run.cache_keys[wid] = ck
     if use_cache and cache_dir is not None:
-        cached = _read_work_cache(cache_dir, wid, ck)
-        if cached and cached.get('control_passed') is True and isinstance(cached.get('control_result'), dict):
+        cached = _cached_control(cache_dir, wid, ck, run.input_digest)
+        if cached:
             run.results[wid] = dict(cached['control_result'])
             if is_neg_only:
                 run.negative_only[wid] = neg_reason
@@ -643,6 +561,54 @@ def _check_coupled_failures(run: _Controls, failed: dict[tuple[str, str, str], s
             ))
 
 
+def _spot_work(files: Files, work_ids: list[str], use_cache: bool) -> str:
+    if not use_cache or len(work_ids) <= 1:
+        return ''
+    seed = digest({k: sha256(v).hexdigest() for k, v in sorted(files.items())})
+    return select_spot_check_work(work_ids, seed=seed)
+
+
+def _input_digest(files: Files, timeout: int, commit: str) -> str:
+    # The sandbox exposes the literal plan, not only its semantic slice. Other
+    # Works' isolated fixture directories are not mounted in this sandbox.
+    return digest({'commit': commit, 'timeout': timeout, 'files': {
+        k: sha256(v).hexdigest() for k, v in files.items() if not k.startswith(FIXTURES_PREFIX)
+    }})
+
+
+def scheduled_costs(
+    files: Files, plan: dict[str, Any], compiled_graph: dict[str, Any], work_ids: list[str], *,
+    check_mode: str, cache_dir: Path | None, use_cache: bool, timeout: int, commit: str, history: dict[str, Any],
+) -> tuple[str, str, dict[str, int | None]]:
+    """Price planned calls only. A structural integration node does not launch an oracle."""
+    prefixes = tuple(f'{FIXTURES_PREFIX}{w}/' for w in work_ids)
+    controls = any(k.startswith(prefixes) for k in files)
+    mode = check_mode + ('/controls' if controls else '/dag')
+    past = history.get(mode, {})
+    costs: dict[str, int | None] = {'other': past.get('other')}
+    spot = _spot_work(files, work_ids, use_cache and controls)
+    inputs = _input_digest(files, timeout, commit)
+    for wid in work_ids:
+        if not controls:
+            costs['dag_work:' + wid] = past.get('dag_work:' + wid)
+            continue
+        cached = None
+        if use_cache and wid != spot:
+            key = _compute_work_control_cache_key(wid, files, plan, compiled_graph, check_mode=check_mode)
+            cached = _cached_control(cache_dir, wid, key, inputs)
+        if not cached:
+            costs['controls:' + wid] = past.get('controls:' + wid)
+        if not has_cached_probe(cached):
+            costs['probes:' + wid] = past.get('probes:' + wid)
+    if isinstance(plan.get('integration_gate'), dict):
+        iid = resolve_top_integration_node(plan, require_unambiguous=True)
+        if iid and any(k.startswith(f'{FIXTURES_PREFIX}{iid}/') for k in files):
+            costs['integration:' + iid] = past.get('integration:' + iid)
+        if iid and not controls:
+            costs['dag_integration:' + iid] = past.get('dag_integration:' + iid)
+    return mode, spot, costs
+
+
 def probe_work_oracle_controls(
     files: Files,
     plan: dict[str, Any],
@@ -656,29 +622,25 @@ def probe_work_oracle_controls(
     check_mode: str = 'full',
     cache_dir: Path | None = None,
     use_cache: bool = False,
+    check_cpu: Callable[[], None] | None = None,
+    cpu_samples: Samples | None = None,
     progress_emitter: Any = None,
 ) -> dict[str, Any]:
-    """Verify every Work oracle discriminates frozen positive (`good/`) vs negative (`bad/`) fixtures.
-
-    Supports:
-    - Whole-Work controls (`verify/fixtures/<WorkID>/{good,bad}/`)
-    - Per-check controls (`verify/fixtures/<WorkID>/checks/<check_id>/{good,bad}/`)
-    - Formal downstream `negative_only` controls (V-14): when `pre_hg1_control_mode == "negative_only"`
-      on a Work bound to an upstream Work, only `bad/` fixtures are required before HG1 while `good/`
-      is explicitly recorded as deferred until post-HG1 implementation.
-    - Per-Work content-hash caching (V-20) when `use_cache=True` and `cache_dir` is provided.
-    """
+    """Check whole-Work/per-check fixtures, including downstream negative_only and sampled cache hits."""
     work_prefixes = tuple(f'{FIXTURES_PREFIX}{wid}/' for wid in work_ids)
     if not any(k.startswith(work_prefixes) for k in files):
         return {'present': False, 'passed': False, 'results': {}, 'failures': [], 'negative_only_works': {}, 'cache_hits': []}
 
     run = _Controls(files, plan, budget, compiled_graph, commit, timeout, check_mode)
-    # RC1-06 (H-5): When cache is enabled across multiple Works, deterministically spot-check 1 Work without cache
-    # Seeded by content-addressed tree digest (independent of Git commit timestamps for full determinism).
-    spot_seed = digest({k: sha256(v).hexdigest() for k, v in sorted(files.items())})
-    spot_wid = select_spot_check_work(work_ids, seed=spot_seed) if (use_cache and len(work_ids) > 1) else ''
+    run.input_digest = _input_digest(files, timeout, commit)
+    spot_wid = _spot_work(files, work_ids, use_cache)
     for wid in work_ids:
         _load_fixtures(run, wid, cache_dir=cache_dir, use_cache=(use_cache and wid != spot_wid))
+    # Invalidate a previous success before a forced or sampled measurement, even on interruption.
+    if cache_dir is not None:
+        for wid, key in run.cache_keys.items():
+            if wid not in run.cache_hits and _read_work_cache(cache_dir, wid, key):
+                (cache_dir / f'{wid}-{key[:24]}.json').unlink(missing_ok=True)
     jobs: list[_Job] = []
     for wid in work_ids:
         if wid not in run.failures and wid not in run.cache_hits:
@@ -704,6 +666,8 @@ def probe_work_oracle_controls(
                 sig_to_rep[sig] = job
 
         def _exec_raw(job: _Job) -> tuple[dict[str, Any] | None, str | None]:
+            if check_cpu:
+                check_cpu()
             if job.variant == 'bad':
                 trivial = _trivial_fixture_error(job.fixture)
                 if trivial:
@@ -753,8 +717,17 @@ def probe_work_oracle_controls(
                 skeleton_status='Running',
                 work_states=dict(live_states),
             )
+
+        def timed_control(job: _Job) -> tuple[dict[str, Any] | None, str | None]:
+            key = 'controls:' + job.wid
+            with observe(cpu_samples, key):
+                result = _exec_raw(job)
+                if result[1] is not None and cpu_samples is not None:
+                    cpu_samples[key].append(None)
+                return result
+
         with ThreadPoolExecutor(max_workers=max(1, min(8, int(max_workers)))) as pool:
-            fut_to_sig = {pool.submit(_exec_raw, rep): sig for sig, rep in rep_items}
+            fut_to_sig = {pool.submit(timed_control, rep): sig for sig, rep in rep_items}
             for fut in as_completed(fut_to_sig):
                 sig = fut_to_sig[fut]
                 meas_by_sig[sig] = fut.result()
@@ -819,7 +792,7 @@ def probe_work_oracle_controls(
         for wid in work_ids:
             if wid not in run.failures and wid not in run.cache_hits and wid in run.cache_keys and wid in run.results:
                 _write_work_cache(cache_dir, wid, run.cache_keys[wid], {
-                    'control_passed': True,
+                    'input_digest': run.input_digest, 'control_passed': True,
                     'control_result': run.results[wid],
                 })
 
@@ -849,6 +822,7 @@ def probe_integration_oracle_controls(
     *,
     timeout: int = 120,
     check_mode: str = 'full',
+    check_cpu: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Verify frozen `integration_gate` oracle discriminates `verify/fixtures/<TopIntegrationID>/{good,bad}/` (A-1 / K-11)."""
     ig = plan.get('integration_gate')
@@ -943,6 +917,8 @@ def probe_integration_oracle_controls(
         'bad': 'Unrun',
     }
     for variant in variants:
+        if check_cpu:
+            check_cpu()
         expected = 'Pass' if variant == 'good' else 'Fail'
         try:
             meas = exec_in_sandbox(

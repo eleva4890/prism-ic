@@ -88,9 +88,9 @@ def _validate_compute_and_abort(plan):
     min_usd = 0 if billing_mode in ('subscription', 'included') else 1
     _int_range(cb['hard_cap_usd_cents'], 'compute_budget.hard_cap_usd_cents', min_usd, 100_000_000)
     _int_range(cb['max_tokens'], 'compute_budget.max_tokens', 1000, 10_000_000_000)
-    max_cpu = _int_range(cb['max_cpu_minutes'], 'compute_budget.max_cpu_minutes', 1, 1_000_000)
+    _int_range(cb['max_cpu_minutes'], 'compute_budget.max_cpu_minutes', 1, 1_000_000)
     if 'pre_hg1_max_cpu_minutes' in cb:
-        _int_range(cb['pre_hg1_max_cpu_minutes'], 'compute_budget.pre_hg1_max_cpu_minutes', 1, max_cpu)
+        _int_range(cb['pre_hg1_max_cpu_minutes'], 'compute_budget.pre_hg1_max_cpu_minutes', 1, 1_000_000)
     _int_range(cb['reserve_pct'], 'compute_budget.reserve_pct', 5, 40)
     warn = _int_range(cb['warn_pct'], 'compute_budget.warn_pct', 10, 99)
     stop = _int_range(cb['stop_pct'], 'compute_budget.stop_pct', 50, 100)

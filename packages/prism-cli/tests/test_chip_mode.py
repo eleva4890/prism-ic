@@ -121,6 +121,11 @@ class ChipModeTests(unittest.TestCase):
         self.assertEqual(cfg['mode'], 'chip')
         self.assertEqual(cfg['models'], CROSS_MODELS)
 
+        guide = (self.root / 'AGENTS.md').read_text()
+        self.assertIn('ralplan-evidence', guide)
+        self.assertIn('verify/fixtures/', guide)
+        self.assertIn('.agents/skills/prism-pre-hg1/SKILL.md', guide)
+
         # sync generates modelAliases and all 5 wrappers including pre-hg1.js
         settings = json.loads((self.root / SETTINGS).read_text(encoding='utf-8'))
         self.assertEqual(settings['modelAliases'], CROSS_MODELS)

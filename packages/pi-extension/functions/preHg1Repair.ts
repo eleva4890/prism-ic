@@ -17,7 +17,7 @@ import {
   writePersistedOwnerBase,
 } from './preHg1Cli.ts';
 import {
-  type BlockedReason, buildChartsFromEvidence, extractBlockedReasons, formatBlockedSummary, validateRoleModelsPolicy,
+  type BlockedReason, buildChartsFromEvidence, publishMechanicalStop, extractBlockedReasons, formatBlockedSummary, validateRoleModelsPolicy,
 } from './preHg1Dashboard.ts';
 import { hashJsonValue, loadValidCheckpoint, resolveVerifyTreeSha, saveCheckpoint } from './preHg1Resume.ts';
 import type { Fields, PreHg1Run, WorkflowResult } from './prismPreHg1.ts';
@@ -197,6 +197,7 @@ async function measureEvidence(run: PreHg1Run, checkMode: 'full' | 'fast', noCac
   );
   if (evidence.commit_sha !== run.commitSha) throw new Error('Evidence HEAD differs from the checked baseline. Restart before review.');
   if (typeof evidence.snapshot_sha256 === 'string') run.snapshotSha = evidence.snapshot_sha256;
+  await run.save('RalplanEvidence.json', evidence);
   run.lastCacheHits = cacheHits(evidence);
   return evidence;
 }
@@ -238,6 +239,7 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
     evidence = run.evidence = ckpt.evidence;
     if (typeof evidence.snapshot_sha256 === 'string') run.snapshotSha = evidence.snapshot_sha256;
     run.lastCacheHits = cacheHits(evidence);
+    await run.save('RalplanEvidence.json', evidence);
     run.resumedFromCheckpoint = true;
     if (ckpt.partial_blueprint) run.partialBlueprint = { ...ckpt.partial_blueprint };
     if (ckpt.completed_sections) run.completedSections = [...ckpt.completed_sections];
@@ -256,7 +258,6 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
     typeof evidence.min_reserve_permille === 'number' && Number.isSafeInteger(evidence.min_reserve_permille)
       ? evidence.min_reserve_permille
       : (opts.cliMinReservePermille ?? 150);
-  await run.save('RalplanEvidence.json', evidence);
   if (typeof evidence.budget_check_verdict === 'string') run.budgetVerdict = evidence.budget_check_verdict;
   const reserves = Array.isArray(evidence.axis_reserves) ? evidence.axis_reserves.filter(record) : [];
   if (reserves.length > 0) {
@@ -265,7 +266,7 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
   const reported = extractBlockedReasons(evidence.blocked_reasons);
   if (evidence.status === 'ESCALATED_INFEASIBLE') return stopInfeasible(run, reported, startMs, durationS);
   if (evidence.status === 'MECHANICAL_BLOCKED') return stopOrRepair(run, reported, startMs, durationS);
-  run.setStage('evidence', { status: 'done', elapsed_s: durationS, started_at_ms: undefined, detail: '機械検査 PASS' });
+  run.setStage('evidence', { status: 'done', elapsed_s: durationS, started_at_ms: undefined, detail: '機械検査 PASS・証拠準備完了。独立審議へ' });
   run.emitLive({
     ...ORACLE,
     action: 'Mechanical Evidence Ready',
@@ -307,7 +308,7 @@ function stopInfeasible(run: PreHg1Run, reported: BlockedReason[], startMs: numb
   return run.finish('ESCALATED_INFEASIBLE', 'feasibility_study', { tail: { blocked_reasons: blocked, summary_text: summary } });
 }
 const isHardStop = (b: BlockedReason) =>
-  ['FEASIBILITY_INFEASIBLE', 'RESERVE_BELOW_THRESHOLD', 'BUDGET_ALLOCATION_OVER', 'PRE_HG1_BUDGET_REACHED'].includes(b.code);
+  ['FEASIBILITY_INFEASIBLE', 'RESERVE_BELOW_THRESHOLD', 'BUDGET_ALLOCATION_OVER', 'PRE_HG1_BUDGET_REACHED', 'PRE_HG1_BUDGET_INSUFFICIENT', 'BLK-SKEL-DAG'].includes(b.code);
 function stopOrRepair(run: PreHg1Run, reported: BlockedReason[], startMs: number, durationS: number): WorkflowResult | null {
   const { findingQueue } = run;
   const blocked: BlockedReason[] = reported.length > 0 ? reported : [{
@@ -344,19 +345,8 @@ function stopOrRepair(run: PreHg1Run, reported: BlockedReason[], startMs: number
     });
     return null;
   }
-  run.setStage('evidence', { status: 'stopped', elapsed_s: durationS, started_at_ms: undefined, detail: '機械検査で停止' });
-  const summary = formatBlockedSummary(`Pre-HG1 は機械検査で止まりました（${inferenceNote(run)}）`, blocked, run.evidence.spec_coverage);
-  const skeleton = record(run.evidence.walking_skeleton_evidence) ? run.evidence.walking_skeleton_evidence : {};
-  const failed = new Set(Array.isArray(skeleton.failed_works) ? skeleton.failed_works.map(String) : []);
-  run.emitLive({
-    ...live,
-    action: 'Mechanical Evidence Blocked',
-    outcome: 'BLOCKED',
-    summary,
-    workMap: Object.fromEntries(run.workNodes.map(w => [w, failed.has(w) ? 'Fail' : 'DryRunPass'])),
-    preHg1: run.preHg1Summary({ ralplan_status: 'MECHANICAL_BLOCKED', skeleton_status: 'FAIL' }),
-  });
-  return run.finish('MECHANICAL_BLOCKED', 'walking_skeleton', { tail: { blocked_reasons: blocked, summary_text: summary } });
+  const tail = publishMechanicalStop(run, blocked, startMs, durationS, inferenceNote(run));
+  return run.finish('MECHANICAL_BLOCKED', 'walking_skeleton', { tail });
 }
 
 /** V-20 / H-5 / K-48: mandatory re-verification before Cross-Vendor Critic (uses H-5 spot-check when full cached pass already spot-checked 1 Work on an unchanged commit). */
@@ -384,6 +374,7 @@ export async function recheckBeforeConsensus(run: PreHg1Run, iteration: number):
   if (ready) return null;
   return run.finish(status === 'ESCALATED_INFEASIBLE' ? 'ESCALATED_INFEASIBLE' : 'MECHANICAL_BLOCKED', 'pre_consensus_full_check', {
     used: iteration, reserve: true, critic: null, detail: { timeout_handoffs: run.timeoutHandoffs },
+    tail: publishMechanicalStop(run, extractBlockedReasons(run.evidence.blocked_reasons), startMs, run.secondsSince(startMs)),
   });
 }
 
@@ -464,7 +455,7 @@ export async function runRepairStep(run: PreHg1Run, iteration: number, schema: J
   const reasons = extractBlockedReasons(evidence.blocked_reasons);
   if (reasons.some(isHardStop) || evidence.status === 'ESCALATED_INFEASIBLE')
     return run.finish(evidence.status === 'ESCALATED_INFEASIBLE' ? 'ESCALATED_INFEASIBLE' : 'MECHANICAL_BLOCKED',
-      'repair_budget', { used: iteration, tail: { blocked_reasons: reasons } });
+      'repair_budget', { used: iteration, tail: publishMechanicalStop(run, reasons, startMs, durationS) });
   const ready = evidence.status === 'EVIDENCE_READY';
   advanceFindings(run, iteration, record(patch.handoff) && patch.handoff.completed === true, ready);
   run.emitLive({

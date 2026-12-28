@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import errno
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import threading
@@ -24,6 +24,7 @@ from prism_core.work_contract import (
 from .budget_paths import _external_sidecar, _resolve_budget_paths
 from .documents import file_hashes, load_json, parse_json
 from .git_snapshot import Revision, require_external
+from .oracle_cpu import run_oracle_process
 from .oracle_artifacts import _collect_and_archive_artifacts
 from .oracle_tree import ORACLE_PREFIX, oracle_tree_digest
 from .toolchain_runner import resolve_oracle_toolchain_env, verify_measurement_toolchain_provenance
@@ -151,10 +152,12 @@ class BudgetAccountant:
         receipts_in: Path | str | None = None, receipts_out: Path | str | None = None,
         spent_usd_cents: int | None = None, spent_tokens: int | None = None,
         usage_verified: bool = True, status_only: bool = False, lock: Lock | None = None,
+        pre_hg1_cpu_ms: Callable[[], int] | None = None,
     ) -> None:
         self.root_path = root_path
         self.epoch = int(plan['epoch'])
         self.status_only = status_only
+        self.pre_hg1_cpu_ms = pre_hg1_cpu_ms
         self.lock = lock if lock is not None else Lock()
         self.total_policy = extract_plan_budget_policy(plan)
         self.work_policies = {wid: extract_plan_budget_policy(plan, work_id=wid) for wid in work_ids}
@@ -203,17 +206,19 @@ class BudgetAccountant:
         """Evaluate chip-wide (and optionally work-specific) budget compliance under ``self.lock``."""
         now_ns = time.monotonic_ns()
         in_flight_ms = sum(max(0, (now_ns - s_ns) // 1_000_000) for s_ns in self.in_flight_start_ns.values())
-        eff_cpu_ms = self.state['spent_cpu_ms'] + in_flight_ms
+        # A Pre-HG1 pass already meters this process and its children, including prior passes.
+        pre_hg1 = self.pre_hg1_cpu_ms is not None
+        eff_cpu_ms = self.pre_hg1_cpu_ms() if self.pre_hg1_cpu_ms else self.state['spent_cpu_ms'] + in_flight_ms
         eff_attempts = self.state['attempts_used'] + len(self.in_flight_start_ns) + extra_attempts
         eff_tok = int(self.state['spent_tokens']) if (self.caller_tok is not None or self.state['spent_tokens'] > 0) else None
         total_st = evaluate_compute_budget(
-            self.total_policy, spent_cpu_ms=eff_cpu_ms, spent_usd_cents=self.state['spent_usd_cents'],
+            self.total_policy, spent_cpu_ms=eff_cpu_ms, pre_hg1=pre_hg1, spent_usd_cents=self.state['spent_usd_cents'],
             attempts_used=eff_attempts, spent_tokens=eff_tok, usage_verified=self.usage_verified, enforce_stop_pct=True,
         )
         if pending_work is not None and pending_work in self.work_policies:
             work_att = self.state['attempts_by_work'].get(pending_work, 0) + (1 if pending_work in self.in_flight_start_ns else 0) + extra_attempts
             work_st = evaluate_compute_budget(
-                self.work_policies[pending_work], spent_cpu_ms=eff_cpu_ms, spent_usd_cents=self.state['spent_usd_cents'],
+                self.work_policies[pending_work], spent_cpu_ms=eff_cpu_ms, pre_hg1=pre_hg1, spent_usd_cents=self.state['spent_usd_cents'],
                 attempts_used=work_att, spent_tokens=eff_tok, usage_verified=self.usage_verified, enforce_stop_pct=True,
             )
             total_st = _merge_budget_statuses(work_st, total_st) if primary == 'work' else _merge_budget_statuses(total_st, work_st)
@@ -357,7 +362,7 @@ def _exec_oracle(
         'PATH': tc_path or os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'),
         'LC_ALL': 'C', 'HOME': str(fake_home), **tc_env, **art_env, **extra_env,
     }
-    proc = subprocess.run(cmd, cwd=scratch, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    proc = run_oracle_process(cmd, cwd=scratch, env=env, stdin=subprocess.DEVNULL, timeout=timeout)
     if proc.returncode != 0:
         raw_err = proc.stderr.decode('utf-8', errors='replace').strip()
         detail = ('...' + raw_err[-300:]) if len(raw_err) > 300 else raw_err

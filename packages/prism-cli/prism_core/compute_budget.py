@@ -136,6 +136,23 @@ def evaluate_pre_hg1_budget(
     }
 
 
+def estimate_pre_hg1_budget(
+    usage: dict[str, Any], costs_ms: dict[str, int | None], spot: str,
+) -> dict[str, Any]:
+    """Forecast only the planned calls. Unknown durations are never reported as zero."""
+    remaining = usage['pre_hg1_max_cpu_minutes'] * MS_PER_MINUTE - usage['spent_cpu_ms']
+    known = sum(require_nonneg_int(ms, key) for key, ms in costs_ms.items() if ms is not None)
+    missing = [key for key, ms in costs_ms.items() if ms is None]
+    return {
+        'spot_checked_work': spot or None, 'costs_ms': costs_ms, 'unknown': missing,
+        'estimated_cpu_ms': None if missing else known,
+        'estimated_cpu_minutes': None if missing else cpu_ms_to_minutes_ceil(known),
+        'known_cpu_ms': known, 'remaining_cpu_ms': max(0, remaining),
+        # The existing Pre-HG1 limit stops at equality, including at the end of a pass.
+        'insufficient': known >= remaining,
+    }
+
+
 def evaluate_compute_budget(
     policy: dict[str, Any],
     *,
@@ -146,6 +163,7 @@ def evaluate_compute_budget(
     spent_tokens: int | None = None,
     usage_verified: bool = True,
     enforce_stop_pct: bool = True,
+    pre_hg1: bool = False,
     label_prefix: str = 'budget',
 ) -> dict[str, Any]:
     """Evaluate all four compute budget axes using exact integer arithmetic only.
@@ -218,7 +236,15 @@ def evaluate_compute_budget(
 
     # 1. CPU axis (exact integer comparison in ms or minutes)
     max_cpu_ms = max_cpu_minutes * MS_PER_MINUTE
-    if use_ms_precision:
+    if pre_hg1:
+        pre = evaluate_pre_hg1_budget(policy, spent_pre_hg1_cpu_ms=cpu_ms_used)
+        max_cpu_minutes = pre['pre_hg1_max_cpu_minutes']
+        max_cpu_ms = max_cpu_minutes * MS_PER_MINUTE
+        if pre['budget_reached']:
+            violations.append('compute_budget_exceeded:pre_hg1_cpu_minutes')
+        elif pre['status'] == 'WARN':
+            warnings.append('compute_budget_warning:pre_hg1_cpu_minutes')
+    elif use_ms_precision:
         if cpu_ms_used * 100 > max_cpu_ms * eff_stop_pct:
             if eff_stop_pct == 100:
                 violations.append(f'compute_budget_exceeded:cpu_minutes ({cpu_min_used} > {max_cpu_minutes})')

@@ -760,6 +760,13 @@ def validate_ralplan_record(
     _classify_drift(
         risks, ralplan, expected_intent_sha256, expected_interview_policy_sha256, expected_snapshot_sha256,
     )
+    dag = (plan or {}).get('dag') or {}
+    required = dag.get('work_nodes')
+    if required:
+        executed = ws['executed_works']
+        allowed = ('Pass', 'Pending') if ws.get('oracle_controls_passed') is True else ('Pass',)
+        if sorted(executed) != sorted(required) or ws.get('budget_check_verdict') not in allowed:
+            ws = {**ws, 'dag_dry_run_passed': False}
     classify_mechanical_risks(
         risks, fe_report=last['feasibility_evidence']['report'], fe_eval=fe_eval, ws=ws, policy=policy, budget=budget,
     )

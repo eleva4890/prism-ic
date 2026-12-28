@@ -5,7 +5,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import os
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Callable
 
 from prism_core.assurance import independent_reviewer
 from prism_core.canonical import canonical, commit_sha, digest, hex_digest
@@ -19,6 +19,7 @@ from prism_core.work_contract import evaluate_work_gate, validate_oracle_path
 from . import approval
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities
 from .git_snapshot import Revision, commit_parents
+from .oracle_cpu import Samples, observe
 from .oracle_artifacts import (
     ARTIFACT_MANIFEST_SCHEMA as ARTIFACT_MANIFEST_SCHEMA,
     _collect_and_archive_artifacts as _collect_and_archive_artifacts,
@@ -45,7 +46,6 @@ from .oracle_tree import ORACLE_PREFIX as ORACLE_PREFIX, oracle_tree_digest as o
 from .progress import ProgressEmitter
 from .work_ledger import exclusive_work_ledgers
 from .toolchain_runner import resolve_oracle_toolchain_env
-
 
 def _verify_hg1_freeze(
     root_path: Path | str, *, repo_id: int | None, freeze_attestation: Path | str | None, allow_unfrozen_dry_run: bool,
@@ -76,7 +76,6 @@ def _verify_hg1_freeze(
         )
     return False
 
-
 def _load_frozen_governance(
     frozen_files: dict[str, bytes], *, timeout: int | None, include_models: bool = False,
     duration_hints_ms: dict[str, int] | None = None,
@@ -93,7 +92,6 @@ def _load_frozen_governance(
             models_cfg = p_doc['models']
     compiled = compile_execution_graph(nodes, plan, budget, models=models_cfg, duration_hints_ms=duration_hints_ms)
     return nodes, budget, plan, eff_timeout, compiled
-
 
 def run_work_oracle(
     root: Path | str, frozen_revision: str, candidate_revision: str, work_id: str, *,
@@ -188,7 +186,6 @@ def run_work_oracle(
             ))
         return out
 
-
 def _run_frontier_scheduler(ctx: DagRunState, *, max_workers: int, evi_by_work: dict[str, int]) -> None:
     """Execute ready Works asynchronously via the Dependency-Frontier scheduler."""
     f_state = init_frontier_state(ctx.compiled_graph)
@@ -255,7 +252,6 @@ def _run_frontier_scheduler(ctx: DagRunState, *, max_workers: int, evi_by_work: 
                     ctx.quarantined_works[q_wid] = q_roots
                     ctx.trace(q_wid, 'quarantined', done_ms, done_ms, quarantined_by=q_roots, emitter=ctx.emitter)
 
-
 def _run_wave_scheduler(ctx: DagRunState, *, max_workers: int) -> None:
     """Execute ready Works wave-by-wave via the static Wave scheduler with bounded concurrency."""
     for wave in parallel_work_waves(ctx.nodes):
@@ -316,9 +312,9 @@ def _run_wave_scheduler(ctx: DagRunState, *, max_workers: int) -> None:
                 emitter=ctx.emitter, reasons=None if passed else list(res['gate']['reasons']),
             )
 
-
 def run_chip_dag(
     root: Path | str, frozen_revision: str, candidate_revision: str | None = None, *,
+    pre_hg1_cpu_ms: Callable[[], int] | None = None, cpu_samples: Samples | None = None,
     repo_id: int | None = None, allow_unfrozen_dry_run: bool = False, status_only: bool = False,
     receipts_in: Path | str | None = None, receipts_out: Path | str | None = None,
     trial_ledger: Path | str | None = None, budget_ledger: Path | str | None = None,
@@ -333,6 +329,9 @@ def run_chip_dag(
     root_path = Path(root)
     frozen_commit = commit_sha(frozen_revision)
     candidate_commit = commit_sha(candidate_revision or frozen_revision)
+    if pre_hg1_cpu_ms is not None and (not allow_unfrozen_dry_run or candidate_commit != frozen_commit or repo_id is not None
+        or any(p is not None for p in (trial_ledger, budget_ledger, receipts_in, receipts_out))):
+        raise ValueError('Pre-HG1 CPU accounting requires a standalone unfrozen evidence pass')
     if not 1 <= int(max_workers) <= 8:
         raise ValueError('max_workers must be in [1, 8]')
     if scheduler not in ('frontier', 'wave'):
@@ -359,8 +358,7 @@ def run_chip_dag(
     tc_env = resolve_oracle_toolchain_env(frozen_files)
     with exclusive_work_ledgers(root_path, budget_ledger, trial_ledger, receipts_in, receipts_out, read_only=status_only) as session:
         active_receipts, active_integration_receipts, receipt_archived_artifacts = load_receipt_bundle(root_path, receipts_in)
-        # K-51: Apply verified owner-signed post-HG1 Oracle Amendments so ONLY affected stale_nodes re-run
-        # (and optionally switch verify/ to the approved amended_oracle_revision verified against new_oracle_tree_sha256).
+        # Restrict remeasurement to stale nodes of verified Oracle Amendments.
         applied_amendments: list[dict[str, Any]] = []
         amended_stale_nodes: list[str] = []
         acceptable_prior_oracles: set[str] = set()
@@ -393,7 +391,7 @@ def run_chip_dag(
         accountant = BudgetAccountant(
             root_path=root_path, plan=plan, work_ids=work_ids, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
             receipts_in=receipts_in, receipts_out=receipts_out, spent_usd_cents=spent_usd_cents,
-            spent_tokens=spent_tokens, usage_verified=usage_verified, status_only=status_only,
+            spent_tokens=spent_tokens, usage_verified=usage_verified, status_only=status_only, pre_hg1_cpu_ms=pre_hg1_cpu_ms,
         )
         emitter = init_progress_emitter(
             progress_emitter=progress_emitter, progress_out=progress_out, root_path=root_path, frozen_files=frozen_files,
@@ -402,21 +400,23 @@ def run_chip_dag(
         )
 
         def _worker(wid: str) -> dict[str, Any]:
-            return execute_timed_dag_work(
-                root_path=root_path, work_id=wid, plan=plan, budget=budget, compiled_graph=compiled_graph,
-                frozen_commit=frozen_commit, candidate_commit=candidate_commit, frozen_files=frozen_files,
-                candidate_files=candidate_files, changed_files=changed_files, oracle_sha=oracle_sha,
-                timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant, trial_ledger=trial_ledger,
-                exec_work_fn=_execute_work_in_isolated_scratch,
-            )
+            with observe(cpu_samples, 'dag_work:' + wid):
+                return execute_timed_dag_work(
+                    root_path=root_path, work_id=wid, plan=plan, budget=budget, compiled_graph=compiled_graph,
+                    frozen_commit=frozen_commit, candidate_commit=candidate_commit, frozen_files=frozen_files,
+                    candidate_files=candidate_files, changed_files=changed_files, oracle_sha=oracle_sha,
+                    timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant, trial_ledger=trial_ledger,
+                    exec_work_fn=_execute_work_in_isolated_scratch,
+                )
 
         def _execute_integration(ig_node: str) -> dict[str, Any]:
-            return execute_timed_dag_integration(
-                node_id=ig_node, plan=plan, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
-                frozen_files=frozen_files, candidate_files=candidate_files, union_scope=union_scope,
-                timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant,
-                exec_integ_fn=_execute_integration_in_isolated_scratch,
-            )
+            with observe(cpu_samples, 'dag_integration:' + ig_node):
+                return execute_timed_dag_integration(
+                    node_id=ig_node, plan=plan, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
+                    frozen_files=frozen_files, candidate_files=candidate_files, union_scope=union_scope,
+                    timeout=eff_timeout, art_out_path=art_out_path, accountant=accountant,
+                    exec_integ_fn=_execute_integration_in_isolated_scratch,
+                )
 
         ctx = DagRunState(
             nodes=nodes, plan=plan, budget=budget, compiled_graph=compiled_graph, work_ids=work_ids,
@@ -495,7 +495,6 @@ def run_chip_dag(
         if applied_amendments:
             out_report.update(applied_amendments=applied_amendments, amended_stale_nodes=amended_stale_nodes)
         return out_report
-
 
 def run_chip_pr_ci(
     root: Path | str, base_revision: str, head_revision: str, merge_revision: str, *,
