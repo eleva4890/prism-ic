@@ -113,6 +113,8 @@ jobs:
           printf '%s\n' 'uv==0.10.12 --hash=sha256:101481a1f48db6becf219914a591a588c0b3bfd05bef90768a5d04972bd6455e' > "$RUNNER_TEMP/uv.txt"
           "$RUNNER_TEMP/toolchain/bin/python" -I -m pip --isolated install --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/uv.txt"
           echo "$RUNNER_TEMP/toolchain/bin" >> "$GITHUB_PATH"
+      - name: Check isolated oracle execution with the system PATH
+        run: bash tools/ci-bubblewrap.sh acl python3-cryptography
       - name: Static analysis with verified development tools
         run: |
           set -euo pipefail
@@ -124,7 +126,6 @@ jobs:
           fi
           echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  $cache_dir/actionlint.tar.gz" | sha256sum -c -
           tar xzf "$cache_dir/actionlint.tar.gz" -C "$RUNNER_TEMP/toolchain/bin" actionlint
-          bash tools/ci-bubblewrap.sh acl python3-cryptography
           if [[ ! -f "$cache_dir/shellcheck_0.9.0-1_amd64.deb" ]]; then
             (cd "$cache_dir" && apt-get download shellcheck=0.9.0-1)
           fi
