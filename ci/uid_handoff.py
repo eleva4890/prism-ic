@@ -209,9 +209,6 @@ def _make_p101_chip_repo(path: Path) -> str:
                 },
             },
             'compute_budget': {
-                'billing_mode': 'subscription',
-                'hard_cap_usd_cents': 0,
-                'max_tokens': 100000,
                 'max_cpu_minutes': 60,
                 'reserve_pct': 15,
                 'warn_pct': 70,

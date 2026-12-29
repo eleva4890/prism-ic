@@ -653,8 +653,8 @@ def propose_chip_meso_transfer(
             w for w in allocations
             if w not in invalidated and ((dag_status.get('nodes') or {}).get(w) or {}).get('status') == 'Valid'
         ),
-        'net_regret_reduction_cents': meso_act['net_regret_reduction_cents'],
-        'stale_rework_cost_cents': meso_act['cost_cents'],
+        'net_regret_reduction_points': meso_act['net_regret_reduction_points'],
+        'stale_rework_cost_points': meso_act['cost_points'],
         'candidate_budget': updated_budget,
     }
     canonical(out_l1)

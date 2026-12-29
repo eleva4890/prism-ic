@@ -21,6 +21,17 @@ from .documents import parse_json
 PRE_HG1_CPU_LEDGER_SCHEMA = 'prism.pre-hg1-cpu-ledger/v1'
 
 
+def accounting_home() -> Path:
+    """Pi uses a disposable HOME. Resolve that case against the OS user, never the chip."""
+    home = Path.home()
+    if home.parent == Path('/var/tmp') and home.name.startswith('prism-pi.'):
+        import pwd
+        home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        if not home.is_absolute() or home.stat().st_uid != os.geteuid():
+            raise ValueError('persistent accounting home unavailable')
+    return home
+
+
 def resolve_runtime_hmac_key() -> bytes:
     """RA2-03 / RA3-05 / RA4-01: Keyed HMAC secret stored outside any chip repo (~/.prism/runtime-hmac.key, exact 0600, owner UID, non-symlink)."""
     env_key = os.environ.get('PRISM_CACHE_HMAC_KEY', '').strip()
@@ -28,7 +39,7 @@ def resolve_runtime_hmac_key() -> bytes:
         if len(env_key) < 32:
             raise ValueError('PRISM_CACHE_HMAC_KEY must be at least 32 characters')
         return env_key.encode('utf-8')
-    key_path = Path.home() / '.prism' / 'runtime-hmac.key'
+    key_path = accounting_home() / '.prism' / 'runtime-hmac.key'
     if key_path.is_symlink():
         raise ValueError('refusing symlinked HMAC key file')
     if key_path.exists():

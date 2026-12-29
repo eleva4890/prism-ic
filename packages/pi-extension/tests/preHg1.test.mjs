@@ -403,7 +403,7 @@ test('prismPreHg1Ralplan short-circuits on ESCALATED_INFEASIBLE with zero infere
   makeEnv(async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'prism-prehg1-inf-'));
     const intentFile = join(tmp, 'intent.json');
-    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Test Chip', epoch: 1 }));
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v2', project: 'Test Chip', epoch: 1 }));
     try {
       const { ctx, calls } = makeCtx({ evidenceStatus: 'ESCALATED_INFEASIBLE', evidenceExit: 1 });
       const { report } = await prismPreHg1Ralplan.run({ intent_path: intentFile }, ctx);
@@ -420,7 +420,7 @@ test('prismPreHg1Ralplan passes HEAD chip context, uses 600s chip timeout, valid
   makeEnv(async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'prism-prehg1-ctx-'));
     const intentFile = join(tmp, 'intent.json');
-    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Test Chip', epoch: 1 }));
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v2', project: 'Test Chip', epoch: 1 }));
     try {
       const { ctx, calls, getLastPlanInput, getLastRalplan } = makeCtx();
       const { report, archive } = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_workers: 2 }, ctx);
@@ -451,7 +451,7 @@ test('prismPreHg1Ralplan preserves Challenger REVISE round in Ralplan.json and s
   makeEnv(async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'prism-prehg1-rev-'));
     const intentFile = join(tmp, 'intent.json');
-    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Test Chip', epoch: 1 }));
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v2', project: 'Test Chip', epoch: 1 }));
     try {
       const { ctx, calls, getLastRalplan } = makeCtx({ challengeSeq: ['REVISE', 'PASS'] });
       const { report } = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 3 }, ctx);
@@ -476,7 +476,7 @@ test('prismPreHg1Ralplan uses explicit requires_repo_edit boolean on Critic and 
   makeEnv(async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'prism-prehg1-repo-'));
     const intentFile = join(tmp, 'intent.json');
-    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Test Chip', epoch: 1 }));
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v2', project: 'Test Chip', epoch: 1 }));
     try {
       // Repository edits need owner review. The Planner can only respond.
       const c1 = makeCtx({
@@ -519,7 +519,7 @@ test('prismPreHg1Ralplan exhausts cleanly on Critic REJECT when max_iterations i
   makeEnv(async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'prism-prehg1-rej-'));
     const intentFile = join(tmp, 'intent.json');
-    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Test Chip', epoch: 1 }));
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v2', project: 'Test Chip', epoch: 1 }));
     try {
       const { ctx, calls } = makeCtx({ criticSeq: ['REJECT'], macroSeq: [false] });
       const { report } = await prismPreHg1Ralplan.run({ intent_path: intentFile, max_iterations: 1 }, ctx);
@@ -672,7 +672,7 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
           W_analog: { write_scope: ['workspace/cells/W_analog/design.json'], architect: 'a', builder: 'b', reviewer: 'r', max_attempts: 3, escalation: 'hg2' },
           W_digital: { write_scope: ['workspace/cells/W_digital/design.json'], architect: 'a', builder: 'b', reviewer: 'r', max_attempts: 3, escalation: 'hg2' },
         },
-        compute_budget: { hard_cap_usd_cents: 5000, max_tokens: 1000000, max_cpu_minutes: 600, reserve_pct: 15, warn_pct: 80, stop_pct: 100 },
+        compute_budget: { max_cpu_minutes: 600, reserve_pct: 15, warn_pct: 80, stop_pct: 100 },
         abort_policy: { stagnation_limit: 3, physical_impossibility_pct: 30, max_oracle_failures: 2 },
         timeouts: { oracle_sec: 300, evidence_sec: 900 },
       }, null, 2) + '\n');
@@ -740,7 +740,7 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
       execFileSync('git', ['commit', '-q', '-m', 'pre-design chip with frozen oracle controls'], { cwd: repoDir });
 
       writeFileSync(intentFile, JSON.stringify({
-        schema: 'prism.intent-spec/v1',
+        schema: 'prism.intent-spec/v2',
         project: 'PreDesign BLE Test',
         epoch: 1,
         process_pdk: 'sky130A',
@@ -763,7 +763,7 @@ test('prismPreHg1Ralplan end-to-end against real PRISM CLI and temp Git repo (S-
           frozen_at_hg1: ['governance/', 'verify/'],
           delegated_to_ai: ['workspace/cells/'],
         },
-        spend_cap: { hard_cap_usd_cents: 5000, max_cpu_minutes: 600 },
+        compute_budget: { max_cpu_minutes: 600 },
         exclusions: [],
       }));
 
@@ -925,7 +925,7 @@ test('H-10, H-12a, PHY-005, PHY-006: interview stop uses real HEAD SHA, compares
     const savedState = process.env.PRISM_STATE_DIR;
     process.env.PRISM_STATE_DIR = join(tmp, 'state');
     const intentFile = join(tmp, 'intent.json');
-    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Test Chip' }));
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v2', project: 'Test Chip' }));
     try {
       // 1. Interview incomplete -> real HEAD SHA (not 0000...), ambiguity comparison, 6 dimensions
       const { ctx: stopCtx } = makeCtx({ interviewReady: false });
@@ -990,7 +990,7 @@ test('V-17..V-22 acceptance criteria: total timebox across retries, timeout hand
     const { runStructuredSubagent } = await import('../functions/structuredSubagent.ts');
     const tmp = mkdtempSync(join(tmpdir(), 'prism-v17-v22-'));
     const intentFile = join(tmp, 'intent.json');
-    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'Timebox Chip' }));
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v2', project: 'Timebox Chip' }));
     try {
       // Criterion 2: Even with 2 schema-repair retries, total elapsed time NEVER exceeds step timeoutMs!
       let fakeNow = 1_000_000;
@@ -1113,7 +1113,7 @@ test('r17: host-authoritative critic model prevents Gemini same_vendor_critic re
   makeEnv(async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'prism-r17-critic-'));
     const intentFile = join(tmp, 'intent.json');
-    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'demo' }));
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v2', project: 'demo' }));
     try {
       const { ctx, calls } = makeCtx({ interviewReady: true });
       const origShell = ctx.shell;
@@ -1189,7 +1189,7 @@ test('r22 J-03/J-04/J-05/J-07/V-26/V-28: initial MECHANICAL_BLOCKED repair entry
     const tmp = mkdtempSync(join(tmpdir(), 'prism-r22-ts-'));
     const intentFile = join(tmp, 'intent.json');
     const cacheDir = join(tmp, 'cache');
-    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v1', project: 'r22-chip' }));
+    writeFileSync(intentFile, JSON.stringify({ schema: 'prism.intent-spec/v2', project: 'r22-chip' }));
     try {
       // 1. J-04: pre-hg1-diff non-zero exit (e.g. invalid base_revision) halts fail-closed as DIFF_CHECK_FAILED!
       const { ctx: diffErrCtx } = makeCtx({ interviewReady: true });

@@ -12,3 +12,7 @@ def oracle_tree_digest(files):
     if not selected:
         raise ValueError('repository has no verify/ oracle files')
     return digest(file_hashes(selected))
+
+
+class GenerationChanged(ValueError):
+    """Discard the result without losing settled CPU charges."""

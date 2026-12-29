@@ -40,8 +40,6 @@ def _make_multi_work_budget_repo(
     stop_pct: int = 85,
     warn_pct: int = 70,
     max_attempts: int = 4,
-    billing_mode: str = 'subscription',
-    hard_cap_usd_cents: int = 0,
     sleep_ms: int = 0,
     epoch: int = 1,
     with_integration_gate: bool = False,
@@ -133,9 +131,8 @@ def _make_multi_work_budget_repo(
             for w in works
         },
         'compute_budget': {
-            'billing_mode': billing_mode,
-            'hard_cap_usd_cents': hard_cap_usd_cents,
-            'max_tokens': 500000,
+
+
             'max_cpu_minutes': max_cpu_minutes,
             'reserve_pct': 15,
             'warn_pct': warn_pct,
@@ -172,7 +169,8 @@ def _make_multi_work_budget_repo(
         'import json, os, time\n'
         'from pathlib import Path\n'
         f'if {int(sleep_ms)} > 0:\n'
-        f'    time.sleep({int(sleep_ms)} / 1000.0)\n'
+        f'    until = time.process_time() + {int(sleep_ms)} / 1000.0\n'
+        '    while time.process_time() < until: pass\n'
         'work = os.environ["PRISM_WORK_ID"]\n'
         'design = json.loads(Path(f"workspace/cells/{work}/design.json").read_text())\n'
         'art_dir = os.environ.get("PRISM_ARTIFACTS_DIR")\n'
@@ -226,26 +224,24 @@ class ComputeBudgetCorePolicyTests(unittest.TestCase):
 
     def test_all_four_axes_five_boundary_points_at_100_pct(self):
         base_policy = {
-            'billing_mode': 'metered',
-            'hard_cap_usd_cents': 1000,
+
+
             'max_cpu_minutes': 120,
-            'max_tokens': 500_000,
+
             'max_attempts': 4,
             'warn_pct': 80,
             'stop_pct': 100,
         }
         cases = [
             ('cpu_minutes', 'spent_cpu_ms', 120 * 60_000),
-            ('usd_cents', 'spent_usd_cents', 1000),
-            ('tokens', 'spent_tokens', 500_000),
             ('attempts', 'attempts_used', 4),
         ]
         for axis_tag, kw, cap in cases:
             with self.subTest(axis=axis_tag):
                 base_kw = {
                     'spent_cpu_ms': 0,
-                    'spent_usd_cents': 0,
-                    'spent_tokens': 0,
+
+
                     'attempts_used': 0,
                 }
                 # 1. Just below (cap - 1): allowed (WARN because >= 80% for cap >= 4)
@@ -290,73 +286,36 @@ class ComputeBudgetCorePolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compute_budget.extract_plan_budget_policy({})
 
-    def test_billing_mode_subscription_and_included_zero_usd_cap(self):
-        for mode in ('subscription', 'included'):
-            with self.subTest(billing_mode=mode):
-                pol = {
-                    'billing_mode': mode,
-                    'hard_cap_usd_cents': 0,
-                    'max_cpu_minutes': 60,
-                    'max_tokens': 100_000,
-                    'max_attempts': 4,
-                    'warn_pct': 70,
-                    'stop_pct': 85,
-                }
-                ok = compute_budget.evaluate_compute_budget(pol, spent_cpu_ms=0, spent_usd_cents=0, spent_tokens=0)
-                self.assertEqual(ok['status'], 'OK')
-                self.assertFalse(ok['hard_stop'])
-                self.assertEqual(ok['warnings'], [])
-                self.assertEqual(ok['violations'], [])
-
-                over = compute_budget.evaluate_compute_budget(pol, spent_cpu_ms=0, spent_usd_cents=1, spent_tokens=0)
-                self.assertEqual(over['status'], 'STOP')
-                self.assertTrue(over['hard_stop'])
-                self.assertEqual(over['violations'], ['compute_budget_exceeded:usd_cents (1 > 0)'])
-
     def test_stop_pct_85_exact_integer_boundaries(self):
         pol = {
-            'billing_mode': 'metered',
-            'hard_cap_usd_cents': 1000,
+
+
             'max_cpu_minutes': 120,  # 85% = 102 min = 6_120_000 ms
-            'max_tokens': 1003,      # 1003 * 85 = 85_255 -> 852 * 100 = 85_200 <= 85_255; 853 * 100 = 85_300 > 85_255
+            # 1003 * 85 = 85_255 -> 852 * 100 = 85_200 <= 85_255; 853 * 100 = 85_300 > 85_255
             'max_attempts': 4,
             'warn_pct': 70,
             'stop_pct': 85,
         }
         # CPU ms: 6_120_000 allowed (WARN), 6_120_001 stopped (STOP)
-        st_cpu_ok = compute_budget.evaluate_compute_budget(pol, spent_cpu_ms=6_120_000, spent_usd_cents=0, spent_tokens=0)
+        st_cpu_ok = compute_budget.evaluate_compute_budget(pol, spent_cpu_ms=6_120_000)
         self.assertFalse(st_cpu_ok['hard_stop'])
         self.assertEqual(st_cpu_ok['status'], 'WARN')
-        st_cpu_stop = compute_budget.evaluate_compute_budget(pol, spent_cpu_ms=6_120_001, spent_usd_cents=0, spent_tokens=0)
+        st_cpu_stop = compute_budget.evaluate_compute_budget(pol, spent_cpu_ms=6_120_001)
         self.assertTrue(st_cpu_stop['hard_stop'])
         self.assertEqual(st_cpu_stop['status'], 'STOP')
         self.assertTrue(any('compute_budget_exceeded:cpu_minutes' in v for v in st_cpu_stop['violations']))
 
-        # Non-divisible tokens: 852 allowed, 853 stopped (exact integer cross-multiplication)
-        st_tok_ok = compute_budget.evaluate_compute_budget(pol, spent_cpu_ms=0, spent_usd_cents=0, spent_tokens=852)
-        self.assertFalse(st_tok_ok['hard_stop'])
-        st_tok_stop = compute_budget.evaluate_compute_budget(pol, spent_cpu_ms=0, spent_usd_cents=0, spent_tokens=853)
-        self.assertTrue(st_tok_stop['hard_stop'])
-        self.assertTrue(any('compute_budget_exceeded:tokens' in v for v in st_tok_stop['violations']))
-
-        # USD cents: 850 allowed, 851 stopped
-        st_usd_ok = compute_budget.evaluate_compute_budget(pol, spent_cpu_ms=0, spent_usd_cents=850, spent_tokens=0)
-        self.assertFalse(st_usd_ok['hard_stop'])
-        st_usd_stop = compute_budget.evaluate_compute_budget(pol, spent_cpu_ms=0, spent_usd_cents=851, spent_tokens=0)
-        self.assertTrue(st_usd_stop['hard_stop'])
-        self.assertTrue(any('compute_budget_exceeded:usd_cents' in v for v in st_usd_stop['violations']))
-
         # HG2 Layer-0 compliance keeps 100% hard-cap compatibility when stop_pct is not enforced there
         self.assertEqual(
             hg2_dossier.evaluate_compute_budget_compliance({
-                'hard_cap_usd_cents': 1000,
-                'spent_usd_cents': 900,
+
+
                 'max_cpu_minutes': 120,
                 'spent_cpu_minutes': 110,
                 'attempts_used': 4,
                 'max_attempts': 4,
-                'max_tokens': 1003,
-                'spent_tokens': 950,
+
+
                 'usage_verified': True,
             }),
             [],
@@ -380,8 +339,8 @@ class ExplorationBudgetEnforcementTests(unittest.TestCase):
                 spent_cpu_ms=50_900,
                 attempts_used=1,
                 attempts_by_work={'W_a': 1},
-                spent_usd_cents=0,
-                spent_tokens=100,
+
+
             )
             budget_p.write_bytes(canonical(seed_doc) + b'\n')
 
@@ -438,7 +397,7 @@ class ExplorationBudgetEnforcementTests(unittest.TestCase):
             with self.subTest(scheduler=scheduler), TemporaryDirectory(prefix=f'prism-w2b-par-{scheduler}-') as td:
                 base = Path(td)
                 repo = base / 'chip'
-                # 4 works, max_workers=2, each oracle sleeps 120ms, cap=1m @ 85% (= 51_000ms).
+                # 4 works, max_workers=2, each oracle consumes 120ms of CPU, cap=1m @ 85% (= 51_000ms).
                 # Pre-seed 50_950ms so after the first 2 concurrent workers run (~120ms+ each),
                 # cumulative CPU exceeds 51_000ms and remaining works must be budget_stopped!
                 head, _plan, _bud = _make_multi_work_budget_repo(
@@ -565,18 +524,7 @@ class F3VerificationRegressionTests(unittest.TestCase):
                 _git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', '--no-ff', 'cand', '-m', 'merge')
                 merge_sha = _git(repo, 'rev-parse', 'HEAD')
 
-                clock = [1_000_000_000]
-                real_exec = oracle_runner._execute_work_in_isolated_scratch
-
-                def _stepped_exec(*args, **kwargs):
-                    res = real_exec(*args, **kwargs)
-                    clock[0] += step_ms * 1_000_000
-                    return res
-
-                with (
-                    patch.object(oracle_runner.time, 'monotonic_ns', side_effect=lambda: clock[0]),
-                    patch.object(oracle_runner, '_execute_work_in_isolated_scratch', side_effect=_stepped_exec),
-                ):
+                with patch('prism_runtime.oracle_cpu.Charge.measured', return_value=step_ms):
                     ci_rep = oracle_runner.run_chip_pr_ci(repo, base_sha, cand_sha, merge_sha, max_workers=1)
 
                 self.assertIs(ci_rep['can_tapeout'], False)
@@ -638,12 +586,11 @@ class F3VerificationRegressionTests(unittest.TestCase):
             rec_p = base / 'receipts.json'
             rep1 = oracle_runner.run_chip_dag(
                 repo, head, head,
-                allow_unfrozen_dry_run=True, receipts_out=rec_p, spent_tokens=912,
+                allow_unfrozen_dry_run=True, receipts_out=rec_p,
             )
             cpu1 = rep1['compute_budget_status']['usage']['spent_cpu_ms']
             self.assertGreater(cpu1, 0)
             self.assertEqual(rep1['compute_budget_status']['usage']['attempts_used'], 1)
-            self.assertEqual(rep1['compute_budget_status']['usage']['spent_tokens'], 912)
 
             empty_tl = base / 'new_trials.jsonl'
             rep2 = oracle_runner.run_chip_dag(
@@ -655,7 +602,6 @@ class F3VerificationRegressionTests(unittest.TestCase):
             u2 = rep2['compute_budget_status']['usage']
             self.assertEqual(u2['spent_cpu_ms'], cpu1)
             self.assertEqual(u2['attempts_used'], 1)
-            self.assertEqual(u2['spent_tokens'], 912)
 
         # 2B. Repeated runs with only receipts_in=R (no receipts_out/trial_ledger/budget_ledger) enforce max_attempts=2.
         with TemporaryDirectory(prefix='prism-f3-2b-') as td:
@@ -835,8 +781,8 @@ class F3VerificationRegressionTests(unittest.TestCase):
                     'spent_cpu_ms': 0,
                     'attempts_used': 0,
                     'attempts_by_work': {},
-                    'spent_usd_cents': 0,
-                    'spent_tokens': 0,
+
+
                 },
             },
         }
@@ -912,10 +858,17 @@ class F3VerificationRegressionTests(unittest.TestCase):
                         repo, head, bad_cand, 'W_a', allow_unfrozen_dry_run=True, trial_ledger=tl,
                     )
 
+    def test_legacy_budget_fields_require_explicit_migration(self):
+        for field in ('max_tokens', 'spent_tokens', 'billing_mode', 'spent_usd_cents', 'hard_cap_usd_cents'):
+            for value in (0, None, 50):
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, 'Legacy budget'):
+                    compute_budget.evaluate_compute_budget(
+                        {'max_cpu_minutes': 10, 'max_attempts': 2, field: value}, spent_cpu_ms=0)
+
     def test_f3_finding_6_hg2_budget_accounting_rejects_explicit_null_optional_keys(self):
         base_acct = {
-            'hard_cap_usd_cents': 1000,
-            'spent_usd_cents': 100,
+
+
             'max_cpu_minutes': 60,
             'spent_cpu_minutes': 10,
             'attempts_used': 1,
@@ -924,36 +877,12 @@ class F3VerificationRegressionTests(unittest.TestCase):
         }
         # Omitted optional keys -> accepted.
         self.assertEqual(hg2_dossier.evaluate_compute_budget_compliance(dict(base_acct)), [])
-        # Both present and exceeding -> violation reported.
-        self.assertEqual(
-            hg2_dossier.evaluate_compute_budget_compliance({**base_acct, 'max_tokens': 1000, 'spent_tokens': 1001}),
-            ['compute_budget_exceeded:tokens (1001 > 1000)'],
-        )
-        # Explicit None (null) in either or both optional keys must raise ValueError!
         for bad_patch in (
-            {'max_tokens': None, 'spent_tokens': 1001},
-            {'max_tokens': 1000, 'spent_tokens': None},
-            {'max_tokens': None, 'spent_tokens': None},
-            {'max_tokens': None},
-            {'spent_tokens': None},
-            {'billing_mode': None},
             {'usage_verified': None},
         ):
             with self.subTest(bad_patch=bad_patch):
                 with self.assertRaises(ValueError):
                     hg2_dossier.evaluate_compute_budget_compliance({**base_acct, **bad_patch})
-
-        # Direct evaluate_compute_budget policy with explicit null max_tokens or billing_mode must also fail closed.
-        with self.assertRaisesRegex(ValueError, 'max_tokens'):
-            compute_budget.evaluate_compute_budget(
-                {'hard_cap_usd_cents': 100, 'max_cpu_minutes': 10, 'max_attempts': 2, 'max_tokens': None},
-                spent_cpu_ms=0,
-            )
-        with self.assertRaisesRegex(ValueError, 'billing_mode'):
-            compute_budget.evaluate_compute_budget(
-                {'hard_cap_usd_cents': 100, 'max_cpu_minutes': 10, 'max_attempts': 2, 'billing_mode': None},
-                spent_cpu_ms=0,
-            )
 
 
 if __name__ == '__main__':

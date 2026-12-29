@@ -178,7 +178,7 @@ class PreHg1V14ToV22Tests(unittest.TestCase):
                 'atomic_gates': {
                     'W_div': {'corners': ['tt', 'ss', 'ff'], 'required_checks': ['idd', 'drc'], 'budget_axes': ['idd_ua']},
                 },
-                'compute_budget': {'hard_cap_usd_cents': 2000, 'max_cpu_minutes': 120, 'reserve_pct': 15, 'stop_pct': 85},
+                'compute_budget': {'max_cpu_minutes': 120, 'reserve_pct': 15, 'stop_pct': 85},
             }).encode(),
             'verify/run_div.py': (
                 'SH_IPHOTO_MAX_A = 1.0e-12\n'
@@ -197,7 +197,7 @@ class PreHg1V14ToV22Tests(unittest.TestCase):
                 'atomic_gates': {
                     'W_div': {'corners': ['tt', 'ff'], 'required_checks': ['idd', 'drc'], 'budget_axes': ['idd_ua']},
                 },
-                'compute_budget': {'hard_cap_usd_cents': 2000, 'max_cpu_minutes': 120, 'reserve_pct': 15, 'stop_pct': 85},
+                'compute_budget': {'max_cpu_minutes': 120, 'reserve_pct': 15, 'stop_pct': 85},
             }).encode(),
             'verify/run_div.py': (
                 'SHIELD_MIN_UM = 17\n'

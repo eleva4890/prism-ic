@@ -385,11 +385,11 @@ class DashboardTests(unittest.TestCase):
                 'recommended_transition': 'VERIFY_PENDING_CHECKS',
                 'dominant_uncertainty': 'coverage_mc',
                 'joint_defect_risk_ppm': 130000,
-                'stop_loss_cents': 131540,
-                'verify_net_cents': 125000,
-                'micro_net_cents': -42,
-                'meso_net_cents': -102,
-                'macro_net_cents': 62000,
+                'stop_loss_points': 131540,
+                'verify_net_points': 125000,
+                'micro_net_points': -42,
+                'meso_net_points': -102,
+                'macro_net_points': 62000,
                 'rationale': 'Pending Check 完了の情報価値が最大',
             },
         }))
@@ -400,7 +400,7 @@ class DashboardTests(unittest.TestCase):
             with_ev['evidence_summary']['regret_summary']['recommended_transition'],
             'VERIFY_PENDING_CHECKS',
         )
-        self.assertEqual(with_ev['evidence_summary']['regret_summary']['micro_net_cents'], -42)
+        self.assertEqual(with_ev['evidence_summary']['regret_summary']['micro_net_points'], -42)
         self.assertTrue(with_ev['evidence_summary']['dut_equivalence_ok'])
         self.assertEqual(len(with_ev['evidence_summary']['near_cliffs']), 1)
         self.assertEqual(len(with_ev['evidence_summary']['trials']), 2)
@@ -533,7 +533,7 @@ class DashboardTests(unittest.TestCase):
                 'loop_posterior': {
                     'decision': {'recommended_transition': 'HOLD_FOR_HUMAN_HG2', 'rationale': 'ok'},
                     'uncertainty': {'dominant_source': 'none', 'joint_defect_risk_ppm': 0},
-                    'regret': {'stop_loss_cents': 0, 'actions': {}},
+                    'regret': {'stop_loss_points': 0, 'actions': {}},
                 },
             }
             emit_hg2_dossier_progress(out, manifest=manifest, ssot=ssot, audit_md='# audit', review_md='# review')

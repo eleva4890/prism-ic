@@ -144,9 +144,9 @@ rules:
       },
     },
     compute_budget: {
-      billing_mode: 'subscription',
-      hard_cap_usd_cents: 0,
-      max_tokens: 500000,
+
+
+
       max_cpu_minutes: 120,
       reserve_pct: 15,
       warn_pct: 70,
@@ -503,7 +503,7 @@ test('W2-F1B: refine stops immediately with status=budget_stopped on compute_bud
         const parsed = JSON.parse(res.stdout);
         parsed.compute_budget_status = {
           ...(parsed.compute_budget_status || {}),
-          schema: 'prism.compute-budget-status/v1',
+          schema: 'prism.compute-budget-status/v2',
           status: 'STOP',
           hard_stop: true,
           violations: ['compute_budget_exceeded:cpu_minutes (6120001ms > 120m * 85%)'],

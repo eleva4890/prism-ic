@@ -226,7 +226,7 @@ async function runOracleWork(
       shellEnv.PRISM_PATCH_FILE = patchFile;
       cmd = `${cmd} --patch - < "$PRISM_PATCH_FILE"`;
     }
-    const timeoutMs = Math.max(120_000, ((req.timeoutSec ?? oracleSec) + 30) * 1000);
+    const timeoutMs = Math.max(120_000, req.stepTimeoutMs ?? 0, ((req.timeoutSec ?? oracleSec) + 30) * 1000);
     const result = await ctx.shell(cmd, { timeoutMs, env: shellEnv });
     if (result.exitCode === null || ![0, 1, 2].includes(result.exitCode) || Buffer.byteLength(result.stdout, 'utf8') > 524288) {
       throw new Error(`PRISM chip verification blocked: oracle-work (exit ${result.exitCode})`);

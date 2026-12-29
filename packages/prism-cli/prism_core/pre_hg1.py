@@ -32,7 +32,6 @@ from .pre_hg1_interview import (
     INTERVIEW_GATE_SCHEMA,
     QUESTION_KINDS,
     SPEC_COMPARATORS,
-    _BILLING_MODES,
     _clean_line,
     _fmt_permille_pct,
     _is_placeholder_text,
@@ -40,7 +39,7 @@ from .pre_hg1_interview import (
     _opt_line,
     _resolve_vendor,
     _safe_int,
-    _spend_cap_satisfied,
+    _compute_budget_satisfied,
     _string_list,
     build_spec_entry,
     check_planning_essentials,
@@ -85,7 +84,6 @@ __all__ = [
     'RALPLAN_STATUSES',
     'SPEC_COMPARATORS',
     'SPEC_COVERAGE_SCHEMA',
-    '_BILLING_MODES',
     '_clean_line',
     '_fmt_permille_pct',
     '_is_placeholder_text',
@@ -93,7 +91,7 @@ __all__ = [
     '_opt_line',
     '_resolve_vendor',
     '_safe_int',
-    '_spend_cap_satisfied',
+    '_compute_budget_satisfied',
     '_string_list',
     'build_spec_entry',
     'check_planning_essentials',
@@ -134,6 +132,8 @@ def evaluate_pre_hg1_gate(
     interview_skipped: bool = False,
 ) -> dict[str, Any]:
     """Authoritative Pre-HG1 readiness gate combining Stage-1 Interview, Hard-Spec coverage, and Stage-2 Ralplan."""
+    from .design_contract import validate_contract
+    validate_contract(plan or {}, intent_spec)
     skipped = bool(interview_skipped)
     iv = evaluate_interview_ambiguity(
         intent_spec,

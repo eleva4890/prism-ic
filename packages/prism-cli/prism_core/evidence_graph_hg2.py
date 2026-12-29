@@ -150,6 +150,11 @@ def add_layer0_risks(g: GraphBuilder, l0: dict[str, Any]) -> None:
                     'resolution': f'{nid} の全必須サインオフ工程を完了させること（Waiver 代替不可）',
                 },
             )
+    for index, reason in enumerate(l0.get('hard_blockers') or [], 1):
+        any_node_risk = True
+        g.add_node(f'RSK:l0:stop:{index}', 'Risk', 'mechanical', 'Top', 'Open', str(reason),
+                   dict(risk_class='HARD_BLOCKER', category='Layer 0', code=f'BLK-STOP-{index}',
+                        resolution='Resolve the recorded condition and repeat verification.'))
     if l0.get('all_can_tapeout') is False and not any_node_risk:
         unready = [str(n.get('id') or n.get('node') or '?') for n in raw_nodes if not n.get('can_tapeout')]
         g.add_node(
@@ -421,8 +426,6 @@ def add_reviewer_commentary(g: GraphBuilder, l1: dict[str, Any], aud: dict[str, 
 
 def signoff_budget_state(l0: dict[str, Any], attempt_budget: dict[str, Any] | None) -> dict[str, Any]:
     ba = (l0.get('budget_accounting') if isinstance(l0, dict) else None) or {}
-    hard_cap_cents = int(ba.get('hard_cap_usd_cents', 0))
-    spent_cents = int(ba.get('spent_usd_cents', 0))
     max_cpu_min = int(ba.get('max_cpu_minutes', 0))
     spent_cpu_min = int(ba.get('spent_cpu_minutes', 0))
     att_used = int((attempt_budget or {}).get('used', ba.get('attempts_used', 0)))
@@ -430,10 +433,7 @@ def signoff_budget_state(l0: dict[str, Any], attempt_budget: dict[str, Any] | No
     deadline = opt_str((attempt_budget or {}).get('deadline'), 64)
 
     return {
-        'hard_cap_usd_cents': hard_cap_cents,
-        'spent_usd_cents': spent_cents,
-        'remaining_usd_cents': max(0, hard_cap_cents - spent_cents),
-        'remaining_pct': int(round(max(0, hard_cap_cents - spent_cents) * 100 / max(1, hard_cap_cents))) if hard_cap_cents else 0,
+        'remaining_pct': max(0, max_cpu_min - spent_cpu_min) * 100 // max(1, max_cpu_min),
         'remaining_cpu_minutes': max(0, max_cpu_min - spent_cpu_min),
         'attempts_used': att_used,
         'attempts_max': att_max,

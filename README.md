@@ -191,6 +191,8 @@ See [Agent Onboarding](docs/agent-onboarding.md) for the full 4-step handoff fro
 
 ## Current Scope
 
+New generic-chip freezes require a [design contract and signed verifier distribution](docs/rev51-design-contract.ja.md) in Epoch 1. This path is experimental. Keep existing freezes on their pinned engine. Diagnosis and interview can start before the contract is complete.
+
 Generic chip HG1 freeze and formal Work release cover Epoch 1. Later Epochs support investigation, planning and reference dossiers only. Mock and Undine reference transitions are unchanged.
 
 PRISM distinguishes **verified framework capabilities** from **production tapeout authority**:

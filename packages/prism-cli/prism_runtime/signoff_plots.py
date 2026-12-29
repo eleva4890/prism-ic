@@ -625,7 +625,7 @@ def render_uncertainty_regret_svg(
 
     # Panel 2 (Right): Expected Regret Trajectory (Dimensionless Index Points)
     r_x0, r_x1 = 406.0, 700.0
-    regrets_pts = [float(t['expected_regret_cents']) / 100.0 for t in traj]
+    regrets_pts = [float(t['expected_regret_points']) for t in traj]
     y2_max = max(max(regrets_pts) * 1.18, 10.0)
 
     def rx_pos(idx: int) -> float:

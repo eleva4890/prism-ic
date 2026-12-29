@@ -17,7 +17,7 @@ with PRISM's Mixed-Signal IC invariants (zero I/O, zero floats, 100% chip/PDK-ag
    - Cascades `0ms` Merkle Early-Cutoff (`next == 'keep'`) nodes without consuming worker
      slots, immediately unlocking grandchildren in the same tick.
    - Orders contended frontier candidates deterministically by
-     `(-bottom_level_ms, -blast_radius, -bayesian_evi_cents, work_id)`.
+     `(-bottom_level_ms, -blast_radius, -bayesian_evi_points, work_id)`.
    - Quarantines only transitive downstream dependents on a Work failure so independent
      sibling branches complete and report measured donor slack for Meso Level-1 transfers.
 """
@@ -170,7 +170,7 @@ def compile_execution_graph(
     critical_path_ms = max((bottom_level_ms[w] for w in work_order), default=0)
     total_serial_ms = sum(own_cost_ms.values())
 
-    unit_stale_cents = int(((plan.get('regret_policy') or {}).get('stale_reverify_cost_usd_cents', 150)))
+    unit_stale_points = int(((plan.get('regret_policy') or {}).get('stale_reverify_weight', 150)))
     role_models = {str(k): str(v) for k, v in sorted((models or {}).items())}
 
     # V-31: Track explicit cross-Work allocation dependencies (`reads_allocations_of`)
@@ -208,7 +208,7 @@ def compile_execution_graph(
             'integration_dependents': sorted(integ_dependents[wid]),
             'blast_radius': blast_radius,
             'stale_nodes_for_meso': max(1, blast_radius),
-            'stale_reverify_cost_cents': max(1, blast_radius) * unit_stale_cents,
+            'stale_reverify_cost_points': max(1, blast_radius) * unit_stale_points,
             'declared_ports': list(by_id[wid].ports),
             'published_interface_ports': sorted(bound_ports_by_work[wid]),
             'own_cost_ms': own_cost_ms[wid],

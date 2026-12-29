@@ -145,7 +145,7 @@ class Monitor:
                 self.planning_activity = pa
             elif kind == 'budget' and type(event['run']) is int:
                 rows = [row for row in event['rows'] if set(row) == {'metric', 'value', 'limit', 'kind'}
-                        and row['metric'] in ('tokens', 'costUsd', 'durationMs', 'agentLaunches')
+                        and row['metric'] in ('durationMs', 'agentLaunches')
                         and row['kind'] in ('soft', 'hard')
                         and all(type(row[k]) in (int, float) and 0 <= row[k] < 2**53 for k in ('value', 'limit'))]
                 self.usage = dict(run=event['run'], rows=rows[:8]) if rows else None

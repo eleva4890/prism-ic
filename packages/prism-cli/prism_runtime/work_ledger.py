@@ -109,6 +109,10 @@ class WorkLedgerSession:
         if self.active:
             for path, stream in self.streams.items():
                 _stamp(stream, self.fingerprint(path))
+                binding = getattr(self.dag, 'epoch_binding', None)
+                if (binding and binding[3] and path == binding[0].resolve()
+                        and os.fstat(stream.fileno()).st_uid == os.geteuid()):
+                    os.fchmod(stream.fileno(), 0o660)
             self.active = False
 
 
@@ -168,7 +172,8 @@ def exclusive_work_ledgers(
             # The executor has joined all workers. Only a known Oracle error
             # with all charges and any successful trial writes settled is recoverable.
             dag = session.dag
-            if (dag and any(exc is error for error in dag.failed_oracles)
+            from .oracle_tree import GenerationChanged
+            if (dag and (isinstance(exc, GenerationChanged) or any(exc is error for error in dag.failed_oracles))
                     and not dag.in_flight_start_ns and not dag.pending_trials):
                 session.finish()
             raise

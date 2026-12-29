@@ -87,6 +87,23 @@ class AuditTests(TestCase):
     def inspect(self, docs):
         return hg2_audit._inspect(self.root, self.run, self.request, encode(docs))
 
+    def test_chip_foreground_binds_candidate_measurements_and_original_prompt(self):
+        from prism_runtime.chip_audit import audit_request
+        from tests.test_hg2_dossier import _layer0, _audit
+        layer = _layer0()
+        audit = dict(_audit(verdict='PASS_TO_HUMAN', findings=[], waivers=[]), reviewer_model=MODELS['prism-reviewer'])
+        files = {'verify/eval.py': b'example', 'verify/other.tcl': b'not sent'}
+        req = audit_request(dict(layer0=layer), files, ['verify/eval.py'], MODELS, 'b'*40, 'c'*40)
+        self.assertEqual(req['facts']['omitted_sources'], ['verify/other.tcl'])
+        docs = records(self.root, self.run, req, audit)
+        docs['result.json']['report']['schema'] = 'prism.chip-review-result/v1'
+        docs['journal.json']['completed']['function/prismTapeoutGate/1']['value'] = deepcopy(docs['result.json'])
+        result = hg2_audit._inspect(self.root, self.run, req, encode(docs), chip_models=MODELS)
+        self.assertEqual(result['audit'], audit)
+        docs['state.json']['agents'][0]['prompt'] += ' extra context'
+        with self.assertRaises(ValueError):
+            hg2_audit._inspect(self.root, self.run, req, encode(docs), chip_models=MODELS)
+
     def test_role_uses_pinned_provider_and_is_independent_of_both_other_roles(self):
         self.assertEqual(assurance.independent_reviewer(MODELS), MODELS['prism-reviewer'])
         for role in MODELS:

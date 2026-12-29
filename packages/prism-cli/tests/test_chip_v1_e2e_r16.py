@@ -122,9 +122,8 @@ rules:
             },
         },
         'compute_budget': {
-            'billing_mode': 'subscription',
-            'hard_cap_usd_cents': 0,
-            'max_tokens': 500000,
+
+
             'max_cpu_minutes': 120,
             'reserve_pct': 15,
             'warn_pct': 70,
@@ -465,6 +464,8 @@ class R16FindingsTests(unittest.TestCase):
             }
             with patch.dict(os.environ, tc_env_patch), \
                     patch('prism_runtime.release.verify_local', return_value={'ok': True}):
+                from tests.rev52_fixture import configure
+                head = configure(self, repo, ext, _git)
                 # Run L1 & ralplan-evidence (verifies nested write_scope fixtures work too!)
                 l1_rep = oracle_runner.run_l1_oracle(repo, head)
                 l1_path = ext / 'l1.json'
@@ -633,6 +634,7 @@ class R16FindingsTests(unittest.TestCase):
                 self.assertEqual(rc, 0, st)
                 self.assertEqual(st['status'], 'frozen')
 
+                self.stage_publication(l1_rep['measurement'], hg1_manifest_path)
                 # F-21 & F-23: Run oracle-dag with verified HG1 Freeze, I_top integration gate, and --artifacts-out
                 art_dir = ext / 'archived_artifacts'
                 trials = ext / 'trial.jsonl'
@@ -660,12 +662,33 @@ class R16FindingsTests(unittest.TestCase):
                     '--dag-report', str(dag_report_path),
                     '--hg1-manifest', str(hg1_manifest_path),
                     '--artifacts-dir', str(art_dir),
-                    '--spent-usd-cents', '0', '--spent-cpu-minutes', '0',
+                    '--spent-cpu-minutes', '0',
                     '--output', str(layer0_path), '--json',
                 )
                 self.assertEqual(rc, 0, l0_out)
                 self.assertTrue(l0_out['all_can_tapeout'])
-                self.assertEqual(l0_out['verified_archived_artifacts'], 3)
+                self.assertEqual(l0_out['verified_archived_artifacts'], 6)
+                from tests.test_adversarial_p0_budget import _minimal_gds
+                archived = json.loads((art_dir/'artifact_manifest.json').read_bytes())
+                measured = {f'{n}/{key}': entry['sha256'] for n, item in archived['nodes'].items()
+                            for key, entry in item['files'].items()}
+                expected_files = {
+                    'W_digital/dut.gds': b'GDS-W_digital-' + (repo/'workspace/cells/W_digital/rtl/sar_ctrl.v').read_bytes(),
+                    'I_top/final_gds.gds': _minimal_gds('top'),
+                    'I_top/extracted_netlist.spice': b'* TOP PEX NETLIST\n.subckt top vdd vss\n.ends\n',
+                    'I_top/top.sch': b'v {xschem version=3.4.5 file_version=1.2}\nN 0 0 1 0 {}',
+                    'W_digital/resources.json': json.dumps({'area_um2': 12000, 'idd_ua': 80}, sort_keys=True).encode(),
+                }
+                cond = json.loads((art_dir/'W_digital/prism_review.json').read_bytes())
+                self.assertEqual((cond['node'], cond['candidate_commit'], cond['frozen_commit']), ('W_digital', head, head))
+                self.assertEqual({rid: pts['tt']['value'] for rid, pts in cond['requirements'].items()},
+                                 {'MUST-01': 12000, 'MUST-02': 80})
+                self.assertTrue(all(v['tt']['sha256'] == sha256(expected_files['W_digital/resources.json']).hexdigest()
+                                    for v in cond['requirements'].values()))
+                expected_files['W_digital/prism_review.json'] = json.dumps(cond, sort_keys=True).encode()
+                self.assertEqual(measured, {key: sha256(data).hexdigest() for key, data in expected_files.items()})
+                for key, payload in expected_files.items():
+                    self.assertEqual((art_dir/key).read_bytes(), payload)
                 expected_gds_sha = sha256((art_dir / 'I_top/final_gds.gds').read_bytes()).hexdigest()
                 self.assertEqual(l0_out['layer0']['tapeout_artifacts']['final_gds_sha256'], expected_gds_sha)
 
@@ -674,22 +697,22 @@ class R16FindingsTests(unittest.TestCase):
                 marker = ext / 'trial.jsonl.budget.json.lock'
                 marker_before = marker.read_bytes()
                 hg2_chip.build_layer0_from_dag(
-                    repo, dag_report_path, hg1_manifest_path, artifacts_dir=art_dir, budget_ledger=sidecar,
-                    spent_cpu_minutes=0, spent_usd_cents=0,
+                    repo, dag_report_path, hg1_manifest_path, artifacts_dir=art_dir, budget_ledger=ext/"epoch.json", trial_ledger=trials,
+                    spent_cpu_minutes=0,
                 )
                 self.assertEqual(marker_before, marker.read_bytes())
                 sidecar.unlink()
                 with self.assertRaisesRegex(ValueError, 'unverified'):
                     hg2_chip.build_layer0_from_dag(
                         repo, dag_report_path, hg1_manifest_path, artifacts_dir=art_dir, trial_ledger=trials,
-                        spent_cpu_minutes=0, spent_usd_cents=0,
+                        spent_cpu_minutes=0,
                     )
                 self.assertEqual(marker_before, marker.read_bytes())
                 marker.unlink()  # Legacy ledgers also require an intact sidecar. Reading never creates a lock.
                 with self.assertRaisesRegex(ValueError, 'unverified'):
                     hg2_chip.build_layer0_from_dag(
                         repo, dag_report_path, hg1_manifest_path, artifacts_dir=art_dir, trial_ledger=trials,
-                        spent_cpu_minutes=0, spent_usd_cents=0,
+                        spent_cpu_minutes=0,
                     )
                 self.assertFalse(marker.exists())
 
@@ -740,6 +763,9 @@ class R16FindingsTests(unittest.TestCase):
                 self.assertEqual(h2_doc['escalation_state'], 'READY_WITH_WAIVERS')
                 hg2_manifest_path = hg2_dir / 'hg2_manifest.json'
 
+                from tests.rev52_fixture import install_controller
+                audit_path = install_controller(self, repo, ext, l0_out['layer0'], hg1_manifest_path,
+                                                engine_sha, ci_sha, audit_doc)
                 # F-24: HG2 --inspect preflight (with mandatory --dag-report + --hg1-manifest)
                 rc, h2_insp = _run_cli(
                     'hg2-decision', '--mode', 'chip', '--root', str(repo),
@@ -804,7 +830,7 @@ class R16FindingsTests(unittest.TestCase):
                 self.assertTrue(preship['signature_verified'])
                 self.assertTrue(preship['rehearsal_preship_ok'])
                 self.assertFalse(preship['can_ship'])
-                self.assertEqual(preship['verified_archived_artifacts'], 3)
+                self.assertEqual(preship['verified_archived_artifacts'], len(expected_files))
 
                 # F-23/F-24: Tampering an archived GDS on disk fails pre-ship immediately!
                 (art_dir / 'I_top/final_gds.gds').write_bytes(b'TAMPERED')
@@ -877,8 +903,8 @@ class R16FindingsTests(unittest.TestCase):
         from prism_runtime.signoff_plots import render_uncertainty_regret_svg
         svg = render_uncertainty_regret_svg({
             'uncertainty_trajectory': [
-                {'trial_id': 'T1', 'result': 'Fail', 'posterior_mean_ppm': -50_000, 'uncertainty_std_ppm': 120_000, 'expected_regret_cents': 450_000},
-                {'trial_id': 'T2', 'result': 'Pass', 'posterior_mean_ppm': 180_000, 'uncertainty_std_ppm': 40_000, 'expected_regret_cents': 12_000},
+                {'trial_id': 'T1', 'result': 'Fail', 'posterior_mean_ppm': -50_000, 'uncertainty_std_ppm': 120_000, 'expected_regret_points': 450_000},
+                {'trial_id': 'T2', 'result': 'Pass', 'posterior_mean_ppm': 180_000, 'uncertainty_std_ppm': 40_000, 'expected_regret_points': 12_000},
             ],
             'decision': {'recommended_transition': 'STOP_AND_SHIP'},
         })
@@ -976,6 +1002,8 @@ class R16FindingsTests(unittest.TestCase):
                 patch('prism_runtime.release.verify_local', return_value={'ok': True}),
                 patch('prism_runtime.trustful._operator', return_value=None),
             ):
+                from tests.rev52_fixture import configure
+                head = configure(self, repo, ext, _git)
                 # 1. Pre-HG1 L1 + ralplan + hg1-dossier
                 l1 = oracle_runner.run_l1_oracle(repo, head)
                 l1_path = ext / 'l1.json'
@@ -1082,7 +1110,7 @@ class R16FindingsTests(unittest.TestCase):
                     '--l1-report', str(l1_path), '--ralplan', str(rp_path),
                     '--hg1-manifest', str(hm_path), '--skip-interview', '--json',
                 ])
-                self.assertEqual(rc_app, 0)
+                self.assertEqual(rc_app, 0, _)
 
                 rc_act, act_doc = run_cli([
                     'hg1-decision', '--mode', 'chip', '--root', str(repo), '--repo-id', '77',
@@ -1094,6 +1122,7 @@ class R16FindingsTests(unittest.TestCase):
                 self.assertTrue(act_doc['g1_frozen'])
                 self.assertTrue(act_doc['work_released'])
 
+                self.stage_publication(l1['measurement'], hm_path)
                 rc_st, st_doc = run_cli([
                     'hg1-decision', '--mode', 'chip', '--root', str(repo), '--repo-id', '77',
                     '--engine-root', str(engine_root), '--engine-sha', engine_sha, '--ci-sha', ci_sha,
@@ -1166,6 +1195,8 @@ class R16FindingsTests(unittest.TestCase):
                 ])
                 self.assertEqual(rc_re, 0, re_doc)
                 self.assertEqual(re_doc['gate']['result'], 'Pass')
+                from tests.rev52_fixture import exercise_generations
+                exercise_generations(self, repo, ext, _git, run_cli, head, fix_doc['candidate_commit'], hm_path)
 
 
 if __name__ == '__main__':

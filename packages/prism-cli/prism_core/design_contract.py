@@ -1,0 +1,510 @@
+"""Design Contract Freeze Review. Pure comparisons on explicitly selected engineering claims."""
+from math import prod
+
+from .analysis import text
+from .canonical import digest, fields
+from .obligations import archive_matches, document_matches, measured_file
+from .review_facts import gates
+
+
+def _require(ok, label):
+    if not ok:
+        raise ValueError('design_contract: ' + label)
+
+
+def _texts(row, names):
+    _require(isinstance(row, dict), 'expected a record')
+    for key in names.split():
+        text(row.get(key), key)
+
+
+def _coordinate(point, axes):
+    fields(point, set(axes), 'condition coordinates')
+    values = tuple(point[k] for k in axes)
+    for value, axis in zip(values, axes.values()):
+        if isinstance(axis, list):
+            _require(type(value) in (str, int) and value in axis, 'unknown discrete condition')
+        else:
+            _require(type(value) is int and axis['min'] <= value <= axis['max'], 'condition outside range')
+    return values
+
+
+def validate_domain(requirement):
+    """Account for boundaries without constructing or scheduling a full sweep."""
+    axes = requirement.get('domain')
+    _require(isinstance(axes, dict) and axes, 'empty domain')
+    edges = []
+    for name, axis in axes.items():
+        text(name, 'axis')
+        if isinstance(axis, list):
+            _require(axis and all(type(v) in (int, str) and str(v).strip() for v in axis)
+                     and len(set(axis)) == len(axis), f'invalid levels: {name}')
+            edges.append(set(axis))
+        else:
+            fields(axis, {'min', 'max', 'unit'}, 'range')
+            text(axis['unit'], 'unit')
+            _require(type(axis['min']) is int and type(axis['max']) is int
+                     and axis['min'] <= axis['max'], f'invalid range: {name}')
+            edges.append({axis['min'], axis['max']})
+    selected = requirement.get('conditions')
+    _require(isinstance(selected, dict) and selected, 'empty verification condition set')
+    seen = set()
+    for cid, point in selected.items():
+        text(cid, 'condition ID')
+        coords = _coordinate(point, axes)
+        _require(coords not in seen, f'duplicate condition: {cid}')
+        seen.add(coords)
+    covered = {p for p in seen if all(v in ends for v, ends in zip(p, edges))}
+    exceptions = requirement.get('exclusions', [])
+    _require(isinstance(exceptions, list), 'invalid boundary exclusions')
+    for row in exceptions:
+        _texts(row, 'reason justification')
+        _require(row['justification'] in ('inapplicable', 'analytic_bound', 'monotonicity', 'covered_by'),
+                 'unsupported boundary rationale')
+        if row['justification'] == 'covered_by':
+            _require(row.get('by') in selected, 'missing covering condition')
+        coords = _coordinate(row.get('point'), axes)
+        _require(coords not in covered and all(v in ends for v, ends in zip(coords, edges)),
+                 'duplicate or non-boundary exclusion')
+        covered.add(coords)
+    count = prod(map(len, edges)) - len(covered)
+    if count:
+        levels = [sorted(edge, key=str) for edge in edges]
+        for index in range(len(covered) + 1):
+            point = []
+            for axis in levels:
+                index, pos = divmod(index, len(axis))
+                point.append(axis[pos])
+            if tuple(point) not in covered:
+                raise ValueError(f'missing {count} boundary conditions, e.g. {dict(zip(axes, point))}')
+
+
+def epoch_handoff(records, subject, guards):
+    """A read-only export after ledger authentication. Carries no decision or release capability."""
+    if not records:
+        return None
+    previous = None
+    for number, record in enumerate(records, 1):
+        ballot = record['ballot']
+        _require(ballot.get('sequence') == number and ballot.get('previous') == previous
+                 and ballot.get('subject_sha256') == digest(ballot['subject']), 'broken HG2 decision chain')
+        previous = digest(ballot)
+    if (ballot.get('effect') != 'NextEpoch' or ballot.get('subject_sha256') != digest(subject)
+            or ballot.get('decision') not in ('SCRAP_AND_REBUILD', 'ECO_ROLLBACK_TO_HG1')):
+        return None
+    return dict(source_ballot_sha256=previous, source_manifest_sha256=subject['hg2_manifest_sha256'],
+                prior_guards=guards, can_release=False, can_tapeout=False)
+
+
+def confirm_assumptions(plan, doc):
+    if 'design_contract' not in plan:
+        return
+    contract = plan['design_contract']
+    registered = {r['id']: r for r in (doc or {}).get('assumptions', [])}
+    for requirement in contract['requirements'].values():
+        for aid in requirement.get('assumption_ids', []):
+            _require(aid in registered, f'unregistered physical assumption {aid}')
+            _texts(registered[aid], 'unit conditions margin retreat rationale verified_metric verified_by_node')
+    interpretations = contract.get('model_interpretations', [])
+    _require(isinstance(interpretations, list), 'model interpretations must be a list')
+    for item in interpretations:
+        _texts(item, 'model interpretation comparison scope')
+        _require(item.get('obligation_id') in [o['id'] for o in contract.get('obligations', [])],
+                 'model comparison needs a frozen obligation')
+
+
+def inspection_suffix(kind, name):
+    allowed = ('.gds', '.gdsii') if kind == 'gds' else ('.sch',)
+    if kind == 'dependency':
+        allowed = (*allowed, '.sym')
+    suffix = '.' + name.rsplit('.', 1)[-1].lower()
+    _require('.' in name and suffix in allowed and '/' not in name and chr(92) not in name,
+             f'unsupported inspection file type: {kind}')
+    return suffix
+
+
+def inspection_targets(view):
+    """A self-contained schematic or a flat set of named cells, never an external include path."""
+    cells = view.get('dependencies', [])
+    _require(isinstance(cells, list), 'inspection dependencies must be a list')
+    targets = [('schematic', view['schematic']), ('gds', view['gds'])]
+    targets.extend(('dependency', name) for name in cells)
+    used = {'identity.json'}
+    for kind, name in targets:
+        text(name, kind)
+        inspection_suffix(kind, name)
+        _require(name.casefold() not in used and ':' not in name and not name.startswith('.')
+                 and all(ord(c) >= 32 for c in name), 'unsafe or duplicate inspection artifact')
+        used.add(name.casefold())
+    return targets
+
+
+def validate_contract(plan, intent=None):
+    if 'design_contract' not in plan:
+        return
+    contract = plan['design_contract']
+    _require(isinstance(contract, dict) and contract.get('schema') == 'prism.design-contract/v1', 'schema')
+    _require(set(contract) <= {'schema', 'requirements', 'qualification', 'qualification_cmd', 'inspection',
+                              'obligations', 'model_interpretations', 'probes', 'distribution'}, 'unknown contract section')
+    requirements = contract.get('requirements')
+    _require(isinstance(requirements, dict) and requirements, 'missing requirements')
+    allowed = gates(plan)
+    for rid, rule in requirements.items():
+        text(rid, 'requirement ID')
+        _texts(rule, 'node check metric owner stimulus window calculation rounding invalid_policy evidence')
+        _require(rule['check'] in allowed.get(rule['node'], {}).get('required_checks', []),
+                 f'{rid}: undeclared required check')
+        _require(rule.get('direction') in ('min', 'max', 'eq', 'range', 'enum') and type(rule.get('limit_scaled')) is int
+                 and type(rule.get('scale')) is int and rule['scale'] > 0, f'{rid}: limits')
+        _require(isinstance(rule.get('unit'), str), f'{rid}: unit')
+        if rule['direction'] == 'range':
+            low, high = rule.get('min_scaled', rule['limit_scaled']), rule.get('max_scaled')
+            _require(type(low) is int and type(high) is int and low <= high, f'{rid}: invalid range limits')
+        if rule['direction'] == 'enum':
+            allowed_values = rule.get('allowed_values')
+            _require(isinstance(allowed_values, list) and allowed_values
+                     and all(type(v) in (int, str) for v in allowed_values), f'{rid}: invalid enumeration')
+        allowed_fields = set('requirement_id node check metric owner stimulus window calculation rounding invalid_policy '
+                             'evidence direction limit_scaled scale unit min_scaled max_scaled allowed_values domain '
+                             'conditions exclusions idealizations assumption_ids mode mc corner_axis qualification_id '
+                             'independent_method independent_cmd independent_input description evidence_format'.split())
+        _require(set(rule) <= allowed_fields, f'{rid}: unknown measurement setting {set(rule)-allowed_fields}')
+        mode = rule.get('mode')
+        _require(mode in ('deterministic', 'mc') and ('mc' in rule) == (mode == 'mc'),
+                 f'{rid}: choose deterministic or fixed-seed mc')
+        if 'evidence_format' in rule:
+            _require(rule['evidence_format'] == 'condition-values/v1' and mode == 'deterministic'
+                     and rule['evidence'].endswith('.values.json')
+                     and sum(r.get('node') == rule['node'] and r.get('evidence') == rule['evidence']
+                             for r in requirements.values()) == 1, f'{rid}: ambiguous measurement file format')
+        validate_domain(rule)
+        if 'mc' in rule:
+            mc = rule['mc']
+            fields(mc, set('model variation outliers statistic invalid first_seed samples max_violations'.split()), 'mc')
+            _texts(mc, 'model variation outliers')
+            _require(mc.get('statistic') == 'violations' and mc.get('invalid') == 'reject'
+                     and type(mc.get('first_seed')) is int and type(mc.get('samples')) is int
+                     and type(mc.get('max_violations')) is int
+                     and 0 <= mc['max_violations'] < mc['samples'], f'{rid}: invalid statistical contract')
+        _require(('independent_method' in rule) == ('independent_cmd' in rule), 'incomplete independent verification')
+        if 'independent_method' in rule:
+            from .work_contract import validate_oracle_path
+            validate_oracle_path(rule.get('independent_cmd'))
+            _require(rule['independent_cmd'] != allowed[rule['node']].get('oracle_cmd'), 'same verifier')
+            text(rule['independent_method'], 'independent method')
+            if rule.get('evidence_format') == 'condition-values/v1' or 'independent_input' in rule:
+                name = rule.get('independent_input')
+                _require(isinstance(name, str) and name and name not in ('.', '..', 'prism_review.json', rule['evidence'])
+                         and '/' not in name and '\\' not in name, 'independent verification requires primary input')
+            _require(rule['independent_method'] != rule['calculation'], 'replay is not independent')
+        ideal = rule.get('idealizations')
+        _require(isinstance(ideal, list) and all(isinstance(i, str) and i.strip() for i in ideal),
+                 'expected explicit idealizations')
+        if 'assumption_ids' in rule:
+            _require(isinstance(rule['assumption_ids'], list) and all(isinstance(i, str) and i.strip()
+                     for i in rule['assumption_ids']), 'invalid assumptions')
+    if intent is not None:
+        cap = (intent.get('compute_budget') or {}).get('max_cpu_minutes')
+        if cap is not None:
+            _require(plan['compute_budget']['max_cpu_minutes'] <= cap,
+                     'Epoch CPU exceeds Interview limit; reconfirm the budget before freeze')
+        for spec in intent.get('specifications', []):
+            if spec['tier'] != 'hard':
+                continue
+            rid = spec['id']
+            matches = [r for name, r in requirements.items() if r.get('requirement_id', name) == rid]
+            _require(matches, f'{rid}: missing hard requirement')
+            for rule in matches:
+                keys = ['direction', 'unit', 'limit_scaled', 'scale']
+                if rule['direction'] == 'range':
+                    keys.append('max_scaled')
+                    _require(rule.get('min_scaled', rule['limit_scaled']) == spec.get('min_scaled', spec['limit_scaled']),
+                             f'{rid}: different range')
+                if rule['direction'] == 'enum':
+                    keys.append('allowed_values')
+                _require(all(digest(rule[k]) == digest(spec.get(k)) for k in keys),
+                         f'{rid}: inconsistent hard requirement')
+            for vb in spec.get('verification_bindings', []):
+                node = vb.get('work', vb.get('integration'))
+                if node is None and 'corner' not in vb and 'check' not in vb:
+                    continue
+                _require(any((not node or node == rule['node']) and vb.get('check', rule['check']) == rule['check']
+                             and ('corner' not in vb or any(
+                                 point.get(rule.get('corner_axis', 'corner')) == vb['corner']
+                                 for point in rule['conditions'].values())) for rule in matches),
+                         f'{rid}: missing explicit check or corner {vb}')
+    obligations = contract.get('obligations', [])
+    _require(isinstance(obligations, list), 'invalid obligations')
+    seen = set()
+    for item in obligations:
+        _texts(item, 'id node check summary source owner evidence criterion scope')
+        _require(item['check'] in allowed.get(item['node'], {}).get('required_checks', [])
+                 and item['id'] not in seen, 'duplicate or unbound obligation')
+        seen.add(item['id'])
+    view = contract.get('inspection')
+    _texts(view, 'node schematic gds')
+    _require(view['node'] in allowed and view['schematic'] != view['gds'], 'invalid inspection targets')
+    inspection_targets(view)
+    from .work_contract import validate_oracle_path
+    validate_oracle_path(contract.get('qualification_cmd', 'verify/run_l1.py'))
+    validate_qualification_plan(contract)
+    _require('hg2_cpu_minutes' in plan['compute_budget'], 'missing final verification reserve')
+
+
+def qualification_cases(contract):
+    """Each case is an explicit input and an independent expected observation."""
+    controls = contract.get('qualification')
+    _require(isinstance(controls, dict), 'missing reference controls')
+    groups = {rule.get('qualification_id', rule.get('requirement_id', sid))
+              for sid, rule in contract['requirements'].items()}
+    _require(set(controls) == groups, 'qualification scope mismatch')
+    for group, control in controls.items():
+        _texts(control, 'source kind')
+        kind = control['kind']
+        needed = {'numeric': {'boundary', 'missing'}, 'waveform': {'reference', 'boundary', 'missing'},
+                  'pdk': {'pdk'}, 'digital': set(), 'integration': set()}
+        _require(kind in needed, 'unknown verifier method')
+        cases = control.get('cases')
+        _require(isinstance(cases, dict) and {'good', 'bad', *needed[kind]} <= cases.keys(),
+                 f'{group}: incomplete qualification cases')
+        _require(cases['good'].get('expected') != cases['bad'].get('expected'), 'indistinguishable controls')
+        for name, case in cases.items():
+            _texts(case, 'input')
+            _require(type(case.get('expected_valid', True)) is bool and
+                     (name != 'good' or case.get('expected_valid', True)), 'invalid reference expectation')
+            _require(case['input'].startswith('verify/fixtures/') and
+                     all(part not in ('', '.', '..') for part in case['input'].split('/')), 'invalid reference input')
+            _require(isinstance(case.get('expected'), dict) and case['expected']
+                     and all(type(v) is int for v in case['expected'].values()), 'expected observations required')
+            yield group, name, case
+
+
+def validate_qualification_plan(contract):
+    list(qualification_cases(contract))
+    probes = contract.get('probes')
+    _require(isinstance(probes, dict) and set(probes) == {'functional', 'environment', 'feasibility'},
+             'missing G1 probe inputs')
+    for probe in probes.values():
+        _texts(probe, 'input')
+        _require(probe['input'].startswith('verify/fixtures/') and isinstance(probe.get('expected'), dict)
+                 and probe['expected'] and all(type(v) is int for v in probe['expected'].values()), 'invalid G1 probe')
+
+
+def qualification_jobs(plan):
+    contract = plan['design_contract']
+    cmd = contract.get('qualification_cmd', 'verify/run_l1.py')
+    for name, case in contract['probes'].items():
+        yield ('G1', name, cmd, case)
+    for group, name, case in qualification_cases(contract):
+        methods = {(rule['node'], gates(plan)[rule['node']]['oracle_cmd'], rule['calculation'])
+                   for sid, rule in contract['requirements'].items()
+                   if rule.get('qualification_id', rule.get('requirement_id', sid)) == group}
+        _require(len(methods) == 1, f'{group}: different methods require separate qualification')
+        node, cmd, _ = methods.pop()
+        yield (node, f'{group}:{name}', cmd, case)
+
+
+def control_run_gap(plan, evidence):
+    """Calibration alone cannot replace actual verifier discrimination tests."""
+    if 'design_contract' not in plan:
+        return None
+    if evidence.get('oracle_controls_passed') is not True:
+        return 'Work'
+    if plan.get('integration_gate') and not (
+            evidence.get('integration_controls_present') is True and evidence.get('integration_controls_passed') is True):
+        return 'Integration'
+    return None
+
+
+def require_control_runs(plan, evidence):
+    missing = control_run_gap(plan, evidence)
+    _require(not missing, f'{missing} controls not demonstrated')
+
+
+def verify_g1(plan, measurement):
+    """A measured functional result and working tools are separate prerequisites."""
+    observed = measurement.get('observed_controls')
+    _require(isinstance(observed, list), 'missing Runtime qualification executions')
+    for flag in ('functional', 'environment', 'feasibility'):
+        _require(measurement.get('metrics', {}).get(flag) == 1, f'G1 {flag} unverified')
+    jobs = sorted(qualification_jobs(plan), key=lambda j: j[:3])
+    observed = sorted(observed, key=lambda row: (row['node'], row['case'], row['command']))
+    _require(len(observed) == len(jobs), 'incomplete qualification executions')
+    for row, (node, name, cmd, case) in zip(observed, jobs):
+        _require(row.get('node') == node and row.get('case') == name and row.get('command') == cmd
+                 and row.get('input') == case['input'] and row.get('input_sha256') == case.get('sha256')
+                 and isinstance(row.get('input_sha256'), str) and len(row['input_sha256']) == 64
+                 and isinstance(row.get('command_sha256'), str) and len(row['command_sha256']) == 64
+                 and row.get('valid', True) is case.get('expected_valid', True)
+                 and row.get('result_sha256') == digest(case['expected'])
+                 and digest(row.get('result')) == row['result_sha256'], f'{name}: reference mismatch')
+
+
+def verified_calibration(plan, measurement):
+    from .work_contract import validate_l1_measurement
+    _require(isinstance(measurement, dict), 'missing qualification measurement')
+    sha = validate_l1_measurement(measurement)
+    _require(not measurement['blockers'], 'qualification measurement blocked')
+    verify_g1(plan, measurement)
+    return sha
+
+
+def _margin(rule, value):
+    if rule['direction'] == 'enum':
+        _require(type(value) in (int, str), 'unverified measurement')
+        return 0 if value in rule['allowed_values'] else -1
+    _require(type(value) is int, 'unverified measurement')
+    if rule['direction'] == 'range':
+        return min(value - rule.get('min_scaled', rule['limit_scaled']), rule['max_scaled'] - value)
+    delta = value - rule['limit_scaled']
+    return {'max': -delta, 'min': delta, 'eq': -abs(delta)}[rule['direction']]
+
+
+def statistics(rule, samples):
+    """Fixed seed cohort, including failed trials. No post-selection or implicit yield claim."""
+    mc = rule['mc']
+    _require(isinstance(samples, list) and len(samples) == mc['samples'], 'incomplete sample count')
+    seen = set()
+    violations = 0
+    for sample in samples:
+        _require(isinstance(sample, dict) and sample.get('valid') is True, 'invalid or unconverged MC sample')
+        seed = sample.get('seed')
+        _require(type(seed) is int and 0 <= seed - mc['first_seed'] < mc['samples']
+                 and seed not in seen, 'replaced or duplicate MC seed')
+        seen.add(seed)
+        violations += _margin(rule, sample.get('value')) < 0
+    return mc['max_violations'] - violations
+
+
+def _raw(entry, node, measurement, archive):
+    name = entry.get('file')
+    _require(isinstance(name, str) and name != 'prism_review.json'
+             and measured_file(node, name, entry.get('sha256'), measurement, archive), 'missing measured artifact')
+
+
+def condition_values(rule, rows):
+    # A single typed artifact holds the complete condition vector for one frozen rule.
+    return dict(schema='prism.condition-values/v1', contract_sha256=digest(rule),
+                values={k: rows[k]['value'] for k in rule['conditions']})
+
+
+def check_aggregates(rules, records, metrics):
+    """A scalar is unambiguous only for a single worst value or a named requirement."""
+    by_metric: dict[str, list[tuple[str, int]]] = {}
+    seen: dict[tuple[str, str], int] = {}
+    for rid, rule in rules.items():
+        metric = rule['metric']
+        rows = records[rid]
+        signature = digest({k: rule.get(k) for k in
+                            ('node', 'check', 'metric', 'unit', 'scale', 'calculation', 'window', 'stimulus', 'mode')})
+        scores = {}
+        for cid, row in rows.items():
+            if 'mc' in rule:
+                scores[cid] = statistics(rule, row['samples'])
+                continue
+            key = (signature, digest(row['point']))
+            value = row['value']
+            _require(digest(seen.setdefault(key, value)) == digest(value), f'{rid}: contradictory readings')
+            scores[cid] = _margin(rule, value)
+        worst = min(scores, key=lambda c: (scores[c], c))
+        expected = rule['mc']['max_violations'] - scores[worst] if 'mc' in rule else rows[worst]['value']
+        by_metric.setdefault(metric, []).append((rid, expected))
+        named = f'{rid}:{metric}'
+        if named in metrics:
+            _require(digest(metrics[named]) == digest(expected), f'{named}: aggregate mismatch')
+    for metric, values in by_metric.items():
+        if metric in metrics:
+            _require(any(digest(metrics[metric]) == digest(v) for _, v in values),
+                     f'{metric}: aggregate mismatch')
+
+
+def verify_results(rule, rows, node, measurement, archive, tolerances, *, grouped=False):
+    _require(isinstance(rows, dict) and set(rows) == set(rule['conditions']), 'incomplete or unexpected condition set')
+    vector_sha = digest(condition_values(rule, rows)) if 'evidence_format' in rule else None
+    margins = {}
+    for cid, point in rule['conditions'].items():
+        row = rows[cid]
+        _require(isinstance(row, dict) and row.get('valid') is True and digest(row.get('point')) == digest(point)
+                 and row.get('contract_sha256') == digest(rule), f'{cid}: stale/invalid condition')
+        used = row.get('idealizations')
+        _require(isinstance(used, list) and all(i in rule['idealizations'] for i in used),
+                 f'{cid}: unapproved idealization')
+        _require(row.get('file') == rule['evidence'], f'{cid}: wrong evidence file')
+        _raw(row, node, measurement, archive)
+        if rule.get('evidence_format') == 'condition-values/v1':
+            _require(row['sha256'] == vector_sha, f'{cid}: raw value mismatch')
+        margins[cid] = statistics(rule, row.get('samples')) if 'mc' in rule else _margin(rule, row.get('value'))
+        _require(margins[cid] >= 0, f'{cid}: limit violated')
+    worst = min(margins, key=lambda k: (margins[k], k))
+    metric = rule['metric']
+    if not grouped and metric in measurement.get('metrics', {}):
+        expected = (rule['mc']['max_violations'] - margins[worst] if 'mc' in rule else rows[worst]['value'])
+        _require(digest(measurement['metrics'][metric]) == digest(expected), f'{metric}: aggregate mismatch')
+    if 'independent_method' in rule:
+        cid = min(margins, key=lambda k: (margins[k], k))
+        row = rows[cid]
+        if rule.get('evidence_format') == 'condition-values/v1':
+            source = archive['nodes'][node]['files'].get(rule.get('independent_input'), {})
+            _require(bool(source.get('sha256')) and source['sha256'] != vector_sha,
+                     f'{cid}: independent input is missing or a copy of the computed result')
+        second = row.get('independent')
+        _require(isinstance(second, dict) and second.get('method') == rule['independent_method']
+                 and second.get('valid') is True and digest(second.get('point')) == digest(row['point'])
+                 and second.get('contract_sha256') == digest(rule)
+                 and isinstance(second.get('idealizations'), list)
+                 and all(i in rule['idealizations'] for i in second['idealizations'])
+                 and second.get('command') == rule['independent_cmd']
+                 and second.get('input_sha256') == archive['nodes'][node]['files'][
+                     rule.get('independent_input', row['file'])]['sha256'], f'{cid}: independent verification missing')
+        _raw(second, node, measurement, archive)
+        other = statistics(rule, second.get('samples')) if 'mc' in rule else _margin(rule, second.get('value'))
+        tolerance = tolerances.get(f"{node}.{rule['metric']}", 0)
+        if 'mc' in rule:
+            difference = abs(other - margins[cid])
+            tolerance = 0  # Count agreement is separate from tolerance in physical units.
+        elif rule['direction'] == 'enum':
+            _require(second['value'] == row['value'], f'{cid}: independent category differs')
+            difference = 0
+        else:
+            difference = abs(second['value'] - row['value'])
+        _require(other >= 0 and difference <= tolerance, f'{cid}: independent result disagrees')
+    return margins
+
+
+def signoff_blockers(plan, report, documents, archive, archive_sha, gds):
+    contract = plan.get('design_contract')
+    if not contract:
+        return []
+    if not archive_matches(archive, report, archive_sha):
+        return ['design_contract: missing or mismatched measurement archive']
+    blockers = []
+    checked = set()
+    for sid, rule in contract['requirements'].items():
+        node = rule['node']
+        doc = (documents or {}).get(node, {})
+        source = 'work_results' if node in plan['atomic_gates'] else 'integration_results'
+        meas = report.get(source, {}).get(node, {}).get('measurement', {})
+        try:
+            _require(document_matches(doc, node, report) and meas.get('checks', {}).get(rule['check']) == 'Pass',
+                     'unbound or missing measurement')
+            verify_results(rule, doc['requirements'][sid], node, meas, archive, plan.get('measurement_tolerances', {}),
+                           grouped=True)
+            if node not in checked:
+                siblings = {k: r for k, r in contract['requirements'].items() if r['node'] == node}
+                check_aggregates(siblings, doc['requirements'], meas.get('metrics', {}))
+                checked.add(node)
+        except (ValueError, KeyError, TypeError) as exc:
+            blockers.append(f'{sid}: {exc}')
+    try:
+        view = contract['inspection']
+        node = view['node']
+        source = 'work_results' if node in plan['atomic_gates'] else 'integration_results'
+        meas = report[source][node]['measurement']
+        for key, name in inspection_targets(view):
+            sha = meas['artifacts'][name]
+            _require(measured_file(node, name, sha, meas, archive), f'unverified {key}')
+            if key == 'gds':
+                _require(sha == gds, 'wrong tapeout GDS')
+    except (KeyError, TypeError, ValueError) as exc:
+        blockers.append(f'inspection: {exc}')
+    return blockers

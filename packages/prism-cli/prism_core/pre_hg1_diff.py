@@ -607,34 +607,26 @@ def compute_pre_hg1_condition_diff(
         raw_cb_head = p_head.get('compute_budget')
         cb_base: dict[str, Any] = raw_cb_base if isinstance(raw_cb_base, dict) else {}
         cb_head: dict[str, Any] = raw_cb_head if isinstance(raw_cb_head, dict) else {}
-        # RB1-06: Diff ALL compute_budget keys including pre_hg1_max_cpu_minutes, max_tokens, billing_mode, and removals.
         _cb_numeric_keys = (
-            'hard_cap_usd_cents', 'max_cpu_minutes', 'pre_hg1_max_cpu_minutes',
-            'max_tokens', 'stop_pct', 'warn_pct', 'reserve_pct',
+            'max_cpu_minutes', 'pre_hg1_max_cpu_minutes',
+            'stop_pct', 'warn_pct', 'reserve_pct', 'hg2_cpu_minutes',
         )
         for ck in sorted(set(cb_base) | set(cb_head)):
             if ck in cb_base and ck not in cb_head:
                 _add(relaxations, 'governance/plan.json', f'compute_budget_{ck}_removed', f'compute_budget.{ck}', str(cb_base[ck]), '<removed>', f'compute_budget.{ck} removed (fail-closed relaxation)')
             elif ck not in cb_base and ck in cb_head:
                 # RB2-01: Adding pre_hg1_max_cpu_minutes above implicit default max(15, max_cpu//10)
-                # or adding billing_mode=subscription/included (implicit base is metered) is a relaxation!
                 if ck == 'pre_hg1_max_cpu_minutes' and type(cb_head[ck]) is int:
                     base_max_cpu = int(cb_base['max_cpu_minutes']) if type(cb_base.get('max_cpu_minutes')) is int else 60
                     implicit_default = max(15, base_max_cpu // 10)
                     bkt = relaxations if int(cb_head[ck]) > implicit_default else tightenings
-                elif ck == 'billing_mode' and str(cb_head[ck]) in ('subscription', 'included'):
-                    bkt = relaxations
                 else:
                     bkt = needs_review
                 _add(bkt, 'governance/plan.json', f'compute_budget_{ck}_added', f'compute_budget.{ck}', '<absent>', str(cb_head[ck]), f'compute_budget.{ck} added ({cb_head[ck]})')
             elif cb_base[ck] != cb_head[ck]:
-                if ck == 'billing_mode':
-                    bm_old, bm_new = str(cb_base[ck]), str(cb_head[ck])
-                    bkt = relaxations if (bm_old == 'metered' and bm_new in ('subscription', 'included')) else needs_review
-                    _add(bkt, 'governance/plan.json', 'compute_budget_billing_mode', 'compute_budget.billing_mode', bm_old, bm_new, f'compute_budget.billing_mode changed ({bm_old} -> {bm_new})')
-                elif ck in _cb_numeric_keys and type(cb_base[ck]) is int and type(cb_head[ck]) is int:
+                if ck in _cb_numeric_keys and type(cb_base[ck]) is int and type(cb_head[ck]) is int:
                     ov, nv = int(cb_base[ck]), int(cb_head[ck])
-                    relaxed = (nv < ov) if ck == 'reserve_pct' else (nv > ov)
+                    relaxed = (nv < ov) if ck in ('reserve_pct', 'hg2_cpu_minutes') else (nv > ov)
                     bucket = relaxations if relaxed else tightenings
                     _add(bucket, 'governance/plan.json', f'compute_budget_{ck}', f'compute_budget.{ck}', str(ov), str(nv), f'compute_budget.{ck} changed ({ov} -> {nv})')
                 else:
@@ -710,6 +702,14 @@ def compute_pre_hg1_condition_diff(
             entries = raw.get('plots') if isinstance(raw, dict) else None
             return {x['id']: x for x in entries if isinstance(x, dict) and isinstance(x.get('id'), str) and x.get('required') is True} if isinstance(entries, list) else {}
         from .canonical import digest as plot_digest
+        old_contract, new_contract = p_base.get('design_contract'), p_head.get('design_contract')
+        if isinstance(old_contract, dict) and isinstance(new_contract, dict):
+            from .contract_changes import classify
+            for key, kind, before, after in classify(old_contract, new_contract):
+                bkt = (relaxations if kind == 'relaxed' else
+                       tightenings if kind in ('extended', 'tightened') else needs_review)
+                _add(bkt, 'governance/plan.json', 'contract_' + kind, 'design_contract.' + key,
+                     str(before), str(after), f'{key} ({kind})')
         new_plots = required_plots(p_head)
         for pid, orig in required_plots(p_base).items():
             now = new_plots.get(pid)
@@ -717,9 +717,11 @@ def compute_pre_hg1_condition_diff(
                 _add(relaxations, 'governance/plan.json', 'required_plot_changed', 'signoff_plot_plan.' + pid,
                      plot_digest(orig), plot_digest(now) if now else '<removed>', 'Required signoff plot changed or removed')
         for top_key in sorted((set(p_base) | set(p_head)) - {'atomic_gates', 'compute_budget'}):
+            if top_key == 'design_contract' and isinstance(old_contract, dict) and isinstance(new_contract, dict):
+                continue
             if p_base.get(top_key) != p_head.get(top_key):
                 if top_key in p_base and top_key not in p_head:
-                    bkt = relaxations if top_key in ('integration_gate', 'timeouts', 'abort_policy') else needs_review
+                    bkt = relaxations if top_key in ('integration_gate', 'timeouts', 'abort_policy', 'design_contract') else needs_review
                     _add(bkt, 'governance/plan.json', 'plan_section_removed', top_key, str(p_base[top_key]), '<removed>', f'plan.json section {top_key} removed')
                 elif top_key not in p_base and top_key in p_head:
                     bkt = relaxations if top_key in ('measurement_tolerances', 'max_oracle_amendments') else needs_review

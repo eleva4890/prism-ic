@@ -179,17 +179,11 @@ def derive_affected_works_from_files(
             if isinstance(gate, dict):
                 ocmd = str(gate.get('oracle_cmd') or '').strip()
                 tb = str(gate.get('testbench') or '').strip()
-                if ocmd and (fpath == ocmd or fpath.endswith('/' + ocmd)):
+                if ocmd and fpath == ocmd:
                     matched_works.add(wid)
-                if tb and (fpath == tb or fpath.endswith('/' + tb)):
+                if tb and fpath == tb:
                     matched_works.add(wid)
             if fpath.startswith(f'verify/fixtures/{wid}/'):
-                matched_works.add(wid)
-            # Also match explicit Work ID token in filename (e.g. verify/run_osc.py for W_osc)
-            wid_short = wid[2:].lower() if wid.startswith('W_') else wid.lower()
-            base_name = fpath.rsplit('/', 1)[-1].lower()
-            tokens = [t for t in re.split(r'[^a-z0-9]+', base_name) if t]
-            if wid.lower() in tokens or (len(wid_short) >= 2 and wid_short in tokens):
                 matched_works.add(wid)
         if matched_works:
             derived.update(matched_works)
@@ -286,7 +280,8 @@ def validate_oracle_amendment(
     frozen = commit_sha(amendment['frozen_commit'])
     base_sha = hex_digest(amendment['base_oracle_tree_sha256'], 'base_oracle_tree_sha256')
     new_sha = hex_digest(amendment['new_oracle_tree_sha256'], 'new_oracle_tree_sha256')
-    if base_sha == new_sha:
+    if base_sha == new_sha and (amendment['changed_files'] != ['governance/plan.json']
+                                or not base_plan or not new_plan or digest(base_plan) == digest(new_plan)):
         raise ValueError('oracle amendment new_oracle_tree_sha256 must differ from base_oracle_tree_sha256')
     changed = validate_amendment_paths(amendment['changed_files'])
     # RA1-01 / RA2-01: Any edit touching governance/plan.json MUST pass strict verification-only JSON diff

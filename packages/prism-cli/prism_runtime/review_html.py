@@ -264,7 +264,7 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
         '<div class="kpi-grid">'
         f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
         f'<div class="kpi {scope_tone}"><small>必須検証</small><b>{_esc(scope_val)}</b><span>違反 {ssot.get("mechanical_blocker_count", len(ssot["hard_blockers"]))}件 ・ 未完了 {pnd_cnt}件</span></div>'
-        f'<div class="kpi ok"><small>残りの計算時間</small><b>{bud["remaining_cpu_h"]:.1f} CPU-h</b><span>CPU 残 {bud["remaining_pct"]}% · {"利用額未確認" if bud["remaining_usd_cents"] is None else "資源管理"}</span></div>'
+        f'<div class="kpi ok"><small>残りの計算時間</small><b>{bud["remaining_cpu_h"]:.1f} CPU-h</b><span>CPU 残 {bud["remaining_pct"]}%</span></div>'
         f'<div class="kpi {att_tone}"><small>試行枠</small><b>{_esc(att_val)}</b><span>{_esc(att_sub)}</span></div>'
         '</div>'
         f'<div class="hero-actions"><span class="act-lbl">裁定の選択肢</span>{"".join(chips)}</div>'

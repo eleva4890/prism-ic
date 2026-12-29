@@ -19,9 +19,9 @@ from tests import test_contracts_golden as golden
 from tests.test_pre_hg1 import _build_ralplan_from_evidence, _init_chip_repo, _sample_intent
 
 PACKAGE = Path(__file__).parents[1]
-GRAPH_SHA256 = 'f973c54573098d2ced3b36fe8e24dfe31d0366470e951f75993a0de3c8f3a5a9'
-VIEW_SHA256 = {'hg2_trr': 'f1bbdd77792bbab238f5ecd6245ed936a63ca2b0a1b492b8fd657763ca457fcd', 'work_gate': '939b4808261261a49989816a238f27c09c8394a65bbc9ecb1f7d0e3ee6525c34', 'hg1_pdr': 'f0d186581b488efeb28e29597af9e87d9f5e51804831d4c2ea469012add04d5d'}
-DASHBOARD_SHA256 = '77b0b433f85b2385b033b9b216048ab3a9ca84755d62f75ec582c1d7b4e31ece'
+GRAPH_SHA256 = '7c9ae862a05308a0212e615581cf265b7bb3bd18d1481fe67a46f8ada1af7a9b'
+VIEW_SHA256 = {'hg2_trr': '7df943a2ef738aea6d21d95ea04cd383e4911d175b4262a136730acbcc10eb45', 'work_gate': '3199f893b88c1815054951ce9f54d940374fd6c12d23bada88e57c2aa7beaa5e', 'hg1_pdr': '3cfbb6eed418df95d5284bf13561770d3d5989ef79bc995157bcb60eb92334ef'}
+DASHBOARD_SHA256 = 'd20413fb15a05871f65cc8df598a0f824d44a183a739bddda65674375200a37f'
 
 
 def _signoff_inputs() -> dict:
@@ -74,7 +74,7 @@ def _signoff_inputs() -> dict:
                 {'contract_id': 'C1', 'metric': 'psrr', 'worst_measured': '40', 'worst_corner': 'ff', 'must_limit': '60', 'passed': False},
             ],
             'budget_accounting': {
-                'hard_cap_usd_cents': 1000, 'spent_usd_cents': 250, 'max_cpu_minutes': 120, 'spent_cpu_minutes': 30,
+                'max_cpu_minutes': 120, 'spent_cpu_minutes': 30,
                 'attempts_used': 4, 'max_attempts': 4,
             },
         },
@@ -105,7 +105,7 @@ def _progress_report() -> dict:
         'waveforms': [{'title': 'step', 'points': [[0, 0], [1, 1.5]], 'limit_high': 2}],
         'evidence_summary': {
             'near_cliffs': [{'name': 'Gain', 'tone': 'odd'}], 'trials': [{'trial_id': 't1', 'result': 'Fail'}], 'claims_total': 2,
-            'regret_summary': {'recommended_transition': 'VERIFY', 'verify_net_cents': -5},
+            'regret_summary': {'recommended_transition': 'VERIFY', 'verify_net_points': -5},
         },
         'blocked_reasons': [{'code': 'BLK', 'owner': 'nobody', 'next_action': 'fix'}],
         'pre_hg1_summary': {'interview_clarity_permille': 900, 'min_reserve_permille': -20},

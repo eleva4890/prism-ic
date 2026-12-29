@@ -154,12 +154,10 @@ class WorkLedgerTests(unittest.TestCase):
             return oracle_runner.run_work_oracle(self.repo, self.head, self.head, 'W_digital',
                 allow_unfrozen_dry_run=True, budget_ledger=path, **kw)['compute_budget_status']
         first = run()
-        if first['billing_mode'] == 'metered':
-            self.assertNotIn('spent_usd_cents', first['usage'])
-            self.assertIn('spent_usd_cents', first['unmeasured'])
+        self.assertNotIn('billing_mode', first)
         previous = path.read_bytes()
-        second = run(spent_usd_cents=0)
-        self.assertEqual(second['usage']['spent_usd_cents'], 0)
+        second = run()
+        self.assertGreaterEqual(second['usage']['spent_cpu_ms'], first['usage']['spent_cpu_ms'])
         path.write_bytes(previous)
         with self.assertRaisesRegex(ValueError, 'unverified'):
             run()

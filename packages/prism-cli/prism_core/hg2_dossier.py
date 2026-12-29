@@ -216,8 +216,8 @@ def validate_layer0(layer0):
             )
 
     budget = layer0['budget_accounting']
-    allowed_bud = {'hard_cap_usd_cents', 'spent_usd_cents', 'max_cpu_minutes', 'spent_cpu_minutes', 'attempts_used', 'max_attempts'}
-    for opt_b in ('usage_verified', 'max_tokens', 'spent_tokens'):
+    allowed_bud = {'max_cpu_minutes', 'spent_cpu_minutes', 'attempts_used', 'max_attempts'}
+    for opt_b in ('usage_verified',):
         if isinstance(budget, dict) and opt_b in budget:
             allowed_bud.add(opt_b)
     fields(budget, allowed_bud, 'layer0.budget_accounting')
@@ -755,9 +755,8 @@ def build_chip_layer0_signoff(
     dag_nodes_def=None,
     assumptions=None,
     oracle_amendments=None,
-    spent_usd_cents=None,
+    effective_plan=None,
     spent_cpu_minutes=None,
-    spent_tokens=None,
     attempts_used=None,
     allow_reused_receipts=False,
     fallback_archive_refs=(),
@@ -781,27 +780,16 @@ def build_chip_layer0_signoff(
     def _opt_nonneg(val, label):
         return None if val is None else _nonneg_int(val, label)
 
-    caller_usd = _opt_nonneg(spent_usd_cents, 'spent_usd_cents')
     caller_cpu = _opt_nonneg(spent_cpu_minutes, 'spent_cpu_minutes')
-    caller_tok = _opt_nonneg(spent_tokens, 'spent_tokens')
-    dag_usd = _opt_nonneg(dag_usage.get('spent_usd_cents'), 'dag_report.compute_budget_status.usage.spent_usd_cents') if dag_usage_ok else None
     dag_cpu = _opt_nonneg(dag_usage.get('spent_cpu_minutes'), 'dag_report.compute_budget_status.usage.spent_cpu_minutes') if dag_usage_ok else None
-    dag_tok = _opt_nonneg(dag_usage.get('spent_tokens'), 'dag_report.compute_budget_status.usage.spent_tokens') if dag_usage_ok else None
     dag_att = _opt_nonneg(dag_usage.get('attempts_used'), 'dag_report.compute_budget_status.usage.attempts_used') if dag_usage_ok else None
 
-    usd_vals = [v for v in (caller_usd, dag_usd) if v is not None]
     cpu_vals = [v for v in (caller_cpu, dag_cpu) if v is not None]
-    tok_vals = [v for v in (caller_tok, dag_tok) if v is not None]
-    # RC-03 / RA-01: Caller (CLI args or verified budget_ledger) MUST explicitly supply both USD and CPU
-    # usage; dag_report.compute_budget_status only supplies monotonic lower bounds and stop flags.
     usage_verified = (
-        caller_usd is not None
-        and caller_cpu is not None
+        caller_cpu is not None
         and not (isinstance(dag_cbs, dict) and dag_cbs.get('usage_verified') is False)
     )
-    eff_spent_usd = max(usd_vals) if usd_vals else 0
     eff_spent_cpu = max(cpu_vals) if cpu_vals else 0
-    eff_spent_tok = max(tok_vals) if tok_vals else None
 
     frozen_commit = str(dag_report.get('frozen_commit') or '')
     cand_commit = str(dag_report.get('candidate_commit') or '')
@@ -1120,7 +1108,10 @@ def build_chip_layer0_signoff(
     if archive_verification_error:
         hard_blockers.append(str(archive_verification_error))
 
-    # H-4 + RB1-02 / RB1-15: Enforce any HG2 closure items deferred from HG1 Critic review.
+    from .obligations import closure_status
+    seen_obligations = set()
+    obligation_results = {}
+    # A passing parent check alone proves nothing about each deferred criterion.
     if isinstance(hg1_manifest, dict) and 'hg2_closure_items' in hg1_manifest:
         closure_items = hg1_manifest['hg2_closure_items']
         if not isinstance(closure_items, list):
@@ -1149,6 +1140,8 @@ def build_chip_layer0_signoff(
                 if not cid or not c_node or not c_chk:
                     hard_blockers.append(f'invalid_hg2_closure_item:{idx_c} (missing id, node, or check)')
                     continue
+                if isinstance(item.get('obligation_id'), str):
+                    obligation_results[item['obligation_id']] = 'unverified'
                 if c_chk not in declared_checks_by_node.get(c_node, set()):
                     hard_blockers.append(
                         f'unclosed_hg2_closure_item:{cid}:{c_node}.{c_chk} '
@@ -1159,6 +1152,18 @@ def build_chip_layer0_signoff(
                         f'unclosed_hg2_closure_item:{cid}:{c_node}.{c_chk} '
                         f'({str(item.get("summary") or "deferred from HG1")[:120]})'
                     )
+                else:
+                    key = item.get('obligation_id')
+                    if not isinstance(key, str) or not key or key in seen_obligations:
+                        status = 'missing_or_duplicate_obligation_id'
+                    else:
+                        seen_obligations.add(key)
+                        status = closure_status(item, report=dag_report, documents=review_documents,
+                                                archive=artifact_manifest, archive_sha=artifact_manifest_sha256)
+                    if isinstance(key, str):
+                        obligation_results[key] = status
+                    if status != 'closed':
+                        hard_blockers.append(f'unclosed_hg2_closure_item:{cid}:{c_node}.{c_chk} ({key}: {status})')
 
     assumptions_eval = None
     if isinstance(assumptions, dict):
@@ -1167,6 +1172,8 @@ def build_chip_layer0_signoff(
             assumptions,
             work_results=work_results,
             integration_results=integ_results,
+            requirements=(plan.get('design_contract') or {}).get('requirements'),
+            review_documents=review_documents,
             valid_works=set(all_work_ids),
             valid_nodes=all_dag_nodes,
             epoch=int(plan['epoch']),
@@ -1233,18 +1240,39 @@ def build_chip_layer0_signoff(
     max_attempts = max(1, sum(int(t['max_attempts']) for t in plan['subagent_tasks'].values()))
 
     budget_accounting = {
-        'hard_cap_usd_cents': int(cb['hard_cap_usd_cents']),
-        'spent_usd_cents': eff_spent_usd,
         'max_cpu_minutes': int(cb['max_cpu_minutes']),
         'spent_cpu_minutes': eff_spent_cpu,
         'attempts_used': eff_attempts,
         'max_attempts': max_attempts,
         'usage_verified': bool(usage_verified),
-        **({'max_tokens': int(cb['max_tokens']), 'spent_tokens': int(eff_spent_tok)} if eff_spent_tok is not None and 'max_tokens' in cb else {}),
     }
     # P1-05: Enforce frozen compute budget hard caps!
     hard_blockers.extend(evaluate_compute_budget_compliance(budget_accounting))
 
+    if 'design_contract' in plan:
+        from .design_contract import signoff_blockers, verified_calibration
+        frozen = plan['design_contract']
+        try:
+            verified_calibration(plan, hg1_manifest.get('g1_measurement'))
+            if oracle_amendments:
+                from .oracle_amendment import validate_amendment_plan_diff
+                updated = effective_plan if effective_plan is not None else plan
+                validate_amendment_plan_diff(plan, updated)
+                expected_sha = next((a['new_plan_sha256'] for a in reversed(oracle_amendments)
+                                     if 'new_plan_sha256' in a), digest(plan))
+                if digest(updated) != expected_sha or dag_report.get('effective_plan_sha256') != expected_sha:
+                    raise ValueError('effective qualification plan differs from signed amendment')
+                verified_calibration(updated, dag_report.get('requalification'))
+        except (KeyError, TypeError, ValueError) as exc:
+            hard_blockers.append(f'unverified oracle qualification: {exc}')
+        expected = [dict(o, obligation_id='contract:' + o['id']) for o in frozen.get('obligations', [])]
+        if (digest(hg1_manifest.get('design_contract')) != digest(frozen)
+                or hg1_manifest.get('hg2_cpu_minutes') != plan['compute_budget']['hg2_cpu_minutes']
+                or hg1_manifest.get('design_contract_sha256') != digest(frozen)
+                or hg1_manifest.get('hg2_closure_items', []) != expected):
+            hard_blockers.append('frozen design contract or obligations changed')
+        hard_blockers.extend(signoff_blockers(plan, dag_report, review_documents, artifact_manifest,
+                                              artifact_manifest_sha256, final_gds_sha))
     all_can_tapeout = (
         hg1_freeze_intact
         and not missing_artifacts
@@ -1290,6 +1318,14 @@ def build_chip_layer0_signoff(
     }
     from .review_plots import assess_plots, verify_freeze
     binding = verify_freeze(plan, hg1_manifest)
+    if 'design_contract' in plan:
+        binding = dict(binding, design_contract=plan['design_contract'], obligation_results=obligation_results,
+                       verification_release=dag_report.get('verification_release'),
+                       archive=artifact_manifest,
+                       g1_measurement=hg1_manifest.get('g1_measurement'),
+                       requalification=dag_report.get('requalification') if oracle_amendments else None,
+                       design_contract_sha256=digest(plan['design_contract']),
+                       hg2_cpu_minutes=plan['compute_budget']['hg2_cpu_minutes'])
     if binding or review_documents:
         documents = review_documents or {}
         layer0['review_evidence'] = {

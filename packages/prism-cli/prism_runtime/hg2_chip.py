@@ -123,9 +123,9 @@ def verify_archived_artifacts(
                     f'(expected {expected_sha[:12]}, got {actual_sha[:12]})'
                 )
             # Parse the bytes we re-hashed, never reopen a path from the review.
-            if rel == 'prism_review.json' and expected_node_artifacts:
-                reported = expected_node_artifacts.get(nid, {})
-                if actual_sha in (reported.get('prism_review'), reported.get(rel)):
+            if rel == 'prism_review.json' and relpath == f'{nid}/{rel}':
+                reported = (expected_node_artifacts or {}).get(nid, {})
+                if expected_node_artifacts is None or actual_sha in (reported.get('prism_review'), reported.get(rel)):
                     try:
                         doc = parse_json(raw)
                     except (ValueError, UnicodeError):
@@ -176,11 +176,9 @@ def _evaluate_ledger_budget_stop(plan: dict[str, Any], b_state: dict[str, Any]) 
     status = evaluate_compute_budget(
         total_policy,
         spent_cpu_ms=int(b_state['spent_cpu_ms']),
-        spent_usd_cents=int(b_state['spent_usd_cents']),
         attempts_used=int(b_state['attempts_used']),
-        spent_tokens=int(b_state['spent_tokens']),
         usage_verified=True,
-        enforce_stop_pct=True,
+        enforce_stop_pct=True, completing='design_contract' in plan,
     )
     tasks = plan.get('subagent_tasks') or {}
     for wid, cnt in sorted((b_state.get('attempts_by_work') or {}).items()):
@@ -189,11 +187,9 @@ def _evaluate_ledger_budget_stop(plan: dict[str, Any], b_state: dict[str, Any]) 
             w_st = evaluate_compute_budget(
                 w_pol,
                 spent_cpu_ms=int(b_state['spent_cpu_ms']),
-                spent_usd_cents=int(b_state['spent_usd_cents']),
                 attempts_used=int(cnt),
-                spent_tokens=int(b_state['spent_tokens']),
                 usage_verified=True,
-                enforce_stop_pct=True,
+                enforce_stop_pct=True, completing='design_contract' in plan,
             )
             status = _merge_budget_statuses(status, w_st)
     return status
@@ -210,9 +206,7 @@ def build_layer0_from_dag(
     artifacts_dir: Path | None = None,
     trial_ledger: Path | None = None,
     budget_ledger: Path | None = None,
-    spent_usd_cents: int | None = None,
     spent_cpu_minutes: int | None = None,
-    spent_tokens: int | None = None,
     allow_reused_receipts: bool = False,
     amendments_folder: Path | None = None,
     expected_signer_fingerprint: str | None = None,
@@ -240,8 +234,27 @@ def build_layer0_from_dag(
             raise ValueError(f'{ASSUMPTIONS_PATH} must be a YAML mapping')
         assumptions_doc = raw_asm
     # RC1-02 / RA3-02 (H-3): Load owner-signed post-HG1 oracle amendments with mandatory signer fingerprint pin
+    from prism_core.design_contract import confirm_assumptions
+    confirm_assumptions(plan, assumptions_doc)
+    effective_plan = None
     verified_amendments = None
-    if amendments_folder is not None:
+    if 'design_contract' in plan and dag_report.get('freeze_verified'):
+        from .verification_release import resolve
+        release = resolve(root_path, files, frozen_commit, dag_report.get('repository_id'),
+                          folder=amendments_folder, fingerprint=expected_signer_fingerprint)
+        if release['head'] != dag_report.get('verification_release'):
+            raise ValueError('DAG verification generation is stale')
+        verified_amendments = release['record']['amendments']
+        effective_plan = parse_json(release['files']['governance/plan.json'])
+        from .epoch_usage import ledger, inspect
+        if (release['record']['hg1_manifest_sha256'] != digest(hg1_manifest)
+                or release['initial_cert'] != digest(hg1_manifest.get('g1_measurement'))):
+            raise ValueError('published initial qualification differs from HG1')
+        if verified_amendments and release['record']['qualification_sha256'] != digest(dag_report.get('requalification')):
+            raise ValueError('unbound amended qualification')
+        budget_ledger = ledger(root_path, budget_ledger, plan)
+
+    elif amendments_folder is not None:
         if not expected_signer_fingerprint or not expected_signer_fingerprint.strip():
             raise ValueError('--amendments-folder requires --expected-signer-fingerprint to pin the owner amendment key')
         require_external(root_path, amendments_folder)
@@ -255,6 +268,15 @@ def build_layer0_from_dag(
     if dag_report.get('plan_sha256') != plan_sha:
         raise ValueError('dag_report plan_sha256 does not match frozen commit governance/plan.json')
 
+    if verified_amendments:
+        expected_plan = next((a['new_plan_sha256'] for a in reversed(verified_amendments)
+                              if 'new_plan_sha256' in a), plan_sha)
+        if (dag_report.get('effective_plan_sha256') != expected_plan
+                or dag_report.get('applied_amendments') != verified_amendments
+                or dag_report.get('oracle_tree_sha256') != verified_amendments[-1]['new_oracle_tree_sha256']):
+            raise ValueError('DAG was not measured with the approved oracle and plan')
+    elif dag_report.get('applied_amendments'):
+        raise ValueError('DAG amendment history requires a verified amendment ledger')
     expected_node_arts: dict[str, dict[str, str]] = {}
     for wid, wres in sorted((dag_report.get('work_results') or {}).items()):
         arts = (wres.get('measurement') or {}).get('artifacts') if isinstance(wres, dict) else None
@@ -282,6 +304,12 @@ def build_layer0_from_dag(
             expected_node_artifacts=expected_node_arts,
         )
         art_manifest = art_info['manifest']
+        if 'design_contract' in plan and not allow_reused_receipts and dag_report.get('freeze_verified'):
+            from .inspection_format import verify_view
+            try:
+                verify_view(artifacts_dir, plan, art_manifest)
+            except (ValueError, OSError, UnicodeError) as exc:
+                archive_err = f'unverified_inspection: {exc}'
         art_manifest_sha = art_info['manifest_sha256']
         art_verified = art_info['verified_files']
     elif dag_art_manifest_sha:
@@ -292,9 +320,7 @@ def build_layer0_from_dag(
         )
 
     eff_attempts: int | None = None
-    eff_usd = spent_usd_cents
     eff_cpu = spent_cpu_minutes
-    eff_tok = spent_tokens
     if budget_ledger is not None:
         require_external(root_path, budget_ledger)
         if budget_ledger.is_symlink() or not budget_ledger.is_file():
@@ -303,6 +329,8 @@ def build_layer0_from_dag(
         require_external(root_path, trial_ledger)
     if budget_ledger is not None or trial_ledger is not None:
         with exclusive_work_ledgers(root_path, budget_ledger, trial_ledger, read_only=True):
+            if effective_plan is not None:
+                inspect(budget_ledger, frozen_commit, release['record']['repository_id'], plan)
             read_paths, _, _ = _resolve_budget_paths(
                 root_path, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
             )
@@ -314,10 +342,6 @@ def build_layer0_from_dag(
             acc_cpu_min = (int(b_state['spent_cpu_ms']) + 59_999) // 60_000 if int(b_state['spent_cpu_ms']) > 0 else 0
             eff_cpu = max(eff_cpu, acc_cpu_min) if eff_cpu is not None else acc_cpu_min
             # A legacy zero lower bound cannot establish measured metered spend.
-            if eff_usd is not None or b_state['spent_usd_cents'] or plan['compute_budget'].get('billing_mode') in ('subscription', 'included'):
-                eff_usd = max(eff_usd or 0, int(b_state['spent_usd_cents']))
-            if int(b_state['spent_tokens']) > 0:
-                eff_tok = max(eff_tok, int(b_state['spent_tokens'])) if eff_tok is not None else int(b_state['spent_tokens'])
             eff_attempts = max(eff_attempts or 0, int(b_state['attempts_used']))
             # RA4-01: Enforce plan stop_pct and per-work attempt hard-stop from the authoritative ledger state
             # without mutating the caller's ledger on disk.
@@ -348,9 +372,8 @@ def build_layer0_from_dag(
         dag_nodes_def=nodes,
         assumptions=assumptions_doc,
         oracle_amendments=verified_amendments,
-        spent_usd_cents=eff_usd,
+        effective_plan=effective_plan,
         spent_cpu_minutes=eff_cpu,
-        spent_tokens=eff_tok,
         attempts_used=eff_attempts,
         allow_reused_receipts=allow_reused_receipts,
     )
@@ -434,12 +457,21 @@ def _assert_fresh_layer0_matches(
     """Verify every authoritative field of layer0.json against Gate's fresh oracle-dag re-execution (Option D1/RB3-01/RB3-03/RB3-04/RC3-01/C-3)."""
     if layer0.get('diagnostic_reused_receipts'):
         raise ValueError('diagnostic Layer-0 built with --allow-reused-receipts cannot enter official HG2 decision')
+    contract = bool((layer0.get('review_evidence') or {}).get('design_contract'))
+    if contract:
+        from prism_core.review_comparison import compare_review
+        try:
+            compare_review(layer0, fresh_l0, tolerances or {})
+        except (TypeError, KeyError, AttributeError) as exc:
+            raise ValueError('missing signed measurement context') from exc
     for key in (
         'project', 'parent_hg1', 'candidate_id', 'worktree_ref', 'official_ci_run_id',
         'fallback_archive_refs', 'visuals', 'review_evidence',
         'all_can_tapeout', 'hg1_freeze_intact', 'nodes', 'hard_blockers',
         'stage_waiver_ids', 'oracle_amendments',
     ):
+        if key == 'review_evidence' and contract:
+            continue
         if canonical(layer0.get(key)) != canonical(fresh_l0.get(key)):
             raise ValueError(f'layer0.{key} does not match fresh Gate oracle-dag verification')
     mc_errors = compare_must_checks_with_tolerance(
@@ -457,7 +489,7 @@ def _assert_fresh_layer0_matches(
         if l0_arts.get(akey) != f_arts.get(akey):
             raise ValueError(f'layer0.tapeout_artifacts.{akey} does not match fresh Gate oracle-dag verification')
     # RB3-03: Enforce presence AND value equality for artifact_manifest_sha256 (stripping it cannot skip archive verification).
-    if fresh_l0.get('artifact_manifest_sha256') != layer0.get('artifact_manifest_sha256'):
+    if not contract and fresh_l0.get('artifact_manifest_sha256') != layer0.get('artifact_manifest_sha256'):
         raise ValueError('layer0.artifact_manifest_sha256 does not match fresh Gate oracle-dag verification')
     l0_bud = layer0.get('budget_accounting') or {}
     f_bud = fresh_l0.get('budget_accounting') or {}
@@ -467,13 +499,9 @@ def _assert_fresh_layer0_matches(
         return
     if set(l0_bud.keys()) != set(f_bud.keys()):
         raise ValueError('layer0.budget_accounting keys do not match fresh Gate verification')
-    for bkey in ('hard_cap_usd_cents', 'max_cpu_minutes', 'max_attempts', 'usage_verified', 'spent_usd_cents'):
+    for bkey in ('max_cpu_minutes', 'max_attempts', 'usage_verified'):
         if l0_bud.get(bkey) != f_bud.get(bkey):
             raise ValueError(f'layer0.budget_accounting.{bkey} does not match fresh Gate verification')
-    if l0_bud.get('max_tokens') != f_bud.get('max_tokens'):
-        raise ValueError('layer0.budget_accounting.max_tokens does not match fresh Gate verification')
-    if l0_bud.get('spent_tokens') != f_bud.get('spent_tokens'):
-        raise ValueError('layer0.budget_accounting.spent_tokens does not match fresh Gate verification')
     for mon_key in ('spent_cpu_minutes', 'attempts_used'):
         if int(l0_bud.get(mon_key, 0)) < int(f_bud.get(mon_key, 0)):
             raise ValueError(
@@ -525,7 +553,10 @@ def _execute_fresh_verification(
 
     cand_commit = commit_sha(str(layer0.get('worktree_ref') or ''))
     from .oracle_runner import run_chip_dag
-    with TemporaryDirectory(prefix='prism-hg2-fresh-', dir='/tmp') as scratch:
+    from .oracle_cpu import hg2_verification
+    with TemporaryDirectory(prefix='prism-hg2-fresh-', dir='/tmp') as scratch, hg2_verification(
+        root_path, repo_id, eff_hg1_commit
+    ):
         scratch_p = Path(scratch)
         fresh_art_dir = scratch_p / 'artifacts'
         fresh_dag = run_chip_dag(
@@ -557,13 +588,9 @@ def _execute_fresh_verification(
         raw_bud_obj = layer0.get('budget_accounting')
         raw_bud: dict[str, Any] = raw_bud_obj if isinstance(raw_bud_obj, dict) else {}
         if budget_ledger is not None:
-            l0_usd = None
             l0_cpu = None
-            l0_tok = None
         else:
-            l0_usd = raw_bud.get('spent_usd_cents') if raw_bud.get('usage_verified') is True else None
             l0_cpu = raw_bud.get('spent_cpu_minutes') if raw_bud.get('usage_verified') is True else None
-            l0_tok = raw_bud.get('spent_tokens') if raw_bud.get('usage_verified') is True else None
         fresh_l0 = build_layer0_from_dag(
             root_path,
             fresh_dag_path,
@@ -574,9 +601,7 @@ def _execute_fresh_verification(
             artifacts_dir=fresh_art_arg,
             trial_ledger=trial_ledger,
             budget_ledger=budget_ledger,
-            spent_usd_cents=l0_usd,
             spent_cpu_minutes=l0_cpu,
-            spent_tokens=l0_tok,
             allow_reused_receipts=False,
             amendments_folder=amendments_folder,
             expected_signer_fingerprint=expected_amendment_signer_fingerprint,
@@ -637,6 +662,9 @@ def _rebuild_and_bind(
         )
     if hg1_manifest_path is None:
         raise ValueError('hg2-decision requires --hg1-manifest for mandatory Gate fresh verification')
+    if layer0.get('review_evidence', {}).get('design_contract'):
+        from .epoch_usage import ledger
+        budget_ledger = ledger(root, budget_ledger, layer0['review_evidence'])
     if dag_report_path is not None:
         raw_bud_in = layer0.get('budget_accounting') if isinstance(layer0, dict) else None
         bud_in: dict[str, Any] = raw_bud_in if isinstance(raw_bud_in, dict) else {}
@@ -648,19 +676,40 @@ def _rebuild_and_bind(
             artifacts_dir=artifacts_dir,
             trial_ledger=trial_ledger,
             budget_ledger=budget_ledger,
-            spent_usd_cents=bud_in.get('spent_usd_cents') if bud_in.get('usage_verified') is True else None,
             spent_cpu_minutes=bud_in.get('spent_cpu_minutes') if bud_in.get('usage_verified') is True else None,
-            spent_tokens=bud_in.get('spent_tokens'),
             allow_reused_receipts=False,
             amendments_folder=amendments_folder,
             expected_signer_fingerprint=eff_amd_fp,
         )['layer0']
         if canonical(rebuilt_l0) != canonical(layer0):
             raise ValueError('layer0.json does not match deterministic rebuild from dag_report + hg1_manifest + artifacts')
-    audit = load_json(audit_path)
     models_doc = load_json(models_path)
     models = models_doc['models'] if isinstance(models_doc, dict) and 'models' in models_doc else models_doc
     hg2_manifest = load_json(hg2_manifest_path)
+    published = None
+    reviewer_run = None
+    if audit_path.is_dir():
+        from .chip_audit import verified_chip_run
+        require_external(root, audit_path)
+        require_external(root, hg1_manifest_path)
+        audit_parent = load_json(hg1_manifest_path)
+        frozen_sha = commit_sha(audit_parent['commit_sha'])
+        audit_files = Revision.at(root, frozen_sha).read_head()
+        if 'design_contract' in parse_json(audit_files[PLAN_PATH]):
+            from .verification_release import resolve
+            published = resolve(root, audit_files, frozen_sha, repo_id, folder=amendments_folder,
+                                fingerprint=expected_amendment_signer_fingerprint, revision=amended_oracle_revision)
+            if (published['record']['amendments'] != layer0.get('oracle_amendments', [])
+                    or published['head'] != layer0.get('review_evidence', {}).get('verification_release')
+                    or published['initial_cert'] != digest(audit_parent.get('g1_measurement'))):
+                raise ValueError('audit uses stale generation')
+            amended_oracle_revision = published['head']
+        reviewer_run = verified_chip_run(root, audit_path, layer0, audit_parent,
+                                         Revision.at(root, frozen_sha).read_head(), amended_oracle_revision,
+                                         engine_sha, ci_sha, models)
+        audit = reviewer_run['audit']
+    else:
+        audit = load_json(audit_path)
 
     rebuilt = build_manifest(layer0, audit, models)
     ssot = evaluate_signoff_ssot(rebuilt, audit)
@@ -680,30 +729,50 @@ def _rebuild_and_bind(
     # RC1-08 (C-3) & RC1-01 (C-2): Load frozen plan tolerances and verify or issue short-TTL Gate fresh receipt.
     frozen_files = Revision.at(root, eff_hg1_commit).read_head()
     frozen_plan = parse_json(frozen_files[PLAN_PATH])
+    if reviewer_run is not None and frozen_sha != eff_hg1_commit:
+        raise ValueError('Reviewer inspected a different HG1 freeze')
+    if 'design_contract' in frozen_plan:
+        if reviewer_run is None or layer0['review_evidence']['frozen_commit'] != eff_hg1_commit:
+            raise ValueError('design contract requires the original foreground chip Reviewer run for this freeze')
     # F3-01: Unconditionally verify --amendments-folder and pinned signer fingerprint inside _rebuild_and_bind
     # regardless of whether --fresh-receipt or --dag-report is used.
-    if amendments_folder is not None:
+    if 'design_contract' in frozen_plan:
+        from .verification_release import check_current
+        check_current(published)
+    elif amendments_folder is not None:
         if not eff_amd_fp or not eff_amd_fp.strip():
             raise ValueError('--amendments-folder requires --expected-amendment-signer-fingerprint (or --expected-signer-fingerprint)')
         require_external(root, amendments_folder)
-        load_verified_amendments(
+        active_changes = load_verified_amendments(
             amendments_folder,
             frozen_commit=eff_hg1_commit,
             epoch=int(frozen_plan['epoch']),
             expected_signer_fingerprint=eff_amd_fp,
         )
+        if canonical(active_changes) != canonical(layer0.get('oracle_amendments', [])):
+            raise ValueError('HG2 evidence predates the current approved verification changes')
+    elif layer0.get('oracle_amendments'):
+        raise ValueError('HG2 requires the matching signed amendment ledger')
     plan_tolerances = frozen_plan.get('measurement_tolerances') if isinstance(frozen_plan, dict) else None
-    frozen_oracle_sha = oracle_tree_digest(frozen_files)
-    tc_prov_sha = (
+    frozen_oracle_sha = (layer0['oracle_amendments'][-1]['new_oracle_tree_sha256']
+                         if layer0.get('oracle_amendments') else oracle_tree_digest(frozen_files))
+    if 'design_contract' in frozen_plan and published is None:
+        raise ValueError('Missing verified toolchain release for HG2')
+    tc_prov_sha = published['record']['toolchain_sha256'] if published is not None else (
         sha256(frozen_files['governance/toolchain.json']).hexdigest()
         if 'governance/toolchain.json' in frozen_files
         else digest({})
     )
+    measured_cpu: dict[str, int] = {}
     bud_ledger_sha = (
         sha256(budget_ledger.read_bytes()).hexdigest()
         if (budget_ledger is not None and budget_ledger.is_file())
         else digest({})
     )
+    if 'design_contract' in frozen_plan:
+        from .usage_snapshot import snapshot
+        budget_ledger = ledger(root, budget_ledger, frozen_plan)
+        bud_ledger_sha = snapshot(root, budget_ledger, repo_id, eff_hg1_commit, frozen_plan, measured_cpu)
     eff_plan_sha = str(layer0['parent_hg1']['plan_sha256'])
     eff_l0_sha = digest(layer0)
     eff_cand_commit = commit_sha(str(layer0['worktree_ref']))
@@ -752,6 +821,10 @@ def _rebuild_and_bind(
         strict_budget_exact=bool(fresh_verification.get('strict_budget_exact')),
         tolerances=plan_tolerances if isinstance(plan_tolerances, dict) else None,
     )
+    if 'design_contract' in frozen_plan and fresh_receipt_path is None:
+        # The fresh measurement itself charged the final account. Use its post-run state.
+        check_current(published)
+        bud_ledger_sha = snapshot(root, budget_ledger, repo_id, eff_hg1_commit, frozen_plan, measured_cpu)
     if write_fresh_receipt_path is not None and fresh_receipt_path is None:
         require_external(root, write_fresh_receipt_path)
         issued_rec = issue_fresh_verification_receipt(
@@ -784,12 +857,19 @@ def _rebuild_and_bind(
             expected_plan_sha256=str(layer0['parent_hg1']['plan_sha256']),
             expected_manifest_sha256=str(expected_art_sha) if expected_art_sha else None,
             expected_required_shas={
-                'final_gds': str(l0_arts.get('final_gds_sha256') or ''),
-                'extracted_netlist': str(l0_arts.get('extracted_netlist_sha256') or ''),
+                key: str(l0_arts.get(key + '_sha256') or '')
+                for key in ('final_gds', 'extracted_netlist')
+                if layer0['all_can_tapeout'] or l0_arts.get(key + '_sha256') != 'MISSING'
             },
         )
         art_manifest_sha = art_info['manifest_sha256']
         verified_artifacts = art_info['verified_files']
+        if 'design_contract' in frozen_plan:
+            if digest(art_info['review_documents']) != digest(layer0['review_evidence']['documents']):
+                raise ValueError('signed review does not reproduce archived measurements')
+            from .inspection_format import verify_view
+            if layer0['all_can_tapeout']:
+                verify_view(artifacts_dir, frozen_plan, art_info['manifest'])
     elif expected_art_sha:
         raise ValueError(
             'layer0 binds artifact_manifest_sha256; pass --artifacts-dir so archived files are independently re-hashed'
@@ -808,6 +888,7 @@ def _rebuild_and_bind(
         'hg2_manifest_sha256': digest(hg2_manifest),
         'layer0_sha256': digest(layer0),
         'audit_sha256': digest(audit),
+        **({'reviewer_execution': reviewer_run['execution']} if reviewer_run is not None else {}),
         'candidate_id': hg2_manifest['candidate_id'],
         'tapeout_artifacts': dict(hg2_manifest['tapeout_artifacts']),
         'artifact_manifest_sha256': art_manifest_sha,
@@ -824,6 +905,10 @@ def _rebuild_and_bind(
         'subject_sha256': digest(subject),
         'verified_artifacts': verified_artifacts,
         'hg1_phase': phase_hg1,
+        'publication': published,
+        'accounting': (budget_ledger, bud_ledger_sha),
+        'cpu_limits': frozen_plan.get('compute_budget'),
+        'measured_cpu': measured_cpu,
     }
 
 
@@ -923,8 +1008,15 @@ def inspect_hg2(
         )
         prior_records = _hg2_records(folder, owner)
         amode = hg1.MODES.get(owner['schema'], 'legacy')
+        handoff = None
+        if prior_records and bound['layer0']['parent_hg1']['epoch'] == 1:
+            from prism_core.design_contract import epoch_handoff
+            from prism_core.knowledge import extract_compiled_guards
+            handoff = epoch_handoff(prior_records, bound['subject'], extract_compiled_guards(bound['ssot']['evidence_graph']))
         return {
             'status': 'hg2_preflight_ready',
+            **({'measured_cpu': bound['measured_cpu']} if bound.get('measured_cpu') else {}),
+            **({'next_epoch_reference': handoff} if handoff else {}),
             'approval_mode': amode,
             'subject_sha256': bound['subject_sha256'],
             'subject': bound['subject'],
@@ -1224,7 +1316,9 @@ def record(
             'proof': proof,
         }
         rec_file = safe_path(folder, f'hg2-decision-{seq:08d}.json')
-        personal.store(rec_file, rec)
+        from .usage_snapshot import decision_window
+        with decision_window(root_path, bound):
+            personal.store(rec_file, rec)
         return {
             'status': 'hg2_recorded',
             'approval_mode': amode,
@@ -1311,7 +1405,9 @@ def verify_preship(
             pivot_counterexample=(ballot['decision'] == 'ECO_ROLLBACK_TO_HG1'),
             verified_hardware_signature=True,
         )
-        can_ship_now = bool(is_strict_hw and eval_hw['allowed'] and eval_hw['effect'] == 'Ship')
+        from .usage_snapshot import decision_window
+        with decision_window(root_path, bound):
+            can_ship_now = bool(is_strict_hw and eval_hw['allowed'] and eval_hw['effect'] == 'Ship')
         return {
             'status': 'preship_verified' if can_ship_now else ('trustful_rehearsal_verified' if eval_rehearsal['allowed'] else 'preship_blocked'),
             'approval_mode': amode,

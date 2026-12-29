@@ -311,7 +311,7 @@ function start(session: string, notify: (message: string) => void) {
       if (!url || closed || !record(event) || event.sessionId !== session || typeof event.runId !== 'string' ||
           !record(event.usage) || !record(event.limits)) return;
       const rows = [];
-      for (const metric of ['tokens', 'costUsd', 'durationMs', 'agentLaunches']) {
+      for (const metric of ['durationMs', 'agentLaunches']) {
         const caps = event.limits[metric];
         const value = event.usage[metric];
         if (!record(caps) || typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue;

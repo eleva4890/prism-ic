@@ -396,6 +396,7 @@ def validate_iteration_evidence(it: dict[str, Any], idx: int, snap: str, policy:
         'plan_sha256',
     }
     for opt_ws in (
+        'g1_measurement',
         'oracle_controls_passed',
         'l1_controls_passed',
         'unimplemented_works',

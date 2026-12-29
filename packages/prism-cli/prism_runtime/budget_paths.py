@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 import tempfile
 
 from prism_core.canonical import digest
@@ -62,3 +63,20 @@ def _resolve_budget_paths(
             _checked_accounting_path(root_path, cand, seen_w, write_paths)
     fallbacks = {ri_sc: ri_fb} if ri_sc is not None and ri_fb is not None else {}
     return read_paths, write_paths, fallbacks
+
+
+def _merge_budget_statuses(primary: dict[str, Any], secondary: dict[str, Any]) -> dict[str, Any]:
+    """Combine work-level and chip-wide budget statuses conservatively (fail-closed)."""
+    violations = list(dict.fromkeys([*primary['violations'], *secondary['violations']]))
+    warnings = list(dict.fromkeys([*primary['warnings'], *secondary['warnings']]))
+    hard_stop = bool(primary['hard_stop'] or secondary['hard_stop'])
+    if not primary['usage_verified'] or not secondary['usage_verified']:
+        status = 'UNVERIFIED'
+    elif hard_stop:
+        status = 'STOP'
+    elif warnings:
+        status = 'WARN'
+    else:
+        status = 'OK'
+    return {**primary, 'status': status, 'usage_verified': primary['usage_verified'] and secondary['usage_verified'],
+            'hard_stop': hard_stop or status == 'UNVERIFIED', 'warnings': warnings, 'violations': violations}

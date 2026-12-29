@@ -425,7 +425,7 @@ export function buildInterviewDetail(interview: Record<string, JsonValue>, skipp
     ['pdk', '対象 PDK / プロセス'],
     ['tile_boundary', 'タイル・面積境界'],
     ['must_specs', '必須仕様（Hard Spec / must）'],
-    ['spend_cap', '支出・計算資源の上限'],
+    ['compute_budget', '計算時間の上限'],
     ['pvt_conditions', 'PVT コーナー・検証条件'],
     ['interface_tradeoff', 'インターフェース・トレードオフ方針'],
   ];

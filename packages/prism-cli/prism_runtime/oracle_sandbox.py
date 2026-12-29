@@ -15,28 +15,27 @@ from typing import Any, Callable
 from prism_core.canonical import canonical, commit_sha, digest
 from prism_core.compute_budget import (
     build_accounting_document, evaluate_compute_budget, extract_plan_budget_policy,
-    require_nonneg_int, validate_accounting_document,
+    validate_accounting_document,
 )
-from prism_core.schemas import validate_structured_output
 from prism_core.work_contract import (
     evaluate_integration_gate, evaluate_work_gate, validate_l1_measurement, validate_oracle_path,
 )
-from .budget_paths import _external_sidecar, _resolve_budget_paths
+from .budget_paths import _external_sidecar, _resolve_budget_paths, _merge_budget_statuses as _merge_budget_statuses
 from .documents import file_hashes, load_json, parse_json
 from .git_snapshot import Revision, require_external
-from .oracle_cpu import run_oracle_process
+from .oracle_cpu import Charge, active_charge, charging, final_meter, run_oracle_process
 from .oracle_artifacts import _collect_and_archive_artifacts
 from .oracle_tree import ORACLE_PREFIX, oracle_tree_digest
 from .toolchain_runner import resolve_oracle_toolchain_env, verify_measurement_toolchain_provenance
 from .trial_ledger import load_trial_ledger
-from .trials import materialize_patch_commit
+from .trials import materialize_optional_patch as materialize_optional_patch
 
 FIXTURES_PREFIX = 'verify/fixtures/'
 GOVERNANCE_PREFIX = 'governance/'
 
 
 def _merge_epoch_monotonic(target: dict[str, Any], source: dict[str, Any]) -> None:
-    for key in ('spent_cpu_ms', 'attempts_used', 'spent_usd_cents', 'spent_tokens'):
+    for key in ('spent_cpu_ms', 'attempts_used'):
         target[key] = max(int(target.get(key, 0)), int(source.get(key, 0)))
     t_bw = target.setdefault('attempts_by_work', {})
     for wid, cnt in (source.get('attempts_by_work') or {}).items():
@@ -48,7 +47,7 @@ def _load_budget_accounting(
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Restore monotonic cumulative compute usage for ``epoch`` across all budget and trial ledgers."""
     state: dict[str, Any] = {
-        'spent_cpu_ms': 0, 'attempts_used': 0, 'attempts_by_work': {}, 'spent_usd_cents': 0, 'spent_tokens': 0,
+        'spent_cpu_ms': 0, 'attempts_used': 0, 'attempts_by_work': {},
     }
     epochs_map: dict[str, dict[str, Any]] = {}
     paths = [] if read_paths is None else ([read_paths] if isinstance(read_paths, Path) else list(read_paths))
@@ -90,8 +89,8 @@ def _write_budget_accounting(
         raise ValueError('compute budget accounting file must not be a symlink')
     doc = build_accounting_document(
         epoch=epoch, spent_cpu_ms=state['spent_cpu_ms'], attempts_used=state['attempts_used'],
-        attempts_by_work=state['attempts_by_work'], spent_usd_cents=state['spent_usd_cents'],
-        spent_tokens=state['spent_tokens'], prior_epochs=prior_epochs,
+        attempts_by_work=state['attempts_by_work'],
+        prior_epochs=prior_epochs,
     )
     write_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = write_path.with_name(f'.{write_path.name}.tmp.{os.getpid()}.{threading.get_ident()}')
@@ -126,23 +125,6 @@ def _persist_budget_accounting(
                 raise
 
 
-def _merge_budget_statuses(primary: dict[str, Any], secondary: dict[str, Any]) -> dict[str, Any]:
-    """Combine work-level and chip-wide budget statuses conservatively (fail-closed)."""
-    violations = list(dict.fromkeys([*primary['violations'], *secondary['violations']]))
-    warnings = list(dict.fromkeys([*primary['warnings'], *secondary['warnings']]))
-    hard_stop = bool(primary['hard_stop'] or secondary['hard_stop'])
-    if not primary['usage_verified'] or not secondary['usage_verified']:
-        status = 'UNVERIFIED'
-    elif hard_stop:
-        status = 'STOP'
-    elif warnings:
-        status = 'WARN'
-    else:
-        status = 'OK'
-    return {**primary, 'status': status, 'usage_verified': primary['usage_verified'] and secondary['usage_verified'],
-            'hard_stop': hard_stop or status == 'UNVERIFIED', 'warnings': warnings, 'violations': violations}
-
-
 class BudgetAccountant:
     """Thread-safe integer compute-budget enforcer shared across single-Work and DAG executions."""
 
@@ -150,7 +132,6 @@ class BudgetAccountant:
         self, *, root_path: Path, plan: dict[str, Any], work_ids: list[str],
         budget_ledger: Path | str | None = None, trial_ledger: Path | str | None = None,
         receipts_in: Path | str | None = None, receipts_out: Path | str | None = None,
-        spent_usd_cents: int | None = None, spent_tokens: int | None = None,
         usage_verified: bool = True, status_only: bool = False, lock: Lock | None = None,
         pre_hg1_cpu_ms: Callable[[], int] | None = None,
     ) -> None:
@@ -158,12 +139,10 @@ class BudgetAccountant:
         self.epoch = int(plan['epoch'])
         self.status_only = status_only
         self.pre_hg1_cpu_ms = pre_hg1_cpu_ms
+        self.final_meter = final_meter.get()
         self.lock = lock if lock is not None else Lock()
         self.total_policy = extract_plan_budget_policy(plan)
         self.work_policies = {wid: extract_plan_budget_policy(plan, work_id=wid) for wid in work_ids}
-        self.usd_reported = spent_usd_cents is not None
-        caller_usd = 0 if spent_usd_cents is None else require_nonneg_int(spent_usd_cents, 'budget.spent_usd_cents')
-        self.caller_tok = require_nonneg_int(spent_tokens, 'budget.spent_tokens') if spent_tokens is not None else None
         if type(usage_verified) is not bool:
             raise ValueError('expected bool for budget.usage_verified')
         self.usage_verified = usage_verified
@@ -177,55 +156,55 @@ class BudgetAccountant:
             if str(exc).startswith('compute_budget_unverified:'):
                 raise
             raise ValueError(f'compute_budget_unverified: {exc}') from exc
-        self.state['spent_usd_cents'] = max(self.state['spent_usd_cents'], caller_usd)
-        if self.caller_tok is not None:
-            self.state['spent_tokens'] = max(self.state['spent_tokens'], self.caller_tok)
         self.in_flight_start_ns: dict[str, int] = {}
+        self.charges: dict[str, Charge] = {}
         self.failed_oracles: list[Exception] = []
         self.pending_trials: set[str] = set()
         self.budget_stopped = False
         self.stop_statuses: list[dict[str, Any]] = []
 
-    @property
-    def eff_usd(self) -> int | None:
-        amount = int(self.state['spent_usd_cents'])
-        if amount or self.usd_reported or self.total_policy.get('billing_mode') in ('subscription', 'included'):
-            return amount
-        return None
-
     def _persist_locked(self) -> None:
-        if self.write_paths and not self.status_only:
+        if self.write_paths and not self.status_only and not self.final_meter:
             _persist_budget_accounting(
                 self.root_path, self.write_paths, self.fallbacks,
                 epoch=self.epoch, state=self.state, prior_epochs=self.prior_epochs,
             )
 
+            from .epoch_usage import seal
+            seal(self)
+
     def evaluate_locked(
-        self, *, pending_work: str | None = None, extra_attempts: int = 0, primary: str = 'total',
+        self, *, pending_work: str | None = None, extra_attempts: int = 0, primary: str = 'total', completing: bool = False,
     ) -> dict[str, Any]:
         """Evaluate chip-wide (and optionally work-specific) budget compliance under ``self.lock``."""
-        now_ns = time.monotonic_ns()
-        in_flight_ms = sum(max(0, (now_ns - s_ns) // 1_000_000) for s_ns in self.in_flight_start_ns.values())
+        in_flight_ms = sum(charge.current() for charge in self.charges.values()) if not self.pre_hg1_cpu_ms else 0
         # A Pre-HG1 pass already meters this process and its children, including prior passes.
         pre_hg1 = self.pre_hg1_cpu_ms is not None
         eff_cpu_ms = self.pre_hg1_cpu_ms() if self.pre_hg1_cpu_ms else self.state['spent_cpu_ms'] + in_flight_ms
-        eff_attempts = self.state['attempts_used'] + len(self.in_flight_start_ns) + extra_attempts
-        eff_tok = int(self.state['spent_tokens']) if (self.caller_tok is not None or self.state['spent_tokens'] > 0) else None
+        if self.final_meter:
+            eff_cpu_ms = self.final_meter.search + self.final_meter.prior + in_flight_ms
+        eff_attempts = self.state['attempts_used'] + len(self.in_flight_start_ns.keys() & self.work_policies.keys()) + extra_attempts
+        if self.final_meter:
+            eff_attempts = self.state['attempts_used']
+            extra_attempts = 0
         total_st = evaluate_compute_budget(
-            self.total_policy, spent_cpu_ms=eff_cpu_ms, pre_hg1=pre_hg1, spent_usd_cents=self.state['spent_usd_cents'],
-            attempts_used=eff_attempts, spent_tokens=eff_tok, usage_verified=self.usage_verified, enforce_stop_pct=True,
+            self.total_policy, spent_cpu_ms=eff_cpu_ms, pre_hg1=pre_hg1, final_verification=self.final_meter is not None,
+            attempts_used=eff_attempts, usage_verified=self.usage_verified, enforce_stop_pct=True, completing=completing,
         )
         if pending_work is not None and pending_work in self.work_policies:
             work_att = self.state['attempts_by_work'].get(pending_work, 0) + (1 if pending_work in self.in_flight_start_ns else 0) + extra_attempts
+            if self.final_meter:
+                work_att = self.state['attempts_by_work'].get(pending_work, 0)
             work_st = evaluate_compute_budget(
-                self.work_policies[pending_work], spent_cpu_ms=eff_cpu_ms, pre_hg1=pre_hg1, spent_usd_cents=self.state['spent_usd_cents'],
-                attempts_used=work_att, spent_tokens=eff_tok, usage_verified=self.usage_verified, enforce_stop_pct=True,
+                self.work_policies[pending_work], spent_cpu_ms=eff_cpu_ms, pre_hg1=pre_hg1, final_verification=self.final_meter is not None,
+                attempts_used=work_att, usage_verified=self.usage_verified, enforce_stop_pct=True, completing=completing,
             )
             total_st = _merge_budget_statuses(work_st, total_st) if primary == 'work' else _merge_budget_statuses(total_st, work_st)
-        # Search still enforces measured axes. Missing charges are not a zero-cost attestation.
-        if self.eff_usd is None:
-            total_st['usage'].pop('spent_usd_cents', None)
-        total_st['unmeasured'] = [k for k in ('spent_usd_cents', 'spent_tokens') if k not in total_st['usage']]
+        if self.final_meter:
+            total_st = self.final_meter.status(total_st, in_flight_ms, completed=completing)
+            # The signed baseline is the search account. Fresh verification
+            # charges are separately enforced and authenticated by FinalMeter.
+            total_st['usage']['spent_cpu_minutes'] = (self.final_meter.search + 59999) // 60000
         if extra_attempts and total_st['hard_stop']:
             total_st['usage']['attempts_used'] -= extra_attempts
         return total_st
@@ -238,10 +217,10 @@ class BudgetAccountant:
             setattr(error, 'compute_budget_status', pre_budget)
             raise error
 
-    def record_single_work_completion(self, work_id: str, exec_cpu_ms: int) -> dict[str, Any]:
+    def record_single_work_completion(self, work_id: str, exec_cpu_ms: int, *, attempted: bool = True) -> dict[str, Any]:
         with self.lock:
-            self.record_completion_locked(work_id, exec_cpu_ms, is_work=True)
-            return self.evaluate_locked(pending_work=work_id, extra_attempts=0, primary='work')
+            self.record_completion_locked(work_id, exec_cpu_ms, is_work=attempted)
+            return self.evaluate_locked(pending_work=work_id, extra_attempts=0, primary='work', completing=True)
 
     def try_admit(self, node_id: str, *, is_work: bool) -> bool:
         """Atomically check budget and reserve an in-flight slot for a DAG Work or Integration Gate."""
@@ -254,6 +233,10 @@ class BudgetAccountant:
                 if pre_st['hard_stop']:
                     self.stop_statuses.append(pre_st)
                 return False
+            if self.final_meter:
+                self.final_meter.begin()
+            from .oracle_cpu import monitored_charge
+            self.charges[node_id] = monitored_charge(self)
             self.in_flight_start_ns[node_id] = time.monotonic_ns()
             return True
 
@@ -262,28 +245,35 @@ class BudgetAccountant:
         with self.lock:
             if self.budget_stopped:
                 self.in_flight_start_ns.pop(work_id, None)
+                if self.final_meter:
+                    self.final_meter.end(0)  # cancelled before launch
                 return False
             recheck_st = self.evaluate_locked(pending_work=work_id, extra_attempts=0, primary='total')
             if recheck_st['hard_stop']:
                 self.budget_stopped = True
                 self.stop_statuses.append(recheck_st)
                 self.in_flight_start_ns.pop(work_id, None)
+                if self.final_meter:
+                    self.final_meter.end(0)  # cancelled before launch
                 return False
             self.in_flight_start_ns[work_id] = time.monotonic_ns()
             return True
 
     def record_completion_locked(self, node_label: str, exec_ms: int, *, is_work: bool) -> None:
+        if self.final_meter:
+            self.final_meter.end(exec_ms)
         self.state['spent_cpu_ms'] += max(0, exec_ms)
-        if is_work:
+        if is_work and not self.final_meter:
             self.state['attempts_used'] += 1
             self.state['attempts_by_work'][node_label] = self.state['attempts_by_work'].get(node_label, 0) + 1
         self._persist_locked()
         self.in_flight_start_ns.pop(node_label, None)
+        self.charges.pop(node_label, None)
 
     def finalize_dag(self, *, has_stopped_works: bool = False) -> dict[str, Any]:
         with self.lock:
             self._persist_locked()
-            final_st = self.evaluate_locked(extra_attempts=0, primary='total')
+            final_st = self.evaluate_locked(extra_attempts=0, primary='total', completing=True)
             if self.budget_stopped or has_stopped_works:
                 for stop_st in self.stop_statuses:
                     final_st = _merge_budget_statuses(final_st, stop_st)
@@ -358,10 +348,23 @@ def _exec_oracle(
     if artifacts_dir is not None:
         artifacts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         art_env['PRISM_ARTIFACTS_DIR'] = str(artifacts_dir)
+    extra_env = dict(extra_env)
+    if extra_env.get('PRISM_STAGE') == 'INTEGRATION':
+        node = extra_env.get('PRISM_NODE_ID') or extra_env['PRISM_INTEGRATION_ID']
+        extra_env.update(PRISM_NODE_ID=node, PRISM_INTEGRATION_ID=node)
     env = {
         'PATH': tc_path or os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'),
         'LC_ALL': 'C', 'HOME': str(fake_home), **tc_env, **art_env, **extra_env,
     }
+    if 'PRISM_FROZEN_COMMIT' in extra_env:
+        # These are the bytes actually executed, including signed amendments.
+        env['PRISM_EFFECTIVE_PLAN_SHA256'] = digest(parse_json((scratch / 'governance/plan.json').read_bytes()))
+    # CI and new contracts isolate even pre-freeze controls without a ledger.
+    plan_file = scratch / 'governance/plan.json'
+    if (active_charge().isolated or os.environ.get('GITHUB_ACTIONS') == 'true'
+            or (plan_file.is_file() and 'design_contract' in parse_json(plan_file.read_bytes()))):
+        from .oracle_isolation import isolate
+        cmd = isolate(cmd, scratch, toolchain_env)
     proc = run_oracle_process(cmd, cwd=scratch, env=env, stdin=subprocess.DEVNULL, timeout=timeout)
     if proc.returncode != 0:
         raw_err = proc.stderr.decode('utf-8', errors='replace').strip()
@@ -380,7 +383,7 @@ def _run_sandbox_exec(
     overlay_files: dict[str, bytes] | None, extra_env: dict[str, str], timeout: int,
     toolchain_env: dict[str, Any] | None, art_out_path: Path | None,
     exec_fn: Callable[..., Any] | None = None, launched_t0: list[int] | None = None,
-    overlay_scope: set[str] | None = None,
+    overlay_scope: set[str] | None = None, formal: bool = False,
 ) -> tuple[Any, int, dict[str, Any] | None]:
     """Run an oracle inside an isolated read-only ``/tmp`` sandbox, measuring CPU time and archiving artifacts."""
     archived_info: dict[str, Any] | None = None
@@ -388,34 +391,32 @@ def _run_sandbox_exec(
     with TemporaryDirectory(prefix=prefix, dir='/tmp') as td:
         scratch = Path(td)
         populate_readonly_sandbox(scratch, frozen_files, overlay_files, overlay_scope=overlay_scope)
-        art_scratch = (scratch / '.prism_artifacts') if art_out_path is not None else None
+        plan = parse_json(frozen_files['governance/plan.json']) if formal else {}
+        contract = plan.get('design_contract') or {}
+        required = {k: r for k, r in contract.get('requirements', {}).items() if r['node'] == owner_label}
+        art_scratch = (scratch / '.prism_artifacts') if art_out_path is not None or required else None
+        if 'PRISM_FROZEN_COMMIT' in extra_env:
+            extra_env = {**extra_env, 'PRISM_ORACLE_TREE_SHA256': oracle_tree_digest(frozen_files)}
         exec_t0_ns = time.monotonic_ns()
         if launched_t0 is not None:
             launched_t0.append(exec_t0_ns)
-        measurement = runner(
-            scratch, oracle_cmd, extra_env, timeout=timeout, toolchain_env=toolchain_env, artifacts_dir=art_scratch,
-        )
-        exec_cpu_ms = max(0, (time.monotonic_ns() - exec_t0_ns) // 1_000_000)
+        with charging(active_charge()) as charge:
+            measurement = runner(
+                scratch, oracle_cmd, extra_env, timeout=timeout, toolchain_env=toolchain_env, artifacts_dir=art_scratch,
+            )
+        exec_cpu_ms = charge.measured()
+        if required and art_scratch and all(measurement['checks'].get(r['check']) == 'Pass' for r in required.values()):
+            from .qualification import validate_observations
+            with TemporaryDirectory(dir='/tmp') as tmp:
+                validate_observations(plan, owner_label, required, measurement, extra_env, art_scratch,
+                                      Path(tmp), frozen_files, toolchain_env, timeout, _run_sandbox_exec,
+                                      overlay_files, overlay_scope)
+            exec_cpu_ms = charge.measured()
         if art_out_path is not None and art_scratch is not None:
             archived_info = _collect_and_archive_artifacts(
                 art_scratch, art_out_path / owner_label, measurement, owner_label=owner_label,
             )
     return measurement, exec_cpu_ms, archived_info
-
-
-def materialize_optional_patch(
-    root: Path | str, parent_commit: str, patch: dict[str, Any] | None, *, plan: dict[str, Any], work_id: str,
-) -> tuple[str, str | None]:
-    """Validate an optional structured ``work_design_patch`` and materialize an unreferenced Git commit."""
-    if patch is None:
-        return parent_commit, None
-    val = validate_structured_output('work_design_patch', patch, plan=plan, work_id=work_id)
-    if not val['valid']:
-        first_err = val['errors'][0]['message'] if val['errors'] else 'invalid work_design_patch'
-        raise ValueError(f'invalid work_design_patch: {first_err}')
-    patch_sha = str(val['payload_sha256'])
-    file_updates = {str(entry['path']): str(entry['content']).encode('utf-8') for entry in patch['files']}
-    return materialize_patch_commit(root, parent_commit, file_updates, work_id, patch_sha), patch_sha
 
 
 def run_l1_oracle(root: Path | str, revision: str, *, oracle_cmd: str = 'verify/run_l1.py', timeout: int = 120) -> dict[str, Any]:
@@ -431,6 +432,13 @@ def run_l1_oracle(root: Path | str, revision: str, *, oracle_cmd: str = 'verify/
         prefix='prism-l1-oracle-', owner_label='L1', oracle_cmd=oracle_cmd, frozen_files=files, overlay_files=None,
         extra_env={'PRISM_STAGE': 'L1', 'PRISM_COMMIT': commit}, timeout=timeout, toolchain_env=tc_env, art_out_path=None,
     )
+    if 'governance/plan.json' in files:
+        from .qualification import qualify
+        plan = parse_json(files['governance/plan.json'])
+        if 'design_contract' in plan:
+            if oracle_cmd != plan['design_contract'].get('qualification_cmd', 'verify/run_l1.py'):
+                raise ValueError('G1 must use the declared entry point')
+            qualify(plan, files, measurement, tc_env, timeout, _run_sandbox_exec)
     out: dict[str, Any] = {
         'commit_sha': commit, 'oracle_cmd': oracle_cmd, 'oracle_tree_sha256': oracle_sha,
         'measurement_sha256': validate_l1_measurement(measurement), 'measurement': measurement,
@@ -444,7 +452,7 @@ def run_work_sandbox_once(
     *, work_id: str, oracle_cmd: str, frozen_commit: str, candidate_commit: str,
     frozen_files: dict[str, bytes], candidate_files: dict[str, bytes], scope: list[str],
     timeout: int, toolchain_env: dict[str, Any] | None, art_out_path: Path | None,
-    exec_fn: Callable[..., Any] | None = None, launched_t0: list[int] | None = None,
+    exec_fn: Callable[..., Any] | None = None, launched_t0: list[int] | None = None, formal: bool = False,
 ) -> tuple[dict[str, Any], int, dict[str, Any] | None]:
     """Run one isolated Work oracle invocation and return ``(measurement, exec_cpu_ms, archived_info)``."""
     cand_overlay = {k: candidate_files[k] for k in scope if k in candidate_files}
@@ -456,14 +464,14 @@ def run_work_sandbox_once(
             'PRISM_FROZEN_COMMIT': frozen_commit, 'PRISM_CANDIDATE_COMMIT': candidate_commit,
         },
         timeout=timeout, toolchain_env=toolchain_env, art_out_path=art_out_path,
-        exec_fn=exec_fn, launched_t0=launched_t0,
+        exec_fn=exec_fn, launched_t0=launched_t0, formal=formal,
     )
 
 
 def _execute_work_in_isolated_scratch(
     *, work_id: str, plan: dict[str, Any], budget: dict[str, Any], frozen_commit: str, candidate_commit: str,
     frozen_files: dict[str, bytes], candidate_files: dict[str, bytes], overlay_scopes: list[str],
-    timeout: int, toolchain_env: dict[str, Any] | None = None, artifacts_out: Path | str | None = None,
+    timeout: int, toolchain_env: dict[str, Any] | None = None, artifacts_out: Path | str | None = None, formal: bool = False,
 ) -> dict[str, Any]:
     oracle_cmd = plan['atomic_gates'][work_id].get('oracle_cmd')
     if not oracle_cmd:
@@ -476,7 +484,7 @@ def _execute_work_in_isolated_scratch(
     measurement, _ms, archived_info = run_work_sandbox_once(
         work_id=work_id, oracle_cmd=oracle_cmd, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
         frozen_files=frozen_files, candidate_files=candidate_files, scope=overlay_scopes,
-        timeout=timeout, toolchain_env=eff_tc, art_out_path=art_out,
+        timeout=timeout, toolchain_env=eff_tc, art_out_path=art_out, formal=formal,
     )
     gate = evaluate_work_gate(plan, budget, measurement)
     if gate['work'] != work_id:
@@ -495,7 +503,7 @@ def _execute_work_in_isolated_scratch(
 def _execute_integration_in_isolated_scratch(
     *, node_id: str, plan: dict[str, Any], frozen_commit: str, candidate_commit: str,
     frozen_files: dict[str, bytes], candidate_files: dict[str, bytes], union_scope: list[str],
-    timeout: int, toolchain_env: dict[str, Any] | None = None, artifacts_out: Path | str | None = None,
+    timeout: int, toolchain_env: dict[str, Any] | None = None, artifacts_out: Path | str | None = None, formal: bool = False,
 ) -> dict[str, Any]:
     oracle_cmd = plan['integration_gate']['oracle_cmd']
     validate_oracle_path(oracle_cmd)
@@ -511,7 +519,7 @@ def _execute_integration_in_isolated_scratch(
             'PRISM_STAGE': 'INTEGRATION', 'PRISM_NODE_ID': node_id,
             'PRISM_FROZEN_COMMIT': frozen_commit, 'PRISM_CANDIDATE_COMMIT': candidate_commit,
         },
-        timeout=timeout, toolchain_env=eff_tc, art_out_path=art_out,
+        timeout=timeout, toolchain_env=eff_tc, art_out_path=art_out, formal=formal,
     )
     gate = evaluate_integration_gate(plan, measurement)
     res_out: dict[str, Any] = {'node': node_id, 'gate': gate, 'measurement': measurement}

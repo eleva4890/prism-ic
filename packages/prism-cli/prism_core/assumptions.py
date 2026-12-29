@@ -78,6 +78,7 @@ def validate_assumptions(
             'rationale': rationale,
             'verified_by_node': v_node,
             'verified_metric': v_metric,
+            **{k: item[k] for k in ('conditions', 'margin', 'retreat') if k in item},
             'status': 'UNVERIFIED',
         })
 
@@ -97,6 +98,7 @@ def evaluate_assumptions_against_measurements(
     *,
     work_results: dict[str, Any],
     integration_results: dict[str, Any],
+    requirements=None, review_documents=None,
     valid_works: set[str] | frozenset[str] | None = None,
     valid_nodes: set[str] | frozenset[str] | None = None,
     epoch: int | None = None,
@@ -119,25 +121,49 @@ def evaluate_assumptions_against_measurements(
             res = work_results.get(v_node) if isinstance(work_results, dict) else None
         meas = (res.get('measurement') or {}) if isinstance(res, dict) else {}
         metrics = meas.get('metrics') if isinstance(meas, dict) else None
+        applicable = [(sid, rule) for sid, rule in (requirements or {}).items()
+                      if rule['node'] == v_node and rule['metric'] == v_metric]
+        multiplier = 1
+        if requirements is not None and not applicable:
+            unverified.append({**item, 'status': 'UNVERIFIED'})
+            continue
+        if applicable:
+            values: list[int] = []
+            for sid, rule in applicable:
+                rows = ((review_documents or {}).get(v_node) or {}).get('requirements', {}).get(sid, {})
+                if ('mc' in rule or rule['unit'] != item['unit'] or not isinstance(rows, dict)
+                        or set(rows) != set(rule['conditions']) or any(
+                            not isinstance(row, dict) or row.get('valid') is not True
+                            or type(row.get('value')) is not int
+                            or digest(row.get('point')) != digest(rule['conditions'][cid])
+                            or row.get('contract_sha256') != digest(rule) for cid, row in rows.items())):
+                    values.clear()
+                    break
+                values.extend(row['value'] for row in rows.values())
+            if not values or len({r.get('scale') for _, r in applicable}) != 1:
+                unverified.append({**item, 'status': 'UNVERIFIED'})
+                continue
+            multiplier = applicable[0][1]['scale']
+            metrics = {v_metric: (max if item['bound'] == 'max' else min)(values)}
         if not isinstance(metrics, dict) or v_metric not in metrics or type(metrics[v_metric]) is not int:
             unverified.append({**item, 'status': 'UNVERIFIED'})
             continue
         actual = int(metrics[v_metric])
-        assumed = int(item['assumed_value'])
+        assumed = int(item['assumed_value']) * multiplier
         bound = item['bound']
         ok = (actual <= assumed) if bound == 'max' else (actual >= assumed)
         if ok:
-            verified.append({**item, 'measured_value': actual, 'status': 'VERIFIED'})
+            verified.append({**item, 'measured_value': actual, 'scale': multiplier, 'status': 'VERIFIED'})
         else:
             stale_works.add(item['work'])
             cmp_sym = '>' if bound == 'max' else '<'
             violations.append({
                 **item,
-                'measured_value': actual,
+                'measured_value': actual, 'scale': multiplier,
                 'status': 'VIOLATED_STALE',
                 'detail': (
                     f'assumption {item["id"]} ({item["work"]}.{item["parameter"]}): '
-                    f'measured {actual} {cmp_sym} assumed {bound} {assumed} '
+                    f'measured {actual}/{multiplier} {cmp_sym} assumed {bound} {assumed}/{multiplier} '
                     f'(from {v_node}.{v_metric}); {item["work"]} marked Stale'
                 ),
             })

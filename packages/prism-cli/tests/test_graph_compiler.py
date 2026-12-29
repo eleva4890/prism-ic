@@ -180,8 +180,8 @@ def _build_three_tier_chip(root: Path) -> str:
             for w in works
         },
         'compute_budget': {
-            'hard_cap_usd_cents': 2500,
-            'max_tokens': 2500000,
+
+
             'max_cpu_minutes': 120,
             'reserve_pct': 15,
             'warn_pct': 80,

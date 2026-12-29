@@ -60,7 +60,7 @@ class H1PreHg1BudgetAndH4ClosureTests(unittest.TestCase):
     def test_h1_pre_hg1_budget_is_independent_and_stops_without_touching_exploration(self) -> None:
         plan = {
             'compute_budget': {
-                'hard_cap_usd_cents': 1000, 'max_tokens': 100_000, 'max_cpu_minutes': 1200,
+                'max_cpu_minutes': 1200,
                 'pre_hg1_max_cpu_minutes': 60, 'reserve_pct': 15, 'warn_pct': 70, 'stop_pct': 95,
             },
             'subagent_tasks': {'W_osc': {'max_attempts': 4}},
@@ -112,7 +112,7 @@ class H1PreHg1BudgetAndH4ClosureTests(unittest.TestCase):
             'atomic_gates': {'W_osc': {'required_checks': ['osc_ok'], 'budget_axes': ['area_um2']}},
             'subagent_tasks': {'W_osc': {'max_attempts': 4}},
             'integration_gate': {'node': 'I_top', 'required_checks': ['top_drc', 'top_lvs', 'top_pex'], 'corners': ['tt']},
-            'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 120},
+            'compute_budget': {'max_cpu_minutes': 120},
         }
         dag_report = {
             'frozen_commit': frozen, 'candidate_commit': frozen, 'plan_sha256': digest(plan), 'freeze_verified': True,
@@ -132,7 +132,7 @@ class H1PreHg1BudgetAndH4ClosureTests(unittest.TestCase):
             dag_report=dag_report, hg1_manifest=manifest, plan=plan,
             budget={'allocations': {'W_osc': {'area_um2': 500}}},
             candidate_id='cand_1', official_ci_run_id='ci-h4',
-            spent_usd_cents=0, spent_cpu_minutes=0,
+            spent_cpu_minutes=0,
         )
         self.assertFalse(l0['all_can_tapeout'])
         self.assertTrue(any('unclosed_hg2_closure_item:HG2-MC-01:W_osc.mc_3sigma' in b for b in l0['hard_blockers']))
@@ -189,7 +189,8 @@ class H3OracleAmendmentAndH2CalibrationAndH6ScreenTests(unittest.TestCase):
                     dag_nodes=dag,
                     max_amendments=3,
                 )
-                self.assertEqual(rec['stale_nodes'], ['I_top', 'W_osc', 'W_pa'])
+                # With no plan proving exclusive use, filenames cannot narrow invalidation.
+                self.assertEqual(rec['stale_nodes'], ['I_top', 'W_indep', 'W_osc', 'W_pa'])
             self.assertEqual(len(load_verified_amendments(folder, frozen_commit='a' * 40, epoch=1)), 3)
             with self.assertRaisesRegex(ValueError, 'cap reached'):
                 approve_oracle_amendment(
@@ -232,7 +233,7 @@ class H3OracleAmendmentAndH2CalibrationAndH6ScreenTests(unittest.TestCase):
                 },
             },
             'compute_budget': {
-                'hard_cap_usd_cents': 1000, 'max_tokens': 100_000, 'max_cpu_minutes': 1200,
+                'max_cpu_minutes': 1200,
                 'pre_hg1_max_cpu_minutes': 60, 'reserve_pct': 15, 'warn_pct': 70, 'stop_pct': 95,
             },
             'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 20, 'max_oracle_failures': 3},
@@ -243,7 +244,6 @@ class H3OracleAmendmentAndH2CalibrationAndH6ScreenTests(unittest.TestCase):
         card = render_kickoff_authorization_card(
             frozen_summary='12 Works / 3 budget axes',
             exploration_cpu_minutes=1200,
-            ai_spend_label='計算資源枠管理（追加上限なし）',
             unverified_items=['W_osc: 合格した実物はまだない（Epoch 1 冒頭 T2 で確認）'],
             abort_conditions=['Epoch 1 冒頭 T2 で W_osc 不合格なら即停止'],
             pre_hg1_spent_cpu_minutes=45,

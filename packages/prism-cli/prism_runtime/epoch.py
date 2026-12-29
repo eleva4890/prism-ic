@@ -96,7 +96,7 @@ def compare(history, pin, plan, decision_sha256, protocol, output, bridge):
             (output/f'{arm}-{i}.json').write_bytes(canonical(record))
             records.append(record)
         summary = epoch.summarize(records, planned, env)
-        report['arms'][arm] = {**summary, 'elapsed_ns': perf_counter_ns()-started, 'external_charge_usd_micros': 0}
+        report['arms'][arm] = {**summary, 'elapsed_ns': perf_counter_ns()-started}
     if buffer_bank.environment() != env:
         raise ValueError('environment changed during comparison')
     (output/'pair.json').write_bytes(canonical(report))

@@ -221,12 +221,9 @@ def export_json_schema(
                     0,
                     24,
                 ),
-                'spend_cap': _obj({
-                    'hard_cap_usd_cents': _int(0, 100_000_000),
+                'compute_budget': _obj({
                     'max_cpu_minutes': _int(1, 1_000_000),
-                    'max_tokens': _int(1, 10**12),
-                    'billing_mode': {'type': 'string', 'enum': ['metered', 'subscription', 'included']},
-                }, required=['hard_cap_usd_cents', 'max_cpu_minutes']),
+                }, required=['max_cpu_minutes']),
                 'platform': _obj(
                     {
                         'pdk_id': _str(1, 64),
@@ -298,7 +295,7 @@ def export_json_schema(
             },
             required=[
                 'schema', 'project', 'epoch', 'process_pdk', 'summary',
-                'dimensions', 'specifications', 'tradeoff_hierarchy', 'spend_cap',
+                'dimensions', 'specifications', 'tradeoff_hierarchy', 'compute_budget',
             ],
             title='PRISM Stage-1 IntentSpec',
         )

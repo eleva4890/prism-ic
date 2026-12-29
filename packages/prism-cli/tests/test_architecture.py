@@ -127,7 +127,7 @@ class ArchitectureTests(unittest.TestCase):
             '__init__', '_hg1_table', 'analysis', 'assumptions', 'assurance', 'atomic', 'bayesian_loop',
             'budget', 'canonical', 'chip_dag', 'compute_budget', 'connectivity', 'dag', 'decision', 'evidence_graph',
             'evidence_graph_hg1', 'evidence_graph_hg2', 'evidence_projection', 'evidence_types',
-            'floorplan', 'gates',
+            'floorplan', 'gates', 'design_contract', 'obligations', 'contract_changes', 'review_comparison',
             'graph_compiler', 'hg1', 'hg2_dossier', 'knowledge', 'merkle', 'meso', 'oracle_amendment', 'plan', 'plan_lint', 'pre_hg1',
             'pre_hg1_coverage', 'pre_hg1_diff', 'pre_hg1_feasibility', 'pre_hg1_interview', 'pre_hg1_ralplan', 'review_facts',
             'repo_identity', 'review', 'review_plots', 'review_references', 'schemas',

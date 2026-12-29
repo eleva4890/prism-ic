@@ -80,7 +80,9 @@ Example 10-step × 10-minute invocation:
 
 ### Independent Work Audit
 
-For isolated Undine verification only. The Controller places the canonical JSON of the [Gatekeeper-pinned request](../../docs/hg2.md#obtaining-foreground-audit) in a dedicated file outside the chip (symlinks and group/world permissions are rejected), passing its absolute path via `PRISM_WORK_REVIEW_FILE` and its Gatekeeper-verified SHA-256 via `PRISM_WORK_REVIEW_SHA256`.
+For generic chip review, use the [design contract and tapeout guide (Japanese)](../../docs/rev51-design-contract.ja.md) to prepare a private request for the frozen design and measured candidate. Generating the file does not start a Reviewer.
+
+For isolated Undine verification, the Controller places the canonical JSON of the [Gatekeeper-pinned request](../../docs/hg2.md#obtaining-foreground-audit) in a dedicated file outside the chip (symlinks and group/world permissions are rejected), passing its absolute path via `PRISM_WORK_REVIEW_FILE` and its Gatekeeper-verified SHA-256 via `PRISM_WORK_REVIEW_SHA256`.
 
 Invoke Pi `workflow` with `name=tapeout-gate`, `scriptPath=workflows/tapeout-gate.js`, `foreground=true`, `budget={"agentLaunches":{"hard":1}}`, and args `{"work_review_sha256":"<request SHA-256>"}` only (cannot combine with `epoch`). The pinned `prism-reviewer` model audits once within 600 s with no file writes, shell access, extra model calls, or human decision. Output contains request/measurement hashes and audit body; it cannot be reused for Mock `tapeout-gate`.
 

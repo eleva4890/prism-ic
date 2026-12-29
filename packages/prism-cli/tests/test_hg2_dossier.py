@@ -58,7 +58,7 @@ def _layer0(*, all_ok=True, hard_blockers=(), freeze_intact=True):
              'passed': True, 'ci_ref': 'ci_signoff.json#C-02'},
         ],
         'budget_accounting': {
-            'hard_cap_usd_cents': 2500, 'spent_usd_cents': 1620,
+
             'max_cpu_minutes': 240, 'spent_cpu_minutes': 155,
             'attempts_used': 3, 'max_attempts': 5,
             'usage_verified': True,
@@ -150,16 +150,16 @@ class HG2DossierTests(unittest.TestCase):
         from prism_runtime.review_sheet import evaluate_signoff_ssot, hg2_review_md
         layer0 = _layer0(all_ok=False)
         ledger = layer0['budget_accounting']
-        ledger.update(max_cpu_minutes=10, spent_cpu_minutes=9, usage_verified=False, spent_usd_cents=0)
+        ledger.update(max_cpu_minutes=10, spent_cpu_minutes=9, usage_verified=False)
         audit = _audit(verdict='BLOCK', findings=[], waivers=[])
         manifest = build_manifest(layer0, audit, MODELS)
         budget = evaluate_signoff_ssot(manifest, audit)['budget']
-        self.assertIn('利用額未確認', hg2_review_md(manifest, audit))
+        self.assertNotIn('利用額未確認', hg2_review_md(manifest, audit))
         self.assertEqual(budget['remaining_pct'], 10)
-        self.assertIsNone(budget['remaining_usd_cents'])
+        self.assertEqual(budget['remaining_cpu_minutes'], 1)
         ledger['usage_verified'] = True
         measured = evaluate_signoff_ssot(build_manifest(layer0, audit, MODELS), audit)['budget']
-        self.assertEqual(measured['remaining_usd_cents'], ledger['hard_cap_usd_cents'])
+        self.assertEqual(measured['remaining_cpu_minutes'], 1)
 
     def test_integrity_warning_visible_even_with_malformed_links_at_layer0_stop(self):
         from prism_runtime.review_sheet import hg2_review_md
@@ -332,9 +332,8 @@ class HG2DossierTests(unittest.TestCase):
         self.assertNotIn('<script>', dossier_md)
         self.assertIn('W_analog', dossier_md)
         self.assertIn('W_digital', dossier_md)
-        self.assertIn('25.00 units', dossier_md)
-        self.assertIn('16.20 units', dossier_md)
-        self.assertIn('8.80 units', dossier_md)
+        self.assertIn('85 CPU-min', dossier_md)
+        self.assertNotIn(' units', dossier_md)
         self.assertNotIn('$', dossier_md)
         self.assertIn('条件付き承認は禁止', dossier_md)
         self.assertIn('SCRAP_AND_REBUILD', dossier_md)
@@ -385,7 +384,7 @@ class HG2DossierTests(unittest.TestCase):
             feasibility_summary='9-PVT 最悪コーナーで 14 mA 供給を確認済み',
             contracts=[{'target': 'W_analog', 'must': 'PM >= 50 deg', 'objective': 'PSRR 最小化', 'test_method': 'ngspice AC'}],
             limitations=['ボンドワイヤ 2 nH は Gate-3 PEX で検証'],
-            compute_budget={'hard_cap_usd_cents': 5000, 'max_cpu_minutes': 360, 'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100},
+            compute_budget={'max_cpu_minutes': 360, 'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100},
             abort_policy={'stagnation_limit': 3, 'physical_impossibility_pct': 30},
         )
         hg2_md = hg2_review_md(manifest, _audit())
@@ -537,7 +536,7 @@ class HG2DossierTests(unittest.TestCase):
             feasibility_summary='Verified',
             contracts=[{'block': 'LDO', 'parameter': 'PM', 'hard_spec': '>= 50 deg', 'opt_target': '>= 60 deg', 'verification_conditions': 'All PVT'}],
             limitations=[],
-            compute_budget={'hard_cap_usd_cents': 5000, 'max_cpu_minutes': 360, 'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100},
+            compute_budget={'max_cpu_minutes': 360, 'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100},
             abort_policy={'stagnation_limit': 3, 'physical_impossibility_pct': 30},
             plot_plan=plan,
         )

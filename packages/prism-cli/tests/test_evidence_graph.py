@@ -44,8 +44,8 @@ def _sample_manifest(*, all_can_tapeout=True, verdict='PASS_TO_HUMAN', p0_count=
             ],
             'must_checks': [],
             'budget_accounting': {
-                'hard_cap_usd_cents': 5000,
-                'spent_usd_cents': 1200,
+
+
                 'max_cpu_minutes': 2400,
                 'spent_cpu_minutes': 360,
             },
@@ -259,7 +259,7 @@ class EvidenceGraphTests(unittest.TestCase):
                     },
                 },
                 'compute_budget': {
-                    'hard_cap_usd_cents': 1000, 'max_tokens': 100000, 'max_cpu_minutes': 60,
+                    'max_cpu_minutes': 60,
                     'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100,
                 },
                 'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},

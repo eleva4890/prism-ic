@@ -50,11 +50,11 @@ FIDELITY_BIAS_PPM = {
 }
 
 DEFAULT_REGRET_POLICY = {
-    'failure_cost_usd_cents': 1_000_000,
-    'target_gap_cost_usd_cents': 10_000,
+    'failure_weight': 1_000_000,
+    'target_gap_weight': 10_000,
     'max_defect_risk_ppm': 5_000,
-    'min_net_evi_usd_cents': 25,
-    'stale_reverify_cost_usd_cents': 150,
+    'min_net_evi': 25,
+    'stale_reverify_weight': 150,
 }
 
 
@@ -95,12 +95,12 @@ def normalize_regret_policy(policy: dict[str, Any] | None = None) -> dict[str, i
     merged = {**DEFAULT_REGRET_POLICY, **policy}
     fields(merged, set(DEFAULT_REGRET_POLICY.keys()), 'regret_policy')
     return {
-        'failure_cost_usd_cents': _safe_int(merged['failure_cost_usd_cents'], 'failure_cost_usd_cents', 100, 10**9),
-        'target_gap_cost_usd_cents': _safe_int(merged['target_gap_cost_usd_cents'], 'target_gap_cost_usd_cents', 0, 10**8),
+        'failure_weight': _safe_int(merged['failure_weight'], 'failure_weight', 100, 10**9),
+        'target_gap_weight': _safe_int(merged['target_gap_weight'], 'target_gap_weight', 0, 10**8),
         'max_defect_risk_ppm': _safe_int(merged['max_defect_risk_ppm'], 'max_defect_risk_ppm', 1, 500_000),
-        'min_net_evi_usd_cents': _safe_int(merged['min_net_evi_usd_cents'], 'min_net_evi_usd_cents', 0, 10**7),
-        'stale_reverify_cost_usd_cents': _safe_int(
-            merged['stale_reverify_cost_usd_cents'], 'stale_reverify_cost_usd_cents', 0, 10**7
+        'min_net_evi': _safe_int(merged['min_net_evi'], 'min_net_evi', 0, 10**7),
+        'stale_reverify_weight': _safe_int(
+            merged['stale_reverify_weight'], 'stale_reverify_weight', 0, 10**7
         ),
     }
 
@@ -296,7 +296,7 @@ def evaluate_loop_regret(
     # 1. Per-Spec Posterior Margin & System Joint Defect Probability
     spec_posteriors: list[dict[str, Any]] = []
     survive_prob = 1.0
-    target_opp_cents = 0
+    target_opp_points = 0
     worst_lcb95 = 2**50
     max_total_std = 0
 
@@ -306,7 +306,7 @@ def evaluate_loop_regret(
         if tier == 'target':
             if m_ppm < 0:
                 gap_frac = min(1.0, abs(m_ppm) / float(PPM))
-                target_opp_cents += int(round(pol['target_gap_cost_usd_cents'] * gap_frac))
+                target_opp_points += int(round(pol['target_gap_weight'] * gap_frac))
             continue
         mp = margin_posterior(
             m_ppm,
@@ -347,19 +347,19 @@ def evaluate_loop_regret(
         pending_floor = min(350_000, pending_check_count * 65_000)
         joint_defect_ppm = max(raw_defect, pending_floor)
 
-    defect_regret_cents = int(round(pol['failure_cost_usd_cents'] * (joint_defect_ppm / float(PPM))))
-    stop_loss_cents = defect_regret_cents + target_opp_cents
+    defect_regret_points = int(round(pol['failure_weight'] * (joint_defect_ppm / float(PPM))))
+    stop_loss_points = defect_regret_points + target_opp_points
 
     # 2. Budget & Step Cost Calibration
     bud = budget_state or {}
-    available = bud.get('remaining_usd_cents', 4_000)
-    rem_cents = None if available is None else max(0, int(available))
-    spent_cents = max(0, int(bud.get('spent_usd_cents', 200) or 0))
+    remaining = bud.get('remaining_cpu_ms')
+    if remaining is None and type(bud.get('remaining_cpu_minutes')) is int:
+        remaining = bud['remaining_cpu_minutes'] * 60_000
     att_used = max(0, int(bud.get('attempts_used', len(trials or []) or 1)))
     att_max = max(0, int(bud.get('attempts_max', 5)))
     att_exhausted = att_max > 0 and att_used >= att_max
 
-    micro_step_cost = max(40, min(600, spent_cents // max(1, att_used))) if spent_cents > 0 else 100
+    micro_step_cost = 100  # relative effort, independent of payments
     verify_step_cost = max(30, micro_step_cost // 2)
     macro_epoch_cost = max(400, micro_step_cost * 4)
 
@@ -402,15 +402,15 @@ def evaluate_loop_regret(
             p_feas *= 0.25
         p_local_feas_ppm = _clamp_ppm(p_feas * PPM)
 
-    # Micro EVI: how much can 1 more intra-Work sizing trial reduce stop_loss_cents?
+    # Micro EVI: how much can 1 more intra-Work sizing trial reduce stop_loss_points?
     if hard_blocker_count > 0 or cur_m < 0:
-        evi_micro_cents = int(round(defect_regret_cents * (p_local_feas_ppm / float(PPM)) * 0.70))
+        evi_micro_points = int(round(defect_regret_points * (p_local_feas_ppm / float(PPM)) * 0.70))
     else:
-        # Once Hard Specs pass, Micro sizing mainly chips away at target_opp_cents + tail margin risk
-        tail_scalable = max(0, defect_regret_cents - int(round(pol['failure_cost_usd_cents'] * (pending_check_count * 65_000 / float(PPM)))))
+        # Once Hard Specs pass, Micro sizing mainly chips away at target_opp_points + tail margin risk
+        tail_scalable = max(0, defect_regret_points - int(round(pol['failure_weight'] * (pending_check_count * 65_000 / float(PPM)))))
         gain_frac = min(0.65, expected_next_gain_ppm / 250_000.0)
-        evi_micro_cents = int(round((target_opp_cents * 0.55 + tail_scalable * 0.45) * gain_frac))
-    net_micro_cents = evi_micro_cents - micro_step_cost
+        evi_micro_points = int(round((target_opp_points * 0.55 + tail_scalable * 0.45) * gain_frac))
+    net_micro_points = evi_micro_points - micro_step_cost
 
     # Verification EVI: running pending mandatory checks (PEX / Full-Chip / MC N=200)
     if hard_blocker_count == 0 and (pending_check_count > 0 or cov_ratio_ppm < PPM or mc_exec < 100 or fid_stage != 'full_pex'):
@@ -426,16 +426,16 @@ def evaluate_loop_regret(
             )
             proj_survive *= (1.0 - mp_done['defect_prob_ppm'] / float(PPM))
         proj_defect_ppm = _clamp_ppm((1.0 - proj_survive) * PPM)
-        proj_defect_cents = int(round(pol['failure_cost_usd_cents'] * (proj_defect_ppm / float(PPM))))
-        evi_verify_cents = max(0, defect_regret_cents - proj_defect_cents)
+        proj_defect_points = int(round(pol['failure_weight'] * (proj_defect_ppm / float(PPM))))
+        evi_verify_points = max(0, defect_regret_points - proj_defect_points)
     else:
-        evi_verify_cents = 0
-    net_verify_cents = evi_verify_cents - verify_step_cost
+        evi_verify_points = 0
+    net_verify_points = evi_verify_points - verify_step_cost
 
     # 4. Meso Loop Posterior (Donor Slack LCB vs Stale Invalidation Cost)
     best_donor = None
-    evi_meso_cents = 0
-    meso_cost_cents = micro_step_cost
+    evi_meso_points = 0
+    meso_cost_points = micro_step_cost
     req_deficit = max(0, int(deficit_amount))
     if req_deficit > 0 or (hard_blocker_count > 0 and p_local_feas_ppm < 250_000):
         eff_def = max(req_deficit, 1)
@@ -451,74 +451,74 @@ def evaluate_loop_regret(
                 used_ucb = (est * 120 + 99) // 100
             lcb_slack = alloc - used_ucb
             stale_nodes = max(0, int(sib.get('stale_nodes', 1)))
-            cand_cost = micro_step_cost + stale_nodes * pol['stale_reverify_cost_usd_cents']
+            cand_cost = micro_step_cost + stale_nodes * pol['stale_reverify_weight']
             if lcb_slack >= eff_def:
-                cand_evi = int(round(defect_regret_cents * 0.82))
-                if best_donor is None or (cand_evi - cand_cost) > (evi_meso_cents - meso_cost_cents):
+                cand_evi = int(round(defect_regret_points * 0.82))
+                if best_donor is None or (cand_evi - cand_cost) > (evi_meso_points - meso_cost_points):
                     best_donor = {
                         'donor': str(sib.get('work') or 'W_donor')[:48],
                         'lcb_slack': lcb_slack,
                         'stale_nodes': stale_nodes,
                     }
-                    evi_meso_cents = cand_evi
-                    meso_cost_cents = cand_cost
-    net_meso_cents = evi_meso_cents - meso_cost_cents if best_donor is not None else -meso_cost_cents
+                    evi_meso_points = cand_evi
+                    meso_cost_points = cand_cost
+    net_meso_points = evi_meso_points - meso_cost_points if best_donor is not None else -meso_cost_points
 
     # 5. Macro Loop Posterior (Bounded-Regret Scrap & Rebuild vs HG1 ECO Rollback)
     if fallback_shippable and hard_blocker_count == 0 and pending_check_count == 0:
         # Downside is strictly capped at macro_epoch_cost because fallback is already shippable!
-        evi_macro_cents = int(round(target_opp_cents * 0.75 + defect_regret_cents * 0.60))
+        evi_macro_points = int(round(target_opp_points * 0.75 + defect_regret_points * 0.60))
     else:
-        evi_macro_cents = int(round(defect_regret_cents * 0.78 + target_opp_cents * 0.50))
-    net_macro_cents = evi_macro_cents - macro_epoch_cost
+        evi_macro_points = int(round(defect_regret_points * 0.78 + target_opp_points * 0.50))
+    net_macro_points = evi_macro_points - macro_epoch_cost
 
     # 6. Regret-Minimizing Optimal Stopping & Loop Escalation Decision
-    can_afford_step = rem_cents is not None and rem_cents >= micro_step_cost
-    can_afford_epoch = rem_cents is not None and rem_cents >= macro_epoch_cost
+    can_afford_step = type(remaining) is int and remaining > 0 and not att_exhausted
+    can_afford_epoch = can_afford_step
     hard_gates_clear = (hard_blocker_count == 0 and pending_check_count == 0)
 
     transition: str | None
     if hard_gates_clear and joint_defect_ppm <= pol['max_defect_risk_ppm']:
-        if fallback_shippable and can_afford_epoch and net_macro_cents >= pol['min_net_evi_usd_cents']:
+        if fallback_shippable and can_afford_epoch and net_macro_points >= pol['min_net_evi']:
             transition = 'PROPOSE_SCRAP_AND_REBUILD'
             reason = (
-                f'合格済フォールバック保管下で別トポロジ探索の純期待後悔削減 (+{net_macro_cents} cents) が正のため再探索を提案'
+                f'合格済フォールバック保管下で別トポロジ探索の純期待後悔削減 (+{net_macro_points} pts) が正のため再探索を提案'
             )
-        elif can_afford_step and not att_exhausted and net_micro_cents >= pol['min_net_evi_usd_cents']:
+        elif can_afford_step and not att_exhausted and net_micro_points >= pol['min_net_evi']:
             transition = 'CONTINUE_MICRO'
-            reason = f'Hard Spec 適合済だが Target 改善の純情報価値 (+{net_micro_cents} cents) が試行費用を上回るため継続'
+            reason = f'Hard Spec 適合済だが Target 改善の純情報価値 (+{net_micro_points} pts) が正となるため継続'
         else:
             transition = 'READY_FOR_HG2_SIGNOFF' if fallback_shippable else 'CONVERGE_WORK_GATE'
             reason = (
                 f'残余欠陥リスク ({joint_defect_ppm} ppm <= {pol["max_defect_risk_ppm"]} ppm) かつ追加試行の純情報価値が枯渇したため最適停止'
             )
-    elif hard_blocker_count == 0 and net_verify_cents >= max(pol['min_net_evi_usd_cents'], net_micro_cents):
+    elif hard_blocker_count == 0 and net_verify_points >= max(pol['min_net_evi'], net_micro_points):
         transition = 'VERIFY_PENDING_CHECKS'
         reason = (
-            f'評価済仕様は適合・残余後悔は未完了検証に集中（検証 EVI={evi_verify_cents} cents > Micro 調整 EVI={evi_micro_cents} cents）'
+            f'評価済仕様は適合・残余後悔は未完了検証に集中（検証 EVI={evi_verify_points} pts > Micro 調整 EVI={evi_micro_points} pts）'
         )
-    elif best_donor is not None and net_meso_cents > max(net_micro_cents, pol['min_net_evi_usd_cents']):
+    elif can_afford_step and best_donor is not None and net_meso_points > max(net_micro_points, pol['min_net_evi']):
         transition = 'ESCALATE_MESO_TRANSFER'
         reason = (
             f'局所成立確率 ({p_local_feas_ppm // 10_000}%) が低く、隣接 {best_donor["donor"]} からの移譲純価値 '
-            f'(+{net_meso_cents} cents, Stale コスト控除済) が最大のため Meso ループへ早期昇格'
+            f'(+{net_meso_points} pts, Stale コスト控除済) が最大のため Meso ループへ早期昇格'
         )
-    elif can_afford_step and not att_exhausted and net_micro_cents >= pol['min_net_evi_usd_cents']:
+    elif can_afford_step and not att_exhausted and net_micro_points >= pol['min_net_evi']:
         transition = 'CONTINUE_MICRO'
-        reason = f'Micro 試行の純期待後悔削減 (+{net_micro_cents} cents) が正のため局所探索を継続'
-    elif can_afford_epoch and net_macro_cents >= pol['min_net_evi_usd_cents']:
+        reason = f'Micro 試行の純期待後悔削減 (+{net_micro_points} pts) が正のため局所探索を継続'
+    elif can_afford_epoch and net_macro_points >= pol['min_net_evi']:
         transition = 'ESCALATE_MACRO_ECO'
         reason = (
             f'現行制約下の局所・Meso 情報価値が枯渇（局所成立確率 {p_local_feas_ppm // 10_000}%）。'
-            f'HG1 仕様/構成見直し (Macro ECO 純価値 +{net_macro_cents} cents) を推奨'
+            f'HG1 仕様/構成見直し (Macro ECO 純価値 +{net_macro_points} pts) を推奨'
         )
     else:
         transition = 'RECOMMEND_ABORT'
         reason = '残予算内で正の純情報価値 (EVI > Cost) を持つループが存在しないため中止または人間介入を推奨'
 
-    if rem_cents is None and transition in ('RECOMMEND_ABORT', 'READY_FOR_HG2_SIGNOFF', 'CONVERGE_WORK_GATE'):
+    if remaining is None and transition in ('RECOMMEND_ABORT', 'READY_FOR_HG2_SIGNOFF', 'CONVERGE_WORK_GATE'):
         transition = None
-        reason = '利用額が未確認のため、残額に基づく停止・継続の推奨を保留'
+        reason = 'CPU残量が未確認のため探索提案を保留'
 
     # 7. Reconstruct Trial-by-Trial Uncertainty & Regret Trajectory
     trajectory: list[dict[str, Any]] = []
@@ -553,8 +553,8 @@ def evaluate_loop_regret(
             t_mp['defect_prob_ppm'],
             min(350_000, pending_check_count * 65_000) if is_cur else 120_000,
         )
-        t_regret = int(round(pol['failure_cost_usd_cents'] * (t_def_ppm / float(PPM)))) + (
-            target_opp_cents if is_cur else pol['target_gap_cost_usd_cents'] // 2
+        t_regret = int(round(pol['failure_weight'] * (t_def_ppm / float(PPM)))) + (
+            target_opp_points if is_cur else pol['target_gap_weight'] // 2
         )
         trajectory.append({
             'step': idx,
@@ -566,7 +566,7 @@ def evaluate_loop_regret(
             'uncertainty_std_ppm': t_mp['total_std_ppm'],
             'lcb95_margin_ppm': t_mp['lcb95_margin_ppm'],
             'defect_risk_ppm': t_def_ppm,
-            'expected_regret_cents': t_regret,
+            'expected_regret_points': t_regret,
         })
 
     dominant_uncertainty = 'none'
@@ -594,32 +594,32 @@ def evaluate_loop_regret(
             'dominant_source': dominant_uncertainty,
         },
         'regret': {
-            'stop_loss_cents': stop_loss_cents,
-            'defect_regret_cents': defect_regret_cents,
-            'opportunity_regret_cents': target_opp_cents,
+            'stop_loss_points': stop_loss_points,
+            'defect_regret_points': defect_regret_points,
+            'opportunity_regret_points': target_opp_points,
             'actions': {
                 'verify_pending': {
-                    'evi_cents': evi_verify_cents,
-                    'cost_cents': verify_step_cost,
-                    'net_regret_reduction_cents': net_verify_cents,
+                    'evi_points': evi_verify_points,
+                    'cost_points': verify_step_cost,
+                    'net_regret_reduction_points': net_verify_points,
                 },
                 'micro_continue': {
-                    'evi_cents': evi_micro_cents,
-                    'cost_cents': micro_step_cost,
-                    'net_regret_reduction_cents': net_micro_cents,
+                    'evi_points': evi_micro_points,
+                    'cost_points': micro_step_cost,
+                    'net_regret_reduction_points': net_micro_points,
                     'p_local_feasible_ppm': p_local_feas_ppm,
                 },
                 'meso_transfer': {
-                    'evi_cents': evi_meso_cents,
-                    'cost_cents': meso_cost_cents,
-                    'net_regret_reduction_cents': net_meso_cents,
+                    'evi_points': evi_meso_points,
+                    'cost_points': meso_cost_points,
+                    'net_regret_reduction_points': net_meso_points,
                     'candidate_donor': None if best_donor is None else best_donor['donor'],
                     'donor_lcb_slack': 0 if best_donor is None else best_donor['lcb_slack'],
                 },
                 'macro_explore_or_eco': {
-                    'evi_cents': evi_macro_cents,
-                    'cost_cents': macro_epoch_cost,
-                    'net_regret_reduction_cents': net_macro_cents,
+                    'evi_points': evi_macro_points,
+                    'cost_points': macro_epoch_cost,
+                    'net_regret_reduction_points': net_macro_points,
                     'fallback_protected': bool(fallback_shippable and hard_gates_clear),
                 },
             },

@@ -66,6 +66,8 @@ def validate_l1_measurement(data):
     allowed = {'schema', 'recipe', 'corners', 'metrics', 'blockers', 'raw_sha256', 'visuals'}
     if isinstance(data, dict) and 'toolchain_provenance' in data:
         allowed.add('toolchain_provenance')
+    if isinstance(data, dict) and 'observed_controls' in data:
+        allowed.add('observed_controls')
     fields(data, allowed, 'l1 measurement')
     if data['schema'] != L1_SCHEMA:
         raise ValueError('unsupported l1 measurement schema')
