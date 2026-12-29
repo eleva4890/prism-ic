@@ -15,6 +15,7 @@
 <p align="center">
   <a href="README.md">English</a> ·
   <strong>日本語</strong> ·
+  <a href="#審査資料の例">審査資料の例</a> ·
   <a href="#7-つの設計柱と-3-つの信頼基盤">7 つの柱と信頼基盤</a> ·
   <a href="#全体アーキテクチャ">アーキテクチャ</a> ·
   <a href="#最初に試す">最初に試す</a> ·
@@ -24,13 +25,9 @@
   <a href="CONTRIBUTING.ja.md">Contributing</a>
 </p>
 
-<p align="center">
-  <img src="docs/images/prism-dag-hero.gif" alt="PRISM Atomic Gate DAG ダッシュボードの遷移デモ" width="100%">
-</p>
+[![PRISMのダッシュボード。W_frontendは合格、全体の予算チェックは保留、製造提出は不可](docs/images/dashboard-ja.png)](docs/images/dashboard-ja.png)
 
-<p align="center">
-  <sub>PRISM ローカル開発モニター（loopback 読取専用）による Atomic Gate DAG・バジェットバー・遷移観測画面。</sub>
-</p>
+**ダッシュボードのデモ画面**　フロントエンド単体の検査は合格しました。全体の予算チェックは保留中で、製造には進めません。[工程のアニメーション](docs/images/prism-dag-hero.gif) · [ダッシュボードの起動方法](docs/dashboard.ja.md)
 
 ## 概要
 
@@ -44,6 +41,31 @@
   - `adapters`: 実 EDA / PDK 測定（`Undine` + SKY130A / IHP SG13G2 / GF180MCU）と決定論的 Mock 入力。
   - `packages/pi-extension`: ツール剥奪 Guard Hooks・使い捨て Rootless Worker 隔離・動的 Frontier スケジューリング・構造化サブエージェント・異種ベンダー監査連携。
 - **Fail-Closed 原則**: **測定の Pass、独立 CI の一致、本人の署名承認、作業の解放はそれぞれ独立した事実**であり、自動マージや失敗時の Mock 代替は一切行わない。現行版は製造提出権限を発行しない（`can_tapeout = false`）。
+
+## 審査資料の例
+
+HG1 と HG2 には、それぞれ別の LDO の合成例を使っています。ダッシュボードの表示は日本語と英語で切り替えられます。審査資料は作成時に選んだ言語で表示されます。[英語の画面例を見る](README.md#design-review-samples)
+
+### HG1 · この計画で設計を始めるか
+
+必須仕様 2 件には検証先があり、目標仕様 1 件は未登録です。設計責任者はこの段階で着工の可否を判断します。実回路の性能は設計後に検証します。
+
+[![HG1 の着工審査。設計責任者の判断待ちで、検証先の登録は必須仕様 2 件中 2 件、目標仕様 1 件中 0 件](docs/images/hg1-ja.png)](docs/images/hg1-ja.png)
+
+### HG2 · なぜテープアウトできないか
+
+SS コーナー、負荷電流 1 mA での位相余裕は **38.5°**。下限の 50° に **11.5° 足りません**。PVT は実行した 9 条件すべてで合格しましたが、残りの 36 条件は未検証です。Monte Carlo は予定の 1,000 回すべてが未実行です。
+
+[![HG2 の審査概要。位相余裕の不足と、PVT・Monte Carlo の未検証範囲を表示](docs/images/hg2-ja.png)](docs/images/hg2-ja.png)
+
+<details>
+<summary>位相余裕のグラフを見る</summary>
+
+技術画面では、元の縦軸の下限 40° を下回った最悪点も、軸を広げたグラフで確認できます。赤い帯は、必須条件の 50° を下回る範囲です。
+
+[![負荷電流と位相余裕の関係。最悪値 38.5° と下限 50° を同じグラフに表示](docs/images/plot-ja.png)](docs/images/plot-ja.png)
+
+</details>
 
 ## 7 つの設計柱と 3 つの信頼基盤
 
