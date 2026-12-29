@@ -1,34 +1,19 @@
 """Editorial material is untrusted, optional and never written into the graph."""
 from collections import Counter
 from html import escape
-import json
 from math import isfinite
 
 from prism_core.canonical import digest
 
 from .review_figures import safe_svg
+from .review_prose import table, text
+from .review_decision import editorial_fields
 
 
-CATEGORIES = {'research': '要調査', 'verify': '要検証', 'decide': '要裁定', 'unknown': '未分類'}
+CATEGORIES = {'research': '要調査', 'verify': '要検証', 'decide': '要判断', 'unknown': '未分類'}
 ORIGIN = {'SILICON': '実シリコン測定', 'POST-PEX': '抽出後シミュレーション', 'SCHEMATIC': '回路シミュレーション',
           'ANALYTICAL': '数式・手計算', 'DOCUMENTED': '規格・仕様資料', 'HYPOTHESIS': 'AIによる仮説',
           'UNKNOWN': '未確認', 'CONTROL': '対照試験', 'SYNTHETIC': '合成データ', 'PROPOSAL': '設計案'}
-
-
-def text(v):
-    """One literal cell, including when exported to a third-party Markdown reader."""
-    if v is None or v == '':
-        return '未確認'
-    if isinstance(v, (dict, list)):
-        v = json.dumps(v, ensure_ascii=False, sort_keys=True)
-    return ' '.join(str(v).split()).translate(str.maketrans(
-        "|<>[]\x60*\\&~", "｜＜＞［］｀＊＼＆～"))
-
-
-def table(cols, rows):
-    lines = ['| ' + ' | '.join(cols) + ' |', '|' + '---|' * len(cols)]
-    lines.extend('| ' + ' | '.join(map(text, r)) + ' |' for r in rows)
-    return '\n'.join(lines) if len(lines) > 2 else '記録なし'
 
 
 def records(m, ssot, audit):
@@ -106,9 +91,12 @@ def diagram(view, images):
         if not svg:
             raise ValueError
         images['hg1_concept.svg'] = svg
+        labels = {b['id']: b['label'] for b in blocks}
+        paths = table(['信号・電源の経路案','接続元','接続先'],
+                      [(w.get('label') or '経路名なし',labels[w['from']],labels[w['to']]) for w in wires])
         return '![構想図。編集権限や実際の接続を確定する図ではありません](./visuals/hg1_concept.svg)\n\n' + table(
             ['ブロック', '電源・クロック', '境界・外部依存', '状態・懸念'],
-            [(b['label'], b.get('domain'), b.get('boundary'), b.get('state')) for b in blocks])
+            [(b['label'], b.get('domain'), b.get('boundary'), b.get('state')) for b in blocks]) + '\n\n' + paths + '\n\n矢印は接続案です。電源と信号の境界、編集できる範囲は設計契約で確認してください。'
     except (KeyError, TypeError, ArithmeticError, AttributeError, ValueError, IndexError):
         view['warnings'].append('構想図のブロックと接続を照合できません。')
         return ''
@@ -117,21 +105,26 @@ def diagram(view, images):
 def limits(view, graph, images):
     entries = graph['tables'].get('specs', [])
     notes = mapped(view, 'limits', [r['id'] for r in entries])
-    lines = []
+    lines, rows = [], []
     for ix, r in enumerate(entries):
         n = notes.get(r['id'], {})
         unit = r.get('unit', '')
-        lines.append('### ' + text(r['id']) + '　' + text(r['name']))
-        lines.append(table(['事前評価', '境界', '余裕', '適用範囲'],
-                           [(str(r.get('measured_str')) + ' ' + unit,
-                             r.get('direction', '') + ' ' + str(r.get('limit_str')) + ' ' + unit,
-                             r.get('margin_text'), r.get('corner'))]))
-        if not n:
+        direction = {'min':'≥', 'max':'≤', 'eq':'='}.get(r.get('direction'), r.get('direction', ''))
+        label = text(n.get('title') or r['name']) + '（' + text(r['id']) + '）'
+        row = (label, str(r.get('measured_str')) + ' ' + unit,
+               direction + ' ' + str(r.get('limit_str')) + ' ' + unit, r.get('margin_text'), r.get('corner'))
+        if not n or not any(k in n for k in ('basis','formula','ideal_reserve','losses','unknown','experiment','origin')):
+            rows.append(row)
+            if n:
+                lines.append(editorial_fields(n, r['id']))
             continue
+        lines.append('### ' + label)
+        lines.append(table(['項目', '事前評価', '基準', '余裕', '計算条件'], [row]))
         origin = ORIGIN.get(str(n.get('origin')), '未確認')
         lines.append('**設計側の補足**　' + origin + '　' + text(n.get('basis')))
         lines.append(table(['前提・計算式', '非理想要因', '最大の不確実性', '次の確認実験'],
                            [(n.get('formula'), n.get('losses'), n.get('unknown'), n.get('experiment'))]))
+        lines.append(editorial_fields(n))
         if 'ideal_reserve' not in n:
             continue
         try:
@@ -145,9 +138,14 @@ def limits(view, graph, images):
                    f'<text x="20" y="26" fill="#fff" font-size="15">{label}</text>'
                    '<rect x="20" y="42" width="610" height="23" fill="#f8bf60"/>'
                    f'<rect x="20" y="42" width="{split:.2f}" height="23" fill="#43bcac"/>'
-                   '<text x="20" y="94" fill="#f8bf60" font-size="14">橙は設計側の概算。非理想要因を含む最終余裕は未確認。</text></svg>')
+                   '<text x="20" y="94" fill="#f8bf60" font-size="14">橙は損失を引く前の概算です。損失を含む最終的な余裕は未確認です。</text></svg>')
             images[f'hg1_limit_{ix}.svg'] = svg
             lines.append(f'![理想余裕 {b:g} {text(unit)} ・ 補足による概算](./visuals/hg1_limit_{ix}.svg)')
         except (ValueError, TypeError, OverflowError):
             view['warnings'].append('理想余裕の補足は図示できません。')
-    return '\n\n'.join(lines) or '事前評価の数値は未提出です。'
+    if rows:
+        lines.append('### その他の事前評価' if any(lines) else '### 事前評価')
+        if any(n.get('title') for n in notes.values()):
+            lines.append('項目名には編集者の訳を含みます。括弧内のIDで原票を照合できます。')
+        lines.append(table(['項目', '事前評価', '基準', '余裕', '計算条件'], rows))
+    return '\n\n'.join(filter(None, lines)) or '事前評価の数値は未提出です。'

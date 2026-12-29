@@ -303,40 +303,34 @@ def format_physical_margin(metric: dict) -> tuple[str, str]:
     return (f'{delta:+.2g}{(" " + unit) if unit else ""}', tone)
 
 
-def render_margin_heatmap_svg(metrics: list[dict], *, title: str = '性能・仕様マージン一覧（緑＝余裕 / 黄＝要注意 / 赤＝未達）') -> str:
-    """Deterministic SVG margin heatmap using physically meaningful units."""
+def render_margin_heatmap_svg(metrics: list[dict], *, title: str = '規格値と最悪値') -> str:
+    """Use the physical margin, with no common length scale across unrelated units."""
+    from .review_decision import amount, metric
     if not metrics:
         return ''
-    w, row_h = 740, 44
-    h = 44 + len(metrics) * row_h + 12
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" role="img" aria-label="{_esc(title)}">',
-        f'<rect x="0" y="0" width="{w}" height="{h}" rx="10" fill="#071019" stroke="rgba(118,176,204,0.22)"/>',
-        f'<text x="16" y="24" fill="#9cc0d0" font-size="11.5" font-family="Segoe UI,sans-serif" font-weight="600">{_esc(title)}</text>',
-    ]
-    for idx, m in enumerate(metrics):
-        y = 42 + idx * row_h
-        margin_txt, tone = format_physical_margin(m)
-        val, lim = float(m['measured']), float(m['limit'])
-        direction = m.get('direction', 'max')
-        if lim > 0:
-            pct = ((val - lim) / lim * 100.0) if direction == 'min' else ((lim - val) / lim * 100.0)
-        else:
-            pct = 100.0 if val == 0 else -100.0
-        col = '#f87171' if tone == 'fail' else ('#f59e0b' if tone == 'warn' else '#2dd4bf')
-        tier = 'TARGET' if str(m.get('spec_tier', 'hard')).lower() == 'target' else 'HARD'
-        unit = (' ' + str(m.get('unit', ''))) if m.get('unit') else ''
-        fill_ratio = max(0.08, min(1.0, (pct + 20.0) / 100.0)) if pct >= 0 else 0.08
-        name_txt = f'{m["name"]} [{tier}]' if tier == 'TARGET' else str(m['name'])
-        parts.append(f'<text x="16" y="{y + 18}" fill="#e6f6fc" font-size="11.8" font-family="Segoe UI,sans-serif" font-weight="600">{_esc(name_txt)}</text>')
-        parts.append(f'<text x="16" y="{y + 33}" fill="#7f9bab" font-size="9.8" font-family="Consolas,monospace">{_esc(m.get("corner", ""))}</text>')
-        bx, bw = 270, 190
-        parts.append(f'<rect x="{bx}" y="{y + 11}" width="{bw}" height="14" rx="5" fill="rgba(148,179,196,0.14)"/>')
-        parts.append(f'<rect x="{bx}" y="{y + 11}" width="{bw * fill_ratio:.1f}" height="14" rx="5" fill="{col}"/>')
-        meas_txt = f"{m['measured']}{unit}"
-        parts.append(f'<text x="{bx + bw + 10}" y="{y + 22}" fill="#effaff" font-size="11.5" font-family="Consolas,monospace" font-weight="700">{_esc(meas_txt)}</text>')
-        parts.append(f'<rect x="{w - 168}" y="{y + 8}" width="152" height="20" rx="5" fill="rgba(14,28,40,0.9)" stroke="{col}"/>')
-        parts.append(f'<text x="{w - 92}" y="{y + 22}" text-anchor="middle" fill="{col}" font-size="10.2" font-family="Consolas,monospace" font-weight="700">{_esc(margin_txt)}</text>')
+    rows = []
+    for item in metrics:
+        margin, tone = format_physical_margin(item)
+        unit = item.get('unit')
+        direction = {'min': '≥', 'max': '≤', 'eq': '='}.get(item.get('direction','max'), '')
+        name = str(metric(item['name'])) + ('（目標）' if str(item.get('spec_tier')).lower() == 'target' else '')
+        rows.append(([name, str(item.get('corner') or '未確認'), direction + ' ' + amount(item['limit'],unit),
+                      amount(item['measured'],unit), margin],tone))
+    def width(s):
+        return sum(8 if c.isascii() else 14 for c in s)
+    labels = ['項目', '条件', '規格', '最悪値', 'マージン']
+    widths = [max(134, max(width(r[i]) for r,_ in rows)+34) for i in range(len(labels))]
+    w, h = sum(widths), 76 + 38 * len(rows)
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" role="img" aria-label="{_esc(title)}">',
+             f'<rect width="{w}" height="{h}" fill="#fff"/>',
+             f'<text x="12" y="22" fill="#14364a" font-size="16">{_esc(title)}</text>',
+             f'<rect y="34" width="{w}" height="34" fill="#edf3f6"/>']
+    for i,(values,tone) in enumerate([(labels,'header'),*rows]):
+        y=56+38*i
+        for col,value in enumerate(values):
+            x=12+sum(widths[:col])
+            color={'fail':'#a5311d','warn':'#865103'}.get(tone,'#142f43') if col==4 else '#142f43'
+            parts.append(f'<text x="{x}" y="{y}" font-size="14" fill="{color}">{_esc(value)}</text>')
     parts.append('</svg>')
     return ''.join(parts)
 
@@ -561,6 +555,7 @@ def evaluate_signoff_ssot(
             'remaining_usd_cents': bud['remaining_usd_cents'] if accounting.get('usage_verified') is True else None,
             'remaining_pct': cpu_pct,
             'remaining_cpu_h': round(bud['remaining_cpu_minutes'] / 60.0, 2),
+            'remaining_cpu_minutes': bud['remaining_cpu_minutes'],
             'attempts_used': bud['attempts_used'],
             'attempts_max': bud['attempts_max'],
             'attempts_exhausted': bud['attempts_exhausted'],
@@ -675,7 +670,7 @@ def hg2_review_md(
         f'| **Hard Blocker（機械違反は免除不可）** | **`{len(mechanical_blockers(ev))} 件`** | Reviewerの異議は別途表示 |',
         f'| **Pending Check（免除不可）** | **`{len(ev["pending_checks"])} 件`** | 必須検証の未完了・網羅性不足・未検証前提（Waiver 代替不可） |',
         f'| **Waivable Risk（人間裁定）** | **`{len(ev["waivable_risks"])} 件`** | 許容可能な残留リスク（明示的 Accept が必要） |',
-        f'| **残リソース / 試行枠** | 計算資源 `{bud["remaining_cpu_h"]:.1f} CPU-h`（残 {bud["remaining_pct"]}%） · `{_budget_units(bud["remaining_usd_cents"]) if bud["remaining_usd_cents"] is not None else "利用額未確認"}` | 試行 `{bud["attempts_used"]} / {bud["attempts_max"]}`{" ⚠️ 追加試行には裁定が必要" if bud["attempts_exhausted"] else ""} |',
+        f'| **残リソース / 試行枠** | 残り `{bud["remaining_cpu_minutes"]} CPU分`（残 {bud["remaining_pct"]}%） · `{_budget_units(bud["remaining_usd_cents"]) if bud["remaining_usd_cents"] is not None else "利用額未確認"}` | 試行 `{bud["attempts_used"]} / {bud["attempts_max"]}`{" ⚠️ 追加試行には承認が必要" if bud["attempts_exhausted"] else ""} |',
         f'| **Approve Tapeout 可否** | **{"🟢 選択可能" if ev["tapeout_allowed"] else "🔴 選択不可（Unavailable）"}** | {_cell_safe(ev["allowed_actions"]["APPROVE_TAPEOUT"]["reason"])} |',
         '',
     ]
@@ -965,7 +960,7 @@ def hg2_review_md(
     ])
 
     att_note = (
-        f' ／ **試行枠 `{bud["attempts_used"]} / {bud["attempts_max"]}`（⚠️ 追加試行には人間裁定が必要）**'
+        f' ／ **試行枠 `{bud["attempts_used"]} / {bud["attempts_max"]}`（⚠️ 追加試行には承認が必要）**'
         if bud['attempts_exhausted']
         else (f' ／ 試行枠 `{bud["attempts_used"]} / {bud["attempts_max"]}`' if bud['attempts_max'] > 0 else '')
     )
@@ -981,7 +976,7 @@ def hg2_review_md(
         '',
         '## 5. Decision Options（残予算と次の選択肢）',
         '探索予測は資源配分の参考情報です。製品の合否や測定実績と区別してください。',
-        f'現在残高：**計算資源 `{bud["remaining_cpu_h"]:.1f} CPU-h`（残 {bud["remaining_pct"]}%） ／ `{_budget_units(bud["remaining_usd_cents"]) if bud["remaining_usd_cents"] is not None else "利用額未確認"}`**{att_note}{deadline_note}',
+        f'現在残高：**残り `{bud["remaining_cpu_minutes"]} CPU分`（残 {bud["remaining_pct"]}%） ／ `{_budget_units(bud["remaining_usd_cents"]) if bud["remaining_usd_cents"] is not None else "利用額未確認"}`**{att_note}{deadline_note}',
         '',
     ])
     if lp_unc and lp_reg:

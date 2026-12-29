@@ -18,7 +18,7 @@ def _inline_html(text: str) -> str:
     escaped = re.sub(r'\*\*([^*]+)\*\*', r'<strong>\1</strong>', escaped)
     escaped = re.sub(r'`([^`]+)`', r'<code>\1</code>', escaped)
     escaped = re.sub(r'\[([^\]]+)\]\((\./[a-zA-Z0-9_.-]+)\)', r'<a href="\2">\1</a>', escaped)
-    return escaped
+    return re.sub(r'\[([^\]]+)\]\((#(?:sec-[0-7]|measurements|records|conditions))\)',r'<a href="\2">\1</a>',escaped)
 
 
 def _split_md_table_row(raw: str) -> list[str]:
@@ -64,6 +64,11 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[
         stripped = line.strip()
         if not stripped:
             i += 1
+            continue
+        marker = re.fullmatch(r'<!-- review:(records|measurements|conditions) -->', stripped)
+        if marker:
+            out.append(f'<div id="{marker[1]}"></div>')
+            i+=1
             continue
         if stripped in ('<!-- ORIGINAL_ROWS_START -->','<!-- ORIGINAL_ROWS_END -->'):
             out.append('<details class="original-opinions"><summary>監査意見と未確定前提を原文で確認</summary>'
@@ -152,7 +157,7 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[
 _ACTION_LABELS = {
     'APPROVE_SPEC_FREEZE': '着工を承認', 'REJECT_TO_RALPLAN': '計画を差し戻す',
     'REOPEN_INTERVIEW': '仕様を再検討', 'ABORT_PROJECT': '開発を中止',
-    'APPROVE_TAPEOUT': '製造提出を承認', 'REJECT_TO_ITERATE': '局所修正して再検証',
+    'APPROVE_TAPEOUT': 'テープアウトを承認', 'REJECT_TO_ITERATE': '局所修正して再検証',
     'SCRAP_AND_REBUILD': '候補を保存して再探索', 'ECO_ROLLBACK_TO_HG1': '着工審査に戻る',
 }
 
@@ -201,10 +206,10 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
         for key in ('APPROVE_SPEC_FREEZE', 'REJECT_TO_RALPLAN', 'REOPEN_INTERVIEW', 'ABORT_PROJECT'):
             act = ssot['allowed_actions'][key]
             if not act['available']:
-                chips.append(f'<span class="act-chip unavailable">⛔ {_esc(_ACTION_LABELS.get(key, act["label"]))} · 選択不可</span>')
+                chips.append(f'<span class="act-chip unavailable">{_esc(_ACTION_LABELS.get(key, act["label"]))} · 選択不可</span>')
 
             else:
-                chips.append(f'<span class="act-chip available">✓ {_esc(_ACTION_LABELS.get(key, act["label"]))}</span>')
+                chips.append(f'<span class="act-chip available">{_esc(_ACTION_LABELS.get(key, act["label"]))}</span>')
 
         return (
             f'<section class="decision-hero {cls}" aria-label="Deterministic Spec Freeze Authorization Banner">'
@@ -234,19 +239,19 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
     scope_val = '未完了記録 0 件' if pnd_cnt == 0 else f'未完了 {pnd_cnt}件'
     scope_tone = 'ok' if pnd_cnt == 0 else 'warn'
     att_val = f'{bud["attempts_used"]} / {bud["attempts_max"]}' if bud['attempts_max'] > 0 else '—'
-    att_sub = '追加試行には裁定が必要' if bud['attempts_exhausted'] else '試行枠内'
+    att_sub = '追加試行には承認が必要' if bud['attempts_exhausted'] else '試行枠内'
     att_tone = 'warn' if bud['attempts_exhausted'] else 'ok'
 
     chips = []
     for key in ssot['allowed_actions']:
         act = ssot['allowed_actions'][key]
         if not act['available']:
-            chips.append(f'<span class="act-chip unavailable">⛔ {_esc(_ACTION_LABELS.get(key, act["label"]))} · 選択不可</span>')
+            chips.append(f'<span class="act-chip unavailable">{_esc(_ACTION_LABELS.get(key, act["label"]))} · 選択不可</span>')
         elif act.get('requires_attempt_override'):
-            chips.append(f'<span class="act-chip">{_esc(_ACTION_LABELS.get(key, act["label"]))} · 追加試行に裁定が必要</span>')
+            chips.append(f'<span class="act-chip">{_esc(_ACTION_LABELS.get(key, act["label"]))} · 追加試行に承認が必要</span>')
 
         else:
-            chips.append(f'<span class="act-chip available">✓ {_esc(_ACTION_LABELS.get(key, act["label"]))}</span>')
+            chips.append(f'<span class="act-chip available">{_esc(_ACTION_LABELS.get(key, act["label"]))}</span>')
 
     return (
         f'<section class="decision-hero {cls}" aria-label="Deterministic Signoff Decision Banner">'
@@ -276,12 +281,14 @@ function setMode(name) {
   if (appendix) appendix.open = name==='audit';
 }
 for (const b of buttons) b.onclick = () => {
+  if(location.hash)history.replaceState(null,'',location.href.split('#')[0]);
   setMode(b.dataset.mode);
   window.scrollTo({top:0,behavior:'instant'});
 };
 function openSection(hash) {
-  if (hash==='#appendix-manifest') setMode('audit');
-  else if (hash.startsWith('#sec-') && hash!=='#sec-0' && document.body.dataset.mode==='decision') setMode('engineering');
+  if (['#appendix-manifest','#conditions','#measurements','#records'].includes(hash)) setMode('audit');
+  else if (hash==='#sec-0') setMode('decision');
+  else if (hash.startsWith('#sec-') && hash!=='#sec-0') setMode('engineering');
 }
 document.querySelectorAll('a[href^="#"]').forEach(a => a.onclick = () => openSection(a.hash));
 for(const button of document.querySelectorAll('figure.visual button')){
@@ -290,6 +297,14 @@ for(const button of document.querySelectorAll('figure.visual button')){
     button.textContent = expanded ? '縮小' : '拡大';
     button.setAttribute('aria-pressed',String(expanded));
   };
+}
+for (const table of document.querySelectorAll('.intro table')){
+  const labels=Array.from(table.querySelectorAll('th'),th=>th.textContent);
+  for(const td of table.querySelectorAll('td')){
+    td.dataset.label=labels[td.cellIndex]||'';
+    const inner=document.createElement('span');
+    inner.append(...td.childNodes);td.append(inner);
+  }
 }
 setMode('decision');
 openSection(location.hash);
@@ -317,6 +332,9 @@ def compile_review_html(
     appendix_html, _ = _md_to_html(appendix, {})
     import base64
     import hashlib
+    if manifest is not None:
+        appendix_html = appendix_html.replace('<a href="./evidence_graph.json">Evidence Graph</a>', 'Evidence Graph（以下に収録）')
+        appendix_html = re.sub(r'<a href="\./hg[12]_manifest\.json">審査記録</a>', '審査記録（付録末尾）', appendix_html)
     appendix_html = appendix_html.replace('id="sec-', 'id="audit-sec-')
     modes = script = policy = ''
     if ssot and ssot.get('reader'):
@@ -325,15 +343,20 @@ def compile_review_html(
         modes = ('<div class="reader-modes" role="group" aria-label="表示の切り替え">'
                  '<button data-mode="decision">判断</button><button data-mode="engineering">技術</button>'
                  '<button data-mode="audit">監査</button></div>')
+        modes += f'<p class="mode-status">{_esc(ssot["reader"]["status"])}</p>'
         script = f'<script>{_MODE_SCRIPT}</script>'
         start = body_html.find('<h2 id="sec-1">')
         if start >= 0:
-            body_html = body_html[:start] + '<div class="engineering">' + body_html[start:] + '</div>'
-    hero_html = _render_decision_hero(ssot, manifest) if ssot is not None else ''
+            heading = body_html.index('<h2 id="sec-0">')
+            blocked = not ssot.get('freeze_allowed', ssot.get('tapeout_allowed', False))
+            cls = 'intro blocked' if blocked else 'intro'
+            body_html = (body_html[:heading] + f'<div class="{cls}">' + body_html[heading:start] +
+                         '</div><div class="engineering">' + body_html[start:] + '</div>')
+    hero_html = _render_decision_hero(ssot, manifest) if ssot and not ssot.get('reader') else ''
 
     toc_links = ''.join(f'<a href="#{sid}">{_esc(lbl)}</a>' for sid, lbl in toc)
     if manifest is not None:
-        toc_links += '<a href="#appendix-manifest">付録と照合値</a>'
+        toc_links += '<a href="#appendix-manifest">監査原票と照合値</a>'
     toc_nav = f'<nav class="toc" aria-label="Section Navigation">{toc_links}</nav>' if toc_links else ''
 
     if toc_links:
@@ -372,91 +395,58 @@ def compile_review_html(
 <title>{_esc(title)}</title>
 <style>
 *{{box-sizing:border-box}}
-html{{scroll-behavior:smooth}}
-body{{margin:0;padding:18px 20px 52px;background:radial-gradient(1100px 460px at 14% -4%,rgba(45,212,191,.13),transparent 62%),#060b10;color:#dce8ee;font:16px/1.7 "Segoe UI","Yu Gothic UI","Hiragino Sans",sans-serif}}
-.toc{{position:sticky;top:0;z-index:20;max-width:1360px;margin:0 auto 14px;padding:9px 16px;border-radius:12px;background:rgba(7,15,23,.90);backdrop-filter:blur(10px);border:1px solid rgba(118,176,204,.22);display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}}
-.toc a{{color:#9cc0d0;text-decoration:none;font-size:14px;line-height:1.6;font-weight:600;padding:3px 8px;border-radius:6px;transition:background .12s,color .12s}}
-.toc a:hover{{background:rgba(45,212,191,.14);color:#5eead4}}
-main{{max-width:1360px;margin:auto;background:rgba(11,20,28,.84);border:1px solid rgba(118,176,204,.22);border-top-color:rgba(125,224,235,.34);border-radius:16px;padding:28px 34px;box-shadow:0 16px 40px rgba(0,0,0,.45)}}
-.decision-hero{{margin-bottom:22px;padding:18px 22px;border-radius:14px;background:rgba(6,13,20,.88);border:1px solid rgba(118,176,204,.26)}}
-.decision-hero.blocked{{border-color:rgba(248,113,113,.55);box-shadow:0 0 24px rgba(248,113,113,.12)}}
-.decision-hero.waiver{{border-color:rgba(245,158,11,.55);box-shadow:0 0 24px rgba(245,158,11,.10)}}
-.decision-hero.ready{{border-color:rgba(45,212,191,.55);box-shadow:0 0 24px rgba(45,212,191,.12)}}
-.hero-top{{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:14px}}
-.hero-kicker{{font:700 11px Consolas,ui-monospace,monospace;letter-spacing:.8px;color:#7dd3fc;text-transform:uppercase}}
-.hero-title{{font-size:22px;font-weight:700;color:#f2fbff;margin-top:2px}}
-.hero-verdict{{padding:8px 14px;border-radius:10px;text-align:right}}
-.hero-verdict strong{{display:block;font:800 14px Consolas,ui-monospace,monospace;letter-spacing:.6px}}
-.hero-verdict span{{font-size:12px;color:#cfe2ec}}
-.hero-verdict.blocked{{background:rgba(248,113,113,.15);border:1px solid rgba(248,113,113,.45);color:#fca5a5}}
-.hero-verdict.waiver{{background:rgba(245,158,11,.15);border:1px solid rgba(245,158,11,.45);color:#fcd34d}}
-.hero-verdict.ready{{background:rgba(45,212,191,.15);border:1px solid rgba(45,212,191,.45);color:#5eead4}}
-.kpi-grid{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}}
-.kpi{{padding:12px 14px;border-radius:10px;background:rgba(12,24,34,.85);border:1px solid rgba(118,176,204,.2)}}
-.kpi small{{display:block;font:600 11px Consolas,ui-monospace,monospace;color:#8aa3b2}}
-.kpi b{{display:block;font:700 20px Consolas,ui-monospace,monospace;color:#effaff;margin:3px 0}}
-.kpi span{{font-size:11.5px;color:#9cc0d0}}
-.kpi.bad{{border-color:rgba(248,113,113,.45)}}.kpi.bad b{{color:#fca5a5}}
-.kpi.warn{{border-color:rgba(245,158,11,.45)}}.kpi.warn b{{color:#fcd34d}}
-.kpi.ok b{{color:#5eead4}}
-.hero-actions{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding-top:10px;border-top:1px solid rgba(118,176,204,.16)}}
-.act-lbl{{font:600 11.5px Consolas,ui-monospace,monospace;color:#8aa3b2;margin-right:4px}}
-.act-chip{{font:600 11.5px Consolas,ui-monospace,monospace;padding:4px 10px;border-radius:999px;border:1px solid rgba(118,176,204,.28)}}
-.act-chip.unavailable{{background:rgba(248,113,113,.10);border-color:rgba(248,113,113,.38);color:#fca5a5;text-decoration:line-through}}
-.act-chip.recommended{{background:rgba(45,212,191,.18);border-color:rgba(45,212,191,.55);color:#99f6e4}}
-.act-chip.available{{background:rgba(56,189,248,.10);border-color:rgba(56,189,248,.34);color:#bae6fd}}
-h1{{font-size:23px;color:#f2fbff;margin:0 0 12px;padding-bottom:10px;border-bottom:1px solid rgba(118,176,204,.22)}}
-h2{{font-size:22px;color:#2dd4bf;margin:28px 0 10px;scroll-margin-top:64px}}
-h3{{font-size:18px;color:#7dd3fc;margin:18px 0 8px}}
-h4{{font-size:14px;color:#fcd34d;margin:14px 0 6px}}
-p{{margin:10px 0;color:#d2e6f0}}main>p,main>ul,main>ol,main>blockquote{{max-width:49em}}
-del{{color:#8aa3b2}}
-blockquote{{margin:12px 0;padding:12px 16px;border-left:3px solid #38bdf8;background:rgba(56,189,248,.09);border-radius:0 10px 10px 0;color:#d9f1fc}}
-hr{{border:0;border-top:1px solid rgba(118,176,204,.18);margin:22px 0}}
-ul,ol{{margin:8px 0 12px;padding-left:22px}}
-li{{margin:5px 0}}
-code{{font-family:Consolas,ui-monospace,monospace;font-size:12px;color:#7dd3fc;background:rgba(56,189,248,.12);padding:1px 6px;border-radius:4px}}
-a{{color:#5eead4}}
-.table-wrap{{overflow-x:auto;margin:12px 0}}
-table{{width:100%;border-collapse:collapse;font-size:13px}}
-th,td{{padding:8px 10px;border:1px solid rgba(118,176,204,.22);text-align:left;vertical-align:top}}
-th{{background:rgba(45,212,191,.11);color:#99f6e4;font-weight:600;white-space:nowrap}}
-tr:nth-child(even) td{{background:rgba(255,255,255,.02)}}
-figure.visual{{margin:16px 0;padding:12px;border-radius:12px;background:rgba(5,10,16,.76);border:1px solid rgba(118,176,204,.2)}}
-figure.visual svg{{display:block;width:100%;height:auto}}
-figcaption{{margin-top:7px;font-size:12px;color:#8aa3b2;text-align:center}}
-.manifest-drawer{{margin-top:28px;border:1px solid rgba(118,176,204,.22);border-radius:10px;padding:12px 16px;background:rgba(4,9,14,.65);scroll-margin-top:64px}}
-.manifest-drawer summary{{cursor:pointer;font-weight:600;color:#9cc0d0;font-size:13px}}
-.manifest-drawer pre{{margin:10px 0 0;max-height:420px;overflow:auto;font:11.5px/1.45 Consolas,ui-monospace,monospace;color:#8ab1c4}}
-.ai-commentary{{margin:12px 0;border:1px dashed rgba(245,158,11,.42);border-radius:10px;padding:10px 14px;background:rgba(20,16,8,.45)}}
-.ai-commentary summary{{cursor:pointer;font:600 13px Consolas,ui-monospace,monospace;color:#fcd34d}}
-.ai-commentary .ai-body{{margin-top:10px}}
-footer{{text-align:center;margin-top:22px;font-size:12px;color:#6f8897}}
-@media(max-width:900px){{.kpi-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}main{{padding:18px 16px}}}}
-main,td,th,p,li,code{{overflow-wrap:anywhere;min-width:0}}.table-wrap{{max-width:100%}}table{{font-size:16px}}figure.visual{{overflow:auto;margin-inline:0}}figure.visual svg{{min-width:620px}}
-body[data-mode] figure.enlarged svg,body:not([data-mode]) figure.visual:focus-within svg,figure.visual:target svg{{width:155%;max-width:none}}
-figure.visual>summary{{cursor:zoom-in}}.visual:focus{{outline:1px solid #5eead4}}
-@media(min-width:1100px){{body{{max-width:1650px;margin:auto;display:grid;grid-template-columns:222px minmax(0,1fr);gap:22px}}.toc{{display:grid;align-self:start;top:18px;max-height:94vh;overflow:auto;gap:10px}}main{{width:100%}}}}
+:root{{color-scheme:light;--ink:#152f42;--muted:#405e73;--line:#cddbe0;--accent:#006861;--bad:#a5311d}}
+body{{margin:0 auto;width:min(1360px,94vw);color:var(--ink);background:white;font:17px/1.7 "Yu Gothic UI",Meiryo,"Noto Sans JP",sans-serif;overflow-wrap:anywhere;font-variant-numeric:tabular-nums;display:grid;grid-template-columns:minmax(184px,20%) minmax(0,1fr);gap:3.5vw}}
+main{{min-width:0;padding:0 0 55px}}body:not(:has(.toc)) main{{grid-column:1/-1}}
+a,button,summary{{color:#065980;text-underline-offset:.2em;text-decoration-color:#a3becb;cursor:pointer}}
+a:hover,button:hover,summary:hover{{background:#ecf7f7;color:#004d4b}}
+button{{font:inherit;background:none;padding:6px 10px;border:0}}
+:focus-visible{{outline:3px solid #0d789a;outline-offset:3px}}
+.toc{{position:sticky;top:24px;max-height:94vh;overflow:auto;align-self:start;font-size:15px}}
+.toc:before{{content:"PRISM";letter-spacing:.14em;font:700 19px/2.1 system-ui;color:var(--accent)}}
+.toc a,.mobile-contents a{{display:block;padding:8px 2px;text-decoration:none;border-bottom:1px solid var(--line)}}
 .mobile-contents{{display:none}}
-@media(max-width:760px){{
-  body{{padding:8px}}.toc{{display:none}}.mobile-contents{{display:block;padding:8px 12px}}
-  .mobile-contents a{{display:block;padding:6px 0}}.mobile-contents summary{{cursor:pointer;color:#9cc0d0}}
-  .decision-hero{{padding:12px;margin-bottom:14px}}.hero-top{{gap:8px}}.hero-verdict{{text-align:left}}
-  .kpi-grid{{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}}.kpi{{padding:8px}}
-  .kpi b{{font-size:16px}}.hero-actions{{gap:5px}}.act-lbl{{width:100%}}.act-chip{{font-size:12px}}
-  main>h1{{font-size:19px}}main>h2{{margin-top:20px;font-size:19px}}
-  .table-wrap table:has(th:nth-child(3)){{min-width:38rem}}
+.reader-modes{{display:flex;align-items:center;gap:26px;position:sticky;top:0;z-index:3;background:#fff;border-bottom:1px solid var(--line);margin-bottom:21px}}
+
+.mode-status{{font-weight:700}}
+body:not([data-mode]) .mode-status,body[data-mode=decision] .mode-status{{display:none}}
+.reader-modes button{{padding:15px 6px 10px;border-bottom:3px solid transparent}}
+.reader-modes button[aria-pressed=true]{{border-color:var(--accent);color:var(--accent);font-weight:700}}
+h1,h2,h3,h4{{line-height:1.45;text-wrap:pretty;scroll-margin-top:85px}}
+h1{{font-size:clamp(24px,2.6vw,35px);margin:10px 0 20px}}h2{{font-size:23px;border-top:2px solid #14364a;padding-top:18px;margin:34px 0 14px}}
+h3{{font-size:20px;margin:24px 0 10px}}
+p,ul,ol{{margin:10px 0}}ul,ol{{padding-left:1.4em}}
+table{{font-size:16px;border-collapse:collapse;width:100%;line-height:1.62}}
+td,th{{border-bottom:1px solid var(--line);padding:10px 12px;vertical-align:top;text-align:left;min-width:7em}}
+td:first-child{{font-weight:600}}th{{color:#294e62;background:#edf3f6;font-weight:650}}td:last-child{{min-width:9em}}
+.table-wrap,.visual{{overflow-x:auto;margin:14px 0 20px}}
+table:has(th:nth-child(6)) td:nth-child(3){{min-width:14em}}
+figure{{padding:0;margin:18px 0}}figure svg{{width:100%;min-width:520px;display:block;height:auto}}figure.enlarged svg{{width:170%;min-width:1180px}}
+figcaption,.muted,footer{{color:var(--muted);font-size:15px}}figure button{{font-weight:700;text-decoration:underline}}
+footer,details{{border-top:1px solid var(--line);padding:14px 0;margin-top:20px}}pre,code{{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.7 Consolas,monospace}}pre{{background:#f4f7f8;padding:16px}}
+.decision-hero{{border-top:2px solid #173b52;padding:15px 0}}.decision-hero.blocked .hero-verdict{{color:var(--bad)}}
+.hero-verdict{{font-size:22px;font-weight:bold}}.kpi-grid,.hero-actions{{display:flex;gap:1em;flex-wrap:wrap}}.kpi span,.kpi b,.kpi small{{display:block}}.act-chip{{display:inline-block}}
+[data-mode] #sec-0{{font-size:0;line-height:0;padding:0;margin:0 0 15px}}
+[data-mode] #sec-0+p{{font-size:23px;font-weight:bold;color:var(--accent)}}
+[data-mode] .blocked #sec-0+p{{color:var(--bad)}}
+[data-mode] .intro>p:nth-of-type(2){{font-size:18px}}
+body[data-mode=decision] .engineering,body[data-mode=decision] .manifest-drawer,body[data-mode=engineering] .manifest-drawer,body[data-mode=engineering] .intro,body[data-mode=audit] .engineering,body[data-mode=audit] .intro{{display:none}}
+[id]{{scroll-margin-top:80px}}
+@media(max-width:900px){{body{{display:block;width:92vw}}.toc{{display:none}}.mobile-contents{{display:block;margin:0;padding:10px 0}}.reader-modes{{justify-content:space-around;gap:6px}}.reader-modes:before{{content:"PRISM";font:700 14px system-ui;letter-spacing:.09em;color:var(--accent)}}
+.reader-modes button{{padding:10px 4px 7px}}td,th{{padding:8px;font-size:16px}}}}
+@media(max-width:620px){{
+ .intro table,.intro tbody,.intro td,.intro tr{{display:block}}.intro tr{{padding:10px 0;border-top:1px solid var(--line)}}
+ .intro thead{{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}}
+ .intro td{{display:grid;grid-template-columns:32% 1fr;gap:12px;padding:4px 0;border:0;min-width:0}}
+ .intro td:before{{content:attr(data-label);color:var(--muted);font-size:14px}}
+ .intro td:first-child{{font-size:17px}}
 }}
-.reader-modes{{display:flex;position:sticky;top:8px;z-index:10;gap:5px;align-items:center;margin:0 0 16px;background:#091521;border:1px solid #283e4a;padding:4px;border-radius:10px}}
-.reader-modes button{{background:none;color:#b5cedc;border:0;font:inherit;font-weight:600;cursor:pointer;padding:9px 16px;border-radius:7px;flex:1}}
-.reader-modes [aria-pressed=true]{{background:#a3ecde;color:#062827;font-weight:700}}
-body[data-mode=decision] .engineering,body[data-mode=decision] .manifest-drawer,body[data-mode=engineering] .manifest-drawer{{display:none}}
-@media print{{body[data-mode] .engineering,body[data-mode] .manifest-drawer{{display:block}}.reader-modes,.toc{{display:none}}}}
-.original-opinions summary{{cursor:pointer;color:#92e1d0}}
-figure.visual button{{border:1px solid #357875;border-radius:6px;background:#123438;color:#b3eee1;padding:6px 14px;cursor:zoom-in}}
-body[data-mode] main>h1{{display:none}}
-body[data-mode] h2{{scroll-margin-top:90px}}
-@media(min-width:761px) and (max-width:1099px){{.toc{{position:static}}}}
+@media print{{
+ @page{{margin:14mm}}body{{width:auto;display:block;font-size:11pt}}.toc,.mobile-contents,button,.reader-modes{{display:none}}
+ body[data-mode]:not([data-mode=audit]) .engineering,body[data-mode]:not([data-mode=audit]) .intro{{display:block}}
+ .table-wrap,.visual,pre{{overflow:visible;max-height:none}}td,th{{font-size:9pt;min-width:0!important;padding:4px}}table{{table-layout:fixed}}
+ tr,figure{{break-inside:avoid}}h2,h3,h4{{break-after:avoid}}figure svg,figure.enlarged svg{{min-width:0;width:100%}}
+}}
 </style>
 </head>
 <body>
@@ -466,7 +456,7 @@ body[data-mode] h2{{scroll-margin-top:90px}}
 {hero_html}
 {body_html}
 {manifest_block}
-<footer>この資料は閲覧専用です。正式な裁定と署名は外部の承認手順で行ってください。</footer>
+<footer>この資料は閲覧専用です。正式な承認と署名は所定の端末で行ってください。</footer>
 </main>
 {script}
 </body>

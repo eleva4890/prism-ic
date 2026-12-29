@@ -1666,19 +1666,19 @@ function renderDossier(data) {
     const grid = make('div', null, 'review-grid');
     const facts = [['機械検査', item.mechanical === 'passed' ? '合格' : item.mechanical || '未確認'],
       ['独立監査', item.independent === 'complete' ? '完了' : '未完了'],
-      ['重大異議', item.issues], ['未確定前提', item.owners], ['一括裁定対象', item.accept_count]];
+      ['重大異議', item.issues], ['未確定前提', item.owners], ['承認時の受容項目', item.accept_count]];
     for (const [k,v] of facts) {
       const cell = make('div');
       cell.append(make('span', k), make('strong', typeof v === 'number' ? v + '件' : v ?? '未確認'));
       grid.append(cell);
     }
     body.append(grid, make('p', ['採用計画  第' + (item.selected ?? '—') + '巡',
-      item.recommendation === 'dissent' ? '反対意見あり' : item.recommendation ?? '勧告未取得',
+      item.recommendation === 'dissent' ? '反対意見あり' : item.recommendation === 'support' ? '未解決の異議なし' : '監査の結論は原票を参照',
       data.states?.hg1 === 'READY_WITH_ASSUMPTIONS' ? '人間の判断待ち' : data.states?.hg1].filter(Boolean).join('　·　')));
   } else body.append(make('p', (item.length ?? '—').toLocaleString() + ' 文字　·　' + item.commit.slice(0, 10)));
   if(item?.tasks){
     const t=item.tasks;
-    body.append(make('strong',item.verdict),make('p','担当案　調査 '+t.research+' ・ 検証 '+t.verify+' ・ 裁定 '+t.decide+' ・ 未分類 '+t.unknown));
+    body.append(make('strong','資料作成時　'+item.verdict),make('p','担当案　調査 '+t.research+' ・ 検証 '+t.verify+' ・ 要判断 '+t.decide+' ・ 未分類 '+t.unknown));
     if(item.attention)body.append(make('p','確認事項　'+item.attention));
   }
   for (const [key,label] of [['overview','審査資料を開く  →'],['sign','署名手順を確認']]) {
