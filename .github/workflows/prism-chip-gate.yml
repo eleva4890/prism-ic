@@ -85,7 +85,12 @@ jobs:
           py="$RUNNER_TEMP/prism-env/bin/python"
           chip="$GITHUB_WORKSPACE/chip"
           test "$(git -C "$chip" rev-list --parents -1 "$MERGE_SHA")" = "$MERGE_SHA $BASE_SHA $HEAD_SHA"
-          if ! git -C "$chip" diff --quiet "$BASE_SHA" "$MERGE_SHA" -- governance verify workspace; then
+          # The official template's reviewed CPU-only budget migration is a
+          # single exact blob transition. Reject extra paths, mode changes,
+          # other plan bytes and any different starting revision.
+          migration=$':100644 100644 10f6937f4c8bf700ab83285ac6cf8d62409ec812 58853045f37411cc98490fa9b8bf2f1db73d2683 M\tgovernance/plan.json'
+          changes=$(git -C "$chip" diff --raw --no-abbrev --no-renames "$BASE_SHA" "$MERGE_SHA" -- governance verify workspace)
+          if [[ -n "$changes" && "$changes" != "$migration" ]]; then
             echo "::error::Starter inputs changed. Distribution checks cannot validate chip changes."
             exit 1
           fi

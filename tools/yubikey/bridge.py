@@ -12,6 +12,7 @@ from prism_runtime import confirmation, personal, release, webauthn
 from prism_runtime.documents import parse_json, read_file
 from prism_runtime.git_snapshot import git, require_external
 from prism_runtime.github import require_origin
+from prism_runtime.scaffold import read_declaration
 
 # Check the standalone CLI environment before probe adds its own pinned SDK.
 # A probe-only setup must not enroll a user who cannot later read the ledger.
@@ -47,7 +48,7 @@ def prompt(card):
 
 
 def project_mode(root):
-    mode = parse_json(read_file(root / 'prism.json'))['mode']
+    mode = read_declaration(root)['mode']
     if mode not in ('chip', 'undine'):
         raise ValueError('Strict requires a chip or Undine project')
     return mode

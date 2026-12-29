@@ -114,7 +114,8 @@ class TemplateDistributionTests(unittest.TestCase):
         self.assertEqual(self.out.read_text(), 'phase=pre_hg1_l1\nresult=Fail\n')
 
     def test_rejects_modified_starter_inputs(self):
-        for key in ('verify/run_l1.py', 'governance/toolchain.json', 'workspace/cells/W_analog/design.json'):
+        for key in ('verify/run_l1.py', 'governance/plan.json', 'governance/toolchain.json',
+                    'workspace/cells/W_analog/design.json'):
             with self.subTest(key=key), TemporaryDirectory(dir=self.root) as folder:
                 self.env['GITHUB_WORKSPACE'] = folder
                 self.prepare_merge(lambda chip: (chip / key).write_text('changed'), Path(folder))

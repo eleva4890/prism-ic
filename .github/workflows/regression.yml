@@ -124,8 +124,7 @@ jobs:
           fi
           echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  $cache_dir/actionlint.tar.gz" | sha256sum -c -
           tar xzf "$cache_dir/actionlint.tar.gz" -C "$RUNNER_TEMP/toolchain/bin" actionlint
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends acl bubblewrap python3-cryptography
+          bash tools/ci-bubblewrap.sh acl python3-cryptography
           if [[ ! -f "$cache_dir/shellcheck_0.9.0-1_amd64.deb" ]]; then
             (cd "$cache_dir" && apt-get download shellcheck=0.9.0-1)
           fi
@@ -186,6 +185,8 @@ jobs:
           wait "$p1"
           wait "$p2"
           wait "$p3"
+      - name: Check isolated oracle execution on the Pi runner
+        run: bash tools/ci-bubblewrap.sh
       - name: Pi unit, type and real host tests with simulated agents
         working-directory: packages/pi-extension
         env:
