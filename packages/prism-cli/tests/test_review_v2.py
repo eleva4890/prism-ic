@@ -326,9 +326,12 @@ class ReviewTests(unittest.TestCase):
         it = dict(planner_blueprint={'options': [{'id': 'opt'}]},
                   oracle_audit_review={'findings': [{'id': 'ORC-02', 'file.name': 'verify'}]},
                   review_material={'kickoff_comparison': {'upstream': [{'receipt_inputs': []}]},
+                                   'decision_context': {'search_settings': {}},
+                                   'constraints': {'governance/contract.json': {'verification': {}}},
                                    'measured': {'negative_coverage': [{'failed': []}, {'failed': ['DRC']}]}})
         for ref, status in [
             ('/measured/negative_coverage/0/failed', 'present'),
+            ('/decision_context/search_settings; /constraints/governance~1contract.json/verification', 'present'),
             ('/facts/measured/negative_coverage/0/failed', 'present'),
             ('measured.negative_coverage[0,1].failed', 'present'),
             ('blueprint.options[0] / measured.negative_coverage', 'present'),
@@ -345,7 +348,7 @@ class ReviewTests(unittest.TestCase):
         it['oracle_audit_review']['findings'].append({'id': 'ORC-02'})
         self.assertEqual(display_reference(it, 'oracle_audit_review.findings[ORC-02]', None)['reference_status'],
                          'malformed')
-        for ref in ('measured.negative_coverage.0.failed', 'kickoff_comparison.upstream.0',
+        for ref in ('/decision_context/search_settings', 'measured.negative_coverage.0.failed', 'kickoff_comparison.upstream.0',
                     'review_material.measured.negative_coverage.0', 'challenge.verdict'):
             self.assertFalse(resolve_reference(it, ref))
         for incomplete in ({}, {'review_material': {'kickoff_comparison': None}}, {'iteration': 0}):

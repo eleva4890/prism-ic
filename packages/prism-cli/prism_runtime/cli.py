@@ -171,6 +171,7 @@ def _build_parser() -> argparse.ArgumentParser:
         gate_check_fn=lambda *a, **kw: gate_check(*a, **kw),
         work_receipt_fn=lambda *a, **kw: work_receipt(*a, **kw),
     )
+    setup_cmds.register_language(parsers)
     return parser
 
 
@@ -179,7 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     budget_status = None
     try:
-        return int(args.handler(args))
+        with setup_cmds.output_language(args):
+            return int(args.handler(args))
     except (KeyError, TypeError, IndexError, AttributeError) as exc:
         # A programming error and malformed evidence can look alike. Never echo keys or values.
         error = f'command could not process data ({type(exc).__name__})'

@@ -48,7 +48,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           repository: eleva4890/prism-ic
-          ref: 12160219603c1d6f4bf77d712bd5e78f8272bc1f
+          ref: 351e359d74a1f21f2e3a9351052e47ce5331c807
           token: ${{ secrets.PRISM_ENGINE_TOKEN }}
           path: engine
           persist-credentials: false
@@ -73,7 +73,7 @@ jobs:
         id: verify
         env:
           REQUESTED_MODE: ${{ inputs.mode }}
-          PRISM_ENGINE_SHA: 12160219603c1d6f4bf77d712bd5e78f8272bc1f
+          PRISM_ENGINE_SHA: 351e359d74a1f21f2e3a9351052e47ce5331c807
         working-directory: engine/packages/prism-cli
         run: |
           unset PYTHONPATH PYTHONHOME

@@ -300,10 +300,9 @@ def _hg2_dossier(args: Any) -> int:
     ssot = evaluate_signoff_ssot(manifest, audit, trials=trials, bayesian_priors=priors)
     manifest = bind_signoff_state(manifest, ssot)
     svg_map: dict[str, str] = {}
-    vis_dir = args.layer0.parent / 'visuals'
-    if vis_dir.is_dir():
-        for svg_file in sorted(vis_dir.glob('*.svg')):
-            svg_map[svg_file.name] = svg_file.read_text(encoding='utf-8')
+    from ..review_figures import figures
+    from ..review_sheet import render_schematic_svg
+    presentation = figures(manifest, ssot, svg_map, render_schematic_svg)
     if 'hg2_margin_dashboard.svg' not in svg_map and ssot.get('derived_scorecard'):
         svg_map['hg2_margin_dashboard.svg'] = render_margin_heatmap_svg(ssot['derived_scorecard'])
     lp_traj = ssot['loop_posterior'].get('uncertainty_trajectory') or []
@@ -312,9 +311,16 @@ def _hg2_dossier(args: Any) -> int:
 
     compiled_guards = extract_compiled_guards(ssot['evidence_graph'])
     next_priors = extract_bayesian_priors(ssot['evidence_graph'])
-    audit_md = hg2_reviewer_audit(manifest, audit)
-    dossier_md = hg2_dossier(manifest, audit)
-    review_md = hg2_review_md(manifest, audit, trials=trials, ssot=ssot)
+    audit_md = hg2_reviewer_audit(manifest, audit, ssot=ssot)
+    dossier_md = hg2_dossier(manifest, audit, ssot=ssot)
+    review_md = hg2_review_md(manifest, audit, trials=trials, ssot=ssot, **presentation)
+    from ..review_layout import compose
+    review_md = compose(ssot, manifest, review_md, svg_map, audit=audit,
+                        review_notes=getattr(args, 'review_notes', None),
+                        previous_dossier=getattr(args, 'previous_dossier', None),
+                        hg1_dossier=getattr(args, 'hg1_dossier', None))
+    ssot['visuals'] = svg_map
+    ssot['dossier_detail'] = dossier_md
     review_html = compile_review_html(
         f'[HG2] Pre-Tapeout Signoff Review · {manifest["project"]}',
         review_md,
@@ -362,6 +368,7 @@ def _hg2_dossier(args: Any) -> int:
         print(canonical(payload).decode('utf-8'))
     else:
         print(
+            ssot['reader']['status'] + ' · ' +
             f'HG2 DOSSIER · {manifest["candidate_id"]} · {manifest["escalation_state"]} · '
             f'waivers={manifest["required_waiver_ids"]}'
         )
@@ -695,6 +702,9 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_dec.add_argument('--json', action='store_true', required=True)
 
     h2_doc = parsers['hg2-dossier']
+    h2_doc.add_argument('--review-notes', type=Path, help='optional external editorial notes for display only')
+    h2_doc.add_argument('--previous-dossier', type=Path, help='optional previous review directory for comparison only')
+    h2_doc.add_argument('--hg1-dossier', type=Path, help='optional frozen HG1 dossier directory for display only')
     h2_doc.add_argument('--layer0', type=Path, required=True, help='Layer-0 CI signoff JSON')
     h2_doc.add_argument('--audit', type=Path, required=True, help='Layer-1 Reviewer audit JSON')
     h2_doc.add_argument('--models', type=Path, required=True, help='prism.json or models JSON')

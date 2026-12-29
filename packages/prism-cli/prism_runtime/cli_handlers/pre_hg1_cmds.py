@@ -1,6 +1,8 @@
 """Pre-HG1 interview, ralplan, HG1 dossier, graph compilation, SPICE guard, and schema CLI subcommands."""
 from __future__ import annotations
 
+from ..i18n import tr
+from ..interview_display import print_confirmation
 import argparse
 from pathlib import Path
 import sys
@@ -123,6 +125,8 @@ def _interview_check(args: Any) -> int:
     else:
         from ..pre_hg1_runner import format_interview_report_text
         print(format_interview_report_text(report))
+        if report.get('ready_for_ralplan'):
+            print_confirmation(synth if args.skip_interview else intent, skipped=args.skip_interview)
     return 0 if report['ready_for_ralplan'] else 1
 
 
@@ -145,8 +149,10 @@ def _interview_cmd(args: Any) -> int:
     if not intent_path.is_file():
         raise ValueError(f'intent file does not exist (pass --init or --action start to create a starter): {intent_path}')
 
+    readback: dict[str, Any] = {}
     report = run_interview_turn(
         intent_path,
+        readback=None if args.json else readback,
         chip_root=args.root,
         action=args.action,
         answer=args.answer,
@@ -157,6 +163,7 @@ def _interview_cmd(args: Any) -> int:
         affected_spec_ids=list(args.affected_spec or ()),
         evidence_refs=list(args.evidence_ref or ()),
         decision_source=args.decision_source,
+        answer_lang=getattr(args, 'answer_lang', None),
         who=args.who or args.decision_source,
         clarity_permille=args.clarity,
         evidence_basis=args.evidence_basis,
@@ -191,6 +198,12 @@ def _interview_cmd(args: Any) -> int:
         print(canonical(report).decode('utf-8'))
     else:
         print(format_interview_report_text(report))
+        if readback.get('originals'):
+            print(tr('cli.ledger') + ' · ' + str(readback['originals']))
+        if readback.get('legacy'):
+            print(tr('cli.legacy') + ' · ' + str(readback['legacy']))
+        if report.get('ready_for_ralplan'):
+            print_confirmation(report.get('exported_intent') or readback['intent'])
         if report.get('turn_logged'):
             print(f'TURN LOGGED -> {report["log_path"]}')
     return 0 if report['ready_for_ralplan'] else 1
@@ -222,13 +235,17 @@ def _ralplan_evidence(args: Any) -> int:
             f'RALPLAN EVIDENCE · {report["commit_sha"][:12]} · {report["status"]} '
             f'· snapshot={report["snapshot_sha256"][:12]}'
         )
+        if report['status'] in ('EVIDENCE_READY','MECHANICAL_BLOCKED'):
+            print(tr('cli.' + report['status'].lower()))
         if coverage := report.get('spec_coverage'):
-            print(f'  仕様の検証先（参考） 必須 {coverage["bound_hard_specs"]}/{coverage["hard_specs"]} · '
-                  f'目標 {coverage["bound_target_specs"]}/{coverage["target_specs"]}')
+            print(tr('cli.coverage', hard=coverage['bound_hard_specs'], total=coverage['hard_specs'],
+                     target=coverage['bound_target_specs'], targets=coverage['target_specs']))
             if coverage['unbound_hard_spec_ids']:
-                print('  未対応の必須仕様 ' + ', '.join(coverage['unbound_hard_spec_ids']))
+                print(tr('cli.unbound') + ', '.join(coverage['unbound_hard_spec_ids']))
         for item in report.get('blocked_reasons', []):
-            owner = '人間判断' if item.get('owner') == 'human' else 'AI 対応'
+            owner = tr('cli.human') if item.get('owner') == 'human' else tr('cli.ai')
+            if item.get('code') in ('PRE_HG1_BUDGET_REACHED','PRE_HG1_BUDGET_INSUFFICIENT','BUDGET_UNVERIFIED'):
+                print(tr('cli.' + item['code']))
             print(f'  [{owner}] {item.get("target")} · {item.get("code")} · {item.get("actual")} → {item.get("next_action")}')
     return 0 if report['status'] == 'EVIDENCE_READY' else 1
 
@@ -330,6 +347,7 @@ def _ralplan_check(args: Any) -> int:
             f'freeze_allowed={gate["freeze_allowed"]} · blockers={len(gate["hard_blockers"])} '
             f'· pending={len(gate["pending_checks"])}'
         )
+        print(tr('review.freeze.waiting' if gate['freeze_allowed'] else 'review.freeze.blocked'))
         print('  ' + '  '.join(f'{k}={v}' for k, v in gate['review_status'].items()))
         for item in gate['hard_blockers'] + gate['pending_checks']:
             print(f'  [{item["code"]}] {item["scope"]} · {item["summary"]} → {item["resolution"]}')
@@ -364,6 +382,9 @@ def _hg1_dossier(args: Any) -> int:
         prior_guards=prior_guards,
         bayesian_priors=priors,
         extra_visuals=extra_vis,
+        review_notes=getattr(args, 'review_notes', None),
+        condition_diff=getattr(args, 'condition_diff', None),
+        previous_dossier=getattr(args, 'previous_dossier', None),
         max_ambiguity_permille=args.max_ambiguity_permille,
         min_dimension_clarity_permille=args.min_dimension_clarity_permille,
         min_reserve_permille=args.min_reserve_permille,
@@ -387,6 +408,7 @@ def _hg1_dossier(args: Any) -> int:
         print(canonical(payload).decode('utf-8'))
     else:
         print(
+            ssot['reader']['status'] + ' · ' +
             f'HG1 DOSSIER · {bundle["manifest"]["project"]} (Rev. {bundle["manifest"]["epoch"]}) · '
             f'{ssot["overall_status"]} · freeze_allowed={ssot["freeze_allowed"]}'
         )
@@ -614,6 +636,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     iv_cmd.add_argument('--init', action='store_true', help='create a starter IntentSpec JSON if --intent does not exist')
     iv_cmd.add_argument('--project', help='project name used with --init / --action start')
     iv_cmd.add_argument('--pdk', help='process_pdk string (must include toolchain pdk.id) used with --init / --action start')
+    iv_cmd.add_argument('--answer-lang', choices=('ja', 'en'), help='declared language of this human answer only; independent of --lang')
     iv_cmd.add_argument('--answer', help='answer text for the active or --dimension question')
     iv_cmd.add_argument('--dimension', help='target dimension key (defaults to next_question.dimension)')
     iv_cmd.add_argument('--question-id', help='optional stable question ID recorded in answer_ledger.jsonl')
@@ -699,6 +722,9 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     rp_chk.set_defaults(handler=_ralplan_check)
 
     h1_doc = parsers['hg1-dossier']
+    h1_doc.add_argument('--review-notes', type=Path, help='optional external editorial notes for display only')
+    h1_doc.add_argument('--previous-dossier', type=Path, help='optional previous review directory for comparison only')
+    h1_doc.add_argument('--condition-diff', type=Path, help='optional full pre-hg1-diff JSON for display only')
     h1_doc.add_argument('--root', type=Path, default=Path.cwd())
     h1_doc.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v1); omit with --skip-interview')
     h1_doc.add_argument(

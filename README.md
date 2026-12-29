@@ -16,6 +16,7 @@
 <p align="center">
   <strong>English</strong> ·
   <a href="README.ja.md">日本語</a> ·
+  <a href="#design-review-samples">Review samples</a> ·
   <a href="#seven-pillars-and-trust-foundations">7 Pillars & Foundations</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -25,13 +26,9 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-<p align="center">
-  <img src="docs/images/prism-dag-hero.gif" alt="PRISM Atomic Gate DAG dashboard transitioning from initial reference through HG1, G1 Freeze, budget overflow detection, re-measurement, and HG2 / EDV branching" width="100%">
-</p>
+[![PRISM dashboard showing W_frontend passing, the budget check on hold and submission blocked](docs/images/dashboard-en.png)](docs/images/dashboard-en.png)
 
-<p align="center">
-  <sub>PRISM development monitor rendering the Atomic Gate DAG, budget bars, and read-only governance transitions locally over loopback.</sub>
-</p>
+**Dashboard · Mock demo.** The front-end block passed its checks. The project budget check is still on hold, and submission remains blocked. [Watch the workflow](docs/images/prism-dag-hero.gif) · [Run the dashboard](docs/dashboard.md)
 
 ## Overview
 
@@ -47,6 +44,31 @@ Conventional Stage-Gate flows place human sign-off gates after every sub-phase, 
 
 > [!IMPORTANT]
 > PRISM is research-stage alpha software and **does not authorize tapeout or manufacturing submission** (`can_tapeout` is always `false` in the current release). Local personal ledgers cannot detect full-disk rollback.
+
+## Design review samples
+
+These screenshots show two independent synthetic LDO examples. The dashboard controls can switch between English and Japanese. Each report keeps the language selected when it was generated. [View the Japanese samples](README.ja.md#審査資料の例)
+
+### HG1 · Should design work begin?
+
+Both mandatory requirements have assigned checks. The design target still needs one. The design authority can review the plan now, while circuit performance remains unverified.
+
+[![HG1 design review awaiting a decision, with 2 of 2 requirements and 0 of 1 targets mapped to checks](docs/images/hg1-en.png)](docs/images/hg1-en.png)
+
+### HG2 · What blocks tapeout?
+
+At the SS corner with a 1 mA load, the phase margin is **38.5°**, **11.5° below** the 50° minimum. All nine PVT conditions tested passed, but 36 remain untested. None of the 1,000 planned Monte Carlo runs have started.
+
+[![HG2 decision summary showing the phase margin violation and incomplete PVT and Monte Carlo coverage](docs/images/hg2-en.png)](docs/images/hg2-en.png)
+
+<details>
+<summary>Inspect the phase margin plot</summary>
+
+The engineering view expands the vertical axis to show the worst point below the original 40° axis limit. The shaded region marks values below the 50° requirement.
+
+[![Phase margin versus load current with the 38.5° worst point below the 50° limit](docs/images/plot-en.png)](docs/images/plot-en.png)
+
+</details>
 
 ## Seven Pillars and Trust Foundations
 

@@ -4,6 +4,11 @@
 
 [本体](../README.ja.md) · [CLI](../packages/prism-cli/README.ja.md) · [Pi](../packages/pi-extension/README.ja.md)
 
+
+## 表示言語
+
+`prism dashboard --lang en` で英語表示を開始できます。画面の言語選択はそのタブだけに適用されます。指示の入力中や Pi の受信待ち、宛先を変更している間は、誤送信を避けるため切り替えできません。保存済みの審査資料は生成時の言語を表示し、画面の切り替えでは翻訳しません。
+
 ## 最短で開く（3 行）
 
 - **Pi の中**: `/prism-dashboard`
@@ -32,6 +37,17 @@ uv run --locked prism dashboard --mode undine --demo
 demo_dir=$(mktemp -d)
 uv run --locked python -m examples.atomic.demo --output "$demo_dir/demo"
 uv run --locked prism dashboard --mode mock --report "$demo_dir/demo/over/GateResult.json"
+```
+
+## 審査資料の閲覧
+
+ダッシュボードの「審査資料を開く」から同じタブで `/dossier` に移ります。重大異議を検索し、比較したい指摘を選んで並べられます。参照の照合は参照先の存在だけを示します。根拠の妥当性は原文で確認してください。署名手順は案内専用です。進捗を移すときは、隣接する `progress.json.*.json` も一緒に保護して移してください。
+
+旧進捗の抜粋は一部表示と明記されます。HG1 原本と別途確認した原文の SHA-256 がある場合は、エンジンのルートから次の手順で新しいチップ外の閲覧用コピーを作成できます。署名情報は引き継ぎません。
+
+```bash
+PYTHONPATH=packages/prism-cli python3 tools/dashboard_archive.py --progress "$OLD_PROGRESS" --gate "$GATE" --bundle "$HG1_BUNDLE" --review-sha256 "$REVIEW_SHA256" --output "$NEW_EXTERNAL_DIR"
+prism dashboard --mode chip --report "$NEW_EXTERNAL_DIR/progress.json"
 ```
 
 ## 観測対象

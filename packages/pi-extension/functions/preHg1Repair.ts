@@ -164,7 +164,7 @@ async function checkBaseline(run: PreHg1Run, base: string, name: string, verifyA
   if (!diff) throw new Error('Missing baseline comparison');
   await run.save(name, diff);
   if (!run.archive[name]) throw new Error('Missing baseline diff evidence');
-  run.baselineSummaries.push({ ...conditionSummary(diff), complete_record: name });
+  run.baselineSummaries.push({ ...conditionSummary(diff, run.opts), complete_record: name });
   const unapproved = unapprovedRelaxations(run, diff);
   if (unapproved.length > 0) {
     const blocked = relaxationBlockers(
@@ -597,6 +597,9 @@ async function guardStepCommit(run: PreHg1Run, iteration: number, finding: Findi
         handoff: run.lastHandoff, blocked_reasons: blocked, summary_text: summary,
       },
     });
+  }
+  if (diff.relaxation_detected === true) {
+    run.baselineSummaries.push({ ...conditionSummary(diff, run.opts), complete_record: `PreHg1ConditionDiff-step${iteration}.json` });
   }
   // Step commit passed diff guard -> advance persisted owner baseline
   writePersistedOwnerBase(resolveOwnerBaseStateFile(run.opts.cacheDir ?? run.opts.resumeDir), run.commitSha);

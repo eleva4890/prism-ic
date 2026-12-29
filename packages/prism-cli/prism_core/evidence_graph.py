@@ -395,7 +395,36 @@ def _add_coverage(g: GraphBuilder, coverage: list[dict[str, Any]] | None) -> lis
         executed = max(0, safe_int(int(c.get('executed', 0)), 'coverage.executed'))
         failed = max(0, safe_int(int(c.get('failed', 0)), 'coverage.failed'))
         required = bool(c.get('required', True))
-        pct = int(round(executed * 100 / planned)) if planned > 0 else 100
+        counts = {}
+        cases = c.get('cases')
+        inconsistent = executed > planned or failed > executed
+        if isinstance(cases, list):
+            by_id: dict[str, str] = {}
+            for case in cases:
+                if not isinstance(case, dict) or not isinstance(case.get('id'), str) or not case['id'].strip():
+                    inconsistent = True
+                    continue
+                state = case.get('status')
+                if not isinstance(state, str):
+                    inconsistent = True
+                    continue
+                if by_id.setdefault(case['id'], state) != state:
+                    inconsistent = True
+            detail_failed = sum(v == 'fail' for v in by_id.values())
+            if 'executed' not in c:
+                executed = len(by_id)
+            if 'failed' not in c:
+                failed = detail_failed
+            if len(by_id) != executed or detail_failed != failed or executed > planned:
+                inconsistent = True
+            if not inconsistent:
+                passed = sum(v == 'pass' for v in by_id.values())
+                counts = {'valid': passed + failed, 'passed': passed, 'invalid': executed - passed - failed,
+                          'not_converged': sum(v == 'nonconvergent' for v in by_id.values()),
+                          'aborted': sum(v == 'aborted' for v in by_id.values())}
+        elif not executed:
+            counts = {'valid': 0, 'passed': 0, 'invalid': 0}
+        pct = min(100, int(round(executed * 100 / planned))) if planned > 0 else 0
         if failed > 0:
             st = 'FAIL'
             g.add_node(
@@ -408,11 +437,11 @@ def _add_coverage(g: GraphBuilder, coverage: list[dict[str, Any]] | None) -> lis
                     'resolution': '失敗・非収束条件を解消して全件再実行すること（Waiver 不可）',
                 },
             )
-        elif required and executed < planned:
+        elif required and (inconsistent or counts.get('valid', executed) < planned or counts.get('invalid', 0)):
             st = 'PENDING'
             g.add_node(
                 f'RSK:cov_pnd:{idx:02d}', 'Risk', 'mechanical', 'Verification', 'Open',
-                f'{t_name}: 計画 {planned} 条件中 {executed} 条件のみ実行（網羅率 {pct}%）',
+                f'{t_name} ・ 条件IDまたは集計と内訳の不整合' if inconsistent else f'{t_name}: 計画 {planned} 条件中 {executed} 条件のみ実行（網羅率 {pct}%）',
                 {
                     'risk_class': 'PENDING_CHECK',
                     'code': f'PND-COV-{idx:02d}',
@@ -428,6 +457,7 @@ def _add_coverage(g: GraphBuilder, coverage: list[dict[str, Any]] | None) -> lis
             {'planned': planned, 'executed': executed, 'failed': failed, 'coverage_pct': pct},
         )
         cov_rows.append({
+            **counts,
             'test': t_name,
             'planned': planned,
             'executed': executed,
@@ -435,7 +465,7 @@ def _add_coverage(g: GraphBuilder, coverage: list[dict[str, Any]] | None) -> lis
             'coverage_pct': pct,
             'required': required,
             'status': st,
-            'note': opt_str(c.get('note'), 160),
+            'note': '根拠不整合' if inconsistent else opt_str(c.get('note'), 160),
         })
     return cov_rows
 

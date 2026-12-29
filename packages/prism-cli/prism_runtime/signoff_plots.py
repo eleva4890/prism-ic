@@ -13,6 +13,8 @@ Anti-visual-hacking invariants:
 """
 from __future__ import annotations
 
+from .i18n import tr as caption
+
 from html import escape
 import math
 from typing import Any
@@ -189,11 +191,7 @@ def _fmt_eng(val: float, log_axis: bool) -> str:
         if v >= 1e3:
             return f'{v / 1e3:g}k'
         return f'{v:g}'
-    if abs(val) >= 1000:
-        return f'{val:.0f}'
-    if abs(val - round(val)) < 1e-6:
-        return f'{int(round(val))}'
-    return f'{val:.1f}'
+    return f'{val:.6g}'
 
 
 def _stamp_box(
@@ -231,12 +229,15 @@ def render_multi_trace_svg(plot: dict) -> str:
     traces = plot.get('traces') or []
     if not traces:
         return ''
-    w, h = 720, 260
+    measured = 'focus_x' in plot
+    w, h = 720, 292 if measured else 260
     pad_l, pad_r, pad_t, pad_b = 58, 20, 38, 36
+    if measured:
+        pad_b += 32
     log_x = bool(plot.get('log_x', False))
 
     def tx(v: float) -> float:
-        return math.log10(max(v, 1e-18)) if log_x else v
+        return math.log10(v) if log_x else v
 
     all_x: list[float] = []
     all_y: list[float] = []
@@ -263,11 +264,13 @@ def render_multi_trace_svg(plot: dict) -> str:
         y_min, y_max = y_lo - pad, y_hi + pad
 
     def sx(xv: float) -> float:
-        return pad_l + ((xv - x_min) / max(x_max - x_min, 1e-9)) * (w - pad_l - pad_r)
+        if measured:
+            xv = max(x_min, min(x_max, xv))
+        return pad_l + ((xv - x_min) / (x_max - x_min or 1.0)) * (w - pad_l - pad_r)
 
     def sy(yv: float) -> float:
         clamped = max(y_min, min(y_max, yv))
-        return pad_t + (1.0 - (clamped - y_min) / max(y_max - y_min, 1e-9)) * (h - pad_t - pad_b)
+        return pad_t + (1.0 - (clamped - y_min) / (y_max - y_min or 1.0)) * (h - pad_t - pad_b)
 
     title = str(plot.get('title') or 'Signature Plot')
     subtitle = str(plot.get('subtitle') or '')
@@ -331,7 +334,10 @@ def render_multi_trace_svg(plot: dict) -> str:
     )
     for tr in ordered:
         pts = tr.get('points') or []
-        if len(pts) < 2:
+        if len(pts) == 1 and not measured:
+            parts.append(f'<circle cx="{sx(tx(_num(pts[0][0]))):.1f}" cy="{sy(_num(pts[0][1])):.1f}" r="3" fill="#f87171"/>')
+            continue
+        if not pts:
             continue
         d = ' '.join(('L' if i else 'M') + f' {sx(tx(_num(p[0]))):.1f} {sy(_num(p[1])):.1f}' for i, p in enumerate(pts))
         if tr.get('worst'):
@@ -342,16 +348,40 @@ def render_multi_trace_svg(plot: dict) -> str:
             stroke, sw, dash, op = '#cbd5e1', '1.6', ' stroke-dasharray="3 3"', '0.85'
         else:
             stroke, sw, dash, op = '#7dd3fc', '1.15', '', '0.32'
+        if measured:
+            dash = ' stroke-dasharray="4 4"'
         parts.append(f'<path d="{d}" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-opacity="{op}"{dash} stroke-linejoin="round"/>')
+        if measured:
+            for point in pts:
+                x, y = map(_num, point[:2])
+                px, py = sx(tx(x)), sy(y)
+                if not x_min <= tx(x) <= x_max:
+                    tip_x = px + (7 if tx(x) > x_max else -7)
+                    parts.append(f'<polygon aria-label="{_esc(caption("figure.outside"))}" points="{px:.1f},{py-6:.1f} {px:.1f},{py+6:.1f} {tip_x:.1f},{py:.1f}" fill="#ffbe70"/>')
+                elif y_min <= y <= y_max:
+                    parts.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="3" fill="{stroke}"/>')
+                else:
+                    tip = py + (7 if y < y_min else -7)
+                    parts.append(f'<polygon aria-label="{_esc(caption("figure.outside"))}" points="{px-6:.1f},{py:.1f} {px+6:.1f},{py:.1f} {px:.1f},{tip:.1f}" fill="#ffbe70"/>')
+                if tr.get('worst') and x == plot['focus_x']:
+                    anchor, dx = ('end', -9) if px > w/2 else ('start', 9)
+                    label_y = py - 10 if py > pad_t + 25 else py + 18
+                    label = _esc(plot['annotations'][0])
+                    parts.append(f'<text x="{px+dx:.1f}" y="{label_y:.1f}" text-anchor="{anchor}" font-size="12" font-weight="700" fill="#ffbe70">{label}</text>')
 
     # Axis labels
     if plot.get('x_label'):
-        parts.append(f'<text x="{(pad_l + w - pad_r) / 2:.1f}" y="{h - 6}" text-anchor="middle" fill="#9cc0d0" font-size="10.2">{_esc(plot["x_label"])}</text>')
+        parts.append(f'<text x="{(pad_l + w - pad_r) / 2:.1f}" y="{h - pad_b + 30}" text-anchor="middle" fill="#9cc0d0" font-size="10.2">{_esc(plot["x_label"])}</text>')
     if plot.get('y_label'):
         parts.append(
             f'<text x="15" y="{(pad_t + h - pad_b) / 2:.1f}" text-anchor="middle" fill="#9cc0d0" '
             f'font-size="10.2" transform="rotate(-90 15 {(pad_t + h - pad_b) / 2:.1f})">{_esc(plot["y_label"])}</text>'
         )
+
+    if measured:
+        legend = '　'.join(plot['annotations'][1:] + [caption('figure.legend')])
+        parts.append(f'<text x="{pad_l}" y="{h-12}" fill="#b9d7e5" font-size="11">{_esc(legend)}</text></svg>')
+        return ''.join(parts)
 
     # Machine-stamped annotation box (strictly clamped within plot viewport)
     align_right = plot.get('stamp_align', 'right') != 'left'
@@ -569,7 +599,7 @@ def render_uncertainty_regret_svg(
         return p_top + (1.0 - (clamped - y1_min) / max(y1_max - y1_min, 1e-6)) * (p_bot - p_top)
 
     parts.append(f'<rect x="{l_x0:.1f}" y="{p_top:.1f}" width="{l_x1 - l_x0:.1f}" height="{p_bot - p_top:.1f}" rx="4" fill="rgba(12,24,36,0.65)" stroke="rgba(118,176,204,0.16)"/>')
-    parts.append(f'<text x="{l_x0 + 6:.1f}" y="{p_top - 6:.1f}" fill="#9cc0d0" font-size="10" font-family="Segoe UI,sans-serif" font-weight="600">① 事後マージン μ と 95% 不確実性幅 (±1.64σ)</text>')
+    parts.append(f'<text x="{l_x0 + 6:.1f}" y="{p_top - 6:.1f}" fill="#9cc0d0" font-size="10" font-family="Segoe UI,sans-serif" font-weight="600">{_esc(caption("figure.posterior"))}</text>')
     zero_y = ly(0.0)
     if zero_y < p_bot:
         parts.append(f'<rect x="{l_x0:.1f}" y="{zero_y:.1f}" width="{l_x1 - l_x0:.1f}" height="{p_bot - zero_y:.1f}" fill="rgba(248,113,113,0.10)"/>')
@@ -608,7 +638,7 @@ def render_uncertainty_regret_svg(
         return p_top + (1.0 - clamped / y2_max) * (p_bot - p_top)
 
     parts.append(f'<rect x="{r_x0:.1f}" y="{p_top:.1f}" width="{r_x1 - r_x0:.1f}" height="{p_bot - p_top:.1f}" rx="4" fill="rgba(12,24,36,0.65)" stroke="rgba(118,176,204,0.16)"/>')
-    parts.append(f'<text x="{r_x0 + 6:.1f}" y="{p_top - 6:.1f}" fill="#9cc0d0" font-size="10" font-family="Segoe UI,sans-serif" font-weight="600">② 期待後悔 E[Regret] の推移（無次元指数 pts）</text>')
+    parts.append(f'<text x="{r_x0 + 6:.1f}" y="{p_top - 6:.1f}" fill="#9cc0d0" font-size="10" font-family="Segoe UI,sans-serif" font-weight="600">{_esc(caption("figure.regret"))}</text>')
     for frac in (0.0, 0.5, 1.0):
         yv = y2_max * frac
         yy = ry_pos(yv)

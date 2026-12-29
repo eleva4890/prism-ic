@@ -11,7 +11,7 @@ LABELS = {
 _CONTEXT = {'kickoff_comparison', 'checks', '00_kickoff', '01_negative_controls', 'assumptions',
             'human_intent', 'constraints', 'prior_critic_review', 'issues', 'planner_responses',
             'owner_baselines', 'prior_objections', 'prior_guards', 'condition_diff', 'assigned_model',
-            'open_p0_ids', 'permission_count'}
+            'open_p0_ids', 'permission_count', 'decision_context'}
 _WORD = r'[\w@-]+'
 _PATH = re.compile(rf'{_WORD}(?:\.{_WORD}|\[{_WORD}\])*')
 

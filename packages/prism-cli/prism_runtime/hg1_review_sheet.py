@@ -39,7 +39,7 @@ def render_kickoff_authorization_card(
         else f'未計測（上限 `{pre_hg1_cap_cpu_minutes} CPU min`、`--pre-hg1-budget-ledger` 未指定）'
     )
     return '\n'.join([
-        '## [HG1] 着工の許可証（Kickoff Authorization Card）',
+        '## [HG1] 着工判断の確認事項（Kickoff Authorization Card）',
         '',
         f'1. **凍結する仕様・検査・予算**: {_cell_safe(frozen_summary)}',
         f'2. **許可する探索計算量と利用上限**: 探索 CPU 上限 `{exploration_cpu_minutes} min` ／ {ai_spend_label}',
@@ -79,7 +79,7 @@ def hg1_review_md(
     lines = [
         f'# [HG1] Architecture & Spec Freeze Review: {project}',
         '',
-        f'* **Baseline**: `{baseline_label}`　｜　**Target Process / Shuttle**: `{target_pdk}`',
+        f'* **対象**: `{baseline_label}`　｜　**プロセス・製造枠**: `{target_pdk}`',
         '* **Pre-Review Automated Check**: 🟢 **PASS**（仕様整合性チェック / EDA・PDK フロー貫通確認 / 検証環境ロック確認済）',
         f'* **Machine Manifest**: [`hg1_manifest.yaml`]({manifest_link})',
         '',
@@ -186,7 +186,7 @@ def hg1_review_md(
         '',
         '> **Review Comments / Action Items**: （差し戻し時のみ記入）',
         '',
-        '*Design Authority Sign-off (Name / YubiKey / Date)*: `____________________`',
+        '正式な決定は外部承認手順で行います。受容対象と署名ダイジェストは末尾の付録を確認してください。',
         '',
     ])
     return '\n'.join(lines)
@@ -228,6 +228,11 @@ def evaluate_hg1_ssot(
         min_reserve_permille=min_reserve_permille,
         interview_skipped=interview_skipped,
     )
+    return hg1_review_view(graph, collapse_ai_first=collapse_ai_first, compiled_graph=compiled_graph)
+
+
+def hg1_review_view(graph, *, collapse_ai_first=True, compiled_graph=None):
+    """Project a recorded graph without running the chip or changing its freeze."""
     view = project_view(graph, 'hg1_pdr', collapse_ai_first=collapse_ai_first)
     meta = graph['meta']
     bud = view['budget']
@@ -305,6 +310,35 @@ def evaluate_hg1_ssot(
     }
 
 
+def _design_notes(priorities, adr):
+    """One source item per paragraph. Planner notes are not the current gate status."""
+    lines = []
+    for label, values in [
+        ('守る条件', priorities.get('non_negotiable')),
+        ('優先度を下げられる項目', priorities.get('acceptable_compromises')),
+        ('今回の承認で固定する範囲', priorities.get('frozen_at_hg1')),
+        ('着工後に設計担当が決められる範囲', priorities.get('delegated_to_ai')),
+        ('設計担当の提案', adr.get('decision')),
+        ('この方式を選んだ理由', adr.get('why_chosen')),
+        ('検討した別案と見送る理由', adr.get('alternatives_considered')),
+        ('採用した場合の影響', adr.get('consequences')),
+    ]:
+        lines.extend(['### ' + label, ''])
+        if not values:
+            lines.append('記載なし')
+        elif isinstance(values, list):
+            lines.extend('* ' + _cell_safe(value) for value in values)
+        else:
+            lines.append(_cell_safe(values))
+        lines.append('')
+    if adr.get('follow_ups'):
+        lines.extend(['### 設計担当からの申し送り', '',
+                      '計画作成時の記録です。審議後も残る異議と回答は第6章、予算と停止条件は第5章で確認できます。', ''])
+        lines.extend('* ' + _cell_safe(value) for value in adr['follow_ups'])
+        lines.append('')
+    return lines
+
+
 def hg1_pdr_review_md(
     ssot: dict,
     *,
@@ -335,12 +369,12 @@ def hg1_pdr_review_md(
     status_banner = {
         'EXPLORATION_BLOCKED': f'🔴 **EXPLORATION BLOCKED**（{ssot["headline_reason"]}）',
         'READY_WITH_ASSUMPTIONS': f'🟡 **READY WITH BOUNDARY ASSUMPTIONS**（{ssot["headline_reason"]}）',
-        'READY_TO_FREEZE': f'🟢 **READY TO FREEZE & LAUNCH**（{ssot["headline_reason"]}）',
+        'READY_TO_FREEZE': f'🟢 **READY FOR HUMAN REVIEW**（{ssot["headline_reason"]}）',
     }[ssot['overall_status']]
 
-    pre_ok = len(ssot['hard_blockers']) == 0 and len(ssot['pending_checks']) == 0
+    pre_ok = ssot['freeze_allowed']
     pre_badge = (
-        '🟢 **PASS**（物理成立性・EDA フロー貫通・テストベンチ書込保護ロック確認済）'
+        '🟢 **PASS**（着工前の必須検査の範囲。実DUTの性能・規格適合は未確認）'
         if pre_ok
         else f'🔴 **BLOCKED**（Hard Blocker: `{len(ssot["hard_blockers"])} 件` ／ Pending Check: `{len(ssot["pending_checks"])} 件`）'
     )
@@ -351,13 +385,13 @@ def hg1_pdr_review_md(
     lines = [
         f'# [HG1] Architecture & Spec Freeze Review: {ssot["project"]}',
         '',
-        '> **本レビューの決裁論点（Exploration Authorization）**: この目標仕様（Hard Spec）・検証計画（テストベンチ／網羅条件）・予算枠（物理余白＋計算コスト上限）を凍結し、AI エージェント群に高コストな自律実装・最適化ループを回させてよいか？',
+        '> この仕様と検証方法で、予算の範囲内で開発を始めてよいかを判断します。',
         '',
-        f'* **Overall Gate Verdict**: {status_banner}',
-        f'* **Baseline**: `{baseline_lbl}`　｜　**Target Process / Shuttle**: `{ssot["process_pdk"]}`',
-        f'* **Automated Pre-Freeze Readiness**: {pre_badge}',
-        f'* **Independent Cross-Vendor Peer Review (`{ssot["reviewer_model"]}`)**: {rev_badge}',
-        f'* **Machine Manifest**: [`hg1_manifest.json`]({manifest_link})',
+        f'* **審査状況**: {status_banner}',
+        f'* **対象**: `{baseline_lbl}`　｜　**プロセス・製造枠**: `{ssot["process_pdk"]}`',
+        f'* **着工前の検査**: {pre_badge}',
+        f'* **独立監査 (`{ssot["reviewer_model"]}`)**: {rev_badge}',
+        *(['* **Machine Manifest**　' + manifest_link] if not ssot.get('decision_summary') else []),
         '',
     ]
 
@@ -392,7 +426,7 @@ def hg1_pdr_review_md(
     hard_total = int(spec_cov.get('hard_specs') or 0)
     hard_bound = int(spec_cov.get('bound_hard_specs') or 0)
     cov_cell = (
-        f'🟢 **`{hard_bound} / {hard_total}` 全件束縛済**'
+        f'🟢 **`{hard_bound} / {hard_total}` 全件登録済み**'
         if spec_cov.get('all_hard_bound', True)
         else f'🔴 **`{hard_bound} / {hard_total}`（未束縛あり: PND-SPEC-COVERAGE）**'
     )
@@ -400,15 +434,16 @@ def hg1_pdr_review_md(
     lines.extend([
         '---',
         '',
-        '## 0. Authorization Summary & Feasibility Cliffs（着工判定サマリ・物理律速境界）',
+        '## 0. Decision Summary（審査概要）',
         '',
+        *ssot.get('decision_summary', []),
         '| 項目 | 判定 / 設定値 | 判断上の意味 |',
         '|---|---|---|',
         f'| **着工・凍結ステータス** | `{ssot["overall_status"]}` | {_cell_safe(ssot["headline_reason"])} |',
         f'| **事前聞き取り（prism-interview）** | {iv_status_cell} | {iv_meaning_cell} |',
-        f'| **Hard Spec 実行可能バインド率** | {cov_cell} | IntentSpec の全 Hard Spec が契約・成立性・テストベンチに機械束縛されているか |',
-        f'| **Hard Blocker（免除不可）** | **`{len(ssot["hard_blockers"])} 件`** | 物理不成立・予備枠不足・テスト保護失敗・独立監査差し戻し |',
-        f'| **Pending Readiness Check（免除不可）** | **`{len(ssot["pending_checks"])} 件`** | ツール未貫通・未束縛 Hard Spec・抜け穴対策未バインド・仕様曖昧度残存 |',
+        f'| **必須仕様に対する検証先の登録** | {cov_cell} | 各仕様に検証先が登録されているかを示します。実装後の合否は別途確認します。 |',
+        f'| **Hard Blocker（免除不可）** | **`{len(ssot["hard_blockers"])} 件`** | 物理不成立・予備枠不足・テスト保護失敗など |',
+        f'| **Pending Readiness Check（免除不可）** | **`{len(ssot["pending_checks"])} 件`** | 検証環境や必須仕様の確認が終わっていない項目 |',
         f'| **Accepted Boundary / Exclusion** | **`{len(ssot["waivable_risks"])} 件`** | 着工時に人間が明示受容するモデル化境界・対象外条件 |',
         f'| **物理バジェット最小予備余白** | {res_val_str} | {res_policy_note} |',
         f'| **投入許可する最大探索リソース** | **`{bud["remaining_cpu_h"]:.1f} CPU-h`**{tok_seg} · `{_budget_units(bud["hard_cap_usd_cents"])}` | 消化 `{bud["warn_pct"]}%` 警告 ／ `{bud["stop_pct"]}%` 超過で強制停止 |',
@@ -418,7 +453,7 @@ def hg1_pdr_review_md(
 
     if axis_reserves:
         lines.extend([
-            '### 物理バジェット軸別余白・適用基準一覧（実余白 vs 固定構造物補正後 vs 適用基準）',
+            '### 面積・電流などの配分と予備枠',
             '| Axis | Estimated Used | Total Cap | Actual Unadjusted Reserve | Fixed Committed (Amount / Target) | Effective Reserve | Applied Threshold | Status |',
             '|---|---|---|---|---|---|---|---|',
         ])
@@ -471,28 +506,15 @@ def hg1_pdr_review_md(
         lines.append('')
 
     if ssot.get('bottlenecks'):
-        lines.append('* **支配的物理ボトルネック（Pre-Study Bottleneck Ranking）**:')
+        lines.append('* **事前試算で分かった制約**:')
         for bn in ssot['bottlenecks']:
             lines.append(f'  * {bn}')
         lines.append('')
 
-    th = ssot['tradeoff_hierarchy']
     lines.extend([
-        '---',
-        '',
-        '## 1. System Architecture, Physical Budgets & Ruled-Out Alternatives（構成・バジェット・方式比較）',
-        f'* **設計対象概要**: {ssot["project_summary"]}',
-        f'* **最優先で死守する制約（Non-Negotiable）**: {" ／ ".join(th.get("non_negotiable") or ["—"])}',
-        f'* **許容・割り切るトレードオフ**: {" ／ ".join(th.get("acceptable_compromises") or ["—"])}',
-        f'* **本レビューで凍結する境界（What / Boundary）**: {" ／ ".join(th.get("frozen_at_hg1") or ["—"])}',
-        f'* **実装フェーズへ委任する範囲（How / Implementation）**: {" ／ ".join(th.get("delegated_to_ai") or ["—"])}',
-        '',
-        '![Top-Level Block Diagram & Boundary Constraints](./visuals/hg1_block_diagram.svg)',
-        '*▲ 確認点：外部ピン・電源ドメイン分離・アナログ／デジタル境界に無理がないか*',
-        '',
-        '![Physical Power & Area Budget Allocation](./visuals/hg1_budget_breakdown.svg)',
-        '*▲ 確認点：各軸の割当合計がチップ上限に対し最低 15〜20% の予備余白を残しているか*',
-        '',
+        '---', '', '## 1. Design Overview & Key Trade-offs（設計概要と基本方針）',
+        '', _cell_safe(ssot['project_summary']), '',
+        *_design_notes(ssot['tradeoff_hierarchy'], ssot.get('adr') or {}),
     ])
 
     alts = ssot.get('alternatives') or []
@@ -513,10 +535,24 @@ def hg1_pdr_review_md(
     lines.extend([
         '---',
         '',
-        '## 2. Target Specification, Coverage Plan & Testbench Defenses（凍結仕様・検証網羅計画・抜け穴ロック）',
-        '本レビュー承認後、以下の **Hard Spec**・**検証スイープ網羅条件**・**必須提出グラフ定義** は暗号凍結され、実装担当 AI からは編集不可となります。**「このテストに通ったチップなら本当に欲しいものと言えるか？」** を確認してください。',
+        '## 2. System Architecture, Floorplan & Budgets（構成と予算）',
         '',
-        '### 2.1 Target Specification Matrix（Hard Spec vs Optimization Target）',
+    ])
+    for file, label in [('hg1_block_diagram', '信号経路・端子・クロック'), ('hg1_power', '電源と安全境界'),
+                        ('hg1_floorplan', 'フロアプラン概略'), ('hg1_budget_breakdown', '面積・電流配分と残余'),
+                        ('hg1_coverage', '仕様の検証先の登録状況')]:
+        if file + '.svg' in ssot.get('visual_names', ()):
+            if file in ('hg1_block_diagram', 'hg1_power', 'hg1_floorplan'):
+                lines.append('Architect 提供図（参考・接続の機械検証対象外）')
+            lines.extend([f'![{label}](./visuals/{file}.svg)', ''])
+        else:
+            lines.append(f'* {label}　未提出（Architect）')
+    lines.extend([
+        '', '事前評価の適用範囲は各測定記録を参照。工程の依存関係から回路接続は推定していません。',
+        '', '## 3. Target Specification & Verification Plan（仕様と検証計画）',
+        '承認すると、必須仕様、検証条件、必須グラフが固定されます。各試験が実際の使用条件をカバーしているか確認してください。',
+        '',
+        '### 3.1 Target Specification Matrix（Hard Spec vs Optimization Target）',
         '| Block | Parameter | Tier | Hard Spec / Limit | Opt. Target | Verification Conditions (PVT / Load / MC) |',
         '|---|---|---|---|---|---|',
     ])
@@ -534,7 +570,7 @@ def hg1_pdr_review_md(
     if cov_entries:
         lines.extend([
             '',
-            '### 2.1.1 Hard Spec Executable Binding Coverage（仕様と実行可能オラクル・契約の対応表）',
+            '### 3.1.1 Hard Spec Executable Binding Coverage（仕様と実行可能オラクル・契約の対応表）',
             '| Spec ID | Block | Parameter | Tier | Bound Status | Executable Bindings |',
             '|---|---|---|---|---|---|',
         ])
@@ -554,7 +590,7 @@ def hg1_pdr_review_md(
     if ssot['coverage']:
         lines.extend([
             '',
-            '### 2.2 Planned Verification Coverage Matrix（凍結する検証スイープ・サンプル数と同一回路拘束）',
+            '### 3.2 Planned Verification Coverage Matrix（凍結する検証スイープ・サンプル数と同一回路拘束）',
             '| Verification Suite | Target Scope | Planned Sweeps / Samples | Single-DUT Identity Lock | Note / Worst-Case Focus |',
             '|---|---|---|---|---|',
         ])
@@ -564,11 +600,33 @@ def hg1_pdr_review_md(
                 f'| **{_cell_safe(cv["test"])}** | `{_cell_safe(cv["work"])}` | **`{cv["planned"]}`** | {dut_lbl} | {_cell_safe(cv["note"] or "—")} |'
             )
 
+    lines.extend(['', '### 仕様と検査の対応', '', '| 検査ノード | テストベンチ | 条件 | 負例で失敗確認 | 未確認・記録なし |',
+                  '|---|---|---|---|---|'])
+    controls = {r['work']: r for r in ssot.get('negative_coverage', [])}
+    for node, gate in ssot.get('test_gates', {}).items():
+        row = controls.get(node, {})
+        missing = row.get('not_observed', []) + row.get('unknown', [])
+        lines.append('| ' + ' | '.join(_cell_safe(x) for x in (
+            node, gate.get('testbench', '未提示'), ', '.join(gate.get('corners', [])) or '未提示',
+            ', '.join(row.get('failed', [])) or '記録なし', ', '.join(missing) or ('なし' if row else '未確認'))) + ' |')
+    lines.extend(['', '## 4. Signoff Plot Plan（提出必須グラフ計画）', '',
+                  '正式な検証計画で必須と明示した図を、持ち主がHG1で一括凍結します。', ''])
+    plots = (ssot.get('signoff_plot_plan') or {}).get('plots', [])
+    if plots:
+        lines.extend(['| Plot ID | Block | 特性 | 検証先 | 軸・範囲 | 条件 | 判定 | 区分 |', '|---|---|---|---|---|---|---|---|'])
+        for pl in plots:
+            values = (pl['id'], pl['block'], pl['plot_type'] + ' ・ ' + pl['title'], f"{pl['node']}.{pl['check']} / {pl['metric']}",
+                      ' / '.join(f"{pl[k+'_axis']} {pl[k+'_range']} {pl[k+'_scale']}" for k in ('x', 'y')),
+                      f"{pl['sweep_conditions']} {pl['conditions']} {pl.get('fft', '')} ・ 掃引点 {pl.get('x_points', '未指定')}",
+                      f"{pl['spec_overlay']} {pl['direction']} {pl['limit']} {pl['unit']}", '必須' if pl['required'] else '参考')
+            lines.append('| ' + ' | '.join(map(_cell_safe, values)) + ' |')
+    else:
+        lines.append('正式な必須図の指定なし。')
     if ssot['plot_plan']:
         lines.extend([
             '',
-            '### 2.3 Required Signoff Plots Freeze（HG2 テープアウト判定での必須提出グラフ定義）',
-            '| Plot ID | Characteristic Plot | X / Y Axis | Planned Curves | Mandatory Spec Boundary Overlay |',
+            '### Architect の提案（この欄だけでは必須になりません）',
+            '| Plot ID | Characteristic Plot | X / Y Axis | Planned Curves | Spec Boundary Overlay |',
             '|---|---|---|---|---|',
         ])
         for pl in ssot['plot_plan']:
@@ -585,8 +643,8 @@ def hg1_pdr_review_md(
         }
         lines.extend([
             '',
-            '### 2.4 Anti-Loophole Testbench Defenses（想定される失敗・抜け穴とテストベンチ機械ロック対応表）',
-            '口頭の注意書きによる対策は禁止されています。全シナリオが凍結テストベンチ内の実行可能チェックへ束縛されていることを機械検証しています。',
+            '### Anti-Loophole Testbench Defenses（想定される失敗・抜け穴とテストベンチ機械ロック対応表）',
+            '各シナリオに対応する検証先と、機械検査による紐付けの確認結果を示します。',
             '',
             '| ID | Risk Type | 想定される物理崖 / テスト抜け穴シナリオ | テストベンチ側の防御設計 | Mechanical Lock |',
             '|---|---|---|---|---|',
@@ -603,7 +661,7 @@ def hg1_pdr_review_md(
         '',
         '---',
         '',
-        '## 3. Design Flow, EDA/PDK Readiness & Protection Check（設計フロー・ツール貫通・保護ロック証明）',
+        '## 5. Design Flow & Escalation（開発工程と撤退条件）',
         '',
         '![Block-Level Parallel Design Flow & Independent Review Structure](./visuals/hg1_dag_topology.svg)',
         '*▲ 確認点：並列設計ステージの構成、物理バジェット検査、および設計担当と異なる AI モデルベンダーによる独立監査配置を確認*',
@@ -619,7 +677,7 @@ def hg1_pdr_review_md(
             '',
         ])
     lines.extend([
-        '### 3.1 EDA Flow, PDK Plumbing & Testbench Protection Proof（着工前実機確認）',
+        '### 5.1 EDA Flow, PDK Plumbing & Testbench Protection Proof（着工前実機確認）',
         '| Readiness Verification Item | Status | 実機確認結果 |',
         '|---|---|---|',
     ])
@@ -630,7 +688,7 @@ def hg1_pdr_review_md(
     if ssot.get('meso_slack_plan'):
         lines.extend([
             '',
-            '### 3.2 Pre-Authorized Block Budget Rebalance Pairs（総枠死守のブロック間余剰融通ペア）',
+            '### 5.2 Pre-Authorized Block Budget Rebalance Pairs（総枠死守のブロック間余剰融通ペア）',
             '| Pair | Rebalanceable Axes | 事前許可する理由（総上限・予備枠は不変） |',
             '|---|---|---|',
         ])
@@ -643,10 +701,15 @@ def hg1_pdr_review_md(
         '',
         '---',
         '',
-        '## 4. Boundaries, Budget Brakes & Independent Commentary（境界前提・予算ブレーキ・独立所見）',
+        '### 境界前提と資源管理',
         '',
-        '### 4.1 Accepted Modeling Boundaries & Exclusions（着工時に明示受容する前提・対象外条件）',
+        '### Accepted Modeling Boundaries & Exclusions（着工時に明示受容する前提・対象外条件）',
     ])
+    if ssot.get('owner_exclusions'):
+        lines.extend(['', '#### 面接で持ち主が確定した対象外事項', '', '| ID | 対象 | 確定事項 |', '|---|---|---|'])
+        for row in ssot['owner_exclusions']:
+            lines.append('| ' + ' | '.join(_cell_safe(row[k]) for k in ('id', 'scope', 'summary')) + ' |')
+        lines.extend(['', '#### 計画担当が提示した前提（持ち主の確定事項と区別）', ''])
     if ssot['waivable_risks']:
         lines.extend([
             '| ID | Scope | 前提・検証対象外条件の内容 | 影響・扱い | Design Authority 確認 |',
@@ -660,12 +723,12 @@ def hg1_pdr_review_md(
     elif ssot.get('owner_assumptions'):
         lines.extend(['持ち主の判断が必要な前提は、冒頭の全巡一覧に記載しています。', ''])
     else:
-        lines.extend(['* 🟢 特段の検証除外前提はありません（全仕様項目を凍結テストベンチで評価）。', ''])
+        lines.extend(['追加の受容前提は記録されていません。', ''])
 
     prov_rows = list(ssot.get('decision_provenance') or [])
     if prov_rows:
         lines.extend([
-            '### 4.1.1 Specification Decision Provenance（人間決定 vs AI 推奨・おまかせ）',
+            '### Specification Decision Provenance（人間決定 vs AI 推奨・おまかせ）',
             '| ID | Dimension | 決定主体 | 決定内容 |',
             '|---|---|---|---|',
         ])
@@ -682,8 +745,8 @@ def hg1_pdr_review_md(
         lines.append('')
 
     lines.extend([
-        '### 4.2 Exploration Resource Cap & Automatic Stop / Escalation Rules（リソース上限と自動停止ブレーキ）',
-        f'* **総探索リソース上限**: 計算資源 **`{bud["remaining_cpu_h"]:.1f} CPU-h`**{tok_seg} ／ `{_budget_units(bud["hard_cap_usd_cents"])}`（うち `{bud["reserve_pct"]}%` は診断・仕様見直し予備枠・PRISM による実通貨課金なし）',
+        '### 探索に使える予算と停止条件',
+        f'* **総探索リソース上限**: 計算資源 **`{bud["remaining_cpu_h"]:.1f} CPU-h`**{tok_seg} ／ `{_budget_units(bud["hard_cap_usd_cents"])}`（うち `{bud["reserve_pct"]}%` は診断・仕様見直し予備枠・プロバイダの実課金額は別途確認）',
         '* **自動停止と運用上の目安**',
         f'  1. 探索は **`{bud["warn_pct"]}%`** 到達で警告、**`{bud["stop_pct"]}%`** 超過で停止。試行回数は絶対上限。Pre-HG1 CPU は到達で停止。',
         f'  2. 同一ブロックの失敗パターン反復などを **`{bud["stagnation_limit"]} 回`** で停止',
@@ -692,8 +755,9 @@ def hg1_pdr_review_md(
         '',
     ])
 
+    lines.extend(['', '## 6. Independent Review（独立監査と未確定事項）', '', *ssot.get('review_rows', [])])
     if ssot['advisories']:
-        lines.append('### 4.3 Peer Review Advisory Notes（探索フェーズへの参考留意事項）')
+        lines.append('### 着工後の注意点')
         for adv in ssot['advisories']:
             lines.append(f'* **`{adv["id"]}`**: {adv["summary"]}')
         lines.append('')
@@ -701,9 +765,9 @@ def hg1_pdr_review_md(
     ai_comm = ssot.get('ai_commentary') or {}
     ai_tag = 'COLLAPSED' if ai_comm.get('collapse_by_default', True) else 'OPEN'
     lines.extend([
-        '### 4.4 AI Design Rationale & Cross-Vendor Peer Review Commentary（`origin: ai_unverified` — 物理根拠の確認後に参照）',
+        '### 設計担当と監査担当の補足',
         f'<!-- AI_COMMENTARY_START:{ai_tag} -->',
-        '> ⚠️ **Cognitive Independence Guard (`origin: ai_unverified`)**: AI の設計説明・監査コメントは機械的証拠ではありません。上のブロック図・バジェット余白・採点ロック表からご自身の判断を形成した後に参照してください。',
+        '> 以下はAIの所見です。判断の根拠は、仕様表や検査記録で確認してください。',
         '',
     ])
     for item in ai_comm.get('items') or []:
@@ -714,14 +778,14 @@ def hg1_pdr_review_md(
         '',
         '---',
         '',
-        '## 5. Exploration Authorization Decision（着工・仕様凍結決裁）',
+        '## 7. Human Decision（着工裁定）',
         '',
         '| 選択肢 | 決裁内容 | 許可する最大リソース | 実行可否・ステータス |',
         '|---|---|---|---|',
     ])
     if ssot['freeze_allowed']:
         lines.append(
-            f'| **A. Approve Spec Freeze & Launch** | 本仕様・検証計画・リソース枠を暗号凍結し、AI 自律設計を開始 | 最大 `{bud["remaining_cpu_h"]:.1f} CPU-h`{tok_seg}（{_budget_units(bud["hard_cap_usd_cents"])}） | 🟢 **選択可能（推奨）** |'
+            f'| **A. Approve Spec Freeze & Launch** | 仕様・検証計画・予算を固定し、許可された範囲で設計を開始 | 最大 `{bud["remaining_cpu_h"]:.1f} CPU-h`{tok_seg}（{_budget_units(bud["hard_cap_usd_cents"])}） | 🟢 **選択可能・人間の判断待ち** |'
         )
     else:
         lines.append(
@@ -730,7 +794,7 @@ def hg1_pdr_review_md(
     rej_act = ssot['allowed_actions']['REJECT_TO_RALPLAN']
     reop_act = ssot['allowed_actions']['REOPEN_INTERVIEW']
     lines.extend([
-        f'| **B. Reject — Revise Plan & Verification** | ブロック分割・テストベンチ抜け穴ロック・バジェット配分を修正して再審査 | 消費なし（着工保留） | {"🟢 **推奨**" if rej_act.get("recommended") else "選択可能"} |',
+        f'| **B. Reject — Revise Plan & Verification** | 設計の分担、検証方法、予算配分を見直して再審査 | 消費なし（着工保留） | {"🟢 **推奨**" if rej_act.get("recommended") else "選択可能"} |',
         f'| **C. Reopen — Renegotiate Target Spec** | 要求仕様（面積枠・電力枠・Hard Spec）のトレードオフを再設定 | 消費なし（着工保留） | {"🟢 **推奨**" if reop_act.get("recommended") else "選択可能"} |',
         '| **D. Abort Project** | プロジェクトを中止する | 消費なし | 選択可能 |',
         '',
@@ -746,7 +810,7 @@ def hg1_pdr_review_md(
         '',
         '> **Review Comments / Action Items**: （差し戻し・仕様再設定時のみ記入）',
         '',
-        '*Design Authority Sign-off (Name / YubiKey / Date)*: `____________________`',
+        '正式な決定は外部承認手順で行います。受容対象と署名ダイジェストは末尾の付録を確認してください。',
         '',
     ])
     return '\n'.join(lines)

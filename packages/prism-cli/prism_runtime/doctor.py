@@ -1,4 +1,5 @@
 """Offline diagnostics. Never import chip code or send a prompt to a model."""
+from .i18n import language, tr
 from importlib import metadata
 import json
 import os
@@ -333,6 +334,15 @@ _EXTENSION_FAILURE = 'check extension pin and offline npm cache'
 _PIN_DETAILS = {reason: f'{hint} ({reason})' for reason, hint in _PIN_REASONS.items()}
 
 
+_PIN_HINTS = {'unexpected engine origin': 'doctor.engine_origin_does_not_match_the', 'separate PRISM checkout and installation required': 'doctor.keep_the_engine_checkout_and_installation', 'invalid engine checkout or commit': 'doctor.check_the_engine_root_and_commit', 'invalid Git commit SHA: expected 40 lowercase hex digits, non-null': 'doctor.use_the_published_engine_sha', 'Git snapshot check failed: cat-file (exit 128)': 'doctor.check_that_the_pinned_commit_is', 'Git snapshot check failed: config (exit 1)': 'doctor.check_the_engine_origin_setting', 'installed file differs from pin': 'doctor.reinstall_the_cli_from_the_pinned', 'installed file set differs from pin': 'doctor.installed_files_differ_from_the_pin', 'modified package or dependency declaration': 'doctor.verify_package_and_dependency_declarations', 'missing pinned package': 'doctor.check_the_pinned_distribution', 'unexpected package link': 'doctor.check_links_in_the_installed_package', 'unsupported engine source entry': 'doctor.check_the_engine_file_layout', 'installed versions differ from pin': 'doctor.match_cli_and_pyyaml_versions_to', 'invalid uv.lock': 'doctor.check_the_pinned_dependency_file'}
+
+def display_diagnostic(detail):
+    if language() == 'en':
+        for code, known in _PIN_DETAILS.items():
+            if detail == known:
+                return tr(_PIN_HINTS[code]) + ' (' + code + ')'
+    return detail
+
 def _launch_failure(report):
     failed = {c['name']: c['detail'] for c in report['checks'] if c['status'] == 'FAIL'}
     deferred: set[str] = set()
@@ -348,24 +358,24 @@ def _launch_failure(report):
         deferred.add('models')
         if failed.get('workflow_host') != _EXTENSION_FAILURE:
             deferred.add('workflow_host')
-    lines = ['PRISMの起動を中止しました。', '原因']
+    lines = [tr('doctor.prism_launch_stopped'), tr('doctor.cause')]
     for name, detail in failed.items():
         if name in deferred:
             continue
         if name in ('engine', 'dependencies') and detail in _PIN_DETAILS.values():
-            lines.append(f'  {name} — {detail}')
+            lines.append(f'  {name} — {display_diagnostic(detail)}')
         elif name == 'workflow_host' and detail == _EXTENSION_FAILURE:
-            lines.append('  workflow_host — 拡張の固定版とオフラインnpmキャッシュを確認してください。')
+            lines.append(tr('doctor.workflow_host_check_the_extension_pin'))
         elif name == 'engine':
-            lines.append('  engine — Engineの取得元・権限・指定SHAを確認してください。')
+            lines.append(tr('doctor.engine_check_the_origin_permissions_and'))
         elif name == 'dependencies':
-            lines.append('  dependencies — CLIとPyYAMLのインストール状態を確認してください。')
+            lines.append(tr('doctor.dependencies_check_the_cli_and_pyyaml'))
         else:
             lines.append('  ' + name)
     effects = [name for name in failed if name in deferred]
     if effects:
-        lines.append('確認できなかった項目　' + ', '.join(effects))
-    lines.append('次の操作　prism doctor --strict で再確認してください。')
+        lines.append(tr('doctor.could_not_check') + ', '.join(effects))
+    lines.append(tr('doctor.next_step_rerun_prism_doctor_strict'))
     return '\n'.join(lines)
 
 
@@ -385,7 +395,8 @@ def launch(root, engine, engine_sha, ci_sha, args, *, mode):
         if executable.is_relative_to(root.resolve()) or not os.access(executable, os.X_OK):
             raise ValueError('launch requires an installed external prism executable')
         env = dict(os.environ, PRISM_CLI=str(executable), PRISM_ENGINE_SHA=engine_sha, PRISM_CI_SHA=ci_sha,
-                   PRISM_ENGINE_ROOT=str(engine.resolve()), PRISM_MODE=mode)
+                   PRISM_ENGINE_ROOT=str(engine.resolve()), PRISM_MODE=mode,
+                   PRISM_DISPLAY_LANG=language())
         # Only the pinned, offline-tested extension may launch a Worker. Do not give
         # the probe model credentials or inherit project-specific Node options.
         preflight = subprocess.run(['/usr/bin/node', str(paths[-1]/'worker-check.mjs')], cwd='/',

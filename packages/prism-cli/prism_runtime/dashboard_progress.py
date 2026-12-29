@@ -154,9 +154,16 @@ def _signing(raw):
     if not isinstance(raw, dict):
         return None
     sign: dict[str, object] = {}
-    for key in ('gate', 'mode', 'repo', 'subject_sha256', 'approve_cmd', 'reject_cmd', 'note',
+    for key in ('gate', 'mode', 'repo', 'subject_sha256', 'note',
                 'owner_status', 'owner_fingerprint'):
         _copy_text(sign, raw, key, 400)
+    for key in ('approve_cmd', 'reject_cmd'):
+        cmd = raw.get(key)
+        if isinstance(cmd, str) and cmd:
+            if len(cmd) <= 16384 and not any(ord(c) < 32 for c in cmd) and not raw.get('truncated') and not raw.get('incomplete'):
+                sign[key] = cmd
+            else:
+                sign['incomplete'] = True
     if type(raw.get('repo_id')) is int and raw['repo_id'] > 0:
         sign['repo_id'] = raw['repo_id']
     return sign or None
@@ -233,6 +240,13 @@ def _trajectory(raw):
     return traj or None
 
 
+def _margin_value(value):
+    # Standalone progress files must keep decimals as strings for the canonical reader.
+    if type(value) is str and len(value) <= 256:
+        return float_num(float(value))
+    return float_num(value)
+
+
 def _spec_margins(raw):
     if not isinstance(raw, list):
         return None
@@ -244,8 +258,8 @@ def _spec_margins(raw):
         margin: dict[str, object] = {
             'name': m['name'][:60],
             'unit': _text(m, 'unit', 20),
-            'measured': float_num(m['measured']),
-            'limit': float_num(m['limit']),
+            'measured': _margin_value(m['measured']),
+            'limit': _margin_value(m['limit']),
             'direction': direction,
             'corner': _text(m, 'corner', 32),
             'status': _text(m, 'status', 16, 'PASS'),
@@ -323,7 +337,7 @@ def _evidence_summary(raw):
         'claims_verified': number(raw.get('claims_verified', 0)),
         'claims_total': number(raw.get('claims_total', 0)),
         'unverified_assumptions': number(raw.get('unverified_assumptions', 0)),
-        'dut_equivalence_ok': raw.get('dut_equivalence_ok') is not False,
+        'dut_equivalence_ok': raw.get('dut_equivalence_ok') if type(raw.get('dut_equivalence_ok')) is bool else None,
         'hard_blockers': number(raw.get('hard_blockers', 0)),
         'pending_checks': number(raw.get('pending_checks', 0)),
         'near_cliffs': cliffs,
@@ -603,6 +617,12 @@ def _apply(view, report, sections):
 
 def add_progress_sections(view, report, work_nodes):
     """Copy every valid optional section into the view. A reported trajectory wins over the frontier trace."""
+    from .dashboard_documents import project_index
+    if type(report.get('epoch')) is int:
+        view['epoch'] = report['epoch']
+    index = project_index(report)
+    if index:
+        view['dossier_index'] = index
     _apply(view, report, _ACTIVITY_SECTIONS)
     trace, trajectory = project_frontier_trace(report.get('frontier_trace'), work_nodes)
     if trace:

@@ -332,7 +332,8 @@ test('BLE-sized evidence retains controls and distinguishes measured and declare
   assert.deepEqual(data.kickoff_comparison.upstream[0].declared_dependencies, ['W_b']);
   assert.deepEqual(data.checks.atomic_gates.W_a.required_checks, ['DRC', 'PEX']);
   assert.equal(data.condition_diff.relaxation_count, 86);
-  assert.equal(data.condition_diff.examples.length, 8);
+  assert.equal(data.condition_diff.changes.length, 86);
+  assert.equal(data.condition_diff.omitted_relaxations, 0);
 });
 
 /** Forget the owner baseline between two runs of one test. */
@@ -1297,4 +1298,36 @@ test('Critic reference material keeps the exact cited context without duplicatin
   const ballot = { p0_loopholes: [{ evidence_ref: '/kickoff_comparison/upstream/0; measured.negative_coverage[0]' }] };
   assert.deepEqual(citedMaterial(data, ballot), { kickoff_comparison: data.kickoff_comparison,
     measured: { negative_coverage: data.measured.negative_coverage } });
+});
+
+test('review input preserves every change and distinguishes authority, facts and exploration', async () => {
+  const { conditionSummary, reviewContext, citationGuide } = await import('../functions/preHg1Review.ts');
+  const changes = Array.from({ length: 42 }, (_, n) => ({ id: 'change-' + n, file: n < 13 ? 'governance/plan.json' : 'verify/run.py',
+    target: 'test' + n, kind: n < 13 ? 'budget_cap_increased' : 'verify_string_unverified_change',
+    before: '15', after: n < 13 ? '34' : 'secret-code', detail: n < 13 ? 'increase' : 'old -> secret-code' }));
+  const diff = { base_revision: 'a', head_revision: 'b', relaxation_count: 42, relaxations: changes };
+  const opts = { approvedRelaxations: changes };
+  const base = conditionSummary(diff, opts);
+  assert.equal(base.changes.length,42);
+  assert.equal(base.changes[0].before,'15');
+  assert.equal(base.changes.at(-1).after_sha256.length,64);
+  assert.equal(base.permission_matches.exact,42);
+  assert.equal(conditionSummary(diff,{approvedRelaxations:[{...changes[0],after:'35'}]}).permission_matches.unmatched,42);
+  const run = { baselineSummaries:[base], lastConditionDiff:diff, opts, compiledGraph:{}, evidence:{},
+    interview:{}, chipContext:{intent:{exclusions:['PoE','EEE']}, governance:{'governance/plan.json':{regret_policy:{max_defect_risk_ppm:5000}}}} };
+  for(const role of ['planner','challenger','critic','oracle']) {
+    const input = reviewContext(run,role);
+    assert.equal(input.condition_diff.same_as,'/owner_baselines/0');
+    assert.deepEqual(input.owner_baselines[0].changes.map(x=>x.id),changes.map(x=>x.id));
+    assert.doesNotMatch(JSON.stringify(input),/secret-code/);
+    assert.match(input.decision_context.meaning,/not an MC acceptance limit/);
+    if (role!=='oracle') assert.match(JSON.stringify(input),/PoE.*EEE/);
+  }
+  const large=conditionSummary({relaxations:Array(1000).fill(changes[0])});
+  assert.ok(large.omitted_relaxations>0 && large.omitted_targets.length>0);
+  assert.equal(large.omitted_targets.length+large.unidentified_omissions+large.changes.length,1000);
+  const guide=citationGuide({owner_baselines:[base],constraints:{'governance/contract.json':{},'untrusted-key':{}},measured:{negative_coverage:[]}});
+  assert.match(guide,/\/owner_baselines\/0/);
+  assert.match(guide,/governance~1contract.json/);
+  assert.doesNotMatch(guide,/untrusted-key/);
 });

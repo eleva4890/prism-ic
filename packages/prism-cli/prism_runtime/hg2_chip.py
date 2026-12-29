@@ -97,6 +97,7 @@ def verify_archived_artifacts(
     if expected_plan_sha256 and manifest['plan_sha256'] != expected_plan_sha256:
         raise ValueError('artifact_manifest plan_sha256 mismatch')
 
+    review_documents = {}
     verified_count = 0
     verified_shas: set[str] = set()
     verified_by_node: dict[str, dict[str, str]] = {}
@@ -121,6 +122,18 @@ def verify_archived_artifacts(
                     f'archived artifact tampered on disk: {relpath} '
                     f'(expected {expected_sha[:12]}, got {actual_sha[:12]})'
                 )
+            # Parse the bytes we re-hashed, never reopen a path from the review.
+            if rel == 'prism_review.json' and expected_node_artifacts:
+                reported = expected_node_artifacts.get(nid, {})
+                if actual_sha in (reported.get('prism_review'), reported.get(rel)):
+                    try:
+                        doc = parse_json(raw)
+                    except (ValueError, UnicodeError):
+                        doc = None
+                    if (isinstance(doc, dict) and doc.get('schema') == 'prism.review-measurements/v1'
+                            and doc.get('node') == nid and doc.get('candidate_commit') == expected_candidate_commit
+                            and doc.get('frozen_commit') == expected_frozen_commit):
+                        review_documents[nid] = doc
             verified_count += 1
             verified_shas.add(actual_sha)
             node_map[rel] = actual_sha
@@ -153,6 +166,7 @@ def verify_archived_artifacts(
         'manifest': manifest,
         'manifest_sha256': actual_manifest_sha,
         'verified_files': verified_count,
+        'review_documents': review_documents,
     }
 
 
@@ -327,6 +341,7 @@ def build_layer0_from_dag(
         candidate_id=eff_cand_id,
         official_ci_run_id=eff_run_id,
         artifact_manifest=art_manifest,
+        review_documents=art_info['review_documents'] if art_manifest is not None else None,
         artifact_manifest_sha256=art_manifest_sha or (str(dag_art_manifest_sha) if dag_art_manifest_sha else None),
         archive_verification_error=archive_err,
         contract=contract,
@@ -421,7 +436,7 @@ def _assert_fresh_layer0_matches(
         raise ValueError('diagnostic Layer-0 built with --allow-reused-receipts cannot enter official HG2 decision')
     for key in (
         'project', 'parent_hg1', 'candidate_id', 'worktree_ref', 'official_ci_run_id',
-        'fallback_archive_refs', 'visuals',
+        'fallback_archive_refs', 'visuals', 'review_evidence',
         'all_can_tapeout', 'hg1_freeze_intact', 'nodes', 'hard_blockers',
         'stage_waiver_ids', 'oracle_amendments',
     ):

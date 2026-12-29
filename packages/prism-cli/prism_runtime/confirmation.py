@@ -216,6 +216,9 @@ def _v1_subject(
             f'blockers={len(gate["hard_blockers"])}, pending={len(gate["pending_checks"])})'
         )
 
+    from prism_core.review_plots import verify_freeze
+    if isinstance(hg1_manifest, dict):
+        verify_freeze(raw_plan, hg1_manifest)
     expected_review = manifest_review(gate)
     ralplan_sha = digest(ralplan)
     if (not isinstance(hg1_manifest, dict)

@@ -10,7 +10,7 @@ import { type StepOutcome, loadRepairSchema, recheckBeforeConsensus, runRepairSt
 import { PLANNER_SECTIONS, buildSectionSchema, mergePartialBlueprint } from './preHg1Resume.ts';
 import type { Fields, PreHg1Run, WorkflowResult } from './prismPreHg1.ts';
 import { DecisionChanged, modelInterruption, runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
-import { TotalTimeExceeded, ensureTime, remainingTime, bindingGuidance, citedMaterial, reviewContext, recordReview, priorReview, openP0Ids, oracleAuditKey } from './preHg1Review.ts';
+import { TotalTimeExceeded, ensureTime, remainingTime, bindingGuidance, citationGuide, citedMaterial, reviewContext, recordReview, priorReview, openP0Ids, oracleAuditKey } from './preHg1Review.ts';
 
 type RoleId = 'planner' | 'challenger' | 'critic';
 
@@ -110,6 +110,7 @@ async function runPlanner(run: PreHg1Run, round: Round): Promise<{ blueprint: Fi
       'Produce a canonical PRISM planner_blueprint JSON grounded in the provided intent, governance files, ' +
       'compiled_graph, and deterministic feasibility/walking-skeleton evidence. Every pre_mortem mitigation_ref ' +
       'must target an existing check/corner/plot_plan/dut_equivalence/write_scope_lock. ' +
+      'Use the ADR to explain trade-offs, alternative rejection and remaining risks to the owner. Map proposed figures to frozen checks. State what evidence would change the choice and the next experiment. ' +
       'Address prior objections with concrete changes or counter-evidence. Never weaken the requirements.',
     data: {
       stage: 'pre_hg1_plan',
@@ -323,12 +324,13 @@ async function runCritic(
     timeoutMs: remainingTime(run),
     wrapUpMs: run.stepWrapUpMs,
     task:
+      'Distinguish planned coverage from completed measurements. State the impact and resolution of any material objection. Identify shared evidence and untested conditions. ' +
       'Independently audit the blueprint against current measurements and challenger claims. Empty findings are valid. ' +
       bindingGuidance +
       'Aim for 600 characters in rationale and 480 per P0 summary. Preserve the evidence within the schema limits. ' +
       'Every P0 needs a stable ID, scope and checkable evidence in summary. Explain promotions and new P0s by changes or prior oversight. ' +
       (openP0Ids(run).length ? 'Answer each open_p0_id once in prior_issue_reviews. Resolve only with a current evidence_ref, otherwise use unresolved or needs_human and REJECT. ' : '') +
-      'Give evidence_ref for new findings where possible. Use /measured/negative_coverage/0/failed or oracle_audit_review.findings[ORC-02]. Separate paths with semicolons. ' +
+      citationGuide(data) +
       '(measured.walking_skeleton_evidence, feasibility, blueprint, oracle_audit_review correspond to walking_skeleton_evidence, feasibility_evidence, planner_blueprint, oracle_audit_review). ' +
       'HG1 is kickoff authorization (4 questions: unambiguous spec, oracle discriminates good/bad, realistic budget, bounded loss). ' +
       'APPROVE recommends kickoff with no serious objection. REJECT recommends against kickoff on supported substantial grounds. ' +
@@ -694,4 +696,4 @@ export async function runOracleAudit(
   return reply.payload;
 }
 
-const ownerGuidance = 'Both assumption flags false requests owner judgment at HG1. Never infer human acceptance or flip flags on that basis. ';
+const ownerGuidance = 'Use recorded human decisions and exclusions as settled scope. Do not reopen exclusions as pending assumptions. Preserve applicable safety obligations. Both assumption flags false requests owner judgment at HG1. Never infer human acceptance or flip flags on that basis. ';

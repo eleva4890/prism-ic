@@ -107,6 +107,8 @@ def _validate_compute_and_abort(plan):
 def validate_plan(plan, nodes, budget=None, *, epoch=1):
     """Verify DevelopmentPlan matches the compiled DAG, write_scope, budget axes, and compute/abort policy."""
     allowed_top = {'schema', 'epoch', 'dag', 'atomic_gates', 'subagent_tasks', 'compute_budget', 'abort_policy'}
+    if isinstance(plan, dict) and 'signoff_plot_plan' in plan:
+        allowed_top.add('signoff_plot_plan')
     if isinstance(plan, dict) and 'regret_policy' in plan:
         allowed_top.add('regret_policy')
         normalize_regret_policy(plan['regret_policy'])
@@ -310,4 +312,6 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
             if ig['node'] not in integrations:
                 raise ValueError(f'integration_gate.node {ig["node"]!r} not in DAG integration_nodes')
 
+    from .review_plots import plot_fields
+    plot_fields(plan)
     return digest(plan)

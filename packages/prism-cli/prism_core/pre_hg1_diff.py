@@ -705,6 +705,17 @@ def compute_pre_hg1_condition_diff(
             bkt = relaxations if _is_sensitive_plan_relaxation(prefix, old_obj, new_obj) else needs_review
             _add(bkt, 'governance/plan.json', 'plan_field_changed', prefix, str(old_obj), str(new_obj), f'plan.json field {prefix} changed ({old_obj!r} -> {new_obj!r})')
 
+        def required_plots(doc):
+            raw = doc.get('signoff_plot_plan')
+            entries = raw.get('plots') if isinstance(raw, dict) else None
+            return {x['id']: x for x in entries if isinstance(x, dict) and isinstance(x.get('id'), str) and x.get('required') is True} if isinstance(entries, list) else {}
+        from .canonical import digest as plot_digest
+        new_plots = required_plots(p_head)
+        for pid, orig in required_plots(p_base).items():
+            now = new_plots.get(pid)
+            if plot_digest(orig) != plot_digest(now):
+                _add(relaxations, 'governance/plan.json', 'required_plot_changed', 'signoff_plot_plan.' + pid,
+                     plot_digest(orig), plot_digest(now) if now else '<removed>', 'Required signoff plot changed or removed')
         for top_key in sorted((set(p_base) | set(p_head)) - {'atomic_gates', 'compute_budget'}):
             if p_base.get(top_key) != p_head.get(top_key):
                 if top_key in p_base and top_key not in p_head:

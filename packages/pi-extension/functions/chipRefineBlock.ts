@@ -453,7 +453,7 @@ async function proposePatch(search: ChipSearch, attempt: number, latest: Data, o
     maxRepairs: 2,
     task:
       `Refine Work block "${node}" strictly inside its HG1-frozen write_scope to resolve all failing Atomic Gate checks ` +
-      `and stay within budget allocations. Return ONLY a canonical work_design_patch JSON object with work="${node}" and ` +
+      `and stay within budget allocations. Explain the delta and remaining constraints in rationale. Include failed attempts and regressions where relevant. Return ONLY a canonical work_design_patch JSON object with work="${node}" and ` +
       `complete file contents for each modified path in write_scope. Never modify governance/ or verify/, never repeat a prior failed attempt.`,
     data: {
       '00_required_checks': work.gateSpec.required_checks ?? [], work: node, attempt, max_attempts: work.maxAttempts,

@@ -99,12 +99,12 @@ def _hg1_decision(
         headline_reason = ' / '.join(reasons_hg1) or '着工前プリチェックまたは独立監査未通過'
     elif waivable_risks or meta.get('review', {}).get('owner_assumptions'):
         overall_status = 'READY_WITH_ASSUMPTIONS'
-        headline_reason = f'全物理成立性・EDA貫通・テスト保護ロック確認済 ／ 明示受容する境界前提 {len(waivable_risks)} 件'
+        headline_reason = f'着工前の必須検査を通過（実DUTの性能は対象外） ／ 明示受容する境界前提 {len(waivable_risks)} 件'
         if owners := meta.get('review', {}).get('owner_assumptions'):
             headline_reason += f' ／ 持ち主の判断が必要な前提 {len(owners)} 件'
     else:
         overall_status = 'READY_TO_FREEZE'
-        headline_reason = '物理成立性・EDA貫通・テスト保護ロック確認、独立監査実施済み（人間の着工審査へ）'
+        headline_reason = '着工前の必須検査を通過。人間の着工審査へ'
 
     infeasible_flag = bool(meta.get('infeasible', False))
     return {
@@ -115,7 +115,7 @@ def _hg1_decision(
         'allowed_actions': {
             'APPROVE_SPEC_FREEZE': {
                 'available': freeze_allowed,
-                'recommended': freeze_allowed,
+                'recommended': False,
                 'label': 'Approve Spec Freeze & Launch Exploration',
                 'reason': '仕様・検証計画・予算枠を凍結し自律設計を開始' if freeze_allowed else f'不可（{headline_reason}）',
             },
@@ -155,7 +155,11 @@ def _signoff_decision(
         overall_status = 'TAPEOUT_BLOCKED'
         reasons = []
         if hard_blockers:
-            reasons.append(f'Hard Blocker {len(hard_blockers)} 件')
+            reviewer = sum(r.get('node_id') == 'RSK:l1:p0' for r in hard_blockers)
+            if len(hard_blockers) > reviewer:
+                reasons.append(f'Hard Blocker {len(hard_blockers) - reviewer} 件')
+            if reviewer:
+                reasons.append('Reviewer の重大異議あり（機械違反と別に裁定）')
         if pending_checks:
             reasons.append(f'未完了必須検証（Pending Check）{len(pending_checks)} 件')
         headline_reason = ' / '.join(reasons) or 'Layer-0 または Layer-1 ゲート未通過'

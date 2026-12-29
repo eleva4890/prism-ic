@@ -20,8 +20,8 @@ from tests.test_pre_hg1 import _build_ralplan_from_evidence, _init_chip_repo, _s
 
 PACKAGE = Path(__file__).parents[1]
 GRAPH_SHA256 = 'f973c54573098d2ced3b36fe8e24dfe31d0366470e951f75993a0de3c8f3a5a9'
-VIEW_SHA256 = {'hg2_trr': '4fc4ed0834e6c0824cbfc6803d902ba3e6cee2b10567f3caaf1402ccd47aba48', 'work_gate': '7d07c38cab44dd7dfad365981d0fca8645ae6c0e5e27b062ff36f7a2bfcc08eb', 'hg1_pdr': 'f0d186581b488efeb28e29597af9e87d9f5e51804831d4c2ea469012add04d5d'}
-DASHBOARD_SHA256 = 'be0e04d513d7d7a1d7c6fa8fec3807643c21c3242f646f144b72550a52af7b87'
+VIEW_SHA256 = {'hg2_trr': 'f1bbdd77792bbab238f5ecd6245ed936a63ca2b0a1b492b8fd657763ca457fcd', 'work_gate': '939b4808261261a49989816a238f27c09c8394a65bbc9ecb1f7d0e3ee6525c34', 'hg1_pdr': 'f0d186581b488efeb28e29597af9e87d9f5e51804831d4c2ea469012add04d5d'}
+DASHBOARD_SHA256 = '77b0b433f85b2385b033b9b216048ab3a9ca84755d62f75ec582c1d7b4e31ece'
 
 
 def _signoff_inputs() -> dict:
@@ -153,6 +153,8 @@ class EvidenceGraphSplitTests(unittest.TestCase):
             with self.subTest(query=query):
                 view = evidence_graph.project_view(graph, query)
                 self.assertEqual(view['graph_sha256'], digest(graph))
+                if query in ('hg2_trr', 'work_gate'):
+                    self.assertIn('Hard Blocker 6 件 / Reviewer', view['headline_reason'])
                 self.assertEqual(_ordered_sha256(view), expected)
                 self.assertFalse(view['tapeout_allowed'] or view['freeze_allowed'])
 
@@ -202,6 +204,7 @@ class DashboardSplitTests(unittest.TestCase):
 
     def test_full_progress_projection_keeps_its_frozen_bytes(self):
         view = dashboard_view.project('chip', _progress_report())
+        self.assertIsNone(view['evidence_summary']['dut_equivalence_ok'])
         self.assertEqual(_ordered_sha256(view), DASHBOARD_SHA256)
         self.assertEqual(view['states'], {'hg1': 'frozen', 'freeze': 'frozen', 'work': '1 / 2 Valid'})
         sections = [key for key, _ in (*dashboard_progress._ACTIVITY_SECTIONS, *dashboard_progress._REVIEW_SECTIONS)]

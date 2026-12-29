@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from prism_core.canonical import canonical
+from ..i18n import LANGUAGES, display_language
 from ..scaffold import MODELS, initialize, sync
 
 
@@ -80,8 +81,9 @@ def _setup(args: Any) -> int:
     if args.json:
         print(canonical(report).decode('utf-8'))
     elif args.command == 'doctor':
+        from ..doctor import display_diagnostic
         for item in report['checks']:
-            print(f'{item["status"]:5} {item["name"]}: {item["detail"]}')
+            print(f'{item["status"]:5} {item["name"]}: {display_diagnostic(item["detail"])}')
     elif args.command == 'init':
         print(f'{args.mode.upper()}: {report["files"]} files initialized; no commits or approvals. Run prism doctor --strict.')
     else:
@@ -90,6 +92,18 @@ def _setup(args: Any) -> int:
             for path in report[key]:
                 print(f'{key}: {path}')
     return 0 if report.get('ok', True) else 1
+
+
+def output_language(args):
+    # Keep the scope local even when the CLI is called in-process.
+    return display_language(getattr(args, 'lang', 'ja'))
+
+
+def register_language(parsers: dict[str, argparse.ArgumentParser]) -> None:
+    for name in ('interview', 'interview-check', 'hg1-dossier', 'hg2-dossier', 'ralplan-evidence',
+                 'ralplan-check', 'doctor', 'launch', 'dashboard'):
+        parsers[name].add_argument('--lang', choices=LANGUAGES, default='ja',
+                                   help='language of human-readable output (default: ja); does not translate records')
 
 
 def register(parsers: dict[str, argparse.ArgumentParser]) -> None:

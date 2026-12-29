@@ -191,60 +191,15 @@ def build_pre_hg1_blocked_reasons(
     return reasons
 
 
-def _auto_block_diagram_spec(
-    project: str,
-    process_pdk: str,
-    waves: list[list[str]],
-    integration_nodes: list[str],
-) -> dict[str, Any]:
-    """Synthesize a clean architectural boundary & domain block diagram when custom SVG is not provided."""
-    blocks: list[dict[str, Any]] = [
-        {'id': 'io_in', 'label': 'External Pins & Power', 'sub': process_pdk[:24], 'kind': 'power', 'x': 18, 'y': 42, 'w': 142, 'h': 58},
-    ]
-    wires: list[dict[str, Any]] = []
-    eff_waves = waves or [['W_core']]
-    prev_ids = ['io_in']
-    for w_idx, wave in enumerate(eff_waves):
-        bx = 198 + w_idx * 172
-        cur_ids: list[str] = []
-        for idx, wid in enumerate(wave):
-            by = 18 + idx * 66
-            low = wid.lower()
-            kind = 'digital' if ('dig' in low or 'rtl' in low or 'ctrl_d' in low) else ('power' if ('pwr' in low or 'pass' in low) else 'analog')
-            blocks.append({
-                'id': wid,
-                'label': wid,
-                'sub': f'Design Stage {w_idx + 1}',
-                'kind': kind,
-                'x': bx,
-                'y': by,
-                'w': 138,
-                'h': 50,
-            })
-            for pid in prev_ids:
-                wires.append({'from': pid, 'to': wid, 'style': 'power' if pid == 'io_in' else 'signal'})
-            cur_ids.append(wid)
-        prev_ids = cur_ids
-
-    integ_x = 198 + len(eff_waves) * 172
-    integ_lbl = integration_nodes[0] if integration_nodes else 'Top Signoff'
-    blocks.append({
-        'id': 'top_out',
-        'label': integ_lbl,
-        'sub': 'Full-Chip Post-PEX',
-        'kind': 'io',
-        'x': integ_x,
-        'y': 42,
-        'w': 144,
-        'h': 58,
-    })
-    for pid in prev_ids:
-        wires.append({'from': pid, 'to': 'top_out', 'style': 'feedback'})
-    return {
-        'title': f'{project} — システム構成・電源／ブロック境界図',
-        'blocks': blocks,
-        'wires': wires,
-    }
+def _coverage_diagram(coverage):
+    """Only render declared bindings, never derive signal connections from scheduling."""
+    from .i18n import tr
+    blocks = []
+    for n, (key, title) in enumerate([('hard_specs', tr('figure.hard')), ('target_specs', tr('figure.target'))]):
+        if key in coverage:
+            blocks.append({'id': key, 'x': 16 + 260 * n, 'y': 42, 'w': 244, 'h': 60, 'kind': 'io',
+                           'label': title, 'sub': f"{coverage.get('bound_' + key, '—')} / {coverage[key]} mapped"})
+    return render_schematic_svg({'title': tr('figure.mapping'), 'blocks': blocks, 'wires': []})
 
 
 def _build_kickoff_card(
@@ -345,12 +300,18 @@ def _review_summary(ssot, record, comparison):
     owners = ssot.get('owner_assumptions', [])
     review = manifest_review(ssot)
     states = Counter(row['state'] for row in items)
-    last = record['iterations'][-1]
+    last = record['iterations'][ssot['selected_iteration'] - 1]
     reason = record.get('interruption', {}).get('reason', '')
     ora = '実施済み' if 'oracle_audit_review' in last else ('欠落' if ssot['oracle_audit_requested'] else '未要求')
-    lines = ['# HG1 着工審査', '',
+    status = ssot['review_status']
+    audit = '実施済み' if status['independent'] == 'complete' else '未完了'
+    cov = ssot.get('spec_coverage') or {}
+    lines = ['**審査可能・人間の判断待ち**' if ssot['freeze_allowed'] else '**承認保留**', '',
+             f"- 審査対象　Epoch {ssot['epoch']} ・ {(ssot.get('commit_sha') or '未提示')[:12]}",
+             f"- 検証先の登録　必須 {cov.get('bound_hard_specs', '—')} / {cov.get('hard_specs', '—')}　目標 {cov.get('bound_target_specs', '—')} / {cov.get('target_specs', '—')}",
+             '- 実DUTの電気特性・規格適合はこの事前検査では未確認です。',
              '- 機械的必須条件　' + ('合格' if ssot['freeze_allowed'] else '保留'),
-             f'- 独立監査　実施済み　Oracle監査　{ora}',
+             f'- 独立監査　{audit}　Oracle監査　{ora}',
              f"- 採用計画　第{ssot['selected_iteration']}巡　再審議　{ssot['reconsideration']} {reason}",
              f"- 重大異議　{len(items)}件　解消 {states['resolved']}　未解決 {states['unresolved']}　"
              f"説明なしに消失 {states['disappeared']}　中断 {states['interrupted']}",
@@ -360,11 +321,41 @@ def _review_summary(ssot, record, comparison):
              '- 状態　' + ('人間の判断待ち' if ssot['freeze_allowed'] else '承認保留'),
              f"- HG2必須引継ぎ　{len(ssot['hg2_closure_items'])}件　検証先未確認・参考　{len(ssot['unconfirmed_items'])}件"]
     if owners:
-        lines.extend(['- 前提の受容は予算変更や必須検証の免除を含みません。',
-                      '- 異議・前提の一括裁定 SHA-256　' + review['review_acceptance_sha256']])
+        lines.append('- 前提を受け入れても、予算は増えず、必須検証も免除されません。')
     if not last['planner_blueprint']['pre_mortem']:
         lines.append('- Pre-Mortem リスク分析の提示なし')
-    lines.extend(_binding_summary(comparison))
+    from .hg1_review_sheet import _cell_safe as cell
+    ssot['decision_summary'] = [*lines, '']
+    detail = ['### 重大異議と回答', '']
+    outcomes = {'resolved': '解消済み', 'unresolved': '未解決', 'disappeared': '再掲なし・解消根拠なし',
+                'interrupted': '再審議中断', 'deferred': '延期', 'rebutted': '反証', 'revised': '修正',
+                'pending': '人間の判断待ち'}
+    for item in items:
+        reply = item.get('planner_response') or {}
+        if not isinstance(reply, dict):
+            reply = {'explanation': reply}
+        decision = reply.get('response', '未提出')
+        detail.extend([f"#### {cell(item['issue_id'])} ・ {cell(item['role'])} ・ 第{item['iteration']}巡 ・ {cell(outcomes.get(item['state'], item['state']))}",
+                       f"* **対象**　{cell(item.get('scope') or '記載なし')}",
+                       f"* **監査側の懸念**　{cell(item['summary'])}",
+                       f"* **根拠**　{cell(item.get('evidence_ref') or '記載なし')}（{LABELS[item.get('reference_status', 'unspecified')]}）",
+                       f"* **Architect の回答**　{cell(outcomes.get(decision, decision))}　{cell(reply.get('explanation', ''))}",
+                       f"* **再評価**　{cell(item.get('review_reason') or item.get('reason') or '理由の記載なし')}",
+                       f"* **解消に必要な確認**　{cell(item.get('required_bad_fixture') or '個別の解消条件は未提示')}", ''])
+    if not items:
+        detail.append('重大異議なし')
+    detail.extend(['', '### 持ち主が判断する前提', ''])
+    for item in owners:
+        detail.append(f"* **{cell(item['id'])}**　{cell(item['scope'])}　{cell(item['summary'])}（{cell(outcomes.get(item['selected_state'], item['selected_state']))}）")
+    if not owners:
+        detail.append('該当なし')
+    ssot['review_rows'] = [*detail, '']
+    lines = ['## Appendix. Evidence Manifest（一次証拠と再現資料）', '',
+             '正式な対象と検証器のハッシュは [HG1 manifest](./hg1_manifest.json) と [Evidence Graph](./evidence_graph.json) を参照。',
+             '署名前に同じ候補・凍結計画・測定記録で `prism ralplan-check` を実行し、受容対象を再照合してください。',
+             '受容対象の照合値　' + str(review.get('review_acceptance_sha256') or review['review_dissent_sha256']), '']
+    if comparison:
+        lines.extend(_binding_summary(comparison))
     displayed = []
     for item in items:
         status = item['reference_status'] if item['evidence_ref'] else 'unspecified'
@@ -374,13 +365,29 @@ def _review_summary(ssot, record, comparison):
                         ('全巡の重大異議と回答（参照先の確認は指摘の妥当性を保証しません）', displayed),
                         ('検証先未確認・中断巡の提案', ssot['unconfirmed_items']),
                         ('負例の失敗確認・未確認・記録不足（参考）', ssot['negative_coverage'])]:
-        lines.extend(['', '## ' + title, ''])
+        lines.extend(['', '### ' + title, ''])
         for row in rows:
             lines.extend('    ' + line for line in json.dumps(row, ensure_ascii=False, indent=2).split('\n'))
             lines.append('')
         if not rows:
             lines.append('該当記録なし')
+    lines.extend(['### 採用計画と全巡の監査記録', ''])
+    for it in record['iterations']:
+        for key in ('planner_blueprint', 'challenger_review', 'critic_review', 'oracle_audit_review', 'planner_responses'):
+            if key in it:
+                lines.extend([key, '', '    ' + json.dumps(it[key], ensure_ascii=False), ''])
     return '\n'.join(lines) + '\n\n'
+
+
+def assemble_hg1_review(ssot, record, comparison, card, visuals):
+    coverage = _coverage_diagram(ssot.get('spec_coverage') or {})
+    if coverage:
+        visuals['hg1_coverage.svg'] = coverage
+    ssot['visual_names'] = list(visuals)
+    appendix = _review_summary(ssot, record, comparison)
+    body = hg1_pdr_review_md(ssot, manifest_link='./hg1_manifest.json')
+    from .review_prose import review_with_appendix
+    return review_with_appendix(body + '\n\n' + card.replace('## [HG1]', '### [HG1]'), appendix)
 
 
 def compile_hg1_pdr_bundle(
@@ -400,6 +407,9 @@ def compile_hg1_pdr_bundle(
     skip_interview: bool = False,
     progress_out: Path | None = None,
     pre_hg1_budget_ledger: Path | None = None,
+    review_notes: Path | None = None,
+    previous_dossier: Path | None = None,
+    condition_diff: Path | None = None,
 ) -> dict[str, Any]:
     """Compile SSOT-verified HG1 PDR Manifest, Evidence Graph, Markdown, SVGs, and standalone HTML."""
     root_path = Path(root)
@@ -466,7 +476,11 @@ def compile_hg1_pdr_bundle(
         interview_skipped=bool(skip_interview),
     )
 
-    svg_map: dict[str, str] = dict(extra_visuals or {})
+    from .review_figures import safe_svg
+    svg_map: dict[str, str] = {}
+    for name in ('hg1_block_diagram.svg', 'hg1_power.svg', 'hg1_floorplan.svg'):
+        if svg := safe_svg((extra_visuals or {}).get(name)):
+            svg_map[name] = svg
     if 'hg1_budget_breakdown.svg' not in svg_map:
         bud_rows = [
             {
@@ -480,7 +494,7 @@ def compile_hg1_pdr_bundle(
         if bud_rows:
             svg_map['hg1_budget_breakdown.svg'] = render_budget_breakdown_svg(
                 bud_rows,
-                title='物理バジェット配分と予備余白（点線 80% 警戒ライン ／ 最低 15% 余白基準）',
+                title='面積・電流の配分見込み（判定基準は軸別表を参照）',
             )
     work_nodes = list(((plan or {}).get('dag') or {}).get('work_nodes') or [])
     integ_nodes = list(((plan or {}).get('dag') or {}).get('integration_nodes') or [])
@@ -491,20 +505,13 @@ def compile_hg1_pdr_bundle(
             work_waves=waves or None,
             title='ブロック別並列設計フローと独立レビュー配置',
         )
-    if 'hg1_block_diagram.svg' not in svg_map:
-        svg_map['hg1_block_diagram.svg'] = render_schematic_svg(
-            _auto_block_diagram_spec(
-                intent_spec['project'],
-                intent_spec['process_pdk'],
-                waves,
-                integ_nodes,
-            )
-        )
-
-    last_iter = ralplan['iterations'][-1]
+    last_iter = ralplan['iterations'][ssot['selected_iteration'] - 1]
     spec_cov = ssot.get('spec_coverage') or {}
     hg2_closure_items = ssot['hg2_closure_items']
+    from prism_core.review_plots import plot_fields
+    ssot.update(plot_fields(plan or {}))
     manifest = {
+        **plot_fields(plan or {}),
         **manifest_review(ssot),
         'schema': HG1_MANIFEST_SCHEMA,
         'project': intent_spec['project'],
@@ -552,7 +559,19 @@ def compile_hg1_pdr_bundle(
 
     kickoff_card_md = _build_kickoff_card(intent_spec, plan, last_iter, hg2_closure_items, pre_hg1_budget_ledger)
     comparison = kickoff_comparison(plan, compiled_graph, contract, intent_spec)
-    review_md = _review_summary(ssot, ralplan, comparison) + kickoff_card_md.rstrip() + '\n\n---\n\n' + hg1_pdr_review_md(ssot, manifest_link='./hg1_manifest.json')
+    from .interview_display import confirmation_rows
+    ssot['interview_confirmation'] = confirmation_rows(intent_spec, plan)
+    ssot['owner_exclusions'] = intent_spec.get('exclusions') or []
+    ssot['commit_sha'] = commit
+    ssot['adr'] = last_iter['planner_blueprint'].get('adr') or {}
+    ssot['test_gates'] = dict((plan or {}).get('atomic_gates', {}))
+    if integration := (plan or {}).get('integration_gate'):
+        ssot['test_gates'][integration['node']] = integration
+    review_md = assemble_hg1_review(ssot, ralplan, comparison, kickoff_card_md, svg_map)
+    from .review_layout import compose
+    review_md = compose(ssot, manifest, review_md, svg_map, review_notes=review_notes,
+                        previous_dossier=previous_dossier, condition_diff=condition_diff)
+    ssot['visuals'] = svg_map
     review_html = compile_review_html(
         f'[HG1] Architecture & Spec Freeze Review · {intent_spec["project"]}',
         review_md,
