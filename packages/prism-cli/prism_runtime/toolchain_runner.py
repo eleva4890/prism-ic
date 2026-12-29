@@ -933,6 +933,7 @@ def check_toolchain(
             }
             for t in tool_results
         },
+        'optional_tools': {t['id']: t['detected'] if t['ok'] else None for t in optional_results},
         'containers': {
             c['id']: {'image_ref': c['image_ref'], 'ok': c['ok']}
             for c in container_results
@@ -1141,7 +1142,32 @@ def resolve_oracle_toolchain_env(
     if lib_dirs:
         extra_env['LD_LIBRARY_PATH'] = os.pathsep.join(lib_dirs)
 
+    # Only the version-specific prefix under the administrator's tool store.
+    # PATH may also contain /usr/bin, a home directory, or a symlink.
+    store = _effective_tools_base(tools_base).resolve()
+    prefixes = []
+    for bd in raw_dirs:
+        bin_path = Path(bd).resolve()
+        if (bin_path.name == 'bin' and bin_path.parent.parent.parent == store
+                and bin_path.parent.parent.name in chk['provenance']['tools'].keys() | chk['provenance']['optional_tools'].keys()):
+            prefixes.append(str(bin_path.parent))
+    from hashlib import file_digest
+    from prism_core.canonical import digest
+
+    def content_hash(path):
+        with path.open('rb') as stream:
+            return file_digest(stream, 'sha256').hexdigest()
+
+    # Version banners cannot identify a patched tool or a replaced shared library.
+    inputs = {Path(t['path']) for t in [*chk['tools'], *chk['optional']] if t.get('ok') and t.get('path')}
+    for directory in set(prefixes + list(py_paths) + list(lib_dirs)):
+        for path in Path(directory).rglob('*'):
+            if path.is_file() and '__pycache__' not in path.parts and path.suffix != '.pyc':
+                inputs.add(path)
+    chk['provenance']['runtime_files_sha256'] = digest(
+        {str(path): content_hash(path) for path in inputs if path.is_file()})
     return {
+        'readonly_prefixes': sorted(set(prefixes)),
         'env': extra_env,
         'path': os.pathsep.join(seen_dirs),
         'spiceinit': render_spiceinit(pdk_rec, pdk_id, pdk_root),

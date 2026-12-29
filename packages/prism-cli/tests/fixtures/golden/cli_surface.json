@@ -465,12 +465,15 @@
     ["_StoreAction", null, null, null, "artifacts_dir", null, null, ["--artifacts-dir"], false, "Path"],
     ["_StoreAction", null, null, null, "trial_ledger", null, null, ["--trial-ledger"], false, "Path"],
     ["_StoreAction", null, null, null, "budget_ledger", null, null, ["--budget-ledger"], false, "Path"],
-    ["_StoreAction", null, null, null, "spent_usd_cents", null, null, ["--spent-usd-cents"], false, "int"],
     ["_StoreAction", null, null, null, "spent_cpu_minutes", null, null, ["--spent-cpu-minutes"], false, "int"],
-    ["_StoreAction", null, null, null, "spent_tokens", null, null, ["--spent-tokens"], false, "int"],
     ["_StoreTrueAction", null, true, false, "allow_reused_receipts", null, 0, ["--allow-reused-receipts"], false, null],
     ["_StoreAction", null, null, null, "amendments_folder", null, null, ["--amendments-folder"], false, "Path"],
     ["_StoreAction", null, null, null, "expected_signer_fingerprint", null, null, ["--expected-signer-fingerprint"], false, null],
+    ["_StoreAction", null, null, null, "audit_request_out", null, null, ["--audit-request-out"], false, "Path"],
+    ["_AppendAction", null, null, null, "audit_source", null, null, ["--audit-source"], false, null],
+    ["_StoreAction", null, null, null, "audit_engine_sha", null, null, ["--audit-engine-sha"], false, null],
+    ["_StoreAction", null, null, null, "audit_oracle_revision", null, null, ["--audit-oracle-revision"], false, null],
+    ["_StoreAction", null, null, null, "inspection_out", null, null, ["--inspection-out"], false, "Path"],
     ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
     ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
    ],
@@ -572,11 +575,15 @@
     ["_StoreAction", null, null, null, "amendment", null, null, ["--amendment"], false, "Path"],
     ["_StoreAction", null, null, null, "new_plan", null, null, ["--new-plan"], false, "Path"],
     ["_StoreAction", null, null, null, "frozen_commit", null, null, ["--frozen-commit"], false, null],
+    ["_StoreAction", null, null, null, "amended_oracle_revision", null, null, ["--amended-oracle-revision"], false, null],
+    ["_StoreAction", null, null, null, "previous_release", null, null, ["--previous-release"], false, null],
+    ["_StoreAction", null, null, null, "hg1_manifest", null, null, ["--hg1-manifest"], false, "Path"],
+    ["_StoreAction", null, null, null, "release_out", null, null, ["--release-out"], false, "Path"],
     ["_StoreAction", null, null, null, "epoch", null, null, ["--epoch"], false, "int"],
     ["_StoreAction", null, null, null, "expected_signer_fingerprint", null, null, ["--expected-signer-fingerprint"], false, null],
     ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
    ],
-   "positionals": [["_StoreAction", ["approve", "list"], null, null, "action", null, null, [], true, null]]
+   "positionals": [["_StoreAction", ["approve", "list", "prepare", "stage"], null, null, "action", null, null, [], true, null]]
   },
   "oracle-dag": {
    "allow_abbrev": true,

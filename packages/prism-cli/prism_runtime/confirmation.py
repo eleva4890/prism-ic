@@ -128,6 +128,7 @@ def _v1_subject(
     intent_path: Path | None = None,
     skip_interview: bool = False,
     review_card: dict | None = None,
+    approving: bool = False,
 ):
     from prism_core.pre_hg1 import evaluate_pre_hg1_gate, synthesize_skipped_intent
     from prism_core.review_facts import manifest_review
@@ -158,6 +159,36 @@ def _v1_subject(
     budget = parse_quantities(files['governance/budget.yaml'])
     raw_plan = parse_json(files['governance/plan.json'])
     plan_sha = validate_plan(raw_plan, nodes, budget)
+    if approving and 'design_contract' not in raw_plan:
+        raise ValueError('HG1 freeze requires governance/plan.json design_contract; run preparation before approval')
+    if 'design_contract' in raw_plan:
+        from prism_core.design_contract import confirm_assumptions, verify_g1
+        from prism_core.assumptions import ASSUMPTIONS_PATH, validate_assumptions
+        import yaml
+        physical = yaml.safe_load(files[ASSUMPTIONS_PATH]) if ASSUMPTIONS_PATH in files else None
+        if physical is not None:
+            validate_assumptions(physical, epoch=raw_plan['epoch'], valid_works=set(raw_plan['atomic_gates']),
+                                 valid_nodes={n.id for n in nodes})
+        confirm_assumptions(raw_plan, physical)
+        from .verification_release import anchor
+        anchor(raw_plan, owner['repo_id'])
+        verify_g1(raw_plan, meas)
+        from hashlib import sha256
+        for row in meas['observed_controls']:
+            for key in ('input', 'command'):
+                if row[key] not in files or row[key + '_sha256'] != sha256(files[row[key]]).hexdigest():
+                    raise ValueError('G1 execution does not match frozen inputs')
+        tc = oracle_runner.resolve_oracle_toolchain_env(files)
+        if (not tc or not tc.get('provenance')
+                or any(r.get('toolchain_sha256') != digest(tc['provenance']) for r in meas['observed_controls'])
+                or digest(tc['provenance']) != digest(l1.get('toolchain_provenance'))
+                or l1.get('oracle_cmd') != raw_plan['design_contract'].get('qualification_cmd', 'verify/run_l1.py')
+                or digest(hg1_manifest.get('g1_measurement')) != digest(meas)
+                or ralplan['iterations'][-1]['walking_skeleton_evidence']['l1_measurement_sha256'] != digest(meas)
+                or hg1_manifest.get('hg2_cpu_minutes') != raw_plan['compute_budget']['hg2_cpu_minutes']
+                or digest(hg1_manifest.get('design_contract')) != digest(raw_plan['design_contract'])
+                or hg1_manifest.get('design_contract_sha256') != digest(raw_plan['design_contract'])):
+            raise ValueError('HG1 contract or G1 measurement changed')
     contract = parse_json(files['governance/contract.json'])
     models = None
     if 'prism.json' in files:
@@ -389,7 +420,7 @@ def _confirm_v1_impl(
             owner, root, engine, revision, ci, l1_report_path,
             ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
             review_card=review_card,
-            intent_path=eff_intent, skip_interview=skip_interview,
+            intent_path=eff_intent, skip_interview=skip_interview, approving=decision == "Approve",
         )
         if subject['ci']['base_sha'] in seen:
             raise ValueError('HG1 already decided on this base')
@@ -416,7 +447,7 @@ def _confirm_v1_impl(
         cur_subject, _, _, _ = _v1_subject(
             current, root, engine, revision, ci, l1_report_path,
             ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
-            intent_path=eff_intent, skip_interview=skip_interview,
+            intent_path=eff_intent, skip_interview=skip_interview, approving=decision == "Approve",
         )
         if canonical(cur_subject) != canonical(subject):
             raise ValueError('HG1 changed during confirmation')

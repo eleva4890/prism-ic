@@ -90,7 +90,7 @@ class Phase3IntegrationCoverageTests(unittest.TestCase):
     def test_intent_spec_and_traceability_and_premortem_accept_integration_checks(self) -> None:
         plan = self._sample_plan()
         intent = {
-            'schema': 'prism.intent-spec/v1',
+            'schema': 'prism.intent-spec/v2',
             'project': 'ble-a1',
             'process_pdk': 'generic-pdk',
             'specifications': [

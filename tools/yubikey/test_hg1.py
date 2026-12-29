@@ -106,6 +106,23 @@ class BridgeTests(unittest.TestCase):
         return self.bridge.enroll(self.chip.root, 123, self.chip.repo, 'tester', self.server,
                                   lambda _: {'confirm': accept, 'feedback': {}}, send or self.send)
 
+    def test_registration_uses_the_runtime_declaration_and_rejects_conflicts(self):
+        root = self.chip.root
+        self.assertEqual(self.bridge.project_mode(root), 'undine')
+        doc = json.loads((root/'governance/project.json').read_text())
+        doc['mode'] = 'chip'
+        (root/'prism.json').write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'conflicting'):
+            self.bridge.project_mode(root)
+        other = self.chip.temp/'generic'
+        other.mkdir()
+        (other/'prism.json').write_text(json.dumps(doc))
+        self.assertEqual(self.bridge.project_mode(other), 'chip')
+        doc['mode'] = 'mock'
+        (other/'prism.json').write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'Strict requires'):
+            self.bridge.project_mode(other)
+
     def test_enrollment_cancel_bad_signature_and_no_overwrite(self):
         with self.assertRaises(probe.Stopped):
             self.enroll(accept=False, send=self.fail)

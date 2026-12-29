@@ -9,7 +9,7 @@ import yaml
 
 from prism_core.canonical import digest
 from .documents import parse_json, parse_quantities
-from .oracle_runner import FIXTURES_PREFIX, GOVERNANCE_PREFIX, _oracle_runtime_files
+from .oracle_sandbox import FIXTURES_PREFIX, GOVERNANCE_PREFIX, _oracle_runtime_files
 
 Files = dict[str, bytes]
 

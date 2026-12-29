@@ -756,6 +756,15 @@ def validate_ralplan_record(
 
     last = iters[-1]
     bp, ws = last['planner_blueprint'], last['walking_skeleton_evidence']
+    if plan and 'design_contract' in plan:
+        from .design_contract import require_control_runs, verify_g1
+        from .work_contract import validate_l1_measurement
+        measured = ws.get('g1_measurement')
+        if (not isinstance(measured, dict) or validate_l1_measurement(measured) != ws['l1_measurement_sha256']
+                or measured['blockers'] or ws['plan_sha256'] != digest(plan)):
+            raise ValueError('unbound G1 functional/environment measurements')
+        verify_g1(plan, measured)
+        require_control_runs(plan, ws)
     risks: RiskTiers = {'hard_blockers': [], 'pending_checks': [], 'waivable_risks': [], 'advisories': []}
     _classify_drift(
         risks, ralplan, expected_intent_sha256, expected_interview_policy_sha256, expected_snapshot_sha256,
@@ -796,6 +805,11 @@ def validate_ralplan_record(
             _classify_reviews(risks, reviewed, ep, models, prior_guards)
     macro = bool(ep > 1 and prior_guards and prior_guards.get('promoted_assertions'))
     closures, notes = closure_items(iters, plan, ralplan.get('interruption', {}))
+    if plan and 'design_contract' in plan:
+        # Reviewer proposals remain visible. Only explicit frozen obligations are binding.
+        notes.extend(closures)
+        closures = [dict(o, obligation_id='contract:' + o['id'])
+                    for o in plan['design_contract'].get('obligations', [])]
     controls = last.get('measured', {}).get('oracle_controls', {})
     negative_rows = negative_coverage(plan, controls)
     dissent = review_dissent(ralplan, macro, negative_rows if plan and 'measured' in last else None)

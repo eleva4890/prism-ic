@@ -114,7 +114,8 @@ class TemplateDistributionTests(unittest.TestCase):
         self.assertEqual(self.out.read_text(), 'phase=pre_hg1_l1\nresult=Fail\n')
 
     def test_rejects_modified_starter_inputs(self):
-        for key in ('verify/run_l1.py', 'governance/toolchain.json', 'workspace/cells/W_analog/design.json'):
+        for key in ('verify/run_l1.py', 'governance/plan.json', 'governance/toolchain.json',
+                    'workspace/cells/W_analog/design.json'):
             with self.subTest(key=key), TemporaryDirectory(dir=self.root) as folder:
                 self.env['GITHUB_WORKSPACE'] = folder
                 self.prepare_merge(lambda chip: (chip / key).write_text('changed'), Path(folder))
@@ -361,8 +362,8 @@ def _build_multi_work_chip(root: Path, *, with_integration_gate: bool = True) ->
             for w in works
         },
         'compute_budget': {
-            'hard_cap_usd_cents': 2000,
-            'max_tokens': 2000000,
+
+
             'max_cpu_minutes': 120,
             'reserve_pct': 15,
             'warn_pct': 80,
@@ -489,7 +490,7 @@ class GenericChipDagAndMesoTests(unittest.TestCase):
             self.assertEqual(prop['pair'], ['W_digital', 'W_analog'])
             self.assertEqual(prop['invalidated_works'], ['W_analog', 'W_digital'])
             self.assertIn('W_io', prop['preserved_valid_works'])
-            self.assertGreater(prop['net_regret_reduction_cents'], 0)
+            self.assertGreater(prop['net_regret_reduction_points'], 0)
 
             # Unauthorized donor W_io -> Level 2 escalation (requires_hg1=True)
             nodes = compile_dag(parse_dag((chip / 'governance/dag.yaml').read_bytes()))
@@ -776,7 +777,7 @@ class GenericChipDagAndMesoTests(unittest.TestCase):
             stopped_rec = base / 'receipts_stopped.json'
             r_stop = run_chip_dag(
                 chip, frozen, cand_b, allow_unfrozen_dry_run=True,
-                receipts_in=rec_file, receipts_out=stopped_rec, spent_usd_cents=999999,
+                receipts_in=rec_file, receipts_out=stopped_rec, usage_verified=False,
             )
             self.assertNotIn('I_top', r_stop['integration_results'])
             stopped_bundle = json.loads(stopped_rec.read_text(encoding='utf-8'))
@@ -824,7 +825,7 @@ class GenericChipDagAndMesoTests(unittest.TestCase):
                     'node': 'I_top', 'oracle_cmd': 'verify/run_integration.py',
                     'recipe': 'top/v1', 'corners': ['tt'], 'required_checks': ['top_drc'],
                 },
-                'compute_budget': {'hard_cap_usd_cents': 1000, 'max_tokens': 100000, 'max_cpu_minutes': 60,
+                'compute_budget': {'max_cpu_minutes': 60,
                                    'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100},
                 'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
             }

@@ -146,7 +146,7 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
     ...select(evidence, ['status','spec_coverage','negative_coverage','budget_check_reasons','budget_check_verdict','axis_reserves','pre_hg1_budget','walking_skeleton_evidence',
       'blocked_reasons','oracle_controls','integration_controls','l1_controls','connectivity_report']) };
   const checks = {
-    ...select(plan, ['atomic_gates','subagent_tasks','integration_gate','plot_plan','abort_policy']),
+    ...select(plan, ['atomic_gates','subagent_tasks','integration_gate','plot_plan','signoff_plot_plan','measurement_tolerances','design_contract','abort_policy']),
     ...(role === 'critic' ? {} : select(plan, ['compute_budget'])), // Already in 00_kickoff.bounded_loss.
     abort_policy_scope: 'Pi enforces stagnation_limit in Work. Use physical_impossibility_pct and max_oracle_failures as review criteria only.',
   };
@@ -163,7 +163,7 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
   const graph = select(compiledGraph, ['work_order','parallel_waves','critical_path_works','integration_node']);
   const kickoff_comparison = evidence.kickoff_comparison ?? null;
   if (role === 'challenger') return { kickoff_comparison, ...shared, intent: chipContext.intent, compiled_graph: graph,
-    constraints: select(gov, ['governance/contract.json','governance/budget.yaml','governance/floorplan.yaml']),
+    constraints: select(gov, ['governance/contract.json','governance/budget.yaml','governance/floorplan.yaml','governance/assumptions.yaml']),
     checks, feasibility: evidence.feasibility_evidence ?? null, measured: measurements };
   const { negative_controls, ...measured } = measurements;
   return {

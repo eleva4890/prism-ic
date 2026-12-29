@@ -138,6 +138,8 @@ def pending_plots(rows):
 
 def verify_evidence(layer0):
     evidence = layer0['review_evidence']
+    if 'design_contract' in evidence and digest(evidence['design_contract']) != evidence.get('design_contract_sha256'):
+        raise ValueError('review design contract digest mismatch')
     plan = evidence.get('signoff_plot_plan', {})
     if plan and digest(plan) != evidence.get('signoff_plot_plan_sha256'):
         raise ValueError('plot plan digest mismatch')

@@ -168,6 +168,14 @@ class ChipModeTests(unittest.TestCase):
         tools_base, pdk_base = _install_stub_sky130_toolchain(self.root, self.folder)
         base1 = commit(self.root, 'connect test oracles and toolchain')
         with patch.dict(os.environ, {'PRISM_TOOLS_BASE': str(tools_base), 'PRISM_PDK_BASE': str(pdk_base)}):
+            unmeasured = run_ralplan_evidence_pass(self.root, base1)
+            self.assertEqual(unmeasured['blocked_reasons'][0]['code'], 'FEASIBILITY_TEMPLATE')
+            # This synthetic circuit has numeric inputs; verify the actual margin
+            # against its contract rather than inheriting the starter declaration.
+            script = self.root / 'verify/run_feasibility.py'
+            script.write_text(script.read_text().replace('chip-template-feasibility/v1', 'synthetic-area-idd/v1')
+                              .replace('    ok = headroom', '    assert 0 < est_area and 0 < est_idd\n    ok = headroom'))
+            base1 = commit(self.root, 'bind synthetic feasibility inputs')
             ev1 = run_ralplan_evidence_pass(self.root, base1)
             self.assertEqual(ev1['status'], 'EVIDENCE_READY', ev1)
             self.assertTrue(ev1['walking_skeleton_evidence']['l1_passed'])
@@ -202,6 +210,8 @@ class ChipModeTests(unittest.TestCase):
         for file in engine.joinpath('packages').rglob('*'):
             if file.is_file():
                 file.chmod(0o755 if file.name == 'start.sh' else 0o644)
+        (engine / CHIP_WORKFLOW).parent.mkdir(parents=True, exist_ok=True)
+        (engine / CHIP_WORKFLOW).write_text('name: PRISM chip gate\non: {workflow_call: {}}\n')
         engine_sha = commit(engine, 'engine commit')
 
         wf_gate = engine / WORKFLOW

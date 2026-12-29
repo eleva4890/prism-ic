@@ -76,21 +76,19 @@ def _int_range(value, label, low, high):
 
 def _validate_compute_and_abort(plan):
     cb = plan['compute_budget']
-    allowed_cb = {'hard_cap_usd_cents', 'max_tokens', 'max_cpu_minutes', 'reserve_pct', 'warn_pct', 'stop_pct'}
-    if isinstance(cb, dict) and 'billing_mode' in cb:
-        allowed_cb.add('billing_mode')
+    from .compute_budget import reject_legacy_budget
+    reject_legacy_budget(cb)
+    allowed_cb = {'max_cpu_minutes', 'reserve_pct', 'warn_pct', 'stop_pct'}
     if isinstance(cb, dict) and 'pre_hg1_max_cpu_minutes' in cb:
         allowed_cb.add('pre_hg1_max_cpu_minutes')
+    if isinstance(cb, dict) and 'hg2_cpu_minutes' in cb:
+        allowed_cb.add('hg2_cpu_minutes')
     fields(cb, allowed_cb, 'compute_budget')
-    billing_mode = cb.get('billing_mode', 'metered')
-    if billing_mode not in ('metered', 'subscription', 'included'):
-        raise ValueError('compute_budget.billing_mode must be metered, subscription, or included')
-    min_usd = 0 if billing_mode in ('subscription', 'included') else 1
-    _int_range(cb['hard_cap_usd_cents'], 'compute_budget.hard_cap_usd_cents', min_usd, 100_000_000)
-    _int_range(cb['max_tokens'], 'compute_budget.max_tokens', 1000, 10_000_000_000)
     _int_range(cb['max_cpu_minutes'], 'compute_budget.max_cpu_minutes', 1, 1_000_000)
     if 'pre_hg1_max_cpu_minutes' in cb:
         _int_range(cb['pre_hg1_max_cpu_minutes'], 'compute_budget.pre_hg1_max_cpu_minutes', 1, 1_000_000)
+    if 'hg2_cpu_minutes' in cb:
+        _int_range(cb['hg2_cpu_minutes'], 'hg2_cpu_minutes', 1, cb['max_cpu_minutes'] - 1)
     _int_range(cb['reserve_pct'], 'compute_budget.reserve_pct', 5, 40)
     warn = _int_range(cb['warn_pct'], 'compute_budget.warn_pct', 10, 99)
     stop = _int_range(cb['stop_pct'], 'compute_budget.stop_pct', 50, 100)
@@ -151,6 +149,8 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
             text(mk, 'measurement_tolerances')
             if type(mv) is not int or mv < 0:
                 raise ValueError(f'measurement_tolerances.{mk} must be a nonnegative integer')
+    if isinstance(plan, dict) and 'design_contract' in plan:
+        allowed_top.add('design_contract')
     fields(plan, allowed_top, 'development plan')
     if plan['schema'] != SCHEMA or type(plan['epoch']) is not int or plan['epoch'] != epoch:
         raise ValueError('unsupported development plan schema or epoch')
@@ -313,5 +313,7 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
                 raise ValueError(f'integration_gate.node {ig["node"]!r} not in DAG integration_nodes')
 
     from .review_plots import plot_fields
+    from .design_contract import validate_contract
+    validate_contract(plan)
     plot_fields(plan)
     return digest(plan)

@@ -125,6 +125,11 @@ def workflow(engine, revision, ci):
     expected = render_workflow(revision, lock=_blob(engine, commit_sha(revision), f'{CLI}/uv.lock'))
     if workflow_blob(engine, revision, ci, WORKFLOW) != expected:
         raise ValueError('legacy or mismatched engine workflow')
+    if git(engine, 'diff', '--name-only', revision, ci, '--', 'packages', 'ci', 'tools').strip():
+        raise ValueError('execution files changed after the engine pin')
+    chip_gate = '.github/workflows/prism-chip-gate.yml'
+    if workflow_blob(engine, revision, ci, chip_gate) != _blob(engine, revision, chip_gate):
+        raise ValueError('chip workflow changed after the engine pin')
 
 
 def verify_engine(root, engine, revision, ci):

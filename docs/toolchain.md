@@ -74,3 +74,9 @@ Recipes live outside PRISM Core under `toolchains/recipes/` (or any administrato
 2. **Tool recipe** (`toolchains/recipes/tools/<tool-id>.json`):
    - Set `"kind": "tool"`, `"binary"`, `"version_args"`, `"version_regex"`, `"install_root_template": "/opt/prism-tools/{id}/{version}"`, `"smoke_args"`, and `"releases"` with pinned HTTPS `url` and 64-hex `sha256`.
 3. **Validate**: run `prism toolchain plan --root "$CHIP"` against a test chip declaring the new recipe. No PRISM Core Python/TypeScript code changes are needed.
+
+## Derived chip CI
+
+Set the protected administrator variables `PRISM_CI_SHA` (trusted reusable workflow commit), `PRISM_EDA_RUNNER` (an ephemeral chip runner) and `PRISM_CI_TIMEOUT_MINUTES`. Use `PRISM_FROZEN=false` only before freeze while the verification branch is absent. Remove the override at freeze. Protect the caller workflow and require the trusted check so a PR cannot substitute a different workflow.
+
+Provision the PDK, tools and libraries in dedicated versioned directories. Verify that the disposable Linux runner supports `bwrap`. Keep credentials, signing keys and ledgers outside the sandbox. If the smoke test and execution resolve different versions, check PATH, installation roots and libraries before retrying.

@@ -296,7 +296,7 @@ def _add_assumptions(g: GraphBuilder, bp: dict[str, Any], intent_spec: dict[str,
         aid = asm['id']
         node_id = f'ASM_DUP:{idx}' if aid in seen_asm else f'ASM:{aid}'
         seen_asm.add(aid)
-        st = 'Verified' if (not asm['accepted_at_hg1'] and asm['must_verify_in_work']) else 'Unverified'
+        st = 'Unverified'  # A promise of a future measurement carries no measured result.
         asm_node = g.add_node(
             node_id,
             'Assumption',
@@ -402,15 +402,12 @@ def _add_ai_commentary(
 def _budget_state(plan: dict[str, Any] | None, intent_spec: dict[str, Any]) -> dict[str, Any]:
     cb = (plan.get('compute_budget') if isinstance(plan, dict) else None) or {}
     ap = (plan.get('abort_policy') if isinstance(plan, dict) else None) or {}
-    sc = intent_spec['spend_cap']
-    hard_cap_cents = int(cb.get('hard_cap_usd_cents') or sc['hard_cap_usd_cents'])
+    sc = intent_spec['compute_budget']
     max_cpu_min = int(cb.get('max_cpu_minutes') or sc['max_cpu_minutes'])
     return {
-        'hard_cap_usd_cents': hard_cap_cents,
-        'spent_usd_cents': 0,
-        'remaining_usd_cents': hard_cap_cents,
-        'remaining_pct': 100 if hard_cap_cents > 0 else 0,
-        'remaining_cpu_minutes': max_cpu_min,
+        'remaining_pct': 100,
+        'remaining_cpu_minutes': min(max_cpu_min - cb.get('hg2_cpu_minutes', 0),
+                                     max_cpu_min * cb.get('stop_pct', 100) // 100),
         'attempts_used': 0,
         'attempts_max': max(
             (int(t.get('max_attempts', 0)) for t in ((plan or {}).get('subagent_tasks') or {}).values()),
@@ -550,7 +547,7 @@ def compile_hg1_evidence_graph(
             'interview_policy': gate.get('interview_policy') or {},
             'interview_policy_sha256': gate.get('interview_policy_sha256') or '',
             'spec_coverage': gate.get('spec_coverage') or {},
-            'spend_cap': intent_spec.get('spend_cap') or {},
+            'compute_budget': intent_spec.get('compute_budget') or {},
             'decision_provenance': list(intent_spec.get('decision_provenance') or []),
             'ralplan_iterations': ralplan_gate['iterations_run'],
             'snapshot_sha256': snap_sha,

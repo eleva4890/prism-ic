@@ -34,6 +34,42 @@ from .review_sheet import (
 HG1_MANIFEST_SCHEMA = 'prism.hg1-manifest/v1'
 
 
+def _preparation(plan, intent):
+    """Report bindings only. An Interview or a registered check is not evidence."""
+    contract = plan.get('design_contract') or {}
+    rules = contract.get('requirements', {})
+    targets: dict[str, list[str]] = {}
+    for key, rule in rules.items():
+        targets.setdefault(rule.get('requirement_id', key), []).append(key)
+    specs = [{'id': s['id'], 'tier': s['tier'], 'verification_targets': sorted(targets.get(s['id'], []))}
+             for s in (intent or {}).get('specifications', [])]
+    return {'design_contract_present': bool(contract), 'requirements': specs,
+            'contract_bytes': len(canonical(contract)) if contract else 0,
+            'review_context_limit_bytes': 256 * 1024,
+            'missing_required_ids': [s['id'] for s in specs if s['tier'] == 'hard' and not s['verification_targets']]}
+
+
+def _toolchain_reasons(root: Path, result: dict[str, Any] | None, error: str) -> list[dict[str, str]]:
+    def reason(target: str, actual: str, threshold: str, next_action: str) -> dict[str, str]:
+        return {
+            'code': 'TOOLCHAIN_MISSING_OR_MISMATCH', 'target': target, 'node': 'skeleton', 'actual': actual[:120],
+            'threshold': threshold, 'next_action': next_action, 'owner': 'human',
+        }
+
+    reasons: list[dict[str, str]] = []
+    if result is not None:
+        pdk, next_command = result['pdk'], result['next_command']
+        if not result['pdk_ok']:
+            reasons.append(reason(f'PDK ({pdk["id"]})', pdk['detail'], pdk['required_revision'][:12], next_command))
+        reasons.extend(
+            reason(f'EDA ({row["id"]})', row['detail'], str(row['required'])[:64], next_command)
+            for row in result['tools'] if not row['ok']
+        )
+    return reasons or [reason(
+        'governance/toolchain.json', error, 'PDK・EDA 宣言と実環境の一致', f'prism toolchain plan --root "{root}"',
+    )]
+
+
 def compute_pre_hg1_snapshot_sha256(files: dict[str, bytes]) -> str:
     """Compute canonical SHA-256 over all files mounted into the Pre-HG1 feasibility sandbox."""
     has_gov_or_oracle = any(k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX)) for k in files)
@@ -55,6 +91,7 @@ def build_pre_hg1_blocked_reasons(
     l1_blockers: list[str] | None = None,
     controls: dict[str, Any] | None = None,
     integration_controls: dict[str, Any] | None = None,
+    control_gap: str | None = None,
     failed_works: list[str] | None = None,
     budget_verdict: str = 'Pending',
     budget_reasons: list[str] | None = None,
@@ -178,6 +215,12 @@ def build_pre_hg1_blocked_reasons(
             'next_action': f'verify/fixtures/{iid}/{{good,bad}} と integration_gate.oracle_cmd を修正する',
             'owner': 'ai',
         })
+    if control_gap:
+        sample = controls if control_gap == 'Work' else integration_controls
+        if not (sample or {}).get('present'):
+            reasons.append(dict(code='WORK_CONTROLS_FAILED', node='skeleton', target=control_gap, owner='ai',
+                                actual='対照試験が未実施', threshold='凍結対象の検証器で対照試験に合格',
+                                next_action=f'{control_gap} の良品と不良品の対照例を用意してください'))
     if not tamper_ok:
         reasons.append({
             'code': 'WRITE_SCOPE_LOCK_FAILED',
@@ -210,12 +253,11 @@ def _build_kickoff_card(
     pre_hg1_budget_ledger: Path | None,
 ) -> str:
     """Render the H-6 5-item Kickoff Authorization Card (extracted to keep bundle complexity <= 60)."""
-    from .hg1_review_sheet import _budget_units, render_kickoff_authorization_card
-    cb_plan = (plan or {}).get('compute_budget') if isinstance(plan, dict) else {}
+    from .hg1_review_sheet import render_kickoff_authorization_card
+    cb_plan = (plan.get('compute_budget') or {}) if isinstance(plan, dict) else {}
     ap_plan = (plan or {}).get('abort_policy') if isinstance(plan, dict) else {}
     exp_cpu = int(cb_plan.get('max_cpu_minutes', 60)) if isinstance(cb_plan, dict) else 60
     pre_cap = int(cb_plan.get('pre_hg1_max_cpu_minutes', max(15, exp_cpu // 10))) if isinstance(cb_plan, dict) else 15
-    hard_cap_cents = int(cb_plan.get('hard_cap_usd_cents', 0)) if isinstance(cb_plan, dict) else 0
     spent_min: int | None = None
     if pre_hg1_budget_ledger is not None and (pre_hg1_budget_ledger.is_symlink() or pre_hg1_budget_ledger.exists()):
         spent_ms = read_pre_hg1_cpu_ledger(pre_hg1_budget_ledger)
@@ -252,8 +294,8 @@ def _build_kickoff_card(
         assignments.append(f'- {work}: {owner}')
     card = render_kickoff_authorization_card(
         frozen_summary=f'{intent_spec["project"]} (Epoch {intent_spec["epoch"]}, {intent_spec["process_pdk"]})',
-        exploration_cpu_minutes=exp_cpu,
-        ai_spend_label=_budget_units(hard_cap_cents),
+        exploration_cpu_minutes=min(exp_cpu - cb_plan.get('hg2_cpu_minutes', 0),
+                                    exp_cpu * cb_plan.get('stop_pct', 100) // 100),
         unverified_items=unv_items,
         abort_conditions=abort_conds,
         pre_hg1_spent_cpu_minutes=spent_min,
@@ -512,6 +554,9 @@ def compile_hg1_pdr_bundle(
     ssot.update(plot_fields(plan or {}))
     manifest = {
         **plot_fields(plan or {}),
+        **({'design_contract_sha256': digest(plan['design_contract']), 'design_contract': plan['design_contract'],
+            'g1_measurement': last_iter['walking_skeleton_evidence']['g1_measurement'],
+            'hg2_cpu_minutes': plan['compute_budget']['hg2_cpu_minutes']} if plan and 'design_contract' in plan else {}),
         **manifest_review(ssot),
         'schema': HG1_MANIFEST_SCHEMA,
         'project': intent_spec['project'],
@@ -529,7 +574,7 @@ def compile_hg1_pdr_bundle(
         'evidence_graph_sha256': ssot['cognitive_view']['graph_sha256'],
         'interview_policy_sha256': ssot.get('interview_policy_sha256') or '',
         'interview_policy': ssot.get('interview_policy') or {},
-        'spend_cap': intent_spec.get('spend_cap') or {},
+        'compute_budget': intent_spec.get('compute_budget') or {},
         'spec_coverage_sha256': spec_cov.get('coverage_sha256') or '',
         'spec_coverage': {
             'hard_specs': int(spec_cov.get('hard_specs') or 0),

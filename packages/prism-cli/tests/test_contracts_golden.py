@@ -327,8 +327,8 @@ def _golden_plan():
             },
         },
         'compute_budget': {
-            'hard_cap_usd_cents': 2000,
-            'max_tokens': 2000000,
+
+
             'max_cpu_minutes': 120,
             'reserve_pct': 15,
             'warn_pct': 80,
@@ -566,9 +566,9 @@ def build_digests_golden():
         budget=budget,
         candidate_id='cand_golden',
         official_ci_run_id='run-0001',
-        spent_usd_cents=1200,
+
         spent_cpu_minutes=30,
-        spent_tokens=1000,
+
         attempts_used=1,
         fallback_archive_refs=['cand_golden_prev'],
         visuals=['visuals/overview.html'],
@@ -581,9 +581,9 @@ def build_digests_golden():
             'budget': budget,
             'candidate_id': 'cand_golden',
             'official_ci_run_id': 'run-0001',
-            'spent_usd_cents': 1200,
+
             'spent_cpu_minutes': 30,
-            'spent_tokens': 1000,
+
             'attempts_used': 1,
             'fallback_archive_refs': ['cand_golden_prev'],
             'visuals': ['visuals/overview.html'],
@@ -605,7 +605,7 @@ def build_digests_golden():
         budget=budget,
         candidate_id='cand_golden',
         official_ci_run_id='run-0001',
-        spent_usd_cents=1200,
+
         spent_cpu_minutes=30,
     )
     cases['layer0_signoff_missing_artifacts'] = _case(
@@ -616,7 +616,7 @@ def build_digests_golden():
             'budget': budget,
             'candidate_id': 'cand_golden',
             'official_ci_run_id': 'run-0001',
-            'spent_usd_cents': 1200,
+
             'spent_cpu_minutes': 30,
         },
         output=layer0_missing,

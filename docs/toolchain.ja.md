@@ -74,3 +74,9 @@ prism toolchain check --root "$CHIP"
 2. **ツールレシピ**（`toolchains/recipes/tools/<tool-id>.json`）：
    - `kind: "tool"`、`binary`、`version_args`、`version_regex`、`install_root_template: "/opt/prism-tools/{id}/{version}"`、`smoke_args`、および HTTPS `url` と 64 桁 `sha256` を固定した `releases` を記述します。
 3. **確認**：新しいレシピを宣言したチップで `prism toolchain plan --root "$CHIP"` を実行します。PRISM 本体のコード変更は不要です。
+
+## 派生チップの CI
+
+管理者は保護された設定に `PRISM_CI_SHA`（信頼する共通ワークフローのコミット）、`PRISM_EDA_RUNNER`（チップ専用の一時ランナー）、`PRISM_CI_TIMEOUT_MINUTES` を登録する。凍結前で検証器配布ブランチが存在しない期間に限り `PRISM_FROZEN=false` を使える。凍結時に解除する。呼出元ワークフローと必須チェックを管理側で保護し、PR の変更で別のチェックに置き換えられないようにする。
+
+PDK、ツール、共有ライブラリをチップ管理側で用意し、専用の版別ディレクトリに固定する。ホストの資格情報、管理者鍵、台帳を公開しない。使い捨ての Linux 環境で `bwrap` が動くことを確認する。動作確認と実行で異なる版が選ばれる場合は PATH、導入先、依存ライブラリを揃えて再確認する。

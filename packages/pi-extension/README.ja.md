@@ -75,7 +75,9 @@ Undine HG1 の Architect と Reviewer は各 600 秒、測定と回答照合の 
 
 ### Work の独立監査
 
-Undine の隔離検証専用。Controller は [Gatekeeper が固定した依頼](../../docs/hg2.ja.md#前景監査の取得) の正規 JSON をチップ外の専用ファイルに置く。リンクと第三者の書込み・閲覧を拒否する。起動元から絶対パスを `PRISM_WORK_REVIEW_FILE`、保護側で確認した SHA-256 を `PRISM_WORK_REVIEW_SHA256` に指定する。
+汎用 chip の独立監査には [設計契約とテープアウト審査](../../docs/rev51-design-contract.ja.md) の手順で、凍結済みの候補に対する依頼を作成する。依頼ファイルを作るだけでは Reviewer は起動しない。
+
+Undine の隔離検証では、Controller は [Gatekeeper が固定した依頼](../../docs/hg2.ja.md#前景監査の取得) の正規 JSON をチップ外の専用ファイルに置く。リンクと第三者の書込み・閲覧を拒否する。起動元から絶対パスを `PRISM_WORK_REVIEW_FILE`、保護側で確認した SHA-256 を `PRISM_WORK_REVIEW_SHA256` に指定する。
 
 Pi の `workflow` は `name=tapeout-gate`、`scriptPath=workflows/tapeout-gate.js`、`foreground=true`、`budget={"agentLaunches":{"hard":1}}`。引数は `{"work_review_sha256":"<依頼の SHA-256>"}` だけを渡す。`epoch` との併用は不可。固定したモデルの `prism-reviewer` が 600 秒以内に一度だけ監査する。書込み・シェル・追加のモデル呼出し・本人裁定は行わない。出力は依頼と測定のハッシュ、監査本文。通常の Mock の `tapeout-gate` には流用できない。
 

@@ -65,7 +65,7 @@ class BayesianLoopRegretTests(unittest.TestCase):
                 specs=[{'id': 'area', 'name': 'Area', 'block': 'W_a', 'tier': 'hard', 'margin_ppm': -100000}],
                 trials=[{'trial_id': 't1', 'result': 'Fail', 'worst_margin_ppm': -100000}],
                 hard_blocker_count=1, pending_check_count=0,
-                budget_state={'remaining_usd_cents': remaining, 'spent_usd_cents': None,
+                budget_state={'remaining_cpu_ms': remaining,
                               'attempts_used': 1, 'attempts_max': 5},
             )['decision']
         self.assertEqual(advice(0)['recommended_transition'], 'RECOMMEND_ABORT')
@@ -86,13 +86,13 @@ class BayesianLoopRegretTests(unittest.TestCase):
             trials=[{'trial_id': 'cand_001', 'result': 'Pass', 'worst_margin_ppm': 320_000, 'is_current': True}],
             hard_blocker_count=0,
             pending_check_count=0,
-            budget_state={'remaining_usd_cents': 4800, 'spent_usd_cents': 200, 'attempts_used': 1, 'attempts_max': 8},
+            budget_state={'remaining_cpu_ms': 4800, 'attempts_used': 1, 'attempts_max': 8},
             fallback_shippable=False,
         )
         canonical(rep)
         self.assertEqual(rep['decision']['recommended_transition'], 'CONVERGE_WORK_GATE')
         self.assertTrue(rep['decision']['can_auto_stop_within_envelope'])
-        self.assertLess(rep['regret']['actions']['micro_continue']['net_regret_reduction_cents'], 25)
+        self.assertLess(rep['regret']['actions']['micro_continue']['net_regret_reduction_points'], 25)
 
     def test_early_meso_escalation_and_stale_rework_cost_guard(self):
         # Stagnating local deficit in W_analog (attempt 3 of 8) while W_digital has ample slack -> early Meso transfer!
@@ -106,7 +106,7 @@ class BayesianLoopRegretTests(unittest.TestCase):
             trials=trials,
             hard_blocker_count=1,
             pending_check_count=0,
-            budget_state={'remaining_usd_cents': 4000, 'spent_usd_cents': 300, 'attempts_used': 3, 'attempts_max': 8},
+            budget_state={'remaining_cpu_ms': 4000, 'attempts_used': 3, 'attempts_max': 8},
             meso_siblings=[
                 {'work': 'W_digital', 'allocation': 30_000, 'estimate': 10_000,
                  'measured_complete': False, 'pair_allowed': True, 'stale_nodes': 1},
@@ -123,17 +123,17 @@ class BayesianLoopRegretTests(unittest.TestCase):
             trials=trials,
             hard_blocker_count=1,
             pending_check_count=0,
-            budget_state={'remaining_usd_cents': 4000, 'spent_usd_cents': 300, 'attempts_used': 3, 'attempts_max': 8},
+            budget_state={'remaining_cpu_ms': 4000, 'attempts_used': 3, 'attempts_max': 8},
             meso_siblings=[
                 {'work': 'W_digital', 'allocation': 30_000, 'estimate': 10_000,
                  'measured_complete': False, 'pair_allowed': True, 'stale_nodes': 12},
             ],
             deficit_amount=4_000,
             fidelity_override='full_pex',
-            regret_policy={'stale_reverify_cost_usd_cents': 200_000},
+            regret_policy={'stale_reverify_weight': 200_000},
         )
         self.assertNotEqual(rep_costly_stale['decision']['recommended_transition'], 'ESCALATE_MESO_TRANSFER')
-        self.assertLess(rep_costly_stale['regret']['actions']['meso_transfer']['net_regret_reduction_cents'], 0)
+        self.assertLess(rep_costly_stale['regret']['actions']['meso_transfer']['net_regret_reduction_points'], 0)
 
     def test_pending_verification_dominates_minor_target_tuning(self):
         # GF180 LDO scenario: Hard Specs pass (+20%..+49%), minor Target miss (-15%), 2 Pending Checks + MC 0/200
@@ -155,13 +155,13 @@ class BayesianLoopRegretTests(unittest.TestCase):
             ],
             hard_blocker_count=0,
             pending_check_count=4,
-            budget_state={'remaining_usd_cents': 4590, 'spent_usd_cents': 410, 'attempts_used': 4, 'attempts_max': 5},
+            budget_state={'remaining_cpu_ms': 4590, 'attempts_used': 4, 'attempts_max': 5},
         )
         self.assertEqual(rep['decision']['recommended_transition'], 'VERIFY_PENDING_CHECKS')
         act = rep['regret']['actions']
         self.assertGreater(
-            act['verify_pending']['net_regret_reduction_cents'],
-            act['micro_continue']['net_regret_reduction_cents'],
+            act['verify_pending']['net_regret_reduction_points'],
+            act['micro_continue']['net_regret_reduction_points'],
         )
         svg = render_uncertainty_regret_svg(rep)
         self.assertIn('<svg', svg)
@@ -180,9 +180,9 @@ class BayesianLoopRegretTests(unittest.TestCase):
             ],
             hard_blocker_count=0,
             pending_check_count=0,
-            budget_state={'remaining_usd_cents': 4500, 'spent_usd_cents': 300, 'attempts_used': 2, 'attempts_max': 5},
+            budget_state={'remaining_cpu_ms': 4500, 'attempts_used': 2, 'attempts_max': 5},
             fallback_shippable=True,
-            regret_policy={'target_gap_cost_usd_cents': 80_000},
+            regret_policy={'target_gap_weight': 80_000},
         )
         self.assertEqual(rep_sr['decision']['recommended_transition'], 'PROPOSE_SCRAP_AND_REBUILD')
         self.assertTrue(rep_sr['regret']['actions']['macro_explore_or_eco']['fallback_protected'])
@@ -198,7 +198,7 @@ class BayesianLoopRegretTests(unittest.TestCase):
                 'hg1_freeze_intact': True,
                 'nodes': [{'id': 'I_top', 'can_tapeout': False, 'lvs': 'PENDING'}],
                 'must_checks': [],
-                'budget_accounting': {'hard_cap_usd_cents': 5000, 'spent_usd_cents': 200,
+                'budget_accounting': {
                                       'max_cpu_minutes': 300, 'spent_cpu_minutes': 10},
             },
             'layer1_reviewer': {'model_id': 'openai-codex/gpt-6.3-astra', 'verdict': 'BLOCK', 'p0_count': 0},
@@ -324,17 +324,17 @@ class BayesianLoopRegretTests(unittest.TestCase):
                                   'architect': 'A', 'builder': 'B', 'reviewer': 'R',
                                   'max_attempts': 5, 'escalation': 'human'},
                 },
-                'compute_budget': {'hard_cap_usd_cents': 2000, 'max_tokens': 100000, 'max_cpu_minutes': 60,
+                'compute_budget': {'max_cpu_minutes': 60,
                                    'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100},
                 'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
-                'regret_policy': {'failure_cost_usd_cents': 800_000, 'target_gap_cost_usd_cents': 5_000,
-                                  'max_defect_risk_ppm': 5_000, 'min_net_evi_usd_cents': 20,
-                                  'stale_reverify_cost_usd_cents': 100},
+                'regret_policy': {'failure_weight': 800_000, 'target_gap_weight': 5_000,
+                                  'max_defect_risk_ppm': 5_000, 'min_net_evi': 20,
+                                  'stale_reverify_weight': 100},
             }
             nodes = compile_dag(parse_dag(dag_txt.encode('utf-8')))
             validate_plan(plan, nodes, epoch=1)
             with self.assertRaises(ValueError):
-                validate_plan({**plan, 'regret_policy': {'failure_cost_usd_cents': -5}}, nodes, epoch=1)
+                validate_plan({**plan, 'regret_policy': {'failure_weight': -5}}, nodes, epoch=1)
 
             (chip / 'governance/plan.json').write_bytes(canonical(plan))
             (chip / 'verify/run_work.py').write_text(

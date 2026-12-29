@@ -1,10 +1,10 @@
-"""Stage-1 Pre-HG1 specification interview (`prism-interview` / `prism.intent-spec/v1`).
+"""Stage-1 Pre-HG1 specification interview (`prism-interview` / `prism.intent-spec/v2`).
 
 Pure functional core module (zero I/O, zero floats, 100% chip/PDK-agnostic):
-- Validates `prism.intent-spec/v1` including exact scaled-integer comparators
+- Validates `prism.intent-spec/v2` including exact scaled-integer comparators
   (`min`, `max`, `eq`, `range`, `enum`), numeric/unit display consistency,
   structured measurement definitions, verification bindings, platform metadata,
-  evidence provenance refs, token spend cap, and frozen interview policy.
+  evidence provenance refs, CPU limit, and frozen interview policy.
 - Detects cross-dimension and platform contradictions (e.g. excluded PDK/shuttle,
   conflicting supply rails, pin limits, missing measurement definitions).
 - Scores ambiguity across 6 Mixed-Signal IC dimensions in integer permille,
@@ -17,7 +17,7 @@ from typing import Any
 from .analysis import text, vendor
 from .canonical import canonical, digest, fields, hex_digest
 
-INTENT_SCHEMA = 'prism.intent-spec/v1'
+INTENT_SCHEMA = 'prism.intent-spec/v2'
 INTERVIEW_GATE_SCHEMA = 'prism.interview-gate/v1'
 
 DIMENSION_WEIGHTS: dict[str, int] = {
@@ -71,7 +71,6 @@ QUESTION_KINDS = ('blocking', 'deferred', 'advisory', 'awaiting_evidence')
 SPEC_COMPARATORS = ('min', 'max', 'eq', 'range', 'enum')
 DEFAULT_MAX_AMBIGUITY_PERMILLE = 150
 DEFAULT_MIN_DIMENSION_CLARITY_PERMILLE = 700
-_BILLING_MODES = ('metered', 'subscription', 'included')
 
 
 def _is_placeholder_text(value: object) -> bool:
@@ -87,18 +86,9 @@ def _is_placeholder_text(value: object) -> bool:
     )
 
 
-def _spend_cap_satisfied(spend_cap: dict[str, Any]) -> bool:
-    """Distinguish flat-rate/subscription ($0 extra API spend) from metered API budgets (PHY-004)."""
-    usd = spend_cap.get('hard_cap_usd_cents')
-    cpu = spend_cap.get('max_cpu_minutes')
-    if type(usd) is not int or type(cpu) is not int or cpu <= 0 or usd < 0:
-        return False
-    mode = spend_cap.get('billing_mode', 'metered')
-    if mode not in _BILLING_MODES:
-        return False
-    if mode in ('subscription', 'included'):
-        return True
-    return usd > 0
+def _compute_budget_satisfied(compute_budget: dict[str, Any]) -> bool:
+    cpu = compute_budget.get('max_cpu_minutes')
+    return type(cpu) is int and cpu > 0
 
 
 def _clean_line(val: object, label: str, max_len: int = 240) -> str:
@@ -384,7 +374,10 @@ def scaled_margin_ppm(measured_scaled: int, limit_scaled: int, direction: str, u
 
 
 def validate_intent_spec(intent_spec: dict[str, Any]) -> str:
-    """Validate Stage-1 IntentSpec (`prism.intent-spec/v1`) and return its canonical SHA-256."""
+    """Validate Stage-1 IntentSpec (`prism.intent-spec/v2`) and return its canonical SHA-256."""
+    if isinstance(intent_spec, dict) and ('spend_cap' in intent_spec or intent_spec.get('schema') == 'prism.intent-spec/v1'):
+        raise ValueError('Legacy Interview: remove spend_cap, reconfirm CPU and attempt limits and regenerate '
+                         'the intent with compute_budget. Use the pinned engine for frozen projects.')
     if not isinstance(intent_spec, dict) or intent_spec.get('schema') != INTENT_SCHEMA:
         raise ValueError('unsupported intent spec schema')
     allowed = {
@@ -396,7 +389,7 @@ def validate_intent_spec(intent_spec: dict[str, Any]) -> str:
         'dimensions',
         'specifications',
         'tradeoff_hierarchy',
-        'spend_cap',
+        'compute_budget',
     }
     for opt in (
         'exclusions',
@@ -639,7 +632,9 @@ def validate_intent_spec(intent_spec: dict[str, Any]) -> str:
             for b_idx, vb in enumerate(vbs, 1):
                 if not isinstance(vb, dict):
                     raise ValueError(f'specification {sid}.verification_bindings[{b_idx}] must be an object')
-                vb_allowed = {k for k in ('contract_path', 'feasibility_bound_id', 'work', 'check', 'corner') if k in vb}
+                vb_allowed = {k for k in ('contract_path', 'feasibility_bound_id', 'work', 'integration', 'check', 'corner') if k in vb}
+                if 'work' in vb and 'integration' in vb:
+                    raise ValueError('ambiguous node binding')
                 if not vb_allowed:
                     raise ValueError(f'specification {sid}.verification_bindings[{b_idx}] cannot be empty')
                 fields(vb, vb_allowed, f'specifications[{idx}].verification_bindings[{b_idx}]')
@@ -696,19 +691,12 @@ def validate_intent_spec(intent_spec: dict[str, Any]) -> str:
     for k in ('non_negotiable', 'acceptable_compromises', 'delegated_to_ai', 'frozen_at_hg1'):
         _string_list(th[k], f'tradeoff_hierarchy.{k}', allow_empty=True, max_items=24)
 
-    sc = intent_spec['spend_cap']
-    sc_allowed = {'hard_cap_usd_cents', 'max_cpu_minutes'}
-    if isinstance(sc, dict):
-        for sc_opt in ('billing_mode', 'max_tokens'):
-            if sc_opt in sc:
-                sc_allowed.add(sc_opt)
-    fields(sc, sc_allowed, 'intent_spec.spend_cap')
-    _safe_int(sc['hard_cap_usd_cents'], 'spend_cap.hard_cap_usd_cents', 0, 100_000_000)
-    _safe_int(sc['max_cpu_minutes'], 'spend_cap.max_cpu_minutes', 0, 1_000_000)
-    if 'max_tokens' in sc:
-        _safe_int(sc['max_tokens'], 'spend_cap.max_tokens', 1, 10**12)
-    if 'billing_mode' in sc and sc['billing_mode'] not in _BILLING_MODES:
-        raise ValueError(f'spend_cap.billing_mode must be one of {", ".join(_BILLING_MODES)}')
+    sc = intent_spec['compute_budget']
+    from .compute_budget import reject_legacy_budget
+    reject_legacy_budget(sc)
+    sc_allowed = {'max_cpu_minutes'}
+    fields(sc, sc_allowed, 'intent_spec.compute_budget')
+    _safe_int(sc['max_cpu_minutes'], 'compute_budget.max_cpu_minutes', 0, 1_000_000)
 
     if 'exclusions' in intent_spec:
         if not isinstance(intent_spec['exclusions'], list):
@@ -929,9 +917,9 @@ def evaluate_interview_ambiguity(
         missing_requirements.append('at_least_one_hard_specification_required')
     if not intent_spec['tradeoff_hierarchy']['non_negotiable']:
         missing_requirements.append('tradeoff_non_negotiable_required')
-    sc = intent_spec['spend_cap']
-    if not _spend_cap_satisfied(sc):
-        missing_requirements.append('positive_spend_cap_required')
+    sc = intent_spec['compute_budget']
+    if not _compute_budget_satisfied(sc):
+        missing_requirements.append('positive_compute_budget_required')
 
     contradictions = detect_intent_contradictions(intent_spec)
     measurement_issues = (
@@ -957,9 +945,9 @@ def evaluate_interview_ambiguity(
         structural_penalties['tradeoff_hierarchy'] = (
             '最優先で死守する制約（面積・電力・安定性など）の優先順位を指定してください。'
         )
-    if not _spend_cap_satisfied(sc):
+    if not _compute_budget_satisfied(sc):
         structural_penalties['resource_abort_policy'] = (
-            '自律探索に投入を許可する最大リソース上限（従量管理は正の hard_cap_usd_cents、定額契約で追加上限なし 0 の場合は billing_mode: "subscription" と正の max_cpu_minutes）を指定してください。'
+            '設計探索に使えるCPU時間の上限を分単位で指定してください。'
         )
 
     weighted_sum = 0
@@ -1317,12 +1305,12 @@ def check_planning_essentials(
         })
 
     cb = plan.get('compute_budget') if isinstance(plan, dict) else None
-    has_spend = isinstance(cb, dict) and _spend_cap_satisfied(cb)
+    has_spend = isinstance(cb, dict) and _compute_budget_satisfied(cb)
     if not has_spend:
         missing.append({
-            'field': 'spend_cap',
-            'label': '支出・計算資源の上限',
-            'next_action': 'governance/plan.json の compute_budget に正の hard_cap_usd_cents（定額契約で追加上限 0 の場合は billing_mode: "subscription"）と正の max_cpu_minutes を記入してください',
+            'field': 'compute_budget',
+            'label': '計算時間の上限',
+            'next_action': 'governance/plan.json の compute_budget に max_cpu_minutes を正の整数で指定してください。',
         })
 
     gates = plan.get('atomic_gates') if isinstance(plan, dict) else None
@@ -1392,7 +1380,7 @@ def synthesize_skipped_intent(
     floorplan_text: str | None,
     plan: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Build a canonical `prism.intent-spec/v1` from committed governance/ when interview is skipped."""
+    """Build a canonical `prism.intent-spec/v2` from committed governance/ when interview is skipped."""
     ess = check_planning_essentials(contract=contract, budget=budget, floorplan_text=floorplan_text, plan=plan)
     if not ess['ok']:
         labels = ', '.join(f'{m["field"]} ({m["label"]})' for m in ess['missing'])
@@ -1454,14 +1442,9 @@ def synthesize_skipped_intent(
         })
 
     dim_ready = ess.get('dimension_ready') or {}
-    spend_cap_doc: dict[str, Any] = {
-        'hard_cap_usd_cents': int(cb['hard_cap_usd_cents']),
+    compute_budget_doc: dict[str, Any] = {
         'max_cpu_minutes': int(cb['max_cpu_minutes']),
     }
-    if 'billing_mode' in cb:
-        spend_cap_doc['billing_mode'] = str(cb['billing_mode'])
-    if 'max_tokens' in cb and type(cb['max_tokens']) is int and cb['max_tokens'] > 0:
-        spend_cap_doc['max_tokens'] = int(cb['max_tokens'])
 
     doc: dict[str, Any] = {
         'schema': INTENT_SCHEMA,
@@ -1490,7 +1473,7 @@ def synthesize_skipped_intent(
             'delegated_to_ai': ['Block circuit topology, transistor sizing, and cell layout within write_scope'],
             'frozen_at_hg1': ['governance/* contracts, budgets, plan.json, and verify/* testbenches'],
         },
-        'spend_cap': spend_cap_doc,
+        'compute_budget': compute_budget_doc,
     }
     validate_intent_spec(doc)
     return doc

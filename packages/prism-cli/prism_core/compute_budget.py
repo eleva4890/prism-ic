@@ -11,9 +11,8 @@ from typing import Any
 
 from .canonical import digest, fields, hex_digest
 
-ACCOUNTING_SCHEMA = 'prism.compute-budget-accounting/v1'
-STATUS_SCHEMA = 'prism.compute-budget-status/v1'
-BILLING_MODES = ('metered', 'subscription', 'included')
+ACCOUNTING_SCHEMA = 'prism.compute-budget-accounting/v2'
+STATUS_SCHEMA = 'prism.compute-budget-status/v2'
 MS_PER_MINUTE = 60_000
 
 
@@ -47,6 +46,20 @@ def _require_pct_bounds(warn_pct: Any, stop_pct: Any) -> tuple[int, int]:
     return warn_pct, stop_pct
 
 
+def require_hg2_cpu(minutes: int, spent_ms: int, *, completed=False) -> None:
+    maximum = require_pos_int(minutes, 'hg2_cpu_minutes') * MS_PER_MINUTE
+    if require_nonneg_int(spent_ms, 'hg2.spent_cpu_ms') > maximum - int(not completed):
+        raise ValueError('compute_budget_exceeded:hg2_cpu_minutes')
+
+
+def reject_legacy_budget(policy):
+    if isinstance(policy, dict) and policy.keys() & {
+        'billing_mode', 'max_tokens', 'hard_cap_usd_cents', 'spent_usd_cents', 'remaining_usd_cents', 'spent_tokens',
+    }:
+        raise ValueError('Legacy budget settings: remove monetary and token fields and reconfirm CPU limits '
+                         'before freeze. Use the pinned Engine for frozen projects.')
+
+
 def extract_plan_budget_policy(
     plan: dict[str, Any],
     *,
@@ -57,17 +70,8 @@ def extract_plan_budget_policy(
     if not isinstance(plan, dict) or not isinstance(plan.get('compute_budget'), dict):
         raise ValueError('frozen plan missing compute_budget policy')
     cb = plan['compute_budget']
-    billing_mode = cb.get('billing_mode', 'metered')
-    if not isinstance(billing_mode, str) or billing_mode not in BILLING_MODES:
-        raise ValueError('compute_budget.billing_mode must be metered, subscription, or included')
-
-    if billing_mode in ('subscription', 'included'):
-        hard_cap_usd = require_nonneg_int(cb.get('hard_cap_usd_cents'), 'compute_budget.hard_cap_usd_cents')
-    else:
-        hard_cap_usd = require_pos_int(cb.get('hard_cap_usd_cents'), 'compute_budget.hard_cap_usd_cents')
-
+    reject_legacy_budget(cb)
     max_cpu = require_pos_int(cb.get('max_cpu_minutes'), 'compute_budget.max_cpu_minutes')
-    max_tokens = require_pos_int(cb.get('max_tokens'), 'compute_budget.max_tokens')
     warn_pct, stop_pct = _require_pct_bounds(cb.get('warn_pct'), cb.get('stop_pct'))
 
     if max_attempts is not None:
@@ -96,11 +100,10 @@ def extract_plan_budget_policy(
     )
 
     return {
-        'billing_mode': billing_mode,
-        'hard_cap_usd_cents': hard_cap_usd,
         'max_cpu_minutes': max_cpu,
         'pre_hg1_max_cpu_minutes': pre_hg1_max_cpu,
-        'max_tokens': max_tokens,
+        **({'hg2_cpu_minutes': require_pos_int(cb['hg2_cpu_minutes'], 'hg2_cpu_minutes')}
+           if 'hg2_cpu_minutes' in cb else {}),
         'max_attempts': eff_max_attempts,
         'warn_pct': warn_pct,
         'stop_pct': stop_pct,
@@ -158,15 +161,15 @@ def evaluate_compute_budget(
     *,
     spent_cpu_ms: int | None = None,
     spent_cpu_minutes: int | None = None,
-    spent_usd_cents: int = 0,
     attempts_used: int = 0,
-    spent_tokens: int | None = None,
     usage_verified: bool = True,
     enforce_stop_pct: bool = True,
     pre_hg1: bool = False,
+    final_verification: bool = False,
+    completing: bool = False,
     label_prefix: str = 'budget',
 ) -> dict[str, Any]:
-    """Evaluate all four compute budget axes using exact integer arithmetic only.
+    """Evaluate CPU usage and trial counts using exact integer arithmetic only.
 
     Boundary rules (C05 B-1):
     - ``spent == cap`` (or ``spent * 100 == cap * stop_pct``): allowed (``OK`` or ``WARN``, ``hard_stop=False``).
@@ -176,37 +179,18 @@ def evaluate_compute_budget(
     """
     if not isinstance(policy, dict):
         raise ValueError('compute budget policy must be a mapping')
+    reject_legacy_budget(policy)
     if type(usage_verified) is not bool:
         raise ValueError(f'expected bool for {label_prefix}.usage_verified')
-
-    if 'billing_mode' in policy:
-        billing_mode_raw = policy['billing_mode']
-        if not isinstance(billing_mode_raw, str) or billing_mode_raw not in BILLING_MODES:
-            raise ValueError('compute_budget.billing_mode must be metered, subscription, or included')
-        billing_mode = billing_mode_raw
-        allow_zero_usd = billing_mode in ('subscription', 'included')
-    else:
-        billing_mode = 'metered'
-        allow_zero_usd = True  # HG2 layer0.budget_accounting omits billing_mode even for subscription plans
-
-    if allow_zero_usd:
-        hard_cap_usd = require_nonneg_int(policy.get('hard_cap_usd_cents'), f'{label_prefix}.hard_cap_usd_cents')
-    else:
-        hard_cap_usd = require_pos_int(policy.get('hard_cap_usd_cents'), f'{label_prefix}.hard_cap_usd_cents')
 
     max_cpu_minutes = require_pos_int(policy.get('max_cpu_minutes'), f'{label_prefix}.max_cpu_minutes')
     max_attempts = require_pos_int(policy.get('max_attempts'), f'{label_prefix}.max_attempts')
 
-    max_tokens: int | None = None
-    if 'max_tokens' in policy:
-        max_tokens = require_pos_int(policy['max_tokens'], f'{label_prefix}.max_tokens')
-
     warn_raw = policy.get('warn_pct', 80)
     stop_raw = policy.get('stop_pct', 100)
     warn_pct, stop_pct = _require_pct_bounds(warn_raw, stop_raw)
-    eff_stop_pct = stop_pct if enforce_stop_pct else 100
+    eff_stop_pct = stop_pct if enforce_stop_pct and not completing else 100
 
-    usd_used = require_nonneg_int(spent_usd_cents, f'{label_prefix}.spent_usd_cents')
     att_used = require_nonneg_int(attempts_used, f'{label_prefix}.attempts_used')
 
     if spent_cpu_ms is not None and spent_cpu_minutes is not None:
@@ -224,10 +208,6 @@ def evaluate_compute_budget(
     else:
         raise ValueError(f'expected nonnegative int for {label_prefix}.spent_cpu_minutes')
 
-    tok_used: int | None = None
-    if spent_tokens is not None:
-        tok_used = require_nonneg_int(spent_tokens, f'{label_prefix}.spent_tokens')
-
     violations: list[str] = []
     warnings: list[str] = []
 
@@ -236,6 +216,13 @@ def evaluate_compute_budget(
 
     # 1. CPU axis (exact integer comparison in ms or minutes)
     max_cpu_ms = max_cpu_minutes * MS_PER_MINUTE
+    if final_verification and (pre_hg1 or not policy.get('hg2_cpu_minutes')):
+        raise ValueError('HG2 verification needs its own frozen CPU reserve')
+    if enforce_stop_pct and not pre_hg1 and not final_verification and policy.get('hg2_cpu_minutes'):
+        reserve = require_pos_int(policy['hg2_cpu_minutes'], 'hg2_cpu_minutes')
+        if cpu_ms_used > max_cpu_ms - reserve * MS_PER_MINUTE - int(not completing):
+            violations.append('compute_budget_exceeded:hg2_cpu_reserve')
+    cpu_stop_pct = 100 if final_verification else eff_stop_pct
     if pre_hg1:
         pre = evaluate_pre_hg1_budget(policy, spent_pre_hg1_cpu_ms=cpu_ms_used)
         max_cpu_minutes = pre['pre_hg1_max_cpu_minutes']
@@ -245,50 +232,31 @@ def evaluate_compute_budget(
         elif pre['status'] == 'WARN':
             warnings.append('compute_budget_warning:pre_hg1_cpu_minutes')
     elif use_ms_precision:
-        if cpu_ms_used * 100 > max_cpu_ms * eff_stop_pct:
-            if eff_stop_pct == 100:
+        if cpu_ms_used * 100 > max_cpu_ms * cpu_stop_pct:
+            if cpu_stop_pct == 100:
                 violations.append(f'compute_budget_exceeded:cpu_minutes ({cpu_min_used} > {max_cpu_minutes})')
             else:
                 violations.append(
-                    f'compute_budget_exceeded:cpu_minutes ({cpu_ms_used}ms > {max_cpu_minutes}m * {eff_stop_pct}%)'
+                    f'compute_budget_exceeded:cpu_minutes ({cpu_ms_used}ms > {max_cpu_minutes}m * {cpu_stop_pct}%)'
                 )
         elif cpu_ms_used * 100 >= max_cpu_ms * warn_pct:
             warnings.append(f'compute_budget_warning:cpu_minutes ({cpu_ms_used}ms >= {max_cpu_minutes}m * {warn_pct}%)')
     else:
-        if cpu_min_used * 100 > max_cpu_minutes * eff_stop_pct:
-            if eff_stop_pct == 100:
+        if cpu_min_used * 100 > max_cpu_minutes * cpu_stop_pct:
+            if cpu_stop_pct == 100:
                 violations.append(f'compute_budget_exceeded:cpu_minutes ({cpu_min_used} > {max_cpu_minutes})')
             else:
                 violations.append(
-                    f'compute_budget_exceeded:cpu_minutes ({cpu_min_used} > {max_cpu_minutes} * {eff_stop_pct}%)'
+                    f'compute_budget_exceeded:cpu_minutes ({cpu_min_used} > {max_cpu_minutes} * {cpu_stop_pct}%)'
                 )
         elif cpu_min_used * 100 >= max_cpu_minutes * warn_pct:
             warnings.append(f'compute_budget_warning:cpu_minutes ({cpu_min_used} >= {max_cpu_minutes} * {warn_pct}%)')
 
-    # 2. USD cents axis (billing_mode subscription/included may carry hard_cap_usd_cents == 0)
-    if usd_used * 100 > hard_cap_usd * eff_stop_pct:
-        if eff_stop_pct == 100 or hard_cap_usd == 0:
-            violations.append(f'compute_budget_exceeded:usd_cents ({usd_used} > {hard_cap_usd})')
-        else:
-            violations.append(f'compute_budget_exceeded:usd_cents ({usd_used} > {hard_cap_usd} * {eff_stop_pct}%)')
-    elif hard_cap_usd > 0 and usd_used * 100 >= hard_cap_usd * warn_pct:
-        warnings.append(f'compute_budget_warning:usd_cents ({usd_used} >= {hard_cap_usd} * {warn_pct}%)')
-
-    # 3. Attempts axis (exact integer comparison attempts_used > max_attempts)
+    # 2. Attempts axis (exact integer comparison attempts_used > max_attempts)
     if att_used > max_attempts:
         violations.append(f'compute_budget_exceeded:attempts ({att_used} > {max_attempts})')
     elif att_used * 100 >= max_attempts * warn_pct:
         warnings.append(f'compute_budget_warning:attempts ({att_used} >= {max_attempts} * {warn_pct}%)')
-
-    # 4. Tokens axis (evaluated whenever both max_tokens and spent_tokens are supplied)
-    if max_tokens is not None and tok_used is not None:
-        if tok_used * 100 > max_tokens * eff_stop_pct:
-            if eff_stop_pct == 100:
-                violations.append(f'compute_budget_exceeded:tokens ({tok_used} > {max_tokens})')
-            else:
-                violations.append(f'compute_budget_exceeded:tokens ({tok_used} > {max_tokens} * {eff_stop_pct}%)')
-        elif tok_used * 100 >= max_tokens * warn_pct:
-            warnings.append(f'compute_budget_warning:tokens ({tok_used} >= {max_tokens} * {warn_pct}%)')
 
     if not usage_verified:
         status = 'UNVERIFIED'
@@ -306,25 +274,17 @@ def evaluate_compute_budget(
     limits: dict[str, int] = {
         'max_cpu_minutes': max_cpu_minutes,
         'max_cpu_ms': max_cpu_ms,
-        'hard_cap_usd_cents': hard_cap_usd,
         'max_attempts': max_attempts,
     }
     usage: dict[str, int] = {
         'spent_cpu_ms': cpu_ms_used,
         'spent_cpu_minutes': cpu_min_used,
-        'spent_usd_cents': usd_used,
         'attempts_used': att_used,
     }
-    if max_tokens is not None:
-        limits['max_tokens'] = max_tokens
-    if tok_used is not None:
-        usage['spent_tokens'] = tok_used
-
     return {
         'schema': STATUS_SCHEMA,
         'status': status,
         'hard_stop': hard_stop,
-        'billing_mode': billing_mode,
         'warn_pct': warn_pct,
         'stop_pct': eff_stop_pct,
         'usage_verified': usage_verified,
@@ -339,9 +299,8 @@ def evaluate_compute_budget_compliance(budget_accounting: dict[str, Any]) -> lis
     """HG2 Layer-0 compatibility wrapper over ``evaluate_compute_budget`` (100% hard-cap rule)."""
     if not isinstance(budget_accounting, dict):
         raise ValueError('budget_accounting must be a mapping')
+    reject_legacy_budget(budget_accounting)
     for req_key in (
-        'hard_cap_usd_cents',
-        'spent_usd_cents',
         'max_cpu_minutes',
         'spent_cpu_minutes',
         'attempts_used',
@@ -350,7 +309,6 @@ def evaluate_compute_budget_compliance(budget_accounting: dict[str, Any]) -> lis
         if req_key not in budget_accounting:
             raise ValueError(f'missing required compute budget field: budget.{req_key}')
 
-    # RA-02: Never default missing usage_verified to True, and never drop max_tokens when spent_tokens is missing.
     # Always validate all numeric/optional field types BEFORE returning violations so malformed types raise ValueError.
     leading_violations: list[str] = []
     if 'usage_verified' not in budget_accounting:
@@ -362,32 +320,18 @@ def evaluate_compute_budget_compliance(budget_accounting: dict[str, Any]) -> lis
             raise ValueError('expected bool for budget.usage_verified')
 
     policy: dict[str, Any] = {
-        'hard_cap_usd_cents': budget_accounting['hard_cap_usd_cents'],
         'max_cpu_minutes': budget_accounting['max_cpu_minutes'],
         'max_attempts': budget_accounting['max_attempts'],
     }
-    if 'billing_mode' in budget_accounting:
-        policy['billing_mode'] = budget_accounting['billing_mode']
-    extra_violations: list[str] = []
-    if 'max_tokens' in budget_accounting:
-        policy['max_tokens'] = require_pos_int(budget_accounting['max_tokens'], 'budget.max_tokens')
-        if 'spent_tokens' not in budget_accounting:
-            extra_violations.append('compute_budget_unverified: budget.spent_tokens missing while max_tokens is set')
-    spent_tokens_val: int | None = None
-    if 'spent_tokens' in budget_accounting:
-        spent_tokens_val = require_nonneg_int(budget_accounting['spent_tokens'], 'budget.spent_tokens')
-
     res = evaluate_compute_budget(
         policy,
         spent_cpu_minutes=budget_accounting['spent_cpu_minutes'],
-        spent_usd_cents=budget_accounting['spent_usd_cents'],
         attempts_used=budget_accounting['attempts_used'],
-        spent_tokens=spent_tokens_val,
         usage_verified=usage_verified,
         enforce_stop_pct=False,
         label_prefix='budget',
     )
-    return [*leading_violations, *list(res['violations']), *extra_violations]
+    return [*leading_violations, *res['violations']]
 
 
 def build_accounting_document(
@@ -396,16 +340,12 @@ def build_accounting_document(
     spent_cpu_ms: int,
     attempts_used: int,
     attempts_by_work: dict[str, int],
-    spent_usd_cents: int = 0,
-    spent_tokens: int = 0,
     prior_epochs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a canonical, tamper-evident external compute budget accounting document."""
     ep = require_pos_int(epoch, 'accounting.epoch')
     cpu_ms = require_nonneg_int(spent_cpu_ms, 'accounting.spent_cpu_ms')
     att = require_nonneg_int(attempts_used, 'accounting.attempts_used')
-    usd = require_nonneg_int(spent_usd_cents, 'accounting.spent_usd_cents')
-    tok = require_nonneg_int(spent_tokens, 'accounting.spent_tokens')
     if not isinstance(attempts_by_work, dict):
         raise ValueError('accounting.attempts_by_work must be a mapping')
     clean_by_work = {
@@ -423,15 +363,11 @@ def build_accounting_document(
                         str(wk): require_nonneg_int(wv, f'epochs.{ek}.attempts_by_work.{wk}')
                         for wk, wv in sorted((ev.get('attempts_by_work') or {}).items())
                     },
-                    'spent_usd_cents': require_nonneg_int(ev.get('spent_usd_cents', 0), f'epochs.{ek}.spent_usd_cents'),
-                    'spent_tokens': require_nonneg_int(ev.get('spent_tokens', 0), f'epochs.{ek}.spent_tokens'),
                 }
     epochs_map[str(ep)] = {
         'spent_cpu_ms': cpu_ms,
         'attempts_used': att,
         'attempts_by_work': clean_by_work,
-        'spent_usd_cents': usd,
-        'spent_tokens': tok,
     }
     body: dict[str, Any] = {
         'schema': ACCOUNTING_SCHEMA,
@@ -440,8 +376,6 @@ def build_accounting_document(
         'spent_cpu_minutes': cpu_ms_to_minutes_ceil(cpu_ms),
         'attempts_used': att,
         'attempts_by_work': clean_by_work,
-        'spent_usd_cents': usd,
-        'spent_tokens': tok,
         'epochs': epochs_map,
     }
     return {**body, 'accounting_sha256': digest(body)}
@@ -453,7 +387,7 @@ def validate_accounting_document(doc: dict[str, Any], *, epoch: int) -> tuple[di
     if not isinstance(doc, dict):
         raise ValueError('compute budget accounting document must be a JSON object')
     if doc.get('schema') != ACCOUNTING_SCHEMA:
-        raise ValueError('unsupported compute budget accounting schema')
+        raise ValueError('unsupported compute budget accounting schema: use the pinned engine for frozen projects; reconfirm CPU limits and regenerate for unfrozen projects')
     if 'accounting_sha256' not in doc:
         raise ValueError('missing required accounting_sha256 in compute budget accounting ledger')
     recorded_sha = hex_digest(doc['accounting_sha256'], 'accounting_sha256')
@@ -468,8 +402,6 @@ def validate_accounting_document(doc: dict[str, Any], *, epoch: int) -> tuple[di
         'spent_cpu_minutes',
         'attempts_used',
         'attempts_by_work',
-        'spent_usd_cents',
-        'spent_tokens',
         'epochs',
     }
     if set(body.keys()) != required_fields:
@@ -481,8 +413,6 @@ def validate_accounting_document(doc: dict[str, Any], *, epoch: int) -> tuple[di
     if top_min != cpu_ms_to_minutes_ceil(top_cpu):
         raise ValueError('inconsistent accounting.spent_cpu_minutes')
     top_att = require_nonneg_int(body['attempts_used'], 'accounting.attempts_used')
-    top_usd = require_nonneg_int(body['spent_usd_cents'], 'accounting.spent_usd_cents')
-    top_tok = require_nonneg_int(body['spent_tokens'], 'accounting.spent_tokens')
     raw_by_work = body['attempts_by_work']
     if not isinstance(raw_by_work, dict):
         raise ValueError('accounting.attempts_by_work must be a mapping')
@@ -494,16 +424,12 @@ def validate_accounting_document(doc: dict[str, Any], *, epoch: int) -> tuple[di
         'spent_cpu_ms': top_cpu,
         'attempts_used': top_att,
         'attempts_by_work': top_by_work,
-        'spent_usd_cents': top_usd,
-        'spent_tokens': top_tok,
     }
 
     epoch_entry_fields = {
         'spent_cpu_ms',
         'attempts_used',
         'attempts_by_work',
-        'spent_usd_cents',
-        'spent_tokens',
     }
     epochs_map: dict[str, dict[str, Any]] = {}
     raw_epochs = body['epochs']
@@ -524,8 +450,6 @@ def validate_accounting_document(doc: dict[str, Any], *, epoch: int) -> tuple[di
                 str(wk): require_nonneg_int(wv, f'epochs.{ek}.attempts_by_work.{wk}')
                 for wk, wv in sorted(raw_bw.items())
             },
-            'spent_usd_cents': require_nonneg_int(ev['spent_usd_cents'], f'epochs.{ek}.spent_usd_cents'),
-            'spent_tokens': require_nonneg_int(ev['spent_tokens'], f'epochs.{ek}.spent_tokens'),
         }
     if str(top_ep) not in epochs_map:
         raise ValueError(f'missing current epoch {top_ep} in compute budget accounting.epochs')
@@ -538,8 +462,6 @@ def validate_accounting_document(doc: dict[str, Any], *, epoch: int) -> tuple[di
             'spent_cpu_ms': 0,
             'attempts_used': 0,
             'attempts_by_work': {},
-            'spent_usd_cents': 0,
-            'spent_tokens': 0,
         },
     )
     return (
@@ -547,8 +469,6 @@ def validate_accounting_document(doc: dict[str, Any], *, epoch: int) -> tuple[di
             'spent_cpu_ms': entry['spent_cpu_ms'],
             'attempts_used': entry['attempts_used'],
             'attempts_by_work': dict(entry['attempts_by_work']),
-            'spent_usd_cents': entry['spent_usd_cents'],
-            'spent_tokens': entry['spent_tokens'],
         },
         epochs_map,
     )

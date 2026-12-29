@@ -349,11 +349,11 @@ def _evidence_summary(raw):
             'recommended_transition': _text(reg, 'recommended_transition', 48),
             'dominant_uncertainty': _text(reg, 'dominant_uncertainty', 40),
             'joint_defect_risk_ppm': number(reg.get('joint_defect_risk_ppm', 0)),
-            'stop_loss_cents': number(reg.get('stop_loss_cents', 0)),
-            'verify_net_cents': signed_int(reg.get('verify_net_cents', 0)),
-            'micro_net_cents': signed_int(reg.get('micro_net_cents', 0)),
-            'meso_net_cents': signed_int(reg.get('meso_net_cents', 0)),
-            'macro_net_cents': signed_int(reg.get('macro_net_cents', 0)),
+            'stop_loss_points': number(reg.get('stop_loss_points', 0)),
+            'verify_net_points': signed_int(reg.get('verify_net_points', 0)),
+            'micro_net_points': signed_int(reg.get('micro_net_points', 0)),
+            'meso_net_points': signed_int(reg.get('meso_net_points', 0)),
+            'macro_net_points': signed_int(reg.get('macro_net_points', 0)),
             'rationale': _text(reg, 'rationale', 200),
         }
     return out

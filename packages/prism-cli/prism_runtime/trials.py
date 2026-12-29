@@ -1,5 +1,8 @@
 """Materialize a one-file candidate in Git's object store. Never move HEAD, stage or check out data."""
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from prism_core.schemas import validate_structured_output
 
 from prism_core.canonical import commit_sha, hex_digest
 from .git_snapshot import Source, read_tree, git
@@ -203,3 +206,18 @@ class Trial:
         if tree != expected:
             raise ValueError('candidate violates write_scope')
         return cls(source, revision, path, body)
+
+
+def materialize_optional_patch(
+    root: Path | str, parent_commit: str, patch: dict[str, Any] | None, *, plan: dict[str, Any], work_id: str,
+) -> tuple[str, str | None]:
+    """Validate an optional structured ``work_design_patch`` and materialize an unreferenced Git commit."""
+    if patch is None:
+        return parent_commit, None
+    val = validate_structured_output('work_design_patch', patch, plan=plan, work_id=work_id)
+    if not val['valid']:
+        first_err = val['errors'][0]['message'] if val['errors'] else 'invalid work_design_patch'
+        raise ValueError(f'invalid work_design_patch: {first_err}')
+    patch_sha = str(val['payload_sha256'])
+    file_updates = {str(entry['path']): str(entry['content']).encode('utf-8') for entry in patch['files']}
+    return materialize_patch_commit(root, parent_commit, file_updates, work_id, patch_sha), patch_sha

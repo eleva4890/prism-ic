@@ -68,11 +68,8 @@ test('Pi session, HTTP chat, event redaction and shutdown', { skip: !process.env
   const budget = { ...event, usage: { costUsd: 0.125, tokens: 123 }, limits: { costUsd: { soft: 0.1 }, tokens: { hard: 200 } } };
   events['workflow:budget-event'](budget);
   events['workflow:budget-event']({ ...budget, sessionId: 'another', usage: { tokens: 42 } });
-  await wait(async () => (await state()).usage);
-  assert.deepEqual((await state()).usage, { run: 1, rows: [
-    { metric: 'tokens', kind: 'hard', value: 123, limit: 200 },
-    { metric: 'costUsd', kind: 'soft', value: 0.125, limit: 0.1 },
-  ] });
+  assert.equal((await state()).usage, null);
+  assert.doesNotMatch(JSON.stringify(await state()), /costUsd|"tokens"/);
   const first = await send('電力を確認');
   await send('次に面積を確認');
   assert.equal(hooks.before_agent_start({}, {sessionManager: { getSessionId: () => 'another' }}), undefined);

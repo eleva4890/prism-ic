@@ -17,8 +17,9 @@ permissions:
   contents: read
 jobs:
   chip-gate:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Repository administrators select a disposable, isolated runner. No PR inputs.
+    runs-on: ${{ vars.PRISM_EDA_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ fromJSON(vars.PRISM_CI_TIMEOUT_MINUTES || '60') }}
     outputs:
       phase: ${{ steps.verify.outputs.phase }}
       result: ${{ steps.verify.outputs.result }}
@@ -39,14 +40,19 @@ jobs:
           test "$GITHUB_EVENT_NAME" = pull_request
           test "$HEAD_REPO" = "$GITHUB_REPOSITORY"
           [[ "$GITHUB_REF" =~ ^refs/pull/[0-9]+/merge$ ]]
-          # GitHub supplies both values. Copies and missing IDs always take the Oracle path.
+          [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$ENGINE_REPOSITORY" = eleva4890/prism-ic
+          test "$ENGINE_REF" = "$WORKFLOW_SHA"
+          echo "workflow_sha=$WORKFLOW_SHA" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_REPOSITORY" == eleva4890/prism-chip-template-public && "${GITHUB_REPOSITORY_ID:-}" == 1509984911 ]]; then
-            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
-            test "$ENGINE_REPOSITORY" = eleva4890/prism-ic
-            test "$ENGINE_REF" = "$WORKFLOW_SHA"
-            echo "workflow_sha=$WORKFLOW_SHA" >> "$GITHUB_OUTPUT"
             echo "template=true" >> "$GITHUB_OUTPUT"
           fi
+      - name: Confirm administrator pin before checkout
+        if: steps.scope.outputs.template != 'true'
+        env:
+          PIN: ${{ vars.PRISM_CI_SHA }}
+          CALLED: ${{ steps.scope.outputs.workflow_sha }}
+        run: test "$PIN" = "$CALLED"
       - name: Check out trusted PRISM engine
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -79,7 +85,12 @@ jobs:
           py="$RUNNER_TEMP/prism-env/bin/python"
           chip="$GITHUB_WORKSPACE/chip"
           test "$(git -C "$chip" rev-list --parents -1 "$MERGE_SHA")" = "$MERGE_SHA $BASE_SHA $HEAD_SHA"
-          if ! git -C "$chip" diff --quiet "$BASE_SHA" "$MERGE_SHA" -- governance verify workspace; then
+          # The official template's reviewed CPU-only budget migration is a
+          # single exact blob transition. Reject extra paths, mode changes,
+          # other plan bytes and any different starting revision.
+          migration=$':100644 100644 10f6937f4c8bf700ab83285ac6cf8d62409ec812 58853045f37411cc98490fa9b8bf2f1db73d2683 M\tgovernance/plan.json'
+          changes=$(git -C "$chip" diff --raw --no-abbrev --no-renames "$BASE_SHA" "$MERGE_SHA" -- governance verify workspace)
+          if [[ -n "$changes" && "$changes" != "$migration" ]]; then
             echo "::error::Starter inputs changed. Distribution checks cannot validate chip changes."
             exit 1
           fi
@@ -93,8 +104,40 @@ jobs:
               if key.startswith(('governance/', 'verify/', 'workspace/')) and not safe_path(Path(sys.argv[1]), key).is_file():
                   sys.exit(f'Missing starter input: {key}')
           PY
+      - name: Verify installed caller on derived chips
+        if: steps.scope.outputs.template != 'true'
+        working-directory: engine/packages/prism-cli
+        env:
+          CALLED: ${{ steps.scope.outputs.workflow_sha }}
+        run: |
+          unset PYTHONPATH PYTHONHOME
+          "$RUNNER_TEMP/prism-env/bin/python" -m prism_runtime sync --check --root "$GITHUB_WORKSPACE/chip" --ci-sha "$CALLED"
+      - name: Resolve protected verifier for Work changes
+        id: verifier
+        if: steps.scope.outputs.template != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRISM_FROZEN: ${{ vars.PRISM_FROZEN }}
+        run: |
+          branch="repositories/$GITHUB_REPOSITORY_ID/branches/prism%2Fverification%2Fepoch-1"
+          status=$(gh api -i "$branch" > "$RUNNER_TEMP/prism-branch" && echo ok || echo failed)
+          if [[ "$status" != ok ]]; then
+            # Only an explicit 404 on a pre-freeze, non-Work change permits L1.
+            head -1 "$RUNNER_TEMP/prism-branch" | grep -Eq '^HTTP/[^ ]+ 404( |$)'
+            git -C chip diff --quiet "$BASE_SHA" "$MERGE_SHA" -- workspace/cells
+            test "${PRISM_FROZEN:-}" = false
+            exit 0
+          fi
+          tip=$(gh api "$branch" --jq 'select(.protected == true) | .commit.sha')
+          git -C chip diff --quiet "$BASE_SHA" "$MERGE_SHA" -- . ':(exclude)workspace/cells/**'
+          git -C chip show "$BASE_SHA:governance/plan.json" | jq -e 'has("design_contract")' >/dev/null
+          [[ "$tip" =~ ^[0-9a-f]{40}$ ]]
+          git -C chip cat-file -e "$tip^{commit}"
+          echo "tip=$tip" >> "$GITHUB_OUTPUT"
       - name: Run deterministic PRISM chip gate (Pre-HG1 L1 or Post-HG1 Work DAG)
         id: verify
+        env:
+          PRISM_VERIFICATION_HEAD: ${{ steps.verifier.outputs.tip }}
         if: steps.scope.outputs.template != 'true'
         working-directory: engine/packages/prism-cli
         run: |
@@ -111,7 +154,7 @@ jobs:
               sys.exit("Expected a chip gate report")
           phase, result = d.get("phase"), d.get("result")
           keys = ("phase", "result", "error", "stop_reasons", "violations", "budget_stopped_works",
-                  "unverified_works", "unverified_integrations", "failed_works")
+                  "unverified_works", "unverified_integrations", "failed_works", "verification_release", "ci_compute_usage")
           summary = {k: d[k] for k in keys if k in d}
           if isinstance(d.get("l1"), dict) and isinstance(d["l1"].get("measurement"), dict):
               summary["blockers"] = d["l1"]["measurement"].get("blockers")
@@ -123,3 +166,10 @@ jobs:
           ' || parse_rc=$?
           if (( rc )); then exit "$rc"; fi
           exit "$parse_rc"
+      - name: Verify generation ${{ steps.verifier.outputs.tip }}
+        if: steps.verifier.outputs.tip != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INITIAL: ${{ steps.verifier.outputs.tip }}
+        run: |
+          test "$INITIAL" = "$(gh api "repositories/$GITHUB_REPOSITORY_ID/branches/prism%2Fverification%2Fepoch-1" --jq 'select(.protected == true) | .commit.sha')"

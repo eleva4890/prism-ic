@@ -34,7 +34,7 @@ def _git(root: Path, *args: str) -> str:
 
 def _sample_intent(epoch: int = 1) -> dict:
     doc = {
-        'schema': 'prism.intent-spec/v1',
+        'schema': 'prism.intent-spec/v2',
         'project': 'Reference Mixed-Signal Sensor & Regulator',
         'epoch': epoch,
         'process_pdk': 'GF180MCU gf180mcuD / wafer.space Run 3',
@@ -101,8 +101,8 @@ def _sample_intent(epoch: int = 1) -> dict:
                 'summary': 'Custom pad ESD structure excluded; shuttle standard IO frame assumed.',
             }
         ],
-        'spend_cap': {
-            'hard_cap_usd_cents': 2500,
+        'compute_budget': {
+
             'max_cpu_minutes': 180,
         },
     }
@@ -256,8 +256,8 @@ def _init_chip_repo(root: Path, *, headroom_uv: int = 62000, area_analog: int = 
             },
         },
         'compute_budget': {
-            'hard_cap_usd_cents': 2500,
-            'max_tokens': 5000000,
+
+
             'max_cpu_minutes': 180,
             'reserve_pct': 15,
             'warn_pct': 80,
@@ -744,7 +744,7 @@ class PreHg1Tests(unittest.TestCase):
         inflated = _sample_intent()
         inflated['dimensions']['resource_abort_policy']['clarity_permille'] = 1000
         inflated['dimensions']['resource_abort_policy']['summary'] = ''
-        inflated['spend_cap']['hard_cap_usd_cents'] = 0
+        inflated['compute_budget']['max_cpu_minutes'] = 0
         res_inf = evaluate_interview_ambiguity(inflated)
         self.assertFalse(res_inf['ready_for_ralplan'])
         self.assertIn('resource_abort_policy', res_inf['blocking_dimensions'])
@@ -1621,24 +1621,23 @@ class PreHg1Tests(unittest.TestCase):
         from prism_core.pre_hg1 import check_planning_essentials
         from prism_runtime.progress import emit_interview_progress
 
-        # PHY-004: Subscription billing allows $0 extra spend with positive CPU cap; metered $0 fails closed.
         iv_sub = _sample_intent()
-        iv_sub['spend_cap'] = {'hard_cap_usd_cents': 0, 'max_cpu_minutes': 120, 'billing_mode': 'subscription'}
+        iv_sub['compute_budget'] = {'max_cpu_minutes': 120}
         res_sub = evaluate_interview_ambiguity(iv_sub)
         self.assertTrue(res_sub['ready_for_ralplan'], res_sub)
 
         iv_metered = _sample_intent()
-        iv_metered['spend_cap'] = {'hard_cap_usd_cents': 0, 'max_cpu_minutes': 120}
+        iv_metered['compute_budget'] = {'max_cpu_minutes': 0}
         res_met = evaluate_interview_ambiguity(iv_metered)
         self.assertFalse(res_met['ready_for_ralplan'])
-        self.assertIn('positive_spend_cap_required', res_met['missing_requirements'])
+        self.assertIn('positive_compute_budget_required', res_met['missing_requirements'])
 
         # H-09: Placeholder PDK text fails check_planning_essentials even when non-empty.
         ess_bad = check_planning_essentials(
             contract={'pdk': 'REPLACE_WITH_TARGET_PDK', 'must': {'W_a': {'min': 1}}},
             budget={'total': {'area_um2': 10000}},
             floorplan_text='tile: 100x100\n',
-            plan={'compute_budget': {'hard_cap_usd_cents': 0, 'max_cpu_minutes': 60, 'billing_mode': 'subscription'}},
+            plan={'compute_budget': {'max_cpu_minutes': 60}},
         )
         self.assertFalse(ess_bad['ok'])
         self.assertEqual(ess_bad['missing'][0]['field'], 'pdk')
@@ -1681,7 +1680,7 @@ class PreHg1Tests(unittest.TestCase):
             contract={'pdk': 'gf180mcuD', 'must': {'W_a': {'note': 'fast'}}},
             budget={'total': {'idd_ua': 50}},
             floorplan_text='summary: assumption only\n',
-            plan={'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 60}},
+            plan={'compute_budget': {'max_cpu_minutes': 60}},
         )
         self.assertFalse(ess_loose['ok'])
         miss_fields = {m['field'] for m in ess_loose['missing']}
@@ -1693,7 +1692,7 @@ class PreHg1Tests(unittest.TestCase):
             'epoch': 1,
             'atomic_gates': {'W_a': {'corners': ['typical', 'ss', 'ff'], 'required_checks': ['drc', 'lvs']}},
             'subagent_tasks': {'W_a': {'architect': 'Size analog core'}},
-            'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 60},
+            'compute_budget': {'max_cpu_minutes': 60},
             'abort_policy': {'stagnation_limit': 3},
         }
         ess_ok = check_planning_essentials(

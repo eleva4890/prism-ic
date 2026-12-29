@@ -364,7 +364,7 @@ class PreHg1Round2Tests(unittest.TestCase):
             self.assertEqual(json.loads(buf.getvalue())['diff']['superseded_count'], 1)
 
     def test_09_token_cap_and_interview_policy_hash_bound_through_ralplan_to_hg1_manifest(self):
-        """Acceptance Test #9: USD/CPU/max_tokens and interview_policy_sha256 match across interview -> ralplan -> hg1_manifest."""
+        """CPU limit and interview policy survive through HG1."""
         with TemporaryDirectory(prefix='prism-r2-09-', dir='/tmp') as td:
             base = Path(td)
             chip = base / 'chip'
@@ -372,7 +372,6 @@ class PreHg1Round2Tests(unittest.TestCase):
             ev = run_ralplan_evidence_pass(chip)
 
             intent = _sample_intent()
-            intent['spend_cap']['max_tokens'] = 3_000_000
             intent['interview_policy'] = {
                 'max_ambiguity_permille': 120,
                 'min_dimension_clarity_permille': 750,
@@ -393,8 +392,8 @@ class PreHg1Round2Tests(unittest.TestCase):
             bundle = compile_hg1_pdr_bundle(root=chip, intent_spec=intent, ralplan=rp, output_dir=base / 'hg1_out')
             self.assertTrue(bundle['ssot']['freeze_allowed'])
             self.assertEqual(bundle['manifest']['interview_policy_sha256'], pol_sha)
-            self.assertEqual(bundle['manifest']['spend_cap']['max_tokens'], 3_000_000)
-            self.assertIn('3,000,000 tokens', bundle['review_md'])
+            self.assertEqual(bundle['manifest']['compute_budget'], intent['compute_budget'])
+            self.assertNotIn(' tokens', bundle['review_md'])
 
             rp_bad = copy.deepcopy(rp)
             rp_bad['interview_policy_sha256'] = 'a' * 64 if pol_sha != 'a' * 64 else 'b' * 64
@@ -432,7 +431,7 @@ class PreHg1Round2Tests(unittest.TestCase):
                     {'id': 'W_digital', 'node_type': 'DigitalRTL', 'can_tapeout': True, 'sim': 'PASS'},
                 ],
                 'must_checks': [],
-                'budget_accounting': {'hard_cap_usd_cents': 2500, 'spent_usd_cents': 500, 'max_cpu_minutes': 240, 'spent_cpu_minutes': 60},
+                'budget_accounting': {'max_cpu_minutes': 240, 'spent_cpu_minutes': 60},
             },
             'layer1_reviewer': {'model_id': 'openai-codex/gpt-6.3-astra:high', 'verdict': 'ESCALATE_WITH_WAIVERS', 'p0_count': 0},
         }

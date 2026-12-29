@@ -179,8 +179,6 @@ class GateAcceptance(OfflineCase):
 
     def layer_cli(self, report, *args, rc=0):
         extra = list(args)
-        if '--spent-usd-cents' not in extra:
-            extra.extend(['--spent-usd-cents', '0'])
         if '--spent-cpu-minutes' not in extra:
             extra.extend(['--spent-cpu-minutes', '0'])
         data = self.invoke('hg2-layer0', '--root', self.repo, '--hg1-manifest', self.hg1,
@@ -237,7 +235,7 @@ class GateAcceptance(OfflineCase):
             top['measurement_sha256'] = digest(top['measurement'])
         result = hg2_chip.build_layer0_from_dag(
             self.repo, write_json(self.base / 'missing-pex.json', report), self.hg1,
-            spent_usd_cents=0, spent_cpu_minutes=0)
+            spent_cpu_minutes=0)
         layer = result['layer0']
         self.assertIs(result['can_tapeout'], False)
         self.assertEqual(
@@ -445,7 +443,7 @@ class GateAcceptance(OfflineCase):
         report = self.run_dag()
 
         def layer(**usage):
-            kwargs = {'spent_usd_cents': 0, 'spent_cpu_minutes': 0, **usage}
+            kwargs = {'spent_cpu_minutes': 0, **usage}
             return hg2_dossier.build_chip_layer0_signoff(
                 dag_report=report, hg1_manifest=self.manifest, plan=self.plan, budget=self.budget,
                 candidate_id='sample', official_ci_run_id='synthetic-23', **kwargs)
@@ -465,10 +463,10 @@ class GateAcceptance(OfflineCase):
                     with self.assertRaisesRegex(ValueError, 'disagrees'):
                         hg2_dossier.validate_layer0(dict(result, all_can_tapeout=True))
 
-        limits = {'hard_cap_usd_cents': 17, 'max_cpu_minutes': 37, 'max_tokens': 4103, 'max_attempts': 5}
-        usage = dict(limits, spent_usd_cents=0, spent_cpu_minutes=0, spent_tokens=0, attempts_used=0, usage_verified=True)
-        for name, axis, limit in [('spent_usd_cents', 'usd_cents', 17), ('spent_cpu_minutes', 'cpu_minutes', 37),
-                                  ('spent_tokens', 'tokens', 4103), ('attempts_used', 'attempts', 5)]:
+        limits = {'max_cpu_minutes': 37, 'max_attempts': 5}
+        usage = dict(limits, spent_cpu_minutes=0, attempts_used=0, usage_verified=True)
+        for name, axis, limit in [('spent_cpu_minutes', 'cpu_minutes', 37),
+                                  ('attempts_used', 'attempts', 5)]:
             for amount in (limit - 1, limit, limit + 1, None, -1, True, 0.5):
                 with self.subTest(axis=axis, usage=amount):
                     accounting = dict(usage)
@@ -487,8 +485,7 @@ class GateAcceptance(OfflineCase):
                             self.assertEqual(issues, [f'compute_budget_exceeded:{axis} ({amount} > {limit})'])
                         else:
                             self.assertEqual(issues, [])
-        self.assertIs(layer(spent_usd_cents=None)['all_can_tapeout'], False)
-        self.assertIs(layer(spent_usd_cents=1)['all_can_tapeout'], False)  # subscription, zero cap
+        self.assertIs(layer(spent_cpu_minutes=None)['all_can_tapeout'], False)
         # C05.A records r23's full-cap rule, even above stop_pct.
         stop = self.plan['compute_budget']['stop_pct']
         above = cap * stop // 100 + 1
@@ -901,7 +898,7 @@ class SignoffAcceptance(OfflineCase):
         return hg2_dossier.build_chip_layer0_signoff(
             dag_report=report, hg1_manifest=manifest, plan=plan, budget=budget, candidate_id='demo',
             official_ci_run_id='local-f3', contract={'design_kind': kind}, dag_nodes_def=nodes,
-            spent_usd_cents=0, spent_cpu_minutes=0)
+            spent_cpu_minutes=0)
 
     def audit(self, layer):
         return {

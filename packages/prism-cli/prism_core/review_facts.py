@@ -127,17 +127,19 @@ def resolve_reference(current: Row, ref: str) -> bool:
 
 def closure_items(rounds: list[Row], plan: Row | None, incomplete: Row) -> tuple[list[Row], list[Row]]:
     allowed = gates(plan)
-    required, notes, seen = [], [], set()
+    required, notes = [], []
     for it in rounds + ([incomplete] if incomplete else []):
         for role in ('critic_review', 'challenger_review'):
             review = it.get(role, {})
-            for item in review.get('hg2_closure_items', []):
+            for position, item in enumerate(review.get('hg2_closure_items', []), 1):
                 node, check = item['node'].strip(), item['check'].strip()
                 if it is incomplete or check not in allowed.get(node, {}).get('required_checks', []):
                     notes.append({**item, 'iteration': it['iteration'], 'role': role})
-                elif (node, check) not in seen:
-                    required.append({**item, 'node': node, 'check': check})
-                    seen.add((node, check))
+                else:
+                    # A check is a routing address. Distinct concerns can share it.
+                    key = f"{role}:{it['iteration']}:{position}:{item['id']}"
+                    required.append(dict(item, node=node, check=check, obligation_id=key,
+                                         iteration=it['iteration'], role=role))
             for note in review.get('unconfirmed_items', []):
                 notes.append(dict(iteration=it['iteration'], role=role, summary=note))
     return required, notes

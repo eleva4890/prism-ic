@@ -183,14 +183,14 @@ def _hg2_layer0(args: Any) -> int:
         artifacts_dir=args.artifacts_dir,
         trial_ledger=args.trial_ledger,
         budget_ledger=args.budget_ledger,
-        spent_usd_cents=args.spent_usd_cents,
         spent_cpu_minutes=args.spent_cpu_minutes,
-        spent_tokens=args.spent_tokens,
         allow_reused_receipts=bool(args.allow_reused_receipts),
         amendments_folder=args.amendments_folder,
         expected_signer_fingerprint=args.expected_signer_fingerprint,
         output_path=args.output,
     )
+    from ..chip_inspection import package_review
+    package_review(args, report)
     if args.json:
         print(canonical(report).decode('utf-8'))
     else:
@@ -268,7 +268,7 @@ def _hg2_dossier(args: Any) -> int:
     from prism_core.hg2_dossier import bind_signoff_state, build_manifest
     from prism_core.knowledge import extract_bayesian_priors, extract_compiled_guards
     from ..brief import hg2_dossier, hg2_reviewer_audit
-    from ..documents import publish
+    from ..documents import parse_json, publish
     from ..review_sheet import (
         compile_review_html,
         evaluate_signoff_ssot,
@@ -279,7 +279,12 @@ def _hg2_dossier(args: Any) -> int:
     from ..trial_ledger import load_trial_ledger, project_trials_for_graph
 
     layer0 = load_json(args.layer0)
-    audit = load_json(args.audit)
+    if args.audit.is_dir():
+        from .. import intake
+        run = intake.controller_records(args.audit, intake.controller())
+        audit = parse_json(run['result.json'])['report']['audit']
+    else:
+        audit = load_json(args.audit)
     models_doc = load_json(args.models)
     models = models_doc['models'] if isinstance(models_doc, dict) and 'models' in models_doc else models_doc
     priors = load_json(args.bayesian_priors) if getattr(args, 'bayesian_priors', None) is not None else None
@@ -384,7 +389,25 @@ def _oracle_amend(args: Any) -> int:
 
     root_path = args.root.resolve(strict=True)
     require_external(root_path, args.folder)
+    if args.action in ('prepare', 'stage'):
+        from ..oracle_amendment_runner import _assert_human_owner_operator, amendment_signer_fingerprint
+        from ..verification_release import export
+        _assert_human_owner_operator()
+        if args.action == 'prepare':
+            print(canonical(dict(signer_sha256=amendment_signer_fingerprint(args.folder))).decode())
+            return 0
+        if not (args.frozen_commit and args.hg1_manifest and args.release_out):
+            raise ValueError('stage requires --frozen-commit, --hg1-manifest and --release-out')
+        require_external(root_path, args.hg1_manifest)
+        manifest = load_json(args.hg1_manifest)
+        row = export(root_path, args.frozen_commit, args.amended_oracle_revision or args.frozen_commit,
+                     args.folder, args.release_out, manifest['g1_measurement'], args.previous_release,
+                     hg1_manifest=manifest)
+        print(canonical(row).decode())
+        return 0 if row['qualified'] else 1
+
     if args.action == 'list':
+        from prism_core.canonical import digest
         recs = load_verified_amendments(
             args.folder,
             frozen_commit=args.frozen_commit,
@@ -395,6 +418,10 @@ def _oracle_amend(args: Any) -> int:
             'schema': 'prism.oracle-amendment-list/v1',
             'count': len(recs),
             'amendments': recs,
+            'record_sha256': [digest(r) for r in recs],
+            'history': load_verified_amendments(
+                args.folder, frozen_commit=args.frozen_commit, epoch=args.epoch, history=True,
+                expected_signer_fingerprint=args.expected_signer_fingerprint),
             'can_promote': False,
             'can_approve_from_file': False,
         }
@@ -408,19 +435,40 @@ def _oracle_amend(args: Any) -> int:
         raise ValueError('oracle-amend approve requires --amendment <path>')
     require_external(root_path, args.amendment)
     proposal = load_json(args.amendment)
+    if proposal.get('schema') == 'prism.cancel-pending-amendment/v1':
+        from ..verification_release import cancel_pending
+        if set(proposal) != {'schema', 'frozen_commit', 'cancelled_sha256', 'reason'} or not isinstance(proposal['reason'], str):
+            raise ValueError('invalid cancellation proposal')
+        cancelled = cancel_pending(root_path, args.folder, proposal['frozen_commit'],
+                                   proposal['cancelled_sha256'], proposal['reason'])
+        print(canonical(cancelled).decode())
+        return 0
     frozen_commit = str(proposal.get('frozen_commit') or '')
     dag_nodes = None
     frozen_plan = None
+    current = None
     if len(frozen_commit) == 40:
         files = Revision.at(root_path, frozen_commit).read_head()
         if 'governance/dag.yaml' in files:
             dag_nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
         if PLAN_PATH in files:
             frozen_plan = parse_json(files[PLAN_PATH])
+            if 'design_contract' in frozen_plan:
+                from ..verification_release import resolve
+                current = resolve(root_path, files, frozen_commit, folder=args.folder,
+                                  fingerprint=args.expected_signer_fingerprint, for_amendment=True)
+                frozen_plan = parse_json(current['files'][PLAN_PATH])
+                if proposal.get('base_oracle_tree_sha256') != current['record']['oracle_tree_sha256']:
+                    raise ValueError('stale amendment base')
     new_plan_doc = None
     if args.new_plan is not None:
         require_external(root_path, args.new_plan)
         new_plan_doc = load_json(args.new_plan)
+    if current is not None:
+        from ..release_qualification import preflight
+        from ..verification_release import _transition, anchor
+        preflight(root_path, current, proposal, new_plan_doc, args.amended_oracle_revision, dag_nodes, _transition)
+        args.expected_signer_fingerprint = anchor(frozen_plan)[1]
     rec = approve_oracle_amendment(
         args.folder,
         proposal,
@@ -634,12 +682,15 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_l0.add_argument('--artifacts-dir', type=Path, help='optional external --artifacts-out dir to re-hash and bind')
     h2_l0.add_argument('--trial-ledger', type=Path, help='optional external JSONL Trial Ledger for attempt count')
     h2_l0.add_argument('--budget-ledger', type=Path, help='optional external compute budget accounting JSON path')
-    h2_l0.add_argument('--spent-usd-cents', type=int, default=None)
     h2_l0.add_argument('--spent-cpu-minutes', type=int, default=None)
-    h2_l0.add_argument('--spent-tokens', type=int, default=None, help='optional LLM token usage checked against plan.compute_budget.max_tokens')
     h2_l0.add_argument('--allow-reused-receipts', action='store_true', help='diagnostic-only: allow reused unsigned receipts in Layer-0 signoff')
     h2_l0.add_argument('--amendments-folder', type=Path, help='optional external folder with owner-signed oracle_amendments.json ledger')
     h2_l0.add_argument('--expected-signer-fingerprint', help='pinned SHA-256 fingerprint of owner amendment signer key (required with --amendments-folder)')
+    h2_l0.add_argument('--audit-request-out', type=Path, help='create a private review request outside the repo, without sending it')
+    h2_l0.add_argument('--audit-source', action='append', help='exact verify/ source to disclose to Reviewer, repeatable')
+    h2_l0.add_argument('--audit-engine-sha', help='pinned running Engine for the review request')
+    h2_l0.add_argument('--audit-oracle-revision', help='approved revision if the verifier was amended')
+    h2_l0.add_argument('--inspection-out', type=Path, help='new external directory for read-only schematic and GDS copies')
     h2_l0.add_argument('--output', type=Path, help='optional external output path for Layer-0 JSON')
     h2_l0.add_argument('--json', action='store_true')
     h2_l0.set_defaults(handler=_hg2_layer0)
@@ -666,7 +717,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_dec.add_argument('--engine-sha', required=True)
     h2_dec.add_argument('--ci-sha', required=True)
     h2_dec.add_argument('--layer0', type=Path, required=True, help='external Layer-0 signoff JSON')
-    h2_dec.add_argument('--audit', type=Path, required=True, help='external Layer-1 Reviewer audit JSON')
+    h2_dec.add_argument('--audit', type=Path, required=True, help='external Reviewer audit JSON or original foreground Pi run directory (required for a design contract)')
     h2_dec.add_argument('--models', type=Path, required=True, help='external prism.json or models JSON')
     h2_dec.add_argument('--hg2-manifest', type=Path, required=True, help='external hg2_manifest.json from hg2-dossier')
     h2_dec.add_argument('--hg1-commit', help='optional HG1-frozen Git commit SHA (defaults to active freeze)')
@@ -706,7 +757,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_doc.add_argument('--previous-dossier', type=Path, help='optional previous review directory for comparison only')
     h2_doc.add_argument('--hg1-dossier', type=Path, help='optional frozen HG1 dossier directory for display only')
     h2_doc.add_argument('--layer0', type=Path, required=True, help='Layer-0 CI signoff JSON')
-    h2_doc.add_argument('--audit', type=Path, required=True, help='Layer-1 Reviewer audit JSON')
+    h2_doc.add_argument('--audit', type=Path, required=True, help='Reviewer audit JSON or original foreground Pi run directory')
     h2_doc.add_argument('--models', type=Path, required=True, help='prism.json or models JSON')
     h2_doc.add_argument('--trial-ledger', type=Path, help='optional external JSONL Trial Ledger for lineage')
     h2_doc.add_argument('--bayesian-priors', type=Path, help='optional prior Epoch bayesian_priors.json')
@@ -720,12 +771,16 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_doc.set_defaults(handler=_hg2_dossier)
 
     o_amend = parsers['oracle-amend']
-    o_amend.add_argument('action', choices=('approve', 'list'), help='approve an oracle amendment or list verified amendments')
+    o_amend.add_argument('action', choices=('approve', 'list', 'prepare', 'stage'), help='prepare signer, approve, list or stage a verification release')
     o_amend.add_argument('--folder', type=Path, required=True, help='external owner ledger folder outside chip repository')
     o_amend.add_argument('--root', type=Path, default=Path.cwd(), help='chip repository root')
     o_amend.add_argument('--amendment', type=Path, help='JSON file with oracle amendment proposal (required for approve)')
     o_amend.add_argument('--new-plan', type=Path, help='external JSON file with proposed governance/plan.json (required if amendment touches governance/plan.json)')
     o_amend.add_argument('--frozen-commit', help='filter list by frozen commit SHA')
+    o_amend.add_argument('--amended-oracle-revision', help='exact Git commit containing the proposed plan and verifier')
+    o_amend.add_argument('--previous-release', help='current protected branch commit for an amended release')
+    o_amend.add_argument('--hg1-manifest', type=Path, help='approved external HG1 manifest for staging')
+    o_amend.add_argument('--release-out', type=Path, help='new external directory for signed publication files')
     o_amend.add_argument('--epoch', type=int, help='filter list by Epoch')
     o_amend.add_argument('--expected-signer-fingerprint', help='optional pinned SHA-256 fingerprint of amendment signer key')
     o_amend.add_argument('--json', action='store_true')

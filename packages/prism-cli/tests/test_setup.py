@@ -240,6 +240,9 @@ class ScaffoldTests(unittest.TestCase):
         for file in engine.joinpath('packages').rglob('*'):
             if file.is_file():
                 file.chmod(0o644)
+        gate = engine / '.github/workflows/prism-chip-gate.yml'
+        gate.parent.mkdir(parents=True, exist_ok=True)
+        gate.write_text('name: fixture\n')
         revision = commit(engine, 'trusted CLI')
         identity(self.root, engine, revision)
         lock = engine / 'packages/prism-cli/uv.lock'
@@ -249,7 +252,7 @@ class ScaffoldTests(unittest.TestCase):
             identity(self.root, engine, revision)
         lock.write_bytes(original)
         workflow = engine / WORKFLOW
-        workflow.parent.mkdir(parents=True)
+        workflow.parent.mkdir(parents=True, exist_ok=True)
         workflow.write_text('on: {workflow_call: {}}\njobs:\n  prism-gate:\n    steps:\n'
                             f'      - with: {{repository: eleva4890/prism-ic, ref: {revision}}}\n'
                             '      - run: node engine/prism_core/cli.js gate-ci\n')

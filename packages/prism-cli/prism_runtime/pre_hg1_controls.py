@@ -30,7 +30,7 @@ from .documents import parse_json
 from .oracle_cpu import Samples, observe
 from .pre_hg1_cache_keys import _compute_work_control_cache_key
 from .pre_hg1_ledger import compute_runtime_hmac, resolve_runtime_hmac_key
-from .oracle_runner import (
+from .oracle_sandbox import (
     FIXTURES_PREFIX,
     GOVERNANCE_PREFIX,
     ORACLE_PREFIX,
@@ -72,6 +72,16 @@ def exec_in_sandbox(
     toolchain_env: Any,
 ) -> dict[str, Any]:
     """Run one frozen oracle on a fixture-free, read-only copy of the commit with `overlay` on its workspace files."""
+    if env.get('PRISM_STAGE') in ('WORK', 'INTEGRATION') and 'governance/plan.json' in files:
+        plan = parse_json(files['governance/plan.json'])
+        if plan.get('design_contract'):
+            from .oracle_sandbox import _run_sandbox_exec
+            owner = env.get('PRISM_WORK_ID') or env.get('PRISM_NODE_ID') or env['PRISM_INTEGRATION_ID']
+            result, _, _ = _run_sandbox_exec(
+                prefix=prefix, owner_label=owner, oracle_cmd=oracle_cmd, frozen_files=files,
+                overlay_files=overlay, extra_env=env, timeout=timeout, toolchain_env=toolchain_env,
+                art_out_path=None, formal=True)
+            return result
     with TemporaryDirectory(prefix=prefix, dir='/tmp') as td:
         scratch = Path(td)
         _write_tree(scratch, {k: v for k, v in files.items() if k.startswith(GOVERNANCE_PREFIX)}, readonly=True)
@@ -477,6 +487,8 @@ def _judge(run: _Controls, job: _Job, meas: dict[str, Any]) -> _Outcome:
     failed = sorted(k for k, v in checks.items() if str(v) != 'Pass')
     if check_id is not None:
         value = str(checks.get(check_id, 'Missing'))
+        if value == 'Missing':
+            return _Outcome('Mismatch', False, f'{check_id}: wrong detected failure: {failed}', failed)
         if (value == 'Pass') == (job.expected == 'Pass'):
             return _Outcome(value, True, '', failed)
         return _Outcome(value, False, f'check {check_id} {variant} fixture expected {job.expected}, got {value}', failed)
@@ -489,9 +501,9 @@ def _judge(run: _Controls, job: _Job, meas: dict[str, Any]) -> _Outcome:
     if variant == 'bad':
         expected, allow_extra = _expected_fail_spec(run, wid, None)
         missing = sorted(expected - set(failed)) if expected is not None else []
-        extra = sorted(set(failed) - expected) if expected is not None and not allow_extra else []
+        unexpected = sorted(set(failed) - expected) if expected is not None and not allow_extra else []
         parts = [f'missing expected fails: {missing}'] if missing else []
-        parts += [f'unexpected coupled fails: {extra}'] if extra else []
+        parts += [f'unexpected coupled fails: {unexpected}'] if unexpected else []
         if parts:
             return _Outcome('Mismatch', False, f'V-24/V-29 expected-fail mismatch ({"; ".join(parts)})', failed)
     return _Outcome(gate['result'], True, '', failed)
@@ -552,7 +564,12 @@ def _check_coupled_failures(run: _Controls, failed: dict[tuple[str, str, str], s
             run.results[wid]['bad'] = 'Error'
             run.add_failure(wid, str(exc))
             continue
-        unexpected = sorted(newly_failed - (expected if expected is not None else {check_id})) if not allow_extra else []
+        required = expected if expected is not None else {check_id}
+        missing = sorted(required - newly_failed)
+        if missing:
+            run.results[wid]['bad'] = 'Mismatch'
+            run.add_failure(wid, f'V-24/V-29 check {check_id} missing new failures {missing}')
+        unexpected = sorted(newly_failed - required) if not allow_extra else []
         if unexpected:
             run.results[wid]['bad'] = 'Mismatch'
             run.add_failure(wid, (
@@ -571,7 +588,8 @@ def _spot_work(files: Files, work_ids: list[str], use_cache: bool) -> str:
 def _input_digest(files: Files, timeout: int, commit: str) -> str:
     # The sandbox exposes the literal plan, not only its semantic slice. Other
     # Works' isolated fixture directories are not mounted in this sandbox.
-    return digest({'commit': commit, 'timeout': timeout, 'files': {
+    env = resolve_oracle_toolchain_env(files) if 'governance/toolchain.json' in files else None
+    return digest({'runtime': (env or {}).get('provenance'), 'commit': commit, 'timeout': timeout, 'files': {
         k: sha256(v).hexdigest() for k, v in files.items() if not k.startswith(FIXTURES_PREFIX)
     }})
 
@@ -727,7 +745,8 @@ def probe_work_oracle_controls(
                 return result
 
         with ThreadPoolExecutor(max_workers=max(1, min(8, int(max_workers)))) as pool:
-            fut_to_sig = {pool.submit(timed_control, rep): sig for sig, rep in rep_items}
+            from contextvars import copy_context
+            fut_to_sig = {pool.submit(copy_context().run, timed_control, rep): sig for sig, rep in rep_items}
             for fut in as_completed(fut_to_sig):
                 sig = fut_to_sig[fut]
                 meas_by_sig[sig] = fut.result()

@@ -346,7 +346,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                 ],
                 'must_checks': [],
                 'budget_accounting': {
-                    'hard_cap_usd_cents': 1000, 'spent_usd_cents': 100,
+
                     'max_cpu_minutes': 120, 'spent_cpu_minutes': 10,
                     'attempts_used': 1, 'max_attempts': 4, 'usage_verified': True,
                 },
@@ -401,7 +401,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
             l0_p = base / 'layer0.json'
             l0_res = hg2_chip.build_layer0_from_dag(
                 repo, dag_p, hg1_p, artifacts_dir=art_dir,
-                spent_usd_cents=0, spent_cpu_minutes=0, output_path=l0_p,
+                spent_cpu_minutes=0, output_path=l0_p,
             )
             self.assertTrue(l0_res['all_can_tapeout'])
 
@@ -532,7 +532,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
             stopped_rep['compute_budget_status'] = {
                 'schema': compute_budget.STATUS_SCHEMA, 'status': 'STOP', 'hard_stop': True,
                 'usage_verified': True,
-                'usage': {'spent_cpu_ms': 10_000_000, 'spent_cpu_minutes': 167, 'spent_usd_cents': 0, 'attempts_used': 1},
+                'usage': {'spent_cpu_ms': 10_000_000, 'spent_cpu_minutes': 167, 'attempts_used': 1},
                 'violations': ['compute_budget_exceeded:cpu_minutes (167 > 120)'],
             }
             stopped_p = base / 'stopped_dag.json'
@@ -540,7 +540,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
             rc_stop, out_stop = _run_cli([
                 'hg2-layer0', '--root', str(repo), '--dag-report', str(stopped_p),
                 '--hg1-manifest', str(hg1_p), '--artifacts-dir', str(art_dir),
-                '--spent-usd-cents', '0', '--spent-cpu-minutes', '0', '--json',
+                '--spent-cpu-minutes', '0', '--json',
             ])
             self.assertEqual(rc_stop, 1)
             self.assertFalse(out_stop['all_can_tapeout'])
@@ -551,14 +551,14 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
             bl_path = base / 'budget.json'
             bl_doc = compute_budget.build_accounting_document(
                 epoch=1, spent_cpu_ms=150 * 60_000, attempts_used=1,
-                attempts_by_work={'W_digital': 1}, spent_usd_cents=50, spent_tokens=100,
+                attempts_by_work={'W_digital': 1},
             )
             bl_path.write_bytes(canonical(bl_doc) + b'\n')
             rc_bl, out_bl = _run_cli([
                 'hg2-layer0', '--root', str(repo), '--dag-report', str(dag_p),
                 '--hg1-manifest', str(hg1_p), '--artifacts-dir', str(art_dir),
                 '--budget-ledger', str(bl_path),
-                '--spent-usd-cents', '0', '--spent-cpu-minutes', '0', '--json',
+                '--spent-cpu-minutes', '0', '--json',
             ])
             self.assertEqual(rc_bl, 1)
             self.assertFalse(out_bl['all_can_tapeout'])
@@ -569,8 +569,8 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
     # =========================================================================
     def test_ra02_evaluate_compute_budget_compliance_requires_usage_verified_and_tokens(self):
         base_acct = {
-            'hard_cap_usd_cents': 1000,
-            'spent_usd_cents': 100,
+
+
             'max_cpu_minutes': 120,
             'spent_cpu_minutes': 10,
             'attempts_used': 1,
@@ -582,13 +582,9 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
         # Invalid type still raises ValueError even when usage_verified is missing!
         with self.assertRaisesRegex(ValueError, 'spent_cpu_minutes'):
             compute_budget.evaluate_compute_budget_compliance({**base_acct, 'spent_cpu_minutes': -1})
-        # max_tokens without spent_tokens fails closed
-        v_tok = compute_budget.evaluate_compute_budget_compliance({**base_acct, 'usage_verified': True, 'max_tokens': 5000})
-        self.assertEqual(v_tok, ['compute_budget_unverified: budget.spent_tokens missing while max_tokens is set'])
-        # Control: usage_verified=True + spent_tokens within cap passes
         self.assertEqual(
             compute_budget.evaluate_compute_budget_compliance(
-                {**base_acct, 'usage_verified': True, 'max_tokens': 5000, 'spent_tokens': 4999},
+                {**base_acct, 'usage_verified': True},
             ),
             [],
         )
@@ -704,7 +700,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
             bl_path = base / 'budget_ledger.json'
             bl_doc = compute_budget.build_accounting_document(
                 epoch=1, spent_cpu_ms=0, attempts_used=4,
-                attempts_by_work={'W_digital': 4}, spent_usd_cents=0, spent_tokens=0,
+                attempts_by_work={'W_digital': 4},
             )
             bl_path.write_bytes(canonical(bl_doc) + b'\n')
             rc_w, out_w = _run_cli([
@@ -860,14 +856,14 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
             rc_blk, out_blk = _run_cli([
                 'hg2-layer0', '--root', str(repo), '--dag-report', str(dag2_p),
                 '--hg1-manifest', str(hg1_p), '--artifacts-dir', str(art1),
-                '--spent-usd-cents', '0', '--spent-cpu-minutes', '0', '--json',
+                '--spent-cpu-minutes', '0', '--json',
             ])
             self.assertEqual(rc_blk, 1)
             self.assertTrue(any('unverified_reused_receipts' in b for b in out_blk['hard_blockers']))
             rc_allow, out_allow = _run_cli([
                 'hg2-layer0', '--root', str(repo), '--dag-report', str(dag2_p),
                 '--hg1-manifest', str(hg1_p), '--artifacts-dir', str(art1),
-                '--spent-usd-cents', '0', '--spent-cpu-minutes', '0',
+                '--spent-cpu-minutes', '0',
                 '--allow-reused-receipts', '--json',
             ])
             self.assertEqual(rc_allow, 0, out_allow)
@@ -975,7 +971,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
             'dag': {'work_nodes': ['W_a'], 'integration_nodes': []},
             'atomic_gates': {'W_a': {'required_checks': ['drc'], 'budget_axes': ['area_um2']}},
             'subagent_tasks': {'W_a': {'max_attempts': 4}},
-            'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 120},
+            'compute_budget': {'max_cpu_minutes': 120},
         }
         l0_missing_chk = hg2_dossier.build_chip_layer0_signoff(
             dag_report={
@@ -992,7 +988,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
             hg1_manifest={'schema': 'prism.hg1-manifest/v1', 'project': 'ra06', 'epoch': 1, 'commit_sha': frozen},
             plan=plan, budget={'allocations': {'W_a': {'area_um2': 300}}},
             candidate_id='cand_ra06', official_ci_run_id='run-ra06',
-            dag_nodes_def=dag_nodes, spent_usd_cents=0, spent_cpu_minutes=0,
+            dag_nodes_def=dag_nodes, spent_cpu_minutes=0,
         )
         self.assertFalse(l0_missing_chk['all_can_tapeout'])
         self.assertTrue(any('missing_budget_check_node' in b for b in l0_missing_chk['hard_blockers']))
@@ -1113,7 +1109,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                 'epoch': 1, 'commit_sha': head, 'plan_sha256': rep['plan_sha256'],
             }))
             l0_res = hg2_chip.build_layer0_from_dag(
-                repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_usd_cents=0, spent_cpu_minutes=0,
+                repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_cpu_minutes=0,
             )
             self.assertIs(l0_res['all_can_tapeout'], True)
 
@@ -1146,7 +1142,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
             # 1. Diagnostic --allow-reused-receipts stamps diagnostic_reused_receipts on Layer 0
             l0_diag_p = base / 'layer0_diag.json'
             diag_res = hg2_chip.build_layer0_from_dag(
-                repo, dag_p, hg1_p, artifacts_dir=art1, spent_usd_cents=0, spent_cpu_minutes=0,
+                repo, dag_p, hg1_p, artifacts_dir=art1, spent_cpu_minutes=0,
                 allow_reused_receipts=True, output_path=l0_diag_p,
             )
             self.assertTrue(diag_res['layer0'].get('diagnostic_reused_receipts'))
@@ -1188,7 +1184,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
             forged_p = base / 'dag_forged_rcpt.json'
             forged_p.write_bytes(canonical(forged_rcpt))
             res_rcpt = hg2_chip.build_layer0_from_dag(
-                repo, forged_p, hg1_p, artifacts_dir=art1, spent_usd_cents=0, spent_cpu_minutes=0,
+                repo, forged_p, hg1_p, artifacts_dir=art1, spent_cpu_minutes=0,
             )
             self.assertIs(res_rcpt['all_can_tapeout'], False)
             self.assertTrue(any('unverified_reused_receipts' in b for b in res_rcpt['hard_blockers']))
@@ -1201,7 +1197,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
             forged_nw_p = base / 'dag_forged_nw.json'
             forged_nw_p.write_bytes(canonical(forged_nonwork))
             res_nw = hg2_chip.build_layer0_from_dag(
-                repo, forged_nw_p, hg1_p, artifacts_dir=art1, spent_usd_cents=0, spent_cpu_minutes=0,
+                repo, forged_nw_p, hg1_p, artifacts_dir=art1, spent_cpu_minutes=0,
             )
             self.assertIs(res_nw['all_can_tapeout'], False)
             self.assertTrue(any('invalid_dag_report' in b for b in res_nw['hard_blockers']))
@@ -1285,7 +1281,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                 'epoch': 1, 'commit_sha': head, 'plan_sha256': rep['plan_sha256'],
             }))
             l0 = hg2_chip.build_layer0_from_dag(
-                repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_usd_cents=0, spent_cpu_minutes=0,
+                repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_cpu_minutes=0,
             )['layer0']
             audit = {
                 'schema': 'prism.hg2-reviewer-audit/v1', 'candidate_id': l0['candidate_id'],
@@ -1413,14 +1409,14 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                 hg2_chip.build_layer0_from_dag(
                     repo, dag_p, hg1_p, artifacts_dir=art_dir,
                     budget_ledger=base / 'missing_budget.json',
-                    spent_usd_cents=0, spent_cpu_minutes=0,
+                    spent_cpu_minutes=0,
                 )
 
             # 2. RB2-06: Legitimate ledger-backed Layer-0 passes hg2-decision rebuild when ledgers are passed
             bl_p = base / 'budget_ledger.json'
             bl_doc = compute_budget.build_accounting_document(
                 epoch=1, spent_cpu_ms=44 * 60_000, attempts_used=3,
-                attempts_by_work={'W_digital': 3}, spent_usd_cents=7, spent_tokens=0,
+                attempts_by_work={'W_digital': 3},
             )
             bl_p.write_bytes(canonical(bl_doc) + b'\n')
             l0_p = base / 'layer0.json'
@@ -1624,7 +1620,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                 l0_p = base / 'layer0.json'
                 l0_res = hg2_chip.build_layer0_from_dag(
                     repo, dag_p, hg1_p, artifacts_dir=art_dir,
-                    spent_usd_cents=0, spent_cpu_minutes=0, output_path=l0_p,
+                    spent_cpu_minutes=0, output_path=l0_p,
                 )
                 self.assertIs(l0_res['all_can_tapeout'], True)
                 audit = {
@@ -1724,7 +1720,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                 bl_p = base / 'budget_ledger.json'
                 bl_doc = compute_budget.build_accounting_document(
                     epoch=1, spent_cpu_ms=5 * 60_000, attempts_used=2,
-                    attempts_by_work={'W_digital': 2}, spent_usd_cents=12, spent_tokens=0,
+                    attempts_by_work={'W_digital': 2},
                 )
                 bl_p.write_bytes(canonical(bl_doc) + b'\n')
 
@@ -1763,7 +1759,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                 forged_dag_p.write_bytes(canonical(forged_dag))
                 l0_bad_p = base / 'l0_bad.json'
                 l0_bad = hg2_chip.build_layer0_from_dag(
-                    repo, forged_dag_p, hg1_p, spent_usd_cents=0, spent_cpu_minutes=1, output_path=l0_bad_p,
+                    repo, forged_dag_p, hg1_p, spent_cpu_minutes=1, output_path=l0_bad_p,
                 )['layer0']
                 self.assertIs(l0_bad['all_can_tapeout'], True)
                 audit_bad = {**audit, 'candidate_id': l0_bad['candidate_id']}
@@ -1801,7 +1797,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                     for label, mutate_fn, err_re, pass_ledger in (
                         ('fallback', lambda d: d['fallback_archive_refs'].append('fake_prev'), 'fallback_archive_refs', True),
                         ('visuals', lambda d: d['visuals'].append('fake.svg'), 'visuals', True),
-                        ('inflate_usd', lambda d: d['budget_accounting'].__setitem__('spent_usd_cents', 99), 'budget_accounting', True),
+                        ('inflate_attempts', lambda d: d['budget_accounting'].__setitem__('attempts_used', d['budget_accounting']['attempts_used'] + 1), 'budget_accounting', True),
                         ('inflate_cpu_ledger', lambda d: d['budget_accounting'].__setitem__('spent_cpu_minutes', 9), 'budget_accounting', True),
                         ('lower_attempts_no_ledger', lambda d: d['budget_accounting'].__setitem__('attempts_used', 0), 'below fresh/ledger verified', False),
                     ):
@@ -1959,7 +1955,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                 bl_p = base / 'budget_ledger_stop.json'
                 bl_doc = compute_budget.build_accounting_document(
                     epoch=1, spent_cpu_ms=103 * 60_000, attempts_used=2,
-                    attempts_by_work={'W_digital': 2}, spent_usd_cents=0, spent_tokens=0,
+                    attempts_by_work={'W_digital': 2},
                 )
                 bl_p.write_bytes(canonical(bl_doc) + b'\n')
                 l0_stop = hg2_chip.build_layer0_from_dag(
@@ -1970,7 +1966,7 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
 
                 # Forged Layer-0 claiming all_can_tapeout=True with spent_cpu_minutes=103 MUST fail Gate inspect_hg2!
                 l0_base = hg2_chip.build_layer0_from_dag(
-                    repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_usd_cents=0, spent_cpu_minutes=103,
+                    repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_cpu_minutes=103,
                 )['layer0']
                 l0_forged = deepcopy(l0_base)
                 l0_forged['budget_accounting']['attempts_used'] = 2

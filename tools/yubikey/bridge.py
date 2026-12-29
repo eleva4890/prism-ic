@@ -12,6 +12,7 @@ from prism_runtime import confirmation, personal, release, webauthn
 from prism_runtime.documents import parse_json, read_file
 from prism_runtime.git_snapshot import git, require_external
 from prism_runtime.github import require_origin
+from prism_runtime.scaffold import read_declaration
 
 # Check the standalone CLI environment before probe adds its own pinned SDK.
 # A probe-only setup must not enroll a user who cannot later read the ledger.
@@ -46,8 +47,16 @@ def prompt(card):
     return parse_json(raw)
 
 
+def project_mode(root):
+    mode = read_declaration(root)['mode']
+    if mode not in ('chip', 'undine'):
+        raise ValueError('Strict requires a chip or Undine project')
+    return mode
+
+
 def enroll(root, repo_id, repo, approver, server, ask, send):
-    require_origin(root, repo, mode='undine')
+    mode = project_mode(root)
+    require_origin(root, repo, mode=mode)
     folder = personal.directory(root, repo_id)
     if folder.exists() or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', approver):
         raise ValueError('existing registration or invalid approver')
@@ -61,7 +70,7 @@ def enroll(root, repo_id, repo, approver, server, ask, send):
     identity = {'credential': key.hex(), 'user_id': user.id.hex(), 'rp': personal.RP}
     owner = dict(identity, schema=personal.YUBIKEY, fingerprint=digest(identity),
                  repo=repo, repo_id=repo_id, approver=approver)
-    return personal.register_owner(root, owner)
+    return personal.register_owner(root, owner, mode=mode)
 
 
 def authenticate(server, owner, challenge, send):
@@ -97,7 +106,7 @@ def run(args):
     def sign(owner, challenge):
         return authenticate(server, owner, challenge, probe.exchange)
     if args.revoke:
-        return confirmation.revoke(root, args.repo_id, prompt=prompt, authenticate=sign)
+        return confirmation.revoke(root, args.repo_id, prompt=prompt, authenticate=sign, mode=project_mode(root))
     if args.v1_hg1:
         if args.l1_report is None or args.ralplan is None or args.hg1_manifest is None:
             raise ValueError('missing --l1-report, --ralplan, or --hg1-manifest for --v1-hg1')

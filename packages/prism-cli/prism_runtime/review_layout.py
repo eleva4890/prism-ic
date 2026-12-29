@@ -485,14 +485,10 @@ def _chapters(view, s, m, items, images):
                 tr('review.a_change_in_extraction_stage_or'),
             ],
         )
-        bud = s['budget']
         yield (
             tr('review.residual_risks_and_budget'),
             [
                 trial_budget(s),
-                tr('review.remaining_spend_is_unknown')
-                if bud.get('remaining_usd_cents') is None
-                else tr('review.remaining_budget_us_cents_actual_charges', remaining=bud['remaining_usd_cents']),
                 tr('review.use_measured_runtimes_to_check_whether'),
                 tr('review.individual_waivers_required') + (_list(m.get('required_waiver_ids')) or tr('review.no')),
             ],
@@ -531,6 +527,97 @@ def _chapters(view, s, m, items, images):
             tr('review.approval_and_signing_take_place_outside'),
         ],
     )
+
+
+def _contract_tables(summary, hg1, layer=None):
+    contract = summary['design_contract']
+    rows = []
+    for rid, rule in contract['requirements'].items():
+        exclusions = [text(x['point']) + ' — ' + text(x['reason']) + ' · ' + text(x.get('justification', ''))
+                      for x in rule.get('exclusions', [])]
+        rows.append([text(rid) + ' · ' + text(rule['node']) + '/' + text(rule['check']),
+                     text(rule['domain']), ' / '.join(text(c) + ' ' + text(p) for c, p in rule['conditions'].items()),
+                     ' / '.join(exclusions) or '—', text(rule.get('independent_method') or '—')])
+    parts = [tr('contract.g1') if hg1 else tr('contract.g2'),
+             tr('contract.reserve', minutes=summary['hg2_cpu_minutes']),
+             table([tr('contract.spec'), tr('contract.domain'), tr('contract.cases'), tr('contract.omit'), tr('contract.method')], rows)]
+    for name in ('g1_measurement', 'requalification'):
+        records = (summary.get(name) or {}).get('observed_controls', [])
+        if records:
+            parts.append(table([tr('contract.' + name), tr('contract.input'), tr('contract.value')],
+                               [[text(r['node']) + ' · ' + text(r['case']), text(r['input']), text(r['result'])]
+                                for r in records]))
+    if layer:
+        budget = layer['budget_accounting']
+        parts.append(tr('contract.search', used=budget['spent_cpu_minutes'], total=budget['max_cpu_minutes']))
+        changes = layer.get('oracle_amendments', [])
+        if changes:
+            parts.append(table([tr('contract.repair'), tr('contract.why'), tr('contract.repeat')],
+                               [[text(a['amendment_id']), text(a['reason']), text(a['stale_nodes'])] for a in changes]))
+    tasks = []
+    states = {'closed': tr('contract.closed'), 'failed': tr('contract.failed'), 'stale': tr('contract.stale')}
+    if hg1:
+        parts.append(tr('contract.epoch'))
+    else:
+        from prism_core.design_contract import _margin, statistics
+        measured = []
+        for rid, rule in contract['requirements'].items():
+            doc = summary.get('documents', {}).get(rule['node'], {})
+            cases = doc.get('requirements', {}).get(rid, {})
+            ranked = []
+            for cid in rule['conditions']:
+                rec = cases.get(cid)
+                delta = None
+                result = tr('contract.absent')
+                margin = '—'
+                if rec is not None:
+                    try:
+                        if (rec.get('valid') is not True or rec.get('point') != rule['conditions'][cid]
+                                or rec.get('contract_sha256') != digest(rule) or rec.get('file') != rule['evidence']):
+                            raise ValueError('invalid record')
+                        if 'mc' in rule:
+                            delta = statistics(rule, rec['samples'])
+                            result = tr('contract.violations', n=rule['mc']['max_violations']-delta,
+                                        total=rule['mc']['samples'])
+                            margin = str(delta)
+                        elif rule['direction'] == 'enum':
+                            result = text(rec['value'])
+                        else:
+                            from decimal import Decimal
+                            scale = Decimal(rule['scale'])
+                            unit = ' ' + text(rule['unit'])
+                            delta = _margin(rule, rec['value'])
+                            result = str(Decimal(rec['value']) / scale) + unit
+                            margin = str(Decimal(delta) / scale) + unit
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        result, delta = tr('contract.invalid'), None
+                source = text(rule['node']) + '/' + text(rule['evidence'])
+                second = (rec or {}).get('independent') if isinstance(rec, dict) else None
+                if isinstance(second, dict):
+                    source += ' · ' + text(second.get('method')) + ' · ' + text(second.get('file'))
+                row = [text(rid), text(cid), result, margin, source]
+                measured.append(row)
+                if delta is not None:
+                    ranked.append((delta, cid, row))
+            if ranked:
+                worst = min(ranked)[2]
+                worst[1] += ' · ' + tr('contract.worst')
+        parts.append(table([tr('contract.spec'), tr('contract.cases'), tr('contract.value'),
+                            tr('contract.margin'), tr('contract.raw')], measured))
+        inspection = contract.get('inspection', {})
+        if inspection:
+            parts.append(tr('contract.view', files=' · '.join(text(inspection[k]) for k in ('schematic', 'gds'))))
+    for item in contract.get('obligations', []):
+        status = summary.get('obligation_results', {}).get('contract:' + item['id'])
+        tasks.append([text(item['id']) + ' · ' + text(item['summary']), text(item['owner']),
+                      ' / '.join(text(item[k]) for k in ('scope', 'evidence', 'criterion')),
+                      tr('contract.deferred') if hg1 else states.get(status, tr('contract.unverified'))])
+    if tasks:
+        parts.append(table([tr('contract.item'), tr('contract.owner'), tr('contract.basis'), tr('contract.state')], tasks))
+    for entry in contract.get('model_interpretations', []):
+        parts.append(tr('contract.model') + ' · ' + ' / '.join(
+            text(entry[k]) for k in ('model', 'interpretation', 'scope', 'comparison', 'obligation_id')))
+    return parts
 
 
 def compose(s, m, original, images, *, audit=None, **inputs):
@@ -573,6 +660,17 @@ def compose(s, m, original, images, *, audit=None, **inputs):
             if part
         )
     )
+    if hg1 and 'design_contract' not in m and m.get('commit_sha'):
+        head.append(tr('contract.prepare'))
+    if hg1 and 'design_contract' in m:
+        obligations = m['design_contract'].get('obligations', [])
+        adopted = {o['source'] for o in obligations}
+        proposals = [x for x in s.get('unconfirmed_items', []) if x.get('obligation_id')]
+        if proposals:
+            head.append(table([tr('contract.proposal'), tr('contract.state')],
+                              [[text(x['obligation_id']) + ' · ' + text(x.get('summary')),
+                                tr('contract.adopted') if x['obligation_id'] in adopted
+                                else tr('contract.proposed')] for x in proposals]))
     if hg1:
         head += [
             tr('review.should_development_proceed_with_these_specifications') if allowed else tr('review.check_the_following_before_starting_development'),
@@ -740,7 +838,12 @@ def compose(s, m, original, images, *, audit=None, **inputs):
         if len(view['changes']) > 5:
             head.append(tr('review.additional_changes') + str(len(view['changes']) - 5) + tr('review.see_the_audit_appendix'))
         head.append(tr('review.recheck') + tr('gate.separator').join(dict.fromkeys(difference_label(c['group']) for c in view['changes'])))
-    body = [_joined(tr('review.heading', gate=gate, project=text(m['project'])), head)]
+    summary = m if hg1 else m['layer0_ci'].get('review_evidence', {})
+    label = gate
+    if 'design_contract' in summary:
+        label += ' · ' + (tr('contract.hg1') if hg1 else tr('contract.hg2'))
+        chapters.insert(0, (tr('contract.hg1') if hg1 else tr('contract.hg2'), _contract_tables(summary, hg1, None if hg1 else m['layer0_ci'])))
+    body = [_joined(tr('review.heading', gate=label, project=text(m['project'])), head)]
     for i, (label, lines) in enumerate(chapters, 1):
         body.append(_joined(f'## {i}. {label}', lines))
     location = 'hg1_manifest.json' if hg1 else 'hg2_manifest.json'

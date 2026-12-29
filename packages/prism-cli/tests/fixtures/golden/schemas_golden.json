@@ -529,6 +529,7 @@
   "intent_spec": {
    "bound": {
     "properties": [
+     "compute_budget",
      "decision_provenance",
      "dimensions",
      "eco_context",
@@ -543,17 +544,28 @@
      "schema",
      "scored_by",
      "specifications",
-     "spend_cap",
      "summary",
      "tradeoff_hierarchy"
     ],
-    "required": ["schema", "project", "epoch", "process_pdk", "summary", "dimensions", "specifications", "tradeoff_hierarchy", "spend_cap"],
-    "sha256": "94de7647ad470974cbe0fccd7d19370fea22f5d0c087e1b546ced188509ba09c"
+    "required": ["schema", "project", "epoch", "process_pdk", "summary", "dimensions", "specifications", "tradeoff_hierarchy", "compute_budget"],
+    "sha256": "7e72133d792f9fa53073680d3b3ff4dc588445ace0853e5f3a9067e89699b8f4"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,
     "properties": {
+     "compute_budget": {
+      "additionalProperties": false,
+      "properties": {
+       "max_cpu_minutes": {
+        "maximum": 1000000,
+        "minimum": 1,
+        "type": "integer"
+       }
+      },
+      "required": ["max_cpu_minutes"],
+      "type": "object"
+     },
      "decision_provenance": {
       "items": {
        "additionalProperties": false,
@@ -1014,7 +1026,7 @@
       "type": "string"
      },
      "schema": {
-      "const": "prism.intent-spec/v1",
+      "const": "prism.intent-spec/v2",
       "type": "string"
      },
      "scored_by": {
@@ -1112,32 +1124,6 @@
       "minItems": 1,
       "type": "array"
      },
-     "spend_cap": {
-      "additionalProperties": false,
-      "properties": {
-       "billing_mode": {
-        "enum": ["metered", "subscription", "included"],
-        "type": "string"
-       },
-       "hard_cap_usd_cents": {
-        "maximum": 100000000,
-        "minimum": 0,
-        "type": "integer"
-       },
-       "max_cpu_minutes": {
-        "maximum": 1000000,
-        "minimum": 1,
-        "type": "integer"
-       },
-       "max_tokens": {
-        "maximum": 1000000000000,
-        "minimum": 1,
-        "type": "integer"
-       }
-      },
-      "required": ["hard_cap_usd_cents", "max_cpu_minutes"],
-      "type": "object"
-     },
      "summary": {
       "maxLength": 300,
       "minLength": 1,
@@ -1175,11 +1161,11 @@
       "type": "object"
      }
     },
-    "required": ["schema", "project", "epoch", "process_pdk", "summary", "dimensions", "specifications", "tradeoff_hierarchy", "spend_cap"],
+    "required": ["schema", "project", "epoch", "process_pdk", "summary", "dimensions", "specifications", "tradeoff_hierarchy", "compute_budget"],
     "title": "PRISM Stage-1 IntentSpec",
     "type": "object"
    },
-   "sha256": "94de7647ad470974cbe0fccd7d19370fea22f5d0c087e1b546ced188509ba09c"
+   "sha256": "7e72133d792f9fa53073680d3b3ff4dc588445ace0853e5f3a9067e89699b8f4"
   },
   "meso_donor_proposal": {
    "bound": {

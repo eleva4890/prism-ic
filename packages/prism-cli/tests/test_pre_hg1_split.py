@@ -24,16 +24,16 @@ RUNTIME = ('pre_hg1_runner', 'pre_hg1_controls', 'pre_hg1_bundle')
 SPLIT = [f'prism_core/{name}.py' for name in CORE] + [f'prism_runtime/{name}.py' for name in RUNTIME]
 
 PINNED = {
-    'evidence_ready': 'd943c4c445c0f3fc11e6c28699cffd3a19f4f6bee27765290de99ec3ec8a56ba',
-    'gate_ready': 'e650a88ae8cf7008d8bd9df8b5e07ff50a7aa826bc5bd2cec5cb15e726fa45f4',
-    'gate_blocked': 'fd368c0b3730762c1120627ff723da56d070fc5bcfcbc13a73cc7778c1cafe2c',
-    'manifest': 'bb3a6ec71c607d8badb20331d886a33fb0a7106d057fa781dd54277ec0bad8a4',
+    'evidence_ready': '9ab01e74907703ca5a8f5df6043de95af7310564efb75224c118784add86d855',
+    'gate_ready': '4f042b59f5ce79f9c83e95b720d290e2e745f663b54bafcb5ceabd020a86eae8',
+    'gate_blocked': '59497051e527f381cf8f55a459634f19a0411814f71425fcea7fdc3faf150816',
+    'manifest': '526f2f4d45a3f405931b0779394049f94347351019fc09be6ac530578c987d35',
     'visuals': 'ed56017256dddef989202ef24615a60800a585e9f340d0565b7711c44c25316c',
-    'controls_cold': '52f281ca78381494bf21f420aa6c8c92d8bc1ebd01ef2370d4680e66fec0435e',
-    'controls_cached': 'd247eab2ca983c7074305006b823d7a9b417ecda19d22dd6af28346aa509cf2f',
-    'controls_failed': '4ee6dd9504db30e16c0b46df733f636601edf39dff5bb3ab3edcfcb7e52a5127',
-    'contract_invalid': 'fc127f5b0746470fb4f34fbe16d969df0e975cf22dab60b0f5633c12aee57ee4',
-    'infeasible': 'bdedac12cd50b36734b8ed2126843d4ba490b029370ed672c704f19d140135a1',
+    'controls_cold': 'e1dd6c2d42d3f55169a2b5995b37a3dc6a077657c80d7cd6b0f97a0705e46853',
+    'controls_cached': '7a9ab4288d6a87ee2c3caf0a2320ec43ff950c4c1c30dc39ffd33fc561d0f9a5',
+    'controls_failed': 'b9dd3073f18ba97abcc983f9acbdc4717635cbaebca698bf155e2bee5d14c833',
+    'contract_invalid': 'faf39f4c11993b35412282a5dcc8531bc1ca579660f38bd536bf9468769ebea5',
+    'infeasible': '6a7126a56b49e423fc6ac699327256a9f64b1657803f26ce63491ed05a5de720',
 }
 
 
@@ -192,7 +192,7 @@ class PreHg1SplitTests(unittest.TestCase):
             for name in names:
                 with self.subTest(module=module, name=name):
                     self.assertIs(getattr(facade, name), getattr(importlib.import_module(module), name))
-        for facade, expected in ((pre_hg1, 47), (pre_hg1_runner, 15)):
+        for facade, expected in ((pre_hg1, 46), (pre_hg1_runner, 15)):
             self.assertEqual(len(set(facade.__all__)), expected)
             for name in facade.__all__:
                 self.assertTrue(hasattr(facade, name), name)

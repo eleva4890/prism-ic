@@ -19,7 +19,6 @@ from prism_core.evidence_graph import (
     verify_lossless_risk,
 )
 from .hg1_review_sheet import (
-    _budget_units,
     _cell_safe,
     evaluate_hg1_ssot,
     hg1_pdr_review_md,
@@ -76,9 +75,9 @@ def _esc(text: object) -> str:
     return escape(str(text), quote=True)
 
 
-def _regret_pts(cents: int, *, signed: bool = False) -> str:
+def _regret_pts(points: int, *, signed: bool = False) -> str:
     """Dimensionless Bayesian regret / EVI index points (never formatted as currency)."""
-    val = cents / 100.0
+    val = points
     if signed:
         return f'{val:+,.2f} pts'
     return f'{val:,.2f} pts'
@@ -396,7 +395,6 @@ def render_waveform_svg(waveform: dict) -> str:
     return ''.join(parts)
 
 
-
 def _scorecard_from_must_checks(must_checks: list[dict]) -> list[dict]:
     """Deterministically parse Layer-0 must_checks into typed scorecard rows when explicit scorecard is omitted."""
     rows: list[dict] = []
@@ -555,7 +553,6 @@ def evaluate_signoff_ssot(
         'ai_commentary': view['ai_commentary'],
         'loop_posterior': view['loop_posterior'],
         'budget': {
-            'remaining_usd_cents': bud['remaining_usd_cents'] if accounting.get('usage_verified') is True else None,
             'remaining_pct': cpu_pct,
             'remaining_cpu_h': round(bud['remaining_cpu_minutes'] / 60.0, 2),
             'remaining_cpu_minutes': bud['remaining_cpu_minutes'],
@@ -673,7 +670,7 @@ def hg2_review_md(
         f'| **Hard Blocker（機械違反は免除不可）** | **`{len(mechanical_blockers(ev))} 件`** | Reviewerの異議は別途表示 |',
         f'| **Pending Check（免除不可）** | **`{len(ev["pending_checks"])} 件`** | 必須検証の未完了・網羅性不足・未検証前提（Waiver 代替不可） |',
         f'| **Waivable Risk（人間裁定）** | **`{len(ev["waivable_risks"])} 件`** | 許容可能な残留リスク（明示的 Accept が必要） |',
-        f'| **残リソース / 試行枠** | 残り `{bud["remaining_cpu_minutes"]} CPU分`（残 {bud["remaining_pct"]}%） · `{_budget_units(bud["remaining_usd_cents"]) if bud["remaining_usd_cents"] is not None else "利用額未確認"}` | 試行 `{bud["attempts_used"]} / {bud["attempts_max"]}`{" ⚠️ 追加試行には承認が必要" if bud["attempts_exhausted"] else ""} |',
+        f'| **残リソース / 試行枠** | 残り `{bud["remaining_cpu_minutes"]} CPU分`（残 {bud["remaining_pct"]}%） | 試行 `{bud["attempts_used"]} / {bud["attempts_max"]}`{" ⚠️ 追加試行には承認が必要" if bud["attempts_exhausted"] else ""} |',
         f'| **Approve Tapeout 可否** | **{"🟢 選択可能" if ev["tapeout_allowed"] else "🔴 選択不可（Unavailable）"}** | {_cell_safe(ev["allowed_actions"]["APPROVE_TAPEOUT"]["reason"])} |',
         '',
     ]
@@ -979,7 +976,7 @@ def hg2_review_md(
         '',
         '## 5. Decision Options（残予算と次の選択肢）',
         '探索予測は資源配分の参考情報です。製品の合否や測定実績と区別してください。',
-        f'現在残高：**残り `{bud["remaining_cpu_minutes"]} CPU分`（残 {bud["remaining_pct"]}%） ／ `{_budget_units(bud["remaining_usd_cents"]) if bud["remaining_usd_cents"] is not None else "利用額未確認"}`**{att_note}{deadline_note}',
+        f'現在残高：**残り `{bud["remaining_cpu_minutes"]} CPU分`（残 {bud["remaining_pct"]}%）**{att_note}{deadline_note}',
         '',
     ])
     if lp_unc and lp_reg:
@@ -994,15 +991,15 @@ def hg2_review_md(
         lines.extend([
             '### 5.1 3-Loop Bayesian Uncertainty & Expected Regret Analysis（後悔最小化によるループ終了・遷移判定）',
             f'* **残余不確実性（Uncertainty）**: 忠実度 `{lp_unc.get("fidelity_stage", "—")}` ／ 最大標準偏差 `σ = {std_pct:.1f}%` ／ 95% 下側信頼マージン `LCB95 = {lcb_pct:+.1f}%` ／ 支配要因 `{lp_unc.get("dominant_source", "—")}`',
-            f'* **現在停止時の期待損失指数 `L*(D_t)`**（無次元指数・通貨換算なし）: **`{_regret_pts(lp_reg.get("stop_loss_cents", 0))}`**（欠陥リスク後悔 `{_regret_pts(lp_reg.get("defect_regret_cents", 0))}` [`P(defect) = {def_pct:.2f}%`] ＋ Target 機会損失 `{_regret_pts(lp_reg.get("opportunity_regret_cents", 0))}`）',
+            f'* **現在停止時の期待損失指数 `L*(D_t)`**（無次元指数・通貨換算なし）: **`{_regret_pts(lp_reg.get("stop_loss_points", 0))}`**（欠陥リスク後悔 `{_regret_pts(lp_reg.get("defect_regret_points", 0))}` [`P(defect) = {def_pct:.2f}%`] ＋ Target 機会損失 `{_regret_pts(lp_reg.get("opportunity_regret_points", 0))}`）',
             f'* **後悔最小化コントローラ推奨遷移**: **`{rec_tr}`** — {_cell_safe(lp_dec.get("rationale", ""))}',
             '',
             '| Loop / Action | 低減する不確実性・対象 | 期待情報価値 `EVI` (pts) | ステップ/Stale 負荷 `c` (pts) | 純後悔削減 `ΔR = EVI - c` | 判定 |',
             '|---|---|---|---|---|---|',
-            f'| **Verify Pending Checks** | 未完了必須検証・MC 網羅性 (`σ_coverage`) | `{_regret_pts(v_act.get("evi_cents", 0))}` | `{_regret_pts(v_act.get("cost_cents", 0))}` | **`{_regret_pts(v_act.get("net_regret_reduction_cents", 0), signed=True)}`** | {"🟢 **最優先 (Max ΔR)**" if rec_tr == "VERIFY_PENDING_CHECKS" else "選択可"} |',
-            f'| **Loop 1 · Micro Continue** | 同一 Work 内の素子サイジング (`σ_search`) | `{_regret_pts(mi_act.get("evi_cents", 0))}` | `{_regret_pts(mi_act.get("cost_cents", 0))}` | **`{_regret_pts(mi_act.get("net_regret_reduction_cents", 0), signed=True)}`** | {"🟢 **継続推奨**" if rec_tr == "CONTINUE_MICRO" else "情報価値低下"} |',
-            f'| **Loop 2 · Meso Transfer** | 隣接 Work 余剰移譲 ＋ Stale 再検証 (`σ_coupling`) | `{_regret_pts(me_act.get("evi_cents", 0))}` | `{_regret_pts(me_act.get("cost_cents", 0))}` | **`{_regret_pts(me_act.get("net_regret_reduction_cents", 0), signed=True)}`** | {"🟢 **早期昇格推奨**" if rec_tr == "ESCALATE_MESO_TRANSFER" else "移譲不要"} |',
-            f'| **Loop 3 · Macro / ECO** | 別トポロジ探索または HG1 仕様再設定 | `{_regret_pts(ma_act.get("evi_cents", 0))}` | `{_regret_pts(ma_act.get("cost_cents", 0))}` | **`{_regret_pts(ma_act.get("net_regret_reduction_cents", 0), signed=True)}`** | {"🟢 **推奨**" if rec_tr in ("PROPOSE_SCRAP_AND_REBUILD", "ESCALATE_MACRO_ECO") else ("Fallback 保護可" if ma_act.get("fallback_protected") else "予備選択肢")} |',
+            f'| **Verify Pending Checks** | 未完了必須検証・MC 網羅性 (`σ_coverage`) | `{_regret_pts(v_act.get("evi_points", 0))}` | `{_regret_pts(v_act.get("cost_points", 0))}` | **`{_regret_pts(v_act.get("net_regret_reduction_points", 0), signed=True)}`** | {"🟢 **最優先 (Max ΔR)**" if rec_tr == "VERIFY_PENDING_CHECKS" else "選択可"} |',
+            f'| **Loop 1 · Micro Continue** | 同一 Work 内の素子サイジング (`σ_search`) | `{_regret_pts(mi_act.get("evi_points", 0))}` | `{_regret_pts(mi_act.get("cost_points", 0))}` | **`{_regret_pts(mi_act.get("net_regret_reduction_points", 0), signed=True)}`** | {"🟢 **継続推奨**" if rec_tr == "CONTINUE_MICRO" else "情報価値低下"} |',
+            f'| **Loop 2 · Meso Transfer** | 隣接 Work 余剰移譲 ＋ Stale 再検証 (`σ_coupling`) | `{_regret_pts(me_act.get("evi_points", 0))}` | `{_regret_pts(me_act.get("cost_points", 0))}` | **`{_regret_pts(me_act.get("net_regret_reduction_points", 0), signed=True)}`** | {"🟢 **早期昇格推奨**" if rec_tr == "ESCALATE_MESO_TRANSFER" else "移譲不要"} |',
+            f'| **Loop 3 · Macro / ECO** | 別トポロジ探索または HG1 仕様再設定 | `{_regret_pts(ma_act.get("evi_points", 0))}` | `{_regret_pts(ma_act.get("cost_points", 0))}` | **`{_regret_pts(ma_act.get("net_regret_reduction_points", 0), signed=True)}`** | {"🟢 **推奨**" if rec_tr in ("PROPOSE_SCRAP_AND_REBUILD", "ESCALATE_MACRO_ECO") else ("Fallback 保護可" if ma_act.get("fallback_protected") else "予備選択肢")} |',
             '',
             '### 持ち主が選べる対応',
         ])

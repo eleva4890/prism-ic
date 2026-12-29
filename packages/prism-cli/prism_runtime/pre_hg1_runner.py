@@ -45,6 +45,7 @@ from .interview_session import (
 )
 from .oracle_runner import _execute_work_in_isolated_scratch, oracle_tree_digest, run_chip_dag, run_l1_oracle
 from .pre_hg1_bundle import (
+    _toolchain_reasons, _preparation,
     HG1_MANIFEST_SCHEMA,
     build_pre_hg1_blocked_reasons,
     compile_hg1_pdr_bundle,
@@ -302,27 +303,6 @@ def _check_contract(ctx: _EvidencePass) -> dict[str, Any] | None:
     )
 
 
-def _toolchain_reasons(root: Path, result: dict[str, Any] | None, error: str) -> Reasons:
-    def reason(target: str, actual: str, threshold: str, next_action: str) -> dict[str, str]:
-        return {
-            'code': 'TOOLCHAIN_MISSING_OR_MISMATCH', 'target': target, 'node': 'skeleton', 'actual': actual[:120],
-            'threshold': threshold, 'next_action': next_action, 'owner': 'human',
-        }
-
-    reasons: Reasons = []
-    if result is not None:
-        pdk, next_command = result['pdk'], result['next_command']
-        if not result['pdk_ok']:
-            reasons.append(reason(f'PDK ({pdk["id"]})', pdk['detail'], pdk['required_revision'][:12], next_command))
-        reasons.extend(
-            reason(f'EDA ({row["id"]})', row['detail'], str(row['required'])[:64], next_command)
-            for row in result['tools'] if not row['ok']
-        )
-    return reasons or [reason(
-        'governance/toolchain.json', error, 'PDK・EDA 宣言と実環境の一致', f'prism toolchain plan --root "{root}"',
-    )]
-
-
 def _check_toolchain(ctx: _EvidencePass) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """G-07 / H-09: verify the declared PDK & EDA toolchain BEFORE the Feasibility Study or any LLM tokens.
 
@@ -354,7 +334,14 @@ def _check_toolchain(ctx: _EvidencePass) -> tuple[dict[str, Any] | None, dict[st
     try:
         result = check_toolchain(ctx.root, files=files, run_smoke=True)
         if result['ok']:
-            return result['provenance'], None
+            runtime = resolve_oracle_toolchain_env(files)
+            if runtime is None:
+                raise ValueError('missing oracle environment after smoke test')
+            actual = dict(runtime['provenance'])
+            actual.pop('runtime_files_sha256', None)
+            if actual != result['provenance']:
+                raise ValueError('EDA/PDK selected for execution differs from the smoke-tested tools')
+            return runtime['provenance'], None
         error = result['formatted_text']
     except ValueError as exc:
         error = str(exc)
@@ -704,6 +691,13 @@ def _run_evidence(
             return halted
         meter.check_cpu()
         feas = _run_feasibility(ctx, feasibility_cmd, timeout)
+        if feas['report']['recipe'] == 'chip-template-feasibility/v1':
+            return ctx.halt('Feasibility Study', 'Template only. No circuit measurement.',
+                            [dict(code='FEASIBILITY_TEMPLATE', node='feasibility', target=feasibility_cmd,
+                                  actual='未測定 / unmeasured', threshold='chip-specific evidence',
+                                  owner='ai', next_action='Replace the scaffold with the chip feasibility study.')],
+                            'feasibility_template', 'No measured feasibility evidence',
+                            contract_preparation=_preparation(plan, intent_spec))
     except _CapReached:
         return _halt_at_cap(ctx, meter, (plan_for_cap.get('dag') or {}).get('work_nodes', []))
     ctx.interview = emitter.interview_context() if emitter is not None else {}
@@ -738,6 +732,9 @@ def _run_evidence(
                 'assumptions_invalid',
                 str(exc)[:180],
             )
+    from prism_core.design_contract import confirm_assumptions, control_run_gap, validate_contract
+    validate_contract(plan, intent_spec)
+    confirm_assumptions(plan, raw_assump if ASSUMPTIONS_PATH in files else None)
     connectivity_report: dict[str, Any] | None = None
     if CONNECTIVITY_PATH in files:
         try:
@@ -847,6 +844,7 @@ def _run_evidence(
         # An absent optional fixture has no measurement to report.
         **({'l1_controls_passed': bool(l1_ctrl['passed'])} if l1_ctrl['present'] else {}),
         'l1_measurement_sha256': l1_res['measurement_sha256'],
+        **({'g1_measurement': l1_res['measurement']} if 'design_contract' in plan else {}),
         'l1_blockers': l1_blockers,
         'dag_dry_run_passed': dag_ok,
         'executed_works': executed,
@@ -882,7 +880,8 @@ def _run_evidence(
         elif integ_ctrl.get('negative_only'):
             skel_ev['integration_controls_notice'] = str(integ_ctrl.get('positive_unverified_notice') or '')
 
-    skeleton_ok = l1_ok and dag_ok and tamper_ok and ig_ok
+    gap = control_run_gap(plan, skel_ev)
+    skeleton_ok = l1_ok and dag_ok and tamper_ok and ig_ok and gap is None
     # RC1-04 (F-1): Non-blocking numeric prose lint for governance/plan.json, contract.json, budget.yaml
     contract_doc = parse_json(files[CONTRACT_PATH]) if CONTRACT_PATH in files else None
     budget_text = files[BUDGET_PATH].decode('utf-8', errors='replace') if BUDGET_PATH in files else ''
@@ -896,12 +895,10 @@ def _run_evidence(
         feas_report=feas['report'],
         l1_blockers=l1_blockers,
         controls=controls,
-        integration_controls=integ_ctrl,
+        integration_controls=integ_ctrl, control_gap=gap,
         failed_works=failed,
-        budget_verdict=b_verdict,
-        budget_reasons=b_reasons,
-        budget_node=b_node,
-        budget_doc=budget,
+        budget_verdict=b_verdict, budget_reasons=b_reasons,
+        budget_node=b_node, budget_doc=budget,
         tamper_ok=tamper_ok,
     )
     if not budget_ok and pre_hg1_budget is not None:
@@ -950,6 +947,7 @@ def _run_evidence(
         coverage = evaluate_spec_coverage(
             intent_spec, contract=contract_doc, plan=plan, feasibility_report=feas['report'],
         )
+        payload['contract_preparation'] = _preparation(plan, intent_spec)
         payload['spec_coverage'] = {key: coverage[key] for key in (
             'intent_sha256', 'hard_specs', 'bound_hard_specs', 'unbound_hard_spec_ids', 'target_specs', 'bound_target_specs',
         )}

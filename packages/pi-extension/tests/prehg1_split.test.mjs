@@ -1009,7 +1009,7 @@ test('R1 fixes (RA-01/RA-02/RB-02/RB-05/RB-06): vendor parity, :free rejection, 
   // RB-06 / R2-04: Bare numbers / words / billing_mode do not falsely trigger quota error
   assert.equal(isNonRetryableModelError(new Error('JSON parse failed at position 401')), false);
   assert.equal(isNonRetryableModelError(new Error('Process exited with code 403ms')), false);
-  assert.equal(isNonRetryableModelError(new Error('Invalid spend_cap.billing_mode value')), false);
+  assert.equal(isNonRetryableModelError(new Error('Invalid compute_budget.billing_mode value')), false);
   assert.equal(isNonRetryableModelError(new Error('HTTP 429: monthly allowance exceeded')), true);
   // RB-02: Mid-run 429 during Critic preserves run.archive (RalplanEvidence.json, PreHg1Blueprint.json)
   forgetBaseline();

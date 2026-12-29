@@ -43,7 +43,7 @@ def _contract_and_design_digests(
 
 
 def load_receipt_bundle(
-    root_path: Path, receipts_in: Path | str | None,
+    root_path: Path, receipts_in: Path | str | None, *, bound: tuple[str, int] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     """Load an external Work/Integration receipt bundle if present and validate its schema."""
     active_receipts: dict[str, dict[str, Any]] = {}
@@ -57,6 +57,11 @@ def load_receipt_bundle(
         bundle = load_json(in_path)
         if not isinstance(bundle, dict) or bundle.get('schema') != RECEIPT_BUNDLE_SCHEMA:
             raise ValueError('unsupported Work receipts bundle schema')
+        if bound:
+            from .pre_hg1_ledger import compute_runtime_hmac
+            auth = bundle.pop('verified_distribution', None)
+            if auth != compute_runtime_hmac(b'prism-work-reuse-v1:', dict(subject=list(bound), bundle=bundle)):
+                return {}, {}, {}
         active_receipts = dict(bundle.get('receipts') or {})
         active_integration_receipts = dict(bundle.get('integration_receipts') or {})
         if isinstance(bundle.get('archived_artifacts'), dict):
@@ -68,6 +73,7 @@ def write_receipt_bundle(
     root_path: Path, receipts_out: Path | str | None, *, epoch: int, oracle_tree_sha256: str,
     active_receipts: dict[str, dict[str, Any]], active_integration_receipts: dict[str, dict[str, Any]],
     work_results: dict[str, dict[str, Any]], integration_results: dict[str, dict[str, Any]],
+    bound: tuple[str, int] | None = None,
     final_dag: dict[str, Any] | None = None,
     receipt_archived_artifacts: dict[str, dict[str, Any]] | None = None,
 ) -> None:
@@ -102,6 +108,9 @@ def write_receipt_bundle(
         **({'integration_receipts': valid_integration_receipts} if valid_integration_receipts else {}),
         **({'archived_artifacts': archived_by_node} if archived_by_node else {}),
     }
+    if bound is not None:
+        from .pre_hg1_ledger import compute_runtime_hmac
+        bundle_out['verified_distribution'] = compute_runtime_hmac(b'prism-work-reuse-v1:', dict(subject=list(bound), bundle=bundle_out))
     out_path.write_bytes(canonical(bundle_out) + b'\n')
 
 
@@ -322,7 +331,7 @@ def record_work_trial_and_regret(
     *, trial_ledger: Path | str, root_path: Path, plan: dict[str, Any], budget: dict[str, Any],
     compiled_graph: dict[str, Any], work_id: str, frozen_commit: str, candidate_commit: str,
     dut_sha256: str, oracle_tree_sha256: str, changed_files: list[str],
-    gate: dict[str, Any], measurement: dict[str, Any], eff_usd: int | None,
+    gate: dict[str, Any], measurement: dict[str, Any], spent_cpu_ms: int,
 ) -> dict[str, Any]:
     """Append a Work trial record to the external hash-chained ledger and compute Bayesian loop regret."""
     tl_path = Path(trial_ledger)
@@ -357,15 +366,14 @@ def record_work_trial_and_regret(
         hard_blocker_count=0 if gate['result'] == 'Pass' else 1,
         pending_check_count=0,
         budget_state={
-            'remaining_usd_cents': max(0, int(cb['hard_cap_usd_cents']) - eff_usd) if eff_usd is not None else None,
-            'spent_usd_cents': eff_usd, 'attempts_used': len(history),
+            'remaining_cpu_ms': max(0, min((cb['max_cpu_minutes'] - cb.get('hg2_cpu_minutes', 0)) * 60_000,
+                                            cb['max_cpu_minutes'] * 600 * cb['stop_pct']) - spent_cpu_ms),
+            'attempts_used': len(history),
             'attempts_max': int(plan['subagent_tasks'][work_id]['max_attempts']),
         },
         meso_siblings=siblings, deficit_amount=deficit_amt, fidelity_override='full_pex',
         regret_policy=plan.get('regret_policy'),
     )
-    if eff_usd is None:
-        loop_advice['usd_status'] = 'unmeasured'
     return {'trial_record_sha256': rec['record_sha256'], 'trial_index': rec['trial_index'], 'loop_advice': loop_advice}
 
 
@@ -391,7 +399,7 @@ def propose_meso_transfers_for_failures(
                 receiver=wid, donor=donor_id, demand_usage=demand_payload,
             ))
         if candidates_for_w:
-            candidates_for_w.sort(key=lambda p: (0 if p['level'] == 1 else p['level'], -int(p.get('net_regret_reduction_cents', -10**9)), p['pair'][0]))
+            candidates_for_w.sort(key=lambda p: (0 if p['level'] == 1 else p['level'], -int(p.get('net_regret_reduction_points', -10**9)), p['pair'][0]))
             meso_proposals.append(candidates_for_w[0])
     return meso_proposals
 
@@ -464,7 +472,6 @@ def execute_timed_dag_work(
     if not accountant.recheck_before_exec(work_id):
         return {'__budget_stopped__': True}
     overlay = list(compiled_graph['works'][work_id]['overlay_write_scope'])
-    w_t0_ns = time.monotonic_ns()
     try:
         res = exec_work_fn(
             work_id=work_id, plan=plan, budget=budget, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
@@ -479,9 +486,10 @@ def execute_timed_dag_work(
             accountant.failed_oracles.append(exc)
         raise
     finally:
-        w_cpu_ms = max(0, (time.monotonic_ns() - w_t0_ns) // 1_000_000)
+        w_cpu_ms = accountant.charges[work_id].completed()
         with accountant.lock:
-            accountant.record_completion_locked(work_id, w_cpu_ms, is_work=True)
+            charge = accountant.charges[work_id]
+            accountant.record_completion_locked(work_id, w_cpu_ms, is_work=charge.ms is not None and not charge.launch_failed)
     if trial_ledger is not None:
         own_changed = [f for f in changed_files if f in set(plan['subagent_tasks'][work_id]['write_scope'])]
         with accountant.lock:
@@ -501,7 +509,6 @@ def execute_timed_dag_integration(
     timeout: int, art_out_path: Path | None, accountant: Any, exec_integ_fn: Callable[..., dict[str, Any]],
 ) -> dict[str, Any]:
     """Execute one DAG Integration Gate attempt and record monotonic CPU usage."""
-    ig_t0_ns = time.monotonic_ns()
     try:
         return exec_integ_fn(
             node_id=node_id, plan=plan, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
@@ -513,6 +520,6 @@ def execute_timed_dag_integration(
             accountant.failed_oracles.append(exc)
         raise
     finally:
-        ig_cpu_ms = max(0, (time.monotonic_ns() - ig_t0_ns) // 1_000_000)
+        ig_cpu_ms = accountant.charges[node_id].completed()
         with accountant.lock:
             accountant.record_completion_locked(node_id, ig_cpu_ms, is_work=False)

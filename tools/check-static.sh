@@ -49,7 +49,7 @@ done
 
 (
   actionlint .github/workflows/*.yml
-  shellcheck tools/check-static.sh tools/hg1_postmerge/run.sh.in tools/worker/*.sh packages/pi-extension/start.sh ci/undine/guest-hook ci/undine/guest-hg2 ci/undine/guest-bank ci/undine/guest-init ci/undine/guest-network
+  shellcheck tools/check-static.sh tools/ci-bubblewrap.sh tools/hg1_postmerge/run.sh.in tools/worker/*.sh packages/pi-extension/start.sh ci/undine/guest-hook ci/undine/guest-hg2 ci/undine/guest-bank ci/undine/guest-init ci/undine/guest-network
   node --check tools/worker/accept.mjs
   node --check packages/pi-extension/tests/live.mjs
 ) >"$log_dir/lint-shell.log" 2>&1 &

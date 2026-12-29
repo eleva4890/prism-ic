@@ -27,8 +27,9 @@ def selected(home, run, measurement, *, work_review=False):
     result = load_json(run/'result.json')
     refs = result['archive']
     if work_review:
-        require(measurement is None and refs == {} and result['report']['schema'] == 'prism.work-review-result/v1',
-                'expected a standalone Work review')
+        require(measurement is None and refs == {} and result['report']['schema'] in (
+                    'prism.work-review-result/v1', 'prism.chip-review-result/v1'),
+                'expected a standalone Work or chip review')
     expected = set() if work_review else {'HG1Intent.json'} if measurement is None else {
         'ReviewManifest.json', 'MachineFacts.json', 'HG1Submission.json', 'Narrative.json',
         'AuditReport.json', 'review_manifest.md', 'WalkingSkeleton.html'}

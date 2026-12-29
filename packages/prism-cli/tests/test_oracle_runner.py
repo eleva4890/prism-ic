@@ -110,7 +110,7 @@ def _make_chip_repo(root: Path):
             },
         },
         'compute_budget': {
-            'hard_cap_usd_cents': 1000, 'max_tokens': 2000000, 'max_cpu_minutes': 60,
+            'max_cpu_minutes': 60,
             'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100,
         },
         'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},

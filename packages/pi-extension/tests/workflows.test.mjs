@@ -100,6 +100,30 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
   }
   process.env.PRISM_MODE = 'mock';
   await assert.rejects(launch(), /Unassigned/);
+  process.env.PRISM_MODE = 'chip';
+  const layer0 = { candidate_id: 'C01', hg1_freeze_intact: true };
+  const input = { schema: 'prism.chip-review-facts/v1', layer0, reviewer_model: 'test-reviewer' };
+  const assign = () => {
+    const body = canonical({ ...request, schema: 'prism.chip-review-request/v1', facts: input,
+      instruction: 'Inspect the final evidence', audit_schema: {type: 'object', properties: {}, additionalProperties: false},
+      facts_sha256: sha(canonical(input)) });
+    writeFileSync(file, body);
+    process.env.PRISM_WORK_REVIEW_SHA256 = sha(body);
+    return { work_review_sha256: sha(body) };
+  };
+  await assert.rejects(prismTapeoutGate.run(assign(), bridge), /Unbound HG2/);
+  input.layer0_sha256 = sha(canonical(layer0));
+  const response = { schema: 'prism.hg2-reviewer-audit/v1', reviewer_model: input.reviewer_model, candidate_id: 'C01' };
+  const result = await prismTapeoutGate.run(assign(), { ...bridge, agent: async (prompt, config) => {
+    assert.deepEqual(config.tools, ['!*']);
+    assert.deepEqual(config.contextFiles, []);
+    assert.equal(config.retries, 0);
+    assert.equal(config.role, 'prism-reviewer');
+    assert.ok(prompt.includes(input.layer0_sha256));
+    return response;
+  } });
+  assert.deepEqual(result.report.audit, response);
+  assert.deepEqual(result.archive, {});
 });
 
 undineTest('missing mode or untrusted pins stop before shell, agent and checkpoint', async () => {

@@ -158,7 +158,7 @@ const metrics = {
   area_um2: [ui('ui.area'), 'µm²'], power_uw: [ui('ui.power'), 'µW'], noise_uv: [ui('ui.noise'), 'µV'],
   i_tx_ua: [ui('ui.tx_current'), 'µA'], static_na: [ui('ui.quiescent_current'), 'nA'], static_nw: [ui('ui.static_power'), 'nW'],
   idd_ua: [ui('ui.supply_current'), 'µA'], iq_ua: [ui('ui.quiescent_current_iq'), 'µA'], power_nw_at_1320mv: [ui('ui.power_v'), 'nW'],
-  tokens: [ui('ui.tokens'), 'tokens'], costUsd: [ui('ui.api_cost_reported'), 'est.'], durationMs: [ui('ui.elapsed'), 'ms'], agentLaunches: [ui('ui.starts'), ui('ui.times_suffix')],
+  durationMs: [ui('ui.elapsed'), 'ms'], agentLaunches: [ui('ui.starts'), ui('ui.times_suffix')],
 };
 const bases = {
   empty: [ui('ui.awaiting_records'), ui('ui.no_data_yet_run_pre_hg')],
@@ -1166,21 +1166,21 @@ function renderEvidence(data) {
     const rs = ev.regret_summary;
     regBox.hidden = false;
     regBox.replaceChildren();
-    const fmtPts = c => (c >= 0 ? '+' : '-') + (Math.abs(c) / 100).toFixed(2) + ' pts';
+    const fmtPts = c => (c >= 0 ? '+' : '-') + Math.abs(c).toFixed(2) + ' pts';
     const head = make('div', null, 'ev-regret-head');
     head.append(
       make('strong', ui('ui.bayesian_regret') + rs.recommended_transition),
       make('code', ui('ui.residual_risk') + (rs.joint_defect_risk_ppm / 10000).toFixed(1) + '%'),
-      make('code', ui('ui.current_stop_loss_index') + (rs.stop_loss_cents / 100).toFixed(0) + ' pts'),
+      make('code', ui('ui.current_stop_loss_index') + Number(rs.stop_loss_points).toFixed(0) + ' pts'),
       make('code', ui('ui.primary_cause') + (rs.dominant_uncertainty || '—'))
     );
     regBox.append(head);
     const bars = make('div', null, 'ev-regret-bars');
     for (const [lbl, val] of [
-      [ui('ui.pending_checks_r'), rs.verify_net_cents],
-      ['Micro ΔR', rs.micro_net_cents],
-      ['Meso ΔR', rs.meso_net_cents],
-      ['Macro/ECO ΔR', rs.macro_net_cents],
+      [ui('ui.pending_checks_r'), rs.verify_net_points],
+      ['Micro ΔR', rs.micro_net_points],
+      ['Meso ΔR', rs.meso_net_points],
+      ['Macro/ECO ΔR', rs.macro_net_points],
     ]) {
       bars.append(make('span', lbl + ' ' + fmtPts(val), 'ev-loop-chip' + (val > 0 ? ' pos' : '')));
     }

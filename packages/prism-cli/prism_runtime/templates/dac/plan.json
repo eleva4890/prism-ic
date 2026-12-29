@@ -14,9 +14,7 @@
     }
   },
   "compute_budget": {
-    "hard_cap_usd_cents": 1500,
     "max_cpu_minutes": 120,
-    "max_tokens": 3000000,
     "reserve_pct": 15,
     "stop_pct": 100,
     "warn_pct": 80

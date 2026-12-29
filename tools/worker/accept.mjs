@@ -31,7 +31,7 @@ registerDashboard({
   on(name, fn) { if (name === 'session_shutdown') shutdown = fn; },
   events: { on() {} },
 });
-const ctx = {run: {sessionId:'acceptance'}};
+const ctx = {run: {sessionId:'acceptance', signal:new AbortController().signal}};
 try {
   await command('', {sessionManager:{getSessionId:()=>ctx.run.sessionId}, ui:{notify(value){ url = value; }}});
   await wait(() => url);
@@ -46,6 +46,12 @@ try {
   };
   const job = lane => ({role:'prism-builder', instruction:'offline', limit:1,
     data:{strategy:{topology_class:lane}}});
+  const reason = new Error('cancelled before launch');
+  const aborted = {run: {...ctx.run, signal: AbortSignal.abort(reason)}};
+  await assert.rejects(work(aborted, job('pre-cancel'), assert.fail, assert.fail), error => error === reason);
+  assert.equal(containers().length, 0);
+  console.log('PASS aborted run rejected before Worker launch');
+
   let observed = 0;
   const results = await Promise.all(['first','second'].map(lane =>
     work(ctx, job(lane), async () => {

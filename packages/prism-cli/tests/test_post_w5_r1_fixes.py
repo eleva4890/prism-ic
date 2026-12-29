@@ -83,7 +83,7 @@ def _sample_plan():
             'W_b': {'write_scope': ['workspace/cells/W_b/dut.sp'], 'architect': 'a', 'builder': 'b', 'reviewer': 'r', 'max_attempts': 2, 'escalation': 'e'},
         },
         'compute_budget': {
-            'hard_cap_usd_cents': 1000, 'max_tokens': 100000, 'max_cpu_minutes': 60,
+            'max_cpu_minutes': 60,
             'reserve_pct': 15, 'warn_pct': 70, 'stop_pct': 90,
         },
         'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 20, 'max_oracle_failures': 2},
@@ -96,7 +96,7 @@ class Round1OracleAmendmentSecurityTests(unittest.TestCase):
         dag = _sample_dag()
         base_plan = _sample_plan()
         mutated = json.loads(json.dumps(base_plan))
-        mutated['compute_budget']['hard_cap_usd_cents'] = 99_999_999
+        mutated['compute_budget']['max_cpu_minutes'] = 999_999
         amend = {
             'schema': AMENDMENT_SCHEMA,
             'amendment_id': 'AMD-PLAN-1',
@@ -247,7 +247,7 @@ class Round1FreshReceiptAndHg2CoreTests(unittest.TestCase):
             dag_report=dag_report,
             hg1_manifest={'schema': 'prism.hg1-manifest/v1', 'project': 'p', 'epoch': 1, 'commit_sha': 'a' * 40, 'plan_sha256': p_sha},
             plan=plan, budget=budget, candidate_id='cand_1', official_ci_run_id='ci-1',
-            spent_usd_cents=0, spent_cpu_minutes=0, dag_nodes_def=dag,
+            spent_cpu_minutes=0, dag_nodes_def=dag,
         )
         self.assertTrue(l0['all_can_tapeout'], (l0['hard_blockers'], l0['nodes'], l0['must_checks']))
         self.assertEqual(

@@ -202,9 +202,8 @@ rules:
             },
         },
         'compute_budget': {
-            'billing_mode': 'subscription',
-            'hard_cap_usd_cents': 1000,
-            'max_tokens': 500000,
+
+
             'max_cpu_minutes': 120,
             'reserve_pct': 15,
             'warn_pct': 70,
@@ -475,7 +474,7 @@ class R23AuditTests(unittest.TestCase):
             dag_p.write_bytes(canonical(dag_ok))
             rc3, out3 = _run_cli([
                 'hg2-layer0', '--root', str(repo), '--dag-report', str(dag_p),
-                '--hg1-manifest', str(hg1_p), '--spent-usd-cents', '0', '--spent-cpu-minutes', '0', '--json',
+                '--hg1-manifest', str(hg1_p), '--spent-cpu-minutes', '0', '--json',
             ])
             self.assertEqual(rc3, 0, out3)
             self.assertTrue(out3['all_can_tapeout'])
@@ -501,7 +500,7 @@ class R23AuditTests(unittest.TestCase):
                 dag_p.write_bytes(canonical(report))
                 out = hg2_chip.build_layer0_from_dag(
                     repo, dag_p, hg1_p, artifacts_dir=artifacts_dir,
-                    spent_usd_cents=0, spent_cpu_minutes=0,
+                    spent_cpu_minutes=0,
                 )
                 self.assertIs(out['can_tapeout'], False)
                 return out['layer0']
@@ -591,7 +590,7 @@ class R23AuditTests(unittest.TestCase):
                 'dag': {'work_nodes': works, 'integration_nodes': integrations},
                 'atomic_gates': {w: {'required_checks': ['drc_clean'], 'budget_axes': ['area_um2']} for w in works},
                 'subagent_tasks': {w: {'max_attempts': 4} for w in works},
-                'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 120},
+                'compute_budget': {'max_cpu_minutes': 120},
             }
             if integrations:
                 plan['integration_gate'] = {
@@ -615,7 +614,7 @@ class R23AuditTests(unittest.TestCase):
                 hg1_manifest={'schema': 'prism.hg1-manifest/v1', 'project': 'r3', 'epoch': 1, 'commit_sha': frozen},
                 plan=plan, budget={'allocations': {w: {'area_um2': 300} for w in works}},
                 candidate_id='cand_1', official_ci_run_id='local-r3',
-                spent_usd_cents=0, spent_cpu_minutes=0,
+                spent_cpu_minutes=0,
                 artifact_manifest={'nodes': {
                     nid: {'files': {name: {'sha256': sha[v]} for name, v in files.items()}} for nid, files in archived.items()
                 }} if archived else None,
@@ -708,7 +707,7 @@ class R23AuditTests(unittest.TestCase):
                 'dag': {'work_nodes': works, 'integration_nodes': [top] if top else []},
                 'atomic_gates': {w: {'required_checks': ['drc_clean'], 'budget_axes': ['area_um2']} for w in works},
                 'subagent_tasks': {w: {'max_attempts': 4} for w in works},
-                'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 120},
+                'compute_budget': {'max_cpu_minutes': 120},
             }
             if top:
                 plan['integration_gate'] = {
@@ -731,7 +730,7 @@ class R23AuditTests(unittest.TestCase):
                 hg1_manifest={'schema': 'prism.hg1-manifest/v1', 'project': 'r3-collision', 'epoch': 1, 'commit_sha': frozen},
                 plan=plan, budget={'allocations': {w: {'area_um2': 300} for w in works}},
                 candidate_id='cand_1', official_ci_run_id='local-r3',
-                spent_usd_cents=0, spent_cpu_minutes=0,
+                spent_cpu_minutes=0,
                 artifact_manifest={'nodes': {
                     nid: {'files': {name: {'sha256': sha[value]} for name, value in files.items()}}
                     for nid, files in archived.items()
@@ -818,7 +817,7 @@ class R23AuditTests(unittest.TestCase):
                 }))
                 rc, out = _run_cli([
                     'hg2-layer0', '--root', str(repo), '--dag-report', str(dag_p), '--hg1-manifest', str(hg1_p),
-                    '--artifacts-dir', str(art_dir), '--spent-usd-cents', '0', '--spent-cpu-minutes', '0', '--json',
+                    '--artifacts-dir', str(art_dir), '--spent-cpu-minutes', '0', '--json',
                 ])
                 self.assertEqual(rc, expected_rc, out)
                 self.assertIs(out['can_tapeout'], False)
@@ -864,7 +863,7 @@ class R23AuditTests(unittest.TestCase):
                 }))
                 rc, out = _run_cli([
                     'hg2-layer0', '--root', str(repo), '--dag-report', str(dag_p), '--hg1-manifest', str(hg1_p),
-                    '--artifacts-dir', str(art_dir), '--spent-usd-cents', '0', '--spent-cpu-minutes', '0', '--json',
+                    '--artifacts-dir', str(art_dir), '--spent-cpu-minutes', '0', '--json',
                 ])
                 self.assertEqual(rc, expected_rc, out)
                 self.assertIs(out['can_tapeout'], False)
@@ -903,14 +902,14 @@ class R23AuditTests(unittest.TestCase):
 
             # 1. Valid archive succeeds
             res_ok = hg2_chip.build_layer0_from_dag(
-                repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_usd_cents=0, spent_cpu_minutes=0,
+                repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_cpu_minutes=0,
             )
             self.assertTrue(res_ok['all_can_tapeout'])
             self.assertEqual(res_ok['verified_archived_artifacts'], 3)
 
             # 2. Omitting --artifacts-dir when dag_report binds artifact_manifest_sha256 -> UNVERIFIED / FAIL
             res_omit = hg2_chip.build_layer0_from_dag(
-                repo, dag_p, hg1_p, artifacts_dir=None, spent_usd_cents=0, spent_cpu_minutes=0,
+                repo, dag_p, hg1_p, artifacts_dir=None, spent_cpu_minutes=0,
             )
             self.assertFalse(res_omit['all_can_tapeout'])
             self.assertTrue(any('unverified_archived_artifacts' in b for b in res_omit['hard_blockers']))
@@ -1354,7 +1353,7 @@ class R23AuditTests(unittest.TestCase):
     # =========================================================================
     def test_p0_06_mixed_signal_top_integration_topology_enforced(self):
         base_bud = {
-            'hard_cap_usd_cents': 1000, 'spent_usd_cents': 100,
+
             'max_cpu_minutes': 120, 'spent_cpu_minutes': 10,
             'attempts_used': 1, 'max_attempts': 4,
         }
@@ -1484,7 +1483,7 @@ class R23AuditTests(unittest.TestCase):
                     'nodes': [*(_node(w, 'work') for w in work_ids), integ],
                     'must_checks': [{'contract_id': top_id, 'metric': 'top_lvs', 'passed': True}],
                     'budget_accounting': {
-                        'hard_cap_usd_cents': 1000, 'spent_usd_cents': 100, 'max_cpu_minutes': 120,
+                        'max_cpu_minutes': 120,
                         'spent_cpu_minutes': 10, 'attempts_used': 1, 'max_attempts': 4,
                     },
                 },
@@ -1567,7 +1566,7 @@ class R23AuditTests(unittest.TestCase):
                 'atomic_gates': {w: {'required_checks': ['drc_clean'], 'budget_axes': ['area_um2']} for w in works},
                 'subagent_tasks': {w: {'max_attempts': 4} for w in works},
                 'integration_gate': {'node': 'I_top', 'required_checks': ['top_drc', 'top_lvs', 'top_pex'], 'corners': ['tt']},
-                'compute_budget': {'hard_cap_usd_cents': 1000, 'max_cpu_minutes': 120},
+                'compute_budget': {'max_cpu_minutes': 120},
             }
             hg1_manifest = {
                 'schema': 'prism.hg1-manifest/v1', 'project': 'p006-physical', 'epoch': 1, 'commit_sha': frozen,
@@ -1591,7 +1590,7 @@ class R23AuditTests(unittest.TestCase):
                 hg1_manifest=hg1_manifest, plan=plan, budget={'allocations': {w: {'area_um2': 300} for w in works}},
                 candidate_id='cand_1', official_ci_run_id='local-p006',
                 contract={'design_kind': 'mixed_signal'}, dag_nodes_def=nodes,
-                spent_usd_cents=0, spent_cpu_minutes=0,
+                spent_cpu_minutes=0,
             )
             self.assertTrue(layer0['all_can_tapeout'], layer0['hard_blockers'])  # isolate the coverage rule
             audit = {
@@ -1804,13 +1803,13 @@ class R23AuditTests(unittest.TestCase):
             }))
             # RC-04 (Decision B1): Reused unsigned receipts are blocked by default on official hg2-layer0
             l0_default = hg2_chip.build_layer0_from_dag(
-                repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_usd_cents=0, spent_cpu_minutes=0,
+                repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_cpu_minutes=0,
             )
             self.assertFalse(l0_default['all_can_tapeout'])
             self.assertTrue(any('unverified_reused_receipts' in b for b in l0_default['hard_blockers']))
             # Diagnostic opt-in restores P1-03 Layer-0 pass cleanly
             l0 = hg2_chip.build_layer0_from_dag(
-                repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_usd_cents=0, spent_cpu_minutes=0,
+                repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_cpu_minutes=0,
                 allow_reused_receipts=True,
             )
             self.assertTrue(l0['all_can_tapeout'], l0)
@@ -1840,7 +1839,7 @@ class R23AuditTests(unittest.TestCase):
             l0_p = base / 'layer0.json'
             l0_res = hg2_chip.build_layer0_from_dag(
                 repo, dag_p, hg1_p, artifacts_dir=art_dir,
-                spent_usd_cents=0, spent_cpu_minutes=0, output_path=l0_p,
+                spent_cpu_minutes=0, output_path=l0_p,
             )
             self.assertTrue(l0_res['all_can_tapeout'])
 
@@ -2002,22 +2001,6 @@ class R23AuditTests(unittest.TestCase):
             self.assertFalse(out_cpu['all_can_tapeout'])
             self.assertTrue(any('compute_budget_exceeded:cpu_minutes' in b for b in out_cpu['hard_blockers']))
 
-            # USD exceeded (5000 > 1000) -> BLOCKED!
-            rc_usd, out_usd = _run_cli([
-                'hg2-layer0', '--root', str(repo), '--dag-report', str(dag_p), '--hg1-manifest', str(hg1_p),
-                '--artifacts-dir', str(art_dir), '--spent-usd-cents', '5000', '--json',
-            ])
-            self.assertEqual(rc_usd, 1)
-            self.assertTrue(any('compute_budget_exceeded:usd_cents' in b for b in out_usd['hard_blockers']))
-
-            # Tokens exceeded (600000 > 500000) -> BLOCKED!
-            rc_tok, out_tok = _run_cli([
-                'hg2-layer0', '--root', str(repo), '--dag-report', str(dag_p), '--hg1-manifest', str(hg1_p),
-                '--artifacts-dir', str(art_dir), '--spent-tokens', '600000', '--json',
-            ])
-            self.assertEqual(rc_tok, 1)
-            self.assertTrue(any('compute_budget_exceeded:tokens' in b for b in out_tok['hard_blockers']))
-
             # Missing usage (spent_cpu_minutes=None) -> UNVERIFIED / BLOCKED!
             res_unver = hg2_chip.build_layer0_from_dag(
                 repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_cpu_minutes=None,
@@ -2027,7 +2010,7 @@ class R23AuditTests(unittest.TestCase):
 
             # Attempts exceeded directly checked by evaluate_compute_budget_compliance
             v_att = evaluate_compute_budget_compliance({
-                'hard_cap_usd_cents': 1000, 'spent_usd_cents': 0,
+
                 'max_cpu_minutes': 120, 'spent_cpu_minutes': 10,
                 'attempts_used': 5, 'max_attempts': 4, 'usage_verified': True,
             })
@@ -2036,8 +2019,8 @@ class R23AuditTests(unittest.TestCase):
             # Within budget -> PASS
             rc_ok, out_ok = _run_cli([
                 'hg2-layer0', '--root', str(repo), '--dag-report', str(dag_p), '--hg1-manifest', str(hg1_p),
-                '--artifacts-dir', str(art_dir), '--spent-cpu-minutes', '10', '--spent-usd-cents', '50',
-                '--spent-tokens', '10000', '--json',
+                '--artifacts-dir', str(art_dir), '--spent-cpu-minutes', '10',
+                '--json',
             ])
             self.assertEqual(rc_ok, 0, out_ok)
             self.assertTrue(out_ok['all_can_tapeout'])
@@ -2170,7 +2153,7 @@ class R23AuditTests(unittest.TestCase):
                         cli_args = [
                             'hg2-layer0', '--root', str(repo),
                             '--dag-report', str(dag_p), '--hg1-manifest', str(hg1_p),
-                            '--spent-usd-cents', '0', '--spent-cpu-minutes', '0',
+                            '--spent-cpu-minutes', '0',
                             *(['--artifacts-dir', str(out_dir)] if out_dir is not None else []),
                             '--json',
                         ]

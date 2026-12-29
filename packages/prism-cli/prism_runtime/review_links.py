@@ -214,7 +214,7 @@ def _facts(m, graph):
             ('process_pdk', 'PDK'),
             ('oracle_tree_sha256', '検証器'),
             ('plan_sha256', '検証計画'),
-            ('spend_cap', '計算上限'),
+            ('compute_budget', '計算上限'),
         ]:
             facts['環境・計画', label] = m.get(key)
         for s in trace(graph):

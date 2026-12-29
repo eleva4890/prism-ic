@@ -77,7 +77,7 @@ class _PassMeter:
     def elapsed_ms(self) -> int:
         with self._lock:
             cpu_ms = _process_cpu_ms() - self.cpu + _running_children_ms()
-            self._peak = max(self._peak, 1, int((monotonic() - self.started) * 1000), cpu_ms)
+            self._peak = max(self._peak, cpu_ms)
             return self._peak
 
     def spent_ms(self) -> int:

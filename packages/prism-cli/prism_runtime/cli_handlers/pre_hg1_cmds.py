@@ -611,7 +611,7 @@ def _ralplan_cmd(args: Any) -> int:
 def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     """Attach arguments and handlers for Pre-HG1, interview, ralplan, graph, SPICE, and schema subcommands."""
     iv_chk = parsers['interview-check']
-    iv_chk.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v1)')
+    iv_chk.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v2)')
     iv_chk.add_argument(
         '--skip-interview',
         action='store_true',
@@ -700,7 +700,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
 
     rp_chk = parsers['ralplan-check']
     rp_chk.add_argument('--root', type=Path, default=Path.cwd())
-    rp_chk.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v1); omit with --skip-interview')
+    rp_chk.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v2); omit with --skip-interview')
     rp_chk.add_argument(
         '--skip-interview',
         action='store_true',
@@ -726,7 +726,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h1_doc.add_argument('--previous-dossier', type=Path, help='optional previous review directory for comparison only')
     h1_doc.add_argument('--condition-diff', type=Path, help='optional full pre-hg1-diff JSON for display only')
     h1_doc.add_argument('--root', type=Path, default=Path.cwd())
-    h1_doc.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v1); omit with --skip-interview')
+    h1_doc.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v2); omit with --skip-interview')
     h1_doc.add_argument(
         '--skip-interview',
         action='store_true',
