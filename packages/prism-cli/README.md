@@ -6,6 +6,15 @@
 
 The [CLI entry point](prism_runtime/cli.py) is `prism_runtime.cli:main`; command registration and dispatch are split by domain in [cli_handlers/](prism_runtime/cli_handlers). Run `--help` or `<subcommand> --help` for full flags. During development run `uv run --locked prism` inside `packages/prism-cli`; in pinned operations use `"$PRISM_CLI"` outside the chip repo. `python3 -m prism_runtime` shares the same entry point, but provenance checks require an installed package.
 
+
+## Display language and interview records
+
+`interview`, `interview-check`, `ralplan-evidence`, `ralplan-check`, `hg1-dossier`, `hg2-dossier`, `doctor`, `launch` and `dashboard` accept `--lang ja` (default) or `--lang en`. For example, run `prism interview-check --intent intent.json --lang en`. With `launch`, put the option before the `--` separator for Pi arguments.
+
+Generate each dossier language in a separate output directory. Headings, decision guidance and fixed table and plot captions use the selected language. Review records, design notes, logs, detailed diagnostics and appendices can retain their original language. The selection does not change model instructions, gate results, machine JSON or authorization.
+
+The external `answer_ledger.jsonl` preserves a human `--answer` verbatim in `raw_human_text`, including whitespace and line breaks. Never submit secrets or a conversation transcript. Use `--answer-lang ja` or `--answer-lang en` only to declare the language of that answer. Display language does not imply answer language. The intent still uses the normalized answer. Older records cannot reconstruct missing originals. Check limits, units, test conditions, exclusions, delegation and budget in the readback.
+
 ## Command Reference
 
 `--mode` lists accepted values; parenthesized values are optional and `—` means none. `sync` reads the project manifest; `dag-status` and `budget-audit` are Mock-only. **Exit code 0 means only that the operation succeeded.** Exit 1 indicates a policy/check stop; exit 2 indicates invalid input or execution failure. Argument parse errors go to stderr rather than JSON. Agents and CI must verify both result kind and target SHA, not just exit code.

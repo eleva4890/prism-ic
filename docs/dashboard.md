@@ -4,6 +4,11 @@
 
 [Overview](../README.md) · [CLI](../packages/prism-cli/README.md) · [Pi Extension](../packages/pi-extension/README.md)
 
+
+## Display language
+
+Use `prism dashboard --lang en` to start in English. The language selector changes the controls in this tab only. Clear the draft, wait for Pi delivery status and select the main recipient before switching. The dossier retains its generation language, shown separately from the interface.
+
 ## Open in 3 Lines
 
 - **Inside Pi**: `/prism-dashboard`

@@ -121,6 +121,11 @@ pi --offline --list-models
 
 ## Step 4: Pi へのハンドオフと統一 Pre-HG1 フロー
 
+### 審査資料の言語
+
+依頼者が読む言語を `--lang ja` または `--lang en` で指定します。設計説明や編集補足は希望言語で記載し、監査意見の原文と出所を残してください。両言語で発行するときは別々の出力先に作成し、初見の読み手が反対意見、未確認範囲、承認権限を同じように理解できるか確認します。言語ごとの再審議や追加の署名は不要です。
+
+
 初回コミットが `doctor --strict` を通ったら、ホストはチップリポジトリの直接編集を終え、[Pi 拡張](../packages/pi-extension/README.ja.md) の起動手順を利用者に渡す。以後も準備の進行管理を続ける。
 
 - [Worker 隔離](worker-isolation.ja.md) に沿って環境変数（`PRISM_ENGINE_SHA`、`PRISM_CI_SHA`、`PRISM_MODE`、`PRISM_CLI`、`PRISM_WORKER_IMAGE`、`PRISM_STATE_DIR`）を設定し、`bash "$ENGINE/packages/pi-extension/start.sh"` で Pi を起動。

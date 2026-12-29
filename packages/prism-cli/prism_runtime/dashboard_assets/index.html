@@ -3,8 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PRISM · 開発モニター</title>
+<title data-i18n="ui.prism_development_monitor">PRISM · 開発モニター</title>
 <link rel="stylesheet" href="/app.css">
+<meta name="prism-locales" content="">
+<script defer src="/locale.js"></script>
 <script defer src="/app.js"></script>
 </head>
 <body>
@@ -13,74 +15,75 @@
     <svg viewBox="0 0 40 40" width="35" height="35" fill="none" aria-hidden="true">
       <path d="M3 33 20 4l17 29H3Z M12 33l12-21 M21 33l8-14" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round"/>
     </svg>
-    <strong>PRISM</strong><span class="divider"></span><span class="product">開発モニター</span>
-    <span id="mode">接続中</span><span class="live-badge"><i id="liveDot" class="live-dot"></i><span id="clock" role="status">—</span></span>
-    <button id="refresh" title="今すぐ更新" aria-label="今すぐ更新">↻</button>
+    <strong>PRISM</strong><span class="divider"></span><span class="product"><span data-i18n="ui.development_monitor">開発モニター</span></span>
+    <span id="mode"><span data-i18n="ui.connecting">接続中</span></span><span class="live-badge"><i id="liveDot" class="live-dot"></i><span id="clock" role="status">—</span></span>
+    <select id="displayLang" aria-label="表示言語 / Language"><option value="ja">日本語</option><option value="en">English</option></select>
+    <button id="refresh" title="今すぐ更新" data-title="ui.refresh_now" aria-label="今すぐ更新" data-aria-label="ui.refresh_now">↻</button>
   </div>
 </header>
 <main class="wrap">
   <div id="alert" role="alert" hidden></div>
-  <div id="emptyNotice" class="empty-notice" hidden>まだ記録がありません。Pi で Pre-HG1（<code>workflows/pre-hg1.js</code>）を実行すると、ここに状態が表示されます。</div>
+  <div id="emptyNotice" class="empty-notice" hidden><span data-i18n="ui.no_records_yet_run_pre_hg">まだ記録がありません。Pi で Pre-HG1（</span><code>workflows/pre-hg1.js</code><span data-i18n="ui.to_display_progress">）を実行すると、ここに状態が表示されます。</span></div>
   <div class="hero">
-    <div><h1><span id="chipTitle">Atomic Gate</span> <span class="dag-pill">DAG</span></h1><div id="origin">観測データを確認中</div></div>
+    <div><h1><span id="chipTitle">Atomic Gate</span> <span class="dag-pill">DAG</span></h1><div id="origin"><span data-i18n="ui.checking_observations">観測データを確認中</span></div></div>
     <div class="lock"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3" fill="none" stroke="currentColor" stroke-width="2"/></svg>can_tapeout <b>false</b></div>
   </div>
-  <section id="planningActivityBanner" class="activity-banner" aria-label="ワークフロー外の計画・検査作成中" hidden>
+  <section id="planningActivityBanner" class="activity-banner" aria-label="ワークフロー外の計画・検査作成中" data-aria-label="ui.preparing_verification_outside_the_workflow" hidden>
     <div class="activity-head">
       <span class="live-dot"></span>
-      <strong id="activityLabel">検査と見本を作成中</strong>
-      <span id="activityElapsed" class="tag active">0 分 00 秒</span>
+      <strong id="activityLabel"><span data-i18n="ui.preparing_checks_and_controls">検査と見本を作成中</span></strong>
+      <span id="activityElapsed" class="tag active"><span data-i18n="ui.min_s_label">0 分 00 秒</span></span>
       <span id="activityGitMeta" class="activity-meta"></span>
     </div>
   </section>
-  <section id="preHg1Pipeline" class="pipeline-panel" aria-label="Pre-HG1 進行パイプライン" hidden>
+  <section id="preHg1Pipeline" class="pipeline-panel" aria-label="Pre-HG1 進行パイプライン" data-aria-label="ui.pre_hg_pipeline" hidden>
     <div class="title">
-      <h2>Pre-HG1 進行状況</h2>
+      <h2><span data-i18n="ui.pre_hg_progress">Pre-HG1 進行状況</span></h2>
       <div class="gantt-meta">
-        <span id="activeRoleBadge" class="tag" hidden>待機中</span>
+        <span id="activeRoleBadge" class="tag" hidden><span data-i18n="ui.waiting">待機中</span></span>
         <span id="pipelineRetryBadge" class="tag warn" hidden></span>
       </div>
     </div>
     <div id="pipelineStages" class="pipeline-stages"></div>
     <div id="roleModelsBar" class="role-models-bar" hidden></div>
   </section>
-  <section id="blockedPanel" class="blocked-panel" aria-label="いま止まっている理由と次の行動" hidden>
+  <section id="blockedPanel" class="blocked-panel" aria-label="いま止まっている理由と次の行動" data-aria-label="ui.blocking_reasons_and_next_steps" hidden>
     <div class="title">
-      <h2>いま止まっている理由</h2>
-      <span id="blockedCount" class="tag bad">0 件</span>
+      <h2><span data-i18n="ui.why_work_stopped">いま止まっている理由</span></h2>
+      <span id="blockedCount" class="tag bad"><span data-i18n="ui.none_label">0 件</span></span>
     </div>
     <div id="blockedList" class="blocked-list"></div>
   </section>
-  <section class="map" aria-label="Atomic Gate DAG（Walking Skeleton から can_tapeout・EDV 分岐まで）">
+  <section class="map" aria-label="Atomic Gate DAG（Walking Skeleton から can_tapeout・EDV 分岐まで）" data-aria-label="ui.atomic_gate_dag_from_walking_skeleton">
     <div class="dag-head">
       <span id="dagProfile" class="dag-profile">DAG</span>
-      <div class="dag-legend" aria-label="エッジ凡例">
-        <span><i class="lg bind"></i>依存 (bind)</span>
-        <span><i class="lg unlock"></i>解放 (unlock)</span>
-        <span><i class="lg branch"></i>世代分岐 (EDV)</span>
+      <div class="dag-legend" aria-label="エッジ凡例" data-aria-label="ui.edge_legend">
+        <span><i class="lg bind"></i><span data-i18n="ui.input_bind">依存 (bind)</span></span>
+        <span><i class="lg unlock"></i><span data-i18n="ui.dependency_unlock">解放 (unlock)</span></span>
+        <span><i class="lg branch"></i><span data-i18n="ui.next_epoch_edv">世代分岐 (EDV)</span></span>
       </div>
     </div>
     <div id="dagWorkers" class="dag-workers" aria-live="polite"></div>
-    <nav id="route" class="dag" aria-label="DAG ノードごとの観測結果"></nav>
+    <nav id="route" class="dag" aria-label="DAG ノードごとの観測結果" data-aria-label="ui.dag_node_observations"></nav>
     <div class="focus" aria-live="polite"><b id="stage"></b><div id="explain"></div></div>
   </section>
 
   <div class="grid metrics-grid">
     <section class="perf-panel">
-      <div class="title"><h2>性能・仕様マージン</h2><span id="perfTag" class="tag">実測グラフ</span></div>
+      <div class="title"><h2><span data-i18n="ui.performance_and_margins">性能・仕様マージン</span></h2><span id="perfTag" class="tag"><span data-i18n="ui.measurements">実測グラフ</span></span></div>
       <div id="specMargins" class="spec-margins"></div>
       <div id="waveforms" class="waveforms"></div>
     </section>
     <section class="budget">
-      <div class="title"><h2>設計バジェット</h2><span id="basis" class="tag"></span></div>
+      <div class="title"><h2><span data-i18n="ui.design_budgets">設計バジェット</span></h2><span id="basis" class="tag"></span></div>
       <div id="charts"></div>
       <p id="legend"></p>
     </section>
   </div>
 
-  <section id="preHg1Panel" class="evidence-panel" aria-label="Pre-HG1 着工準備・仕様凍結パイプライン" hidden>
+  <section id="preHg1Panel" class="evidence-panel" aria-label="Pre-HG1 着工準備・仕様凍結パイプライン" data-aria-label="ui.pre_hg_preparation_and_freeze_pipeline" hidden>
     <div class="title">
-      <h2>Pre-HG1 · 仕様明確化 &amp; 着工合意準備</h2>
+      <h2><span data-i18n="ui.pre_hg_requirements_and_review_preparation">Pre-HG1 · 仕様明確化 &amp; 着工合意準備</span></h2>
       <div class="gantt-meta">
         <span id="preHg1FeasBadge" class="tag">Feasibility</span>
         <span id="preHg1FreezeBadge" class="tag">HG1 Readiness</span>
@@ -89,52 +92,52 @@
     <div id="preHg1Kpis" class="ev-kpis"></div>
   </section>
 
-  <section id="interviewPanel" class="evidence-panel" aria-label="聞き取り（prism-interview）詳細" hidden>
+  <section id="interviewPanel" class="evidence-panel" aria-label="聞き取り（prism-interview）詳細" data-aria-label="ui.interview_details" hidden>
     <div class="title">
-      <h2>聞き取り（prism-interview）</h2>
+      <h2><span data-i18n="ui.interview_prism_interview">聞き取り（prism-interview）</span></h2>
       <div class="gantt-meta">
-        <span id="interviewStatusBadge" class="tag">任意</span>
+        <span id="interviewStatusBadge" class="tag"><span data-i18n="ui.optional">任意</span></span>
         <span id="interviewScorerBadge" class="tag" hidden></span>
       </div>
     </div>
     <div id="interviewBody" class="interview-body"></div>
   </section>
 
-  <section id="ralplanPanel" class="evidence-panel" aria-label="計画・反論・監査の周別履歴（prism-ralplan）" hidden>
+  <section id="ralplanPanel" class="evidence-panel" aria-label="計画・反論・監査の周別履歴（prism-ralplan）" data-aria-label="ui.review_history_by_round" hidden>
     <div class="title">
-      <h2>計画・反論・監査（prism-ralplan 周別履歴）</h2>
+      <h2><span data-i18n="ui.planning_and_review_by_round">計画・反論・監査（prism-ralplan 周別履歴）</span></h2>
       <div class="gantt-meta">
-        <span class="ai-opinion-badge">AI の意見・証拠ではない</span>
-        <span id="ralplanIterCountBadge" class="tag">0 周</span>
+        <span class="ai-opinion-badge"><span data-i18n="ui.ai_opinion_not_evidence">AI の意見・証拠ではない</span></span>
+        <span id="ralplanIterCountBadge" class="tag"><span data-i18n="ui.rounds_label">0 周</span></span>
       </div>
     </div>
     <div id="ralplanIterations" class="ralplan-iterations"></div>
   </section>
 
-  <section id="evidencePanel" class="evidence-panel" aria-label="Evidence Graph 反証・境界・試行系譜" hidden>
+  <section id="evidencePanel" class="evidence-panel" aria-label="Evidence Graph 反証・境界・試行系譜" data-aria-label="ui.evidence_graph_margins_and_trial_history" hidden>
     <div class="title">
-      <h2>Evidence Graph · 反証 &amp; 試行系譜</h2>
+      <h2><span data-i18n="ui.evidence_graph_counterevidence_and_trial_history">Evidence Graph · 反証 &amp; 試行系譜</span></h2>
       <div class="gantt-meta">
-        <span id="evDutBadge" class="tag">DUT 照合</span>
+        <span id="evDutBadge" class="tag"><span data-i18n="ui.dut_identity">DUT 照合</span></span>
         <span id="evClaimBadge" class="tag">Claims</span>
       </div>
     </div>
     <div id="evKpis" class="ev-kpis"></div>
     <div class="ev-cols">
       <div>
-        <h3>Near-Cliff Top 3（マージン最薄境界）</h3>
+        <h3><span data-i18n="ui.three_smallest_margins">Near-Cliff Top 3（マージン最薄境界）</span></h3>
         <div id="evCliffs" class="ev-list"></div>
       </div>
       <div>
-        <h3>Candidate &amp; Ruled-Out Trial Lineage（棄却試行系譜）</h3>
+        <h3><span data-i18n="ui.candidates_and_rejected_trials">Candidate &amp; Ruled-Out Trial Lineage（棄却試行系譜）</span></h3>
         <div id="evTrials" class="ev-list"></div>
       </div>
     </div>
   </section>
 
-  <section class="gantt-panel" aria-label="エージェント Trajectory ガントチャート">
+  <section class="gantt-panel" aria-label="エージェント Trajectory ガントチャート" data-aria-label="ui.agent_gantt_chart">
     <div class="title">
-      <h2>エージェント Trajectory</h2>
+      <h2><span data-i18n="ui.agent_timeline">エージェント Trajectory</span></h2>
       <div class="gantt-meta">
         <span id="trajElapsed" class="tag">—</span>
         <span id="trajTag" class="tag">Trajectory</span>
@@ -142,50 +145,50 @@
     </div>
     <div id="usage" class="usage-strip"></div>
     <div id="gantt" class="gantt" aria-live="polite"></div>
-    <div id="ganttDetail" class="gantt-detail" aria-live="polite">タイムラインのバーをクリックすると実行モデルと詳細が表示されます。</div>
+    <div id="ganttDetail" class="gantt-detail" aria-live="polite"><span data-i18n="ui.select_a_timeline_bar_to_see">タイムラインのバーをクリックすると実行モデルと詳細が表示されます。</span></div>
   </section>
 
   <div class="grid">
     <section class="chat">
-      <div class="title"><h2>追加指示</h2><span class="tag" id="chatState">Pi 未接続</span></div>
-      <div id="messages" role="log" aria-label="送信状況"></div>
+      <div class="title"><h2><span data-i18n="ui.instructions">追加指示</span></h2><span class="tag" id="chatState"><span data-i18n="ui.pi_offline">Pi 未接続</span></span></div>
+      <div id="messages" role="log" aria-label="送信状況" data-aria-label="ui.delivery_status"></div>
       <form>
-        <div class="role-picker" role="radiogroup" aria-label="指示を送るエージェントのロール">
-          <button type="button" class="role-opt" data-role="main" aria-checked="true">Pi メイン</button>
+        <div class="role-picker" role="radiogroup" aria-label="指示を送るエージェントのロール" data-aria-label="ui.instruction_recipient">
+          <button type="button" class="role-opt" data-role="main" aria-checked="true"><span data-i18n="ui.pi_main">Pi メイン</span></button>
           <button type="button" class="role-opt" data-role="Architect" aria-checked="false">Architect</button>
           <button type="button" class="role-opt" data-role="Builder (Analog)" aria-checked="false">Builder · Analog</button>
           <button type="button" class="role-opt" data-role="Builder (Digital)" aria-checked="false">Builder · Digital</button>
           <button type="button" class="role-opt" data-role="Reviewer" aria-checked="false">Reviewer</button>
         </div>
-        <label id="targetLabel" for="text">宛先　Pi メインエージェント（全体）</label>
-        <textarea id="text" rows="3" maxlength="1000" placeholder="選択したロールのエージェントに確認・実行してほしい指示を入力…" disabled></textarea>
-        <div class="controls"><small id="count">0 / 1000</small><button id="send" disabled>指示を送る　↑</button></div>
+        <label id="targetLabel" for="text"><span data-i18n="ui.to_pi_main_agent">宛先　Pi メインエージェント（全体）</span></label>
+        <textarea id="text" rows="3" maxlength="1000" placeholder="選択したロールのエージェントに確認・実行してほしい指示を入力…" data-placeholder="ui.enter_an_instruction_for_the_selected" disabled></textarea>
+        <div class="controls"><small id="count">0 / 1000</small><button id="send" disabled><span data-i18n="ui.send_instruction">指示を送る　↑</span></button></div>
         <p id="feedback" role="status"></p>
       </form>
     </section>
     <section class="bench-panel">
       <div class="title">
-        <h2>テストベンチ / 回路図</h2>
+        <h2><span data-i18n="ui.testbench_schematic">テストベンチ / 回路図</span></h2>
         <div class="bench-actions">
-          <button type="button" id="benchModeXschem" class="tab-btn" aria-selected="true" hidden>xschem 回路図</button>
-          <button type="button" id="benchModeSvg" class="tab-btn" aria-selected="false">ブロック図</button>
-          <button type="button" id="benchModeIframe" class="tab-btn" aria-selected="false" disabled>Undine ライブ画面</button>
+          <button type="button" id="benchModeXschem" class="tab-btn" aria-selected="true" hidden><span data-i18n="ui.xschem_schematic">xschem 回路図</span></button>
+          <button type="button" id="benchModeSvg" class="tab-btn" aria-selected="false"><span data-i18n="ui.block_diagram">ブロック図</span></button>
+          <button type="button" id="benchModeIframe" class="tab-btn" aria-selected="false" disabled><span data-i18n="ui.undine_live">Undine ライブ画面</span></button>
           <span id="undineTag" class="tag">Undine</span>
         </div>
       </div>
       <div id="bench"></div>
-      <div id="schematicBox" class="schematic-box" aria-label="回路図・テストベンチ表示"></div>
+      <div id="schematicBox" class="schematic-box" aria-label="回路図・テストベンチ表示" data-aria-label="ui.schematic_and_testbench_viewer"></div>
       <div class="bench-foot">
-        <a id="undineLink" class="undine-btn disabled" aria-disabled="true" target="_blank" rel="noopener noreferrer">読み取り専用 UI は未起動</a>
-        <p id="undineNote">Undine 読み取り専用サーバー（<code>--readonly</code>）が起動されると、ここから直接埋め込み／別タブ閲覧できます。</p>
+        <a id="undineLink" class="undine-btn disabled" aria-disabled="true" target="_blank" rel="noopener noreferrer"><span data-i18n="ui.read_only_view_offline">読み取り専用 UI は未起動</span></a>
+        <p id="undineNote"><span data-i18n="ui.start_the_read_only_undine_server">Undine 読み取り専用サーバー（</span><code>--readonly</code><span data-i18n="ui.to_view_it_here_or_in">）が起動されると、ここから直接埋め込み／別タブ閲覧できます。</span></p>
       </div>
     </section>
   </div>
 
-  <section class="dossier-panel" aria-label="HG1 / HG2 Dossier 閲覧とゲート署名ガイド">
+  <section class="dossier-panel" aria-label="HG1 / HG2 Dossier 閲覧とゲート署名ガイド" data-aria-label="ui.hg_hg_dossiers_and_signing_guidance">
     <div class="title">
-      <h2>審査資料と署名手順</h2>
-      <div class="dossier-tabs" role="tablist" aria-label="Dossier 切替">
+      <h2><span data-i18n="ui.review_dossiers_and_signing_instructions">審査資料と署名手順</span></h2>
+      <div class="dossier-tabs" role="tablist" aria-label="Dossier 切替" data-aria-label="ui.choose_dossier">
         <button type="button" class="tab-btn" data-dossier="hg1" aria-selected="true">HG1 Dossier</button>
         <button type="button" class="tab-btn" data-dossier="reviewer_audit" aria-selected="false">Reviewer Audit</button>
         <button type="button" class="tab-btn" data-dossier="hg2" aria-selected="false">HG2 Dossier</button>
@@ -193,7 +196,7 @@
     </div>
     <div id="dossierSummary"></div>
   </section>
-  <footer>ローカル観測専用　·　この画面から承認、マージ、提出はできません。</footer>
+  <footer><span data-i18n="ui.local_monitor_only_approval_merge_and">ローカル観測専用　·　この画面から承認、マージ、提出はできません。</span></footer>
 </main>
 </body>
 </html>

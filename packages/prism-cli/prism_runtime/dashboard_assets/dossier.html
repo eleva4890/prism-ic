@@ -3,27 +3,30 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PRISM · 審査資料</title>
+<title data-i18n="ui.prism_review_dossier">PRISM · 審査資料</title>
 <link rel="stylesheet" href="/dossier.css">
+<meta name="prism-locales" content="">
+<script defer src="/locale.js"></script>
 <script defer src="/dossier.js"></script>
 </head>
 <body>
 <header><div class="row">
-<a href="/" class="back">← ダッシュボード</a>
+<a href="/" class="back"><span data-i18n="ui.dashboard">← ダッシュボード</span></a>
 <span class="brand">PRISM <small>/ REVIEW</small></span>
-<span id="phase"></span>
+<span id="phase"></span><select id="displayLang" aria-label="表示言語 / Language"><option value="ja">日本語</option><option value="en">English</option></select>
 </div></header>
 <main>
-<div class="headline"><div><p id="project"></p><h1 id="title">審査資料</h1></div>
-<label>資料を選択 <select id="kind"><option value="hg1">HG1 着工審査</option><option value="reviewer_audit">独立監査票</option><option value="hg2">HG2 テープアウト審査</option><option value="hg2_detail">HG2 検証詳細</option></select></label></div>
+<div class="headline"><div><p id="project"></p><h1 id="title"><span data-i18n="ui.dossier">審査資料</span></h1></div>
+<label><span data-i18n="ui.select_dossier">資料を選択</span> <select id="kind"><option value="hg1" data-i18n="ui.hg_spec_freeze_review">HG1 着工審査</option><option value="reviewer_audit" data-i18n="ui.independent_audit">独立監査票</option><option value="hg2" data-i18n="ui.hg_tapeout_review">HG2 テープアウト審査</option><option value="hg2_detail" data-i18n="ui.hg_verification_details">HG2 検証詳細</option></select></label></div>
+<small id="docLanguage"></small>
 <div id="notice" role="status"></div>
-<nav aria-label="資料内の表示" id="tabs">
-<button data-panel="overview">判断</button><button data-panel="issues">重大異議</button><button data-panel="owners">前提</button><button data-panel="document">技術</button><button data-panel="audit">監査</button><button data-panel="raw">原文</button><button data-panel="sign">署名手順</button>
+<nav aria-label="資料内の表示" data-aria-label="ui.dossier_view" id="tabs">
+<button data-panel="overview"><span data-i18n="ui.decision">判断</span></button><button data-panel="issues"><span data-i18n="ui.major_objections">重大異議</span></button><button data-panel="owners"><span data-i18n="ui.assumptions">前提</span></button><button data-panel="document"><span data-i18n="ui.engineering">技術</span></button><button data-panel="audit"><span data-i18n="ui.audit">監査</span></button><button data-panel="raw"><span data-i18n="ui.original_label">原文</span></button><button data-panel="sign"><span data-i18n="ui.signing">署名手順</span></button>
 </nav>
 <section id="filter" hidden>
-<input type="search" id="search" aria-label="資料を検索" placeholder="ID・本文・根拠を検索">
-<select id="role" aria-label="役割"><option value="">すべての役割</option></select>
-<label id="only"><input type="checkbox" id="open">未解決のみ</label>
+<input type="search" id="search" aria-label="資料を検索" data-aria-label="ui.search_dossier" placeholder="ID・本文・根拠を検索" data-placeholder="ui.find_id_text_or_evidence">
+<select id="role" aria-label="役割" data-aria-label="ui.role"><option value="" data-i18n="ui.all_roles">すべての役割</option></select>
+<label id="only"><input type="checkbox" id="open"><span data-i18n="ui.open_only">未解決のみ</span></label>
 <span id="count" aria-live="polite"></span>
 </section>
 <div id="body"></div>

@@ -193,12 +193,13 @@ def build_pre_hg1_blocked_reasons(
 
 def _coverage_diagram(coverage):
     """Only render declared bindings, never derive signal connections from scheduling."""
+    from .i18n import tr
     blocks = []
-    for n, (key, title) in enumerate([('hard_specs', '必須仕様'), ('target_specs', '目標仕様')]):
+    for n, (key, title) in enumerate([('hard_specs', tr('figure.hard')), ('target_specs', tr('figure.target'))]):
         if key in coverage:
             blocks.append({'id': key, 'x': 16 + 260 * n, 'y': 42, 'w': 244, 'h': 60, 'kind': 'io',
                            'label': title, 'sub': f"{coverage.get('bound_' + key, '—')} / {coverage[key]} mapped"})
-    return render_schematic_svg({'title': '検証先の登録状況（実DUTの測定前）', 'blocks': blocks, 'wires': []})
+    return render_schematic_svg({'title': tr('figure.mapping'), 'blocks': blocks, 'wires': []})
 
 
 def _build_kickoff_card(
@@ -558,6 +559,8 @@ def compile_hg1_pdr_bundle(
 
     kickoff_card_md = _build_kickoff_card(intent_spec, plan, last_iter, hg2_closure_items, pre_hg1_budget_ledger)
     comparison = kickoff_comparison(plan, compiled_graph, contract, intent_spec)
+    from .interview_display import confirmation_rows
+    ssot['interview_confirmation'] = confirmation_rows(intent_spec, plan)
     ssot['owner_exclusions'] = intent_spec.get('exclusions') or []
     ssot['commit_sha'] = commit
     ssot['adr'] = last_iter['planner_blueprint'].get('adr') or {}

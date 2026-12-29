@@ -13,6 +13,8 @@ Anti-visual-hacking invariants:
 """
 from __future__ import annotations
 
+from .i18n import tr as caption
+
 from html import escape
 import math
 from typing import Any
@@ -355,12 +357,12 @@ def render_multi_trace_svg(plot: dict) -> str:
                 px, py = sx(tx(x)), sy(y)
                 if not x_min <= tx(x) <= x_max:
                     tip_x = px + (7 if tx(x) > x_max else -7)
-                    parts.append(f'<polygon aria-label="軸外" points="{px:.1f},{py-6:.1f} {px:.1f},{py+6:.1f} {tip_x:.1f},{py:.1f}" fill="#ffbe70"/>')
+                    parts.append(f'<polygon aria-label="{_esc(caption("figure.outside"))}" points="{px:.1f},{py-6:.1f} {px:.1f},{py+6:.1f} {tip_x:.1f},{py:.1f}" fill="#ffbe70"/>')
                 elif y_min <= y <= y_max:
                     parts.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="3" fill="{stroke}"/>')
                 else:
                     tip = py + (7 if y < y_min else -7)
-                    parts.append(f'<polygon aria-label="軸外" points="{px-6:.1f},{py:.1f} {px+6:.1f},{py:.1f} {px:.1f},{tip:.1f}" fill="#ffbe70"/>')
+                    parts.append(f'<polygon aria-label="{_esc(caption("figure.outside"))}" points="{px-6:.1f},{py:.1f} {px+6:.1f},{py:.1f} {px:.1f},{tip:.1f}" fill="#ffbe70"/>')
                 if tr.get('worst') and x == plot['focus_x']:
                     anchor, dx = ('end', -9) if px > w/2 else ('start', 9)
                     label_y = py - 10 if py > pad_t + 25 else py + 18
@@ -377,7 +379,7 @@ def render_multi_trace_svg(plot: dict) -> str:
         )
 
     if measured:
-        legend = '　'.join(plot['annotations'][1:] + ['● 測定点　┄ 点間の補助線　▼▲ 軸外'])
+        legend = '　'.join(plot['annotations'][1:] + [caption('figure.legend')])
         parts.append(f'<text x="{pad_l}" y="{h-12}" fill="#b9d7e5" font-size="11">{_esc(legend)}</text></svg>')
         return ''.join(parts)
 
@@ -597,7 +599,7 @@ def render_uncertainty_regret_svg(
         return p_top + (1.0 - (clamped - y1_min) / max(y1_max - y1_min, 1e-6)) * (p_bot - p_top)
 
     parts.append(f'<rect x="{l_x0:.1f}" y="{p_top:.1f}" width="{l_x1 - l_x0:.1f}" height="{p_bot - p_top:.1f}" rx="4" fill="rgba(12,24,36,0.65)" stroke="rgba(118,176,204,0.16)"/>')
-    parts.append(f'<text x="{l_x0 + 6:.1f}" y="{p_top - 6:.1f}" fill="#9cc0d0" font-size="10" font-family="Segoe UI,sans-serif" font-weight="600">① 事後マージン μ と 95% 不確実性幅 (±1.64σ)</text>')
+    parts.append(f'<text x="{l_x0 + 6:.1f}" y="{p_top - 6:.1f}" fill="#9cc0d0" font-size="10" font-family="Segoe UI,sans-serif" font-weight="600">{_esc(caption("figure.posterior"))}</text>')
     zero_y = ly(0.0)
     if zero_y < p_bot:
         parts.append(f'<rect x="{l_x0:.1f}" y="{zero_y:.1f}" width="{l_x1 - l_x0:.1f}" height="{p_bot - zero_y:.1f}" fill="rgba(248,113,113,0.10)"/>')
@@ -636,7 +638,7 @@ def render_uncertainty_regret_svg(
         return p_top + (1.0 - clamped / y2_max) * (p_bot - p_top)
 
     parts.append(f'<rect x="{r_x0:.1f}" y="{p_top:.1f}" width="{r_x1 - r_x0:.1f}" height="{p_bot - p_top:.1f}" rx="4" fill="rgba(12,24,36,0.65)" stroke="rgba(118,176,204,0.16)"/>')
-    parts.append(f'<text x="{r_x0 + 6:.1f}" y="{p_top - 6:.1f}" fill="#9cc0d0" font-size="10" font-family="Segoe UI,sans-serif" font-weight="600">② 期待後悔 E[Regret] の推移（無次元指数 pts）</text>')
+    parts.append(f'<text x="{r_x0 + 6:.1f}" y="{p_top - 6:.1f}" fill="#9cc0d0" font-size="10" font-family="Segoe UI,sans-serif" font-weight="600">{_esc(caption("figure.regret"))}</text>')
     for frac in (0.0, 0.5, 1.0):
         yv = y2_max * frac
         yy = ry_pos(yv)

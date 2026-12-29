@@ -6,6 +6,15 @@
 
 [コマンド定義](prism_runtime/cli.py) は `prism_runtime.cli:main`。引数の詳細は `--help` と各サブコマンドの `--help` で確認する。開発時は `packages/prism-cli` で `uv run --locked prism`、固定版の運用時はチップ外の `"$PRISM_CLI"` を使う。`python3 -m prism_runtime` は同じ入口だが、導入元の診断にはインストール済みの環境が必要。
 
+
+## 表示言語と面接記録
+
+`interview`、`interview-check`、`ralplan-evidence`、`ralplan-check`、`hg1-dossier`、`hg2-dossier`、`doctor`、`launch`、`dashboard` は `--lang ja`（既定）または `--lang en` を指定できます。例として `prism interview-check --intent intent.json --lang en` は英語で確認結果を表示します。起動時は `--lang` を Pi 引数の区切り `--` より前に置きます。
+
+審査資料は言語ごとに別の出力先へ生成してください。切り替わるのは見出し、判断の案内、表や図の固定文言です。監査原票、設計者の説明、ログ、詳細な診断や付録は元の言語で残ります。言語指定でモデルへの指示、判定、機械向け JSON、承認条件は変わりません。
+
+面接で人間の回答として渡した `--answer` は、空白や改行を含め、チップ外の `answer_ledger.jsonl` に `raw_human_text` として残ります。秘密情報や会話全体を渡さないでください。回答の言語を明示するときだけ `--answer-lang ja` または `--answer-lang en` を指定します。表示言語からは推定しません。既存の正規化した回答は引き続き仕様に使われます。過去の記録から原文を復元することはできません。確認表で必須値、単位、試験条件、除外、委任範囲と予算を照合してください。
+
 ## コマンド早見表
 
 `--mode` 欄は指定できる値。括弧付きは省略可、`—` はオプションなし。`sync` は宣言に従い、`dag-status` と `budget-audit` は Mock 用。**終了値 0 はその操作の成功だけ**。1 は検査結果に応じた停止、2 は不正入力・実行不能など。引数解析エラーは JSON ではなく標準エラーに出る。AI や CI は終了値だけでなく結果の種類と対象 SHA を照合する。

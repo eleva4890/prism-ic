@@ -368,6 +368,7 @@ def _hg2_dossier(args: Any) -> int:
         print(canonical(payload).decode('utf-8'))
     else:
         print(
+            ssot['reader']['status'] + ' · ' +
             f'HG2 DOSSIER · {manifest["candidate_id"]} · {manifest["escalation_state"]} · '
             f'waivers={manifest["required_waiver_ids"]}'
         )

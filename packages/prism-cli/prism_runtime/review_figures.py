@@ -1,4 +1,5 @@
 """Build figures only from archived measurements, without executing chip logic."""
+from .i18n import tr
 import math
 from xml.etree import ElementTree as ET
 
@@ -54,7 +55,7 @@ def plot_svg(row, *, expanded=False):
         pad = (hi - lo) * 0.06
         limits = [lo - pad, hi + pad]
     return render_multi_trace_svg({
-        'focus_x': float(row['x']), 'subtitle': '拡張軸' if expanded else '凍結軸',
+        'focus_x': float(row['x']), 'subtitle': tr('plot.expanded_axes') if expanded else tr('plot.frozen_axes'),
         'title': spec['title'], 'x_label': spec['x_axis'],
         'y_label': ('log10 ' if spec['y_scale'] == 'log' else '') + spec['y_axis'],
         'x_range': x_limits, 'log_x': spec['x_scale'] == 'log',
@@ -63,7 +64,7 @@ def plot_svg(row, *, expanded=False):
                         'forbid': 'below' if spec['direction'] == 'min' else 'above'}],
         'annotations': [f"WORST {row['worst']} {spec['unit']} @ {row['condition']}",
                         f"x = {row['x']}  /  {row['status'].upper()}",
-                        f"OUTSIDE AXES: {row['outside']}" if not expanded else f"凍結軸外 {row['outside']}点" if row['outside'] else ''],
+                        f"OUTSIDE AXES: {row['outside']}" if not expanded else tr('plot.off_scale', count=row['outside']) if row['outside'] else ''],
     })
 
 
@@ -79,13 +80,13 @@ def figures(manifest, ssot, images, render_schematic_svg):
         images[name] = plot_svg(row)
         if row['outside']:
             images[name[:-4] + '_expanded.svg'] = plot_svg(row, expanded=True)
-        plots.append({'filename': name, 'title': safe(spec['id'] + ' ・ ' + spec['title']).replace(']', '］'),
+        plots.append({'filename': name, 'title': safe(spec['id'] + tr('plot.dot') + spec['title']).replace(']', '］'),
                       'block': safe(spec['block']),
-                      'sweep': safe(f"{spec['sweep_conditions']}　{len(row['traces'])} 条件　{spec['node']}.{spec['check']}"),
-                      'worst_summary': safe(f"{row['condition']}　{row['worst']} {spec['unit']}　規格 {spec['direction']} {spec['limit']}　余裕 {row['margin']} {spec['unit']}"),
-                      'checkpoint': safe(f"{spec['spec_overlay']}　軸範囲外 {row['outside']} 点　{spec['node']}/prism_review.json　{row['status'].upper()}")})
+                      'sweep': safe(tr('plot.conditions', sweep=spec['sweep_conditions'], count=len(row['traces']), node=spec['node'], check=spec['check'])),
+                      'worst_summary': safe(tr('plot.limit_margin', condition=row['condition'], worst=row['worst'], unit=spec['unit'], direction=spec['direction'], limit=spec['limit'], margin=row['margin'])),
+                      'checkpoint': safe(tr('plot.off_scale_prism_review_json', overlay=spec['spec_overlay'], count=row['outside'], node=spec['node'], status=row['status'].upper()))})
     for i, (node, doc) in enumerate(sorted(ev.get('documents', {}).items())):
-        for key, label in [('schematic', '回路図'), ('layout', 'レイアウト概略')]:
+        for key, label in [('schematic', tr('plot.schematic')), ('layout', tr('plot.layout_overview'))]:
             if key not in doc:
                 continue
             name = f'hg2_{key}_{i + 1}.svg'
@@ -95,18 +96,18 @@ def figures(manifest, ssot, images, render_schematic_svg):
                        else render_schematic_svg(drawing))
                 if safe_svg(raw):
                     images[name] = raw
-                    inspection.append((node + ' ・ ' + label, name))
+                    inspection.append((node + tr('plot.dot') + label, name))
                 else:
-                    notes.append(f'{node} ・ {label}の安全な描画を確認できません')
+                    notes.append(tr('plot.cannot_confirm_safe_rendering_of', node=node, label=label))
             except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, IndexError):
-                notes.append(f'{node} ・ {label}の形式を確認できません')
-        for k, label in [('change', '変更理由'), ('constraints', '実装制約'), ('comparison', '前候補との比較')]:
+                notes.append(tr('plot.cannot_verify_the_format_of', node=node, label=label))
+        for k, label in [('change', tr('plot.reason_for_change')), ('constraints', tr('plot.implementation_constraints')), ('comparison', tr('plot.comparison_with_previous_candidate'))]:
             if isinstance(doc.get(k), str):
-                notes.append(f"{node} ・ Builder 所見（未検証） ・ {label}　{doc[k]}")
+                notes.append(tr('plot.builder_note_unverified', node=node, label=label, detail=doc[k]))
         if isinstance(doc.get('rationale'), str):
-            rationale.append(safe(node + ' ・ ' + doc['rationale']))
+            rationale.append(safe(node + tr('plot.dot') + doc['rationale']))
         for value in doc.get('soa', []) if isinstance(doc.get('soa'), list) else []:
             if isinstance(value, dict) and all(value.get(k) is not None for k in ('metric', 'value', 'unit', 'condition')):
-                soa.append(safe(f"{node} ・ {value['metric']} {value['value']} {value['unit']} @ {value['condition']}"))
+                soa.append(safe(tr('plot.operating_point', node=node, metric=value['metric'], value=value['value'], unit=value['unit'], condition=value['condition'])))
     ssot.update(inspection_figures=inspection, inspection_notes=notes)
     return dict(signature_plots=plots, soa_summary=' ／ '.join(soa), architect_rationale=' ／ '.join(rationale))

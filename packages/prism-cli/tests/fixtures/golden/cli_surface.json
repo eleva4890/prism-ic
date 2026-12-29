@@ -96,7 +96,8 @@
     ["_StoreTrueAction", null, true, false, "open", null, 0, ["--open"], false, null],
     ["_StoreAction", null, null, null, "report", null, null, ["--report"], false, "Path"],
     ["_StoreTrueAction", null, true, false, "pi", null, 0, ["--pi"], false, null],
-    ["_StoreAction", null, null, null, "instruction_queue", null, null, ["--instruction-queue"], false, "Path"]
+    ["_StoreAction", null, null, null, "instruction_queue", null, null, ["--instruction-queue"], false, "Path"],
+    ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
    ],
    "positionals": []
   },
@@ -130,7 +131,8 @@
     ["_StoreAction", ["mock", "undine", "chip"], null, null, "mode", null, null, ["--mode"], false, null],
     ["_StoreTrueAction", null, true, false, "strict", null, 0, ["--strict"], false, null],
     ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], false, "Path"],
-    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], false, null]
+    ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], false, null],
+    ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
    ],
    "positionals": []
   },
@@ -261,7 +263,8 @@
     ["_StoreAction", null, null, null, "min_reserve_permille", null, null, ["--min-reserve-permille"], false, "int"],
     ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
     ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
-    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
+    ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
    ],
    "positionals": []
   },
@@ -442,7 +445,8 @@
     ["_StoreAction", null, null, null, "bayesian_priors", null, null, ["--bayesian-priors"], false, "Path"],
     ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
     ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
-    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
+    ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
    ],
    "positionals": []
   },
@@ -501,6 +505,7 @@
     ["_StoreTrueAction", null, true, false, "init", null, 0, ["--init"], false, null],
     ["_StoreAction", null, null, null, "project", null, null, ["--project"], false, null],
     ["_StoreAction", null, null, null, "pdk", null, null, ["--pdk"], false, null],
+    ["_StoreAction", ["ja", "en"], null, null, "answer_lang", null, null, ["--answer-lang"], false, null],
     ["_StoreAction", null, null, null, "answer", null, null, ["--answer"], false, null],
     ["_StoreAction", null, null, null, "dimension", null, null, ["--dimension"], false, null],
     ["_StoreAction", null, null, null, "question_id", null, null, ["--question-id"], false, null],
@@ -518,7 +523,8 @@
     ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
     ["_StoreAction", null, null, null, "max_ambiguity_permille", null, null, ["--max-ambiguity-permille"], false, "int"],
     ["_StoreAction", null, null, null, "min_dimension_clarity_permille", null, null, ["--min-dimension-clarity-permille"], false, "int"],
-    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
+    ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
    ],
    "positionals": []
   },
@@ -534,7 +540,8 @@
     ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
     ["_StoreAction", null, null, null, "max_ambiguity_permille", null, null, ["--max-ambiguity-permille"], false, "int"],
     ["_StoreAction", null, null, null, "min_dimension_clarity_permille", null, null, ["--min-dimension-clarity-permille"], false, "int"],
-    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
+    ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
    ],
    "positionals": []
   },
@@ -549,7 +556,8 @@
     ["_StoreAction", ["mock", "undine", "chip"], null, null, "mode", null, null, ["--mode"], true, null],
     ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], true, "Path"],
     ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], true, null],
-    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null]
+    ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
    ],
    "positionals": [["_StoreAction", null, null, null, "pi_args", null, "...", [], true, null]]
   },
@@ -692,7 +700,8 @@
     ["_StoreAction", null, null, null, "max_ambiguity_permille", null, null, ["--max-ambiguity-permille"], false, "int"],
     ["_StoreAction", null, null, null, "min_dimension_clarity_permille", null, null, ["--min-dimension-clarity-permille"], false, "int"],
     ["_StoreAction", null, null, null, "min_reserve_permille", null, null, ["--min-reserve-permille"], false, "int"],
-    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
+    ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
    ],
    "positionals": []
   },
@@ -716,7 +725,8 @@
     ["_StoreAction", null, null, null, "pre_hg1_budget_ledger", null, null, ["--pre-hg1-budget-ledger"], false, "Path"],
     ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
     ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
-    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
+    ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
    ],
    "positionals": []
   },

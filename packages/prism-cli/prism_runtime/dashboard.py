@@ -1,4 +1,6 @@
 """Local, ephemeral development console. No project filesystem or command API."""
+from html import escape
+from .i18n import LANGUAGES, catalog, language, tr
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -18,7 +20,7 @@ from .documents import load_json, parse_json, parse_metadata
 from .progress import resolve_default_progress_path
 from .scaffold import read_declaration
 
-STATIC = {'/dossier': ('dossier.html', 'text/html'), '/dossier.js': ('dossier.js', 'text/javascript'),
+STATIC = {'/locale.js': ('locale.js', 'text/javascript'), '/dossier': ('dossier.html', 'text/html'), '/dossier.js': ('dossier.js', 'text/javascript'),
           '/dossier.css': ('dossier.css', 'text/css'),
           '/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
           '/app.css': ('app.css', 'text/css')}
@@ -210,6 +212,7 @@ class Server(ThreadingHTTPServer):
     def __init__(self, monitor):
         super().__init__(('127.0.0.1', 0), Handler)
         self.monitor = monitor
+        self.language = language()
         self.token = token_urlsafe(32)
         self.host = f'127.0.0.1:{self.server_port}'
         self.origin = 'http://' + self.host
@@ -250,7 +253,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._reply(403)
         if self.path in STATIC:
             name, mime = STATIC[self.path]
-            return self._reply(200, (Path(__file__).with_name('dashboard_assets') / name).read_bytes(), mime)
+            asset = (Path(__file__).with_name('dashboard_assets') / name).read_bytes()
+            if mime == 'text/html':
+                messages = {lang: {k: v for k, v in catalog(lang).items() if k.startswith('ui.')} for lang in LANGUAGES}
+                markup = asset.decode().replace('<html lang="ja">', f'<html lang="{self.server.language}">')
+                asset = markup.replace('name="prism-locales" content=""',
+                                      'name="prism-locales" content="' + escape(json.dumps(messages,ensure_ascii=False)) + '"').encode()
+            return self._reply(200, asset, mime)
         if self.path in ('/api/dossier/' + k for k in KINDS):
             if not self._allowed():
                 return self._reply(403)
@@ -362,19 +371,19 @@ def _resolve_mode_and_report(args):
 
 
 def _format_banner(url: str, view: dict, *, demo: bool) -> str:
-    title = view.get('project') or ('デモ表示' if demo else view.get('mode', 'chip'))
+    title = view.get('project') or (tr('terminal.demo') if demo else view.get('mode', 'chip'))
     commit = (view.get('commit') or '')[:7]
     ts = view.get('updated_utc') or ''
     if ts and 'T' in ts:
         ts = ts.split('T', 1)[1].rstrip('Z')[:5] + ' UTC'
-    meta_parts = [p for p in (commit, f'{ts} の記録' if ts else '') if p]
-    meta_suffix = f'（{"、".join(meta_parts)}）' if meta_parts else '（記録待ち）'
+    meta_parts = [p for p in (commit, tr('terminal.time', ts=ts) if ts else '') if p]
+    meta_suffix = f'（{"、".join(meta_parts)}）' if meta_parts else tr('terminal.waiting_for_a_record')
     return '\n'.join([
-        f'PRISM ダッシュボード  {title}{meta_suffix}',
-        f'  ブラウザで開く： {url}',
-        '  URL には閲覧の権限が含まれます。共有しないでください。',
-        '  WSL の場合も、Windows のブラウザでそのまま開けます（ネットワーク設定によっては開けない場合があります）。',
-        '  終了： Ctrl+C',
+        tr('terminal.title', title=title, suffix=meta_suffix),
+        tr('terminal.url', url=url),
+        tr('terminal.the_url_grants_access_do_not'),
+        tr('terminal.on_wsl_open_the_url_in'),
+        tr('terminal.stop_with_ctrl_c'),
     ])
 
 
@@ -398,7 +407,7 @@ def serve(args):
                 except Exception:
                     opened = False
                 if not opened:
-                    print('  既定のブラウザを自動で開けませんでした。上の URL を手動で開いてください。', flush=True)
+                    print(tr('terminal.open_the_url_manually_the_default'), flush=True)
         try:
             server.serve_forever(poll_interval=0.2)
         except KeyboardInterrupt:

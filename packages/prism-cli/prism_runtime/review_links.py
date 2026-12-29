@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .i18n import tr
 from collections import Counter
 from pathlib import Path
 import re
@@ -343,5 +344,81 @@ def context(manifest, graph, *, review_notes=None, previous_dossier=None, hg1_do
             else:
                 view['diff'] = _relaxations(file, m)
         except (ValueError, OSError, KeyError, IndexError, TypeError, AttributeError, RecursionError, OverflowError):
-            view['warnings'].append(title + 'を照合できません。対象と記録を確認してください。')
+            view['warnings'].append(difference_label(title) + tr('evidence.could_not_be_matched_check_the'))
     return view
+
+
+EXECUTION_LABELS = {
+    '測定記録なし': 'evidence.no_measurement_record',
+    '検査記録が不整合': 'evidence.conflicting_check_records',
+    '未実行': 'evidence.not_run',
+    '一部実行': 'evidence.partially_run',
+    '検証範囲の対応未確認': 'evidence.verification_scope_unmatched',
+    '検証未完了・有効な測定を要確認': 'evidence.incomplete_verify_measurement_validity',
+    '検査未達': 'evidence.check_failed',
+    '検査記録なし・対応未確認': 'evidence.no_check_record_or_matching_evidence',
+    '指定条件の系列あり・個別合否未確認': 'evidence.series_available_individual_results_unconfirmed',
+    '指定条件の実行は未確認': 'evidence.execution_under_these_conditions_unconfirmed',
+    '検査合格': 'review.check_passed',
+}
+
+def execution_label(record: str) -> str:
+    key = EXECUTION_LABELS.get(record)
+    return tr(key) if key else record
+
+
+DIFFERENCE_LABELS = {
+    '評価対象': 'evidence.evaluation_target',
+    '審査候補': 'evidence.review_candidate',
+    '着工審査可否': 'evidence.eligibility_for_design_review',
+    '審査状態': 'evidence.review_status',
+    '一括受容対象': 'evidence.combined_acceptance_items',
+    '監査異議': 'evidence.review_objections',
+    '独立監査の意見': 'evidence.independent_review_outcome',
+    '審査': 'evidence.review',
+    '未確定前提': 'evidence.open_assumptions',
+    '成立性': 'evidence.feasibility',
+    '検証器': 'evidence.verifier',
+    '検証計画': 'evidence.verification_plan',
+    '計算上限': 'evidence.compute_limit',
+    '環境・計画': 'evidence.environment_and_plan',
+    '仕様': 'evidence.specification',
+    '検証先': 'evidence.check_mapping',
+    '異議': 'evidence.objection',
+    '物理予算': 'evidence.physical_budget',
+    '候補': 'evidence.candidate',
+    '凍結元': 'evidence.frozen_baseline',
+    '必須検査': 'evidence.mandatory_checks',
+    '停止理由': 'evidence.blocker',
+    '裁定段階': 'evidence.decision_stage',
+    '予算': 'evidence.budget',
+    '計算実績': 'evidence.compute_usage',
+    '検証環境': 'evidence.verification_environment',
+    '公式CI実行': 'evidence.official_ci_run',
+    '監査記録': 'evidence.review_record',
+    '独立監査票': 'evidence.independent_audit',
+    '例外受容': 'evidence.waivers',
+    '受容が必要': 'evidence.acceptance_required',
+    '検証範囲': 'evidence.verification_scope',
+    '対象・テストベンチ': 'evidence.target_and_testbench',
+    '検査記録': 'evidence.test_record',
+    '測定条件': 'evidence.measurement_conditions',
+    '特性': 'evidence.characteristic',
+    '監査指摘': 'evidence.review_finding',
+    '今回記録なし': 'evidence.no_record_this_time',
+    '今回初出': 'evidence.new_this_time',
+    '変更': 'evidence.changed',
+    '同じ番号で内容変更': 'evidence.content_changed_under_the_same_id',
+    '今回の監査記録で解消': 'evidence.resolved_in_the_current_review_record',
+    '方式': 'review.approach',
+    '必須': 'review.required',
+    '状況': 'review.status',
+    '編集補足': 'evidence.editorial_notes',
+    '前回資料': 'evidence.previous_review',
+    '凍結元資料': 'evidence.frozen_review',
+    '条件変更': 'evidence.changed_conditions',
+}
+
+def difference_label(record: str) -> str:
+    key = DIFFERENCE_LABELS.get(record)
+    return tr(key) if key else record

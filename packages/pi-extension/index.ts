@@ -64,7 +64,12 @@ export default function extension(pi: ExtensionAPI) {
     if (!meta) return;
     welcomed = true;
     ctx.ui.notify(
-      `PRISM  ${meta.name}（${meta.mode}）\n` +
+      process.env.PRISM_DISPLAY_LANG === 'en'
+        ? 'PRISM  ' + meta.name + ' (' + meta.mode + ')\n' +
+          'Open the dashboard with /prism-dashboard.\n' +
+          'Complete or explicitly skip the interview, then prepare chip-specific governance, verification and controls.\n' +
+          'Run workflows/pre-hg1.js for mechanical checks and independent review. A human must approve the HG1 review before development begins.'
+        : `PRISM  ${meta.name}（${meta.mode}）\n` +
       'ダッシュボードを開く： /prism-dashboard\n' +
       '仕様の聞き取りまたは明示省略 → 固有 governance・verify・対照例の準備 → 機械検査 → RALPLAN 合意 → HG1 資料 → 人間の着工承認\n' +
       '準備後に workflows/pre-hg1.js を実行してください。',

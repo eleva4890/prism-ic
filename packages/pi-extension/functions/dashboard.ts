@@ -191,17 +191,26 @@ export function observeCheckpoint(ctx: Readonly<WorkflowFunctionContext>, commit
   rememberAndSend(ctx.run?.sessionId, { type: 'checkpoint_status', commit, status, approval_mode });
 }
 
+// Human notifications only. Workflow results and model input keep their original language.
+function englishDisplay(): boolean {
+  return process.env.PRISM_DISPLAY_LANG === 'en';
+}
+
 function classifyDisconnect(mode: string, hadUrl: boolean, stderrTail: string): string {
   const low = stderrTail.toLowerCase();
   if (/invalid choice|unsupported.*mode|unknown.*mode/.test(low)) {
+    if (englishDisplay()) return 'Dashboard mode ' + mode + ' is not supported. Update the CLI.';
     return `この版のダッシュボードは ${mode} モードに対応していません。CLI を更新してください。`;
   }
   if (/unrecognized arguments|usage: prism dashboard|version|mismatch|module|importerror/.test(low)) {
+    if (englishDisplay()) return 'CLI and Pi extension versions or arguments differ. Run prism doctor --strict.';
     return 'CLI と Pi 拡張の版または引数が一致していません。doctor --strict を実行してください。';
   }
   if (hadUrl) {
+    if (englishDisplay()) return 'The dashboard stopped. Run /prism-dashboard again.';
     return 'PRISM dashboard が起動後に停止しました。もう一度 /prism-dashboard を実行してください。';
   }
+  if (englishDisplay()) return 'Cannot start the dashboard. Run prism doctor --strict.';
   return 'PRISM dashboard を起動できませんでした。doctor --strict で CLI と拡張を確認してください。';
 }
 
@@ -210,6 +219,7 @@ function start(session: string, notify: (message: string) => void) {
   const cwd = process.cwd();
   const hasChipCfg = existsSync(join(cwd, 'prism.json')) || existsSync(join(cwd, 'governance', 'project.json'));
   const cliArgs = ['dashboard', '--mode', env.PRISM_MODE, ...(hasChipCfg ? ['--root', cwd] : []), '--pi'];
+  if (englishDisplay()) cliArgs.push('--lang', 'en');
   const childEnv: Record<string, string | undefined> = {
     PATH: process.env.PATH,
     HOME: process.env.HOME,
@@ -373,9 +383,9 @@ export function registerDashboard(pi: ExtensionAPI) {
         monitor = undefined;
         return;
       }
-      if (args.trim()) return ctx.ui.notify('使い方  /prism-dashboard [stop]', 'warning');
+      if (args.trim()) return ctx.ui.notify(englishDisplay() ? 'Usage: /prism-dashboard [stop]' : '使い方  /prism-dashboard [stop]', 'warning');
       if (monitor && !monitor.closed && monitor.session === session) {
-        ctx.ui.notify(monitor.url || 'PRISM dashboard を起動しています', 'info');
+        ctx.ui.notify(monitor.url || (englishDisplay() ? 'Starting the dashboard' : 'PRISM dashboard を起動しています'), 'info');
         return;
       }
       monitor?.stop();

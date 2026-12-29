@@ -9,6 +9,7 @@ Runtime I/O module (chip/PDK-agnostic):
 """
 from __future__ import annotations
 
+from .i18n import catalog, tr
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -99,7 +100,7 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding='utf-8').splitlines():
+    for line in path.read_text(encoding='utf-8').split('\n'):
         s = line.strip()
         if not s:
             continue
@@ -263,6 +264,8 @@ def run_interview_turn(
     affected_spec_ids: list[str] | None = None,
     evidence_refs: list[str] | None = None,
     decision_source: str = 'human',
+    answer_lang: str | None = None,
+    readback: dict[str, Any] | None = None,
     who: str = 'human',
     clarity_permille: int | None = None,
     evidence_basis: str | None = None,
@@ -292,6 +295,11 @@ def run_interview_turn(
     ev_ledger_path = resolve_evidence_ledger_path(eff_log)
     prior_answers = load_jsonl(ans_ledger_path)
     prior_evidence = load_jsonl(ev_ledger_path)
+    if readback is not None:
+        # Same object as the evaluated turn; keep this side channel out of the machine report.
+        readback['intent'] = intent
+        readback['originals'] = sum(isinstance(r.get('raw_human_text'), str) for r in prior_answers)
+        readback['legacy'] = sum(r.get('decision_source') == 'human' and 'raw_human_text' not in r for r in prior_answers)
 
     if eff_action in ('start', 'status', 'resume'):
         eff = compute_effective_decisions(prior_answers)
@@ -488,6 +496,13 @@ def run_interview_turn(
         'stale_dimensions': stale_dimensions,
         'intent_sha256_after': after_report['intent_sha256'],
     }
+    # This is the submitted answer only. Never propagate it through Intent, progress, or AI input.
+    if decision_source == 'human':
+        answer_row['raw_human_text'] = answer
+        if readback is not None:
+            readback['originals'] += 1
+        if answer_lang in ('ja', 'en'):
+            answer_row['human_locale'] = answer_lang
     append_jsonl(ans_ledger_path, chip_root=chip_root, row=answer_row)
 
     return {
@@ -521,10 +536,18 @@ def interview_output(report: dict[str, Any]) -> dict[str, Any]:
     return output
 
 
+def _display_question(question):
+    # Only stock questions and structural messages have localized equivalents.
+    for key in ['interview.question.process', 'interview.question.power', 'interview.question.requirements', 'interview.question.verification', 'interview.question.tradeoffs', 'interview.question.budget',
+                'interview.missing.hard', 'interview.missing.trade', 'interview.missing.budget']:
+        if question == catalog('ja').get(key):
+            return tr(key)
+    return question
+
+
 def format_interview_report_text(report: dict[str, Any]) -> str:
     """Format a human-readable multi-line interview table with self-scored warnings and remaining open questions."""
-    preparation = (INTERVIEW_PREPARATION + '\n候補をコミットして ralplan-evidence で機械検査。'
-                   'EVIDENCE_READY → 独立審議 → HG1 資料 → 人間の着工承認。')
+    preparation = tr('interview.prepare') + tr('interview.next')
     if report.get('interview_skipped'):
         status = 'READY_FOR_RALPLAN' if report.get('ready_for_ralplan') else 'MISSING_ESSENTIALS'
         return f'INTERVIEW SKIPPED · {report["project"]} · {status}' + ('\n' + preparation if report.get('ready_for_ralplan') else '')
@@ -567,7 +590,7 @@ def format_interview_report_text(report: dict[str, Any]) -> str:
     remaining_qs: list[tuple[str, str]] = []
     for dk, row in (dim_scores.items() if isinstance(dim_scores, dict) else ()):
         for q in (row.get('open_questions') or []):
-            remaining_qs.append((dk, str(q)))
+            remaining_qs.append((dk, _display_question(str(q))))
     if remaining_qs:
         lines.append(f'REMAINING OPEN QUESTIONS (blocking: {len(remaining_qs)}):')
         for dk, q in remaining_qs[:12]:
@@ -575,12 +598,24 @@ def format_interview_report_text(report: dict[str, Any]) -> str:
     nq = report.get('next_question')
     if isinstance(nq, dict):
         qid = f' ({nq["question_id"]})' if nq.get('question_id') else ''
-        lines.append(f'NEXT QUESTION [{nq["dimension"]}]{qid}: {nq["question"]}')
-        if nq.get('reason'):
-            lines.append(f'  - Why now           : {nq["reason"]}')
-        if nq.get('agent_question') and nq.get('structural_reason'):
-            lines.append(f'  - Agent question    : {nq["agent_question"]}')
-            lines.append(f'  - Structural reason : {nq["structural_reason"]}')
+        question = nq['question']
+        agent, structural = nq.get('agent_question'), nq.get('structural_reason')
+        combined = agent and structural and question == f'{agent} 【構造不足: {structural}】'
+        if combined:
+            question = agent
+        lines.append(f'{tr("cli.question")} [{nq["dimension"]}]{qid}: {_display_question(question)}')
+        if combined:
+            lines.append(tr('interview.missing_field') + _display_question(structural))
+        reason = nq.get('reason')
+        if reason:
+            question_tier, label = nq.get('dependency_tier'), nq.get('label')
+            known = {
+                f'必須構造の欠落および未回答の blocking 質問（依存階層 Tier {question_tier}）。': 'combined',
+                f'未回答の blocking 質問（依存階層 Tier {question_tier}: {label}）。': 'question',
+                f'必須構造が未定義（依存階層 Tier {question_tier}）。': 'field',
+            }
+            why = tr('interview.reason.' + known[reason], tier=question_tier, label=label) if reason in known else reason
+            lines.append(tr('interview.reason') + why)
     if report.get('ready_for_ralplan'):
         lines.append(preparation)
     return '\n'.join(lines)

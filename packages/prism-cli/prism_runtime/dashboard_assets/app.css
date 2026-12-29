@@ -662,3 +662,8 @@ footer{text-align:center;padding:20px;color:#6f8897}
 .review-link:hover{filter:brightness(1.14)}
 .dossier-panel>.title{flex-wrap:wrap;gap:12px}
 .dossier-tabs{flex-wrap:wrap}
+
+#displayLang { max-width: 7.2em; padding: .32rem; border: 1px solid #8395a8; border-radius: 5px; background: #fff; color:#163248; font:inherit; font-size:14px; }
+html[lang="en"] :is(td,th,button,.tag,.review-grid strong,.review-grid span) { overflow-wrap:anywhere; }
+@media(max-width:760px){header .bar,header .row{flex-wrap:wrap;height:auto;gap:.35rem}header .product{display:none}}
+@media print{#displayLang{display:none}}

@@ -121,6 +121,11 @@ Once initialized, open the read-only local dashboard in one command (`--mode` au
 
 ## Step 4: Hand Off to Pi & Unified Pre-HG1 Flow
 
+### Review language
+
+Use `--lang ja` or `--lang en` for the intended reader. Write design explanations and editorial notes in that language while retaining the source and original review findings. For bilingual distribution, use separate output folders and check that first-time readers understand the same objections, unverified scope and approval authority. No extra deliberation or signature is needed for a language variant.
+
+
 After the initial commit passes `doctor --strict`, the host stops directly editing the chip repository and shares the [Pi Extension](../packages/pi-extension/README.md) launch command. The host continues to coordinate preparation.
 
 - Launch Pi via `bash "$ENGINE/packages/pi-extension/start.sh"` (with `PRISM_ENGINE_SHA`, `PRISM_CI_SHA`, `PRISM_MODE`, `PRISM_CLI`, `PRISM_WORKER_IMAGE`, and `PRISM_STATE_DIR` set per [Worker Isolation](worker-isolation.md)).

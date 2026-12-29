@@ -303,9 +303,12 @@ def format_physical_margin(metric: dict) -> tuple[str, str]:
     return (f'{delta:+.2g}{(" " + unit) if unit else ""}', tone)
 
 
-def render_margin_heatmap_svg(metrics: list[dict], *, title: str = '規格値と最悪値') -> str:
+def render_margin_heatmap_svg(metrics: list[dict], *, title: str | None = None) -> str:
     """Use the physical margin, with no common length scale across unrelated units."""
+    from .i18n import tr
     from .review_decision import amount, metric
+    if title is None:
+        title = tr('figure.worst_values')
     if not metrics:
         return ''
     rows = []
@@ -313,13 +316,13 @@ def render_margin_heatmap_svg(metrics: list[dict], *, title: str = '規格値と
         margin, tone = format_physical_margin(item)
         unit = item.get('unit')
         direction = {'min': '≥', 'max': '≤', 'eq': '='}.get(item.get('direction','max'), '')
-        name = str(metric(item['name'])) + ('（目標）' if str(item.get('spec_tier')).lower() == 'target' else '')
-        rows.append(([name, str(item.get('corner') or '未確認'), direction + ' ' + amount(item['limit'],unit),
+        name = str(metric(item['name'])) + (tr('figure.target_suffix') if str(item.get('spec_tier')).lower() == 'target' else '')
+        rows.append(([name, str(item.get('corner') or tr('gate.unconfirmed')), direction + ' ' + amount(item['limit'],unit),
                       amount(item['measured'],unit), margin],tone))
     def width(s):
         return sum(8 if c.isascii() else 14 for c in s)
-    labels = ['項目', '条件', '規格', '最悪値', 'マージン']
-    widths = [max(134, max(width(r[i]) for r,_ in rows)+34) for i in range(len(labels))]
+    labels = [tr('figure.' + k) for k in ('item', 'condition', 'spec', 'worst', 'margin')]
+    widths = [max(134, max(width(labels[i]), *(width(r[i]) for r,_ in rows))+34) for i in range(len(labels))]
     w, h = sum(widths), 76 + 38 * len(rows)
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" role="img" aria-label="{_esc(title)}">',
              f'<rect width="{w}" height="{h}" fill="#fff"/>',

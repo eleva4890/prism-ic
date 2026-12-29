@@ -1,6 +1,7 @@
 """Standalone read-only HTML compiler for HG1 PDR and HG2 TRR Human Decision Interfaces."""
 from __future__ import annotations
 
+from .i18n import language, tr
 from html import escape
 import json
 import re
@@ -71,7 +72,7 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[
             i+=1
             continue
         if stripped in ('<!-- ORIGINAL_ROWS_START -->','<!-- ORIGINAL_ROWS_END -->'):
-            out.append('<details class="original-opinions"><summary>監査意見と未確定前提を原文で確認</summary>'
+            out.append(f'<details class="original-opinions"><summary>{_esc(tr("ui.original"))}</summary>'
                        if stripped.endswith('START -->') else '</details>')
             i += 1
             continue
@@ -79,7 +80,7 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[
             open_attr = '' if 'COLLAPSED' in stripped else ' open'
             out.append(
                 f'<details class="ai-commentary"{open_attr}>'
-                '<summary>設計担当と監査担当の説明を読む</summary>'
+                f'<summary>{_esc(tr("ui.commentary"))}</summary>'
                 '<div class="ai-body">'
             )
             i += 1
@@ -94,9 +95,9 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[
             key = path.rsplit('/', 1)[-1]
             svg = visuals.get(key) or visuals.get(path)
             if svg:
-                out.append(f'<figure class="visual">{svg}<figcaption><button type="button">拡大</button>　{_esc(alt)}</figcaption></figure>')
+                out.append(f'<figure class="visual">{svg}<figcaption><button type="button" data-small="{_esc(tr("ui.shrink"))}" data-large="{_esc(tr("ui.expand"))}">{_esc(tr("ui.expand"))}</button>　{_esc(alt)}</figcaption></figure>')
             else:
-                out.append(f'<p class="muted">[図: {_esc(alt)}]</p>')
+                out.append(f'<p class="muted">[{_esc(tr("ui.figure"))}: {_esc(alt)}]</p>')
             i += 1
             continue
         hdr = re.match(r'^(#{1,4})\s+(.*)$', line)
@@ -294,7 +295,7 @@ document.querySelectorAll('a[href^="#"]').forEach(a => a.onclick = () => openSec
 for(const button of document.querySelectorAll('figure.visual button')){
   button.onclick = () => {
     const expanded = button.closest('figure').classList.toggle('enlarged');
-    button.textContent = expanded ? '縮小' : '拡大';
+    button.textContent = expanded ? button.dataset.small : button.dataset.large;
     button.setAttribute('aria-pressed',String(expanded));
   };
 }
@@ -327,22 +328,22 @@ def compile_review_html(
         lp = ssot.get('loop_posterior')
         if isinstance(lp, dict) and len(lp.get('uncertainty_trajectory') or []) >= 2:
             merged_visuals['hg2_uncertainty_regret.svg'] = render_uncertainty_regret_svg(lp)
-    body, _, appendix = review_md.partition('\n## Appendix. Evidence Manifest')
+    body, _, appendix = review_md.partition('\n<!-- review:appendix -->\n')
     body_html, toc = _md_to_html(body, merged_visuals)
     appendix_html, _ = _md_to_html(appendix, {})
     import base64
     import hashlib
     if manifest is not None:
-        appendix_html = appendix_html.replace('<a href="./evidence_graph.json">Evidence Graph</a>', 'Evidence Graph（以下に収録）')
-        appendix_html = re.sub(r'<a href="\./hg[12]_manifest\.json">審査記録</a>', '審査記録（付録末尾）', appendix_html)
+        appendix_html = appendix_html.replace('<a href="./evidence_graph.json">Evidence Graph</a>', _esc(tr('ui.included')))
+        appendix_html = re.sub(r'<a href="\./hg[12]_manifest\.json">(?:審査記録|Review manifest)</a>', _esc(tr('ui.manifest')), appendix_html)
     appendix_html = appendix_html.replace('id="sec-', 'id="audit-sec-')
     modes = script = policy = ''
     if ssot and ssot.get('reader'):
         sha = base64.b64encode(hashlib.sha256(_MODE_SCRIPT.encode()).digest()).decode()
         policy = f"script-src 'sha256-{sha}'; "
-        modes = ('<div class="reader-modes" role="group" aria-label="表示の切り替え">'
-                 '<button data-mode="decision">判断</button><button data-mode="engineering">技術</button>'
-                 '<button data-mode="audit">監査</button></div>')
+        modes = (f'<div class="reader-modes" role="group" aria-label="{_esc(tr("ui.modes"))}">'
+                 f'<button data-mode="decision">{_esc(tr("ui.decision"))}</button><button data-mode="engineering">{_esc(tr("ui.engineering"))}</button>'
+                 f'<button data-mode="audit">{_esc(tr("ui.audit"))}</button></div>')
         modes += f'<p class="mode-status">{_esc(ssot["reader"]["status"])}</p>'
         script = f'<script>{_MODE_SCRIPT}</script>'
         start = body_html.find('<h2 id="sec-1">')
@@ -356,11 +357,11 @@ def compile_review_html(
 
     toc_links = ''.join(f'<a href="#{sid}">{_esc(lbl)}</a>' for sid, lbl in toc)
     if manifest is not None:
-        toc_links += '<a href="#appendix-manifest">監査原票と照合値</a>'
+        toc_links += f'<a href="#appendix-manifest">{_esc(tr("ui.source"))}</a>'
     toc_nav = f'<nav class="toc" aria-label="Section Navigation">{toc_links}</nav>' if toc_links else ''
 
     if toc_links:
-        toc_nav += f'<details class="mobile-contents"><summary>目次を開く</summary>{toc_links}</details>'
+        toc_nav += f'<details class="mobile-contents"><summary>{_esc(tr("ui.contents"))}</summary>{toc_links}</details>'
 
     manifest_block = ''
     if manifest is not None:
@@ -383,11 +384,11 @@ def compile_review_html(
         pretty = _esc(json.dumps(manifest_payload, ensure_ascii=False, indent=2))
         manifest_block = (
             '<details id="appendix-manifest" class="manifest-drawer">'
-            '<summary>付録　原文・検査記録・署名用の照合値</summary>'
+            f'<summary>{_esc(tr("ui.appendix"))}</summary>'
             f'{appendix_html}<pre>{pretty}</pre></details>'
         )
     return f"""<!doctype html>
-<html lang="ja">
+<html lang="{language()}">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; {policy}style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
@@ -456,7 +457,7 @@ body[data-mode=decision] .engineering,body[data-mode=decision] .manifest-drawer,
 {hero_html}
 {body_html}
 {manifest_block}
-<footer>この資料は閲覧専用です。正式な承認と署名は所定の端末で行ってください。</footer>
+<footer>{_esc(tr("ui.footer"))}</footer>
 </main>
 {script}
 </body>

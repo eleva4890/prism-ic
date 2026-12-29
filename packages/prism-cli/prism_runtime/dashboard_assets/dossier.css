@@ -103,3 +103,8 @@ a{color:#065980;text-decoration-color:#8eafbc;text-underline-offset:.22em}
  figure img,figure img.zoom{min-width:0;width:100%}
  tr,figure{break-inside:avoid}td,th{min-width:0;font-size:9pt;padding:4px}table{table-layout:fixed}
 }
+
+#displayLang { max-width: 7.2em; padding: .32rem; border: 1px solid #8395a8; border-radius: 5px; background: #fff; color:#163248; font:inherit; font-size:14px; }
+html[lang="en"] :is(td,th,button,.tag,.review-grid strong,.review-grid span) { overflow-wrap:anywhere; }
+@media(max-width:760px){header .bar,header .row{flex-wrap:wrap;height:auto;gap:.35rem}header .product{display:none}}
+@media print{#displayLang{display:none}}

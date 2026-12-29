@@ -1,4 +1,5 @@
 """Presentation only. Keep source records and approval identifiers intact."""
+from .i18n import tr
 import json
 import re
 
@@ -11,19 +12,19 @@ def review_with_appendix(body: str, appendix: str) -> str:
 
     def cite(match):
         value = match.group()
-        return f'〔照合値{values.setdefault(value, len(values) + 1)}〕'
+        return tr('review.digest_reference', number=values.setdefault(value, len(values) + 1))
 
     text = _DIGEST.sub(cite, body)
     if values:
-        appendix += '\n### 本文の照合値\n\n' + ''.join(
-            f'* 照合値{i}　`{value}`\n' for value, i in values.items())
-    return text.rstrip() + '\n\n' + appendix
+        appendix += tr('review.digest_heading') + ''.join(
+            tr('review.digest_item', number=i, value=value) for value, i in values.items())
+    return text.rstrip() + '\n\n' + '<!-- review:appendix -->\n' + appendix
 
 
 def text(v):
     """One literal cell, including when exported to a third-party Markdown reader."""
     if v is None or v == '':
-        return '未確認'
+        return tr('gate.unconfirmed')
     if isinstance(v, (dict, list)):
         v = json.dumps(v, ensure_ascii=False, sort_keys=True)
     return ' '.join(str(v).split()).translate(str.maketrans(
@@ -33,4 +34,4 @@ def text(v):
 def table(cols, rows):
     lines = ['| ' + ' | '.join(cols) + ' |', '|' + '---|' * len(cols)]
     lines.extend('| ' + ' | '.join(map(text, r)) + ' |' for r in rows)
-    return '\n'.join(lines) if len(lines) > 2 else '記録なし'
+    return '\n'.join(lines) if len(lines) > 2 else tr('review.no_records')

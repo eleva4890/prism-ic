@@ -17,26 +17,26 @@ const WORK_BY_PROFILE = {
   'sensor-dc/v1': ['W_analog', 'W_digital'],
 };
 const INTEGRATION_BY_PROFILE = {
-  mock: '統合・物理',
-  'dac4-tran/v1': 'I_dac · 統合',
-  'sensor-dc/v1': 'I_sensor · 統合',
+  mock: ui('ui.integration_and_physical_checks'),
+  'dac4-tran/v1': ui('ui.i_dac_integration'),
+  'sensor-dc/v1': ui('ui.i_sensor_integration'),
 };
 const PROFILE_LABEL = {
-  mock: 'Mock DAG · G1 → [W_frontend, W_qualifier] → A_budget_check / 統合 → HG2',
+  mock: ui('ui.mock_dag_g_w_frontend_w'),
   'dac4-tran/v1': 'SKY130A DAC DAG · G1 → W_dac → A_budget_check / I_dac → HG2',
   'sensor-dc/v1': 'SG13G2 Sensor DAG · G1 → [W_analog, W_digital] → A_budget_check / I_sensor → HG2',
 };
 const NODE_INFO = {
-  interview: ['Optional', 'Interview', '仕様の聞き取りです。明示省略時も必須条件を確認します。詳細で確認結果を表示します。'],
-  ralplan: ['HG1 必須', 'Ralplan', '計画役・機械検査・反論役・別ベンダー監査役による合意形成（1〜5 周）です。HG1 に必須です。クリックすると周別履歴へ移動します。'],
-  skeleton: ['G1', 'Walking Skeleton', 'L1 で仕様、入出力、テストベンチと初期予算を確認します。審査資料の生成だけでは HG1 を通過しません。'],
-  hg1: ['Gate', 'HG1', '独立 CI の照合、本人の裁定、手動マージが必要です。チャットの指示は承認になりません。'],
-  freeze: ['Lock', 'G1 Freeze', '承認したマージと外部記録を照合し、G1 を凍結して配下の Work ノードを解放（unlock）します。'],
-  budget: ['Check', 'A_budget_check', '全 Work の収支を照合します。Pass で統合・物理ノードを解放（unlock）します。未測定の項目は未確定です。'],
-  physical: ['Integ', '統合・物理', 'Work の出力（bind）と予算監査の Pass（unlock）を受けて、統合動作・全 PVT・DRC・LVS・PEX を検証します。'],
-  hg2: ['Gate', 'HG2', '予算監査と統合・物理検証が合流する最終審査です。Ship 経路と NextEpoch（EDV）分岐を裁定します。'],
-  tapeout: ['Ship', 'can_tapeout', '現行版は提出権限を発行しません。個別の Pass や HG1 から提出可否を推定しません。'],
-  edv: ['Branch', 'EDV · 分岐', 'HG2 の NextEpoch 裁定から分岐する次世代知見抽出です。出荷許可は発行せず、次 Epoch の入力になります。'],
+  interview: ['Optional', 'Interview', ui('ui.specify_requirements_essential_conditions_are_still')],
+  ralplan: [ui('ui.required_for_hg'), 'Ralplan', ui('ui.planning_mechanical_checks_challenge_and_independent')],
+  skeleton: ['G1', 'Walking Skeleton', ui('ui.l_checks_specifications_interfaces_testbenches_and')],
+  hg1: ['Gate', 'HG1', ui('ui.independent_ci_a_human_decision_and')],
+  freeze: ['Lock', 'G1 Freeze', ui('ui.match_the_approved_merge_to_the')],
+  budget: ['Check', 'A_budget_check', ui('ui.reconcile_all_work_budgets_a_pass')],
+  physical: ['Integ', ui('ui.integration_and_physical_checks'), ui('ui.after_work_outputs_and_budget_checks')],
+  hg2: ['Gate', 'HG2', ui('ui.final_review_of_budget_and_integration')],
+  tapeout: ['Ship', 'can_tapeout', ui('ui.this_release_grants_no_submission_authority')],
+  edv: ['Branch', ui('ui.edv_branch'), ui('ui.a_nextepoch_decision_captures_findings_for')],
 };
 function resolveProfileKey(data) {
   if (!data) return 'chip';
@@ -64,7 +64,7 @@ function dagSpec(profile) {
   const waves = (view && Array.isArray(view.work_waves) && view.work_waves.length)
     ? view.work_waves : [works];
   const critSet = new Set((view && Array.isArray(view.critical_path_works)) ? view.critical_path_works : []);
-  const integTitle = (view && view.integration_label) || INTEGRATION_BY_PROFILE[profile] || 'I_top · 統合';
+  const integTitle = (view && view.integration_label) || INTEGRATION_BY_PROFILE[profile] || ui('ui.i_top_integration');
   const showPre = hasPreHg1DagNodes(view);
   const colOff = showPre ? 2 : 0;
   const workNodes = [];
@@ -75,8 +75,8 @@ function dagSpec(profile) {
       workNodes.push({
         id: 'work:' + name, workName: name, col: 4 + colOff + wIdx, row: idx + 1, isCritical: isCrit,
         kind: isCrit ? `${baseKind} · CP` : baseKind, title: name,
-        info: name + ' を契約と全コーナー（L3）で検証します。' + (isCrit ? ' [Critical Path 最長経路ノード] ' : '') +
-          'G1 Freeze の unlock が前提で、単一ノードや公称条件の Pass は全体合格を示しません。',
+        info: name + ui('ui.against_the_contract_at_all_corners') + (isCrit ? ui('ui.critical_path') : '') +
+          ui('ui.requires_g_freeze_one_node_or'),
       });
     });
   });
@@ -127,54 +127,54 @@ function dagSpec(profile) {
   return {nodes, edges, works, waves, showPre};
 }
 const labels = {
-  pre_hg1: '計画が未完了', plan_incomplete: '計画が未完了',
-  not_run: '未実行', running: '実行中', revised: '差し戻し', stopped: '停止', done: '完了', skipped: '省略（任意）',
-  observed: '観測済', ready_for_review: '審査準備済', blocked: '停止', pending_external_ci: 'CI 待ち',
-  vetoed: '差し戻し', ready_for_checkpoint: '本人確認待ち', awaiting_human_signature: '署名待ち',
-  approved_pending_merge: 'マージ待ち', rejected: '却下', frozen: '凍結済', work_released: '着手可',
-  measured: '公称測定', receipt_matched: '記録照合', external_matched: '外部照合', Unverified: '未検証',
-  Unimplemented: '未実装（対照済）', ControlsPass: '対照合格', ControlsFail: '対照失敗',
-  Incomplete: '未完了', Pending: '保留', mock_draft: '草案', false: '提出不可',
-  unfrozen: '未凍結', Stale: '要再検証', Valid: '有効', Running: '実行中',
-  DryRunPass: '試走合格', DryRunFail: '試走失敗', Quarantined: '隔離待機',
-  Pass: '合格', Fail: '不合格', READY_WITH_WAIVERS: 'Waiver 裁定待ち',
-  READY_FOR_HUMAN: '人間裁定待ち', BLOCKED_REVIEWER: 'Reviewer 差戻', BLOCKED_LAYER0: 'CI 失格',
-  BLOCKED_PENDING_CHECKS: '必須検証待ち', READY_TO_FREEZE: '着工凍結可',
-  READY_WITH_ASSUMPTIONS: '境界前提確認待ち', EXPLORATION_BLOCKED: '着工停止',
+  pre_hg1: ui('ui.plan_incomplete'), plan_incomplete: ui('ui.plan_incomplete'),
+  not_run: ui('ui.not_run'), running: ui('ui.running'), revised: ui('ui.returned'), stopped: ui('ui.stopped'), done: ui('ui.complete'), skipped: ui('ui.skipped_optional'),
+  observed: ui('ui.observed'), ready_for_review: ui('ui.ready_for_review'), blocked: ui('ui.stopped'), pending_external_ci: ui('ui.awaiting_ci'),
+  vetoed: ui('ui.returned'), ready_for_checkpoint: ui('ui.awaiting_identity_check'), awaiting_human_signature: ui('ui.awaiting_signature'),
+  approved_pending_merge: ui('ui.awaiting_merge'), rejected: ui('ui.rejected'), frozen: ui('ui.frozen'), work_released: ui('ui.ready_to_start'),
+  measured: ui('ui.nominal_test'), receipt_matched: ui('ui.record_check'), external_matched: ui('ui.external_check'), Unverified: ui('ui.unverified'),
+  Unimplemented: ui('ui.unimplemented_controls_run'), ControlsPass: ui('ui.controls_passed'), ControlsFail: ui('ui.controls_failed'),
+  Incomplete: ui('ui.incomplete'), Pending: ui('ui.on_hold'), mock_draft: ui('ui.draft'), false: ui('ui.submission_blocked'),
+  unfrozen: ui('ui.not_frozen'), Stale: ui('ui.retest_required'), Valid: ui('ui.valid'), Running: ui('ui.running'),
+  DryRunPass: ui('ui.dry_run_passed'), DryRunFail: ui('ui.dry_run_failed'), Quarantined: ui('ui.quarantined'),
+  Pass: ui('ui.passed'), Fail: ui('ui.failed'), READY_WITH_WAIVERS: ui('ui.waiver_pending'),
+  READY_FOR_HUMAN: ui('ui.awaiting_human_decision'), BLOCKED_REVIEWER: ui('ui.reviewer_requested_changes'), BLOCKED_LAYER0: ui('ui.ci_failed'),
+  BLOCKED_PENDING_CHECKS: ui('ui.required_checks_pending'), READY_TO_FREEZE: ui('ui.ready_for_freeze_review'),
+  READY_WITH_ASSUMPTIONS: ui('ui.confirm_boundary_assumptions'), EXPLORATION_BLOCKED: ui('ui.development_blocked'),
 };
 const WORKER_ROLE_JA = {
-  planner: '計画役', challenger: '反論役', critic: '監査役（Pre-HG1）',
+  planner: ui('ui.planner'), challenger: ui('ui.challenger'), critic: ui('ui.reviewer_pre_hg'),
   architect: 'Architect', builder: 'Builder', reviewer: 'Reviewer',
-  Planner: '計画役', Challenger: '反論役', Critic: '監査役（Pre-HG1）',
+  Planner: ui('ui.planner'), Challenger: ui('ui.challenger'), Critic: ui('ui.reviewer_pre_hg'),
   oracle: 'Oracle', cutoff: 'EarlyCutoff', quarantine: 'Quarantine',
 };
 function fmtMinSec(sec) {
   const s = Math.max(0, Math.floor(sec));
   const m = Math.floor(s / 60);
   const r = s % 60;
-  return m > 0 ? `${m} 分 ${String(r).padStart(2, '0')} 秒` : `${r} 秒`;
+  return m > 0 ? ui('ui.min_s', m, String(r).padStart(2, '0')) : ui('ui.s', r);
 }
 const metrics = {
-  area_um2: ['面積', 'µm²'], power_uw: ['消費電力', 'µW'], noise_uv: ['雑音', 'µV'],
-  i_tx_ua: ['送信電流', 'µA'], static_na: ['静止電流', 'nA'], static_nw: ['静的電力', 'nW'],
-  idd_ua: ['電源電流', 'µA'], iq_ua: ['静止電流 (IQ)', 'µA'], power_nw_at_1320mv: ['電力 @ 1.32 V', 'nW'],
-  tokens: ['トークン', 'tokens'], costUsd: ['API 報告コスト(参考)', 'est.'], durationMs: ['経過時間', 'ms'], agentLaunches: ['起動数', '回'],
+  area_um2: [ui('ui.area'), 'µm²'], power_uw: [ui('ui.power'), 'µW'], noise_uv: [ui('ui.noise'), 'µV'],
+  i_tx_ua: [ui('ui.tx_current'), 'µA'], static_na: [ui('ui.quiescent_current'), 'nA'], static_nw: [ui('ui.static_power'), 'nW'],
+  idd_ua: [ui('ui.supply_current'), 'µA'], iq_ua: [ui('ui.quiescent_current_iq'), 'µA'], power_nw_at_1320mv: [ui('ui.power_v'), 'nW'],
+  tokens: [ui('ui.tokens'), 'tokens'], costUsd: [ui('ui.api_cost_reported'), 'est.'], durationMs: [ui('ui.elapsed'), 'ms'], agentLaunches: [ui('ui.starts'), ui('ui.times_suffix')],
 };
 const bases = {
-  empty: ['記録待ち', 'まだ記録がありません。Pi で Pre-HG1 を実行すると、ここにバジェットが表示されます。'],
-  reference: ['参考配分 / 全体上限', 'デモ用の参考配分（--demo）です。実プロジェクトの消費量ではありません。'],
-  allocation: ['配分 / 全体上限', '各ブロックに割り当てた値です。実測の消費率は未確定です。'],
-  nominal: ['公称測定 / 配分', '静的な公称値のみ。未測定の面積やピーク電力は含みません。'],
-  trial: ['単体測定 / 配分', '単一 Work の測定です。配分は同じ測定の BuildSpec がある場合のみ表示します。'],
-  forecast: ['予測 / 全体上限', '未測定ブロックの見積もりを含みます。雑音は監査結果の RSS 値です。'],
-  measured: ['全体実測 / 上限', '監査結果の集計値です。雑音は RSS で合成しています。'],
+  empty: [ui('ui.awaiting_records'), ui('ui.no_data_yet_run_pre_hg')],
+  reference: [ui('ui.example_allocation_total_cap'), ui('ui.demo_allocations_only_these_do_not')],
+  allocation: [ui('ui.allocation_total_cap'), ui('ui.per_block_allocations_actual_utilization_is')],
+  nominal: [ui('ui.nominal_allocation'), ui('ui.static_nominal_values_only_unmeasured_area')],
+  trial: [ui('ui.block_result_allocation'), ui('ui.single_work_result_allocations_are_shown')],
+  forecast: [ui('ui.estimate_total_cap'), ui('ui.includes_estimates_for_unmeasured_blocks_noise')],
+  measured: [ui('ui.measured_total_cap'), ui('ui.aggregated_audit_results_noise_is_combined')],
 };
 let view, selected, currentProfile, dagButtons = new Map(), currentDag = null, busy = false, sending = false, activeDossier = 'hg1', selectedTraj = -1, targetRole = 'main', benchMode = 'auto', mountedUndineUrl = '', mountedBenchKey = '';
 const receipts = new Map();
-const statuses = { sending: '送信中', queued: '次のターン待ち', forwarded: 'Pi が受領（実行完了は未確認）',
-  expired: '期限切れ', rejected: '受信拒否' };
-const agentLabels = { running: '実行中', waiting_for_child: '子タスク待ち', queued: '待機中', failed: '失敗',
-  completed: '完了', retrying: '再試行', paused: '一時停止', cancelled: '中止' };
+const statuses = { sending: ui('ui.sending'), queued: ui('ui.awaiting_next_turn'), forwarded: ui('ui.received_by_pi_completion_unconfirmed'),
+  expired: ui('ui.expired'), rejected: ui('ui.rejected_on_receipt') };
+const agentLabels = { running: ui('ui.running'), waiting_for_child: ui('ui.waiting_for_child'), queued: ui('ui.waiting'), failed: ui('ui.failed_label'),
+  completed: ui('ui.complete'), retrying: ui('ui.retry'), paused: ui('ui.paused'), cancelled: ui('ui.cancelled') };
 function nodeState(node) {
   if (node.id === 'tapeout') return 'false';
   if (node.id === 'interview') {
@@ -332,7 +332,7 @@ function stages() {
     ? PROFILE_LABEL[profile]
     : ((view && view.project ? view.project + ' DAG' : 'Chip Atomic Gate DAG') +
        ' · Interview → Ralplan → G1 → [' + currentDag.works.join(', ') + '] → A_budget_check / ' +
-       ((view && view.integration_label) || 'I_top · 統合') + ' → HG2');
+       ((view && view.integration_label) || ui('ui.i_top_integration')) + ' → HG2');
   $('dagProfile').textContent = (view && view.dag_label) || fallbackDagLabel;
   if (!dagButtons.has(selected)) {
     selected = currentDag.nodes[0].id;
@@ -360,7 +360,7 @@ function stages() {
     else tone = 'pending';
     button.className = 'dag-node' + (tone ? ' ' + tone : '') + (tone === 'pending' ? ' live' : '') + (node.isCritical ? ' critical' : '');
     button.setAttribute('aria-pressed', String(selected === node.id));
-    button.children[2].textContent = labels[state] || state || '未観測';
+    button.children[2].textContent = labels[state] || state || ui('ui.not_observed');
     const nwBox = button.children[3];
     if (nwBox) {
       nwBox.replaceChildren();
@@ -373,11 +373,11 @@ function stages() {
       const up = currentDag.edges.filter(e => e.to === node.id).map(e => `${byId[e.from].title}(${e.kind})`);
       const down = currentDag.edges.filter(e => e.from === node.id).map(e => `${byId[e.to].title}(${e.kind})`);
       let detail = node.info;
-      if (node.workName && view.screen) detail += ' 公称 ' + view.screen + ' · Work 全体は未検証。';
-      if (node.id === 'physical' && view.pvt) detail += ' PVT 測定済み ' + view.pvt[0] + ' 件、未測定 ' + view.pvt[1] + ' 件。';
+      if (node.workName && view.screen) detail += ui('ui.nominal') + view.screen + ui('ui.full_work_remains_unverified');
+      if (node.id === 'physical' && view.pvt) detail += ui('ui.pvt_measured') + view.pvt[0] + ui('ui.unmeasured') + view.pvt[1] + ui('ui.sentence_end');
       const rel = [];
-      if (up.length) rel.push('前提: ' + up.join('・'));
-      if (down.length) rel.push('後続: ' + down.join('・'));
+      if (up.length) rel.push(ui('ui.prerequisites') + up.join(ui('ui.separator')));
+      if (down.length) rel.push(ui('ui.next') + down.join(ui('ui.separator')));
       $('explain').textContent = detail + (rel.length ? ' [' + rel.join(' / ') + ']' : '');
     }
   }
@@ -410,27 +410,39 @@ function drawChart(container, chart) {
     const row = make('div', null, 'metric');
     const ratio = value !== null && limit > 0 ? value / limit : null;
     const format = n => n.toLocaleString('ja-JP', { maximumFractionDigits: 8 }) + ' ' + unit;
-    const actual = value === null ? '未測定' : format(value);
-    const cap = limit === null ? '上限不明' : format(limit);
+    const actual = value === null ? ui('ui.unmeasured_label') : format(value);
+    const cap = limit === null ? ui('ui.cap_unknown') : format(limit);
     const fraction = ratio === null ? '—' : (ratio * 100).toFixed(1) + '%';
     const over = limit !== null && value !== null && value > limit;
     row.append(make('span', label + (kind ? ' · ' + kind : '')), make('span', actual + ' / ' + cap, 'number'),
-      make('b', over ? '超過 ' + fraction : fraction, over ? 'over' : ''));
+      make('b', over ? ui('ui.exceeded_by') + fraction : fraction, over ? 'over' : ''));
     if (ratio !== null) row.append(bar(ratio));
     container.append(row);
   }
 }
 function charts() {
-  const [name, hint] = bases[view.basis] || ['観測待ち', '予算を含むレポートを選択するとグラフが表示されます。'];
+  const [name, hint] = bases[view.basis] || [ui('ui.awaiting_data'), ui('ui.select_a_report_with_budget_data')];
   $('basis').textContent = name;
   $('legend').textContent = hint;
   $('charts').replaceChildren();
   for (const chart of view.charts) drawChart($('charts'), chart);
   $('usage').replaceChildren();
-  if (view.usage) drawChart($('usage'), {label: 'Run ' + view.usage.run + ' · 直近の予算通知', rows: view.usage.rows});
+  if (view.usage) drawChart($('usage'), {label: 'Run ' + view.usage.run + ui('ui.latest_budget_report'), rows: view.usage.rows});
+}
+// Stable stage and role IDs belong to progress records. Translate just their UI captions.
+function stageLabel(id, fallback) {
+  const stages = ['interview','plan','evidence','challenge','critic','consensus','hg1_dossier'];
+  return stages.includes(id) ? ui('ui.stage.' + id) : fallback || id;
+}
+function roleLabel(id, fallback) {
+  return ['planner','challenger','critic'].includes(id) ? ui('ui.role.' + id) : fallback || id;
 }
 function controls() {
   $('text').disabled = !view?.chat || sending;
+  // Reloading the UI would discard the draft. Never persist an instruction in browser storage.
+  const pending = [...receipts.keys()].some(id => !['expired','rejected','forwarded'].includes(view?.receipts?.[id]));
+  $('displayLang').disabled = Boolean($('text').value) || sending || pending || targetRole !== 'main';
+  $('displayLang').title = $('displayLang').disabled ? ui('ui.pending_instruction') : '';
   $('count').textContent = $('text').value.length + ' / 1000';
   $('send').disabled = $('text').disabled || !$('text').value.trim();
 }
@@ -449,23 +461,23 @@ function paint(data) {
   view = data;
   const chipTitle = data.project || 'Atomic Gate';
   if ($('chipTitle')) $('chipTitle').textContent = chipTitle;
-  document.title = data.project ? data.project + ' · PRISM' : 'PRISM · 開発モニター';
+  document.title = data.project ? data.project + ' · PRISM' : ui('ui.prism_development_monitor');
   $('mode').textContent = data.mode === 'mock' ? 'MOCK' : (data.mode === 'chip' ? 'CHIP' : 'UNDINE');
   $('alert').hidden = data.source !== 'invalid';
-  $('alert').textContent = 'レポートを読めません。形式、モード、対応する測定ファイルを確認してください。';
+  $('alert').textContent = ui('ui.cannot_read_the_report_check_the');
   if ($('emptyNotice')) {
     $('emptyNotice').hidden = data.source !== 'empty' || Boolean(data.planning_activity && data.planning_activity.active);
   }
-  const source = { empty: '記録待ち', waiting: '参考デモ', file: '最新記録', pi: 'Pi から受信', invalid: 'データ無効' };
+  const source = { empty: ui('ui.awaiting_records'), waiting: ui('ui.demo'), file: ui('ui.latest_record'), pi: ui('ui.from_pi'), invalid: ui('ui.invalid_data') };
   const method = data.approval_mode === 'strict' ? '　·　Strict / YubiKey' :
-    data.approval_mode === 'trustful' ? '　·　trustful / 端末鍵' : '';
+    data.approval_mode === 'trustful' ? ui('ui.trustful_device_key') : '';
   const ownerBadge = data.signing?.owner_status ? '（' + data.signing.owner_status + '）' : '';
-  $('origin').textContent = (source[data.source] || '観測中') + method + ownerBadge + (data.commit ? '　·　' + data.commit.slice(0, 7) : '') + '　·　観測のみ';
+  $('origin').textContent = (source[data.source] || ui('ui.monitoring')) + method + ownerBadge + (data.commit ? '　·　' + data.commit.slice(0, 7) : '') + ui('ui.monitor_only');
   $('origin').title = data.commit || '';
   $('bench').textContent = data.project ? data.project + '　·　' + (data.mode === 'chip' ? 'chip' : data.profile) :
     data.profile === 'dac4-tran/v1' ?
-    (data.source === 'waiting' ? '参考　' : '') + 'DAC4　·　analog/tb_dac4' :
-    data.profile === 'sensor-dc/v1' ? '温度センサー　·　DC sweep' : '対象ベンチ未接続';
+    (data.source === 'waiting' ? ui('ui.example') : '') + 'DAC4　·　analog/tb_dac4' :
+    data.profile === 'sensor-dc/v1' ? ui('ui.temperature_sensor_dc_sweep') : ui('ui.bench_not_connected');
   renderPlanningActivity(data);
   renderPreHg1Pipeline(data);
   renderBlocked(data);
@@ -477,15 +489,15 @@ function paint(data) {
   renderInterviewDetail(data);
   renderRalplanIterations(data);
   renderEvidence(data);
-  $('chatState').textContent = data.chat ? 'Pi 接続中' : 'Pi 未接続';
+  $('chatState').textContent = data.chat ? ui('ui.pi_connected') : ui('ui.pi_offline');
   $('chatState').className = data.chat ? 'tag active' : 'tag';
   renderUndine(data);
   renderGantt(data);
   renderDossier(data);
   if (!receipts.size) $('messages').textContent = data.chat ?
-    '次の Pi ターンに渡します。有効期限は 5 分です。送信内容は Pi の会話に残ります。' :
-    'Pi で /prism-dashboard を実行し、表示された URL を開くと送信できます。';
-  for (const [id, el] of receipts) el.textContent = statuses[data.receipts[id]] || '状態未確認';
+    ui('ui.sent_to_the_next_pi_turn') :
+    ui('ui.run_prism_dashboard_in_pi_and');
+  for (const [id, el] of receipts) el.textContent = statuses[data.receipts[id]] || ui('ui.state_unknown');
   controls();
 }
 async function request(path, options = {}) {
@@ -504,26 +516,27 @@ async function refresh() {
   } catch {
     paint({mode: view?.mode, source: 'invalid', states: {}, charts: [], agents: [], receipts: {}, chat: false});
     $('mode').textContent = 'OFFLINE';
-    $('clock').textContent = '切断';
+    $('clock').textContent = ui('ui.disconnected');
     if ($('liveDot')) $('liveDot').className = 'live-dot offline';
-    $('alert').textContent = '接続できません。起動時に表示された URL を開き直してください。';
+    $('alert').textContent = ui('ui.cannot_connect_reopen_the_startup_url');
   } finally { busy = false; }
 }
 $('text').oninput = controls;
 const ROLE_LABELS = {
-  main: 'Pi メインエージェント（全体）',
-  Architect: 'Architect（仕様・DAG・方針設計）',
-  'Builder (Analog)': 'Builder · Analog（回路・サイジング）',
-  'Builder (Digital)': 'Builder · Digital（RTL・制御 FSM）',
-  Reviewer: 'Reviewer（クロスベンダー独立監査）',
+  main: ui('ui.pi_main_agent'),
+  Architect: ui('ui.architect_requirements_and_dag'),
+  'Builder (Analog)': ui('ui.analog_builder_circuit_and_sizing'),
+  'Builder (Digital)': ui('ui.digital_builder_rtl_and_control'),
+  Reviewer: ui('ui.reviewer_independent_vendor'),
 };
 for (const btn of document.querySelectorAll('.role-opt')) {
   btn.onclick = () => {
     targetRole = btn.dataset.role || 'main';
+    controls();
     for (const b of document.querySelectorAll('.role-opt')) {
       b.setAttribute('aria-checked', String(b === btn));
     }
-    if ($('targetLabel')) $('targetLabel').textContent = '宛先　' + (ROLE_LABELS[targetRole] || targetRole);
+    if ($('targetLabel')) $('targetLabel').textContent = ui('ui.to') + (ROLE_LABELS[targetRole] || targetRole);
   };
 }
 document.querySelector('form').onsubmit = async event => {
@@ -539,7 +552,7 @@ document.querySelector('form').onsubmit = async event => {
     const item = make('div', null, 'message');
     if (targetRole !== 'main') item.append(make('span', targetRole, 'msg-role'));
     item.append(document.createTextNode(rawText));
-    const status = make('small', '送信中');
+    const status = make('small', ui('ui.sending'));
     item.append(status);
     if (!receipts.size) $('messages').replaceChildren();
     $('messages').append(item);
@@ -552,7 +565,7 @@ document.querySelector('form').onsubmit = async event => {
     $('text').value = '';
     await refresh();
   } catch (e) {
-    $('feedback').textContent = e.message === '429' ? '指示が 8 件待機中です。次のターンをお待ちください。' : '送信結果を確認できません。Pi の状態を確認してください。';
+    $('feedback').textContent = e.message === '429' ? ui('ui.eight_instructions_are_queued_wait_for') : ui('ui.delivery_unconfirmed_check_pi');
   } finally { sending = false; controls(); }
 };
 function renderDagWorkers(data) {
@@ -562,9 +575,9 @@ function renderDagWorkers(data) {
   const workers = data.workers || [];
   const agents = data.agents || [];
   if (!workers.length && !agents.length) return;
-  const workerLabels = {blocked: '起動拒否', running: '実行中', failed: '中断', completed: '候補受領'};
+  const workerLabels = {blocked: ui('ui.launch_declined'), running: ui('ui.running'), failed: ui('ui.interrupted'), completed: ui('ui.candidate_received')};
   const active = workers.filter(w => w.state === 'running').length + agents.filter(a => a.state === 'running').length;
-  bar.append(make('span', 'DAG 作業ユニット（稼働中 ' + active + '）:', 'dag-workers-label'));
+  bar.append(make('span', ui('ui.dag_work_units_active') + active + '）:', 'dag-workers-label'));
   for (const w of workers.slice(-6)) {
     const chip = make('span', null, 'worker-chip ' + (w.state || ''));
     const rLabel = WORKER_ROLE_JA[w.role] || w.role;
@@ -598,11 +611,11 @@ function renderPerf(data) {
   const margins = Array.isArray(data.spec_margins) ? data.spec_margins : [];
   const waves = Array.isArray(data.waveforms) ? data.waveforms : [];
   if ($('perfTag')) {
-    $('perfTag').textContent = margins.length ? '仕様 ' + margins.length + ' 項目 · 実測' : '実測待ち';
+    $('perfTag').textContent = margins.length ? ui('ui.specifications') + margins.length + ui('ui.measured') : ui('ui.awaiting_measurements');
     $('perfTag').className = margins.length ? 'tag active' : 'tag';
   }
   if (!margins.length && !waves.length) {
-    mBox.append(make('div', '実測の性能グラフは L1 / Work シミュレーション完了後に表示されます。', 'blank'));
+    mBox.append(make('div', ui('ui.performance_plots_appear_after_l_or'), 'blank'));
     return;
   }
   const ns = 'http://www.w3.org/2000/svg';
@@ -619,9 +632,9 @@ function renderPerf(data) {
       const pct = m.direction === 'min'
         ? ((m.measured - m.limit) / m.limit) * 100
         : ((m.limit - m.measured) / m.limit) * 100;
-      marginText = (pct >= 0 ? '余裕 +' : '超過 ') + pct.toFixed(0) + '%';
+      marginText = (pct >= 0 ? ui('ui.margin') : ui('ui.exceeded_by')) + pct.toFixed(0) + '%';
     } else if (m.limit === 0 && m.measured === 0) {
-      marginText = '0 件 PASS';
+      marginText = ui('ui.passed_label');
     }
     head.append(make('span', marginText, 'spec-margin-pill' + (tone ? ' ' + tone : '')));
     row.append(head);
@@ -647,9 +660,9 @@ function renderPerf(data) {
     svg.append(mk('line', {x1: lx, y1: 1, x2: lx, y2: 21, stroke: '#f87171', 'stroke-width': 2, 'stroke-dasharray': '3 2'}));
     row.append(svg);
     const foot = make('div', null, 'spec-foot');
-    const dirLabel = m.direction === 'min' ? '下限 Must ≥ ' : '上限 Must ≤ ';
+    const dirLabel = m.direction === 'min' ? ui('ui.minimum') : ui('ui.maximum');
     foot.append(make('span', dirLabel + m.limit.toLocaleString('ja-JP') + unit),
-      make('span', m.target != null ? '設計目標 Target: ' + m.target.toLocaleString('ja-JP') + unit : ''));
+      make('span', m.target != null ? ui('ui.target') + m.target.toLocaleString('ja-JP') + unit : ''));
     row.append(foot);
     mBox.append(row);
   }
@@ -689,13 +702,13 @@ function renderPerf(data) {
       const yy = sy(w.limit_high);
       svg.append(mk('line', {x1: padL, y1: yy, x2: W - padR, y2: yy, stroke: 'rgba(248,113,113,0.75)', 'stroke-width': 1.2, 'stroke-dasharray': '4 3'}));
       svg.append(mk('text', {x: W - padR - 2, y: yy - 3, 'text-anchor': 'end', fill: '#fca5a5', 'font-size': 9, 'font-family': 'Consolas,monospace'},
-        'Must 上限 ' + w.limit_high));
+        ui('ui.required_maximum') + w.limit_high));
     }
     if (w.limit_low != null) {
       const yy = sy(w.limit_low);
       svg.append(mk('line', {x1: padL, y1: yy, x2: W - padR, y2: yy, stroke: 'rgba(248,113,113,0.75)', 'stroke-width': 1.2, 'stroke-dasharray': '4 3'}));
       svg.append(mk('text', {x: W - padR - 2, y: yy + 10, 'text-anchor': 'end', fill: '#fca5a5', 'font-size': 9, 'font-family': 'Consolas,monospace'},
-        'Must 下限 ' + w.limit_low));
+        ui('ui.required_minimum') + w.limit_low));
     }
     if (w.nominal != null) {
       const yy = sy(w.nominal);
@@ -725,14 +738,14 @@ function renderPlanningActivity(data) {
     return;
   }
   banner.hidden = false;
-  if ($('activityLabel')) $('activityLabel').textContent = pa.label || '検査と見本を作成中';
+  if ($('activityLabel')) $('activityLabel').textContent = pa.label || ui('ui.preparing_checks_and_controls');
   const elapsedS = typeof pa.started_at_ms === 'number' ? Math.max(0, (Date.now() - pa.started_at_ms) / 1000) : 0;
   if ($('activityElapsed')) $('activityElapsed').textContent = fmtMinSec(elapsedS);
   const parts = [];
-  if (pa.branch) parts.push('ブランチ: ' + pa.branch);
-  parts.push('コミット: ' + (pa.commits || 0) + ' 件');
-  parts.push('変更ファイル: ' + (pa.changed_files || 0) + ' 件');
-  if (pa.last_tool) parts.push('直近: ' + pa.last_tool);
+  if (pa.branch) parts.push(ui('ui.branch') + pa.branch);
+  parts.push(ui('ui.commit') + (pa.commits || 0) + ui('ui.record_suffix'));
+  parts.push(ui('ui.changed_files') + (pa.changed_files || 0) + ui('ui.record_suffix'));
+  if (pa.last_tool) parts.push(ui('ui.latest') + pa.last_tool);
   if ($('activityGitMeta')) $('activityGitMeta').textContent = parts.join('　·　');
 }
 function renderPreHg1Pipeline(data) {
@@ -752,9 +765,9 @@ function renderPreHg1Pipeline(data) {
     if (ar) {
       arBadge.hidden = false;
       const elS = typeof ar.started_at_ms === 'number' ? Math.max(0, (Date.now() - ar.started_at_ms) / 1000) : 0;
-      const limTxt = typeof ar.timeout_ms === 'number' ? ' / 上限 ' + Math.round(ar.timeout_ms / 60000) + ' 分' : '';
+      const limTxt = typeof ar.timeout_ms === 'number' ? ui('ui.cap') + Math.round(ar.timeout_ms / 60000) + ui('ui.min') : '';
       const modTxt = ar.model ? ' (' + ar.model.split('/').pop() + ')' : '';
-      arBadge.textContent = `${ar.role_label || ar.role}${modTxt} · ${fmtMinSec(elS)}${limTxt}`;
+      arBadge.textContent = `${roleLabel(ar.role, ar.role_label)}${modTxt} · ${fmtMinSec(elS)}${limTxt}`;
       arBadge.className = 'tag active';
     } else {
       arBadge.hidden = true;
@@ -767,36 +780,36 @@ function renderPreHg1Pipeline(data) {
     if (tb && tb.step_index > 0) {
       parts.push(`Step ${tb.step_index}/${tb.max_steps}`);
       if (tb.current_finding) parts.push(tb.current_finding.slice(0, 48));
-      parts.push(`残 ${fmtMinSec(tb.step_remaining_s)} / 全体残 ${fmtMinSec(tb.total_remaining_s)}`);
-      if (tb.remaining_findings_count > 0) parts.push(`残指摘 ${tb.remaining_findings_count} 件`);
-      if (tb.timeout_handoffs > 0) parts.push(`時間切引継 ${tb.timeout_handoffs} 回`);
-      if (tb.check_mode === 'fast') parts.push('短縮検査');
+      parts.push(ui('ui.remaining_total_remaining', fmtMinSec(tb.step_remaining_s), fmtMinSec(tb.total_remaining_s)));
+      if (tb.remaining_findings_count > 0) parts.push(ui('ui.open_findings', tb.remaining_findings_count));
+      if (tb.timeout_handoffs > 0) parts.push(ui('ui.timeout_handoffs', tb.timeout_handoffs));
+      if (tb.check_mode === 'fast') parts.push(ui('ui.fast_check'));
     }
-    if (retries > 0) parts.push(`形式再試行 ${retries} 回`);
+    if (retries > 0) parts.push(ui('ui.format_retries', retries));
     retryBadge.hidden = parts.length === 0;
     if (parts.length > 0) retryBadge.textContent = parts.join(' · ');
   }
   box.replaceChildren();
-  const stLabel = { not_run: '未実行', running: '実行中', revised: '差し戻し', stopped: '停止', done: '完了', skipped: '省略' };
+  const stLabel = { not_run: ui('ui.not_run'), running: ui('ui.running'), revised: ui('ui.returned'), stopped: ui('ui.stopped'), done: ui('ui.complete'), skipped: ui('ui.skipped') };
   pipe.stages.forEach((st, idx) => {
     if (idx > 0) box.append(make('span', '→', 'pipe-arrow'));
     const card = make('div', null, 'pipe-stage st-' + (st.status || 'not_run'));
     const titleRow = make('div', null, 'pipe-head');
-    titleRow.append(make('strong', st.label || st.id));
-    if (st.optional) titleRow.append(make('span', '任意', 'pipe-flag opt'));
-    else if (st.required) titleRow.append(make('span', 'HG1 必須', 'pipe-flag req'));
+    titleRow.append(make('strong', stageLabel(st.id, st.label)));
+    if (st.optional) titleRow.append(make('span', ui('ui.optional'), 'pipe-flag opt'));
+    else if (st.required) titleRow.append(make('span', ui('ui.required_for_hg'), 'pipe-flag req'));
     card.append(titleRow);
-    const stateTxt = stLabel[st.status] || st.status || '未実行';
+    const stateTxt = stLabel[st.status] || st.status || ui('ui.not_run');
     card.append(make('div', stateTxt, 'pipe-state'));
     if (st.status === 'running' && typeof st.started_at_ms === 'number') {
       const elS = Math.max(0, (Date.now() - st.started_at_ms) / 1000);
-      const limTxt = typeof st.timeout_ms === 'number' ? '／上限 ' + Math.round(st.timeout_ms / 60000) + ' 分' : '';
+      const limTxt = typeof st.timeout_ms === 'number' ? ui('ui.cap_label') + Math.round(st.timeout_ms / 60000) + ui('ui.min') : '';
       card.append(make('div', fmtMinSec(elS) + limTxt, 'pipe-timer'));
     } else if (typeof st.elapsed_s === 'number' && st.elapsed_s > 0) {
       card.append(make('div', fmtMinSec(st.elapsed_s), 'pipe-timer'));
     }
     if (st.repair_retries > 0) {
-      card.append(make('div', `再試行 ${st.repair_retries} 回`, 'pipe-retry'));
+      card.append(make('div', ui('ui.retries', st.repair_retries), 'pipe-retry'));
     }
     if (st.detail) card.append(make('div', st.detail, 'pipe-detail'));
     box.append(card);
@@ -810,12 +823,12 @@ function renderPreHg1Pipeline(data) {
       for (const r of rm.roles) {
         const pill = make('span', null, 'role-model-pill' + (r.configured === false ? ' bad' : ''));
         const vTxt = r.vendor ? ` [${r.vendor}]` : '';
-        pill.append(make('b', r.label || r.id), make('code', (r.model || '未割当') + vTxt));
+        pill.append(make('b', roleLabel(r.id, r.label)), make('code', (r.model || ui('ui.unassigned')) + vTxt));
         if (r.warning) pill.append(make('em', ' ⚠ ' + r.warning));
         rmBox.append(pill);
       }
       if (rm.same_planner_challenger_model) {
-        rmBox.append(make('span', '注記: 計画役と反論役は同じモデルを使用（監査役は別ベンダー）', 'role-model-note'));
+        rmBox.append(make('span', ui('ui.planner_and_challenger_use_the_same'), 'role-model-note'));
       }
       for (const w of (rm.warnings || [])) {
         rmBox.append(make('span', '⚠ ' + w, 'role-model-warn'));
@@ -839,14 +852,14 @@ function renderInterviewDetail(data) {
   const stBadge = $('interviewStatusBadge');
   if (stBadge) {
     if (iv.skipped) {
-      stBadge.textContent = iv.ready_for_ralplan ? '明示省略・必須条件確認済み' : '明示省略・必須条件不足';
+      stBadge.textContent = iv.ready_for_ralplan ? ui('ui.skipped_essentials_checked') : ui('ui.skipped_essentials_missing');
       stBadge.className = 'tag ' + (iv.ready_for_ralplan ? 'warn' : 'bad');
     } else if (iv.ready_for_ralplan) {
       const pct = typeof iv.clarity_permille === 'number' ? ' · ' + (iv.clarity_permille / 10).toFixed(1) + '%' : '';
-      stBadge.textContent = '聞き取り完了' + pct;
+      stBadge.textContent = ui('ui.interview_complete') + pct;
       stBadge.className = 'tag active';
     } else {
-      stBadge.textContent = '不足（明確化待ち）';
+      stBadge.textContent = ui('ui.needs_clarification');
       stBadge.className = 'tag bad';
     }
   }
@@ -854,22 +867,22 @@ function renderInterviewDetail(data) {
   if (scBadge) {
     if (!iv.skipped && iv.scored_by) {
       scBadge.hidden = false;
-      const indepTxt = iv.scored_by.independent ? '独立採点' : '自己採点（要注意）';
-      scBadge.textContent = `採点者: ${iv.scored_by.role}/${iv.scored_by.agent} · ${indepTxt}`;
+      const indepTxt = iv.scored_by.independent ? ui('ui.independent_assessment') : ui('ui.self_assessment_check');
+      scBadge.textContent = ui('ui.assessed_by', iv.scored_by.role, iv.scored_by.agent, indepTxt);
       scBadge.className = 'tag ' + (iv.scored_by.independent ? 'active' : 'warn');
     } else {
       scBadge.hidden = true;
     }
   }
-  if (iv.ready_for_ralplan) body.append(make('p', '次の工程は固有の governance・verify・対照例の準備と機械検査です。着工には RALPLAN 合意後の HG1 裁定が必要です。', 'ev-sub'));
+  if (iv.ready_for_ralplan) body.append(make('p', ui('ui.next_prepare_chip_governance_verifiers_and'), 'ev-sub'));
   if (iv.skipped) {
     const count = Array.isArray(iv.essentials) ? iv.essentials.length : 0;
-    body.append(make('p', count ? '聞き取りを明示省略。必須条件 ' + count + ' 項目の確認結果' : '聞き取りを明示省略。確認結果は未取得です。', 'ev-sub'));
+    body.append(make('p', count ? ui('ui.interview_skipped_essential_checks') + count + ui('ui.results') : ui('ui.interview_skipped_no_results_yet'), 'ev-sub'));
     const grid = make('div', null, 'iv-dims-grid');
     for (const e of (iv.essentials || [])) {
       const card = make('div', null, 'ev-card' + (e.ok ? ' cur' : ' fail'));
       const head = make('div', null, 'ev-head');
-      head.append(make('strong', e.label || e.field), make('span', e.ok ? '確認済' : '不足', 'ev-pill' + (e.ok ? '' : ' bad')));
+      head.append(make('strong', e.label || e.field), make('span', e.ok ? ui('ui.confirmed') : ui('ui.missing'), 'ev-pill' + (e.ok ? '' : ' bad')));
       card.append(head);
       if (e.detail) card.append(make('div', e.detail, 'ev-sub'));
       grid.append(card);
@@ -886,14 +899,14 @@ function renderInterviewDetail(data) {
       const head = make('div', null, 'ev-head');
       head.append(make('strong', d.label || d.id), make('span', pct, 'ev-pill' + (low ? ' warn' : '')));
       card.append(head);
-      card.append(make('div', `未回答の質問: ${d.open_questions} 件`, 'ev-sub'));
+      card.append(make('div', ui('ui.open_questions', d.open_questions), 'ev-sub'));
       grid.append(card);
     }
     body.append(grid);
   }
   if (iv.next_question && iv.next_question.question) {
     const qBox = make('div', null, 'iv-next-q');
-    qBox.append(make('strong', '次に答える質問 [' + (iv.next_question.dimension || '仕様') + ']'), make('p', iv.next_question.question));
+    qBox.append(make('strong', ui('ui.next_question') + (iv.next_question.dimension || ui('ui.specifications_label')) + ']'), make('p', iv.next_question.question));
     body.append(qBox);
   }
 }
@@ -907,9 +920,9 @@ function renderRalplanIterations(data) {
     return;
   }
   panel.hidden = false;
-  if ($('ralplanIterCountBadge')) $('ralplanIterCountBadge').textContent = iters.length + ' 周記録';
+  if ($('ralplanIterCountBadge')) $('ralplanIterCountBadge').textContent = iters.length + ui('ui.rounds_recorded');
   box.replaceChildren();
-  const statusJa = { CONSENSUS: '合意', REVISED: '差し戻し', REJECTED: '却下・差し戻し', RUNNING: '実行中', STOPPED: '停止' };
+  const statusJa = { CONSENSUS: ui('ui.agreement'), REVISED: ui('ui.returned'), REJECTED: ui('ui.returned_for_revision'), RUNNING: ui('ui.running'), STOPPED: ui('ui.stopped') };
   const sortedIters = [...iters].sort((a, b) => (b.iteration || 0) - (a.iteration || 0));
   sortedIters.forEach((it, idx) => {
     const isConsensus = it.status === 'CONSENSUS';
@@ -917,7 +930,7 @@ function renderRalplanIterations(data) {
     const card = make('div', null, 'iter-card' + (isConsensus ? ' cur' : (isBad ? ' fail' : '')));
     const head = make('div', null, 'iter-head');
     head.append(
-      make('strong', `${it.iteration} 周目`),
+      make('strong', ui('ui.round', it.iteration)),
       make('span', statusJa[it.status] || it.status, 'ev-pill' + (isBad ? ' bad' : (isConsensus ? '' : ' warn')))
     );
     card.append(head);
@@ -927,76 +940,76 @@ function renderRalplanIterations(data) {
     if (pl) {
       const r = make('div', null, 'iter-role-line');
       const roIds = (pl.ruled_out || []).map(x => x.id).join(', ');
-      const adoptTxt = pl.adopted_option ? `採用：${pl.adopted_option}${pl.adopted_reason ? '（' + pl.adopted_reason + '）' : ''}` : '案作成済';
-      const rejTxt = roIds ? `　却下：${roIds}` : '';
+      const adoptTxt = pl.adopted_option ? ui('ui.selected', pl.adopted_option, pl.adopted_reason ? '（' + pl.adopted_reason + '）' : '') : ui('ui.drafted');
+      const rejTxt = roIds ? ui('ui.rejected_label', roIds) : '';
       const tmTxt = typeof pl.elapsed_s === 'number' ? ` · ${fmtMinSec(pl.elapsed_s)}` : '';
-      const rtTxt = pl.repair_retries > 0 ? ` · 再試行${pl.repair_retries}` : '';
-      r.append(make('span', '計画', 'iter-rtag pl'), make('code', (pl.model || 'planner') + tmTxt + rtTxt), make('span', adoptTxt + rejTxt));
+      const rtTxt = pl.repair_retries > 0 ? ui('ui.retry_label', pl.repair_retries) : '';
+      r.append(make('span', ui('ui.plan'), 'iter-rtag pl'), make('code', (pl.model || 'planner') + tmTxt + rtTxt), make('span', adoptTxt + rejTxt));
       rows.append(r);
     }
     const ch = it.challenger || null;
     if (ch) {
       const r = make('div', null, 'iter-role-line');
-      const reasonTxt = ch.concerns && ch.concerns.length ? `　理由：${ch.concerns[0]}` : (ch.rationale ? `　${ch.rationale}` : '');
-      const editTxt = ch.requires_repo_edit ? ' [repo修正要]' : '';
+      const reasonTxt = ch.concerns && ch.concerns.length ? ui('ui.reason', ch.concerns[0]) : (ch.rationale ? `　${ch.rationale}` : '');
+      const editTxt = ch.requires_repo_edit ? ui('ui.repository_edit_needed') : '';
       const tmTxt = typeof ch.elapsed_s === 'number' ? ` · ${fmtMinSec(ch.elapsed_s)}` : '';
-      r.append(make('span', '反論', 'iter-rtag ch'), make('code', (ch.model || 'challenger') + tmTxt), make('b', (ch.verdict || '—') + editTxt), make('span', reasonTxt));
+      r.append(make('span', ui('ui.challenge'), 'iter-rtag ch'), make('code', (ch.model || 'challenger') + tmTxt), make('b', (ch.verdict || '—') + editTxt), make('span', reasonTxt));
       rows.append(r);
     }
     const cr = it.critic || null;
     if (cr) {
       const r = make('div', null, 'iter-role-line');
       const skipped = /SKIPPED/i.test(cr.verdict || '');
-      const verdictTxt = skipped ? '省略（反論で差し戻し）' : (cr.verdict || '—');
-      const editTxt = cr.requires_repo_edit ? ' [repo修正要]' : '';
+      const verdictTxt = skipped ? ui('ui.skipped_after_challenge') : (cr.verdict || '—');
+      const editTxt = cr.requires_repo_edit ? ui('ui.repository_edit_needed') : '';
       const p0Txt = cr.p0_loopholes && cr.p0_loopholes.length ? `　P0: ${cr.p0_loopholes[0]}` : '';
       const tmTxt = typeof cr.elapsed_s === 'number' ? ` · ${fmtMinSec(cr.elapsed_s)}` : '';
-      r.append(make('span', '監査', 'iter-rtag cr'), make('code', skipped ? '—' : ((cr.model || 'critic') + tmTxt)), make('b', verdictTxt + editTxt), make('span', p0Txt));
+      r.append(make('span', ui('ui.audit'), 'iter-rtag cr'), make('code', skipped ? '—' : ((cr.model || 'critic') + tmTxt)), make('b', verdictTxt + editTxt), make('span', p0Txt));
       rows.append(r);
     }
     card.append(rows);
 
     const det = make('details', null, 'iter-details');
     if (idx === 0) det.open = true;
-    det.append(make('summary', '詳細を開く（案比較・計画役の仮定・Pre-Mortem・反論/監査の指摘）'));
+    det.append(make('summary', ui('ui.view_alternatives_assumptions_pre_mortem_and')));
     const body = make('div', null, 'iter-detail-body');
-    body.append(make('div', '※ 以下は AI の意見・計画記述であり、機械検証の証拠ではありません。', 'ai-opinion-note'));
+    body.append(make('div', ui('ui.ai_opinions_and_plans_are_not'), 'ai-opinion-note'));
     if (pl) {
       if (pl.ruled_out && pl.ruled_out.length) {
-        body.append(make('h4', '比較した案と却下理由'));
+        body.append(make('h4', ui('ui.alternatives_and_reasons_for_rejection')));
         const ul = make('ul');
-        ul.append(make('li', `採用: ${pl.adopted_option} — ${pl.adopted_reason || '—'}`));
-        for (const ro of pl.ruled_out) ul.append(make('li', `却下: ${ro.id} — ${ro.reason || '—'}`));
+        ul.append(make('li', ui('ui.selected_label', pl.adopted_option, pl.adopted_reason || '—')));
+        for (const ro of pl.ruled_out) ul.append(make('li', ui('ui.rejected_label_short', ro.id, ro.reason || '—')));
         body.append(ul);
       }
-      body.append(make('h4', '計画役が置いた仮定の一覧'));
+      body.append(make('h4', ui('ui.planner_assumptions')));
       if (pl.assumptions && pl.assumptions.length) {
         const ul = make('ul');
         for (const a of pl.assumptions) ul.append(make('li', a));
         body.append(ul);
       } else {
-        body.append(make('div', '明示された仮定はありません。', 'ev-sub'));
+        body.append(make('div', ui('ui.no_explicit_assumptions'), 'ev-sub'));
       }
       if (pl.pre_mortem && pl.pre_mortem.length) {
-        body.append(make('h4', '事前に想定した失敗（Pre-Mortem）と対応検査'));
+        body.append(make('h4', ui('ui.pre_mortem_and_corresponding_checks')));
         const ul = make('ul');
-        for (const pm of pl.pre_mortem) ul.append(make('li', `[${pm.id || 'PM'}] ${pm.scenario} → 検査: ${pm.mitigation_ref || '未割当'}`));
+        for (const pm of pl.pre_mortem) ul.append(make('li', ui('ui.check', pm.id || 'PM', pm.scenario, pm.mitigation_ref || ui('ui.unassigned'))));
         body.append(ul);
       }
     }
     if (ch && ((ch.concerns && ch.concerns.length) || ch.rationale)) {
-      body.append(make('h4', `反論役の指摘（${ch.verdict} / requires_repo_edit=${String(ch.requires_repo_edit)}）`));
+      body.append(make('h4', ui('ui.challenge_requires_repo_edit', ch.verdict, String(ch.requires_repo_edit))));
       const ul = make('ul');
       for (const c of (ch.concerns || [])) ul.append(make('li', c));
-      if (ch.rationale) ul.append(make('li', '理由: ' + ch.rationale));
+      if (ch.rationale) ul.append(make('li', ui('ui.reason_label') + ch.rationale));
       body.append(ul);
     }
     if (cr && !/SKIPPED/i.test(cr.verdict || '')) {
-      body.append(make('h4', `別ベンダー監査役の指摘（${cr.verdict} / requires_repo_edit=${String(cr.requires_repo_edit)}）`));
+      body.append(make('h4', ui('ui.independent_review_requires_repo_edit', cr.verdict, String(cr.requires_repo_edit))));
       const ul = make('ul');
-      for (const p0 of (cr.p0_loopholes || [])) ul.append(make('li', '[P0 重大] ' + p0));
-      for (const p1 of (cr.p1_findings || [])) ul.append(make('li', '[P1 軽微] ' + p1));
-      if (cr.rationale) ul.append(make('li', '総評: ' + cr.rationale));
+      for (const p0 of (cr.p0_loopholes || [])) ul.append(make('li', ui('ui.p_major') + p0));
+      for (const p1 of (cr.p1_findings || [])) ul.append(make('li', ui('ui.p_minor') + p1));
+      if (cr.rationale) ul.append(make('li', ui('ui.overall') + cr.rationale));
       body.append(ul);
     }
     det.append(body);
@@ -1016,7 +1029,7 @@ function renderBlocked(data) {
   }
   panel.hidden = false;
   const total = Math.max(reasons.length, Number(data.blocked_reason_count) || 0);
-  if ($('blockedCount')) $('blockedCount').textContent = total + ' 件' + (total > reasons.length ? '（先頭 ' + reasons.length + ' 件を表示）' : '');
+  if ($('blockedCount')) $('blockedCount').textContent = total + ui('ui.record_suffix') + (total > reasons.length ? ui('ui.first') + reasons.length + ui('ui.shown') : '');
   list.replaceChildren();
   reasons.forEach((r, idx) => {
     const card = make('button', null, 'blocked-item ' + (r.owner === 'human' ? 'owner-human' : 'owner-ai'));
@@ -1025,7 +1038,7 @@ function renderBlocked(data) {
     top.append(
       make('span', (idx + 1) + '.', 'blocked-idx'),
       make('strong', [r.target, r.code].filter(Boolean).join(' · ')),
-      make('span', r.owner === 'human' ? '人間判断' : 'AI 対応', 'owner-pill ' + (r.owner === 'human' ? 'human' : 'ai'))
+      make('span', r.owner === 'human' ? ui('ui.human_decision') : ui('ui.ai_action'), 'owner-pill ' + (r.owner === 'human' ? 'human' : 'ai'))
     );
     card.append(top);
     if (r.actual || r.threshold) {
@@ -1064,7 +1077,7 @@ function renderPreHg1(data) {
   }
   const frzBadge = $('preHg1FreezeBadge');
   if (frzBadge) {
-    frzBadge.textContent = pre.freeze_allowed ? 'HG1 着工凍結可能' : 'HG1 着工前ブロック';
+    frzBadge.textContent = pre.freeze_allowed ? ui('ui.hg_ready_for_freeze_review') : ui('ui.hg_blocked');
     frzBadge.className = 'tag ' + (pre.freeze_allowed ? 'active' : 'warn');
   }
   const kpis = $('preHg1Kpis');
@@ -1075,10 +1088,10 @@ function renderPreHg1(data) {
       box.append(make('span', label), make('b', String(val), tone || ''));
       kpis.append(box);
     };
-    let clarLabel = '未取得';
+    let clarLabel = ui('ui.unavailable');
     let clarTone = 'warn';
     if (pre.interview_skipped) {
-      clarLabel = 'スキップ（任意省略）';
+      clarLabel = ui('ui.skipped_optional_label');
       clarTone = 'warn';
     } else if (typeof pre.interview_clarity_permille === 'number') {
       clarLabel = (pre.interview_clarity_permille / 10).toFixed(1) + '%';
@@ -1087,11 +1100,11 @@ function renderPreHg1(data) {
       clarLabel = pre.interview_clarity_pct + '%';
       clarTone = pre.interview_clarity_pct < 85 ? 'warn' : '';
     }
-    addKpi('仕様明確度 (Interview)', clarLabel, clarTone);
-    addKpi('合意反復 / 方式比較', `Iter ${pre.ralplan_iteration}/${pre.ralplan_max_iterations} (${pre.options_compared} 案)`, '');
-    addKpi('EDA 貫通 & 改ざん保護', pre.skeleton_status, pre.skeleton_status === 'PASS' ? '' : 'bad');
+    addKpi(ui('ui.interview_clarity'), clarLabel, clarTone);
+    addKpi(ui('ui.review_rounds_alternatives'), ui('ui.round_options', pre.ralplan_iteration, pre.ralplan_max_iterations, pre.options_compared), '');
+    addKpi(ui('ui.eda_checks_and_integrity'), pre.skeleton_status, pre.skeleton_status === 'PASS' ? '' : 'bad');
     const reqPm = typeof pre.required_reserve_permille === 'number' ? pre.required_reserve_permille : 150;
-    let resLabel = '未取得';
+    let resLabel = ui('ui.unavailable');
     let resBad = false;
     if (typeof pre.min_reserve_permille === 'number') {
       resLabel = (pre.min_reserve_permille / 10).toFixed(1) + '%';
@@ -1102,11 +1115,11 @@ function renderPreHg1(data) {
     }
     const review = pre.review_status;
     if (review?.independent) {
-      addKpi('機械検査 / 独立監査 / Oracle', [review.mechanical, review.independent, review.oracle].join(' · '));
-      addKpi('AI勧告 / 再審議 / HG1', [review.recommendation, review.reconsideration, view.states?.hg1 === 'frozen' ? 'approved' : review.hg1].join(' · '));
-      addKpi('異議　解消 / 未解決 / 説明なし / 中断', [review.resolved, review.unresolved, review.disappeared, review.interrupted].join(' / '));
+      addKpi(ui('ui.mechanical_independent_oracle'), [review.mechanical, review.independent, review.oracle].join(' · '));
+      addKpi(ui('ui.recommendation_reconsideration_hg'), [review.recommendation, review.reconsideration, view.states?.hg1 === 'frozen' ? 'approved' : review.hg1].join(' · '));
+      addKpi(ui('ui.objections_resolved_open_missing_interrupted'), [review.resolved, review.unresolved, review.disappeared, review.interrupted].join(' / '));
     }
-    addKpi('抜け穴ロック / 最小実余白', `${pre.pre_mortem_bound}/${pre.pre_mortem_total} 件 · 余白 ${resLabel}`,
+    addKpi(ui('ui.loophole_checks_minimum_margin'), ui('ui.margin_label', pre.pre_mortem_bound, pre.pre_mortem_total, resLabel),
       (pre.pre_mortem_bound < pre.pre_mortem_total || resBad) ? 'bad' : '');
   }
 }
@@ -1121,7 +1134,7 @@ function renderEvidence(data) {
   panel.hidden = false;
   const dutBadge = $('evDutBadge');
   if (dutBadge) {
-    dutBadge.textContent = ev.dut_equivalence_ok == null ? 'DUT 同一性: 未確認' : ev.dut_equivalence_ok ? 'DUT 同一性: VERIFIED' : 'DUT 同一性: MISMATCH';
+    dutBadge.textContent = ev.dut_equivalence_ok == null ? ui('ui.dut_identity_unconfirmed') : ev.dut_equivalence_ok ? ui('ui.dut_identity_verified') : ui('ui.dut_mismatch');
     dutBadge.className = 'tag ' + (ev.dut_equivalence_ok == null ? '' : ev.dut_equivalence_ok ? 'active' : 'bad');
   }
   const clmBadge = $('evClaimBadge');
@@ -1137,10 +1150,10 @@ function renderEvidence(data) {
       box.append(make('span', label), make('b', String(val), tone || ''));
       kpis.append(box);
     };
-    addKpi('Hard Blocker（免除不可）', ev.hard_blockers + ' 件', ev.hard_blockers > 0 ? 'bad' : '');
-    addKpi('Pending Check（必須未完）', ev.pending_checks + ' 件', ev.pending_checks > 0 ? 'warn' : '');
-    addKpi('未検証 Assumption', ev.unverified_assumptions + ' 件', ev.unverified_assumptions > 0 ? 'warn' : '');
-    addKpi('機械記録 Trial 数', (ev.trials || []).length + ' 試行', '');
+    addKpi(ui('ui.hard_blocker_cannot_waive'), ev.hard_blockers + ui('ui.record_suffix'), ev.hard_blockers > 0 ? 'bad' : '');
+    addKpi(ui('ui.required_check_pending'), ev.pending_checks + ui('ui.record_suffix'), ev.pending_checks > 0 ? 'warn' : '');
+    addKpi(ui('ui.unverified_assumption'), ev.unverified_assumptions + ui('ui.record_suffix'), ev.unverified_assumptions > 0 ? 'warn' : '');
+    addKpi(ui('ui.recorded_attempts'), (ev.trials || []).length + ui('ui.attempts'), '');
   }
   let regBox = $('evRegretBox');
   if (!regBox) {
@@ -1156,15 +1169,15 @@ function renderEvidence(data) {
     const fmtPts = c => (c >= 0 ? '+' : '-') + (Math.abs(c) / 100).toFixed(2) + ' pts';
     const head = make('div', null, 'ev-regret-head');
     head.append(
-      make('strong', 'Bayesian Regret 判定: ' + rs.recommended_transition),
-      make('code', '残余リスク ' + (rs.joint_defect_risk_ppm / 10000).toFixed(1) + '%'),
-      make('code', '現在停止損失指数 ' + (rs.stop_loss_cents / 100).toFixed(0) + ' pts'),
-      make('code', '主因: ' + (rs.dominant_uncertainty || '—'))
+      make('strong', ui('ui.bayesian_regret') + rs.recommended_transition),
+      make('code', ui('ui.residual_risk') + (rs.joint_defect_risk_ppm / 10000).toFixed(1) + '%'),
+      make('code', ui('ui.current_stop_loss_index') + (rs.stop_loss_cents / 100).toFixed(0) + ' pts'),
+      make('code', ui('ui.primary_cause') + (rs.dominant_uncertainty || '—'))
     );
     regBox.append(head);
     const bars = make('div', null, 'ev-regret-bars');
     for (const [lbl, val] of [
-      ['Pending 検証 ΔR', rs.verify_net_cents],
+      [ui('ui.pending_checks_r'), rs.verify_net_cents],
       ['Micro ΔR', rs.micro_net_cents],
       ['Meso ΔR', rs.meso_net_cents],
       ['Macro/ECO ΔR', rs.macro_net_cents],
@@ -1181,7 +1194,7 @@ function renderEvidence(data) {
     cliffBox.replaceChildren();
     const cliffs = Array.isArray(ev.near_cliffs) ? ev.near_cliffs : [];
     if (!cliffs.length) {
-      cliffBox.append(make('div', 'Hard Spec 測定完了後にマージン最薄上位 3 項目を表示します。', 'blank'));
+      cliffBox.append(make('div', ui('ui.the_three_smallest_margins_appear_after'), 'blank'));
     } else {
       cliffs.forEach((cl, idx) => {
         const tone = cl.tone === 'fail' ? 'bad' : (cl.tone === 'warn' ? 'warn' : '');
@@ -1201,7 +1214,7 @@ function renderEvidence(data) {
     trialBox.replaceChildren();
     const trials = Array.isArray(ev.trials) ? ev.trials : [];
     if (!trials.length) {
-      trialBox.append(make('div', '外部 Trial Ledger の試行・棄却履歴が届くとここに表示されます。', 'blank'));
+      trialBox.append(make('div', ui('ui.attempt_and_rejection_history_appears_when'), 'blank'));
     } else {
       for (const tr of trials) {
         const isPass = tr.result === 'Pass';
@@ -1301,12 +1314,12 @@ function renderXschemSvg(xsch) {
   const jRad = Math.max(2.2, strokeUnit * 2.4);
 
   const bar = make('div', null, 'schematic-title');
-  const metaTxt = `${xsch.title || 'Undine Schematic'}  (${xsch.inst_count || 0} 素子 · ${(xsch.wires || []).length} 配線)`;
+  const metaTxt = ui('ui.devices_wires', xsch.title || 'Undine Schematic', xsch.inst_count || 0, (xsch.wires || []).length);
   bar.append(make('span', metaTxt));
   const tools = make('div', null, 'schematic-tools');
-  const btnOut = make('button', '−', 'xsch-btn'); btnOut.type = 'button'; btnOut.title = '縮小';
-  const btnFit = make('button', 'Fit', 'xsch-btn'); btnFit.type = 'button'; btnFit.title = '全体表示';
-  const btnIn = make('button', '+', 'xsch-btn'); btnIn.type = 'button'; btnIn.title = '拡大';
+  const btnOut = make('button', '−', 'xsch-btn'); btnOut.type = 'button'; btnOut.title = ui('ui.shrink');
+  const btnFit = make('button', 'Fit', 'xsch-btn'); btnFit.type = 'button'; btnFit.title = ui('ui.fit');
+  const btnIn = make('button', '+', 'xsch-btn'); btnIn.type = 'button'; btnIn.title = ui('ui.expand');
   tools.append(btnOut, btnFit, btnIn);
   bar.append(tools);
   box.append(bar);
@@ -1445,11 +1458,11 @@ function renderSchematicSvg(sch) {
   mountedUndineUrl = '';
   box.replaceChildren();
   if (!sch || !Array.isArray(sch.blocks) || !sch.blocks.length) {
-    box.append(make('div', '回路構成データは未取得です。Undine 読み取り専用サーバー起動時はライブ画面へ切替できます。', 'blank'));
+    box.append(make('div', ui('ui.no_circuit_data_switch_to_live'), 'blank'));
     return;
   }
   const bar = make('div', null, 'schematic-title');
-  bar.append(make('span', sch.title || '回路トポロジ'), make('span', sch.blocks.length + ' ブロック'));
+  bar.append(make('span', sch.title || ui('ui.circuit_topology')), make('span', sch.blocks.length + ui('ui.blocks')));
   box.append(bar);
   const ns = 'http://www.w3.org/2000/svg';
   const maxX = Math.max(...sch.blocks.map(b => b.x + b.w), 560) + 24;
@@ -1519,23 +1532,23 @@ function renderUndine(data) {
     link.href = undine.url;
     link.className = 'undine-btn';
     link.removeAttribute('aria-disabled');
-    link.textContent = (undine.label || 'Undine 読み取り専用 UI') + ' を別タブで開く ↗';
-    if ($('undineTag')) { $('undineTag').textContent = 'Read-Only 接続可'; $('undineTag').className = 'tag active'; }
-    if ($('undineNote')) $('undineNote').textContent = '読み取り専用モード（loopback）で接続可能。上のタブで Undine ライブ画面の直接埋め込みへ切替できます。';
+    link.textContent = (undine.label || ui('ui.read_only_undine')) + ui('ui.in_a_new_tab');
+    if ($('undineTag')) { $('undineTag').textContent = ui('ui.read_only_access_available'); $('undineTag').className = 'tag active'; }
+    if ($('undineNote')) $('undineNote').textContent = ui('ui.local_read_only_access_is_available');
   } else {
     if (benchMode === 'iframe') benchMode = hasXschem ? 'xschem' : 'svg';
     link.removeAttribute('href');
     link.className = 'undine-btn disabled';
     link.setAttribute('aria-disabled', 'true');
-    link.textContent = '読み取り専用 UI は未起動';
+    link.textContent = ui('ui.read_only_view_offline');
     if ($('undineTag')) {
       $('undineTag').textContent = hasXschem ? 'xschem.render()' : 'Undine';
       $('undineTag').className = hasXschem ? 'tag active' : 'tag';
     }
     if ($('undineNote')) {
       $('undineNote').textContent = hasXschem
-        ? 'Undine xschem.render() プリミティブを決定論的 SVG で直接描画中（ドラッグで移動・ホイール／ボタンで拡大縮小可）。'
-        : 'Undine 読み取り専用サーバー（--readonly）が起動されると、ここから直接埋め込み／別タブ閲覧できます。';
+        ? ui('ui.svg_from_undine_xschem_render_primitives')
+        : ui('ui.start_undine_with_readonly_to_view');
     }
   }
   if ($('benchModeXschem')) $('benchModeXschem').setAttribute('aria-selected', String(benchMode === 'xschem'));
@@ -1549,11 +1562,11 @@ function renderUndine(data) {
       mountedBenchKey = 'iframe:' + undine.url;
       box.replaceChildren();
       const bar = make('div', null, 'schematic-title');
-      bar.append(make('span', 'Undine 読み取り専用 UI（埋め込み）'), make('span', undine.url));
+      bar.append(make('span', ui('ui.embedded_read_only_undine')), make('span', undine.url));
       const frame = document.createElement('iframe');
       frame.className = 'undine-frame';
       frame.src = undine.url;
-      frame.title = 'Undine 読み取り専用回路図';
+      frame.title = ui('ui.read_only_undine_schematic');
       frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
       frame.setAttribute('referrerpolicy', 'no-referrer');
       box.append(bar, frame);
@@ -1573,14 +1586,14 @@ function renderGantt(data) {
   if (!box || !detail) return;
   const items = Array.isArray(data.trajectory) ? data.trajectory : [];
   if ($('trajTag')) {
-    $('trajTag').textContent = items.length ? 'Trajectory · ' + items.length + ' ステップ' : 'Trajectory';
+    $('trajTag').textContent = items.length ? 'Trajectory · ' + items.length + ui('ui.steps') : 'Trajectory';
     $('trajTag').className = items.length ? 'tag active' : 'tag';
   }
   box.replaceChildren();
   if (!items.length) {
-    if ($('trajElapsed')) $('trajElapsed').textContent = '待機中';
-    box.append(make('div', 'Pi ワークフローの実行履歴（Trajectory）が届くとガントチャートが表示されます。', 'blank'));
-    detail.textContent = 'タイムラインのバーをクリックすると実行モデルと詳細が表示されます。';
+    if ($('trajElapsed')) $('trajElapsed').textContent = ui('ui.waiting');
+    box.append(make('div', ui('ui.a_gantt_chart_will_appear_when'), 'blank'));
+    detail.textContent = ui('ui.select_a_timeline_bar_to_see');
     return;
   }
   let cursor = 0;
@@ -1593,9 +1606,9 @@ function renderGantt(data) {
   });
   const total = Math.max(...spans.map(s => s.end), 1);
   const anyMeasured = spans.some(s => s.measured);
-  if ($('trajElapsed')) $('trajElapsed').textContent = anyMeasured ? '合計 ' + fmtMinSec(total) : '時刻記録のみ';
+  if ($('trajElapsed')) $('trajElapsed').textContent = anyMeasured ? ui('ui.total') + fmtMinSec(total) : ui('ui.timestamps_only');
   const ruler = make('div', null, 'gantt-ruler');
-  ruler.append(make('span', 'ステップ / ロール'));
+  ruler.append(make('span', ui('ui.step_role')));
   const ticks = make('div', null, 'gantt-ticks');
   for (let i = 0; i <= 4; i++) {
     ticks.append(make('span', anyMeasured ? Math.round((total * i) / 4) + 's' : '—'));
@@ -1621,7 +1634,7 @@ function renderGantt(data) {
       bar.append(make('span', out || 'DONE'), make('span', Math.round(dur) + 's'));
       track.append(bar);
     } else {
-      const mark = make('span', `${item.ts || '時刻記録'} · ${out || '—'}（経過未計測）`, 'gantt-unmeasured');
+      const mark = make('span', ui('ui.duration_unknown', item.ts || ui('ui.timestamps'), out || '—'), 'gantt-unmeasured');
       track.append(mark);
     }
     row.append(label, track);
@@ -1657,31 +1670,31 @@ function renderDossier(data) {
   const body = $('dossierSummary');
   body.replaceChildren();
   if (!available(activeDossier)) {
-    body.append(make('p', '審査資料はまだ生成されていません。'));
+    body.append(make('p', ui('ui.no_dossier_generated_yet')));
     return;
   }
   const item = entries[activeDossier];
-  if (!item) body.append(make('p', '旧形式の資料 · 一部表示。全文は生成時の原本をご確認ください。'));
+  if (!item) body.append(make('p', ui('ui.partial_legacy_record_refer_to_the')));
   else if (activeDossier === 'hg1') {
     const grid = make('div', null, 'review-grid');
-    const facts = [['機械検査', item.mechanical === 'passed' ? '合格' : item.mechanical || '未確認'],
-      ['独立監査', item.independent === 'complete' ? '完了' : '未完了'],
-      ['重大異議', item.issues], ['未確定前提', item.owners], ['承認時の受容項目', item.accept_count]];
+    const facts = [[ui('ui.mechanical_checks'), item.mechanical === 'passed' ? ui('ui.passed') : item.mechanical || ui('ui.unconfirmed')],
+      [ui('ui.independent_review'), item.independent === 'complete' ? ui('ui.complete') : ui('ui.incomplete')],
+      [ui('ui.major_objections'), item.issues], [ui('ui.open_assumptions'), item.owners], [ui('ui.items_to_accept'), item.accept_count]];
     for (const [k,v] of facts) {
       const cell = make('div');
-      cell.append(make('span', k), make('strong', typeof v === 'number' ? v + '件' : v ?? '未確認'));
+      cell.append(make('span', k), make('strong', typeof v === 'number' ? v + ui('ui.count_suffix') : v ?? ui('ui.unconfirmed')));
       grid.append(cell);
     }
-    body.append(grid, make('p', ['採用計画  第' + (item.selected ?? '—') + '巡',
-      item.recommendation === 'dissent' ? '反対意見あり' : item.recommendation === 'support' ? '未解決の異議なし' : '監査の結論は原票を参照',
-      data.states?.hg1 === 'READY_WITH_ASSUMPTIONS' ? '人間の判断待ち' : data.states?.hg1].filter(Boolean).join('　·　')));
-  } else body.append(make('p', (item.length ?? '—').toLocaleString() + ' 文字　·　' + item.commit.slice(0, 10)));
+    body.append(grid, make('p', [ui('ui.selected_plan_round') + (item.selected ?? '—') + ui('ui.round_suffix'),
+      item.recommendation === 'dissent' ? ui('ui.objections_raised') : item.recommendation === 'support' ? ui('ui.no_open_objections') : ui('ui.see_the_original_audit_for_its'),
+      data.states?.hg1 === 'READY_WITH_ASSUMPTIONS' ? ui('ui.awaiting_human_decision_label') : data.states?.hg1].filter(Boolean).join('　·　')));
+  } else body.append(make('p', (item.length ?? '—').toLocaleString() + ui('ui.characters') + item.commit.slice(0, 10)));
   if(item?.tasks){
     const t=item.tasks;
-    body.append(make('strong','資料作成時　'+item.verdict),make('p','担当案　調査 '+t.research+' ・ 検証 '+t.verify+' ・ 要判断 '+t.decide+' ・ 未分類 '+t.unknown));
-    if(item.attention)body.append(make('p','確認事項　'+item.attention));
+    body.append(make('strong',ui('ui.at_issue')+item.verdict),make('p',ui('ui.assignments_research')+t.research+ui('ui.verify')+t.verify+ui('ui.decide')+t.decide+ui('ui.unassigned_label')+t.unknown));
+    if(item.attention)body.append(make('p',ui('ui.check_label')+item.attention));
   }
-  for (const [key,label] of [['overview','審査資料を開く  →'],['sign','署名手順を確認']]) {
+  for (const [key,label] of [['overview',ui('ui.open_dossier')],['sign',ui('ui.signing_instructions')]]) {
     const link = make('a', label, 'review-link');
     link.href = '/dossier#' + activeDossier + '/' + key;
     body.append(link);

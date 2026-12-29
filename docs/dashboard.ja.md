@@ -4,6 +4,11 @@
 
 [本体](../README.ja.md) · [CLI](../packages/prism-cli/README.ja.md) · [Pi](../packages/pi-extension/README.ja.md)
 
+
+## 表示言語
+
+`prism dashboard --lang en` で英語表示を開始できます。画面の言語選択はそのタブだけに適用されます。指示の入力中や Pi の受信待ち、宛先を変更している間は、誤送信を避けるため切り替えできません。保存済みの審査資料は生成時の言語を表示し、画面の切り替えでは翻訳しません。
+
 ## 最短で開く（3 行）
 
 - **Pi の中**: `/prism-dashboard`

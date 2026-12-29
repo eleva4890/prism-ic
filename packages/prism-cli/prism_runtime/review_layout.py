@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from .i18n import tr, language
 import json
 
 from prism_core.canonical import digest
 
-from .review_editorial import CATEGORIES, diagram, limits, mapped, table, tasks, text
+from .review_editorial import categories, diagram, limits, mapped, table, tasks, text
 from .review_decision import (
-    ACTIONS,
+    action_labels,
     actions,
     amount,
     editorial_fields,
@@ -19,7 +20,7 @@ from .review_decision import (
     threshold,
     trial_budget,
 )
-from .review_links import context, execution_status
+from .review_links import context, execution_status, execution_label, difference_label
 from .review_prose import review_with_appendix
 
 
@@ -28,7 +29,7 @@ def _joined(title, parts):
 
 
 def _list(values):
-    return '、'.join(text(r) for r in values) if isinstance(values, list) else text(values)
+    return tr('gate.separator').join(text(r) for r in values) if isinstance(values, list) else text(values)
 
 
 def _figures(images, names):
@@ -37,58 +38,58 @@ def _figures(images, names):
 
 def _ratio(n, total):
     if type(n) is not int or type(total) is not int or total <= 0 or not 0 <= n <= total:
-        return '算出不能'
+        return tr('review.not_computable')
     return f'{n:,} / {total:,}（{100 * n / total:.1f}%）'
 
 
 def _trace_rows(view):
     hg1 = view['gate'] == 'HG1'
-    yield '### 要求ごとの検証先' if hg1 else '### 凍結した要求から検査結果をたどる'
+    yield tr('review.requirement_to_check_mapping') if hg1 else tr('review.from_frozen_requirements_to_results')
     if not view['trace']:
-        yield '凍結元の要求一覧を照合できません。今回の記録だけで評価できる範囲を示しています。'
+        yield tr('review.the_frozen_requirements_could_not_be')
         return
     rows = []
     for r in view['trace']:
         q = r['spec']
         results = []
         for res in r['results']:
-            info = [res['key'], res['status']]
+            info = [res['key'], execution_label(res['status'])]
             if 'value' in res:
                 info.extend(
                     [
                         res['value'],
                         res['condition'],
-                        '検査基準 ' + text(res['limit']),
-                        '余裕 ' + text(res['margin']),
-                        res['ci'] or '実行参照なし',
+                        tr('review.limit') + text(res['limit']),
+                        tr('review.margin_label') + text(res['margin']),
+                        res['ci'] or tr('review.no_execution_reference'),
                     ]
                 )
             for p in res.get('plots', []):
-                info.append(f'図{p["index"]} {p["id"]}・{p["metric"]} {p["status"]}')
+                info.append(tr('review.figure', index=p['index'], plot=p['id'], metric=p['metric'], status=p['status']))
                 if p['worst'] is not None:
                     info.append(
-                        f'図全体の最悪値 {p["worst"]} {p["unit"]}（{p["condition"]}）余裕 {p["margin"]} {p["unit"]}'
+                        tr('review.plot_worst_case_margin', worst=p['worst'], unit=p['unit'], condition=p['condition'], margin=p['margin'])
                     )
             results.append(' · '.join(map(str, info)))
         rule = {'max': '≤', 'min': '≥', 'eq': '='}.get(q['direction'], q['direction'])
-        label = ('必須' if q['tier'] == 'hard' else '目標') + '　' + q['id']
+        label = (tr('review.required') if q['tier'] == 'hard' else tr('review.target')) + '　' + q['id']
         missing = (
-            ('登録済み・実装後の結果は未確認' if r['registered'] else '検証先未確認') if hg1 else '実行との対応未確認'
+            (tr('review.mapped_implementation_results_unconfirmed') if r['registered'] else tr('review.check_mapping_unconfirmed')) if hg1 else tr('review.execution_link_unconfirmed')
         )
         rows.append(
             (
                 label,
                 q['parameter'] + ' ' + rule + ' ' + q['limit_text'] + ' ' + q['unit'],
                 q.get('conditions'),
-                ' ／ '.join(r['bindings']) or '未登録',
+                ' ／ '.join(r['bindings']) or tr('review.unmapped'),
                 ' ／ '.join(results) or missing,
             )
         )
-    yield table(['区分・仕様ID', '条件', '評価範囲', '契約・検証先', '記録と残課題'], rows)
+    yield table([tr('review.tier_and_requirement_id'), tr('cli.conditions'), tr('review.scope_of_evaluation'), tr('review.contract_and_checks'), tr('review.records_and_open_questions')], rows)
     yield (
-        '検証先の登録は、実回路が仕様を満たしたことを意味しません。'
+        tr('review.mapping_a_check_does_not_establish')
         if hg1
-        else '測定した範囲の結果です。未測定の条件には適用できません。'
+        else tr('review.these_results_cover_only_the_conditions')
     )
 
 
@@ -96,20 +97,20 @@ def _differences(view):
     lines = []
     changes = view['changes']
     if changes is None:
-        lines.append('前回の資料がないため比較できません。')
+        lines.append(tr('review.no_previous_dossier_was_supplied_for'))
     elif not changes:
-        lines.append('比較できた記録に変更はありません。未収録の環境や試験の一致は未確認です。')
+        lines.append(tr('review.no_change_in_comparable_records_missing'))
     else:
-        lines.append(f'比較できた記録の変更は{len(changes)}件です。検証条件の変更箇所は再確認候補です。')
+        lines.append(tr('review.changes_in_comparable_records_recheck_affected', count=len(changes)))
         if view['gate'] == 'HG2':
-            lines.append('凍結元・試験条件・抽出段階が揃わない場合、測定値の大小から性能の改善は判断できません。')
+            lines.append(tr('review.differences_in_the_frozen_baseline_test'))
         lines.append(
             table(
-                ['分類', '対象', '状況', '前回', '今回'],
-                [(c['group'], c['name'], c['status'], c['before'], c['after']) for c in changes],
+                [tr('review.category'), tr('gate.scope'), tr('review.status'), tr('review.previous'), tr('review.current')],
+                [(difference_label(c['group']), c['name'], difference_label(c['status']), c['before'], c['after']) for c in changes],
             )
         )
-    lines.append('PDK、モデル、シミュレータ、テストベンチは記録のある項目だけを比較します。')
+    lines.append(tr('review.only_recorded_pdk_model_simulator_and'))
     return lines
 
 
@@ -136,10 +137,10 @@ def _diff_table(view):
             )
         )
     return _joined(
-        '### 基準コミットからの条件緩和',
+        tr('review.conditions_relaxed_since_the_baseline'),
         [
-            f'比較元 {d["base"]} → 対象 {d["head"]}。{len(items)}件。許可範囲は編集者の説明で、正式な受容を意味しません。',
-            table(['ID', '対象', '種別', '変更前', '変更後', '理由', '影響', '許可範囲（補足）'], items),
+            tr('review.baseline_candidate_changes_permission_notes_come', base=d['base'], head=d['head'], count=len(items)),
+            table(['ID', tr('gate.scope'), tr('review.type'), tr('review.before'), tr('review.after'), tr('review.reason'), tr('review.impact'), tr('review.permission_scope_note')], items),
         ],
     )
 
@@ -157,8 +158,8 @@ def _issues(items):
             answer = r.get('planner_response') or {}
             rows.append(
                 (
-                    i['role'] + ' · ' + i['ref'],
-                    CATEGORIES[i['kind']] if i['active'] else '解消済み',
+                    (tr('ui.assumptions') if i['role'] == '前提' else i['role']) + ' · ' + i['ref'],
+                    categories()[i['kind']] if i['active'] else tr('review.resolved'),
                     r.get('summary') or r.get('description'),
                     answer.get('explanation'),
                     r.get('evidence_ref'),
@@ -167,7 +168,7 @@ def _issues(items):
             )
         if comments_present := all(i['note'].get('concern') for i in entries):
             yield '<!-- ORIGINAL_ROWS_START -->'
-        yield table(['原記録', '次の担当案', '異議・前提の原文', '設計側の回答', '根拠参照', '原票の状態'], rows)
+        yield table([tr('review.source_record'), tr('review.suggested_assignment'), tr('review.original_objection_or_assumption'), tr('review.design_response'), tr('review.evidence_reference'), tr('review.recorded_status')], rows)
         if comments_present:
             yield '<!-- ORIGINAL_ROWS_END -->'
         comments = [
@@ -185,8 +186,8 @@ def _issues(items):
         for entry in entries:
             yield editorial_fields(entry['note'], entry['ref'])
         if comments:
-            yield '編集補足（未検証）'
-            yield table(['対象', '論点', '回答の説明', '根拠・次の調査', '解消条件', '人間への問い'], comments)
+            yield tr('review.editorial_notes_unverified')
+            yield table([tr('gate.scope'), tr('review.issue'), tr('review.response_details'), tr('review.evidence_and_next_steps'), tr('review.resolution_criteria'), tr('review.question_for_the_design_authority')], comments)
 
 
 def _architecture(view, s, images):
@@ -196,15 +197,15 @@ def _architecture(view, s, images):
         _figures(
             images,
             [
-                ('hg1_block_diagram.svg', '設計担当提出図'),
-                ('hg1_power.svg', '電源・安全境界'),
-                ('hg1_floorplan.svg', '配置案'),
+                ('hg1_block_diagram.svg', tr('review.design_team_diagram')),
+                ('hg1_power.svg', tr('review.power_and_safety_boundaries')),
+                ('hg1_floorplan.svg', tr('review.proposed_floorplan')),
             ],
         ),
     ]
     if not any(lines):
-        lines.append('回路構成図は未提出です。作業の依存関係から信号線や電源の接続は推定できません。')
-    lines.append('図は接続の説明用です。外部依存、未確定の境界、編集権限は元の契約で確認してください。')
+        lines.append(tr('review.no_circuit_diagram_supplied_task_dependencies'))
+    lines.append(tr('review.the_diagram_illustrates_connectivity_see_the'))
     options = s.get('alternatives', [])
     notes = mapped(view, 'alternatives', [a['option_id'] for a in options])
     rows = []
@@ -214,7 +215,7 @@ def _architecture(view, s, images):
             (
                 a['option_id'],
                 n.get('title') or a.get('title'),
-                {'RULED_OUT': '不採用', 'SELECTED': '採用', 'CHOSEN': '採用', 'PROPOSED': '提案'}.get(
+                {'RULED_OUT': tr('review.rejected'), 'SELECTED': tr('review.selected'), 'CHOSEN': tr('review.selected'), 'PROPOSED': tr('review.proposed')}.get(
                     a.get('status'), a.get('status')
                 ),
                 n.get('performance') or a.get('key_metrics'),
@@ -227,12 +228,12 @@ def _architecture(view, s, images):
             )
         )
     lines += [
-        '### 設計案の比較（設計側の説明）',
+        tr('review.design_alternatives_design_team_assessment'),
         table(
-            ['案', '方式', '選択', '性能', '電流', '面積', '拡張性', '検証費用', '理由・制約', '選択を見直す条件'], rows
+            [tr('review.option'), tr('review.approach'), tr('review.selection'), tr('review.performance'), tr('review.current_draw'), tr('review.area'), tr('review.extensibility'), tr('review.verification_cost'), tr('review.rationale_and_constraints'), tr('review.when_to_revisit_the_choice')], rows
         ),
-        '選定理由（設計側の説明）　'
-        + text(view['notes'].get('rationale') or s.get('adr', {}).get('why_chosen') or '未提出'),
+        tr('review.design_rationale_design_team')
+        + text(view['notes'].get('rationale') or s.get('adr', {}).get('why_chosen') or tr('review.not_supplied')),
     ]
     return lines
 
@@ -244,35 +245,35 @@ def _plots(view, m, images):
     for i, p in enumerate(plots, 1):
         spec = p['spec']
         n = notes.get(spec['id'], {})
-        label = '必須' if spec['required'] else '参考'
-        lines.append(f'### 図{i}　{label}　{text(spec["id"])}　{text(metric(spec["title"]))}')
+        label = tr('review.required') if spec['required'] else tr('review.reference')
+        lines.append(tr('review.plot_heading', index=i, tier=label, plot=text(spec['id']), title=text(metric(spec['title']))))
         if p['status'] == 'missing':
-            lines.append('必須図が未提出です。' if spec['required'] else '参考図は未提出です。')
+            lines.append(tr('review.required_plot_missing') if spec['required'] else tr('review.reference_plot_not_supplied'))
             continue
         lines.append(editorial_fields(n))
         fixed = f'hg2_plot_{i:03}.svg'
         lines += [
-            '固定した軸の外に測定点があります。拡張図で数値を確認してください。' if p['outside'] else '',
-            '[測定原票](#measurements)　両図の点は同じ測定結果です。'
+            tr('review.some_points_lie_outside_the_frozen') if p['outside'] else '',
+            tr('review.measurement_records_both_plots_show_the')
             if fixed[:-4] + '_expanded.svg' in images
-            else '[測定原票](#measurements)',
-            _figures(images, [(fixed[:-4] + '_expanded.svg', '全測定点を含む拡張軸'), (fixed, '計画の固定軸')]),
-            '軸の外にある点も判定に含めます。点と点を結ぶ線は補助線です。',
+            else tr('review.measurement_records'),
+            _figures(images, [(fixed[:-4] + '_expanded.svg', tr('review.expanded_axes_showing_all_measurements')), (fixed, tr('review.frozen_axes'))]),
+            tr('review.off_scale_values_count_toward_the'),
             table(
-                ['確認できた最悪点', '基準', '余裕', '条件', '軸外', '検査'],
+                [tr('review.worst_point_observed'), tr('gate.requirement'), tr('review.margin'), tr('cli.conditions'), tr('review.off_scale'), tr('review.check')],
                 [
                     (
                         amount(p['worst'], spec['unit']),
                         threshold(spec),
                         amount(p['margin'], spec['unit']),
                         f'{p["condition"]} / {spec["x_axis"]} = {p["x"]}',
-                        'あり' if p['outside'] else 'なし',
+                        tr('review.yes') if p['outside'] else tr('review.no'),
                         spec['node'] + '.' + spec['check'],
                     )
                 ],
             ),
             table(
-                ['観測事実', '解釈（補足）', '原因仮説（未検証）', '次の実験案'],
+                [tr('review.observation'), tr('review.interpretation_note'), tr('review.hypothesis_unverified'), tr('review.proposed_next_experiment')],
                 [
                     (
                         observed(p),
@@ -283,7 +284,7 @@ def _plots(view, m, images):
                 ],
             ),
         ]
-    return lines or ['照合できた特性グラフはありません。']
+    return lines or [tr('review.no_plots_could_be_matched_to')]
 
 
 def _coverage(s, view):
@@ -297,7 +298,7 @@ def _coverage(s, view):
                 _ratio(c.get('passed'), c.get('valid')),
                 c.get('failed'),
                 c.get('invalid'),
-                {'PENDING': '未完了', 'PASS': '合格', 'FAIL': '不合格'}.get(c.get('status'), c.get('status')),
+                {'PENDING': tr('review.pending'), 'PASS': tr('review.passed'), 'FAIL': tr('gate.failed')}.get(c.get('status'), c.get('status')),
                 c.get('note') or '—',
             )
         )
@@ -309,20 +310,20 @@ def _coverage(s, view):
     matched = sum(linked(r) for r in required)
     passed = sum(linked(r) and all(x['status'] == '検査合格' for x in r['results']) for r in required)
     return [
-        '### どこまで検証したか',
-        table(['試験', '実行 / 計画', '有効 / 計画', '合格 / 有効', '不合格', '無効', '判定', '照合'], rows),
-        '必須仕様ごとの検査記録',
+        tr('review.verification_coverage'),
+        table([tr('review.test'), tr('review.run_planned'), tr('review.valid_planned'), tr('review.passed_valid'), tr('gate.failed'), tr('gate.invalid'), tr('review.result'), tr('review.evidence_check')], rows),
+        tr('review.records_by_mandatory_requirement'),
         table(
-            ['全検査に合格した仕様 / 必須仕様', '全検査の記録がある仕様 / 必須仕様'],
+            [tr('review.all_checks_passed_mandatory_requirements'), tr('review.all_checks_documented_mandatory_requirements')],
             [
                 (
-                    _ratio(passed, len(required)) if matched == len(required) else '算出不能',
-                    _ratio(matched, len(required)) if required and any(r['results'] for r in required) else '算出不能',
+                    _ratio(passed, len(required)) if matched == len(required) else tr('review.not_computable'),
+                    _ratio(matched, len(required)) if required and any(r['results'] for r in required) else tr('review.not_computable'),
                 )
             ],
         ),
-        '要求そのものの合格率・一次証跡の充足率は、対象と測定範囲を照合できない場合は算出不能です。',
-        '試験結果を流用する前に、実行条件と対象回路が一致するか確認してください。',
+        tr('review.pass_and_evidence_coverage_rates_cannot'),
+        tr('review.before_reusing_results_check_the_test'),
     ]
 
 
@@ -330,39 +331,40 @@ def _chapters(view, s, m, items, images):
     graph = s['evidence_graph']
     hg1 = view['gate'] == 'HG1'
     if hg1:
-        yield '構成と選定理由', [*_architecture(view, s, images), *_differences(view)]
+        yield tr('review.architecture_and_rationale'), [*_architecture(view, s, images), *_differences(view)]
         yield (
-            '成立条件と限界',
-            ['概算や理想条件での計算は、実回路の測定値とは区別してください。', limits(view, graph, images)],
+            tr('review.feasibility_and_design_limits'),
+            [tr('review.estimates_and_ideal_calculations_do_not'), limits(view, graph, images)],
         )
         yield (
-            '仕様と検証方法',
+            tr('review.specifications_and_verification'),
             [
-                _figures(images, [('hg1_coverage.svg', '検証先の登録状況です。実回路の性能は設計後に確認します。')]),
+                _figures(images, [('hg1_coverage.svg', tr('review.this_table_shows_check_assignments_circuit'))]),
                 *_trace_rows(view),
-                '### 特性グラフ計画',
+                *(['### ' + tr('cli.summary'), table([tr('cli.parameter'),tr('gate.requirement'), tr('cli.conditions')], s['interview_confirmation'])] if s.get('interview_confirmation') else []),
+                tr('review.signoff_plot_plan'),
                 table(
-                    ['図', '対象', '条件', '区分'],
+                    [tr('review.plot'), tr('gate.scope'), tr('cli.conditions'), tr('review.tier')],
                     [
                         (
                             p['id'],
                             p['node'] + '.' + p['check'],
                             p['sweep_conditions'],
-                            '必須' if p['required'] else '参考',
+                            tr('review.required') if p['required'] else tr('review.reference'),
                         )
                         for p in (s.get('signoff_plot_plan') or {}).get('plots', [])
                     ],
                 ),
-                '設計側の参考提案　' + _list([x.get('plot_id') for x in s.get('plot_plan', [])]),
-                '仕様の対象外と決めた項目　' + _list(s.get('owner_exclusions', [])),
+                tr('review.design_team_suggestion') + _list([x.get('plot_id') for x in s.get('plot_plan', [])]),
+                tr('review.agreed_exclusions') + _list(s.get('owner_exclusions', [])),
             ],
         )
         yield (
-            '面積・電流と計算予算',
+            tr('review.area_current_and_compute_budgets'),
             [
-                _figures(images, [('hg1_budget_breakdown.svg', '面積と電流の配分')]),
+                _figures(images, [('hg1_budget_breakdown.svg', tr('review.area_and_current_allocation'))]),
                 table(
-                    ['項目', '総枠', '事前見積もり', '余裕', '単位'],
+                    [tr('gate.item'), tr('review.total_budget'), tr('review.estimate'), tr('review.margin'), tr('review.unit')],
                     [
                         (
                             a['axis'],
@@ -374,32 +376,32 @@ def _chapters(view, s, m, items, images):
                         for a in s.get('axis_reserves', [])
                     ],
                 ),
-                '探索のCPU予算　'
+                tr('review.search_cpu_budget')
                 + text(s['budget'].get('remaining_cpu_h'))
-                + ' CPU時間。製品の合否基準とは別の設定です。',
+                + tr('review.cpu_hours_this_setting_does_not'),
             ],
         )
         yield (
-            '探索計画と撤退条件',
+            tr('review.search_plan_and_exit_criteria'),
             [
-                _figures(images, [('hg1_dag_topology.svg', '作業の順序。回路接続を示す図ではありません')]),
-                f'新しい探索を止める予算使用率は{s["budget"].get("stop_pct", "未確認")}%です。上限と再検証の条件は付録で確認できます。',
-                '工程と判断の条件（設計担当の記録）',
+                _figures(images, [('hg1_dag_topology.svg', tr('review.work_sequence_only_arrows_do_not'))]),
+                tr('review.new_searches_stop_at_budget_use', percent=s['budget'].get('stop_pct', tr('gate.unconfirmed'))),
+                tr('review.workflow_and_decision_criteria_design_team'),
                 table(
-                    ['設計担当', '独立監査', '停滞時の停止回数', '抽出後の乖離率（判断目安・％）'],
+                    [tr('review.design_team'), tr('review.independent_review'), tr('review.stagnation_limit'), tr('review.post_pex_deviation_guidance')],
                     [
                         (
-                            'Architect・Builder',
+                            tr('review.architect_and_builder'),
                             s.get('reviewer_model'),
                             graph['meta']['budget'].get('stagnation_limit'),
                             graph['meta']['budget'].get('physical_impossibility_pct'),
                         )
                     ],
                 ),
-                'PEX後のずれや検証器の連続失敗だけで、必ず自動停止するとは限りません。',
-                '### 不良例で確認した検出範囲',
+                tr('review.post_pex_deviation_and_consecutive_verifier'),
+                tr('review.negative_control_coverage'),
                 table(
-                    ['対象', '不良を検出', '検出を確認できず', '記録不足'],
+                    [tr('gate.scope'), tr('review.defect_detected'), tr('review.detection_unconfirmed'), tr('review.insufficient_records')],
                     [
                         (r['work'], _list(r['failed']), _list(r['not_observed']), _list(r['unknown']))
                         for r in s.get('negative_coverage', [])
@@ -409,23 +411,23 @@ def _chapters(view, s, m, items, images):
         )
     else:
         yield (
-            '回路図・レイアウト・設計変更',
+            tr('review.schematic_layout_and_design_changes'),
             [
                 _figures(images, [(name, title) for title, name in s.get('inspection_figures', [])])
-                or '照合できる図面は未提出です。',
+                or tr('review.no_matched_design_drawings_were_supplied'),
                 _list(s.get('inspection_notes', [])),
             ],
         )
         yield (
-            '仕様とマージン',
+            tr('review.specifications_and_margins'),
             [
                 table(
-                    ['対象', '項目', '必須・目標', '基準', '最悪値', '条件', '余裕', '状態'],
+                    [tr('gate.scope'), tr('gate.item'), tr('review.requirements_and_targets'), tr('gate.requirement'), tr('review.worst_value'), tr('cli.conditions'), tr('review.margin'), tr('review.state')],
                     [
                         (
                             r.get('block'),
                             metric(r.get('name')),
-                            {'hard': '必須', 'target': '目標'}.get(r.get('tier'), r.get('tier')),
+                            {'hard': tr('review.required'), 'target': tr('review.target')}.get(r.get('tier'), r.get('tier')),
                             {'min': '≥', 'max': '≤', 'eq': '='}.get(r.get('direction'), str(r.get('direction')))
                             + ' '
                             + amount(r.get('limit_str'), r.get('unit')),
@@ -433,28 +435,28 @@ def _chapters(view, s, m, items, images):
                             r.get('corner'),
                             r.get('margin_text'),
                             {
-                                'Verified': '確認済み',
-                                'Falsified': '不合格',
-                                'Stale': '失効',
-                                'Unverified': '未確認',
+                                'Verified': tr('review.verified'),
+                                'Falsified': tr('gate.failed'),
+                                'Stale': tr('review.invalidated'),
+                                'Unverified': tr('gate.unconfirmed'),
                             }.get(r.get('claim_status'), r.get('claim_status')),
                         )
                         for r in graph['tables']['specs']
                     ],
                 ),
                 _figures(
-                    images, [('hg2_margin_dashboard.svg', '規格値と最悪値。マージンは項目ごとの単位で表示します。')]
+                    images, [('hg2_margin_dashboard.svg', tr('review.limits_and_worst_values_margins_use'))]
                 ),
-                '### 必須検査の記録',
+                tr('review.mandatory_check_records'),
                 table(
-                    ['対象', '検査', '規格', '記録値', '判定・確認範囲', 'CI参照'],
+                    [tr('gate.scope'), tr('review.check'), tr('review.specification'), tr('review.recorded_value'), tr('review.result_and_scope'), tr('review.ci_reference')],
                     [
                         (
                             r['contract_id'],
                             metric(r['metric']),
                             r['must_limit'],
                             r['worst_measured'],
-                            execution_status(m['layer0_ci'], r, graph['tables']['coverage']),
+                            execution_label(execution_status(m['layer0_ci'], r, graph['tables']['coverage'])),
                             r.get('ci_ref'),
                         )
                         for r in m['layer0_ci']['must_checks']
@@ -463,13 +465,13 @@ def _chapters(view, s, m, items, images):
                 *_trace_rows(view),
             ],
         )
-        yield '特性グラフと検証範囲', [*_plots(view, m, images), *_coverage(s, view)]
+        yield tr('review.plots_and_verification_coverage'), [*_plots(view, m, images), *_coverage(s, view)]
         yield (
-            '候補比較とトレードオフ',
+            tr('review.candidates_and_trade_offs'),
             [
                 *_differences(view),
                 table(
-                    ['試行', '対象', '結果', '変更点・棄却理由'],
+                    [tr('review.attempt'), tr('gate.scope'), tr('review.outcome'), tr('review.changes_and_reasons_for_rejection')],
                     [
                         (
                             r.get('trial_id'),
@@ -480,53 +482,53 @@ def _chapters(view, s, m, items, images):
                         for r in s.get('trials', [])
                     ],
                 ),
-                'PEXの有無や測定条件が異なる場合、数値の差だけでは改善したかどうか分かりません。',
+                tr('review.a_change_in_extraction_stage_or'),
             ],
         )
         bud = s['budget']
         yield (
-            '残るリスクと予算',
+            tr('review.residual_risks_and_budget'),
             [
                 trial_budget(s),
-                '残りの費用枠は未確認です。'
+                tr('review.remaining_spend_is_unknown')
                 if bud.get('remaining_usd_cents') is None
-                else f'費用枠の残りは{bud["remaining_usd_cents"]}米セントです。実際の請求額とは異なる場合があります。',
-                '残りの試験を終えられるか、実測した所要時間をもとに確認してください。',
-                '個別に承認する例外　' + (_list(m.get('required_waiver_ids')) or 'なし'),
+                else tr('review.remaining_budget_us_cents_actual_charges', remaining=bud['remaining_usd_cents']),
+                tr('review.use_measured_runtimes_to_check_whether'),
+                tr('review.individual_waivers_required') + (_list(m.get('required_waiver_ids')) or tr('review.no')),
             ],
         )
     yield (
-        '独立レビュー',
+        tr('review.independent_review_label'),
         [
-            '複数の担当者が同じ結果を引用しても、測定は1件です。回答と確認案の補足は原票と分けて示します。',
-            *(list(_issues(items)) or ['個別の指摘は記録されていません。']),
+            tr('review.multiple_references_to_one_measurement_still'),
+            *(list(_issues(items)) or [tr('review.no_individual_findings_recorded')]),
             '<!-- AI_COMMENTARY_START:COLLAPSED -->',
             *[
                 '* ' + text(a['role']) + '　' + text(a['summary'])
                 for a in (s.get('ai_commentary') or {}).get('items', [])
             ],
-            '編集者の提案　' + text(view['notes'].get('recommendation') or '未提出'),
+            tr('review.editor_s_suggestion') + text(view['notes'].get('recommendation') or tr('review.not_supplied')),
             '<!-- AI_COMMENTARY_END -->',
         ],
     )
     yield (
-        '承認と次の作業',
+        tr('review.approval_and_next_steps'),
         [
             actions(s, m),
             (
-                '着工を承認する場合は重大異議'
+                tr('review.to_approve_development_explicitly_accept_the')
                 + str(m['review_dissent_count'])
-                + '件と未確定の前提'
+                + tr('review.open_assumptions')
                 + str(m.get('owner_assumption_count', 0))
-                + '件を明示的に受け入れます。'
+                + tr('review.sentence_end')
                 if hg1 and (m['review_dissent_count'] or m.get('owner_assumption_count'))
                 else ''
             ),
-            '例外の承認が必要です。対象は ' + _list(m['required_waiver_ids']) + ' です。'
+            tr('review.waivers_required_for') + _list(m['required_waiver_ids']) + tr('review.waiver_end')
             if m.get('required_waiver_ids')
             else '',
-            '対象外の範囲と前提も明示的に確認してください。' if hg1 and s.get('waivable_risks') else '',
-            '正式な承認と署名は外部で行います。承認しても必須の検証は省略できません。',
+            tr('review.confirm_exclusions_and_assumptions_explicitly') if hg1 and s.get('waivable_risks') else '',
+            tr('review.approval_and_signing_take_place_outside'),
         ],
     )
 
@@ -543,9 +545,9 @@ def compose(s, m, original, images, *, audit=None, **inputs):
     hg1 = gate == 'HG1'
     allowed = s['freeze_allowed'] if hg1 else s['tapeout_allowed']
     status = (
-        ('設計責任者の判断待ち' if allowed else '着工を承認できません')
+        (tr('review.freeze.waiting') if allowed else tr('review.freeze.blocked'))
         if hg1
-        else ('テープアウトの承認待ち' if allowed else 'テープアウトできません')
+        else (tr('review.tapeout.waiting') if allowed else tr('review.tapeout.blocked'))
     )
     blockers = s['hard_blockers'] + s['pending_checks']
     attention = [r.get('summary') or r.get('reason') or r.get('id') for r in blockers]
@@ -556,7 +558,9 @@ def compose(s, m, original, images, *, audit=None, **inputs):
             if i['active']
         )
     )
-    head = [f'**{status}**', '合成例です。実チップの測定値ではありません。' if notes.get('synthetic') is True else '']
+    head = [f'**{status}**', tr('review.synthetic_example_these_are_not_measurements') if notes.get('synthetic') is True else '']
+    if language() == 'en':
+        head.append(tr('review.original_language'))
     target = str(m.get('commit_sha', ''))[:10] if hg1 else m.get('candidate_id')
     epoch = m.get('epoch') if hg1 else (m.get('parent_hg1') or {}).get('epoch')
     head.append(
@@ -564,41 +568,41 @@ def compose(s, m, original, images, *, audit=None, **inputs):
             part
             for part in [
                 f'Epoch {epoch}' if type(epoch) is int else '',
-                ('対象 ' if hg1 else '候補 ') + text(target) if target else '',
+                (tr('review.target_label') if hg1 else tr('review.candidate')) + text(target) if target else '',
             ]
             if part
         )
     )
     if hg1:
         head += [
-            'この仕様・検証計画・予算で設計を始めますか。' if allowed else '着工前に次の項目を確認してください。',
+            tr('review.should_development_proceed_with_these_specifications') if allowed else tr('review.check_the_following_before_starting_development'),
             *kickoff(view, s, m),
-            '選択肢　'
-            + '、'.join(
-                text(ACTIONS[key][0])
+            tr('review.options')
+            + tr('gate.separator').join(
+                text(action_labels()[key][0])
                 for key, a in s['allowed_actions'].items()
-                if a.get('available') and key in ACTIONS
+                if a.get('available') and key in action_labels()
             )
-            + '。[承認と署名の条件](#sec-7)',
+            + tr('review.approval_and_signing_conditions'),
         ]
         head += ['* ' + text(reason) for reason in attention]
     else:
         more = any(a.get('available') and a.get('requires_attempt_override') for a in s['allowed_actions'].values())
         if allowed:
-            head += ['この候補のテープアウトを承認しますか。']
+            head += [tr('review.approve_this_candidate_for_tapeout')]
         elif more:
             head += [
-                '追加試行を承認しますか。'
+                tr('review.authorize_additional_attempts')
                 + (
-                    'それとも開発を保留しますか。'
+                    tr('review.or_put_development_on_hold')
                     if s['allowed_actions'].get('ABORT_PROJECT', {}).get('available')
                     else ''
                 ),
                 trial_budget(s),
             ]
         head += [
-            '### テープアウトできない理由' if not allowed else '### 検証結果',
-            f'必須条件の違反 {s["mechanical_blocker_count"]}件、未完了の必須検証 {len(s["pending_checks"])}件。',
+            tr('review.why_tapeout_is_blocked') if not allowed else tr('review.verification_results'),
+            tr('review.mandatory_violations_pending_mandatory_checks', failed=s['mechanical_blocker_count'], pending=len(s['pending_checks'])),
         ]
         checks = s['evidence_graph']['tables']['specs']
         for r, reason in zip(blockers, attention):
@@ -612,10 +616,10 @@ def compose(s, m, original, images, *, audit=None, **inputs):
                         head.append(
                             '* '
                             + text(row['block'])
-                            + 'の'
+                            + tr('review.of')
                             + text(metric(row['name']))
-                            + 'が基準を満たしていません。'
-                            + '[仕様とマージン](#sec-2)'
+                            + tr('review.does_not_meet_its_requirement')
+                            + tr('review.specifications_and_margins_label')
                         )
                         continue
                 else:
@@ -632,12 +636,12 @@ def compose(s, m, original, images, *, audit=None, **inputs):
                         head.append(
                             '* '
                             + text(cov['test'])
-                            + ('は一部の条件が未実行です。' if cov['executed'] else 'は未実行です。')
+                            + (tr('review.has_untested_conditions') if cov['executed'] else tr('review.has_not_been_run'))
                         )
                         continue
 
             if r.get('id') == 'PND-TOP-MIXED-SIGNAL':
-                head.append('* チップ全体の統合検証が未完了です。部分統合の合格だけではテープアウトできません。')
+                head.append(tr('review.full_chip_integration_verification_is_incomplete'))
             elif str(r.get('id', '')).startswith('PND-NODE-'):
                 node = r['id'][9:]
                 stages: dict = next((v for v in m['layer0_ci'].get('nodes', []) if v.get('id') == node), {})
@@ -645,16 +649,16 @@ def compose(s, m, original, images, *, audit=None, **inputs):
                     head.append(
                         '* '
                         + text(node)
-                        + ' の事前検証結果は失効しました。回路の合否は未確定です。前提を見直して再検証してください。'
+                        + tr('review.pre_verification_results_were_invalidated_circuit')
                     )
-                    head.append('工程別の記録　' + text(reason))
-                    head.append('[失効した検証と未完了の工程](#measurements)')
+                    head.append(tr('review.stage_records') + text(reason))
+                    head.append(tr('review.invalidated_tests_and_incomplete_stages'))
                 else:
                     head.append('* ' + text(reason))
             else:
                 head.append('* ' + text(reason))
         if m.get('layer1_reviewer', {}).get('verdict') == 'BLOCK':
-            head.append('独立監査でもテープアウトに反対しています。[監査の内容](#sec-6)')
+            head.append(tr('review.independent_reviewers_also_object_to_tapeout'))
         if (
             m.get('escalation_state') == 'BLOCKED_REVIEWER'
             and m['layer0_ci'].get('all_can_tapeout')
@@ -662,27 +666,27 @@ def compose(s, m, original, images, *, audit=None, **inputs):
             and not s['pending_checks']
         ):
             head.append(
-                '通常の承認はできません。監査の反対を退けるには、承認者が理由を記録し、すべてのP0と例外を明示的に受け入れて、所定の上書き手続きを行う必要があります。必須条件の違反は免除できません。'
+                tr('review.standard_approval_is_unavailable_to_override')
             )
         if not allowed and not blockers:
             head.append(text(s['headline_reason']))
         if m.get('required_waiver_ids'):
             head.append(
-                '個別に受け入れる必要がある例外　'
+                tr('review.waivers_requiring_individual_acceptance')
                 + _list(m['required_waiver_ids'])
-                + '。必須違反や未完了の検証は免除できません。'
+                + tr('review.mandatory_violations_and_incomplete_tests_cannot')
             )
         measured = list(results(s, m))
         if measured and not allowed:
-            head.append('### 測定値と検証範囲')
+            head.append(tr('review.measurements_and_coverage'))
         head.extend(measured)
         head.append(editorial_fields(notes))
-        head += ['### 選択肢', actions(s, m, brief=True), 'どの操作も、承認者が外部で署名して確定します。']
+        head += [tr('review.options_label'), actions(s, m, brief=True), tr('review.the_approver_confirms_the_chosen_action')]
     if hg1:
         head.append(editorial_fields(notes))
     head += ['* ' + text(w) for w in view['warnings']]
     if concerns:
-        head += ['### 判断を左右する点']
+        head += [tr('review.what_could_change_the_decision')]
         by_topic: dict[tuple[str, str, str], None] = {}
         source_rows = []
         for i in items:
@@ -692,14 +696,14 @@ def compose(s, m, original, images, *, audit=None, **inputs):
             topic = text(n.get('topic') or i['ref'])
             original_issue = text(r.get('summary') or r.get('description') or i['ref'])
             if n.get('concern'):
-                source_rows.append([i['ref'], i['role'], original_issue])
+                source_rows.append([i['ref'], tr('ui.assumptions') if i['role'] == '前提' else i['role'], original_issue])
             concern = text(n.get('concern') or original_issue)
             follow = text(n.get('counterevidence') or n.get('reconsider_if') or n.get('resolve') or n.get('evidence'))
             by_topic[topic, concern, follow] = None
-        head.append('以下は編集者の整理です。確認案は必須条件に含まれません。' if any(i['note'] for i in items) else '')
+        head.append(tr('review.editorial_summary_proposed_checks_are_not') if any(i['note'] for i in items) else '')
         head.append(
             table(
-                ['論点', '懸念と適用範囲', '反証・次に確かめること'],
+                [tr('review.issue'), tr('review.concern_and_scope'), tr('review.counterevidence_and_next_check')],
                 list(by_topic),
             )
         )
@@ -707,7 +711,7 @@ def compose(s, m, original, images, *, audit=None, **inputs):
             head.extend(
                 [
                     '<!-- ORIGINAL_ROWS_START -->',
-                    table(['ID', '担当', '原票の指摘'], source_rows),
+                    table(['ID', tr('review.role'), tr('review.original_finding')], source_rows),
                     '<!-- ORIGINAL_ROWS_END -->',
                 ]
             )
@@ -715,43 +719,45 @@ def compose(s, m, original, images, *, audit=None, **inputs):
     for item in items:
         note = item['note']
         if item['active'] and item['kind'] == 'decide':
-            timing = {'now': '今回', 'later': '追加確認後'}.get(str(note.get('timing')), '時期未確認')
+            timing = {'now': tr('review.current'), 'later': tr('review.after_further_checks')}.get(str(note.get('timing')), tr('review.timing_unconfirmed'))
             questions.append(
                 '* '
                 + timing
-                + 'に決めること（担当案）　'
+                + tr('review.suggested_decision')
                 + text(note.get('question') or item['record'].get('summary') or item['ref'])
             )
     if items:
         questions += [
-            '### 次の作業と担当案',
-            table(list(CATEGORIES.values()), [[str(v) + '件' for v in counts.values()]]),
-            '調査や検証を任せても、承認者が引き受けるリスクは変わりません。',
+            tr('review.next_steps_and_suggested_assignments'),
+            table(list(categories().values()), [[str(v) + tr('review.count_suffix') for v in counts.values()]]),
+            tr('review.delegating_research_or_testing_does_not'),
         ]
     head.extend(questions)
-    head.append('[判断の条件](#sec-7)　[技術資料](#sec-1)　[独立レビュー](#sec-6)　[原票](#records)')
-    head += ['### 前回からの変更', changes[0]]
+    head.append(tr('review.decision_conditions_technical_review_independent_review'))
+    head += [tr('review.changes_since_the_last_review'), changes[0]]
     if view['changes']:
-        head.append(table(['前回と異なる対象', '主な変更'], [(c['name'], c['status']) for c in view['changes'][:5]]))
+        head.append(table([tr('review.changed_item'), tr('review.main_change')], [(c['name'], difference_label(c['status'])) for c in view['changes'][:5]]))
         if len(view['changes']) > 5:
-            head.append('残り' + str(len(view['changes']) - 5) + '件は監査用の付録に掲載しています。')
-        head.append('再確認候補　' + '、'.join(dict.fromkeys(c['group'] for c in view['changes'])))
-    body = [_joined(f'# {gate}　{text(m["project"])}\n\n## 0. 今回の判断', head)]
+            head.append(tr('review.additional_changes') + str(len(view['changes']) - 5) + tr('review.see_the_audit_appendix'))
+        head.append(tr('review.recheck') + tr('gate.separator').join(dict.fromkeys(difference_label(c['group']) for c in view['changes'])))
+    body = [_joined(tr('review.heading', gate=gate, project=text(m['project'])), head)]
     for i, (label, lines) in enumerate(chapters, 1):
         body.append(_joined(f'## {i}. {label}', lines))
     location = 'hg1_manifest.json' if hg1 else 'hg2_manifest.json'
+    # Retain the source document in the appendix without nesting a second review boundary.
+    original = original.replace('<!-- review:appendix -->\n', '', 1).replace('\n## Appendix. Evidence Manifest\n', '\n' + tr('review.source_records') + '\n', 1)
     extra = _joined(
-        '## Appendix. Evidence Manifest（照合と原記録）',
+        tr('review.appendix_evidence_manifest_sources_and_verification'),
         [
-            '[Evidence Graph](./evidence_graph.json)　[審査記録](./' + location + ')',
-            '審査記録の照合値　' + digest(m),
-            '### 前回審査との比較',
+            tr('review.evidence_graph_review_manifest') + location + ')',
+            tr('review.review_manifest_digest') + digest(m),
+            tr('review.comparison_with_the_previous_review'),
             *changes,
-            '比較元の照合値　' + text(view.get('previous')) if view.get('previous') else '',
+            tr('review.previous_digest') + text(view.get('previous')) if view.get('previous') else '',
             '<!-- review:conditions -->' if diff else '',
             diff,
             '<!-- review:measurements -->' if not hg1 else '',
-            '### 測定記録' if not hg1 else '',
+            tr('review.measurement_records_label') if not hg1 else '',
             *(
                 [
                     '    '
@@ -772,10 +778,10 @@ def compose(s, m, original, images, *, audit=None, **inputs):
                 else []
             ),
             '<!-- review:records -->',
-            '正式な一括受容対象　' + str(m['review_dissent_count'] + m.get('owner_assumption_count', 0)) + '件'
+            tr('review.items_requiring_explicit_acceptance') + str(m['review_dissent_count'] + m.get('owner_assumption_count', 0)) + tr('review.count_suffix')
             if hg1
-            else ('製造提出不可' if not allowed else '製造提出の審査が可能'),
-            '反対意見あり' if hg1 and s.get('review_status', {}).get('recommendation') == 'dissent' else '',
+            else (tr('review.blocked_record') if not allowed else tr('review.eligible_for_tapeout_review')),
+            tr('review.reviewers_raised_objections') if hg1 and s.get('review_status', {}).get('recommendation') == 'dissent' else '',
             '    '
             + json.dumps(
                 {
@@ -786,21 +792,22 @@ def compose(s, m, original, images, *, audit=None, **inputs):
                 },
                 ensure_ascii=False,
             ),
-            '原票の「中止」は次の工程に進まない保留操作です。再開の可否はこの操作では決まりません。'
+            tr('review.the_abort_record_puts_development_on')
             if not hg1 and 'ABORT_PROJECT' in s['allowed_actions']
             else '',
-            '着工を選べる場合も、明示的な受容と署名が必要です。[承認条件](#sec-7)'
+            tr('review.starting_development_requires_explicit_acceptance_and')
             if hg1 and (m['review_dissent_count'] or m.get('owner_assumption_count'))
             else '',
-            '### 異議・前提と監査の原票',
-            '参照先が存在しても、主張の正しさや証拠の独立性は確認が必要です。',
+            tr('review.original_objections_assumptions_and_audit'),
+            tr('review.a_valid_reference_alone_does_not'),
             '    ' + json.dumps([i['record'] for i in items], ensure_ascii=False),
-            '### Evidence Graph　判定の根拠と検証先',
+            tr('review.evidence_graph_decision_basis_and_checks'),
             '    ' + json.dumps(s['evidence_graph'], ensure_ascii=False),
-            original.replace('## Appendix. Evidence Manifest', '### 一次記録'),
+            original,
         ],
     )
     s['reader'] = dict(
+        language=language(),
         counts=counts,
         status=status,
         alerts=[text(v) for v in attention] + concerns,
