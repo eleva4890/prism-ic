@@ -1,15 +1,17 @@
 <p align="center">
   <strong>PRISM — Proof-backed Reviewable IC Synthesis for Mixed-Signal</strong><br>
-  AI による高速な Mixed-Signal IC 設計と、決定論的検証・人間レビュー可能な高品質を両立するガバナンス基盤
+  AI が探索した Mixed-Signal IC を、設計者が測定結果と残るリスクから審査するためのフレームワーク
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-22c55e"></a>
-  <img alt="Status: Release candidate (Non-Production)" src="https://img.shields.io/badge/status-release%20candidate%20%C2%B7%20non--production-e6c88f">
+  <a href="https://github.com/eleva4890/prism-ic/releases/tag/v5.3.3"><img alt="PRISM Rev.5.3.3 Alpha" src="https://img.shields.io/badge/release-Rev.5.3.3%20Alpha-b45309"></a>
+  <img alt="Generic chip flow: Epoch 1" src="https://img.shields.io/badge/chip-Epoch%201-306895">
   <img alt="Isolation: Rootless Docker" src="https://img.shields.io/badge/isolation-rootless%20docker-0ea5e9">
   <img alt="Formal Proofs: Lean 4" src="https://img.shields.io/badge/formal%20proofs-Lean%204%20(HG1%20%C2%B7%20HG2%20%C2%B7%20Budget%20%C2%B7%20DAG)-2dd4bf">
-  <img alt="Signing: YubiKey WebAuthn" src="https://img.shields.io/badge/signing-YubiKey%20WebAuthn-f59e0b">
-  <img alt="PDKs: SKY130A · IHP SG13G2 · GF180MCU" src="https://img.shields.io/badge/PDK-SKY130A%20%C2%B7%20SG13G2%20%C2%B7%20GF180MCU-38bdf8">
+  <img alt="Strict signing: YubiKey WebAuthn" src="https://img.shields.io/badge/Strict-YubiKey%20WebAuthn-f59e0b">
+  <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3b82f6">
+  <img alt="PDK recipes: SKY130A · IHP SG13G2 · GF180MCU" src="https://img.shields.io/badge/PDK%20recipes-SKY130A%20%C2%B7%20SG13G2%20%C2%B7%20GF180MCU-38bdf8">
 </p>
 
 <p align="center">
@@ -25,119 +27,99 @@
   <a href="CONTRIBUTING.ja.md">Contributing</a>
 </p>
 
+**Rev.5.3.3 はアルファ版（評価用）です。** 合成例で設計探索と HG1・HG2 の審査手順を試せます。実チップの設計開始から製造提出までの一連の運用は未実証です。[確認済みの範囲](#現行版の到達点)
+
 [![PRISMのダッシュボード。W_frontendは合格、チップ全体の物理予算チェックは保留、製造提出は不可](docs/images/dashboard-ja.png)](docs/images/dashboard-ja.png)
 
-**ダッシュボードのデモ画面**　フロントエンド単体の検査は合格しました。チップ全体の物理予算チェックは保留中で、製造には進めません。[工程のアニメーション](docs/images/prism-dag-hero.gif) · [ダッシュボードの起動方法](docs/dashboard.ja.md)
+**ダッシュボードのデモ画面（Mock）**　フロントエンド単体の検査は合格しました。チップ全体の物理予算チェックは保留中で、製造には進めません。[工程のアニメーション](docs/images/prism-dag-hero.gif) · [ダッシュボードの起動方法](docs/dashboard.ja.md)
 
 ## 概要
 
-**PRISM** は、AI による Mixed-Signal IC の設計探索を、設計者が検証・審査するためのフレームワークです。検証器が測定し、PRISM が凍結した条件と照合します。人間は根拠と未確認事項を見て、開発を進めるか判断します。
+配線の寄生容量で、アンプの位相余裕はどれだけ減るでしょうか。設計段階で見積もることはできますが、実際の配線の影響を確かめるにはレイアウト後の寄生抽出（PEX）が必要です。PRISM は、設計を始める時点で何が分かり、何が未確認かを記録し、最終候補の測定結果まで追跡します。
 
-**HG1** では、未測定の特性、反対意見、後工程で誰が何を検証するかを確認し、設計契約を凍結します。**HG2** では、最終候補の証拠を一件ずつ照合します。HG1 でリスクを受け入れても、必須検証は免除されません。
+> **検証を後工程に移しても、検証する責任は残ります。** HG1 でリスクを受け入れても、必須検証は免除されません。
 
-- **4 つのパッケージ責任境界**:
-  - `prism_core`: 純粋な合否判定・Physical-Merkle Graph Compiler・Dependency-Frontier 状態機械・予算保存・Evidence Graph・ベイズ後悔最小化・正規整数 JSON Schema（I/O ゼロ・浮動小数点ゼロ・Lean 4 照合済）。
-  - `prism_runtime`: 隔離読取専用オラクル実行・Git スナップショット・外部ハッシュ連鎖 Trial Ledger・CLI・認知 PDR/TRR レビュー資料・loopback 読取専用ダッシュボード。
-  - `adapters`: 実 EDA / PDK 測定（`Undine` + SKY130A / IHP SG13G2 / GF180MCU）と決定論的 Mock 入力。
-  - `packages/pi-extension`: ツール剥奪 Guard Hooks・使い捨て Rootless Worker 隔離・動的 Frontier スケジューリング・構造化サブエージェント・異種ベンダー監査連携。
-- **Fail-Closed 原則**: **測定の Pass、独立 CI の一致、本人の署名承認、作業の解放はそれぞれ独立した事実**であり、自動マージや失敗時の Mock 代替は一切行わない。各ノードの `can_tapeout` と Layer 0 の `all_can_tapeout` は技術判定です。製造提出の許可は発行しません。Trustful の提出直前照合はリハーサルで、`can_ship=false` です。
+1. **HG1 で設計契約を凍結する。** 設計責任者は、未確認の仮定と反対意見を読み、どのリスクを引き受けて着工するか判断します。後で確かめる項目ごとに、担当者、測定条件、必要な証拠、合格基準を決めます。
+2. **凍結した条件で設計を探索する。** AI は担当範囲内で回路を変更し、承認済みの検証器が候補を測定します。通常の反復には中間承認が要りません。仕様変更や例外の受容、検証器の修正にはそれぞれの手続きがあります。
+3. **HG2 でテープアウトの可否を審査する。** 最終候補の測定原本、規格に対する余裕、未測定の条件、独立監査の結果を確認します。設計責任者は、引き継いだ検証義務が一件ずつ満たされたかを確かめ、残るリスクを判断します。
+
+| 担当 | 責任 |
+|---|---|
+| 設計責任者 | 要求と許容するリスクを決め、着工と製造提出の可否を判断します。 |
+| AI | Architect が計画を立て、Builder が回路を探索し、別のモデルベンダーの Reviewer が根拠を吟味して異議を示します。AI は自分の設計を合格と認定できません。 |
+| 検証器・PRISM・CI | 検証器が測定し、PRISM が仕様、物理予算、証拠、権限を照合します。独立 CI は対象の変更を別環境で検査します。 |
+
+> [!IMPORTANT]
+> **技術判定だけでは製造提出できません。** `can_tapeout` と `all_can_tapeout` は技術要件の充足状況を示します。Trustful の提出直前照合はリハーサルで、`can_ship=false` です。
 
 ## 7 つの設計柱と 3 つの信頼基盤
 
 ### 7 つの設計柱
 
-1. **ハードゲートを HG1・HG2 の 2 つに集約（待機停滞の最小化）**:
-   通常の承認は **HG1（設計契約の凍結）** と **HG2（テープアウト審査）** の 2 回。設計中の仕様変更や例外受容には、それぞれの承認手続きがある。
-2. **並列開発と局所失効のための Merkle DAG & Dependency-Frontier 実行**:
-   開発工程を実行解放条件（`unlock`）とデータ有効性依存（`bind`）を分離した非巡回 DAG として静的コンパイルし、`write_scope` の非重複性と多段推移オーバーレイを証明する。独立した `Work` ブロックをグローバル Wave バリアのない **Dependency-Frontier スケジューラ** で動的並列実行しつつ、公開ポート値のハッシュが不変の下流ノードを `0ms` で連鎖再利用（Early Cutoff）する。
-3. **品質を担保する自己完結型 Atomic Gate**:
-   中間ハードゲートを撤廃しても品質を落とさないため、各 `Work` ノードに自己完結した **Atomic Gate** を課す。「HG1 凍結オラクル一致・`write_scope` 厳守・凍結した PVT 条件・必須の物理検証（DRC/LVS/PEX など）・割当バジェット・テストベンチ間 DUT ハッシュ同一性」を不可分に一括判定し、部分合格での昇格を許さない。
-4. **決定論的 CI/CD・Hooks・構造化出力・Evidence Graph による AI 主観リスクの排除**:
-   Pi の Guard Hooks がサブエージェントから任意のシェル・ファイル操作ツールを剥奪し、終端結果（`prism schema`）は整数限定 JSON Schema と意味論不変条件で二段階検疫（構造エラーのみ最大 2 回有界修復、`VETO`/`BLOCK` の緩和禁止）する。さらに HG1 凍結コミットから読取専用（`0o400`/`0o500`）で展開した `verify/` オラクルと独立 CI だけが合否を判定し、2 階層 **Evidence Graph $G$**（`P = T(G, Q, H)`）が AI 未検証テキスト（`origin: ai_unverified`）による自己証明やリスク隠蔽を構造的に禁止する。
-5. **Walking Skeleton（`G1`）と探索の制約**
-   各 `Work` の開始前に、最小の機能モデルと接続、PDK・EDA の実行経路、検証器、物理成立性を確認する。物理予算（`Sum` / `RSS`）の予備枠は既定で 15%。別の値は `reserve_policy` に根拠を記す。探索は Work ごとの試行上限と撤退条件で管理する。CPU 時間は参考値として記録する。
-6. **DAG 上の明示的な 3 ループ（ベイズ不確実性低減と期待後悔最小化）**:
-   外側 DAG の非巡回性を保ったまま、**Micro ループ**（単一 Work 内のサイジング・回路↔PEX 反復と外部ハッシュ連鎖台帳への失敗蓄積）、**Meso ループ**（下流 `Stale` 再検証コストを考慮した Work 間 Level-1 余剰バジェット移譲）、**Macro ループ**（世代間トポロジ転換・EDV 反証ガード昇格・キラーコーナー事前分布較正）を定義する。各ループの継続・終了・上位昇格は、共役ベイズ学習による不確実性低減と **期待後悔最小化（$\Delta \mathfrak{R} = \text{EVI} - c$）** で統一制御する。
-7. **サブエージェントの明確な権限分離**:
-   **Architect**（読取専用の戦略・計画・ドナー候補提案のみ、編集・承認不可）、**Builder**（無権限の使い捨て Worker 上で担当 `workspace/cells/<WorkID>/` の `write_scope` のみ編集可）、**Reviewer**（Builder/Architect と **異種モデルベンダー必須**・読取専用・`BLOCK` / `ESCALATE` 権のみで Approve 権なし）、**Verifier / CI**（非 LLM の決定論的計測）の権限を厳格に分離する。
+1. **人間による二つの審査**　HG1 で設計探索を許可し、HG2 で最終候補を審査します。機械検査の合格、独立 CI の一致、本人の署名、作業の開始許可を別々に記録します。
+2. **依存関係に沿った並列実行**　DAG 上で、着手条件（`unlock`）と結果の有効性に関わる依存関係（`bind`）を区別します。独立した Work は並列に進め、上流から受け取る値のハッシュが変わらなければ、不要な再検証を省きます。
+3. **Work ごとの一括判定（Atomic Gate）**　編集範囲、検証対象（DUT）の同一性、凍結した PVT 条件、物理予算と、契約で必須とした DRC・LVS・PEX などを照合します。必須検査が一部しか済んでいない候補は昇格できません。
+4. **根拠の追跡（Evidence Graph）**　要求と判断を測定記録に結び付けます。AI の未検証の説明だけでは合格を証明できません。失敗時の Mock への切り替えや自動マージは行いません。
+5. **着手条件（G1）**　最小の実行可能な機能モデル（Walking Skeleton）と接続、PDK・EDA の動作、検証器の識別能力、物理的な成立性を確認します。実装後に測る製品の性能とは区別します。
+6. **探索と見直し**　Work 内での修正（Micro）と Work 間の物理予算の移譲（Meso）には試行・変更の上限があります。物理予算（`Sum` / `RSS`）の予備枠は既定で 15% です。CPU 時間は参考値です。次の世代での方式変更（Macro）は参照試験の範囲で、汎用 `chip` の正式な凍結は Epoch 1 に限ります。
+7. **権限の分離**　Builder の編集は担当する `write_scope` 内に限ります。Architect と Reviewer は読取専用です。Reviewer は反対意見を残せますが、承認権限はありません。
 
 ### 7 つの柱を支える 3 つの信頼基盤
 
-AI エージェントの暴走、プロンプトインジェクション、またはポリシー実装のバグによってガバナンスが密かに無効化されないよう、以下の 3 つの信頼基盤を土台に据えている：
-
-- **Rootless 隔離実行環境（[Worker 隔離](docs/worker-isolation.ja.md)）**:
-  信頼できない AI 推論・試行処理は、権限・ネットワークを絞った使い捨ての **Rootless Docker** コンテナ（`prism-worker`）内で実行し、UID 分離とカーネルのピア資格情報照合によって Gatekeeper / Controller と厳密に隔てる。さらに HG1 凍結済みの `governance/` および `verify/` オラクルは一時領域 `/tmp` に読取専用（`0o400`/`0o500`）で展開し、Builder が認証情報や外部台帳に触れたりテストベンチを改ざんすることを物理的に阻止する。
-- **暗号学的ハードウェア署名（[YubiKey WebAuthn](docs/yubikey-hg1.ja.md) とリポジトリ外台帳）**:
-  `HG1` と `HG2` における人間の最終決裁は、正規化マニフェストの SHA-256 ダイジェストに束縛され、Strict モードでは **YubiKey 実機の物理タッチによる FIDO2/WebAuthn（ES256）署名**（[`trustful`](docs/trustful-hg1.ja.md) モードでは Gatekeeper の専用端末鍵）によってリポジトリ外の台帳にのみ記録される。AI がリポジトリ内のファイルやチャット出力を書き換えて承認を偽装することはできない。
-- **機械検証された形式証明（[Lean 4](docs/hg1-proof.ja.md)）**:
-  ガバナンスの根幹となる 4 つの判定カーネルを Lean 4 で形式証明し、CI ごとに `prism_core` の Python 実装と全状態照合している：
-  - **[HG1 権限証明](docs/hg1-proof.ja.md)**（`formal/hg1`）：登録・承認方式の不変性・取消（Revoke）・Work 解放条件。
-  - **[HG2 出荷・世代分離証明](docs/hg2.ja.md)**（`formal/hg2`）：3 層出荷条件、Layer-0 違反の免除不能性、`NextEpoch` / `EarlyPivot` 時の旧承認・旧受領証の持ち越し禁止。
-  - **[DAG 支配・失効証明](docs/dag-proof.ja.md)**（`formal/dag`）：`G1` Walking Skeleton 迂回不能性、`unlock` と `bind` の分離、Merkle `Stale` 伝播と Early Cutoff。
-  - **[Budget 保存・移譲証明](docs/budget-proof.ja.md)**（`formal/budget`）：整数 `Sum` / `RSS` 保存則、ブロック合格からの全体収支合成、回数制限付き Level-1 余剰移譲の安全性。
+- **[実行環境の隔離](docs/worker-isolation.ja.md)**　使い捨ての Rootless Docker Worker と承認を扱う Gatekeeper を分離します。承認済みの検証器を読取専用で実行し、Builder に署名鍵や台帳を渡しません。
+- **[署名と台帳](docs/personal.ja.md)**　承認対象をマニフェストのダイジェストに結び付け、リポジトリ外に記録します。[Strict](docs/yubikey-hg1.ja.md) では YubiKey、[Trustful](docs/trustful-hg1.ja.md) では端末鍵を使います。個人用のローカル台帳だけでは、ディスク全体を過去の状態に戻す操作を検出できません。
+- **Lean 4 による形式証明**　[HG1 の権限](docs/hg1-proof.ja.md)、[HG2 の提出条件](docs/hg2.ja.md)、[DAG の着手と失効](docs/dag-proof.ja.md)、[物理予算の保存と移譲](docs/budget-proof.ja.md)について、形式化した規則を証明し、対応する Python 実装と照合します。測定値や物理モデルの正しさは証明範囲外です。
 
 ## 全体アーキテクチャ
 
 ```mermaid
-flowchart LR
-    subgraph PRE["Pre-HG1: 仕様明確化・独立監査"]
-        IV["prism-interview (曖昧度 <= 15%)"]
-        RP["prism-ralplan (物理予算の予備枠 + G1 + Graph Compiler)"]
-        IV --> RP
-    end
-
-    RP --> HG1["HG1: 仕様・実行グラフ凍結 (YubiKey / 外部台帳)"]
-
-    subgraph EXEC["Post-HG1: Rootless 隔離・動的並列実行"]
-        direction TB
-        FR["Dependency-Frontier 実行 (0ms Early Cutoff)"]
-        AG["Atomic Gates (凍結 verify/ + DUT 同一性 + write_scope)"]
-        LP["3 ループ: Micro / Meso / Macro (ベイズ期待後悔最小化)"]
-        FR --> AG --> LP
-    end
-
-    HG1 --> EXEC
-    EXEC --> HG2["HG2: 3 層最終判定 (CI -> 異ベンダー Veto -> YubiKey)"]
-
-    subgraph TRUST["3 つの信頼基盤"]
-        T1["Rootless Docker & 読取専用サンドボックス"]
-        T2["YubiKey WebAuthn & リポジトリ外台帳"]
-        T3["Lean 4 形式証明 (HG1 / HG2 / DAG / Budget)"]
-    end
-
-    TRUST -.-> PRE
-    TRUST -.-> EXEC
-    TRUST -.-> HG2
+flowchart TD
+    A["要求・動作範囲・検証計画"] --> B["機能モデル・検証環境・対照試験・成立性"]
+    B --> C["機械検査と独立審議<br/>反対意見・未確認事項を記録"]
+    C --> H1{"HG1<br/>設計を始めるか"}
+    H1 -->|承認後に有効化| W["担当範囲で設計を変更"]
+    W --> V["承認済みの検証器で測定"]
+    V -->|修正して再検証| W
+    V --> F["最終候補の証拠・検証義務の照合と独立監査"]
+    F --> H2{"HG2<br/>製造提出を許可するか"}
+    H2 -->|提出を承認| S["提出直前に署名と成果物を再照合"]
 ```
+
+| パッケージ | 役割 |
+|---|---|
+| `prism_core` | 契約、依存関係、物理予算、証拠の有効性を判定します。 |
+| `prism_runtime` | Git の対象版を取り出し、検証器を隔離実行して試行履歴と審査資料を作成します。CLI とダッシュボードも提供します。 |
+| `adapters` | EDA・PDK を使う参照測定と、テスト用の Mock 入力を提供します。 |
+| `packages/pi-extension` | エージェントの権限を制限し、並列探索と独立審議を進めます。 |
 
 ## 基本的な使い方
 
-1. **ローカルで最小デモを動かす**: 下記「[最初に試す](#最初に試す)」のコマンドで、チップ・Pi・EDA・モデル認証なしに Atomic Gate の検出〜再測定を体験する。
-2. **`prism-chip-template-public` から新規チップリポジトリを作る**: チップ固有の PDK・検証オラクル（`verify/`）・契約（`governance/`）・設計対象（`workspace/cells/<WorkID>/`）はすべてチップ側リポジトリへ置き、PRISM 本体はチップ非依存に保つ（[エージェント起点ガイド](docs/agent-onboarding.ja.md)・[Bootstrap](BOOTSTRAP.ja.md)）。
-3. **設計契約を審査する（HG1）**　`prism interview-check` で要求を整理し、`prism hg1-precheck` で不足を確認します。`prism ralplan-evidence` による機械検査と独立審議を終えたら、`prism hg1-dossier` で審査資料を作成します。反対意見が残っていても審査できます。着工には必要なリスクの明示受容と [Trustful](docs/trustful-hg1.ja.md) または [Strict](docs/yubikey-hg1.ja.md) での承認が必要です。
-4. **設計し、最終候補を審査する（HG2）**　Builder の編集は `write_scope` 内に限ります。承認済みの検証器を隔離実行して [物理予算と Level 1 ECO](packages/prism-cli/examples/atomic/BUDGET.ja.md) を確認し、[HG2](docs/hg2.ja.md) で機械検査、独立監査、人間の判断を順に行います。
+1. **まず試す**　[ローカルデモ](#最初に試す)で、電流と電力の予算超過を検出し、修正後に再測定する流れを確認します。
+2. **汎用チップを始める**　[導入ガイド](docs/agent-onboarding.ja.md)に沿って[チップテンプレート](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.3.3)から専用リポジトリを作ります。PDK・EDA、検証器、設計契約はチップ側で準備します。[Bootstrap](BOOTSTRAP.ja.md) は Mock と固定参照設計専用です。
+3. **HG1 を準備する**　`prism interview-check` で要求を整理し、`prism hg1-precheck` で不足を確認します。`prism ralplan-evidence` による機械検査と独立審議を終え、`prism hg1-dossier` で審査資料を作ります。
+4. **設計を進めて HG2 に備える**　承認・有効化後に[署名済みの検証器](docs/rev51-design-contract.ja.md)を配布し、設計探索と正式な DAG 検証を行います。[HG2](docs/hg2.ja.md) では、最終候補と検証義務の照合結果を独立監査と本人の判断に用います。
 
 ## 最初に試す
 
-Linux / WSL2 の本体ルートで Git、Python、uv を使う。版の条件は [導入環境](BOOTSTRAP.ja.md#1-環境を確認する) へ。初回は依存取得が必要。チップ・Pi・EDA・モデル認証は不要。
+Linux または WSL2 で Git、Python 3.11 以上、`uv` を用意し、本体のルートで実行します。初回は依存パッケージを取得します。チップリポジトリ、Pi、EDA、モデル認証は不要です。[実行環境](BOOTSTRAP.ja.md#1-環境を確認する)
 
 ```bash
 (cd packages/prism-cli && uv run --locked python -m examples.atomic.demo)
 ```
 
-`fast: Pass` → `over: Fail` → `pass: Pass` なら正常。典型条件で見逃した電流・電力の超過を全条件で検出し、修正後に再測定する。模擬履歴を含む一時 Git は終了時に破棄する。
+**`fast: Pass` → `over: Fail` → `pass: Pass` なら正常です。** 公称条件で合格した回路が FF コーナーで電流・電力の予算を超えることを確認し、修正後に再測定します。終了時にデモ用の一時 Git リポジトリを破棄します。
 
-承認前の判断資料を見るには、同じデモの [Walking Skeleton](packages/prism-cli/examples/atomic/README.ja.md#walking-skeleton) を使う。合成信号、予算、未検証項目と停止理由を表示する。
+[Walking Skeleton のデモ](packages/prism-cli/examples/atomic/README.ja.md#walking-skeleton)では、合成信号、予算、未検証項目と停止理由を確認できます。
 
 ### コーディングエージェント（Claude Code / Codex / Antigravity）から始める
 
 > **外部サービスの利用**　外部送信には事前の許可が必要です。PRISM は料金・トークン数・CPU 時間の上限を管理しません。各サービスの利用上限を確認し、使用量を監視してください。
 
-エージェント経由でこのリポジトリを開いている場合は、次のような指示をそのまま渡せます：
+このリポジトリを開いたエージェントには、次のように依頼できます。
 
 > 「`docs/agent-onboarding.ja.md` に沿って新しい PRISM チップ開発プロジェクトを立ち上げたい。環境と Pi の認証済みモデル（`pi --offline --list-models`）を確認し、使えるモデルから異種ベンダー構成を提案した上で、ネイティブ Linux 領域に新規チップを初期化してダッシュボードを開いて。」
 
-対応プロバイダ（OpenAI / Anthropic / Google・Google AI Ultra・Gemini CLI / 固定 OpenRouter）や Pi への引き継ぎ手順の詳細は [エージェント起点の立ち上げガイド](docs/agent-onboarding.ja.md) を参照。
+対応プロバイダと Pi への引き継ぎは[エージェント導入ガイド](docs/agent-onboarding.ja.md)で確認できます。
 
 ## 審査資料の例
 
@@ -169,31 +151,45 @@ SS コーナー、負荷電流 1 mA での位相余裕は **38.5°**。下限の
 | 作業 | 参照先 |
 |---|---|
 | 完成像と実装順を確認する | [M3 以降の実装計画](docs/roadmap.ja.md) · [M7 の完了条件](docs/roadmap.ja.md#完了の判定) · [現行版の到達点](#現行版の到達点) |
-| Claude Code / Codex / Antigravity から始める | [エージェント起点の立ち上げガイド](docs/agent-onboarding.ja.md)（環境・認証済みモデル確認〜Pi 起動まで） |
-| 新規チップを作る（固定版 Bootstrap） | [Bootstrap](BOOTSTRAP.ja.md) が固定版の選択から初回コミットまでを扱う。既存チップには使わない |
+| 汎用チップ（`chip`）を始める | [エージェント導入ガイド](docs/agent-onboarding.ja.md) · [設計契約と検証義務](docs/rev51-design-contract.ja.md) · [ツールチェーン](docs/toolchain.ja.md) |
+| Mock または固定参照設計（`undine`）を新規導入する | [Bootstrap](BOOTSTRAP.ja.md) は空のディレクトリ専用です。既存案件の更新には使えません。 |
 | 引数・終了値・診断を調べる | [CLI 早見表](packages/prism-cli/README.ja.md#コマンド早見表) と [設定・失効](packages/prism-cli/README.ja.md#設定と失効の読み方) |
 | Pi で審査する | [実行環境と原本共有](docs/worker-isolation.ja.md) → [起動・ワークフロー・証跡](packages/pi-extension/README.ja.md) |
-| 進捗・予算・エージェントを見る | [ダッシュボード](docs/dashboard.ja.md)。追加指示は Pi 接続時のみ |
+| 進捗・物理予算・エージェントを見る | [ダッシュボード](docs/dashboard.ja.md)。追加指示は Pi 接続時のみ |
 | 実回路を測る | [Stage 0 設計仕様](docs/Stage0.md) · [Undine の固定入力、Stage 0／1 と参照測定](packages/prism-cli/adapters/undine/README.ja.md) |
 | 固定参照設計（`undine`）の HG1 を進める | [審査・独立 CI・本人裁定・Freeze の順序](docs/undine-hg1.ja.md) · [runner 資格試験](docs/runner-qualification.ja.md) → [DAC Work](docs/undine-work.ja.md) |
 | 承認方式を選ぶ | [Personal の状態・失効条件](docs/personal.ja.md) · [YubiKey を使う工程](docs/roadmap.ja.md#yubikey-を使う工程) · [Strict（YubiKey）](docs/yubikey-hg1.ja.md) · [trustful（端末鍵）](docs/trustful-hg1.ja.md) · [Lean 4 の保証範囲](docs/hg1-proof.ja.md) |
 | 予算判定の証明範囲を確認する | [予算の保存と合成の Lean 4 証明](docs/budget-proof.ja.md) — 集計と丸め、ブロック合格からの合成、Level 1 の移譲 |
 | DAG の着手条件と失効の証明範囲を確認する | [DAG の Lean 4 証明](docs/dag-proof.ja.md) — G1 の迂回防止、上流変更による失効、再検証の打切り |
+| 複数 Work の連携と参照試験を調べる | [参照バッファ](docs/buffer-bank.ja.md) · [HG2](docs/hg2.ja.md) · [世代交代](docs/epoch.ja.md) · [統合受入](docs/e2e.ja.md) |
 | 機器を試験する | [YubiKey 単体](docs/yubikey-probe.ja.md) · [隔離 Git での実機受入](docs/yubikey-acceptance.ja.md) |
 | Mock で検査を再現する | [Atomic Gate](packages/prism-cli/examples/atomic/README.ja.md) → [Budget Audit・ECO](packages/prism-cli/examples/atomic/BUDGET.ja.md) · [HG1 機械検証](docs/phase0-ci.ja.md) · [Work PR](docs/work-pr.ja.md) |
 | ライセンス・セキュリティ・保守 | [Apache-2.0 License](LICENSE) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [AI 作業規約](AGENTS.ja.md) → [正本・テスト対応表・配布](CONTRIBUTING.ja.md) |
 
 ## 現行版の到達点
 
-HG2では、凍結した条件ごとの測定値と余裕、検査の実行率、有効測定率、必須仕様合格率、HG1への追跡率を区別します。上限や下限と一致した合格には「余裕なし」と表示します。HG1原票との対応を照合できない場合、追跡率は算出できません。
+### 汎用チップの適用範囲（Epoch 1）
+
+`chip` で正式に設計契約を凍結し、Work を開始できるのは **Epoch 1** です。Epoch 2 以降は調査、計画、参考資料の作成までです。Interview と事前診断は契約の準備中でも利用できます。新規凍結には[設計契約と署名済み検証器の配布設定](docs/rev51-design-contract.ja.md)が必要です。凍結済みの案件は元の固定 Engine で継続してください。
+
+| 審査 | 進める条件 | 未確認事項の扱い |
+|---|---|---|
+| HG1 設計契約凍結審査 | 必須の機械検査に合格し、独立審議を終えると、反対意見が残っていても人間が審査できます。 | 着工には重大な異議と未確定の前提を承認者が明示的に受け入れる必要があります。監査役の提案は、契約に採用したものだけが検証義務になります。 |
+| HG2 テープアウト審査 | 最終候補について、凍結した条件ごとの測定結果と、各義務の解消条件を満たす証拠を照合します。 | 必須の証拠が不足していれば製造提出できません。関連する検査の合格だけでは個別の義務は解消しません。 |
 
 ### Rev.5.3.3 の保証範囲
 
-**HG2 の再測定では、最終 GDS・抽出ネットリスト・通常の測定原本をバイト単位で照合します。** 同じ数値でも原本の時刻だけが変われば不一致です。数値許容差の対象は凍結した測定量に限ります。 [設計契約と原本の照合](docs/rev51-design-contract.ja.md)
+**HG2 の再測定では、最終 GDS・抽出ネットリスト・通常の測定原本をバイト単位で照合します。** ファイル内の時刻だけが変わっても不一致です。数値許容差を適用できるのは凍結した測定量に限ります。許容差内でも合否が逆転すれば不一致です。
 
-判断画面では、確認できた規格違反と余裕ゼロを優先します。一部の測定だけで確認した違反には未測定の範囲が残ります。失効・認定未確認の値は参考値です。
+- **合否と余裕**　判断画面では確認済みの違反と「合格・余裕なし」を優先して示します。測定値が規格の限界値と一致すれば余裕はゼロです。同じ単位・測定区間・算出方法の上下限は、倍率をそろえて比較します。
+- **未測定の条件**　一部の条件で違反を確認した場合も、残る未測定範囲を併記します。失効した結果や検証器の認定を確認できない結果は参考値です。
+- **網羅性**　検査実行率、有効測定率、必須仕様合格率、HG1 への追跡率は、それぞれ検査条件、測定条件、必須要求、照合対象の HG1 要求を分母にします。原票との対応が不明な比率は算出不能と表示します。Evidence Graph の主張数と契約の要求数も区別します。
 
-#### Rev.5.3.2 で確認した範囲
+新規導入と更新は隔離した WSL 環境で同期と Pi のオフライン起動を確認しました。一時的な承認は永続的な信頼設定を変更しません。本体の回帰試験とテンプレートの配布整合性検査は、派生チップでの実測や実機署名とは別の確認です。
+
+[Rev.5.3.3 の配布 SHA](https://github.com/eleva4890/prism-ic/releases/tag/v5.3.3) · [チップテンプレート](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.3.3) · [再開時の比較基準と移行手順](docs/rev53-release.ja.md)
+
+### Rev.5.3.2 で確認した範囲
 
 **汎用 `chip` の合成 DAC4 で確認したのは、実 PDK を使ったローカル診断までです。** 同じ GDS から再抽出した PEX 原本が一致せず、テープアウト可否を判断するための証拠はそろっていません。
 
@@ -205,21 +201,20 @@ HG2では、凍結した条件ごとの測定値と余裕、検査の実行率�
 | 合成 DAC4 の検証器 | ローカルの SKY130A 環境で HG1 前の対照試験 6 件に合格 | 対照試験で確認できるのは検証器の動作です。最終候補の合格には個別の測定証拠が必要です |
 | 合成 DAC4 の再抽出 | 隔離した候補で GDS と LVS の結果は一致。再抽出した抵抗網と波形には差を確認 | 固定した抽出モデルの再解析に成功しても、再抽出の完全一致は保証できません |
 
-この DAC4 では、実モデルによる独立審議、新規 HG1 承認、正式な DAG 実行、HG2 独立監査、Gatekeeper による再測定、Strict の実機署名は未実施です。以下の固定参照設計（`undine`）や試験鍵を使った実績は、この案件の承認には引き継ぎません。[保証範囲と移行方法](docs/rev53-release.ja.md)
+この版の DAC4 診断では、実モデルによる独立審議、新規 HG1 承認、正式な DAG 実行、HG2 独立監査、Gatekeeper による再測定、Strict の実機署名は未実施です。以下の固定参照設計（`undine`）や試験鍵を使った実績は、この案件の承認には引き継ぎません。
 
-### HG1 と HG2 の適用範囲
+### 固定参照設計とコンポーネント別の実証
 
-**HG1では、設計を始めるためにどのリスクを引き受けるかを決めます。** 機械検査に合格し、独立審議が完了すれば、重大な反対意見を残したまま人間が審査できます。必須条件の不備は修正し、重大異議と未確定前提は承認者が明示的に受容します。実装後に確かめる項目は対象、担当、証拠、解消条件を契約に残します。HG2では最終候補の証拠で一件ずつ照合します。監査役の提案だけで義務は増えません。
+固定参照設計（`undine`）と Mock の試験は、汎用チップの製造可否や Epoch 2 の正式な凍結を保証しません。M7 の本人による実機受入は未完了です。
 
-汎用チップの新規凍結には [設計契約と署名済み検証器の配布設定](docs/rev51-design-contract.ja.md) が必要です。リリース候補の受入対象は Epoch 1 です。既存の凍結案件は当時の固定 Engine で継続してください。診断と面接は契約の完成前にも始められます。
-
-汎用 chip の HG1 凍結と正式な Work 解放は Epoch 1 が対象です。Epoch 2 以降は調査、計画、参考審査資料の作成まで利用できます。Mock と Undine の参照試験は従来の世代交代を維持します。
+<details>
+<summary>参照 DAC・バッファ・温度センサー・Mock の実証範囲と制限を見る</summary>
 
 Stage 0 と Stage 1 は設計題材、Phase 0 は初期の骨格審査を指す。HG1 は本人による裁定で、G1 は骨格の依存関係を表す DAG 上のゲート。承認後に手動取込と有効化が完了すると G1 が凍結され、対象の作業単位（Work）に着手できる。
 
 Personal HG1 では、登録時に **Strict**（YubiKey）または **trustful**（Gatekeeper の対話確認と専用ソフトウェア鍵）を選ぶ。裁定は Gatekeeper の[ローカル台帳](docs/personal.ja.md#対象と前提)だけに記録する。古い状態への復元は検出できず、取り消した承認が再び有効になり得る。配布済みの固定版で使えるコマンドは、その版の `prism --help` で確認する。
 
-**[M7 本体の完了判定](docs/roadmap.ja.md#完了の判定)は本人の実機受入待ち。** 配布時の Engine・CI の固定値と手順書の取得方法は [BOOTSTRAP.md](BOOTSTRAP.md#0-pin-trust-roots) を参照。判定の対象は 1 Epoch の審査から提出直前検査まで。
+**[M7 本体の完了判定](docs/roadmap.ja.md#完了の判定)の対象** は 1 Epoch の審査から提出直前検査までです。
 
 - **参照設計での停止**　26e の生成と独立再測定を別々の非公開 Actions で実施。発行側と Gatekeeper は[凍結した検査一覧](docs/hg2.ja.md#独立再測定の照合)のうち実測 6 件で一致し、17 件を未検証とした。実モデルの独立監査は VETO。原本から再確認した結果、`W_dac` は Fail、予算と統合は Blocked、Ship は選択不可。
 - **隔離試験での成立**　適格候補と試験鍵で HG1 → Freeze → HG2 Ship → 直前検査を確認。署名だけでは提出できず、5 回の照合と 3 ZIP の検査を要する。合成した適格条件には製造上の効力がない。
@@ -241,4 +236,6 @@ Personal HG1 では、登録時に **Strict**（YubiKey）または **trustful**
 | 新規 Mock | HG1 骨格審査と検査依頼、テストマージの照合 | 外部の宣言発行元が未接続。G1 は未凍結。Work、知見抽出（EDV）、HG2 は進めない |
 | 隔離した Mock 試験 | 試験用の宣言を使う Type A 並列探索、再測定、受領証更新、Level 1 ECO、HG2 資料 | 試験履歴を運用に持ち込まない。Type B 投機、本番 ECO、正式 HG2、Epoch 遷移・Champion 更新は未実装 |
 
-この表はソフトウェアの対応範囲を示す。特定のチップの状態は対象 SHA、測定原本、最新の CI と本人の台帳で確認する。汎用 Mixed-Signal チップの新規開始は [`eleva4890/prism-chip-template-public`](https://github.com/eleva4890/prism-chip-template-public) を複製し、[エージェント起点の立ち上げガイド](docs/agent-onboarding.ja.md)（`clone → モデル選択 → sync → doctor → launch → Pre-HG1`）に従う。旧 Mock/Undine 固定版 Bootstrap は [BOOTSTRAP.ja.md](BOOTSTRAP.ja.md) を参照。
+</details>
+
+個別のチップの状態は、対象コミット、測定原本、最新の CI と本人の台帳で確認してください。

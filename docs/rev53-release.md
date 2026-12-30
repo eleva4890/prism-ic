@@ -1,8 +1,10 @@
 **English** · [日本語](rev53-release.ja.md)
 
-# PRISM Rev.5.3 · 0.3.1 release candidate
+# PRISM Rev.5.3.3 alpha scope and migration
 
-This candidate targets generic chips (`chip`) in Epoch 1. Operational acceptance requires independent deliberation, personal approval, Work PR checks, an HG2 review and pre-ship verification on a derived project. A fixed reference design (`undine`) or the official template's distribution checks alone cannot exercise these paths.
+Rev.5.3.3 (package version 0.3.1) is an alpha release for evaluating the design and verification workflow for generic chips (`chip`) in Epoch 1. The full workflow through fabrication submission has yet to be demonstrated on a real chip.
+
+Operational acceptance requires independent deliberation, personal approval, Work PR checks, an HG2 review and pre-ship verification on a derived project. A fixed reference design (`undine`) or the official template's distribution checks alone cannot exercise these paths.
 
 ## Rev.5.3.3 evidence boundary
 
