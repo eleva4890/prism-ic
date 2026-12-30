@@ -1,6 +1,6 @@
 <p align="center">
   <strong>PRISM — Proof-backed Reviewable IC Synthesis for Mixed-Signal</strong><br>
-  Review AI-assisted mixed-signal designs against measured results and the risks that remain.
+  Freeze design contracts with visible risks, unleash autonomous AI circuit exploration, and verify every promise against primary evidence at tapeout.
 </p>
 
 <p align="center">
@@ -33,54 +33,31 @@
 
 **Dashboard · Mock demo.** The front-end block passed its checks. The physical budget check is still on hold, and submission remains blocked. [Watch the workflow](docs/images/prism-dag-hero.gif) · [Run the dashboard](docs/dashboard.md)
 
-### Overview
+## Overview
 
-In mixed-signal IC design, some problems become apparent only after layout and parasitic extraction. It is impossible to eliminate all uncertainty before design begins.
+Bringing AI agents into mixed-signal IC design exposes teams to two opposite failure modes. Traditional semiconductor Stage-Gate flows place human review meetings after every sub-phase, throttling AI iteration speed down to human calendar time. Simply removing gates, however, invites reward hacking: AI agents evaluate their own circuits at benign nominal corners, weaken testbenches, trigger late-stage layout parasitic (PEX) or cross-block budget blowups, and mask unverified performance behind confident prose.
 
+**PRISM** resolves this tension as a **design-contract and verification governance framework** built on a clear engineering principle: **never let AI grade its own silicon, never stall mid-flow exploration on human wait states, and never confuse accepting early uncertainty with waiving final verification.**
 
+1. **HG1 (Design Contract Freeze) — Make Risks Visible Instead of Pretending They Are Zero**
+   Before layout and parasitic extraction exist, mixed-signal uncertainty cannot be eliminated—demanding unanimity or zero open issues before kickoff only produces circular debate or false confidence. **HG1** surfaces **unverified physical assumptions, serious cross-vendor objections, verifier defect-detection controls, and who will verify what with which evidence in later stages (verification obligations)**, letting the design authority explicitly accept known risks and freeze a binding **Design Contract**.
+2. **Design Exploration — AI Iterates at Full Speed Under Frozen Physics**
+   Routine exploration between HG1 and HG2 requires no intermediate human approval. Isolated AI Builders modify circuits strictly within their authorized `write_scope`, read-only independent verifiers take measurements, and PRISM mechanically checks every result against the frozen specifications, integer physical budgets (`Sum` / `RSS`), and evidence rules. Unverified AI prose is structurally barred from certifying a pass.
+3. **HG2 (Tapeout Readiness Review) — Verify Every Promise Against Primary Candidate Evidence**
+   Cross-checks the final implementation's measurements, physical sign-off checks, margins relative to specification limits (explicitly highlighting zero-margin passes at the limit), schematic/final-GDS identity, and every verification obligation carried over from HG1. The design authority evaluates residual risks and decides whether to authorize tapeout.
 
-When we entrust design exploration to AI, we must also prevent it from choosing favorable conditions to evaluate its own circuits or reporting a pass for performance it has not verified.
-
-
-
-PRISM addresses this challenge through a design contract, independent verifiers, evidence tracking, and two human reviews.
-
-
-
-**1. HG1 — Make risks visible and freeze the design contract**
-
-
-
-The review identifies unverified physical characteristics, serious objections, and design assumptions. It establishes who will verify what at later stages and what evidence they will use. The design authority decides whether to begin exploration.
-
-
-
-**2. Design exploration — AI iterates under the frozen verification conditions**
-
-
-
-AI modifies the circuit within the authorized design scope. Independent verifiers take measurements, and PRISM checks the results for consistency with the frozen specifications, physical budgets, and evidence. Routine exploration requires no intermediate approval.
-
-
-
-**3. HG2 — Use evidence from the final candidate to confirm that verification obligations have been met**
-
-
-
-The review cross-checks the final implementation’s measurement results, physical verification results, margins relative to the specifications, and verification obligations carried over from HG1. The design authority assesses the residual risks and decides whether to proceed with tapeout.
-
-> **Accepting uncertainty at HG1 does not waive mandatory verification of the final product. Even when verification is deferred to a later stage, the responsibility to verify remains.**
+> **Accepting uncertainty at HG1 does not waive mandatory verification of the final product. Deferring a check to a later stage never removes the responsibility to verify it.**
 
 ### Roles and responsibilities
 
-| Who | Responsibility |
+| Actor | Role and Authority Boundary |
 |---|---|
-| Design authority | Sets requirements and risk limits. Decides whether to start design and whether to authorize submission. |
-| AI agents | The Architect plans, the Builder explores circuits, and a Reviewer from a different model vendor challenges the evidence. Agents cannot certify their own designs. |
-| Verifiers, PRISM and CI | Verifiers measure. PRISM checks requirements, physical budgets, evidence and authority. Independent CI tests changes in a separate environment. |
+| **Human Design Authority** | Defines requirements and acceptable risks, and makes the sovereign decisions to freeze the design contract at **HG1** and authorize submission at **HG2** (out-of-repo ledger + hardware or device-key signature). |
+| **Verifiers, PRISM and Independent CI** | Frozen verifiers measure; PRISM mechanically checks requirements, physical budgets, evidence, obligation closure, and authority; independent CI verifies changes in a separate environment. |
+| **AI Agents (Architect / Builder / Cross-Vendor Reviewer)** | The Architect plans, the Builder explores circuits inside `write_scope`, and a Reviewer from a different model vendor challenges the evidence and records objections. **Agents never hold pass/fail grading, verifier-editing, or self-approval authority.** |
 
 > [!IMPORTANT]
-> **Technical readiness alone does not authorize submission.** `can_tapeout` and `all_can_tapeout` report whether technical requirements are met. Trustful pre-ship verification is a rehearsal with `can_ship=false`.
+> **Fail-closed & submission boundary**: Measurement pass, independent CI agreement, signed human approval, and work release are distinct facts—never auto-merged or substituted with Mocks on failure. Technical readiness (`can_tapeout` / `all_can_tapeout`) alone never authorizes submission, and Trustful pre-ship verification is a rehearsal with `can_ship = false`.
 
 ## Seven Pillars and Trust Foundations
 
