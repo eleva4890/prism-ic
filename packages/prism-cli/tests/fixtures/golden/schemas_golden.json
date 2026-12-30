@@ -529,7 +529,6 @@
   "intent_spec": {
    "bound": {
     "properties": [
-     "compute_budget",
      "decision_provenance",
      "dimensions",
      "eco_context",
@@ -547,25 +546,13 @@
      "summary",
      "tradeoff_hierarchy"
     ],
-    "required": ["schema", "project", "epoch", "process_pdk", "summary", "dimensions", "specifications", "tradeoff_hierarchy", "compute_budget"],
-    "sha256": "7e72133d792f9fa53073680d3b3ff4dc588445ace0853e5f3a9067e89699b8f4"
+    "required": ["schema", "project", "epoch", "process_pdk", "summary", "dimensions", "specifications", "tradeoff_hierarchy"],
+    "sha256": "540e94d5c55da766d693a09a9a2dfb2562a3e9bf9ea1993f283cc67453fa7014"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,
     "properties": {
-     "compute_budget": {
-      "additionalProperties": false,
-      "properties": {
-       "max_cpu_minutes": {
-        "maximum": 1000000,
-        "minimum": 1,
-        "type": "integer"
-       }
-      },
-      "required": ["max_cpu_minutes"],
-      "type": "object"
-     },
      "decision_provenance": {
       "items": {
        "additionalProperties": false,
@@ -1026,7 +1013,7 @@
       "type": "string"
      },
      "schema": {
-      "const": "prism.intent-spec/v2",
+      "const": "prism.intent-spec/v3",
       "type": "string"
      },
      "scored_by": {
@@ -1161,11 +1148,11 @@
       "type": "object"
      }
     },
-    "required": ["schema", "project", "epoch", "process_pdk", "summary", "dimensions", "specifications", "tradeoff_hierarchy", "compute_budget"],
+    "required": ["schema", "project", "epoch", "process_pdk", "summary", "dimensions", "specifications", "tradeoff_hierarchy"],
     "title": "PRISM Stage-1 IntentSpec",
     "type": "object"
    },
-   "sha256": "7e72133d792f9fa53073680d3b3ff4dc588445ace0853e5f3a9067e89699b8f4"
+   "sha256": "540e94d5c55da766d693a09a9a2dfb2562a3e9bf9ea1993f283cc67453fa7014"
   },
   "meso_donor_proposal": {
    "bound": {

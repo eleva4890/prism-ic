@@ -268,14 +268,6 @@ def _make_two_work_chip_repo(root: Path) -> str:
             }
             for wid in ('W_a', 'W_b')
         },
-        'compute_budget': {
-
-
-            'max_cpu_minutes': 60,
-            'reserve_pct': 15,
-            'warn_pct': 80,
-            'stop_pct': 100,
-        },
         'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
     }
     (root / 'governance/plan.json').write_bytes(canonical(plan))
@@ -473,12 +465,12 @@ class OracleSandboxUnitTests(unittest.TestCase):
             _git(chip_root, 'init', '-q', '-b', 'main')
             ledger = Path(td) / 'budget.json'
             state = {
-                'spent_cpu_ms': 2500, 'attempts_used': 2, 'attempts_by_work': {'W_a': 2},
+                'attempts_used': 2, 'attempts_by_work': {'W_a': 2},
 
             }
             oracle_sandbox._write_budget_accounting(chip_root, ledger, epoch=1, state=state, prior_epochs={})
             loaded, epochs = oracle_sandbox._load_budget_accounting(chip_root, ledger, epoch=1)
-            self.assertEqual(loaded['spent_cpu_ms'], 2500)
+            self.assertNotIn('spent_cpu_ms', loaded)
             self.assertEqual(loaded['attempts_by_work'], {'W_a': 2})
             self.assertIn('1', epochs)
 

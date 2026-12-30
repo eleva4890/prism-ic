@@ -14,33 +14,23 @@ def _cell_safe(text: object) -> str:
 def render_kickoff_authorization_card(
     *,
     frozen_summary: str,
-    exploration_cpu_minutes: int,
     unverified_items: list[str],
     abort_conditions: list[str],
-    pre_hg1_spent_cpu_minutes: int | None,
-    pre_hg1_cap_cpu_minutes: int,
 ) -> str:
     """Render the H-6 single-screen HG1 Kickoff Authorization Card (5 owner questions, zero raw SHA-256)."""
     unv_lines = [f'  - {_cell_safe(item)}' for item in unverified_items] or [
         '  - 特記なし（本紙は着工許可であり、最終合否は HG2 で全項目を再検証）'
     ]
     abt_lines = [f'  - {_cell_safe(item)}' for item in abort_conditions] or ['  - 既定の abort_policy に従う']
-    spent_str = (
-        f'`{pre_hg1_spent_cpu_minutes} / {pre_hg1_cap_cpu_minutes} CPU min`'
-        if pre_hg1_spent_cpu_minutes is not None
-        else f'未計測（上限 `{pre_hg1_cap_cpu_minutes} CPU min`、`--pre-hg1-budget-ledger` 未指定）'
-    )
     return '\n'.join([
         '## [HG1] 着工判断の確認事項（Kickoff Authorization Card）',
         '',
         f'1. **凍結する仕様・検査・予算**: {_cell_safe(frozen_summary)}',
-        f'2. **許可する探索計算量と利用上限**: 探索 CPU 上限 `{exploration_cpu_minutes} min`',
+        '2. **試行上限**　各Workの設計計画を確認してください。CPU時間は参考値です。',
         '3. **まだ確かめていないことと確認時期**:',
         *unv_lines,
         '4. **途中で止める条件（早期停止）**:',
         *abt_lines,
-        '   探索予算は停止率を超過した時点、Pre-HG1 CPU は上限到達時に停止します。試行回数は絶対上限です。',
-        f'5. **HG1 までに使った計算量**: {spent_str}',
         '',
     ])
 
@@ -57,7 +47,6 @@ def hg1_review_md(
     feasibility_summary: str,
     contracts: list[dict],
     limitations: list[str],
-    compute_budget: dict,
     abort_policy: dict,
     epoch: int = 1,
     eco_diff: dict | None = None,
@@ -159,10 +148,8 @@ def hg1_review_md(
         '* **EDA Flow & PDK Readiness（ツール環境貫通確認）**:',
         f'  * {readiness_txt}',
         '* **リソース上限とエスカレーション（中断・ECO 検討）基準**:',
-        (f'  * **総リソース上限**: 計算資源 `{compute_budget["max_cpu_minutes"] / 60:.1f} CPU-h` ／ '
-         + f'（うち {compute_budget["reserve_pct"]}% はデバッグ・ECO 検討予備枠）'),
         '  * **停止条件と人間の撤退判断**',
-        f'    1. 探索予算は **{compute_budget["warn_pct"]}%** 到達で警告、**{compute_budget["stop_pct"]}%** 超過で停止。試行回数は絶対上限。',
+        '    1. Workごとの試行上限は維持します。',
         f'    2. 同一 Work の失敗パターン反復などを **{abort_policy["stagnation_limit"]} 回** で停止',
         f'    3. PEX 乖離 **{abort_policy["physical_impossibility_pct"]}%** と Oracle 連続失敗は判断目安。自動停止は保証しません。',
         '',
@@ -274,15 +261,10 @@ def hg1_review_view(graph, *, collapse_ai_first=True, compiled_graph=None):
         'ai_commentary': view['ai_commentary'],
         'loop_posterior': view['loop_posterior'],
         'budget': {
-            'remaining_pct': bud['remaining_pct'],
-            'remaining_cpu_h': round(bud['remaining_cpu_minutes'] / 60.0, 2),
             'attempts_used': bud['attempts_used'],
             'attempts_max': bud['attempts_max'],
             'attempts_exhausted': bud['attempts_exhausted'],
             'deadline': bud['deadline'],
-            'warn_pct': bud.get('warn_pct', 80),
-            'stop_pct': bud.get('stop_pct', 100),
-            'reserve_pct': bud.get('reserve_pct', 15),
             'stagnation_limit': bud.get('stagnation_limit', 3),
             'physical_impossibility_pct': bud.get('physical_impossibility_pct', 30),
         },
@@ -429,7 +411,6 @@ def hg1_pdr_review_md(
         f'| **Pending Readiness Check（免除不可）** | **`{len(ssot["pending_checks"])} 件`** | 検証環境や必須仕様の確認が終わっていない項目 |',
         f'| **Accepted Boundary / Exclusion** | **`{len(ssot["waivable_risks"])} 件`** | 着工時に人間が明示受容するモデル化境界・対象外条件 |',
         f'| **物理バジェット最小予備余白** | {res_val_str} | {res_policy_note} |',
-        f'| **投入許可する最大探索リソース** | **`{bud["remaining_cpu_h"]:.1f} CPU-h`** | 消化 `{bud["warn_pct"]}%` 警告 ／ `{bud["stop_pct"]}%` 超過で強制停止 |',
         f'| **Approve Spec Freeze 可否** | **{"🟢 選択可能" if ssot["freeze_allowed"] else "🔴 選択不可（Unavailable）"}** | {_cell_safe(ssot["allowed_actions"]["APPROVE_SPEC_FREEZE"]["reason"])} |',
         '',
     ])
@@ -729,9 +710,8 @@ def hg1_pdr_review_md(
 
     lines.extend([
         '### 探索に使える予算と停止条件',
-        f'* **総探索リソース上限**: 計算資源 **`{bud["remaining_cpu_h"]:.1f} CPU-h`**（うち `{bud["reserve_pct"]}%` は診断・仕様見直し予備枠）',
         '* **自動停止と運用上の目安**',
-        f'  1. 探索は **`{bud["warn_pct"]}%`** 到達で警告、**`{bud["stop_pct"]}%`** 超過で停止。試行回数は絶対上限。Pre-HG1 CPU は到達で停止。',
+        '  1. Workごとの試行上限を確認してください。',
         f'  2. 同一ブロックの失敗パターン反復などを **`{bud["stagnation_limit"]} 回`** で停止',
         f'  3. PEX 乖離 **`{bud["physical_impossibility_pct"]}%`** と Oracle 連続失敗は判断目安。自動停止は保証しません。',
         '',
@@ -767,7 +747,7 @@ def hg1_pdr_review_md(
     ])
     if ssot['freeze_allowed']:
         lines.append(
-            f'| **A. Approve Spec Freeze & Launch** | 仕様・検証計画・予算を固定し、許可された範囲で設計を開始 | 最大 `{bud["remaining_cpu_h"]:.1f} CPU-h` | 🟢 **選択可能・人間の判断待ち** |'
+        '| **A. Approve Spec Freeze & Launch** | 仕様・検証計画・物理予算を固定し、許可された範囲で設計を開始 | Workごとの試行上限 | 選択可能・人間の判断待ち |'
         )
     else:
         lines.append(

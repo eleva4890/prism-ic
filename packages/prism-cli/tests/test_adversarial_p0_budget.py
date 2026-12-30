@@ -181,14 +181,6 @@ rules:
                 'escalation': 'human_hg1',
             },
         },
-        'compute_budget': {
-
-
-            'max_cpu_minutes': 120,
-            'reserve_pct': 15,
-            'warn_pct': 70,
-            'stop_pct': 85,
-        },
         'abort_policy': {
             'stagnation_limit': 3,
             'physical_impossibility_pct': 30,
@@ -451,7 +443,7 @@ class AdversarialP0BudgetTests(unittest.TestCase):
             rc4, out4 = _run_cli([
                 'hg2-layer0', '--root', str(repo_ok), '--dag-report', str(dag_p_ok),
                 '--hg1-manifest', str(hg1_p_ok), '--artifacts-dir', str(art_dir),
-                '--spent-cpu-minutes', '0', '--json',
+                '--json',
             ])
             self.assertEqual(rc4, 0, out4)
             self.assertTrue(out4['all_can_tapeout'])
@@ -499,7 +491,7 @@ class AdversarialP0BudgetTests(unittest.TestCase):
 
             # 1. Normal archive pair -> verified and technical pass, can_tapeout False
             res_ok = hg2_chip.build_layer0_from_dag(
-                repo, dag_p, hg1_p, artifacts_dir=art_dir, spent_cpu_minutes=0,
+                repo, dag_p, hg1_p, artifacts_dir=art_dir,
             )
             self.assertTrue(res_ok['all_can_tapeout'])
             self.assertFalse(res_ok['can_tapeout'])
@@ -850,7 +842,7 @@ class AdversarialP0BudgetTests(unittest.TestCase):
     def test_p0_06_mixed_signal_topology_vs_pure_digital_control(self):
         base_bud = {
 
-            'max_cpu_minutes': 120, 'spent_cpu_minutes': 10,
+
             'attempts_used': 1, 'max_attempts': 4,
         }
         base_l1 = {
@@ -971,8 +963,6 @@ class AdversarialP0BudgetTests(unittest.TestCase):
             return {
 
 
-                'max_cpu_minutes': 120,
-                'spent_cpu_minutes': 10,
                 'attempts_used': 1,
                 'max_attempts': 4,
 
@@ -981,7 +971,6 @@ class AdversarialP0BudgetTests(unittest.TestCase):
             }
 
         axes = [
-            ('cpu_minutes', 'spent_cpu_minutes', 'max_cpu_minutes', 120, True),
             ('attempts', 'attempts_used', 'max_attempts', 4, True),
         ]
         for fragment, spent_key, cap_key, cap, cap_positive in axes:
@@ -1049,7 +1038,7 @@ class AdversarialP0BudgetTests(unittest.TestCase):
             validate_plan(plan_sub, nodes, budget_doc, epoch=1)
 
             plan_metered = copy.deepcopy(plan_doc)
-            plan_metered['compute_budget']['billing_mode'] = 'metered'
+            plan_metered['compute_budget'] = {'billing_mode': 'metered'}
             plan_metered['compute_budget']['hard_cap_usd_cents'] = 0
             with self.assertRaises(ValueError):
                 validate_plan(plan_metered, nodes, budget_doc, epoch=1)
@@ -1067,43 +1056,32 @@ class AdversarialP0BudgetTests(unittest.TestCase):
             ):
                 with self.subTest(plan_field=field, bad_value=repr(bad_value)):
                     bad_plan = copy.deepcopy(plan_doc)
-                    bad_plan['compute_budget'][field] = bad_value
+                    bad_plan['compute_budget'] = {field: bad_value}
                     with self.assertRaises(ValueError):
                         validate_plan(bad_plan, nodes, budget_doc, epoch=1)
 
             # HG2 Layer-0 integration: cap (allowed) vs cap+1 / 999999 / missing (blocked)
             normal = hg2_chip.build_layer0_from_dag(
                 repo, dag_p, hg1_p, artifacts_dir=art_dir,
-                spent_cpu_minutes=120,
+
             )
             self.assertTrue(normal['all_can_tapeout'])
             self.assertFalse(normal['can_tapeout'])
 
-            over_cases = [
-                ('cpu_minutes', {'spent_cpu_minutes': 121}),
-                ('cpu_minutes', {'spent_cpu_minutes': 999999}),
-            ]
-            for fragment, kwargs in over_cases:
-                with self.subTest(layer0_over=fragment, kwargs=kwargs):
-                    usage_kwargs = {
-                        'spent_cpu_minutes': 120,
-
-
-                        **kwargs,
-                    }
-                    blocked = hg2_chip.build_layer0_from_dag(
-                        repo, dag_p, hg1_p, artifacts_dir=art_dir,
-                        **usage_kwargs,
-                    )
-                    self.assertFalse(blocked['all_can_tapeout'])
-                    self.assertFalse(blocked['can_tapeout'])
-                    self.assertTrue(any(
-                        f'compute_budget_exceeded:{fragment}' in b for b in blocked['hard_blockers']
-                    ), blocked['hard_blockers'])
-
+            for used in (5, 999999):
+                over = copy.deepcopy(dag_rep)
+                over['compute_budget_status']['usage']['attempts_used'] = used
+                dag_p.write_bytes(canonical(over))
+                blocked = hg2_chip.build_layer0_from_dag(repo, dag_p, hg1_p, artifacts_dir=art_dir)
+                self.assertFalse(blocked['all_can_tapeout'])
+                self.assertFalse(blocked['can_tapeout'])
+                self.assertTrue(any('compute_budget_exceeded:attempts' in b for b in blocked['hard_blockers']))
+            missing = copy.deepcopy(dag_rep)
+            missing.pop('compute_budget_status', None)
+            dag_p.write_bytes(canonical(missing))
             missing_usage = hg2_chip.build_layer0_from_dag(
                 repo, dag_p, hg1_p, artifacts_dir=art_dir,
-                spent_cpu_minutes=None,
+
             )
             self.assertFalse(missing_usage['all_can_tapeout'])
             self.assertFalse(missing_usage['can_tapeout'])
@@ -1124,7 +1102,7 @@ class AdversarialP0BudgetTests(unittest.TestCase):
                         official_ci_run_id='local-w1l1-p105',
                         artifact_manifest=manifest_doc,
 
-                        spent_cpu_minutes=10,
+
 
                         attempts_used=used,
                     )

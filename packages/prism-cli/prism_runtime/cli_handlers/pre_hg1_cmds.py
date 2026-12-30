@@ -82,8 +82,8 @@ def _interview_check(args: Any) -> int:
         # Evaluate synthesized intent honestly using governance-verified dimension clarity (700/1000) rather than forcing True.
         report = evaluate_interview_ambiguity(
             synth,
-            max_ambiguity_permille=350,
-            min_dimension_clarity_permille=700,
+            max_ambiguity_permille=args.max_ambiguity_permille,
+            min_dimension_clarity_permille=args.min_dimension_clarity_permille,
             allow_skipped=True,
         )
     else:
@@ -209,6 +209,21 @@ def _interview_cmd(args: Any) -> int:
     return 0 if report['ready_for_ralplan'] else 1
 
 
+def _diagnostic(args: Any) -> int:
+    from ..hg1_precheck import diagnose
+    import json
+    report = diagnose(args.root, revision=args.revision,
+                      evidence=load_json(args.evidence) if getattr(args, 'evidence', None) else None,
+                      intent=load_json(args.intent) if getattr(args, 'intent', None) else None,
+                      work=getattr(args, 'work', None), check=getattr(args, 'check', None),
+                      timeout=getattr(args, 'timeout', None))
+    if not args.json:
+        print('準備診断のみ。正式な検証結果には使えません。' if args.lang == 'ja' else
+              'Diagnostic only. This is not verification evidence.')
+    print(json.dumps(report, ensure_ascii=False, indent=None if args.json else 2))
+    return 0 if report['status'] in ('DIAGNOSTIC_ONLY', 'DIAGNOSTIC_PASS') else 1
+
+
 def _ralplan_evidence(args: Any) -> int:
     from ..pre_hg1_runner import run_ralplan_evidence_pass
     report = run_ralplan_evidence_pass(
@@ -225,12 +240,17 @@ def _ralplan_evidence(args: Any) -> int:
         check_mode=args.check_mode,
         cache_dir=args.cache_dir,
         use_cache=bool(args.cache_dir is not None and not args.no_cache),
-        pre_hg1_budget_ledger=args.pre_hg1_budget_ledger,
     )
-    payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
+    from ..input_origin import source_info
+    source = source_info(args.root.resolve(), report['commit_sha'])
+    payload = {**report, 'can_promote': False, 'can_approve_from_file': False, 'input': source}
     if args.json:
         print(canonical(payload).decode('utf-8'))
     else:
+        if source['different_worktree_inputs']:
+            print(', '.join(source['different_worktree_inputs']), '→',
+                  '作業ツリーと固定入力が異なります。変更を確認し、必要なものをコミットして再実行してください。'
+                  if args.lang == 'ja' else source['next_action'])
         print(
             f'RALPLAN EVIDENCE · {report["commit_sha"][:12]} · {report["status"]} '
             f'· snapshot={report["snapshot_sha256"][:12]}'
@@ -244,8 +264,6 @@ def _ralplan_evidence(args: Any) -> int:
                 print(tr('cli.unbound') + ', '.join(coverage['unbound_hard_spec_ids']))
         for item in report.get('blocked_reasons', []):
             owner = tr('cli.human') if item.get('owner') == 'human' else tr('cli.ai')
-            if item.get('code') in ('PRE_HG1_BUDGET_REACHED','PRE_HG1_BUDGET_INSUFFICIENT','BUDGET_UNVERIFIED'):
-                print(tr('cli.' + item['code']))
             print(f'  [{owner}] {item.get("target")} · {item.get("code")} · {item.get("actual")} → {item.get("next_action")}')
     return 0 if report['status'] == 'EVIDENCE_READY' else 1
 
@@ -390,10 +408,18 @@ def _hg1_dossier(args: Any) -> int:
         min_reserve_permille=args.min_reserve_permille,
         skip_interview=bool(args.skip_interview),
         progress_out=args.progress_out,
-        pre_hg1_budget_ledger=args.pre_hg1_budget_ledger,
     )
+    missing = [flag for flag, value in (('--review-notes', args.review_notes), ('--visuals-dir', args.visuals_dir)) if value is None]
+    if missing:
+        import sys
+        from ..i18n import tr as translate
+        print(translate('cli.edit_tip', options=', '.join(missing)), file=sys.stderr)
     ssot = bundle['ssot']
+    from ..review_decision import preparation_view
+    draft = preparation_view(ssot, bundle['manifest'])
     payload = {
+        'preparation_only': bool(draft.get('preparation_only')),
+        'freeze_action_available': bool(draft['freeze_allowed']),
         'manifest': bundle['manifest'],
         'manifest_sha256': bundle['manifest_sha256'],
         'overall_status': ssot['overall_status'],
@@ -410,7 +436,7 @@ def _hg1_dossier(args: Any) -> int:
         print(
             ssot['reader']['status'] + ' · ' +
             f'HG1 DOSSIER · {bundle["manifest"]["project"]} (Rev. {bundle["manifest"]["epoch"]}) · '
-            f'{ssot["overall_status"]} · freeze_allowed={ssot["freeze_allowed"]}'
+            f'{ssot["overall_status"]} · freeze_action_available={draft["freeze_allowed"]}'
         )
     return 0 if ssot['freeze_allowed'] else 1
 
@@ -431,6 +457,11 @@ def _pre_hg1_diff(args: Any) -> int:
         head_revision=head_rev,
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
+    path = 'governance/plan.json'
+    if path in base_files and path in head_files:
+        before, after = parse_json(base_files[path]), parse_json(head_files[path])
+        if isinstance(before, dict) and isinstance(after, dict) and 'compute_budget' in before and 'compute_budget' not in after:
+            print(tr('measure.migration'), file=sys.stderr)
     if args.full_out is not None:
         from ..git_snapshot import require_external
         require_external(args.root, args.full_out)
@@ -555,6 +586,14 @@ def _schema_cmd(args: Any) -> int:
     if len(raw) > 524288:
         raise ValueError('structured output payload exceeds 512 KiB')
     instance = parse_json(raw)
+    chip_review = None
+    if args.review_context is not None and args.validate == 'hg2_reviewer_audit':
+        from hashlib import sha256
+        from os import environ
+        request = read_file(args.review_context)
+        if sha256(request).hexdigest() != environ.get('PRISM_CHIP_REVIEW_PIN'):
+            raise ValueError('different HG2 review request')
+        chip_review = parse_json(request)
     res = validate_structured_output(
         args.validate,
         instance,
@@ -562,8 +601,9 @@ def _schema_cmd(args: Any) -> int:
         models=models,
         work_id=args.work,
         eligible_donors=donors,
-        review_context=load_json(args.review_context) if args.review_context is not None and args.validate == 'critic_review' else None,
+        review_context=load_json(args.review_context) if args.review_context is not None and args.validate in ('critic_review', 'challenger_review') else None,
         layer0=load_json(args.layer0) if args.layer0 is not None and args.validate == 'hg2_reviewer_audit' else None,
+        chip_review=chip_review,
     )
     payload = {**res, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:
@@ -611,7 +651,7 @@ def _ralplan_cmd(args: Any) -> int:
 def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     """Attach arguments and handlers for Pre-HG1, interview, ralplan, graph, SPICE, and schema subcommands."""
     iv_chk = parsers['interview-check']
-    iv_chk.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v2)')
+    iv_chk.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v3)')
     iv_chk.add_argument(
         '--skip-interview',
         action='store_true',
@@ -662,6 +702,20 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     iv_cmd.add_argument('--json', action='store_true')
     iv_cmd.set_defaults(handler=_interview_cmd)
 
+    for name in ('hg1-precheck', 'work-controls'):
+        diagnostic = parsers[name]
+        diagnostic.add_argument('--root', type=Path, default=Path.cwd())
+        diagnostic.add_argument('--revision')
+        diagnostic.add_argument('--json', action='store_true')
+        diagnostic.set_defaults(handler=_diagnostic)
+    parsers['hg1-precheck'].add_argument('--intent', type=Path)
+    parsers['hg1-precheck'].add_argument('--evidence', type=Path, help='Display a matching ralplan-evidence report (diagnostic only)')
+    control = parsers['work-controls']
+    control.add_argument('--work', required=True)
+    control.add_argument('--check', required=True)
+    control.add_argument('--diagnostic', action='store_true', required=True)
+    control.add_argument('--timeout', type=int)
+
     rp_ev = parsers['ralplan-evidence']
     rp_ev.add_argument('--root', type=Path, default=Path.cwd())
     rp_ev.add_argument('--intent', type=Path, help='Preview coverage of an external IntentSpec without changing evidence status')
@@ -680,15 +734,10 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
         '--check-mode',
         choices=('full', 'fast'),
         default='full',
-        help='fast for intermediate steps (cannot reach consensus) or full (mandatory before consensus)',
+        help='fast for intermediate checks only or full for HG1 dossier readiness',
     )
     rp_ev.add_argument('--cache-dir', type=Path, help='optional external cache directory for unchanged per-Work controls (V-20)')
     rp_ev.add_argument('--no-cache', action='store_true', help='force full re-execution ignoring --cache-dir')
-    rp_ev.add_argument(
-        '--pre-hg1-budget-ledger',
-        type=Path,
-        help='optional external HMAC-verified Pre-HG1 cumulative CPU budget ledger path (H-1 / K-50)',
-    )
     rp_ev.add_argument('--output', type=Path, help='external output path for ralplan_evidence.json')
     rp_ev.add_argument(
         '--progress-out',
@@ -700,7 +749,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
 
     rp_chk = parsers['ralplan-check']
     rp_chk.add_argument('--root', type=Path, default=Path.cwd())
-    rp_chk.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v2); omit with --skip-interview')
+    rp_chk.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v3); omit with --skip-interview')
     rp_chk.add_argument(
         '--skip-interview',
         action='store_true',
@@ -726,7 +775,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h1_doc.add_argument('--previous-dossier', type=Path, help='optional previous review directory for comparison only')
     h1_doc.add_argument('--condition-diff', type=Path, help='optional full pre-hg1-diff JSON for display only')
     h1_doc.add_argument('--root', type=Path, default=Path.cwd())
-    h1_doc.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v2); omit with --skip-interview')
+    h1_doc.add_argument('--intent', type=Path, help='IntentSpec JSON (prism.intent-spec/v3); omit with --skip-interview')
     h1_doc.add_argument(
         '--skip-interview',
         action='store_true',
@@ -738,11 +787,6 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h1_doc.add_argument('--bayesian-priors', type=Path, help='optional prior Epoch bayesian_priors.json')
     h1_doc.add_argument('--visuals-dir', type=Path, help='optional directory of custom SVG diagrams')
     h1_doc.add_argument('--revision', help='Git commit SHA (default: HEAD)')
-    h1_doc.add_argument(
-        '--pre-hg1-budget-ledger',
-        type=Path,
-        help='optional external HMAC-verified Pre-HG1 cumulative CPU budget ledger path for Kickoff Card (H-1 / K-50)',
-    )
     h1_doc.add_argument('--max-ambiguity-permille', type=int, default=None)
     h1_doc.add_argument('--min-dimension-clarity-permille', type=int, default=None)
     h1_doc.add_argument(
@@ -801,7 +845,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     sc_cmd.add_argument('--work', help='optional Work ID to bind write_scope file enum on work_design_patch')
     sc_cmd.add_argument('--donors', help='optional comma-separated eligible Meso donor Work IDs')
     sc_cmd.add_argument('--input', default='-', help='JSON payload path or - for stdin (used with --validate)')
-    sc_cmd.add_argument('--review-context', type=Path, help='current iteration and open IDs for --validate critic_review')
+    sc_cmd.add_argument('--review-context', type=Path, help='current evidence and role-specific IDs for Critic or Challenger')
     sc_cmd.add_argument('--layer0', type=Path, help='optional same-candidate Layer-0 for --validate hg2_reviewer_audit')
     sc_cmd.add_argument('--json', action='store_true')
     sc_cmd.set_defaults(handler=_schema_cmd)

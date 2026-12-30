@@ -20,7 +20,7 @@
 PRISM 本体は **チップ・PDK 非依存** のガバナンスエンジンです。チップ固有の PDK 設定やテストベンチは PRISM 本体へ入れず、必ずテンプレート派生のチップリポジトリ側へ置きます：
 
 1. **チップリポジトリ作成**: ネイティブ Linux 領域に `prism-chip-template-public` から独立したチップリポジトリを作成する。
-2. **Pre-HG1 準備**: `governance/{dag.yaml, contract.json, budget.yaml, floorplan.yaml, plan.json}`（`compute_budget`・`abort_policy`・各 Work の `oracle_cmd` を含む）と `prism.json`（異ベンダーモデル）を定義し、`verify/run_l1.py` / `verify/run_work.py` に対象 PDK/EDA を接続する。
+2. **Pre-HG1 準備**: `governance/{dag.yaml, contract.json, budget.yaml, floorplan.yaml, plan.json}`（`design_contract`・`abort_policy`・各 Work の `oracle_cmd` を含む）と `prism.json`（異ベンダーモデル）を定義し、`verify/run_l1.py` / `verify/run_work.py` に対象 PDK/EDA を接続する。
 3. **HG1 審査と凍結**: 決定論的に生成された `HG1_REVIEW.md` と `hg1_manifest.json` を確認し、チャット承認 `trustful`（`prism hg1-trustful --mode chip --decision Approve --confirm-subject <subject_sha256>` → `prism hg1-trustful --mode chip --activate`）または YubiKey `Strict` で署名後、`prism hg1-decision --mode chip --activate` で `governance/` と `verify/` を凍結する。
 4. **Micro / Meso ループ**: Pi の `workflows/refine-block.js`（`{"node":"<WorkID>","base":"<HG1凍結SHA>","repo_id":<REPO_ID>}`）または `prism oracle-work` / `prism oracle-dag` で反復改良する。Builder は `workspace/cells/<WorkID>/` のみ編集可能で、PRISM 本体は HG1 凍結コミットの `verify/` だけを読出専用で隔離実行して Atomic Gate・予算保存則・別ベンダー Reviewer 監査・Level 1 ECO を判定する（`verify/` や `governance/` への変更は実行前に fail-closed 拒否）。
 5. **3 層 HG2 テープアウト裁定**: Layer 0 決定論的 CI（`CanTapeout`）→ Layer 1 異ベンダー Reviewer（`REVIEWER_AUDIT.md`, Veto 権のみ）→ Layer 2 人間最終裁定（`HG2_DOSSIER.md`: `APPROVE_TAPEOUT` / `SCRAP_AND_REBUILD` / `ECO_ROLLBACK_TO_HG1` / `REJECT_TO_ITERATE` / `ABORT_PROJECT`、チップ外 YubiKey 署名）。
@@ -105,11 +105,11 @@ pi --offline --list-models
 ## Step 3: 同期・厳格診断・ダッシュボード起動
 
 **推奨の汎用テンプレート経路（`prism-chip-template-public`、`mode: "chip"`）**：
-1. `https://github.com/eleva4890/prism-chip-template-public.git` を `$CHIP` に clone する。
+1. テンプレートは upstream として取得します。 `git clone --origin upstream https://github.com/eleva4890/prism-chip-template-public.git "$CHIP"`。origin はチップ専用リポジトリを準備した後に登録します。ローカル準備中は送信しません。
 2. `prism.json` に起動ユーザー環境の `pi --offline --list-models` から選んだ異ベンダー `models` と、40 桁固定の `PRISM_CI_SHA` を記入する。
 3. `"$PRISM_CLI" sync --root "$CHIP"` を実行し、`.pi/pi-extensible-workflows/settings.json`（`modelAliases`）・5 本の `workflows/*.js`・SHA 固定版 `.github/workflows/prism-ci.yml` を生成する。
 4. `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode chip --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` を **実際に Pi を起動するユーザー** で確認して初回コミットする（専用環境への固定版配置には管理者スクリプト `tools/worker/provision-release.sh` を使用）。
-   - `project_trust` が `FAIL` になる場合（`.agents/skills/` や `.pi/*` を含む未信頼リポジトリ）：対話モードの Pi を一度このリポジトリで起動して `/trust` を承認するか、1 回限りの実行では `prism launch ... -- --approve`（`-a`）を明示指定する。
+   - `project_trust` が `FAIL` になる場合（`.agents/skills/` や `.pi/*` を含む未信頼リポジトリ）：対話モードの Pi を一度このリポジトリで起動して `/trust` を承認するか、1 回限りの実行では `prism launch ... -- --approve`（`-a`）を明示指定する。 この一時許可はその起動に限ります。単独の `prism doctor --strict` の `project_trust` 判定は変わりません。Worker の隔離要件、外部送信の許可、HG1・HG2 の承認は別に確認します。
 
 **同梱 `mock` / `undine` を新規初期化する場合**のみ、[Bootstrap](../BOOTSTRAP.ja.md) の §2〜6 に従って `prism init` → `prism sync --check` → `prism doctor --strict` → 初回コミット（`bootstrap/prism-v031`）を実行する。
 
@@ -121,6 +121,25 @@ pi --offline --list-models
 
 ## Step 4: Pi へのハンドオフと統一 Pre-HG1 フロー
 
+### 審議前に何を確かめるか
+
+HG1は、リスクと検証責任を明らかにして設計開始を判断する場です。全員の賛成や指摘ゼロを待ちません。機械検査に不足があれば修正します。反対意見は原票とともに示し、重大異議と未確定前提の受容は承認者に委ねます。
+
+新規の正式凍結には [設計契約](rev51-design-contract.ja.md) が必要です。[合成例](../packages/prism-cli/tests/test_rev51_contract.py) の make_plan と対照入力を参照し、Interview の要求 ID を plan.json の design_contract に対応付けます。診断だけなら準備中でも進められます。
+
+| 対象 | HG1 前 | 実装中 | HG2 |
+|---|---|---|---|
+| 基本機能 | Walking Skeleton を動かす | 実装と比較 | 最終候補で確認 |
+| DRC・LVS・PEX | 必須登録した検査の識別能力を小さな対照例で確認 | レイアウト、接続、抽出結果を検査 | 最終 GDS と抽出後の性能を確認 |
+| PVT・MC | 条件・評価方法・検証器を確認 | 段階的に測定 | 凍結した全条件の証拠を照合 |
+
+最終 GDS や PEX 後の製品性能は HG1 で要求しません。ただし後工程の義務を同じ Work の required_checks に結び付けると、その検査の対照は HG1 前から必要です。例として最終配線の RC 確認を義務に採用したら、HG1 前に RC 欠落を識別し、HG2 で最終候補の抽出原本と照合します。対照が足りない場合も検査を削除しません。
+
+- 作業開始時に prism doctor --worker で非特権 Controller、Rootless Docker、固定イメージを確認します。ローカル機械検査の成功だけでは独立審議を開始できません。不足時は [専用環境の手順](worker-isolation.ja.md) に従い、同じコミットと固定 EDA を用意します。
+- prism hg1-precheck --intent PATH --json で固定コミットの対照一覧と不足を確認します。作業ツリーを読む doctor と異なる場合は対象差分を確認してコミット後に再診断します。 --evidence PATH で ralplan-evidence の記録を指定すると、同一コミット・入力の対照結果や成立性を参照できます。照合は入力の一致のみで、結果の正しさは保証しません。
+- 検査別の対照は prism work-controls --diagnostic --work W_dac --check drc --json で試せます。結果は診断専用です。正式審議には全必須対照を実行します。
+
+
 ### 審査資料の言語
 
 依頼者が読む言語を `--lang ja` または `--lang en` で指定します。設計説明や編集補足は希望言語で記載し、監査意見の原文と出所を残してください。両言語で発行するときは別々の出力先に作成し、初見の読み手が反対意見、未確認範囲、承認権限を同じように理解できるか確認します。言語ごとの再審議や追加の署名は不要です。
@@ -131,7 +150,7 @@ pi --offline --list-models
 - [Worker 隔離](worker-isolation.ja.md) に沿って環境変数（`PRISM_ENGINE_SHA`、`PRISM_CI_SHA`、`PRISM_MODE`、`PRISM_CLI`、`PRISM_WORKER_IMAGE`、`PRISM_STATE_DIR`）を設定し、`bash "$ENGINE/packages/pi-extension/start.sh"` で Pi を起動。
 - Pi 起動直後にチップ名と `/prism-dashboard`・`workflows/pre-hg1.js` の案内が表示される。`/prism-dashboard` でライブ画面を開き、`/prism-status` で 5 ワークフロー登録を確認する。
 - **統一 Pre-HG1 入口（仕様が曖昧なら `prism-interview` は必須、`skip_interview: true` は明示的な人間判断、`prism-ralplan` は HG1 必須）**：
-  1. 仕様に曖昧さがある場合は `prism-interview` でチップ外の `intent.json` を作成し、`prism interview-check --intent <path> --root . --json` で確認する（`intent_path` も `skip_interview: true` も未指定の場合は自動スキップせず `INTERVIEW_REQUIRED` で停止）。仕様に曖昧さが無いことを人間が確認した上で明示的に省略する場合のみ `governance/` の必須 6 項目（PDK・数値フロアプラン境界・数値 `must` 仕様・計算予算上限・PVT/検証条件・I/F・トレードオフ方針）を揃えてコミットし、`{"skip_interview":true}` を指定する。
+  1. 仕様に曖昧さがある場合は `prism-interview` でチップ外の `intent.json` を作成し、`prism interview-check --intent <path> --root . --json` で確認する（`intent_path` も `skip_interview: true` も未指定の場合は自動スキップせず `INTERVIEW_REQUIRED` で停止）。仕様に曖昧さが無いことを人間が確認した上で明示的に省略する場合のみ `governance/` の必須 5 項目（PDK・数値フロアプラン境界・数値 `must` 仕様・PVT/検証条件・I/F・トレードオフ方針）を揃えてコミットし、`{"skip_interview":true}` を指定する。
      聞き取り完了・明示省略の時点では設計意図の確認までです。チャット・Pi・保存済み面接からの再開のいずれも、`interview` または `interview-check` の JSON にある `next_step.id=prepare_evidence` に従い、まず既存の入力と取得済みの証拠を確認します。編集が許可範囲外でも、不足事項・担当・次の作業を報告し、未確認の項目は明示します。`owner: ai` は担当を示し、自動で作業を開始しません。
      許可範囲内で回答をチップ固有の制約、判定条件、対照例に落とし込み、雛形の Oracle に実測処理を接続します。GDS 等の作成担当は人間・外部ツールとし、同じ権限・Oracle・証拠検査を適用します。
   2. 初期の `governance/*` と `verify/*`（未実装 Work 用の対照フィクスチャ `verify/fixtures/<Work>/{good,bad}/` またはチェック別 `verify/fixtures/<Work>/checks/<check>/{good,bad}/` を含む）をコミットする。
@@ -140,7 +159,7 @@ pi --offline --list-models
      自律修正ではチップ外の `cache_dir` または `resume_dir` が必須です。Work 探索の `trial_ledger` を含め、継続時は同じ記録先を使います。Dashboard の受領表示は Pi への引渡しを示します。完了は処理結果で確認してください。
   4. 審議完了（`READY_FOR_HG1_DOSSIER`）後、`prism hg1-dossier` で `hg1_manifest.json` とレビュー資料を生成し、**承認モード**（ローカル端末鍵 [trustful モード](trustful-hg1.ja.md) またはハードウェア [Strict（YubiKey）](yubikey-hg1.ja.md)）で **`ralplan.json` と `hg1_manifest.json` を束縛して** HG1 を署名・凍結する（インタビューを省略した場合は承認側にも `--skip-interview` の明示指定が必須となり、署名対象 subject に記録される）。
 
-`prism.ralplan/v2` の `REVIEW_COMPLETE` は監査の実施完了を示します。`ralplan-check` が合格したら、REVISE・REJECT・Oracleの重大指摘を含め、全巡の記録を `HG1_REVIEW.md` で所有者に提示してください。両フラグが false の前提は全巡分を確認し、異議とまとめて本人が明示受容した場合のみ `--accept-review-dissent <review_acceptance_sha256>` を指定します。予算の増額は含みません。該当前提がなく `review_dissent_count` が正の場合、チャット承認には本人の明示的な一括受容と、対象に一致する `--accept-review-dissent <review_dissent_sha256>` が必要です。必須検査とHG2の合否条件は免除されません。v1記録を移行するには再審議してください。
+`prism.ralplan/v2` の `REVIEW_COMPLETE` は監査の実施完了を示します。`ralplan-check` が合格したら、REVISE・REJECT・Oracleの重大指摘を含め、全巡の記録を `HG1_REVIEW.md` で所有者に提示してください。`owner_assumption_count` が 1 以上なら、未確定の前提を全巡分確認し、異議とまとめて本人が明示受容した場合のみ `--accept-review-dissent <review_acceptance_sha256>` を指定します。予算の増額は含みません。該当前提がなく `review_dissent_count` が正の場合、チャット承認には本人の明示的な一括受容と、対象に一致する `--accept-review-dissent <review_dissent_sha256>` が必要です。必須検査とHG2の合否条件は免除されません。v1記録を移行するには再審議してください。
 
 ### 引継ぎの実戦テスト
 
@@ -175,10 +194,18 @@ pi --offline --list-models
 }
 ```
 
-- **途中ステップの高速化**：`workflows/pre-hg1.js` に `fast_check_steps: true` と `cache_dir`（または CLI に `--check-mode fast --cache-dir <dir>`）を渡すと、途中ステップのオラクルに `PRISM_CHECK_MODE=fast` が渡ります。合意直前にはキャッシュ無しの `full` 全件再検証が必ず走ります。
+- **途中ステップの高速化**：`workflows/pre-hg1.js` に `fast_check_steps: true` と `cache_dir`（または CLI に `--check-mode fast --cache-dir <dir>`）を渡すと、途中ステップのオラクルに `PRISM_CHECK_MODE=fast` が渡ります。独立審議の完了前にはキャッシュ無しの `full` 全件再検証が必ず走ります。
 - **負例フィクスチャの厳格化**：空 JSON `{}` や構文破壊による疑似 Fail は fail-closed 拒否されます。物理的に連動して複数チェックが落ちる場合は `verify/fixtures/<Work>/checks/<check>/expected-fail.json`（`{"expected_fail_checks": ["A", "B"]}`）または `atomic_gates.<Work>.expected_fail_checks` に宣言してください。
 - **原仕様トレーサビリティ（`governance/spec_traceability.json`）**：任意の `prism.spec-traceability/v1` に原仕様の P0 項目（`id`・`source_ref`・`parameter`・`bound_check` または `exclusion_rationale`）を列挙すると、未紐付け項目がある限り `PND-SPEC-TRACEABILITY` で HG1 凍結をブロックします。
 - **条件緩和の個別承認**：`base_revision`（実行間で自動記憶）に対し正当な緩和のみ許可する場合は、`allow_relaxation: true` ではなく項目単位の `approved_relaxations: [{"file": "...", "target": "...", "before": "...", "after": "..."}]` を指定してください。
+
+### 設計判断と段階的な置換
+
+重大な仮定は「外れたときの再設計範囲」「今できる手計算・小規模解析」「後で確認する理由と撤退条件」の順で比較します。参照できた資料と未確認の引用元を分け、設計側の反証と元の異議を並べます。検査の対照値は条件と基準がそろった場合だけ示します。最終製品の測定とは区別してください。正式な義務は署名前に `design_contract.obligations` に採用し、契約を変更したら再審議します。
+
+汎用 `chip` でもUndineを利用できます。端子の意味と共有テストベンチを保ち、`substitute` で機能モデルからPDK受動素子、トランジスタへ順に置換します。段階ごとにネットリストを出力して同じ刺激と測定方法で比較し、最終GDSからのPEX後にも確認します。理想電源やバッファの残存は、許容する理想化・`model_interpretations`・検証義務と実測で確認します。代替ビューアも利用できます。
+
+HG1有効化後は署名済み検証器を配布・同期し、`refine-block` で探索、`oracle-dag` で正式検査、`hg2-layer0` で照合、Piの `tapeout-gate` で独立監査、`hg2-dossier` で審査資料を作成します。本人による判断は別途必要です。`sync` の前に旧版の記録を保存してください。配布ピンだけの更新でも、対象コミットが変われば再検査・再審議が必要です。既存の凍結は固定版のまま運用します。
 
 ## モデル変更・旧テンプレートからの移行
 

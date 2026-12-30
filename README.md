@@ -5,7 +5,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-22c55e"></a>
-  <img alt="Status: Alpha (Non-Production)" src="https://img.shields.io/badge/status-alpha%20%C2%B7%20non--production-e6c88f">
+  <img alt="Status: Release candidate (Non-Production)" src="https://img.shields.io/badge/status-release%20candidate%20%C2%B7%20non--production-e6c88f">
   <img alt="Isolation: Rootless Docker" src="https://img.shields.io/badge/isolation-rootless%20docker-0ea5e9">
   <img alt="Formal Proofs: Lean 4" src="https://img.shields.io/badge/formal%20proofs-Lean%204%20(HG1%20%C2%B7%20HG2%20%C2%B7%20Budget%20%C2%B7%20DAG)-2dd4bf">
   <img alt="Signing: YubiKey WebAuthn" src="https://img.shields.io/badge/signing-YubiKey%20WebAuthn-f59e0b">
@@ -16,25 +16,25 @@
 <p align="center">
   <strong>English</strong> ·
   <a href="README.ja.md">日本語</a> ·
-  <a href="#design-review-samples">Review samples</a> ·
   <a href="#seven-pillars-and-trust-foundations">7 Pillars & Foundations</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#design-review-samples">Review samples</a> ·
   <a href="#documentation">Documentation</a> ·
   <a href="#current-scope">Current Scope</a> ·
   <a href="SECURITY.md">Security</a> ·
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-[![PRISM dashboard showing W_frontend passing, the budget check on hold and submission blocked](docs/images/dashboard-en.png)](docs/images/dashboard-en.png)
+[![PRISM dashboard showing W_frontend passing, the physical budget check on hold and submission blocked](docs/images/dashboard-en.png)](docs/images/dashboard-en.png)
 
-**Dashboard · Mock demo.** The front-end block passed its checks. The project budget check is still on hold, and submission remains blocked. [Watch the workflow](docs/images/prism-dag-hero.gif) · [Run the dashboard](docs/dashboard.md)
+**Dashboard · Mock demo.** The front-end block passed its checks. The physical budget check is still on hold, and submission remains blocked. [Watch the workflow](docs/images/prism-dag-hero.gif) · [Run the dashboard](docs/dashboard.md)
 
 ## Overview
 
-**PRISM** solves the fundamental bottleneck of traditional semiconductor Stage-Gate methodologies in the era of AI-driven design: it enables **high-speed autonomous AI circuit exploration** while guaranteeing **human-reviewable, auditable mixed-signal IC quality**.
+**PRISM** helps engineers review mixed-signal IC designs explored by AI. Verifiers measure the design and PRISM checks the results against the frozen criteria. The design authority decides whether to proceed after reviewing the evidence and remaining uncertainties.
 
-Conventional Stage-Gate flows place human sign-off gates after every sub-phase, creating human-wait stagnation that throttles AI iteration speed. Simply removing gates, however, exposes tapeouts to subjective AI self-grading, reward hacking, silent coupling regressions, and late-stage physical/budget overruns. PRISM resolves both problems through **seven architectural pillars** anchored by **three tamper-resistant trust foundations**: **rootless isolated execution**, **hardware cryptographic signing (YubiKey WebAuthn)**, and **machine-checked formal proofs (Lean 4)**.
+At **HG1**, reviewers identify unmeasured properties, record dissent and assign responsibility for later checks before freezing the design contract. At **HG2**, each obligation is checked against evidence from the final candidate. Accepting a risk at HG1 does not waive a required check.
 
 - **Four strict package boundaries**:
   - `prism_core`: Pure policy, Physical-Merkle Graph Compiler, Dependency-Frontier state machine, budget conservation, Evidence Graph, Bayesian regret stopping, canonical integer JSON Schemas, and gate decision kernels (zero I/O, zero floats, formally cross-checked against Lean 4).
@@ -43,47 +43,22 @@ Conventional Stage-Gate flows place human sign-off gates after every sub-phase, 
   - `packages/pi-extension`: Narrowing-only guard hooks, disposable rootless worker isolation, dynamic frontier scheduling, proof-bound structured subagents, and cross-vendor review orchestration.
 
 > [!IMPORTANT]
-> PRISM is research-stage alpha software and **does not authorize tapeout or manufacturing submission** (`can_tapeout` is always `false` in the current release). Local personal ledgers cannot detect full-disk rollback.
-
-## Design review samples
-
-These screenshots show two independent synthetic LDO examples. The dashboard controls can switch between English and Japanese. Each report keeps the language selected when it was generated. [View the Japanese samples](README.ja.md#審査資料の例)
-
-### HG1 · Should design work begin?
-
-Both mandatory requirements have assigned checks. The design target still needs one. The design authority can review the plan now, while circuit performance remains unverified.
-
-[![HG1 design review awaiting a decision, with 2 of 2 requirements and 0 of 1 targets mapped to checks](docs/images/hg1-en.png)](docs/images/hg1-en.png)
-
-### HG2 · What blocks tapeout?
-
-At the SS corner with a 1 mA load, the phase margin is **38.5°**, **11.5° below** the 50° minimum. All nine PVT conditions tested passed, but 36 remain untested. None of the 1,000 planned Monte Carlo runs have started.
-
-[![HG2 decision summary showing the phase margin violation and incomplete PVT and Monte Carlo coverage](docs/images/hg2-en.png)](docs/images/hg2-en.png)
-
-<details>
-<summary>Inspect the phase margin plot</summary>
-
-The engineering view expands the vertical axis to show the worst point below the original 40° axis limit. The shaded region marks values below the 50° requirement.
-
-[![Phase margin versus load current with the 38.5° worst point below the 50° limit](docs/images/plot-en.png)](docs/images/plot-en.png)
-
-</details>
+> This release candidate **does not authorize tapeout or manufacturing submission**. The node flag `can_tapeout` and Layer 0 aggregate `all_can_tapeout` report technical readiness. Trustful pre-ship verification is a rehearsal with `can_ship=false`. Local personal ledgers cannot detect full-disk rollback.
 
 ## Seven Pillars and Trust Foundations
 
 ### The 7 Architectural Pillars
 
 1. **Two Hard Gates Only (`HG1` & `HG2`) — Eliminating Stage-Gate Stagnation**:
-   Human wait states are reduced to exactly two sovereign checkpoints: **HG1** (freezing specifications, interfaces, verification testbenches, compiled DAG plan, and budgets *before* committing heavy compute/EDA resources) and **HG2** (the final pre-tapeout sign-off decision). Intermediate phases never stall waiting for human meetings.
+   The two routine approvals are **HG1** (design contract freeze) and **HG2** (tapeout readiness). Changes to requirements and exceptions follow their own approval procedures.
 2. **Parallel Execution via Acyclic Merkle DAG & Dependency-Frontier Scheduling**:
    Chip development is statically compiled into an acyclic graph separating execution prerequisites (`unlock`) from data-validity dependencies (`bind`), proving pairwise `write_scope` disjointness and multi-hop transitive overlays. Independent `Work` blocks run dynamically on a **Dependency-Frontier scheduler** (no global wave barriers), cascading `0ms` Merkle **early cutoff** when bound port digests remain unchanged and selectively quarantining only transitive dependents on failure.
 3. **Self-Contained Atomic Gates**:
-   To preserve quality without intermediate human stage-gates, each `Work` node is governed by a self-contained **Atomic Gate**. Promotion requires passing all frozen contracts, full PVT corners, physical checks (DRC/LVS/PEX), `write_scope` boundaries, budget caps, and mechanical DUT hash equivalence (`dut_sha256`) as a single indivisible unit.
+   To preserve quality without intermediate human stage-gates, each `Work` node is governed by a self-contained **Atomic Gate**. Promotion requires passing all frozen contracts, the frozen PVT conditions, required physical checks (DRC/LVS/PEX), `write_scope` boundaries, budget caps, and mechanical DUT hash equivalence (`dut_sha256`) as a single indivisible unit.
 4. **Deterministic CI/CD, Guard Hooks, Structured Output & Evidence Graph**:
    Subjective AI judgment is excluded from pass/fail decisions. Runtime Pi Guard Hooks strip arbitrary shell and filesystem tools from subagents; terminating results are quarantined through **canonical integer JSON Schemas** with bounded schema-only repair (`prism schema`); frozen `verify/` testbenches execute read-only (`0o400`/`0o500`) in isolated sandboxes and CI; and the 2-tier **Evidence Graph $G$** (`P = T(G, Q, H)`) structurally forbids `origin: ai_unverified` prose from emitting `verifies` edges or hiding risks.
-5. **Walking Skeleton (`G1`) & Dual-Layer Budget Governance**:
-   Early-to-late rework risk is mitigated before exploration begins. Every `Work` unlock path is dominated by `G1_walking_skeleton` (end-to-end PDK/EDA flow readiness check + Feasibility Study requiring `>= 15%` physical reserve), while exact integer **Physical Budgets** (`Sum` / `RSS` conservation with protected reserves) and **Compute Budgets** (token / CPU / USD caps and abort thresholds) help reduce the risk of exceeding area, power, or cost limits.
+5. **Walking Skeleton (`G1`) and exploration limits**
+   Before any `Work` starts, G1 checks the minimal functional model and its connections, the PDK/EDA execution path, verifiers and physical feasibility. Physical budgets (`Sum` / `RSS`) reserve 15% by default. Document any alternative in `reserve_policy`. Per-Work attempt limits and exit criteria govern exploration. CPU time is recorded for reference.
 6. **Explicit 3-Tier Loops on the DAG (Bayesian Uncertainty Reduction & Regret Minimization)**:
    Three nested loops improve quality iteratively without introducing cycles into the outer DAG: **Micro Loop** (intra-Work sizing & layout↔PEX convergence recorded in an external hash-chained Trial Ledger), **Meso Loop** (bounded Level-1 inter-Work budget slack transfer accounting for downstream `Stale` rework cost), and **Macro Loop** (cross-Epoch architecture pivot, EDV guard distillation, and killer-corner prior calibration). Loop termination and escalation are governed by conjugate Bayesian uncertainty reduction and **Expected Regret Minimization** ($\Delta \mathfrak{R} = \text{EVI} - c$).
 7. **Strict Subagent Privilege Separation**:
@@ -110,7 +85,7 @@ The seven pillars rest on three concrete, tamper-resistant security and verifica
 flowchart LR
     subgraph PRE["Pre-HG1: Disambiguation & Independent Review"]
         IV["prism-interview (Ambiguity <= 15%)"]
-        RP["prism-ralplan (Feasibility >= 15% + G1 Skeleton + Graph Compiler)"]
+        RP["prism-ralplan (physical reserve + G1 + Graph Compiler)"]
         IV --> RP
     end
 
@@ -142,8 +117,8 @@ flowchart LR
 
 1. **Try the zero-dependency local demo**: Run the command in [Quick Start](#quick-start) below to experience Atomic Gate budget overflow detection and re-measurement without a chip repo, Pi, EDA tools, or model credentials.
 2. **Create a chip repository from `prism-chip-template-public`**: Keep chip-specific PDKs, testbenches (`verify/`), contracts (`governance/`), and DUTs (`workspace/cells/<WorkID>/`) in your own chip repo — PRISM Core stays chip-agnostic (see [Agent Onboarding](docs/agent-onboarding.md) and [Bootstrap](BOOTSTRAP.md)).
-3. **Pre-HG1 (`prism-interview` → `prism-ralplan`) & HG1 Freeze**: Disambiguate the 6 IC specification dimensions (`prism interview-check`, ambiguity `<= 15%`), run the independent `ralplan` review coupling deterministic **Feasibility Study** (`>= 15%` physical budget reserve), **Walking Skeleton** + 1-byte `write_scope` tamper probe (`prism ralplan-evidence`), executable Pre-Mortem testbench locks, and cross-vendor Critic audit, then inspect the cognitive PDR review sheet (`prism hg1-dossier`) and approve Exploration Authorization via [trustful](docs/trustful-hg1.md) or [Strict](docs/yubikey-hg1.md) (YubiKey) to freeze `G1`.
-4. **Micro / Meso Loops & 3-Layer HG2**: Run Work exploration strictly inside `write_scope` against frozen `verify/` oracles (`prism.work-measurement/v1`), audit physical budgets / [Level 1 ECO](packages/prism-cli/examples/atomic/BUDGET.md), and conclude with the 3-layer [HG2](docs/hg2.md) gate (CI → cross-vendor Reviewer Veto → human hardware sign-off).
+3. **Review the design contract (HG1).** Check requirements with `prism interview-check` and identify gaps with `prism hg1-precheck`. After `prism ralplan-evidence` and independent deliberation, generate the review with `prism hg1-dossier`. Dissent can remain open for human review. Starting work requires explicit acceptance of applicable risks and approval under [Trustful](docs/trustful-hg1.md) or [Strict](docs/yubikey-hg1.md).
+4. **Explore and review the final candidate (HG2).** The Builder edits only within `write_scope`. PRISM runs approved verifiers in isolation, checks [physical budgets and Level 1 ECO](packages/prism-cli/examples/atomic/BUDGET.md), and brings the evidence to [HG2](docs/hg2.md) for automated checks, independent review and human sign-off.
 
 ## Quick Start
 
@@ -159,7 +134,7 @@ To inspect the pre-approval decision brief, see the [Walking Skeleton demo](pack
 
 ### Start with Your Coding Agent (Claude Code / Codex / Antigravity)
 
-> **Compute usage and costs** — Even with a PRISM budget, repeated AI design iterations and verification runs can waste computing resources and incur unexpected API charges, so check each provider’s limits and monitor usage.
+> **External services.** Get permission before sending data externally. PRISM does not enforce spending, token or CPU time limits. Check provider limits and monitor usage.
 
 If you opened PRISM through a coding agent, paste a prompt like:
 
@@ -167,10 +142,35 @@ If you opened PRISM through a coding agent, paste a prompt like:
 
 See [Agent Onboarding](docs/agent-onboarding.md) for the full 4-step handoff from your host agent into Pi, including supported model providers (`openai` / `openai-codex`, `anthropic`, `google` / `google-vertex` / `google-ai-ultra` / `google-gemini-cli`, and pinned OpenRouter Gemini IDs).
 
+## Design review samples
+
+These screenshots show two independent synthetic LDO examples. The dashboard controls can switch between English and Japanese. Each report keeps the language selected when it was generated. [View the Japanese samples](README.ja.md#審査資料の例)
+
+### HG1 · Should design work begin?
+
+The automated checks passed, but startup at minimum supply voltage remains unverified. An independent reviewer objects to starting work. The design authority can explicitly accept that risk or send the plan back for revision.
+
+[![HG1 awaiting a decision after automated checks passed, with an objection about startup at minimum supply voltage](docs/images/hg1-en.png)](docs/images/hg1-en.png)
+
+### HG2 · What blocks tapeout?
+
+At the SS corner with a 1 mA load, the phase margin is **38.5°**, **11.5° below** the 50° minimum. All nine PVT conditions tested passed, but 36 remain untested. None of the 1,000 planned Monte Carlo runs have started.
+
+[![HG2 decision summary showing the phase margin violation and incomplete PVT and Monte Carlo coverage](docs/images/hg2-en.png)](docs/images/hg2-en.png)
+
+<details>
+<summary>Inspect the phase margin plot</summary>
+
+The engineering view expands the vertical axis to show the worst point below the original 40° axis limit. The shaded region marks values below the 50° requirement.
+
+[![Phase margin versus load current with the 38.5° worst point below the 50° limit](docs/images/plot-en.png)](docs/images/plot-en.png)
+
+</details>
+
 ## Documentation
 
 > [!NOTE]
-> All operational guides and technical references under `docs/` and `packages/` are maintained in both English (`*.md`) and Japanese (`*.ja.md`). See [README.ja.md](README.ja.md) for the Japanese index.
+Most guides are available in both languages. The [Stage 0 specification](docs/Stage0.md) and [review evidence reference](docs/review-evidence.md) are in English. See [README.ja.md](README.ja.md) for the Japanese index.
 
 | Goal | Reference |
 |---|---|
@@ -182,7 +182,7 @@ See [Agent Onboarding](docs/agent-onboarding.md) for the full 4-step handoff fro
 | Isolated Pi Worker & review workflow | [Worker Isolation](docs/worker-isolation.md) → [Pi Extension Guide](packages/pi-extension/README.md) |
 | Local DAG & budget monitor | [PRISM Dashboard](docs/dashboard.md) |
 | Real EDA measurements (Undine) | [Stage 0 Spec](docs/Stage0.md) · [Undine Adapter Guide](packages/prism-cli/adapters/undine/README.md) |
-| HG1, isolated CI runners & DAC Work | [Undine HG1](docs/undine-hg1.md) · [Runner Qualification](docs/runner-qualification.md) → [DAC Work](docs/undine-work.md) |
+| Fixed reference designs (`undine`), isolated CI runners & DAC Work | [Undine HG1](docs/undine-hg1.md) · [Runner Qualification](docs/runner-qualification.md) → [DAC Work](docs/undine-work.md) |
 | Approval modes & formal proofs | [Personal HG1](docs/personal.md) · [Strict (YubiKey)](docs/yubikey-hg1.md) · [trustful](docs/trustful-hg1.md) · [HG1 Lean 4 Proof](docs/hg1-proof.md) · [Budget Lean 4 Proof](docs/budget-proof.md) · [DAG Lean 4 Proof](docs/dag-proof.md) |
 | Hardware key testing | [YubiKey Probe](docs/yubikey-probe.md) · [Isolated Device Acceptance](docs/yubikey-acceptance.md) |
 | Multi-Work ECO, Epoch & HG2 | [Buffer Bank (M4–M6)](docs/buffer-bank.md) · [HG2 Tapeout Gate (M7)](docs/hg2.md) · [Epoch Transition (M8)](docs/epoch.md) |
@@ -191,7 +191,33 @@ See [Agent Onboarding](docs/agent-onboarding.md) for the full 4-step handoff fro
 
 ## Current Scope
 
-New generic-chip freezes require a [design contract and signed verifier distribution](docs/rev51-design-contract.ja.md) in Epoch 1. This path is experimental. Keep existing freezes on their pinned engine. Diagnosis and interview can start before the contract is complete.
+HG2 reports physical margins, check execution, valid measurements, mandatory requirements passed and HG1 traceability separately. A pass at the limit has no margin. Missing HG1 evidence makes traceability unavailable.
+
+### Rev.5.3.3 assurance scope
+
+**HG2 remeasurement requires byte-identical final GDS, extracted netlist and ordinary source files.** Even a timestamp change in these files breaks the match. Numeric tolerances apply only to the measurements specified at freeze. See [design contract and source identity](docs/rev51-design-contract.md).
+
+The decision view prioritizes measured violations and zero margins. A violation observed in a partial sweep leaves the other conditions open. Stale or unqualified results are for reference only.
+
+#### Checks performed on Rev.5.3.2
+
+**The synthetic DAC4 in generic `chip` mode has reached local diagnostics with a real PDK.** Repeated extraction from the same GDS produced different PEX files. The evidence is insufficient for a tapeout decision.
+
+| Area | Verified | Limits |
+|---|---|---|
+| Framework and review dossiers | Synthetic cases exercised successful and blocked HG1 and HG2 paths. English and Japanese dossiers identify a passing value exactly at the limit as having zero margin. | Synthetic results cannot establish a physical chip’s performance or readiness for fabrication. |
+| Fresh install and upgrade | In isolated WSL environments, sync preserved the contents of `governance/`, `verify/` and `workspace/`. The rootless Docker Worker passed its checks and Pi started offline with one-time approval. | Persistent trust settings were unchanged. Only `project_trust` failed in standalone `doctor --strict`. |
+| GitHub Actions | Framework regression tests and template distribution checks ran successfully. | The derived DAC4 project stopped before measurement because the default runner lacked the required EDA tools and PDK. |
+| Synthetic DAC4 verifier | All six pre-HG1 controls passed locally with SKY130A. | These controls exercise the verifier. The final candidate requires its own measurement evidence. |
+| Synthetic DAC4 re-extraction | GDS and LVS results matched for an isolated candidate. Repeated extraction produced different resistor networks and waveforms. | Replaying a fixed extracted model cannot establish byte-for-byte reproducibility of fresh extractions. |
+
+This DAC4 has yet to undergo live-model deliberation, fresh HG1 approval, formal DAG execution, independent HG2 audit, Gatekeeper remeasurement or hardware-backed Strict signing. Results from fixed reference designs (`undine`) and test keys below confer no approval on this project. See [scope and migration](docs/rev53-release.md).
+
+### HG1 and HG2 scope
+
+**HG1 lets the design authority decide which risks to accept before exploration.** Mechanical prerequisites must pass and independent review must finish. Reviewers may dissent. Approval requires explicit acceptance of serious objections and unresolved assumptions. Freeze the scope, owner, evidence and closure criteria for later checks. HG2 checks each adopted obligation against the final candidate. Audit suggestions alone create no obligation.
+
+New generic-chip freezes require a [design contract and signed verifier distribution](docs/rev51-design-contract.md). This candidate targets Epoch 1 only. Keep existing freezes on their pinned engine. Diagnosis and interview can start before the contract is complete.
 
 Generic chip HG1 freeze and formal Work release cover Epoch 1. Later Epochs support investigation, planning and reference dossiers only. Mock and Undine reference transitions are unchanged.
 

@@ -93,6 +93,9 @@ def _oracle_dag(args: Any) -> int:
 
     from ..progress import resolve_default_progress_path
     cand = args.candidate or git(args.root, 'rev-parse', 'HEAD').decode().strip()
+    if cand == args.frozen:
+        from ..i18n import tr
+        print(tr('measure.no_change'), file=sys.stderr)
     eff_progress = args.progress_out if args.progress_out is not None else resolve_default_progress_path(args.root)
     report = run_chip_dag(
         args.root,
@@ -145,7 +148,7 @@ def _decision(args: Any) -> Any:
     if args.request_card is not None:
         return gate_card.request(args)
     from ..approval import FREEZE_ATTESTATION_DEFAULT_TTL_SEC, decide
-    return decide(
+    result = decide(
         args.root,
         args.repo_id,
         args.engine_root,
@@ -164,11 +167,20 @@ def _decision(args: Any) -> Any:
         attestation_issued_at=getattr(args, 'attestation_issued_at', None),
         attestation_ttl_sec=getattr(args, 'attestation_ttl_sec', FREEZE_ATTESTATION_DEFAULT_TTL_SEC),
     )
+    return _activated(result, args)
+
+
+def _activated(result, args):
+    if (getattr(args, 'activate', False) and getattr(args, 'mode', None) == 'chip'
+            and isinstance(result, dict) and result.get('g1_frozen') is True):
+        from ..i18n import tr
+        print(tr('measure.after_freeze'), file=sys.stderr)
+    return result
 
 
 def _trustful(args: Any) -> Any:
     from ..trustful import run
-    return run(args)
+    return _activated(run(args), args)
 
 
 def _hg2_layer0(args: Any) -> int:
@@ -183,7 +195,6 @@ def _hg2_layer0(args: Any) -> int:
         artifacts_dir=args.artifacts_dir,
         trial_ledger=args.trial_ledger,
         budget_ledger=args.budget_ledger,
-        spent_cpu_minutes=args.spent_cpu_minutes,
         allow_reused_receipts=bool(args.allow_reused_receipts),
         amendments_folder=args.amendments_folder,
         expected_signer_fingerprint=args.expected_signer_fingerprint,
@@ -612,7 +623,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     )
     o_work.add_argument('--oracle-sha256', help='expected HG1-frozen verify/ tree SHA-256')
     o_work.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path outside chip repo')
-    o_work.add_argument('--budget-ledger', type=Path, help='external compute budget accounting JSON path outside chip repo')
+    o_work.add_argument('--budget-ledger', type=Path, help='external authenticated attempt ledger path outside chip repo')
     o_work.add_argument(
         '--artifacts-out',
         type=Path,
@@ -646,7 +657,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     o_dag.add_argument('--receipts-in', type=Path, help='external Work receipts JSON for Merkle Early Cutoff')
     o_dag.add_argument('--receipts-out', type=Path, help='external output path for updated Work receipts JSON')
     o_dag.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path outside chip repo')
-    o_dag.add_argument('--budget-ledger', type=Path, help='external compute budget accounting JSON path outside chip repo')
+    o_dag.add_argument('--budget-ledger', type=Path, help='external authenticated attempt ledger path outside chip repo')
     o_dag.add_argument(
         '--artifacts-out',
         type=Path,
@@ -681,8 +692,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_l0.add_argument('--ci-run-id', help='CI run identifier (defaults to oracle-dag-<commit[:12]>)')
     h2_l0.add_argument('--artifacts-dir', type=Path, help='optional external --artifacts-out dir to re-hash and bind')
     h2_l0.add_argument('--trial-ledger', type=Path, help='optional external JSONL Trial Ledger for attempt count')
-    h2_l0.add_argument('--budget-ledger', type=Path, help='optional external compute budget accounting JSON path')
-    h2_l0.add_argument('--spent-cpu-minutes', type=int, default=None)
+    h2_l0.add_argument('--budget-ledger', type=Path, help='optional external authenticated attempt ledger path')
     h2_l0.add_argument('--allow-reused-receipts', action='store_true', help='diagnostic-only: allow reused unsigned receipts in Layer-0 signoff')
     h2_l0.add_argument('--amendments-folder', type=Path, help='optional external folder with owner-signed oracle_amendments.json ledger')
     h2_l0.add_argument('--expected-signer-fingerprint', help='pinned SHA-256 fingerprint of owner amendment signer key (required with --amendments-folder)')
@@ -734,7 +744,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
         help='optional auxiliary oracle-dag JSON for additional exact Layer-0 cross-check (never replaces mandatory fresh Gate execution)',
     )
     h2_dec.add_argument('--hg1-manifest', type=Path, help='HG1 manifest JSON required for Gate fresh verification')
-    h2_dec.add_argument('--budget-ledger', type=Path, help='external compute budget accounting JSON path for Layer-0 rebuild/fresh verification')
+    h2_dec.add_argument('--budget-ledger', type=Path, help='external authenticated attempt ledger path for Layer-0 rebuild/fresh verification')
     h2_dec.add_argument('--trial-ledger', type=Path, help='external JSONL Trial Ledger path for Layer-0 rebuild/fresh verification')
     h2_dec.add_argument('--fresh-receipt', type=Path, help='external Gate-signed short-TTL fresh verification receipt JSON (C-2)')
     h2_dec.add_argument('--write-fresh-receipt', type=Path, help='write Gate-signed short-TTL fresh verification receipt to external path after fresh run (C-2)')

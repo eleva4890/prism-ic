@@ -73,7 +73,7 @@ def _setup(args: Any) -> int:
         report = doctor(
             args.root,
             mode=args.mode,
-            strict=args.strict,
+            strict=args.strict, worker=args.worker,
             expected_ci=args.ci_sha,
             engine=args.engine_root,
             engine_sha=args.engine_sha,
@@ -81,6 +81,18 @@ def _setup(args: Any) -> int:
     if args.json:
         print(canonical(report).decode('utf-8'))
     elif args.command == 'doctor':
+        ref = report.get('input', {})
+        source = ref.get('ralplan', {})
+        if report['mode'] == 'undine':
+            print('固定参照設計フロー (undine)' if args.lang == 'ja' else 'Fixed reference design flow (undine)')
+            print('Undine', ref.get('undine', {}))
+        else:
+            print('PDK / EDA', ref.get('toolchain'), '· RALPLAN', source.get('commit_sha', '—'))
+        if source.get('different_worktree_inputs'):
+            print(', '.join(source['different_worktree_inputs']), '→',
+                  '変更を確認し、必要な入力をコミットして再診断してください。' if args.lang == 'ja' else source['next_action'])
+        if report.get('worker') == 'not_checked':
+            print('Worker未診断 · prism doctor --worker' if args.lang == 'ja' else 'Worker not checked · prism doctor --worker')
         from ..doctor import display_diagnostic
         for item in report['checks']:
             print(f'{item["status"]:5} {item["name"]}: {display_diagnostic(item["detail"])}')
@@ -101,7 +113,7 @@ def output_language(args):
 
 def register_language(parsers: dict[str, argparse.ArgumentParser]) -> None:
     for name in ('interview', 'interview-check', 'hg1-dossier', 'hg2-dossier', 'ralplan-evidence',
-                 'ralplan-check', 'doctor', 'launch', 'dashboard'):
+                 'ralplan-check', 'doctor', 'launch', 'dashboard', 'hg1-precheck', 'work-controls'):
         parsers[name].add_argument('--lang', choices=LANGUAGES, default='ja',
                                    help='language of human-readable output (default: ja); does not translate records')
 
@@ -142,6 +154,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     sync_p.add_argument('--check', action='store_true', help='never write changes')
     doctor_p.add_argument('--mode', choices=['mock', 'undine', 'chip'])
     doctor_p.add_argument('--strict', action='store_true')
+    doctor_p.add_argument('--worker', action='store_true', help='probe the pinned rootless Worker offline')
     doctor_p.add_argument('--engine-root', type=Path, help='trusted external PRISM Git checkout')
     doctor_p.add_argument('--engine-sha', help='trusted CLI and Pi extension commit')
 

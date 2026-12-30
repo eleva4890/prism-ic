@@ -22,7 +22,6 @@ def configure(test, repo, ext, git):
     c['distribution'] = dict(repository_id=77, signer_sha256=amendment_signer_fingerprint(folder),
                              ledger_path_sha256=sha256(os.fsencode(ledger.resolve())).hexdigest())
     c['inspection'] = dict(node='I_top' if 'integration_gate' in plan else 'W_digital', gds='final_gds.gds', schematic='top.sch')
-    plan['compute_budget']['hg2_cpu_minutes'] = 10
     plan['design_contract'] = c
     rule = c['requirements'].pop('R1')
     for idx, (metric, limit) in enumerate([('area_um2', 50000), ('idd_ua', 500)], 1):
@@ -190,4 +189,4 @@ def exercise_generations(test, repo, ext, git, run_cli, head, candidate, manifes
         last = rev
     history = [json.loads(p.read_bytes()) for p in folder.glob('qualification-*.json')]
     test.assertEqual(sorted(r['qualified'] for r in history), [False, True])
-    test.assertTrue(all(r['cpu_end_ms'] > r['cpu_start_ms'] for r in history))
+    test.assertTrue(all(r['cpu_observations']['cpu_ms'] > 0 for r in history))

@@ -17,7 +17,7 @@ from typing import Any
 
 from .analysis import AUDIT, EDV, HASH, ID, TEXT, validate_audit
 from .canonical import canonical, digest
-from .hg2_dossier import RECOMMENDATIONS, SEVERITIES, VERDICTS as HG2_VERDICTS, WAIVER_ASSESSMENTS, unsupported_integrity_objection
+from .hg2_dossier import RECOMMENDATIONS, SEVERITIES, VERDICTS as HG2_VERDICTS, WAIVER_ASSESSMENTS
 from .pre_hg1 import (
     DIMENSION_WEIGHTS,
     INTENT_SCHEMA,
@@ -221,9 +221,6 @@ def export_json_schema(
                     0,
                     24,
                 ),
-                'compute_budget': _obj({
-                    'max_cpu_minutes': _int(1, 1_000_000),
-                }, required=['max_cpu_minutes']),
                 'platform': _obj(
                     {
                         'pdk_id': _str(1, 64),
@@ -295,7 +292,7 @@ def export_json_schema(
             },
             required=[
                 'schema', 'project', 'epoch', 'process_pdk', 'summary',
-                'dimensions', 'specifications', 'tradeoff_hierarchy', 'compute_budget',
+                'dimensions', 'specifications', 'tradeoff_hierarchy',
             ],
             title='PRISM Stage-1 IntentSpec',
         )
@@ -801,11 +798,13 @@ def validate_structured_output(
     eligible_donors: list[str] | None = None,
     review_context: dict[str, Any] | None = None,
     layer0: dict[str, Any] | None = None,
+    chip_review: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run two-stage (JSON Schema + prism_core semantic invariant) check on a `submit_result` payload."""
     schema = export_json_schema(
         schema_name,
         plan=plan,
+        models=models if schema_name == 'hg2_reviewer_audit' else None,
         work_id=work_id,
         eligible_donors=eligible_donors,
     )
@@ -851,6 +850,16 @@ def validate_structured_output(
                         })
 
         elif schema_name == 'challenger_review':
+            if review_context is not None:
+                from .review_facts import validate_challenger_replies
+                try:
+                    prior = review_context.get('prior_issue_ids') if isinstance(review_context, dict) else None
+                    if (not isinstance(prior, list) or not all(isinstance(i, str) and i.startswith('challenger:') for i in prior)
+                            or not isinstance(review_context.get('current'), dict)):
+                        raise ValueError('invalid Challenger review context')
+                    validate_challenger_replies(payload, set(prior), review_context['current'])
+                except ValueError as exc:
+                    errors.append({'path': '$.prior_issue_reviews', 'code': 'prior_reference_error', 'message': str(exc)})
             if payload.get('verdict') == 'PASS' and payload.get('kickoff_blockers'):
                 errors.append({
                     'path': '$.verdict',
@@ -1047,44 +1056,30 @@ def validate_structured_output(
                     })
 
         elif schema_name == 'hg2_reviewer_audit':
-            if layer0 is not None:
-                from .hg2_dossier import validate_layer0
-                validate_layer0(layer0)
-                if payload.get('candidate_id') != layer0['candidate_id']:
-                    errors.append({'path': '$.candidate_id', 'code': 'candidate_mismatch', 'message': 'different Layer-0 candidate'})
-            blocked = layer0 is not None and layer0.get('all_can_tapeout') is False
-            if blocked and payload['verdict'] != 'BLOCK':
-                errors.append({'path': '$.verdict', 'code': 'layer0_block', 'message': 'Layer-0 failure requires BLOCK'})
-            if not blocked and unsupported_integrity_objection(payload):
-                errors.append({'path': '$.findings', 'code': 'unsupported_integrity_objection',
-                               'message': 'negative integrity checks require explicit integrity_finding_ids with evidence_ref'})
-            findings = payload.get('findings') or []
-            waivers = payload.get('waivers') or []
-            waiver_ids = {str(w.get('id') or '') for w in waivers}
-            has_p0 = any(f.get('severity') == 'P0' for f in findings)
-            has_p1 = any(f.get('severity') == 'P1' for f in findings)
-            verdict = payload.get('verdict')
-            if has_p0 and verdict != 'BLOCK':
-                errors.append({
-                    'path': '$.verdict',
-                    'code': 'p0_requires_block',
-                    'message': 'P0 finding requires verdict="BLOCK"',
-                })
-            if has_p1 and verdict == 'PASS_TO_HUMAN':
-                errors.append({
-                    'path': '$.verdict',
-                    'code': 'p1_requires_waiver_escalation',
-                    'message': 'P1 finding requires verdict="ESCALATE_WITH_WAIVERS" or "BLOCK"',
-                })
-            for idx, f_item in enumerate(findings):
-                if f_item.get('severity') == 'P1':
-                    wid = str(f_item.get('waiver_id') or '')
-                    if not wid or wid not in waiver_ids:
-                        errors.append({
-                            'path': f'$.findings[{idx}].waiver_id',
-                            'code': 'missing_p1_waiver_entry',
-                            'message': 'P1 finding must reference a matching id in waivers[]',
-                        })
+            from .hg2_dossier import validate_audit_body, validate_layer0
+            try:
+                from .assurance import independent_reviewer
+                reviewer = independent_reviewer(models) if models is not None else payload['reviewer_model']
+                if layer0 is not None and chip_review is not None:
+                    raise ValueError('provide either the full Layer 0 or the pinned request')
+                if layer0 is not None:
+                    validate_layer0(layer0)
+                elif chip_review is not None:
+                    # The pinned Reviewer packet contains a compact projection, not a full Layer 0.
+                    facts = chip_review['facts']
+                    layer0 = facts['layer0']
+                    if facts['reviewer_model'] != reviewer:
+                        raise ValueError('different assigned reviewer')
+                    if (chip_review['schema'] != 'prism.chip-review-request/v1'
+                            or digest(facts) != chip_review['facts_sha256']
+                            or digest(layer0) != facts['layer0_sha256']
+                            or type(layer0['all_can_tapeout']) is not bool):
+                        raise ValueError('unbound chip review request')
+                else:
+                    layer0 = {'candidate_id': payload['candidate_id'], 'all_can_tapeout': True}
+                validate_audit_body(payload, reviewer, layer0)
+            except (ValueError, KeyError, TypeError) as exc:
+                errors.append({'path': '$', 'code': 'invalid_hg2_audit', 'message': str(exc)})
 
     # Legacy AUDIT helper compatibility when validating 5-axis Work/Gate AuditReport
     if schema_name == 'legacy_audit' and isinstance(payload, dict):

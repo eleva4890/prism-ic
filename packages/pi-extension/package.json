@@ -1,7 +1,7 @@
 {
   "name": "@prism-eda/pi-extension",
   "private": true,
-  "version": "0.3.1-dev.22",
+  "version": "0.3.1",
   "license": "Apache-2.0",
   "type": "module",
   "engines": { "node": ">=22.19.0" },

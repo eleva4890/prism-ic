@@ -130,14 +130,6 @@ def _make_multi_work_budget_repo(
             }
             for w in works
         },
-        'compute_budget': {
-
-
-            'max_cpu_minutes': max_cpu_minutes,
-            'reserve_pct': 15,
-            'warn_pct': warn_pct,
-            'stop_pct': stop_pct,
-        },
         'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
     }
     if with_integration_gate:
@@ -222,24 +214,13 @@ class ComputeBudgetCorePolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compute_budget.cpu_ms_to_minutes_ceil(bad)  # type: ignore[arg-type]
 
-    def test_all_four_axes_five_boundary_points_at_100_pct(self):
-        base_policy = {
-
-
-            'max_cpu_minutes': 120,
-
-            'max_attempts': 4,
-            'warn_pct': 80,
-            'stop_pct': 100,
-        }
-        cases = [
-            ('cpu_minutes', 'spent_cpu_ms', 120 * 60_000),
-            ('attempts', 'attempts_used', 4),
+    def test_attempt_axis_five_boundary_points(self):
+        base_policy = {'max_attempts': 4}
+        cases = [('attempts', 'attempts_used', 4),
         ]
         for axis_tag, kw, cap in cases:
             with self.subTest(axis=axis_tag):
                 base_kw = {
-                    'spent_cpu_ms': 0,
 
 
                     'attempts_used': 0,
@@ -254,7 +235,7 @@ class ComputeBudgetCorePolicyTests(unittest.TestCase):
                 st_eq = compute_budget.evaluate_compute_budget(base_policy, **{**base_kw, kw: cap})
                 self.assertFalse(st_eq['hard_stop'])
                 self.assertEqual(st_eq['violations'], [])
-                self.assertEqual(st_eq['status'], 'WARN')
+                self.assertEqual(st_eq['status'], 'OK')
 
                 # 3. Exceeded (cap + 1 and 999_999_999): STOP / hard_stop=True
                 for over in (cap + 1, max(cap + 1, 999_999)):
@@ -277,41 +258,23 @@ class ComputeBudgetCorePolicyTests(unittest.TestCase):
                         compute_budget.evaluate_compute_budget(base_policy, **{**base_kw, kw: bad})  # type: ignore[arg-type]
 
         # Zero mandatory caps rejected fail-closed
-        for cap_key in ('max_cpu_minutes', 'max_tokens', 'max_attempts', 'hard_cap_usd_cents'):
+        for cap_key in ('max_attempts', 'max_tokens', 'hard_cap_usd_cents'):
             bad_pol = dict(base_policy, **{cap_key: 0})
             with self.assertRaises(ValueError):
-                compute_budget.evaluate_compute_budget(bad_pol, spent_cpu_ms=0)
+                compute_budget.evaluate_compute_budget(bad_pol, )
 
         # Missing policy rejected fail-closed
         with self.assertRaises(ValueError):
             compute_budget.extract_plan_budget_policy({})
 
-    def test_stop_pct_85_exact_integer_boundaries(self):
-        pol = {
-
-
-            'max_cpu_minutes': 120,  # 85% = 102 min = 6_120_000 ms
-            # 1003 * 85 = 85_255 -> 852 * 100 = 85_200 <= 85_255; 853 * 100 = 85_300 > 85_255
-            'max_attempts': 4,
-            'warn_pct': 70,
-            'stop_pct': 85,
-        }
-        # CPU ms: 6_120_000 allowed (WARN), 6_120_001 stopped (STOP)
-        st_cpu_ok = compute_budget.evaluate_compute_budget(pol, spent_cpu_ms=6_120_000)
-        self.assertFalse(st_cpu_ok['hard_stop'])
-        self.assertEqual(st_cpu_ok['status'], 'WARN')
-        st_cpu_stop = compute_budget.evaluate_compute_budget(pol, spent_cpu_ms=6_120_001)
-        self.assertTrue(st_cpu_stop['hard_stop'])
-        self.assertEqual(st_cpu_stop['status'], 'STOP')
-        self.assertTrue(any('compute_budget_exceeded:cpu_minutes' in v for v in st_cpu_stop['violations']))
-
-        # HG2 Layer-0 compliance keeps 100% hard-cap compatibility when stop_pct is not enforced there
+    def test_attempts_do_not_stop_at_a_cpu_percentage(self):
+        for used in [84, 85, 86, 99, 100, 101]:
+            status = compute_budget.evaluate_compute_budget({'max_attempts': 100}, attempts_used=used)
+            self.assertEqual(status['hard_stop'], used > 100)
         self.assertEqual(
             hg2_dossier.evaluate_compute_budget_compliance({
 
 
-                'max_cpu_minutes': 120,
-                'spent_cpu_minutes': 110,
                 'attempts_used': 4,
                 'max_attempts': 4,
 
@@ -323,7 +286,7 @@ class ComputeBudgetCorePolicyTests(unittest.TestCase):
 
 
 class ExplorationBudgetEnforcementTests(unittest.TestCase):
-    def test_work_oracle_resume_inherits_cpu_and_attempts_and_rejects_tamper(self):
+    def test_work_oracle_resume_inherits_attempts_and_rejects_tamper(self):
         with TemporaryDirectory(prefix='prism-w2b-work-') as td:
             base = Path(td)
             repo = base / 'chip'
@@ -336,7 +299,7 @@ class ExplorationBudgetEnforcementTests(unittest.TestCase):
             # Seed accounting near 85% of 1 minute (= 51_000 ms) with 1 prior attempt in epoch 1
             seed_doc = compute_budget.build_accounting_document(
                 epoch=1,
-                spent_cpu_ms=50_900,
+
                 attempts_used=1,
                 attempts_by_work={'W_a': 1},
 
@@ -351,27 +314,23 @@ class ExplorationBudgetEnforcementTests(unittest.TestCase):
             )
             self.assertEqual(res1['gate']['result'], 'Pass')
             st1 = res1['compute_budget_status']
-            self.assertGreaterEqual(st1['usage']['spent_cpu_ms'], 50_900)
+            self.assertGreater(res1['cpu_observations']['cpu_ms'], 0)
             self.assertEqual(st1['usage']['attempts_used'], 2)
 
             # Now seed past 85% CPU stop threshold (51_001 ms > 51_000 ms) -> blocked before execution!
             over_doc = compute_budget.build_accounting_document(
-                epoch=1,
-                spent_cpu_ms=51_001,
-                attempts_used=2,
-                attempts_by_work={'W_a': 2},
-            )
+                epoch=1, attempts_used=3, attempts_by_work={'W_a': 3})
             budget_p.write_bytes(canonical(over_doc) + b'\n')
-            with self.assertRaisesRegex(ValueError, 'compute_budget_exceeded:cpu_minutes'):
+            with self.assertRaisesRegex(ValueError, 'compute_budget_exceeded:attempts'):
                 oracle_runner.run_work_oracle(
                     repo, head, head, 'W_a',
                     allow_unfrozen_dry_run=True, trial_ledger=ledger, budget_ledger=budget_p,
                 )
 
             # Tampering with persisted accounting file fails closed
-            tampered = dict(over_doc, spent_cpu_ms=0)
+            tampered = dict(over_doc, attempts_used=0)
             budget_p.write_bytes(canonical(tampered) + b'\n')
-            with self.assertRaisesRegex(ValueError, 'tampered compute budget accounting ledger'):
+            with self.assertRaisesRegex(ValueError, 'tampered attempt accounting ledger'):
                 oracle_runner.run_work_oracle(
                     repo, head, head, 'W_a',
                     allow_unfrozen_dry_run=True, trial_ledger=ledger, budget_ledger=budget_p,
@@ -379,9 +338,9 @@ class ExplorationBudgetEnforcementTests(unittest.TestCase):
 
             # Epoch isolation: epoch 2 accounting starts at 0 without discarding epoch 1
             ep2_entry, ep_map = compute_budget.validate_accounting_document(over_doc, epoch=2)
-            self.assertEqual(ep2_entry['spent_cpu_ms'], 0)
+            self.assertNotIn('spent_cpu_ms', ep2_entry)
             self.assertEqual(ep2_entry['attempts_used'], 0)
-            self.assertEqual(ep_map['1']['spent_cpu_ms'], 51_001)
+            self.assertEqual(ep_map['1']['attempts_used'], 3)
 
             # Symlink accounting file fails closed
             link_p = base / 'budget_link.json'
@@ -392,7 +351,7 @@ class ExplorationBudgetEnforcementTests(unittest.TestCase):
                     allow_unfrozen_dry_run=True, budget_ledger=link_p,
                 )
 
-    def test_parallel_dag_stops_dispatch_when_cumulative_cpu_exceeds_stop_pct(self):
+    def test_parallel_dag_records_all_started_attempts_without_cpu_timing(self):
         for scheduler in ('frontier', 'wave'):
             with self.subTest(scheduler=scheduler), TemporaryDirectory(prefix=f'prism-w2b-par-{scheduler}-') as td:
                 base = Path(td)
@@ -411,35 +370,24 @@ class ExplorationBudgetEnforcementTests(unittest.TestCase):
                 budget_p = base / 'dag_budget.json'
                 seed_doc = compute_budget.build_accounting_document(
                     epoch=1,
-                    spent_cpu_ms=50_950,
+
                     attempts_used=0,
                     attempts_by_work={},
                 )
                 budget_p.write_bytes(canonical(seed_doc) + b'\n')
 
-                rep = oracle_runner.run_chip_dag(
-                    repo, head, head,
-                    allow_unfrozen_dry_run=True,
-                    budget_ledger=budget_p,
-                    max_workers=2,
-                    scheduler=scheduler,
-                )
+                with patch('prism_runtime.oracle_cpu.os.wait4', side_effect=NotImplementedError):
+                    rep = oracle_runner.run_chip_dag(
+                        repo, head, head, allow_unfrozen_dry_run=True,
+                        budget_ledger=budget_p, max_workers=2, scheduler=scheduler)
                 cbs = rep['compute_budget_status']
-                self.assertTrue(cbs['hard_stop'], cbs)
-                self.assertEqual(cbs['status'], 'STOP')
-                self.assertGreater(cbs['usage']['spent_cpu_ms'], 51_000)
-                # Both frontier and wave must halt pending/queued works once cumulative CPU crosses 51_000ms.
-                self.assertLessEqual(len(rep['executed_works']), 2)
-                self.assertTrue(rep.get('budget_stopped_works'), rep)
-                self.assertTrue(
-                    any(t['resolution'] == 'budget_stopped' for t in rep['frontier_trace']),
-                    rep['frontier_trace'],
-                )
-
-                # Verify persisted accounting file is monotonically updated and valid
-                persisted = json.loads(budget_p.read_text(encoding='utf-8'))
+                self.assertFalse(cbs['hard_stop'], cbs)
+                self.assertEqual(cbs['usage']['attempts_used'], 4)
+                self.assertEqual(rep['cpu_observations']['status'], 'unknown')
+                self.assertEqual(sorted(rep['executed_works']), ['W_a', 'W_b', 'W_c', 'W_d'])
+                persisted = json.loads(budget_p.read_bytes())
                 entry, _ = compute_budget.validate_accounting_document(persisted, epoch=1)
-                self.assertEqual(entry['spent_cpu_ms'], cbs['usage']['spent_cpu_ms'])
+                self.assertEqual(entry['attempts_by_work'], dict.fromkeys(rep['executed_works'], 1))
                 self.assertEqual(entry['attempts_used'], len(rep['executed_works']))
 
     def test_resume_early_cutoff_preserves_monotonic_usage_and_existing_hashes_unchanged(self):
@@ -463,7 +411,7 @@ class ExplorationBudgetEnforcementTests(unittest.TestCase):
                 max_workers=2,
             )
             self.assertEqual(sorted(rep1['executed_works']), ['W_a', 'W_b'])
-            cpu_after_1 = rep1['compute_budget_status']['usage']['spent_cpu_ms']
+            cpu_after_1 = rep1['cpu_observations']['cpu_ms']
             att_after_1 = rep1['compute_budget_status']['usage']['attempts_used']
             self.assertGreater(cpu_after_1, 0)
             self.assertEqual(att_after_1, 2)
@@ -480,7 +428,7 @@ class ExplorationBudgetEnforcementTests(unittest.TestCase):
             )
             self.assertEqual(rep2['executed_works'], [])
             self.assertEqual(sorted(rep2['reused_works']), ['W_a', 'W_b'])
-            self.assertEqual(rep2['compute_budget_status']['usage']['spent_cpu_ms'], cpu_after_1)
+            self.assertNotIn('spent_cpu_ms', rep2['compute_budget_status']['usage'])
             self.assertEqual(rep2['compute_budget_status']['usage']['attempts_used'], att_after_1)
 
             # Existing Artifact Manifest and Work Receipt hashes are 100% invariant (no budget fields leaked into hashed payloads)
@@ -508,7 +456,7 @@ class F3VerificationRegressionTests(unittest.TestCase):
 
     def test_f3_finding_1_pr_ci_and_cli_fail_closed_on_budget_stop_and_preserve_status(self):
         # 1A. Paired control for run_chip_pr_ci: 10 ms step -> Pass; 51_001 ms step -> Fail with STOP reasons.
-        for step_ms, expect_pass in ((10, True), (51_001, False)):
+        for step_ms in (10, 51_001, None):
             with self.subTest(step_ms=step_ms), TemporaryDirectory(prefix=f'prism-f3-1a-{step_ms}-') as td:
                 repo = Path(td) / 'chip'
                 base_sha, _plan, _bud = _make_multi_work_budget_repo(
@@ -529,17 +477,9 @@ class F3VerificationRegressionTests(unittest.TestCase):
 
                 self.assertIs(ci_rep['can_tapeout'], False)
                 self.assertIs(ci_rep['can_promote'], False)
-                if expect_pass:
-                    self.assertEqual(ci_rep['result'], 'Pass')
-                    self.assertEqual(ci_rep['executed_works'], ['W_a', 'W_b', 'W_c'])
-                    self.assertNotIn('budget_stopped_works', ci_rep)
-                else:
-                    self.assertEqual(ci_rep['result'], 'Fail')
-                    self.assertEqual(ci_rep['executed_works'], ['W_a'])
-                    self.assertEqual(ci_rep['budget_stopped_works'], ['W_b', 'W_c'])
-                    self.assertEqual(ci_rep['compute_budget_status']['status'], 'STOP')
-                    self.assertIs(ci_rep['compute_budget_status']['hard_stop'], True)
-                    self.assertIn('budget_stopped', ci_rep['stop_reasons'])
+                self.assertEqual(ci_rep['result'], 'Pass')
+                self.assertEqual(ci_rep['executed_works'], ['W_a', 'W_b', 'W_c'])
+                self.assertNotIn('budget_stopped_works', ci_rep)
 
         # 1B. oracle-dag CLI after max_attempts exhausted must return non-zero and preserve STOP + violations.
         with TemporaryDirectory(prefix='prism-f3-1b-') as td:
@@ -588,7 +528,7 @@ class F3VerificationRegressionTests(unittest.TestCase):
                 repo, head, head,
                 allow_unfrozen_dry_run=True, receipts_out=rec_p,
             )
-            cpu1 = rep1['compute_budget_status']['usage']['spent_cpu_ms']
+            cpu1 = rep1['cpu_observations']['cpu_ms']
             self.assertGreater(cpu1, 0)
             self.assertEqual(rep1['compute_budget_status']['usage']['attempts_used'], 1)
 
@@ -600,7 +540,7 @@ class F3VerificationRegressionTests(unittest.TestCase):
             self.assertEqual(rep2['executed_works'], [])
             self.assertEqual(rep2['reused_works'], ['W_a'])
             u2 = rep2['compute_budget_status']['usage']
-            self.assertEqual(u2['spent_cpu_ms'], cpu1)
+            self.assertNotIn('spent_cpu_ms', u2)
             self.assertEqual(u2['attempts_used'], 1)
 
         # 2B. Repeated runs with only receipts_in=R (no receipts_out/trial_ledger/budget_ledger) enforce max_attempts=2.
@@ -708,20 +648,19 @@ class F3VerificationRegressionTests(unittest.TestCase):
         for label, sources in second_sources.items():
             with self.subTest(second_run=label), TemporaryDirectory(prefix='prism-f3-r2b-') as td:
                 chain = self._resume_chain(Path(td), max_attempts=2)
-                cpu_first = chain.first['compute_budget_status']['usage']['spent_cpu_ms']
+                self.assertGreater(chain.first['cpu_observations']['cpu_ms'], 0)
                 second = chain.resume(2, **{k: chain.base / v for k, v in sources.items()})
-                cpu_second = second['compute_budget_status']['usage']['spent_cpu_ms']
-                self.assertGreater(cpu_second, cpu_first)
+                self.assertGreater(second['cpu_observations']['cpu_ms'], 0)
                 # Every source of the second run now holds the same total, so a later run may resume from any of them.
                 files = [v if k == 'budget_ledger' else f'{v}.budget.json' for k, v in sources.items()]
                 for name in ('receipts/receipts.json.budget.json', *files):
                     usage, _ = compute_budget.validate_accounting_document(json.loads((chain.base / name).read_text()), epoch=1)
-                    self.assertEqual((usage['attempts_used'], usage['spent_cpu_ms']), (2, cpu_second), name)
+                    self.assertEqual(usage['attempts_used'], 2, name)
 
                 # Reusing the original H from R costs nothing and forgets nothing.
                 reused = chain.resume(2, revision=chain.head, executes=False)
                 self.assertEqual(reused['reused_works'], ['W_a'])
-                self.assertEqual(reused['compute_budget_status']['usage']['spent_cpu_ms'], cpu_second)
+                self.assertEqual(reused['compute_budget_status']['usage']['attempts_used'], 2)
                 self.assertIs(reused['compute_budget_status']['hard_stop'], False)
 
                 for third, new_sources in third_sources.items():
@@ -752,8 +691,8 @@ class F3VerificationRegressionTests(unittest.TestCase):
                         with patch.object(tempfile, 'tempdir', str(base)):
                             reused = chain.resume(2, revision=chain.head, executes=False)
                         self.assertEqual(
-                            reused['compute_budget_status']['usage']['spent_cpu_ms'],
-                            second['compute_budget_status']['usage']['spent_cpu_ms'],
+                    reused['compute_budget_status']['usage']['attempts_used'],
+                    second['compute_budget_status']['usage']['attempts_used'],
                         )
                         chain.assert_stopped(2)
                         chain.assert_stopped(2, trial_ledger=base / 'trials2.jsonl')
@@ -762,7 +701,7 @@ class F3VerificationRegressionTests(unittest.TestCase):
 
     def test_f3_finding_3_accounting_requires_sha256_and_epoch_consistency(self):
         valid_doc = compute_budget.build_accounting_document(
-            epoch=1, spent_cpu_ms=51_001, attempts_used=0, attempts_by_work={},
+            epoch=1, attempts_used=1, attempts_by_work={'W_a': 1},
         )
         # Missing accounting_sha256 must be rejected fail-closed.
         no_sha = {k: v for k, v in valid_doc.items() if k != 'accounting_sha256'}
@@ -778,7 +717,6 @@ class F3VerificationRegressionTests(unittest.TestCase):
             **no_sha,
             'epochs': {
                 '1': {
-                    'spent_cpu_ms': 0,
                     'attempts_used': 0,
                     'attempts_by_work': {},
 
@@ -787,7 +725,7 @@ class F3VerificationRegressionTests(unittest.TestCase):
             },
         }
         rehashed_mismatch = {**mismatched_body, 'accounting_sha256': digest(mismatched_body)}
-        with self.assertRaisesRegex(ValueError, 'inconsistent compute budget accounting'):
+        with self.assertRaisesRegex(ValueError, 'inconsistent attempt accounting'):
             compute_budget.validate_accounting_document(rehashed_mismatch, epoch=1)
 
         # Removing accounting_sha256 + zeroing epochs["1"] on disk must block run_work_oracle fail-closed.
@@ -818,7 +756,7 @@ class F3VerificationRegressionTests(unittest.TestCase):
             )
             budget_p = base / 'wave_budget.json'
             seed = compute_budget.build_accounting_document(
-                epoch=1, spent_cpu_ms=50_900, attempts_used=0, attempts_by_work={},
+                epoch=1, attempts_used=16, attempts_by_work=dict.fromkeys(['W_a', 'W_b', 'W_c', 'W_d'], 4),
             )
             budget_p.write_bytes(canonical(seed) + b'\n')
             rep = oracle_runner.run_chip_dag(
@@ -863,14 +801,12 @@ class F3VerificationRegressionTests(unittest.TestCase):
             for value in (0, None, 50):
                 with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, 'Legacy budget'):
                     compute_budget.evaluate_compute_budget(
-                        {'max_cpu_minutes': 10, 'max_attempts': 2, field: value}, spent_cpu_ms=0)
+                        {'max_cpu_minutes': 10, 'max_attempts': 2, field: value}, )
 
     def test_f3_finding_6_hg2_budget_accounting_rejects_explicit_null_optional_keys(self):
         base_acct = {
 
 
-            'max_cpu_minutes': 60,
-            'spent_cpu_minutes': 10,
             'attempts_used': 1,
             'max_attempts': 4,
             'usage_verified': True,

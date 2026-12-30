@@ -62,7 +62,7 @@ class WorkLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'compute_budget_unverified'):
             self.work()
 
-    def test_cpu_stop_survives_loss_or_corruption(self):
+    def test_telemetry_never_stops_search_but_lost_attempts_do(self):
         run = oracle_runner.run_work_sandbox_once
 
         def over(**kwargs):
@@ -71,9 +71,8 @@ class WorkLedgerTests(unittest.TestCase):
 
         with patch.object(oracle_runner, 'run_work_sandbox_once', over):
             result = self.work()
-        self.assertTrue(result['compute_budget_status']['hard_stop'])
-        with self.assertRaisesRegex(ValueError, 'compute_budget_exceeded:cpu'):
-            self.work()
+        self.assertFalse(result['compute_budget_status']['hard_stop'])
+        self.assertEqual(self.work()['compute_budget_status']['usage']['attempts_used'], 2)
         self.budget.unlink()
         with patch.object(oracle_runner, 'run_work_sandbox_once') as blocked:
             with self.assertRaisesRegex(ValueError, 'unverified'):
@@ -157,7 +156,7 @@ class WorkLedgerTests(unittest.TestCase):
         self.assertNotIn('billing_mode', first)
         previous = path.read_bytes()
         second = run()
-        self.assertGreaterEqual(second['usage']['spent_cpu_ms'], first['usage']['spent_cpu_ms'])
+        self.assertNotIn('spent_cpu_ms', second['usage'])
         path.write_bytes(previous)
         with self.assertRaisesRegex(ValueError, 'unverified'):
             run()

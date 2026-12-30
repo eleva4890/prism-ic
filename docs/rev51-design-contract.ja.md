@@ -1,3 +1,5 @@
+[English](rev51-design-contract.md) · **日本語**
+
 # 設計契約とテープアウト審査（汎用 chip、試験導入）
 
 **HG1 で先送りした検証には、担当と解消条件を付ける。HG2 では最終候補の証拠で一件ずつ確認する。** 関連する検査に合格しても、別の懸念まで解消したことにはならない。
@@ -6,13 +8,21 @@
 
 ## HG1 で決めること
 
+**HG1 前に再現性を確かめる。** 小さな正常対照を同じ入力で 2 回実行し、原本の SHA を比較する。時刻・乱数・並列出力順の違いに注意する。HG1 時点に最終 GDS や製品の PEX 測定を求めるものではない。
+
+HG2 で最終 GDS と抽出ネットリストはバイト単位の一致が必要。固定した抽出モデルを再解析できても、同じ GDS から再抽出できたとは限らない。通常の測定原本も各実行の記録と SHA を照合し、実行間の一致を求める。Core が照合するのは同一性と検証器が出力した値で、任意の波形から指標を再計算する機能はない。指標の正しさは既知入力と独立監査で確認する。
+
+決定論的な数値ベクトルと原本の内容を直接照合する場合、HG1 で `condition-values/v1` を指定する。各回の正規化 JSON と全条件の値が一致することを確認した上で、実行間の差にだけ `measurement_tolerances` を適用する。指定なしは差ゼロで、合否の逆転は許さない。原本の後処理や別ファイルへの差し替えで一致させない。
+
 設計契約凍結審査（Design Contract Freeze Review）で設計責任者は、要求、動作範囲、インターフェース、仮定と理想化、検証方法、残す義務、予算、撤退条件を確認する。承認すると、この条件で設計探索を始められる。製造提出には HG2 の承認が要る。
 
 1. Interview で必須要求と目標を分ける。数式で導ける性質は必要に応じて Lean 4 で証明し、仮定と適用範囲を残す。PDK のモデル解釈は別途確認する。
 2. Walking Skeleton は、主要機能と信号の意味、端子間のつながりを確かめられる最小の実行可能な統合モデルとする。標準は SystemVerilog。純アナログでは適した振る舞いモデルを選ぶ。置換前後で要求 ID、刺激、測定時刻、単位、判定基準を揃え、各段階の結果と未確認事項を別々に残す。
 3. 最も不確かな物理仮定を部分回路や手計算で検討する。動作範囲の端で余裕がなくなる条件と、設計を見直す条件を具体化する。
-4. PDK・EDA の動作、既知入力に対する指標計算、検証器が良品と不良品を区別できることを別々に確認する。機能モデルの合格だけでは G1 を通過できない。従来の予算、証拠、権限、独立監査、G1 を経由する DAG の制約も適用する。DAG の到達性に関する証明は個々の回路の正しさを保証しない。
-5. HG1 資料で未確認事項、想定する不良、測定を省く条件、独立検証が必要な指標、計算時間を確認する。AI の提案を採用する場合は、計画に明記してから再測定・再審議する。
+4. PDK・EDA の動作、既知入力に対する指標計算、検証器が良品と不良品を区別できることを別々に確認する。機能モデルの合格だけでは G1 を通過できない。物理予算、試行上限、証拠、権限、独立監査、G1 を経由する DAG の制約も適用する。DAG の到達性に関する証明は個々の回路の正しさを保証しない。
+5. HG1 資料で未確認事項、想定する不良、測定を省く条件、独立検証が必要な指標、Work ごとの試行上限と撤退条件を確認する。AI の提案を採用する場合は、計画に明記してから再測定・再審議する。
+
+`prism hg1-precheck` は準備状況を調べる診断です。`required_checks` に登録した DRC・LVS・PEX などは、HG1 前に対照例を使って検証器の識別能力を確認します。実装中は候補を検査し、HG2 では最終候補を凍結条件で測定します。HG1 前に製品の最終 GDS や PEX 後の性能を実証する必要はありません。
 
 ### 条件と合否基準
 
@@ -22,7 +32,7 @@
 |---|---|
 | `schema` | `prism.design-contract/v1` |
 | `requirements` | 要求 ID ごとの検証契約。Interview の必須 ID をすべて含める |
-| `qualification` | 要求 ID ごとの校正用入力、独立した期待値、検出すべき不良 |
+| `qualification` | 検証方法ごとの校正用入力、独立した期待値、検出すべき不良 |
 | `qualification_cmd` | 凍結する L1 の実行ファイル。省略時は `verify/run_l1.py` |
 | `obligations` | 承認対象にする後工程の検証義務 |
 | `model_interpretations` | モデルの解釈、比較方法、適用範囲、対応する検証義務 |
@@ -58,20 +68,20 @@
 - `digital, integration` では `good, bad` を用意する。`numeric` はさらに `boundary, missing`、`waveform` は `boundary, missing, reference`、`pdk` は `pdk` が必要。検査担当は不良の選び方も監査に示す。
 - Runtime は `PRISM_STAGE=QUALIFICATION` で各検証器に `PRISM_CONTROL_INPUT` のファイルを渡す。例は `{"valid":true,"observations":{"value":1000}}`。入力に対する実際の計算結果を返す。申告だけの校正や、この処理による通常の対照試験の省略は認めない。
 - 検証器のバグ修正には従来の署名済み Oracle Amendment を使う。変更した実行ファイルと計画は一組で照合する。修正後の DAG は候補を測る前に校正を再実行する。合格済みの結果は修正世代、入力、検証器を照合して再利用する。正式な HG2 には新しい測定が要る。判定基準や理想化の変更は HG1 で再審査する。
-- 計算時間は `compute_budget.pre_hg1_max_cpu_minutes` と `max_cpu_minutes` で分ける。後者の内数として `hg2_cpu_minutes` を確保する。探索停止率も維持する。署名前の再測定は凍結コミットごとに累積する。CPU を計測できない実行は未確認とする。
+- CPU時間は工程とWorkごとの参考値。実測値と経過時間を分け、計測できない場合は未計測と表示する。Workの試行回数、変更回数、タイムアウト、隔離、プロセス回収は引き続き確認する。
 
-### 凍結前の配布・会計設定
+### 凍結前の配布と試行台帳の設定
 
 Linux または WSL で `gh`、OpenSSH、ユーザー名前空間を使える `bwrap` を準備する。実行環境と PATH は管理側で用意し、検証器から承認鍵や台帳を読めないようにする。
 
 1. 管理者が `prism oracle-amend prepare --root CHIP --folder PRIVATE` で公開鍵の識別子を確認する。秘密鍵を共有しない。チップ外の `PRISM_AMENDMENTS_FOLDER` には署名済み台帳と公開鍵を読み取れる場所を指定する。
 2. `design_contract.distribution` に GitHub の数値 `repository_id`、上の `signer_sha256`、`ledger_path_sha256` を指定する。最後は `PRISM_EPOCH_LEDGER` に指定したチップ外の台帳の絶対パスを解決し、`os.fsencode` で得たバイト列に対して計算した SHA-256。改行は付けない。
 3. 同一ユーザーでは既定の認証付き台帳を使う。別ユーザーが書く場合は専用の共有ディレクトリ（2770）を用意し、各自の専用 Ed25519 鍵 `~/.prism/epoch-accounting`（0600）の公開鍵を登録する。`accounting_signers` は各 `.pub` の先頭 2 フィールドを半角空白 1 つで結んだ文字列の SHA-256 一覧。配布用鍵とは分ける。各自の `~/.prism/epoch-floors` と、台帳ディレクトリの隣に置く `<ディレクトリ名>.prism-checkpoints`（同じグループ、2770）を別に保全する。共有の確認用記録は初期化時に作成できるようにするか、先に管理者がディレクトリを用意する。台帳と確認用記録を一緒に過去の版へ戻さない。初期化は初版配布時だけ。欠落や中断をゼロに戻さない。
-4. 探索・再認定には探索停止率と HG2 予約分を除く上限を適用する。HG2 には予約枠と総上限を適用する。Work PR の CI 計測は別集計。
+4. 認証付き台帳は Work の試行回数を記録し、履歴の巻き戻しを検出する。CPU 時間は参考値で、探索停止率や HG2 の予約枠は設けない。未計測だけを理由に実行や承認を止めない。
 
-共有台帳を使う場合は初版配布前に、管理者が Linux 上で `/var/lib/prism/epoch-usage/<repository_id>-<凍結コミット40桁>.jsonl` を空の通常ファイルとして用意する。親ディレクトリは root 所有でグループ・その他から書込み不可とする。ファイルは root 所有、会計専用グループ、0660 とし、ファイルシステムの追記専用属性（`chattr +a`）を付ける。WSL ではこの属性を利用できる Linux 側の領域で確認する。既存ファイルの再作成や切り詰めをしない。起動後に会計が未確定になったときは、原記録と署名を保全し、確認が取れるまで正式実行を再開しない。
+共有台帳を使う場合は初版配布前に、管理者が Linux 上で `/var/lib/prism/epoch-usage/<repository_id>-<凍結コミット40桁>.jsonl` を空の通常ファイルとして用意する。親ディレクトリは root 所有でグループ・その他から書込み不可とする。ファイルは root 所有、試行記録専用グループ、0660 とし、ファイルシステムの追記専用属性（`chattr +a`）を付ける。WSL ではこの属性を利用できる Linux 側の領域で確認する。既存ファイルの再作成や切り詰めをしない。試行回数を確認できないときは、原記録と署名を保全し、確認が取れるまで正式実行を再開しない。
 
-未凍結案件で旧予算を使っている場合は金額・トークン設定を削除し、CPU 分と試行回数をプロジェクト責任者と再確認する。探索の相対重みは `failure_weight`、`target_gap_weight`、`stale_reverify_weight`、`min_net_evi` を使う。サービス利用や外部送信の許可は別途確認する。
+未凍結案件で旧予算を使っている場合は原本を保存したうえで、未凍結のコピーから旧 compute_budget と金額・トークン設定を削除し、試行回数と撤退条件をプロジェクト責任者と再確認する。探索の相対重みは `failure_weight`、`target_gap_weight`、`stale_reverify_weight`、`min_net_evi` を使う。サービス利用や外部送信の許可は別途確認する。
 
 検証器が欠測を検出する対照例は `expected_valid: false` とし、拒否理由に対応する観測値を指定する。正常例は正式測定と同じ形式で証拠を出力する。集計形式 `condition-values/v1` に独立検証を指定するときは、計算済みの結果と分けて一次入力のファイル名を `independent_input` に設定する。
 
@@ -79,16 +89,42 @@ Linux または WSL で `gh`、OpenSSH、ユーザー名前空間を使える `b
 
 管理者は同じ案件の `prism/verification/epoch-1` に更新権限を限定し、強制更新・削除を禁止する。初回公開や変更承認の前に Work PR のマージを停止する。保護設定の有無だけでは権限の範囲や旧 PR の成功の無効化を保証できない。
 
-- HG1 の有効化後、管理者が `prism oracle-amend stage --root CHIP --folder PRIVATE --frozen-commit SHA --hg1-manifest MANIFEST --release-out NEW` を実行する。`NEW` はチップ外の新しいディレクトリ。初回は出力の公開用ファイルだけで親のないコミットを作る。私用フォルダー、鍵、会計記録、測定原本は入れない。
-- 修正は従来の `oracle-amend approve` を使う。計画の実行先も変更する場合は `--new-plan` を指定する。再度 `stage` に `--previous-release TIP --amended-oracle-revision REVISION` を加え、直前の公開コミットだけを親にする。`qualified=false` は失敗記録（終了値 1）。失敗世代を配布して測定を止めたまま次の署名済み修正へ進む。消費・履歴を消さない。
+- HG1 の有効化後、管理者が `prism oracle-amend stage --root CHIP --folder PRIVATE --frozen-commit SHA --hg1-manifest MANIFEST --release-out NEW` を実行する。`NEW` はチップ外の新しいディレクトリ。初回は出力の公開用ファイルだけで親のないコミットを作る。私用フォルダー、鍵、私用の試行記録、測定原本は入れない。
+- 修正は従来の `oracle-amend approve` を使う。計画の実行先も変更する場合は `--new-plan` を指定する。再度 `stage` に `--previous-release TIP --amended-oracle-revision REVISION` を加え、直前の公開コミットだけを親にする。`qualified=false` は失敗記録（終了値 1）。失敗世代を配布して測定を止めたまま次の署名済み修正へ進む。失敗記録と変更履歴を消さない。
 - 配布後、管理側で確定コミットを取得し、ローカルでも同じ Git オブジェクトを取得する。最新版を確認できないときは正式測定に使えない。台帳や版の明示引数で上書きできない。
 - 管理者が `python3 tools/recheck_work_prs.py REPOSITORY_ID TIP --rerun` で旧世代の検査を再依頼する。`TIP` は完全なコミット SHA。`--rerun` なしで再確認し、対象 PR がすべて現行世代で成功した後にマージを再開する。対象を確認できない PR はベースを更新して再検査する。
 
-未配布の修正は、資源を確認して同じ署名済み変更を再度ステージできる。取り消すときは配布を止め、管理者が `oracle-amend list --json` の対象レコードの `record_sha256` を照合する。既存の `oracle-amend approve --amendment FILE` に `schema` が `prism.cancel-pending-amendment/v1` で、`frozen_commit`、`cancelled_sha256`、`reason` を含む JSON を渡す。公開済み世代直後の未配布の 1 件だけを対象にする。署名付きの取消履歴を追記し、修正回数や使用済み CPU は戻さない。古いステージ済みファイルは配布しない。
+未配布の修正は、資源を確認して同じ署名済み変更を再度ステージできる。取り消すときは配布を止め、管理者が `oracle-amend list --json` の対象レコードの `record_sha256` を照合する。既存の `oracle-amend approve --amendment FILE` に `schema` が `prism.cancel-pending-amendment/v1` で、`frozen_commit`、`cancelled_sha256`、`reason` を含む JSON を渡す。公開済み世代直後の未配布の 1 件だけを対象にする。署名付きの取消履歴を追記し、修正回数は戻さない。古いステージ済みファイルは配布しない。
 
 ## HG2 で確認すること
 
-テープアウト審査（Tapeout Readiness Review）で承認者が最終候補、証拠、独立監査、残るリスクを確認する。以下は既存の DRC、LVS、PEX、予算、例外受容、署名、提出直前の照合と併せて確認する。
+### 検証器の出力例
+
+`design_contract.inspection` の対象ノードで回路図、依存セル、閲覧GDSを登録します。チップ全体の正式成果物には、例えば `final_gds.gds` と `extracted_netlist.spice` を使用し、実際のファイル名と原本SHA-256を `artifacts` に記録します。閲覧GDSは正式GDSと同一である必要があります。正式ファイルが特定できない場合、形式が読み込めない場合、SHA不一致を分けて確認します。拡張子だけで提出対象を選びません。
+
+次は、凍結済み義務と実測結果から検証器が作る出力の抜粋です。`document` は下記の識別情報を含む `prism_review.json` の内容、`checks` は同じ測定の判定です。`digest` はCoreと同じ正準形式を使います。チップの隔離環境で本体コードのインポートは不要です。
+
+```python
+item = dict(obligation, obligation_id="contract:" + obligation["id"])
+key = digest(item)
+source = item["evidence"]
+result = evaluate_criterion(item, measured)
+checks["closure:" + key] = result
+document["closures"].append(dict(
+    obligation_id=item["obligation_id"], obligation_sha256=key,
+    check=item["check"], result=result, evidence=source, sha256=artifacts[source],
+    plan_sha256=document["plan_sha256"], oracle_tree_sha256=document["oracle_tree_sha256"],
+))
+document["requirements"][rid][cid] = dict(
+    point=rule["conditions"][cid], valid=valid, value=scaled_integer,
+    contract_sha256=digest(rule), idealizations=used, file=rule["evidence"],
+    sha256=artifacts[rule["evidence"]],
+)
+```
+
+[実行できる合成例](../packages/prism-cli/tests/test_rev51_contract.py) の `test_measured_archive_and_readonly_review_with_no_release` は原本の保存、条件別測定、3件の独立した解消判定までを検査します。資料はLayer 0で照合した記録を表示します。署名前の原本再照合は別途実施します。
+
+テープアウト審査（Tapeout Readiness Review）で承認者が最終候補、証拠、独立監査、残るリスクを確認する。以下は既存の DRC、LVS、PEX、物理予算、例外受容、署名、提出直前の照合と併せて確認する。
 
 ### 最終候補の証拠
 

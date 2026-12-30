@@ -1,8 +1,8 @@
 [English](BOOTSTRAP.md) · **日本語**
 
-# PRISM v0.3.1.dev22 — 公開版 Bootstrap（M7 検証用、運用 HG1 の変更なし）
+# PRISM v0.3.1 — 配布手順（新規環境用）
 
-本体の信頼済み checkout で、外部から受け取った `RUNBOOK_SHA` の本文を使う。[配布手順](CONTRIBUTING.ja.md#release)に従って検証されたコミットを取得できない場合は停止する。
+この手順書は `mock` と固定参照設計 `undine` の初期導入用です。新規の汎用 `chip` 案件は[エージェント導入ガイド](docs/agent-onboarding.ja.md)と[チップテンプレートの README](https://github.com/eleva4890/prism-chip-template-public/blob/main/README.ja.md)から始めてください。本体の信頼済み checkout で、外部から受け取った `RUNBOOK_SHA` の本文を使う。[配布手順](CONTRIBUTING.ja.md#release)に従って検証されたコミットを取得できない場合は停止する。
 **新規の空ディレクトリ専用。** 既存チップの更新は[運用前提](docs/undine-hg1.ja.md#準備と信頼境界)を確認する。ここでは模擬 Freeze、HG1 の承認、設計変更、推論、リモート登録、push、PR、マージを行わない。
 
 チップ外の Bash で、対象パスと固定した手順書を確認する。エージェントに委ねる場合も同じ範囲で停止する。
@@ -18,8 +18,8 @@ git --no-replace-objects show "$RUNBOOK_SHA:BOOTSTRAP.md"
 - `PRISM_ENGINE_TOKEN` は Actions 専用。ローカルで要求・表示・保存しない。
 - トークン付き URL、`curl | sh`、認証ファイルの読み出し、対話履歴の転送は禁止。
 ```bash
-export PRISM_ENGINE_SHA=06a79ef1baf5b95adfd9e5515d5ef15b3e6f9392
-export PRISM_CI_SHA=46c443499c96af29abddc29155e36703b41fe064
+export PRISM_ENGINE_SHA=ed43165cb20b82975904a097d4dc9d8df16625e9
+export PRISM_CI_SHA=63c3aba3ce26560ba7580d8d5000ee9a4e3a02fd
 ```
 
 ## 1 環境を確認する

@@ -562,7 +562,16 @@ export async function runStructuredSubagent(
 
     let changed: DecisionChanged | undefined;
     try {
-      if (normalizedReply) reviewDecision(normalizedReply, decision, spec.schemaName);
+      if (normalizedReply) {
+        // Preserve assigned decisions against retraction. Foreign IDs are still
+        // validated on the original payload, but must be repairable.
+        const ids = record(spec.data) ? spec.data.challenger_issue_ids : null;
+        const replies = normalizedReply.prior_issue_reviews;
+        if (spec.schemaName === 'challenger_review' && Array.isArray(ids) && Array.isArray(replies)) {
+          const owned = replies.filter(row => record(row) && ids.includes(row.issue_id));
+          reviewDecision({ ...normalizedReply, prior_issue_reviews: owned }, decision, spec.schemaName);
+        } else reviewDecision(normalizedReply, decision, spec.schemaName);
+      }
     } catch (error) {
       if (!(error instanceof DecisionChanged)) throw error;
       changed = error;

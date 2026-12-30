@@ -56,35 +56,15 @@ class DevelopmentPlanTests(unittest.TestCase):
             validate_plan(empty_checks, nodes, budget)
 
         bad_warn = deepcopy(plan)
-        bad_warn['compute_budget']['warn_pct'] = 100
-        with self.assertRaisesRegex(ValueError, 'warn_pct'):
+        bad_warn['compute_budget'] = {'warn_pct': 100}
+        with self.assertRaisesRegex(ValueError, 'Legacy compute_budget'):
             validate_plan(bad_warn, nodes, budget)
 
         # PHY-011: stop_pct < 100 (e.g. 85% to protect 15% reserve) MUST be accepted when warn_pct < stop_pct.
-        protected_stop = deepcopy(plan)
-        protected_stop['compute_budget']['reserve_pct'] = 15
-        protected_stop['compute_budget']['warn_pct'] = 70
-        protected_stop['compute_budget']['stop_pct'] = 85
-        self.assertEqual(len(validate_plan(protected_stop, nodes, budget)), 64)
-
-        protected_stop_80 = deepcopy(protected_stop)
-        protected_stop_80['compute_budget']['warn_pct'] = 80
-        self.assertEqual(len(validate_plan(protected_stop_80, nodes, budget)), 64)
-
-        warn_eq_stop = deepcopy(protected_stop)
-        warn_eq_stop['compute_budget']['warn_pct'] = 85
-        with self.assertRaisesRegex(ValueError, 'warn_pct must be less than stop_pct'):
-            validate_plan(warn_eq_stop, nodes, budget)
-
-        bad_stop_high = deepcopy(plan)
-        bad_stop_high['compute_budget']['stop_pct'] = 101
-        with self.assertRaisesRegex(ValueError, 'stop_pct'):
-            validate_plan(bad_stop_high, nodes, budget)
-
-        bad_stop_low = deepcopy(plan)
-        bad_stop_low['compute_budget']['stop_pct'] = 49
-        with self.assertRaisesRegex(ValueError, 'stop_pct'):
-            validate_plan(bad_stop_low, nodes, budget)
+        for old in ({'reserve_pct': 15, 'warn_pct': 70, 'stop_pct': 85},
+                    {'stop_pct': 101}, {'stop_pct': 49}, {'warn_pct': 85, 'stop_pct': 85}):
+            with self.subTest(legacy=old), self.assertRaisesRegex(ValueError, 'Legacy compute_budget'):
+                validate_plan(dict(plan, compute_budget=old), nodes, budget)
 
         bad_stagnation = deepcopy(plan)
         bad_stagnation['abort_policy']['stagnation_limit'] = 0

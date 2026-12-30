@@ -133,3 +133,21 @@ PRISM_TEST_DOCKER_IMAGE=$(bash tools/worker/build.sh --local-test)
 export PRISM_TEST_DOCKER_IMAGE
 (cd packages/pi-extension && npm test && PI_OFFLINE=1 node tests/host.mjs)
 ```
+
+## Check trial ledger writers before HG1
+
+In `single_uid` mode, run `doctor --strict` as the designated attempt ledger writer. Keep other UIDs outside its write boundary.
+
+For `hg2-layer0 --trial-ledger /secure/trials.jsonl`, prior trials in the same Epoch also require the adjacent `/secure/trials.jsonl.budget.json`. It tracks attempts. CPU time is advisory. Have the writer verify the records with the original authentication and rollback protection intact. Never copy keys, move a bare ledger between UIDs or create an empty replacement.
+
+The distribution administrator checks the signer, destination and public key. The designated ledger writer verifies the authenticated trial history and its sidecar. Run `hg1-precheck` under the relevant UIDs. A reader must never fabricate a missing record.
+
+Use the same UID throughout for a single writer. For a shared ledger, complete these steps before freezing the candidate.
+
+1. Enroll Gate and Worker in a dedicated prism-accounting group. Provision the external ledger directory and its sibling named after that directory with .prism-checkpoints appended. Both use root:prism-accounting and mode 02770. Keep personal homes private.
+2. Each UID creates a dedicated Ed25519 key at ~/.prism/epoch-accounting (private key owned by that user, 0600). List SHA-256 digests of the first two public key fields joined by one space without a newline in distribution.accounting_signers. Keep the release signing key separate.
+3. Set a common PRISM_EPOCH_LEDGER. For PRISM_AMENDMENTS_FOLDER, retain the private key on Gate and give Worker only the public key and signed ledger for reading. Optionally provide GITHUB_REPOSITORY_ID for an identity check.
+4. Run prism doctor --strict --mode chip and prism hg1-precheck --json on the same commit as each UID. Each check covers only its caller. An unconfigured starter may continue preparation. Signing requires the distribution configuration.
+5. Protect /var/lib/prism/epoch-usage and its parents with root ownership and no group or other write access. After freeze and before initial distribution, an administrator creates a new empty file named REPOSITORY_ID-FULL_FROZEN_SHA.jsonl under this directory, sets root:prism-accounting and 0660, then applies chattr +a. Never reset existing files. Shared operation requires append-only rollback protection for trial counts.
+
+Local checks do not verify remote protection. For private repositories use a separate fine-grained PAT for Worker scoped to that repository with Contents: read only. Keep Gate write credentials private. Only gh authentication exit 4 permits one anonymous read of the fixed GitHub API for public branches. Protection and signatures remain mandatory.

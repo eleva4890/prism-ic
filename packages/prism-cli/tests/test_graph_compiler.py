@@ -179,14 +179,6 @@ def _build_three_tier_chip(root: Path) -> str:
             }
             for w in works
         },
-        'compute_budget': {
-
-
-            'max_cpu_minutes': 120,
-            'reserve_pct': 15,
-            'warn_pct': 80,
-            'stop_pct': 100,
-        },
         'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
     }
     (root / 'governance/plan.json').write_bytes(canonical(plan))

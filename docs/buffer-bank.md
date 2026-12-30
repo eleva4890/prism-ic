@@ -17,7 +17,7 @@ cd packages/prism-cli
 bridge=../pi-extension/functions/buffer-batch.mjs
 python3 -B -m prism_runtime.buffer_bank --work W_clock --width 4 --stages 4 --lanes 4 --bridge "$bridge"
 python3 -B -m prism_runtime.bank_acceptance --lanes 4 --bridge "$bridge"
-PRISM_TEST_BANK=1 python3 -B -m unittest discover -s tests -p test_bank.py
+PRISM_TEST_BANK=1 python3 -B -m unittest discover -s tests_legacy -p test_bank.py
 ```
 
 Per-corner resume is limited to [DAC diagnostics](../packages/prism-cli/examples/dac_pvt.py); CI always measures every corner fresh.

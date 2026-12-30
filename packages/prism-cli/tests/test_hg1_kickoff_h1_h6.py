@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from prism_core.canonical import digest
-from prism_core.compute_budget import evaluate_pre_hg1_budget, extract_plan_budget_policy
+from prism_core.compute_budget import extract_plan_budget_policy
 from prism_core.dag import compile_dag
 from prism_core.hg2_dossier import build_chip_layer0_signoff
 from prism_core.oracle_amendment import AMENDMENT_SCHEMA, compute_amended_stale_works, validate_oracle_amendment
@@ -57,26 +57,12 @@ class H5SemanticCacheAndSpotCheckTests(unittest.TestCase):
 
 
 class H1PreHg1BudgetAndH4ClosureTests(unittest.TestCase):
-    def test_h1_pre_hg1_budget_is_independent_and_stops_without_touching_exploration(self) -> None:
+    def test_h1_uses_frozen_work_limits_only(self):
         plan = {
-            'compute_budget': {
-                'max_cpu_minutes': 1200,
-                'pre_hg1_max_cpu_minutes': 60, 'reserve_pct': 15, 'warn_pct': 70, 'stop_pct': 95,
-            },
             'subagent_tasks': {'W_osc': {'max_attempts': 4}},
         }
         pol = extract_plan_budget_policy(plan)
-        self.assertEqual(pol['pre_hg1_max_cpu_minutes'], 60)
-
-        ok = evaluate_pre_hg1_budget(pol, spent_pre_hg1_cpu_ms=20 * 60_000)
-        self.assertFalse(ok['budget_reached'])
-        self.assertTrue(ok['exploration_untouched'])
-
-        hit = evaluate_pre_hg1_budget(pol, spent_pre_hg1_cpu_ms=60 * 60_000)
-        self.assertTrue(hit['budget_reached'])
-        self.assertEqual(hit['status'], 'BUDGET_REACHED')
-        self.assertTrue(hit['exploration_untouched'])
-        self.assertEqual(hit['owner_options'], ['proceed_with_known_gaps', 'raise_pre_hg1_cap', 'abort'])
+        self.assertEqual(pol, {'max_attempts': 4})
 
     def test_h4_deferred_hg2_closure_items_allow_hg1_approve_and_block_hg2_until_closed(self) -> None:
         models = {
@@ -112,7 +98,6 @@ class H1PreHg1BudgetAndH4ClosureTests(unittest.TestCase):
             'atomic_gates': {'W_osc': {'required_checks': ['osc_ok'], 'budget_axes': ['area_um2']}},
             'subagent_tasks': {'W_osc': {'max_attempts': 4}},
             'integration_gate': {'node': 'I_top', 'required_checks': ['top_drc', 'top_lvs', 'top_pex'], 'corners': ['tt']},
-            'compute_budget': {'max_cpu_minutes': 120},
         }
         dag_report = {
             'frozen_commit': frozen, 'candidate_commit': frozen, 'plan_sha256': digest(plan), 'freeze_verified': True,
@@ -132,7 +117,7 @@ class H1PreHg1BudgetAndH4ClosureTests(unittest.TestCase):
             dag_report=dag_report, hg1_manifest=manifest, plan=plan,
             budget={'allocations': {'W_osc': {'area_um2': 500}}},
             candidate_id='cand_1', official_ci_run_id='ci-h4',
-            spent_cpu_minutes=0,
+            attempts_used=0,
         )
         self.assertFalse(l0['all_can_tapeout'])
         self.assertTrue(any('unclosed_hg2_closure_item:HG2-MC-01:W_osc.mc_3sigma' in b for b in l0['hard_blockers']))
@@ -232,10 +217,6 @@ class H3OracleAmendmentAndH2CalibrationAndH6ScreenTests(unittest.TestCase):
                     'architect': 'a', 'builder': 'b', 'reviewer': 'r', 'max_attempts': 4, 'escalation': 'human',
                 },
             },
-            'compute_budget': {
-                'max_cpu_minutes': 1200,
-                'pre_hg1_max_cpu_minutes': 60, 'reserve_pct': 15, 'warn_pct': 70, 'stop_pct': 95,
-            },
             'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 20, 'max_oracle_failures': 3},
         }
         # Root Work (no upstream bind edge!) now passes validate_plan with negative_only + T1/T2
@@ -243,13 +224,10 @@ class H3OracleAmendmentAndH2CalibrationAndH6ScreenTests(unittest.TestCase):
 
         card = render_kickoff_authorization_card(
             frozen_summary='12 Works / 3 budget axes',
-            exploration_cpu_minutes=1200,
             unverified_items=['W_osc: 合格した実物はまだない（Epoch 1 冒頭 T2 で確認）'],
             abort_conditions=['Epoch 1 冒頭 T2 で W_osc 不合格なら即停止'],
-            pre_hg1_spent_cpu_minutes=45,
-            pre_hg1_cap_cpu_minutes=60,
         )
-        for marker in ('1. **凍結する仕様', '2. **許可する探索計算量', '3. **まだ確かめていないこと', '4. **途中で止める条件', '5. **HG1 までに使った計算量'):
+        for marker in ('1. **凍結する仕様', '2. **試行上限', '3. **まだ確かめていないこと', '4. **途中で止める条件', 'CPU時間は参考値'):
             self.assertIn(marker, card)
 
 

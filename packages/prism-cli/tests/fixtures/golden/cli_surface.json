@@ -1,7 +1,7 @@
 {
  "action_columns": ["action", "choices", "const", "default", "dest", "metavar", "nargs", "option_strings", "required", "type"],
  "base_sha": "7cdfa06d2e0953ff59b70226aa94153570207c67",
- "command_count": 51,
+ "command_count": 53,
  "commands": {
   "budget-audit": {
    "allow_abbrev": true,
@@ -130,6 +130,7 @@
     ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
     ["_StoreAction", ["mock", "undine", "chip"], null, null, "mode", null, null, ["--mode"], false, null],
     ["_StoreTrueAction", null, true, false, "strict", null, 0, ["--strict"], false, null],
+    ["_StoreTrueAction", null, true, false, "worker", null, 0, ["--worker"], false, null],
     ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], false, "Path"],
     ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], false, null],
     ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
@@ -257,7 +258,6 @@
     ["_StoreAction", null, null, null, "bayesian_priors", null, null, ["--bayesian-priors"], false, "Path"],
     ["_StoreAction", null, null, null, "visuals_dir", null, null, ["--visuals-dir"], false, "Path"],
     ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
-    ["_StoreAction", null, null, null, "pre_hg1_budget_ledger", null, null, ["--pre-hg1-budget-ledger"], false, "Path"],
     ["_StoreAction", null, null, null, "max_ambiguity_permille", null, null, ["--max-ambiguity-permille"], false, "int"],
     ["_StoreAction", null, null, null, "min_dimension_clarity_permille", null, null, ["--min-dimension-clarity-permille"], false, "int"],
     ["_StoreAction", null, null, null, "min_reserve_permille", null, null, ["--min-reserve-permille"], false, "int"],
@@ -288,6 +288,21 @@
     ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], true, null],
     ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null],
     ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], true, "int"]
+   ],
+   "positionals": []
+  },
+  "hg1-precheck": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
+    ["_StoreAction", null, null, null, "intent", null, null, ["--intent"], false, "Path"],
+    ["_StoreAction", null, null, null, "evidence", null, null, ["--evidence"], false, "Path"],
+    ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
    ],
    "positionals": []
   },
@@ -465,7 +480,6 @@
     ["_StoreAction", null, null, null, "artifacts_dir", null, null, ["--artifacts-dir"], false, "Path"],
     ["_StoreAction", null, null, null, "trial_ledger", null, null, ["--trial-ledger"], false, "Path"],
     ["_StoreAction", null, null, null, "budget_ledger", null, null, ["--budget-ledger"], false, "Path"],
-    ["_StoreAction", null, null, null, "spent_cpu_minutes", null, null, ["--spent-cpu-minutes"], false, "int"],
     ["_StoreTrueAction", null, true, false, "allow_reused_receipts", null, 0, ["--allow-reused-receipts"], false, null],
     ["_StoreAction", null, null, null, "amendments_folder", null, null, ["--amendments-folder"], false, "Path"],
     ["_StoreAction", null, null, null, "expected_signer_fingerprint", null, null, ["--expected-signer-fingerprint"], false, null],
@@ -729,7 +743,6 @@
     ["_StoreAction", ["full", "fast"], null, "full", "check_mode", null, null, ["--check-mode"], false, null],
     ["_StoreAction", null, null, null, "cache_dir", null, null, ["--cache-dir"], false, "Path"],
     ["_StoreTrueAction", null, true, false, "no_cache", null, 0, ["--no-cache"], false, null],
-    ["_StoreAction", null, null, null, "pre_hg1_budget_ledger", null, null, ["--pre-hg1-budget-ledger"], false, "Path"],
     ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
     ["_StoreAction", null, null, null, "progress_out", null, null, ["--progress-out"], false, "Path"],
     ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
@@ -1148,6 +1161,23 @@
     ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], true, null],
     ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], true, null],
     ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], true, "int"]
+   ],
+   "positionals": []
+  },
+  "work-controls": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null],
+    ["_StoreAction", null, null, null, "work", null, null, ["--work"], true, null],
+    ["_StoreAction", null, null, null, "check", null, null, ["--check"], true, null],
+    ["_StoreTrueAction", null, true, false, "diagnostic", null, 0, ["--diagnostic"], true, null],
+    ["_StoreAction", null, null, null, "timeout", null, null, ["--timeout"], false, "int"],
+    ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
    ],
    "positionals": []
   },

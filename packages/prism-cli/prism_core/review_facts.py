@@ -145,6 +145,21 @@ def closure_items(rounds: list[Row], plan: Row | None, incomplete: Row) -> tuple
     return required, notes
 
 
+def validate_challenger_replies(ch: Row, ids: set[str], it: Row) -> None:
+    """Only the author can reassess an objection. Never infer resolution from silence."""
+    answered = set()
+    for reply in ch.get('prior_issue_reviews', []):
+        fields(reply, {'issue_id', 'reason', 'disposition', 'evidence_ref'}, 'Challenger answer')
+        key = reply['issue_id']
+        if key not in ids or key in answered or reply['disposition'] not in ('resolved', 'unresolved', 'needs_human'):
+            raise ValueError('unknown or duplicate challenger issue or invalid disposition')
+        review_line(reply['reason'], 'reason', 600)
+        review_line(reply['evidence_ref'], 'reference', 256)
+        if reply['disposition'] == 'resolved' and not resolve_reference(it, reply['evidence_ref']):
+            raise ValueError('unbound Challenger resolution')
+        answered.add(key)
+
+
 def review_dissent(record: Row, macro: bool, coverage: list[Row] | None = None) -> list[Row]:
     """Keep every origin. Only the corresponding completed reviewer can close an issue."""
     rounds = record['iterations']
@@ -179,19 +194,16 @@ def review_dissent(record: Row, macro: bool, coverage: list[Row] | None = None) 
         ch = it.get('challenger_review', {})
         cr = it.get('critic_review', {})
         oa = it.get('oracle_audit_review', {})
+        ids = {x['issue_id'] for x in issues if x['role'] == 'challenger'}
+        # The interruption stores only the revision and partial ballots. Its
+        # references still address the measured inputs retained on round one.
+        context = it
+        if it is partial and rounds:
+            context = {**it, **{k: rounds[0][k] for k in (
+                'walking_skeleton_evidence', 'feasibility_evidence', 'measured', 'oracle_audit_review'
+            ) if k in rounds[0]}}
+        validate_challenger_replies(ch, ids, context)
         if it is not partial:
-            ids = {x['issue_id'] for x in issues if x['role'] == 'challenger'}
-            answered = set()
-            for reply in ch.get('prior_issue_reviews', []):
-                fields(reply, {'issue_id', 'reason', 'disposition', 'evidence_ref'}, 'Challenger answer')
-                key = reply['issue_id']
-                if key not in ids or key in answered or reply['disposition'] not in ('resolved', 'unresolved', 'needs_human'):
-                    raise ValueError('unknown or duplicate challenger issue or invalid disposition')
-                review_line(reply['reason'], 'reason', 600)
-                review_line(reply['evidence_ref'], 'reference', 256)
-                if reply['disposition'] == 'resolved' and not resolve_reference(it, reply['evidence_ref']):
-                    raise ValueError('unbound Challenger resolution')
-                answered.add(key)
             for item in issues:
                 if item['iteration'] != num - 1:
                     continue

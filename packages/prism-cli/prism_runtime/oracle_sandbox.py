@@ -35,7 +35,7 @@ GOVERNANCE_PREFIX = 'governance/'
 
 
 def _merge_epoch_monotonic(target: dict[str, Any], source: dict[str, Any]) -> None:
-    for key in ('spent_cpu_ms', 'attempts_used'):
+    for key in ('attempts_used',):
         target[key] = max(int(target.get(key, 0)), int(source.get(key, 0)))
     t_bw = target.setdefault('attempts_by_work', {})
     for wid, cnt in (source.get('attempts_by_work') or {}).items():
@@ -47,7 +47,7 @@ def _load_budget_accounting(
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Restore monotonic cumulative compute usage for ``epoch`` across all budget and trial ledgers."""
     state: dict[str, Any] = {
-        'spent_cpu_ms': 0, 'attempts_used': 0, 'attempts_by_work': {},
+        'attempts_used': 0, 'attempts_by_work': {},
     }
     epochs_map: dict[str, dict[str, Any]] = {}
     paths = [] if read_paths is None else ([read_paths] if isinstance(read_paths, Path) else list(read_paths))
@@ -69,7 +69,8 @@ def _load_budget_accounting(
     if trial_ledger is not None:
         prior_trials = [r for r in load_trial_ledger(Path(trial_ledger), chip_root=root_path) if r['epoch'] == epoch]
         if prior_trials and not _external_sidecar(root_path, trial_ledger).is_file():
-            raise ValueError('compute_budget_unverified:missing trial budget accounting')
+            name = _external_sidecar(root_path, trial_ledger).name
+            raise ValueError(f'compute_budget_unverified:missing trial budget accounting ({name}). Ask the designated ledger writer to verify the original and its authentication')
         work_counts: dict[str, int] = {}
         for rec in prior_trials:
             wid = str(rec['work'])
@@ -88,7 +89,7 @@ def _write_budget_accounting(
     if write_path.is_symlink():
         raise ValueError('compute budget accounting file must not be a symlink')
     doc = build_accounting_document(
-        epoch=epoch, spent_cpu_ms=state['spent_cpu_ms'], attempts_used=state['attempts_used'],
+        epoch=epoch, attempts_used=state['attempts_used'],
         attempts_by_work=state['attempts_by_work'],
         prior_epochs=prior_epochs,
     )
@@ -133,12 +134,10 @@ class BudgetAccountant:
         budget_ledger: Path | str | None = None, trial_ledger: Path | str | None = None,
         receipts_in: Path | str | None = None, receipts_out: Path | str | None = None,
         usage_verified: bool = True, status_only: bool = False, lock: Lock | None = None,
-        pre_hg1_cpu_ms: Callable[[], int] | None = None,
     ) -> None:
         self.root_path = root_path
         self.epoch = int(plan['epoch'])
         self.status_only = status_only
-        self.pre_hg1_cpu_ms = pre_hg1_cpu_ms
         self.final_meter = final_meter.get()
         self.lock = lock if lock is not None else Lock()
         self.total_policy = extract_plan_budget_policy(plan)
@@ -157,6 +156,8 @@ class BudgetAccountant:
                 raise
             raise ValueError(f'compute_budget_unverified: {exc}') from exc
         self.in_flight_start_ns: dict[str, int] = {}
+        from .oracle_cpu import Observations
+        self.telemetry = self.final_meter or Observations()
         self.charges: dict[str, Charge] = {}
         self.failed_oracles: list[Exception] = []
         self.pending_trials: set[str] = set()
@@ -177,34 +178,21 @@ class BudgetAccountant:
         self, *, pending_work: str | None = None, extra_attempts: int = 0, primary: str = 'total', completing: bool = False,
     ) -> dict[str, Any]:
         """Evaluate chip-wide (and optionally work-specific) budget compliance under ``self.lock``."""
-        in_flight_ms = sum(charge.current() for charge in self.charges.values()) if not self.pre_hg1_cpu_ms else 0
-        # A Pre-HG1 pass already meters this process and its children, including prior passes.
-        pre_hg1 = self.pre_hg1_cpu_ms is not None
-        eff_cpu_ms = self.pre_hg1_cpu_ms() if self.pre_hg1_cpu_ms else self.state['spent_cpu_ms'] + in_flight_ms
-        if self.final_meter:
-            eff_cpu_ms = self.final_meter.search + self.final_meter.prior + in_flight_ms
         eff_attempts = self.state['attempts_used'] + len(self.in_flight_start_ns.keys() & self.work_policies.keys()) + extra_attempts
         if self.final_meter:
             eff_attempts = self.state['attempts_used']
             extra_attempts = 0
         total_st = evaluate_compute_budget(
-            self.total_policy, spent_cpu_ms=eff_cpu_ms, pre_hg1=pre_hg1, final_verification=self.final_meter is not None,
-            attempts_used=eff_attempts, usage_verified=self.usage_verified, enforce_stop_pct=True, completing=completing,
+            self.total_policy, attempts_used=eff_attempts, usage_verified=self.usage_verified,
         )
         if pending_work is not None and pending_work in self.work_policies:
             work_att = self.state['attempts_by_work'].get(pending_work, 0) + (1 if pending_work in self.in_flight_start_ns else 0) + extra_attempts
             if self.final_meter:
                 work_att = self.state['attempts_by_work'].get(pending_work, 0)
             work_st = evaluate_compute_budget(
-                self.work_policies[pending_work], spent_cpu_ms=eff_cpu_ms, pre_hg1=pre_hg1, final_verification=self.final_meter is not None,
-                attempts_used=work_att, usage_verified=self.usage_verified, enforce_stop_pct=True, completing=completing,
+                self.work_policies[pending_work], attempts_used=work_att, usage_verified=self.usage_verified,
             )
             total_st = _merge_budget_statuses(work_st, total_st) if primary == 'work' else _merge_budget_statuses(total_st, work_st)
-        if self.final_meter:
-            total_st = self.final_meter.status(total_st, in_flight_ms, completed=completing)
-            # The signed baseline is the search account. Fresh verification
-            # charges are separately enforced and authenticated by FinalMeter.
-            total_st['usage']['spent_cpu_minutes'] = (self.final_meter.search + 59999) // 60000
         if extra_attempts and total_st['hard_stop']:
             total_st['usage']['attempts_used'] -= extra_attempts
         return total_st
@@ -217,7 +205,7 @@ class BudgetAccountant:
             setattr(error, 'compute_budget_status', pre_budget)
             raise error
 
-    def record_single_work_completion(self, work_id: str, exec_cpu_ms: int, *, attempted: bool = True) -> dict[str, Any]:
+    def record_single_work_completion(self, work_id: str, exec_cpu_ms: int | None, *, attempted: bool = True) -> dict[str, Any]:
         with self.lock:
             self.record_completion_locked(work_id, exec_cpu_ms, is_work=attempted)
             return self.evaluate_locked(pending_work=work_id, extra_attempts=0, primary='work', completing=True)
@@ -233,8 +221,6 @@ class BudgetAccountant:
                 if pre_st['hard_stop']:
                     self.stop_statuses.append(pre_st)
                 return False
-            if self.final_meter:
-                self.final_meter.begin()
             from .oracle_cpu import monitored_charge
             self.charges[node_id] = monitored_charge(self)
             self.in_flight_start_ns[node_id] = time.monotonic_ns()
@@ -245,24 +231,18 @@ class BudgetAccountant:
         with self.lock:
             if self.budget_stopped:
                 self.in_flight_start_ns.pop(work_id, None)
-                if self.final_meter:
-                    self.final_meter.end(0)  # cancelled before launch
                 return False
             recheck_st = self.evaluate_locked(pending_work=work_id, extra_attempts=0, primary='total')
             if recheck_st['hard_stop']:
                 self.budget_stopped = True
                 self.stop_statuses.append(recheck_st)
                 self.in_flight_start_ns.pop(work_id, None)
-                if self.final_meter:
-                    self.final_meter.end(0)  # cancelled before launch
                 return False
             self.in_flight_start_ns[work_id] = time.monotonic_ns()
             return True
 
-    def record_completion_locked(self, node_label: str, exec_ms: int, *, is_work: bool) -> None:
-        if self.final_meter:
-            self.final_meter.end(exec_ms)
-        self.state['spent_cpu_ms'] += max(0, exec_ms)
+    def record_completion_locked(self, node_label: str, exec_ms: int | None, *, is_work: bool) -> None:
+        self.telemetry.add(node_label, exec_ms)
         if is_work and not self.final_meter:
             self.state['attempts_used'] += 1
             self.state['attempts_by_work'][node_label] = self.state['attempts_by_work'].get(node_label, 0) + 1
@@ -364,7 +344,11 @@ def _exec_oracle(
     if (active_charge().isolated or os.environ.get('GITHUB_ACTIONS') == 'true'
             or (plan_file.is_file() and 'design_contract' in parse_json(plan_file.read_bytes()))):
         from .oracle_isolation import isolate
-        cmd = isolate(cmd, scratch, toolchain_env)
+        from .oracle_cpu import OracleExecutionError
+        try:
+            cmd = isolate(cmd, scratch, toolchain_env)
+        except ValueError as exc:
+            raise OracleExecutionError(str(exc)) from exc
     proc = run_oracle_process(cmd, cwd=scratch, env=env, stdin=subprocess.DEVNULL, timeout=timeout)
     if proc.returncode != 0:
         raw_err = proc.stderr.decode('utf-8', errors='replace').strip()

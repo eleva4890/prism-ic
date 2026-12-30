@@ -20,12 +20,6 @@
       "testbench": "workspace/testbenches/tb_sensor.sv"
     }
   },
-  "compute_budget": {
-    "max_cpu_minutes": 240,
-    "reserve_pct": 15,
-    "stop_pct": 100,
-    "warn_pct": 80
-  },
   "dag": {
     "integration_nodes": ["I_sensor"],
     "work_nodes": ["W_analog", "W_digital"]

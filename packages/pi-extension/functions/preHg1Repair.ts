@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { lstatSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
 import { conditionSummary, ensureTime, remainingTime } from './preHg1Review.ts';
@@ -132,17 +132,26 @@ function relaxationBlockers(unapproved: Fields[], next_action: string): BlockedR
 export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult | null> {
   const { ctx, opts, commitSha } = run;
   if (!commitSha || commitSha === NO_COMMIT) throw new Error('Cannot verify baseline HEAD');
-  const baseFile = resolveOwnerBaseStateFile(opts.cacheDir ?? opts.resumeDir);
-  const prior = await readPersistedOwnerBase(ctx, baseFile, commitSha);
   const dir = opts.cacheDir ?? opts.resumeDir;
-  if (!prior && dir && existsSync(join(dir, 'pre_hg1_cpu_ledger.json'))) throw new Error('Missing owner baseline. Restore it before resuming.');
+  const baseFile = resolveOwnerBaseStateFile(dir);
+  const prior = await readPersistedOwnerBase(ctx, baseFile, commitSha);
+  const marker = baseFile + '.initialized';
+  const initialized = dir && lstatSync(marker, { throwIfNoEntry: false });
+  const resuming = () => [opts.cacheDir, opts.resumeDir].some(folder =>
+    folder && lstatSync(join(folder, 'checkpoint.json'), { throwIfNoEntry: false }));
+  if (!prior && dir && (initialized || resuming())) {
+    throw new Error('Missing owner baseline. Restore it before resuming.');
+  }
   const bases = [...new Set([prior, opts.baseRevision].filter((b): b is string => !!b && b !== commitSha))];
   for (const [index, base] of bases.entries()) {
     const name = index + 1 === bases.length ? 'PreHg1ConditionDiff.json' : 'PreHg1ConditionDiff-saved.json';
     const blocked = await checkBaseline(run, base, name, base !== prior);
     if (blocked) return blocked;
   }
-  if (prior !== commitSha) writePersistedOwnerBase(baseFile, commitSha);
+  // After interruption the saved baseline alone is recoverable. A marker alone
+  // still signals loss and must never authorize initializing from the current HEAD.
+  if (prior !== commitSha) writePersistedOwnerBase(baseFile, commitSha, !prior);
+  if (dir && !initialized) writeFileSync(marker, 'initialized\n', { flag: 'wx', mode: 0o600, flush: true });
   return null;
 }
 
@@ -189,11 +198,9 @@ async function checkBaseline(run: PreHg1Run, base: string, name: string, verifyA
 async function measureEvidence(run: PreHg1Run, checkMode: 'full' | 'fast', noCache: boolean) {
   const { opts } = run;
   run.lastCheckMode = checkMode;
-  const ledgerDir = opts.cacheDir ?? opts.resumeDir;
-  const preHg1BudgetLedger = ledgerDir ? join(ledgerDir, 'pre_hg1_cpu_ledger.json') : null;
   const evidence = run.evidence = await runDeterministicEvidence(
     run.ctx, opts.cliMinReservePermille, opts.maxWorkers, run.timeouts,
-    { checkMode, cacheDir: opts.cacheDir, noCache, preHg1BudgetLedger, intentPath: opts.rawIntentPath },
+    { checkMode, cacheDir: opts.cacheDir, noCache, intentPath: opts.rawIntentPath },
   );
   if (evidence.commit_sha !== run.commitSha) throw new Error('Evidence HEAD differs from the checked baseline. Restart before review.');
   if (typeof evidence.snapshot_sha256 === 'string') run.snapshotSha = evidence.snapshot_sha256;
@@ -231,10 +238,7 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
     : null;
   const ckpt = binding ? loadValidCheckpoint(opts.resumeDir, binding) : null;
   let evidence: Fields;
-  // A cached success never substitutes for a fresh check of the cumulative cap.
-  const ledger = join(opts.cacheDir ?? opts.resumeDir ?? '', 'pre_hg1_cpu_ledger.json');
-  const mustRecheck = opts.autoRepairSteps || !!ckpt?.evidence?.pre_hg1_budget || existsSync(ledger);
-  if (ckpt?.evidence && mustRecheck && !existsSync(ledger)) throw new Error('Cannot resume without pre_hg1_cpu_ledger.json');
+  const mustRecheck = opts.autoRepairSteps;
   if (!mustRecheck && ckpt?.evidence && ckpt.evidence.status === 'EVIDENCE_READY') {
     evidence = run.evidence = ckpt.evidence;
     if (typeof evidence.snapshot_sha256 === 'string') run.snapshotSha = evidence.snapshot_sha256;
@@ -271,7 +275,7 @@ export async function collectInitialEvidence(run: PreHg1Run): Promise<WorkflowRe
     ...ORACLE,
     action: 'Mechanical Evidence Ready',
     outcome: 'PASS',
-    summary: 'Feasibility / Walking Skeleton / Write-Scope 保護確認 PASS。合意ループを開始します',
+    summary: 'Feasibility / Walking Skeleton / Write-Scope 保護確認 PASS。独立審議を開始します',
     startMs,
     durationS,
     skeleton: 'DryRunPass',
@@ -308,7 +312,7 @@ function stopInfeasible(run: PreHg1Run, reported: BlockedReason[], startMs: numb
   return run.finish('ESCALATED_INFEASIBLE', 'feasibility_study', { tail: { blocked_reasons: blocked, summary_text: summary } });
 }
 const isHardStop = (b: BlockedReason) =>
-  ['FEASIBILITY_INFEASIBLE', 'RESERVE_BELOW_THRESHOLD', 'BUDGET_ALLOCATION_OVER', 'PRE_HG1_BUDGET_REACHED', 'PRE_HG1_BUDGET_INSUFFICIENT', 'BLK-SKEL-DAG'].includes(b.code);
+  ['FEASIBILITY_INFEASIBLE', 'RESERVE_BELOW_THRESHOLD', 'BUDGET_ALLOCATION_OVER', 'BLK-SKEL-DAG'].includes(b.code);
 function stopOrRepair(run: PreHg1Run, reported: BlockedReason[], startMs: number, durationS: number): WorkflowResult | null {
   const { findingQueue } = run;
   const blocked: BlockedReason[] = reported.length > 0 ? reported : [{
@@ -361,7 +365,7 @@ export async function recheckBeforeConsensus(run: PreHg1Run, iteration: number):
   if (run.lastCheckMode === 'full' && !skelIsFast && spotChecked && !run.repairedInRun) return null;
   run.ctx.phase(`Pre-HG1 · iter ${iteration}/${run.maxIterations} · Full uncached verification before consensus`);
   const startMs = Date.now();
-  run.setStage('evidence', { status: 'running', started_at_ms: startMs, timeout_ms: run.timeouts.evidenceMs, detail: '合意前の全件再検証' });
+  run.setStage('evidence', { status: 'running', started_at_ms: startMs, timeout_ms: run.timeouts.evidenceMs, detail: '審議完了前の全件再検証' });
   const { status } = await measureEvidence(run, 'full', true);
   run.lastCacheHits = [];
   const ready = status === 'EVIDENCE_READY';

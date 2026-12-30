@@ -58,14 +58,14 @@ def build_starter_intent_spec(
     summary: str = '',
     epoch: int = 1,
 ) -> dict[str, Any]:
-    """Build an initial starter `prism.intent-spec/v2` ready for turn-by-turn `prism interview`."""
+    """Build an initial starter `prism.intent-spec/v3` ready for turn-by-turn `prism interview`."""
     starter_qs = {
         'process_shuttle_boundary': ['対象シャトル・ダイ/タイル面積枠・パッケージ境界は何ですか？'],
         'power_clock_interface': ['電源ドメイン・入力電圧・クロック・外部ピン／ケルビン接続の条件は？'],
         'hard_must_vs_target_specs': ['絶対に割ってはいけない Hard Spec と最適化目標（Target）の境界は？'],
         'pvt_mc_verification_scope': ['PVT コーナー・温度範囲・Monte Carlo 試行数・Post-PEX 検証範囲は？'],
         'tradeoff_hierarchy': ['面積・電力・性能・マージンの優先順位と AI へ委任する範囲は？'],
-    'resource_abort_policy': ['探索に使えるCPU時間と試行回数の上限、途中で止める条件は何ですか？'],
+    'resource_abort_policy': ['各Workの試行上限と、設計を見直す条件は何ですか？'],
     }
     doc: dict[str, Any] = {
         'schema': INTENT_SCHEMA,
@@ -89,7 +89,6 @@ def build_starter_intent_spec(
             'frozen_at_hg1': [],
         },
         'exclusions': [],
-        'compute_budget': {'max_cpu_minutes': 0},
         'decision_provenance': [],
     }
     canonical(doc)
@@ -158,6 +157,34 @@ def compute_stale_dimensions(changed_dimension: str) -> list[str]:
     return list(DIMENSION_DOWNSTREAM.get(changed_dimension, ()))
 
 
+def _active_summaries(intent, entries):
+    """Rebuild only ledger-backed summaries. Keep original answer text external."""
+    effective = compute_effective_decisions(entries)
+    by_id = {r.get('id'): r for r in intent.get('decision_provenance', [])}
+    touched = {r.get('dimension') for r in entries}
+    for rid in effective['superseded_ids']:
+        if rid in by_id:
+            touched.add(by_id[rid].get('dimension'))
+    ledger_ids = {r.get('decision_id') or r.get('id') for r in entries}
+    kept = [r for rid, r in by_id.items() if rid not in ledger_ids and rid not in effective['superseded_ids']]
+    active = kept + effective['active_decisions']
+    summaries, omitted = {}, []
+    for dim in intent['dimensions']:
+        if dim not in touched:
+            continue
+        rows = [r for r in reversed(active) if r.get('dimension') == dim]
+        parts = [str(r.get('decision') or r.get('answer') or '').strip() for r in rows]
+        joined = ' / '.join(p for p in parts if p)
+        if len(joined) > 300 or any(len(' '.join(str(r.get('raw_human_text', '')).split())) > 300 for r in rows):
+            omitted.append(dim)
+        summaries[dim] = joined[:300].rstrip()
+    return summaries, omitted
+
+
+def _summary_notice(omitted):
+    return {'summary_truncated_dimensions': omitted} if omitted else {}
+
+
 def export_clean_intent(
     intent: dict[str, Any],
     answer_entries: list[dict[str, Any]],
@@ -199,13 +226,9 @@ def export_clean_intent(
             prov_by_id[item['id']] = item
         exported['decision_provenance'] = list(prov_by_id.values())
 
-        # Regenerate per-dimension summaries strictly from active decisions when ledger entries exist for that dim.
-        for dim_key, dim_rows in eff['active_by_dimension'].items():
-            if dim_key in exported.get('dimensions', {}):
-                parts = [str(r.get('decision') or r.get('answer') or '').strip() for r in dim_rows]
-                joined = ' / '.join(p for p in parts if p)
-                if joined:
-                    exported['dimensions'][dim_key]['summary'] = joined[:300]
+        summaries, _ = _active_summaries(intent, answer_entries)
+        for dim_key, summary in summaries.items():
+            exported['dimensions'][dim_key]['summary'] = summary
 
     if evidence_entries:
         seen_ev: dict[str, dict[str, Any]] = {}
@@ -305,6 +328,7 @@ def run_interview_turn(
         eff = compute_effective_decisions(prior_answers)
         return {
             **before_report,
+            **_summary_notice(_active_summaries(intent, prior_answers)[1]),
             'action': eff_action,
             'turn_logged': False,
             'log_path': str(eff_log),
@@ -345,6 +369,7 @@ def run_interview_turn(
         eff = compute_effective_decisions(prior_answers)
         return {
             **exp_report,
+            **_summary_notice(_active_summaries(intent, prior_answers)[1]),
             'action': 'export',
             'turn_logged': False,
             'exported_intent': exported,
@@ -411,12 +436,6 @@ def run_interview_turn(
                 if stale_q['id'] not in existing_ids:
                     s_entry.setdefault('open_questions', []).append(stale_q)
 
-    prev_summary = str(dim_entry.get('summary') or '').strip()
-    if supersedes:
-        merged_summary = ans_clean
-    else:
-        merged_summary = f'{prev_summary} / {ans_clean}'.strip(' /') if prev_summary else ans_clean
-    dim_entry['summary'] = merged_summary[:300]
     if evidence_basis is not None and evidence_basis.strip():
         dim_entry['evidence_basis'] = ' '.join(evidence_basis.split()).strip()[:240]
     if not keep_question and prev_qs:
@@ -445,6 +464,12 @@ def run_interview_turn(
         'ts': ts_utc,
     })
     intent['decision_provenance'] = prov_list
+    pending = {**prov_list[-1], 'supersedes': supersedes}
+    summaries, omitted = _active_summaries(intent, [*prior_answers, pending])
+    if target_dim not in omitted and len(' '.join(answer.split())) > 300:
+        omitted.append(target_dim)
+    for key, summary in summaries.items():
+        intent['dimensions'][key]['summary'] = summary
 
     after_report = evaluate_interview_ambiguity(
         intent,
@@ -507,6 +532,7 @@ def run_interview_turn(
 
     return {
         **after_report,
+        **_summary_notice(omitted),
         'action': 'answer',
         'decision_id': dec_id,
         'supersedes': supersedes or '',
@@ -560,6 +586,8 @@ def format_interview_report_text(report: dict[str, Any]) -> str:
     lines = [
         f'INTERVIEW CHECK · {report["project"]} · {st} · ambiguity={amb_pct:.1f}% (limit <= {max_amb_pct:.1f}%, clarity={clar_pct:.1f}%){pol_sfx}',
     ]
+    if report.get('summary_truncated_dimensions'):
+        lines.append(tr('interview.summary_truncated') + ' · ' + ', '.join(report['summary_truncated_dimensions']))
     if report.get('self_scored_warning'):
         lines.append(
             report.get('self_scored_notice')

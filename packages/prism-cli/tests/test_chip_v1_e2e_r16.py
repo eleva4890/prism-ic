@@ -121,14 +121,6 @@ rules:
                 'escalation': 'human_hg1',
             },
         },
-        'compute_budget': {
-
-
-            'max_cpu_minutes': 120,
-            'reserve_pct': 15,
-            'warn_pct': 70,
-            'stop_pct': 85,
-        },
         'abort_policy': {
             'stagnation_limit': 3,
             'physical_impossibility_pct': 30,
@@ -662,7 +654,7 @@ class R16FindingsTests(unittest.TestCase):
                     '--dag-report', str(dag_report_path),
                     '--hg1-manifest', str(hg1_manifest_path),
                     '--artifacts-dir', str(art_dir),
-                    '--spent-cpu-minutes', '0',
+
                     '--output', str(layer0_path), '--json',
                 )
                 self.assertEqual(rc, 0, l0_out)
@@ -698,21 +690,21 @@ class R16FindingsTests(unittest.TestCase):
                 marker_before = marker.read_bytes()
                 hg2_chip.build_layer0_from_dag(
                     repo, dag_report_path, hg1_manifest_path, artifacts_dir=art_dir, budget_ledger=ext/"epoch.json", trial_ledger=trials,
-                    spent_cpu_minutes=0,
+
                 )
                 self.assertEqual(marker_before, marker.read_bytes())
                 sidecar.unlink()
                 with self.assertRaisesRegex(ValueError, 'unverified'):
                     hg2_chip.build_layer0_from_dag(
                         repo, dag_report_path, hg1_manifest_path, artifacts_dir=art_dir, trial_ledger=trials,
-                        spent_cpu_minutes=0,
+
                     )
                 self.assertEqual(marker_before, marker.read_bytes())
                 marker.unlink()  # Legacy ledgers also require an intact sidecar. Reading never creates a lock.
                 with self.assertRaisesRegex(ValueError, 'unverified'):
                     hg2_chip.build_layer0_from_dag(
                         repo, dag_report_path, hg1_manifest_path, artifacts_dir=art_dir, trial_ledger=trials,
-                        spent_cpu_minutes=0,
+
                     )
                 self.assertFalse(marker.exists())
 

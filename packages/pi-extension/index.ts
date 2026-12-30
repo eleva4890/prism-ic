@@ -13,7 +13,7 @@ import { registerDashboard } from './functions/dashboard.ts';
 export { runFrontier } from './functions/parallel.ts';
 export { runStructuredSubagent, validateJsonSchemaSubset, validateWithPrismCli } from './functions/structuredSubagent.ts';
 
-const metadata = { headline: 'PRISM mixed-signal verification', version: '0.3.1-dev.22' };
+const metadata = { headline: 'PRISM mixed-signal verification', version: '0.3.1' };
 
 function readWelcomeMeta(): { name: string; mode: string } | null {
   try {

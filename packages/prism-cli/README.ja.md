@@ -24,7 +24,7 @@
 | `dashboard` | mock / undine / chip | — | [開発ダッシュボード](../../docs/dashboard.ja.md)を起動 | 任意の `--report` で観測対象を指定。単独起動時は閲覧のみ |
 | `init` | mock / undine / chip | 任意 | 空の専用ディレクトリに Mock・SKY130A / SG13G2・汎用 Mixed-Signal チップを生成 | Git 初期化まで。合格・コミット・remote なし。[Bootstrap](../../BOOTSTRAP.ja.md) 専用 |
 | `sync` | — | 任意 | 外部生成物との照合 | `--check` は読み取りのみ、差分は 1。指定なしは既知の管理ファイルを修復 |
-| `doctor` | (mock / undine / chip) | 任意 | Git・依存・導入元・Pi 登録の診断 | 一時環境で試験。運用は `--strict`。`--mode` 省略時は宣言を読み、JSON の `mode_source` は `project`、明示時は `explicit`。診断失敗は 1、推論なし |
+| `doctor` | (mock / undine / chip) | 任意 | Git・依存・導入元・Pi 登録の診断 | 一時環境で試験。運用は `--strict`。独立審議の隔離環境は `--worker` で別に確認。`--mode` 省略時は宣言を読み、JSON の `mode_source` は `project`、明示時は `explicit`。診断失敗は 1、推論なし |
 | `launch` | mock / undine / chip | — | [Pi 起動スクリプト](../pi-extension/start.sh) 用 | strict 診断と同じ一時環境で [Worker の隔離](../../docs/worker-isolation.ja.md)を検査後、Pi を起動し、子プロセスの終了値を返す |
 | `dag-status` | — | 任意 | `--dag`、`--snapshot`、任意の `--passes` で有効性を計算 | 読み取りのみ。履歴省略は合格なし。`Stale` でも解析成功は 0 |
 | `gate-check` | mock | 任意 | [単一 Work の測定](examples/atomic/README.ja.md) | `--output` は外部の新規ディレクトリ。測定 Fail は 1。`--fast` は合格証跡なし |
@@ -57,14 +57,16 @@
 | `oracle-l1` | — | 任意 | チップ側 `verify/` の L1 オラクル（`prism.l1-measurement/v1`）を隔離実行 | チップは読取のみ。`blockers: []` は 0、阻害ありは 1、異常は 2。承認権限なし |
 | `oracle-work` | — | 任意 | HG1 凍結済みの `verify/` Work オラクル（`prism.work-measurement/v1`）を実行 | `write_scope`・凍結 `verify/` ハッシュ・HG1 Freeze（Personal 台帳または Gate 署名済み `--freeze-attestation` / `PRISM_FREEZE_ATTESTATION`）を強制。Pass は 0、Fail は 1、違反・異常は 2 |
 | `oracle-dag` | — | 任意 | 汎用チップ Merkle DAG 評価・Dependency-Frontier（既定）または Wave 並列実行・0ms Early Cutoff・任意の `integration_gate`（`I_top`）実行・Meso 移譲提案 | `--freeze-attestation`、`--receipts-in`/`--receipts-out`（`integration_results` 保持）、`--artifacts-out`（`artifact_manifest.json`）および `--pr-merge` CI 対応。全通過は 0、Fail は 1、違反は 2 |
-| `hg2-layer0` | — | 任意 | `oracle-dag` 出力（＋アーカイブ成果物）を `hg2-dossier` 用の Layer-0 署名入力 JSON へ決定論的に変換 | 実測／アーカイブ GDS・PEX ハッシュを必須化（代替ハッシュ禁止）、`--artifacts-dir` を `dag_report.artifact_manifest_sha256` と照合、計算予算上限（`--spent-cpu-minutes`）を強制。`all_can_tapeout: true` で 0、未達で 1 |
+| `hg2-layer0` | — | 任意 | `oracle-dag` 出力（＋アーカイブ成果物）を `hg2-dossier` 用の Layer-0 署名入力 JSON へ決定論的に変換 | 実測／アーカイブ GDS・PEX ハッシュを必須化（代替ハッシュ禁止）、`--artifacts-dir` を `dag_report.artifact_manifest_sha256` と照合、試行上限と記録を照合。`all_can_tapeout: true` で 0、未達で 1 |
 | `hg2-decision` | chip | 必須 | 汎用チップ（`chip/v1`）の Personal HG2 事前検証（`--inspect`）・Strict チャレンジ発行（`--prepare-challenge`）・署名記録（`--decision`）・出荷前検証（`--verify-preship`） | `hg2_manifest.json` 再構成・HG1 Freeze・成果物ハッシュを検証。Strict モードは二段階（`--prepare-challenge` → `--challenge-sha256`＋`--webauthn-assertion`、TTL＋単回消費）必須。`can_ship: true` は検証済み Strict YubiKey 署名のみ |
 | `hg2-dossier` | — | 任意 | 3 層 HG2 マニフェスト・`REVIEWER_AUDIT.md`・`HG2_DOSSIER.md` を生成 | 承認状態を持たない純粋投影。上程可能は 0、BLOCK は 1 |
 | `interview` | — | 任意 | Stage 1 仕様ヒアリングを 1 ターン実行（`--init` / `--answer` / `--decision-source human\|ai_recommended\|delegated`）し、`intent_spec.json` 更新と外部 `interview_log.jsonl` 追記を行う | チップ外へ対話ログを保存。6 次元内訳・自己採点警告・残質問を表示。準備完了で 0、継続中で 1 |
-| `interview-check` | — | 任意 | Stage 1 要求仕様書（`prism.intent-spec/v2`）の 6 次元曖昧度を整数採点 | 読み取りのみ。未回答の `open_questions` がある次元は必ずブロック。6 次元表と自己採点警告を表示。曖昧度 `<= 15%` かつ全次元通過で 0、不足時は最優先質問を返して 1 |
+| `interview-check` | — | 任意 | Stage 1 要求仕様書（`prism.intent-spec/v3`）の 6 次元曖昧度を整数採点 | 読み取りのみ。未回答の `open_questions` がある次元は必ずブロック。6 次元表と自己採点警告を表示。曖昧度 `<= 15%` かつ全次元通過で 0、不足時は最優先質問を返して 1 |
+| `hg1-precheck` | — | 任意 | 固定コミットの準備状況と対照一覧 | `can_promote: false` |
+| `work-controls` | — | 任意 | --diagnostic で検査別の対照を実行 | `can_promote: false` |
 | `ralplan-evidence` | — | 任意 | `verify/run_feasibility.py`・L1 Walking Skeleton・Work DAG 疎通・1 バイト改ざん拒否テストを隔離実行 | 任意の `--output` はチップ外限定。物理不成立時は即停止。全通過は 0、阻害ありは 1 任意の `--intent <外部ファイル>` で検証先の対応件数と未対応の必須仕様 ID を表示。対応件数は終了判定に影響しません。 |
 | `ralplan-check` | — | 任意 | Stage 2 `prism.ralplan/v2` の審議記録・Pre-Mortem 機械束縛・異ベンダー Critic・前世代ガード引継ぎを検証 | コミットスナップショットと照合。`freeze_allowed: true` は 0、阻害ありは 1 |
-| `ralplan` | — | 任意 | 端末なしで Pre-HG1 着工審査を起動・状態確認・結果回収（`run` / `status` / `collect`）。`--args <file>` をモデルを経由せず直接読み込み | チップ外フォルダへ `blueprint.json`/`challenger.json`/`critic.json`/`evidence.json`/`report.json` を出力。終了コード 0=合意, 1=差戻し/ブロック, 2=時間切れ/停滞, 3=内部エラー |
+| `ralplan` | — | 任意 | 端末なしで Pre-HG1 着工審査を起動・状態確認・結果回収（`run` / `status` / `collect`）。`--args <file>` をモデルを経由せず直接読み込み | チップ外フォルダへ `blueprint.json`/`challenger.json`/`critic.json`/`evidence.json`/`report.json` を出力。終了コード 0=HG1資料を作成可能（反対意見が残る場合もあります）, 1=審議未完了または機械検査による停止, 2=時間切れ/停滞, 3=内部エラー |
 | `hg1-dossier` | — | 任意 | Evidence Graph SSOT（`hg1_pdr`）から `[HG1]` PDR 着工決裁 HTML・`HG1_REVIEW.md`・`hg1_manifest.json` を生成 | 承認権限を持たない純粋投影。`freeze_allowed: true` は 0、着工不可は 1 |
 | `compile-graph` | — | 任意 | `dag.yaml`・`plan.json`・`budget.yaml` を静的コンパイルし、推移的 `write_scope`・爆発半径・クリティカルパス（`prism.compiled-graph/v1`）を出力 | 読み取りのみ（`--revision` または作業ツリー）。`write_scope` 重複や不整合で即停止 |
 | `pre-hg1-diff` | — | 任意 | 2 コミット間の `governance/`・`verify/` の上限・コーナー・検証定数の差分を機械抽出し緩和を検知（`prism.pre-hg1-diff/v1`） | 読取専用。`--fail-on-relaxation` 指定時は緩和検知で終了コード 2 |
@@ -75,17 +77,14 @@
 
 Undine の `review` は Epoch 1 の `hg1_skeleton` のみ。`--dac-numerics` は DAC 限定で `--json` が必要。`hg1-request` と `ci-verify` の追加引数は各モードの手順に従う。DAC Work の外部照合は `undine-work --receipt` を使う。
 
-## 計算予算と審査資料
+## 試行上限と審査資料
 
-- **HG1前のCPU上限**は `compute_budget.pre_hg1_max_cpu_minutes`、Epoch探索の上限は `max_cpu_minutes` で、それぞれ1〜1,000,000分を指定できます。前者の省略時は、後者の10分の1を切り捨てた値と15分の大きい方を使います。上限の引上げには引き続き許可が必要です。
-- 累積消費と検査別の実績を引き継ぐには `ralplan-evidence --pre-hg1-budget-ledger PATH` で同じチップ外の台帳を指定します。台帳なしの手動実行では、その回だけを計測します。上限を変更した後は再検査が必要です。台帳から合格結果は復元しません。
-- `pre_hg1_estimate` で抜き取り対象、既知の見込み、未確認の検査を確認できます。既知分だけで残量に達すると検査前に `PRE_HG1_BUDGET_INSUFFICIENT`、実測が上限に達すると `PRE_HG1_BUDGET_REACHED` で停止します。比較はミリ秒単位です。実績不足だけでは停止しません。強制終了で台帳の更新が中断した場合は、消費量を確認してから再実行してください。
-- Workキャッシュの再利用はコミットと隔離環境に渡す入力が一致する場合に限ります。抜き取り対象と必要な統合検査は再実行します。外部ツール環境が変わった場合は `--no-cache` を使用してください。
-
-- 探索を再開するときは同じ外部台帳を指定します。試行履歴、対応する `.budget.json`、各 `.lock` を一緒に保管してください。消費記録の確定した Oracle 失敗は予算内で再試行できます。中断や消失で使用量が不明な場合は、整合性を確認した一式を復元します。ロック記録を削除して再開しないでください。
-- 読み取り専用の `--receipts-in` には `~/.local/state/prism/receipt-budgets` を使います。同じ実行ユーザーとホームを維持してください。旧版の一時領域にだけ記録がある場合は、移行前にその記録を保全してください。
-- `oracle-work` と `oracle-dag` の予算停止は終了値 2 です。`oracle-dag --status-only` の照会成功は 0 です。実行可否は JSON の `compute_budget_status` で確認します。探索は取得した使用量を検査します。未計測の従量料金は `usage` から省き `unmeasured` に示します。正式な HG2 では必要な使用量の確認が必要です。
-- Pi は `schema --validate critic_review --review-context <file>` で前回の指摘 ID と今回の証拠を渡します。Layer 0 失敗時は `schema --validate hg2_reviewer_audit --input <audit> --layer0 <layer0>` で同じ候補の停止状態を照合します。
+- `cpu_observations` は工程・Work ごとの参考値です。CPU 時間と経過時間を分け、未計測の値はゼロに換算しません。試行上限、タイムアウト、隔離条件は引き続き有効です。
+- 正式な設計契約では、HG1 で指定したチップ外の試行台帳を `PRISM_EPOCH_LEDGER` に設定します。`--budget-ledger` を併用する場合も同じパスを指定します。`compute_budget_status` で試行回数を確認できます。
+- 再開時は試行履歴、対応する `.budget.json`、ロックと照合記録を一緒に保全してください。試行回数を確認できない場合は検証済み記録を復元します。ロックを削除して再開しないでください。読み取り専用の `--receipts-in` には同一ユーザーの `~/.local/state/prism/receipt-budgets` を使用します。
+- 試行上限の超過や認証済み記録の不足では終了値 2 で停止します。`oracle-dag --status-only` は照会成功時に 0 を返します。
+- キャッシュは対象コミットと隔離環境への入力が一致する場合に再利用できます。抜き取り対象と必要な統合検査は再実行します。外部ツール環境が変わった場合は `--no-cache` を指定します。
+- Pi は Critic、Challenger それぞれの `schema --validate` に `--review-context <file>` で前回の指摘 ID と今回の証拠を渡します。Layer 0 失敗時は `schema --validate hg2_reviewer_audit --input <audit> --layer0 <layer0>` で同じ候補の停止状態を照合します。
 - 同じキャッシュまたは再開ディレクトリを維持してください。`prism pre-hg1-diff --root . --base <commit> --full-out <新規の外部ファイル> --json` で全件を取得できます。許可する変更の `file`、`target`、`before`、`after` を省略せず JSON 配列にし、その外部ファイルを Pi の `approved_relaxations_path` に指定します。未分類の検証コード変更、述語の無条件合格化、assert の撤去・無効化には変更前後のファイル全体の SHA-256 を使用します。旧許可が一致しない場合は全件を再取得し、変更内容を確認してから許可し直してください。
 
 ## 設定と失効の読み方

@@ -462,7 +462,7 @@ function paint(data) {
   const chipTitle = data.project || 'Atomic Gate';
   if ($('chipTitle')) $('chipTitle').textContent = chipTitle;
   document.title = data.project ? data.project + ' · PRISM' : ui('ui.prism_development_monitor');
-  $('mode').textContent = data.mode === 'mock' ? 'MOCK' : (data.mode === 'chip' ? 'CHIP' : 'UNDINE');
+  $('mode').textContent = data.mode === 'mock' ? 'MOCK' : (data.mode === 'chip' ? 'CHIP' : ui('ui.fixed_reference_flow'));
   $('alert').hidden = data.source !== 'invalid';
   $('alert').textContent = ui('ui.cannot_read_the_report_check_the');
   if ($('emptyNotice')) {
@@ -626,9 +626,11 @@ function renderPerf(data) {
     if (m.corner) head.append(make('span', m.corner, 'spec-corner'));
     const tone = /FAIL/i.test(m.status) ? 'bad' : /WARN/i.test(m.status) ? 'warn' : '';
     const unit = m.unit ? ' ' + m.unit : '';
-    head.append(make('span', m.measured.toLocaleString('ja-JP') + unit, 'spec-val' + (tone ? ' ' + tone : '')));
+    head.append(make('span', m.display_value || m.measured.toLocaleString('ja-JP') + unit, 'spec-val' + (tone ? ' ' + tone : '')));
     let marginText = m.status || 'PASS';
-    if (m.limit > 0) {
+    if (m.physical_margin && m.display_limit) {
+      marginText = m.display_limit + ' · ' + (m.at_limit ? '' : ui('ui.margin')) + m.physical_margin;
+    } else if (m.limit > 0) {
       const pct = m.direction === 'min'
         ? ((m.measured - m.limit) / m.limit) * 100
         : ((m.limit - m.measured) / m.limit) * 100;
@@ -1113,6 +1115,14 @@ function renderPreHg1(data) {
       resLabel = pre.min_reserve_pct + '%';
       resBad = pre.min_reserve_pct * 10 < reqPm;
     }
+    const timing = pre.cpu_observations;
+    if (timing && typeof timing === 'object') {
+      const seconds = ms => Number.isFinite(ms) && ms >= 0 ? (ms / 1000).toFixed(3) + ' s' : ui('ui.no_timing');
+      const cpu = row => seconds(row?.cpu_ms) + (row?.status === 'partial' ? ' · ' + ui('ui.partial_timing') : '');
+      addKpi(ui('ui.cpu_reference'), cpu(timing));
+      addKpi(ui('ui.wall_time'), seconds(timing.wall_ms));
+      for (const [node, row] of Object.entries(timing.by_node || {})) addKpi(node + ' · CPU', cpu(row));
+    }
     const review = pre.review_status;
     if (review?.independent) {
       addKpi(ui('ui.mechanical_independent_oracle'), [review.mechanical, review.independent, review.oracle].join(' · '));
@@ -1139,8 +1149,14 @@ function renderEvidence(data) {
   }
   const clmBadge = $('evClaimBadge');
   if (clmBadge) {
-    clmBadge.textContent = `Verified Claims ${ev.claims_verified} / ${ev.claims_total}`;
-    clmBadge.className = 'tag ' + (ev.claims_total > 0 && ev.claims_verified === ev.claims_total ? 'active' : 'warn');
+    clmBadge.textContent = ui('ui.claims_count') + ' ' + ev.claims_verified + ' / ' + ev.claims_total;
+    if (ev.requirements_unverified) {
+      clmBadge.textContent += ' · ' + ui('ui.contract_count') + ' · ' + ui('ui.unverified');
+    } else if (ev.requirements_total > 0) {
+      clmBadge.textContent += ' · ' + ui('ui.contract_count') + ' ' + ev.requirements_passed + ' / ' + ev.requirements_total;
+    }
+    clmBadge.className = 'tag ' + (ev.claims_total > 0 && ev.claims_verified === ev.claims_total &&
+      !ev.requirements_unverified && (!ev.requirements_total || ev.requirements_passed === ev.requirements_total) ? 'active' : 'warn');
   }
   const kpis = $('evKpis');
   if (kpis) {
@@ -1203,10 +1219,11 @@ function renderEvidence(data) {
         head.append(make('code', '#' + (idx + 1)), make('strong', cl.name));
         if (cl.margin) head.append(make('span', cl.margin, 'ev-pill' + (tone ? ' ' + tone : '')));
         card.append(head);
-        const sub = `Worst ${cl.measured} (Limit ${cl.limit})` + (cl.corner ? ` @ ${cl.corner}` : '');
+        const sub = ui('ui.cliff_summary').replace('{value}', () => cl.measured).replace('{limit}', () => cl.limit) + (cl.corner ? ` @ ${cl.corner}` : '');
         card.append(make('div', sub, 'ev-sub'));
         cliffBox.append(card);
       });
+      if (ev.remaining_cliffs > 0) cliffBox.append(make('div', ui('ui.remaining_cliffs').replace('{n}', ev.remaining_cliffs), 'ev-sub'));
     }
   }
   const trialBox = $('evTrials');

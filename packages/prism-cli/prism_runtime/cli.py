@@ -42,7 +42,7 @@ _schema_cmd = pre_hg1_cmds._schema_cmd
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog='prism', description='PRISM v0.3.1 development CLI')
+    parser = argparse.ArgumentParser(prog='prism', description='PRISM v0.3.1 CLI')
     commands = parser.add_subparsers(required=True, dest='command')
     parsers: dict[str, argparse.ArgumentParser] = {
         'dashboard': commands.add_parser('dashboard', help='open a local development monitor without gate authority'),
@@ -105,13 +105,15 @@ def _build_parser() -> argparse.ArgumentParser:
             'interview',
             help='run a Stage-1 specification interview lifecycle action (start/status/answer/diff/resume/export) with external ledgers',
         ),
+        'hg1-precheck': commands.add_parser('hg1-precheck', help='inspect HG1 preparation without executing a verifier'),
+        'work-controls': commands.add_parser('work-controls', help='run one isolated control pair for diagnosis only'),
         'ralplan-evidence': commands.add_parser(
             'ralplan-evidence',
             help='run Feasibility Study, Walking Skeleton, and write_scope tamper probe in read-only sandbox',
         ),
         'ralplan-check': commands.add_parser(
             'ralplan-check',
-            help='verify Stage-2 ralplan consensus, Pre-Mortem bindings, cross-vendor Critic, and Macro guards',
+            help='verify completed Stage-2 RALPLAN review records, Pre-Mortem bindings, cross-vendor Critic, and Macro guards',
         ),
         'ralplan': commands.add_parser(
             'ralplan',

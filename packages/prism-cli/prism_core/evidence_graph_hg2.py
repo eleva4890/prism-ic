@@ -426,15 +426,11 @@ def add_reviewer_commentary(g: GraphBuilder, l1: dict[str, Any], aud: dict[str, 
 
 def signoff_budget_state(l0: dict[str, Any], attempt_budget: dict[str, Any] | None) -> dict[str, Any]:
     ba = (l0.get('budget_accounting') if isinstance(l0, dict) else None) or {}
-    max_cpu_min = int(ba.get('max_cpu_minutes', 0))
-    spent_cpu_min = int(ba.get('spent_cpu_minutes', 0))
     att_used = int((attempt_budget or {}).get('used', ba.get('attempts_used', 0)))
     att_max = int((attempt_budget or {}).get('max', ba.get('max_attempts', 0)))
     deadline = opt_str((attempt_budget or {}).get('deadline'), 64)
 
     return {
-        'remaining_pct': max(0, max_cpu_min - spent_cpu_min) * 100 // max(1, max_cpu_min),
-        'remaining_cpu_minutes': max(0, max_cpu_min - spent_cpu_min),
         'attempts_used': att_used,
         'attempts_max': att_max,
         'attempts_exhausted': att_max > 0 and att_used >= att_max,

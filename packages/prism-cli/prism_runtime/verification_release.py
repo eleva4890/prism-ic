@@ -3,12 +3,14 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import subprocess
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from prism_core.canonical import canonical, commit_sha, digest, hex_digest
 from prism_core.oracle_amendment import validate_amendment_plan_diff
 from .documents import parse_json, parse_dag
 from .git_snapshot import git
 from prism_core.dag import compile_dag
+from prism_core.design_contract import distribution_anchor as anchor
 from prism_core.oracle_amendment import derive_affected_works_from_files, compute_amended_stale_works
 from .git_snapshot import Revision, commit_parents, require_external
 from .oracle_amendment_runner import (_pub_fingerprint, _sign_bytes, _verify_bytes, _assert_human_owner_operator,
@@ -20,28 +22,44 @@ PLAN = 'governance/plan.json'
 RECORD = 'verification.json'
 
 
-def anchor(plan, repository=None):
-    config = plan['design_contract'].get('distribution', {})
-    repo = config.get('repository_id')
-    if type(repo) is not int or repo <= 0 or (repository is not None and repo != repository):
-        raise ValueError('missing or mismatched verification distribution repository_id')
-    from .epoch_usage import accounting_signers
-    accounting_signers(plan)
-    hex_digest(config.get('ledger_path_sha256'), 'Epoch ledger path')
-    return repo, hex_digest(config.get('signer_sha256'), 'verification signer')
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _public_branch(endpoint):
+    # Never forward gh credentials or follow a redirect. TLS uses the system trust store.
+    request = Request('https://api.github.com/' + endpoint,
+                      headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'prism-release'})
+    with build_opener(_NoRedirect()).open(request, timeout=30) as response:
+        raw = response.read(1048577)
+        if response.status != 200 or len(raw) > 1048576:
+            raise ValueError('invalid public verification branch response')
+        return raw
 
 
 def remote_head(repo, *, ci=False):
+    if type(repo) is not int or repo <= 0:
+        raise ValueError('invalid verification repository ID')
     if ci:
         if str(repo) != os.environ.get('GITHUB_REPOSITORY_ID'):
             raise ValueError('wrong Work PR repository')
         return commit_sha(os.environ.get('PRISM_VERIFICATION_HEAD', ''))
     # Resolve a numeric repository, never a PR-supplied remote or shell command.
-    proc = subprocess.run(['gh', 'api', '--hostname', 'github.com',
-                           f'repositories/{repo}/branches/prism%2Fverification%2Fepoch-1'],
-                          capture_output=True, timeout=30, check=True)
-    payload = parse_json(proc.stdout)
-    if payload.get('protected') is not True or payload.get('name') != BRANCH:
+    endpoint = f'repositories/{repo}/branches/prism%2Fverification%2Fepoch-1'
+    try:
+        raw = subprocess.run(['gh', 'api', '--hostname', 'github.com', endpoint],
+                             capture_output=True, timeout=30, check=True).stdout
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 4:
+            raise ValueError('cannot confirm the protected branch via gh api') from exc
+        try:
+            raw = _public_branch(endpoint)
+        except OSError as error:
+            raise ValueError('public lookup unavailable; private projects require repository Contents read access') from error
+    payload = parse_json(raw)
+    if (not isinstance(payload, dict) or payload.get('protected') is not True or payload.get('name') != BRANCH
+            or not isinstance(payload.get('commit'), dict) or not isinstance(payload['commit'].get('sha'), str)):
         raise ValueError('protected verification branch unavailable')
     return commit_sha(payload['commit']['sha'])
 

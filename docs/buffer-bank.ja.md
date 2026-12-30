@@ -22,7 +22,7 @@ cd packages/prism-cli
 bridge=../pi-extension/functions/buffer-batch.mjs
 python3 -B -m prism_runtime.buffer_bank --work W_clock --width 4 --stages 4 --lanes 4 --bridge "$bridge"
 python3 -B -m prism_runtime.bank_acceptance --lanes 4 --bridge "$bridge"
-PRISM_TEST_BANK=1 python3 -B -m unittest discover -s tests -p test_bank.py
+PRISM_TEST_BANK=1 python3 -B -m unittest discover -s tests_legacy -p test_bank.py
 ```
 
 `buffer_bank` は新規に測定した両段階の全点を出力する。並列数 1 なら直列で動く。並列時は Pi の固定ホストで条件を配布する。測定済みファイルを渡すオプションはない。中断後の条件別再開は [DAC 診断](../packages/prism-cli/examples/dac_pvt.py)に限定し、CI は常に全点を新規計測する。

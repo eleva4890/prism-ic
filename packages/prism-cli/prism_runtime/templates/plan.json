@@ -20,12 +20,6 @@
       "testbench": "workspace/testbenches/step.json"
     }
   },
-  "compute_budget": {
-    "max_cpu_minutes": 30,
-    "reserve_pct": 15,
-    "stop_pct": 100,
-    "warn_pct": 80
-  },
   "dag": {
     "integration_nodes": [],
     "work_nodes": ["W_frontend", "W_qualifier"]

@@ -400,14 +400,8 @@ def _add_ai_commentary(
 
 
 def _budget_state(plan: dict[str, Any] | None, intent_spec: dict[str, Any]) -> dict[str, Any]:
-    cb = (plan.get('compute_budget') if isinstance(plan, dict) else None) or {}
     ap = (plan.get('abort_policy') if isinstance(plan, dict) else None) or {}
-    sc = intent_spec['compute_budget']
-    max_cpu_min = int(cb.get('max_cpu_minutes') or sc['max_cpu_minutes'])
     return {
-        'remaining_pct': 100,
-        'remaining_cpu_minutes': min(max_cpu_min - cb.get('hg2_cpu_minutes', 0),
-                                     max_cpu_min * cb.get('stop_pct', 100) // 100),
         'attempts_used': 0,
         'attempts_max': max(
             (int(t.get('max_attempts', 0)) for t in ((plan or {}).get('subagent_tasks') or {}).values()),
@@ -415,9 +409,6 @@ def _budget_state(plan: dict[str, Any] | None, intent_spec: dict[str, Any]) -> d
         ),
         'attempts_exhausted': False,
         'deadline': '',
-        'warn_pct': int(cb.get('warn_pct', 80)),
-        'stop_pct': int(cb.get('stop_pct', 100)),
-        'reserve_pct': int(cb.get('reserve_pct', 15)),
         'stagnation_limit': int(ap.get('stagnation_limit', 3)),
         'physical_impossibility_pct': int(ap.get('physical_impossibility_pct', 30)),
     }
@@ -547,7 +538,6 @@ def compile_hg1_evidence_graph(
             'interview_policy': gate.get('interview_policy') or {},
             'interview_policy_sha256': gate.get('interview_policy_sha256') or '',
             'spec_coverage': gate.get('spec_coverage') or {},
-            'compute_budget': intent_spec.get('compute_budget') or {},
             'decision_provenance': list(intent_spec.get('decision_provenance') or []),
             'ralplan_iterations': ralplan_gate['iterations_run'],
             'snapshot_sha256': snap_sha,

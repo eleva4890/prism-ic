@@ -63,17 +63,11 @@ class AccountingTests(unittest.TestCase):
                 run_oracle_process([sys.executable, '-c', 'while True: pass'], timeout=.25)
             self.assertGreater(total.measured(), first)
 
-    def test_final_budget_uses_reserve_not_search_threshold(self):
+    def test_search_limits_are_exact_attempt_counts(self):
         from prism_core.compute_budget import evaluate_compute_budget, extract_plan_budget_policy
-        p = make_plan()
-        p['compute_budget']['hg2_cpu_minutes'] = 90
-        policy = extract_plan_budget_policy(p, max_attempts=5)
-        def stopped(ms, final):
-            return evaluate_compute_budget(policy, spent_cpu_ms=ms*60000, attempts_used=1,
-                                           final_verification=final)['hard_stop']
-        self.assertTrue(stopped(10, False))
-        self.assertFalse(stopped(96, True))
-        self.assertTrue(stopped(101, True))
+        policy = extract_plan_budget_policy(make_plan(), max_attempts=5)
+        for used in (0, 4, 5, 6):
+            self.assertEqual(evaluate_compute_budget(policy, attempts_used=used)['hard_stop'], used > 5)
 
 
 class EvidenceTests(unittest.TestCase):
@@ -175,18 +169,18 @@ class SharedLedgerTests(unittest.TestCase):
             plan = make_plan()
             dist = dict(accounting_signers=keys, signer_sha256='a'*64)
             plan['design_contract']['distribution'] = dist
-            acc = SimpleNamespace(status_only=False, final_meter=None, state=dict(spent_cpu_ms=0))
+            acc = SimpleNamespace(status_only=False, final_meter=None, state=dict(attempts_used=0, attempts_by_work={}))
             snapshots = []
             for i, home in enumerate(writers):
                 with patch.dict(os.environ, HOME=str(home)):
                     epoch_usage.bind(acc, path, 'c'*40, 73, plan, initial=i == 0)
-                    acc.state['spent_cpu_ms'] += 19
+                    acc.state = dict(attempts_used=i+1, attempts_by_work={'W_osc': i+1})
                     path.write_bytes(canonical(build_accounting_document(
-                        epoch=1, spent_cpu_ms=acc.state['spent_cpu_ms'], attempts_used=0, attempts_by_work={})))
+                        epoch=1, **acc.state)))
                     epoch_usage.seal(acc)
                     snapshots.append((path.read_bytes(), epoch_usage._auth(path).read_bytes()))
                 with patch.dict(os.environ, HOME=str(base/'without-keys')):
-                    self.assertEqual(epoch_usage.inspect(path, 'c'*40, 73, plan)['spent_cpu_ms'], (i+1)*19)
+                    self.assertEqual(epoch_usage.inspect(path, 'c'*40, 73, plan)['attempts_used'], i+1)
             with patch.dict(os.environ, HOME=str(base/'without-keys')):
                 path.write_bytes(snapshots[0][0])
                 epoch_usage._auth(path).write_bytes(snapshots[0][1])
@@ -218,7 +212,7 @@ class SharedLedgerTests(unittest.TestCase):
         from threading import Lock
         from prism_runtime.oracle_cpu import charging, monitored_charge, run_oracle_process
         acc = SimpleNamespace(lock=Lock(), charges={}, stop_statuses=[], budget_stopped=False)
-        acc.evaluate_locked = lambda **kwargs: dict(hard_stop=acc.charges['G1'].current() >= 1)
+        acc.evaluate_locked = lambda **kwargs: dict(hard_stop=acc.charges['G1'].attempted)
         charge = acc.charges['G1'] = monitored_charge(acc)
         with charging(charge):
             run_oracle_process([sys.executable, '-c', 'sum(range(200000))'], timeout=5)
@@ -316,23 +310,14 @@ class QualificationAndSyncTests(unittest.TestCase):
                 qualify(p, files, measurement, None, 5, lambda **kw: (
                     {'valid': True, 'checks': None, 'observations': {'value': 2}}, None, None))
 
-    def test_final_budget_rejects_restore_of_prior_ledger(self):
-        from prism_runtime.oracle_cpu import FinalMeter, final_usage
+    def test_hg2_timing_has_no_writable_authority(self):
+        from prism_runtime.oracle_cpu import hg2_verification
         from tempfile import TemporaryDirectory
         from pathlib import Path
-        from unittest.mock import patch
-        with TemporaryDirectory() as folder, patch.dict('os.environ', HOME=folder, PRISM_CACHE_HMAC_KEY='test-only' * 5):
-            path = Path(folder)/'usage.json'
-            meter = FinalMeter(10, 0, {'phase': 'hg2'}, path)
-            meter.begin()
-            meter.end(101)
-            backup = path.read_bytes()
-            meter.begin()
-            meter.end(2)
-            self.assertEqual(final_usage(path)['spent_cpu_ms'], 103)
-            path.write_bytes(backup)
-            with self.assertRaisesRegex(ValueError, 'rolled back'):
-                final_usage(path)
-            path.unlink()
-            with self.assertRaisesRegex(ValueError, 'rolled back'):
-                final_usage(path)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            with hg2_verification(root, 1, 'a'*40) as meter:
+                meter.add('I_final', 101)
+                meter.add('I_final', 2)
+                self.assertEqual(meter.summary()['cpu_ms'], 103)
+            self.assertEqual(list(root.iterdir()), [])

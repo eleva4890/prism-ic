@@ -326,14 +326,6 @@ def _golden_plan():
                 'escalation': 'level1_eco_or_human_review',
             },
         },
-        'compute_budget': {
-
-
-            'max_cpu_minutes': 120,
-            'reserve_pct': 15,
-            'warn_pct': 80,
-            'stop_pct': 100,
-        },
         'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
     }
 
@@ -567,7 +559,7 @@ def build_digests_golden():
         candidate_id='cand_golden',
         official_ci_run_id='run-0001',
 
-        spent_cpu_minutes=30,
+
 
         attempts_used=1,
         fallback_archive_refs=['cand_golden_prev'],
@@ -606,7 +598,7 @@ def build_digests_golden():
         candidate_id='cand_golden',
         official_ci_run_id='run-0001',
 
-        spent_cpu_minutes=30,
+        attempts_used=0,
     )
     cases['layer0_signoff_missing_artifacts'] = _case(
         inputs={
@@ -1338,7 +1330,7 @@ class CliSurfaceGoldenTests(unittest.TestCase):
     def test_cli_surface_is_unchanged(self):
         _, _, loaded = _load_golden('cli_surface.json')
         self.assertEqual(loaded, _rebuilt('cli_surface.json'))
-        self.assertEqual(loaded['command_count'], 51)
+        self.assertEqual(loaded['command_count'], 53)
 
 
 class SchemaGoldenTests(unittest.TestCase):

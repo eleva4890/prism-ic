@@ -4,7 +4,7 @@ Provides:
 - Direct file-based argument loading (`--args <file>`) so large payloads (e.g. 64 approved relaxations)
   never pass through an LLM prompt.
 - Strict process exit code classification:
-    0 = READY_FOR_HG1_DOSSIER (consensus reached)
+    0 = READY_FOR_HG1_DOSSIER (review complete, dissent may remain)
     1 = REVISE / REJECT / BLOCKED / INFEASIBLE / RELAXATION_APPROVAL_REQUIRED
     2 = TIMEOUT / STALL / MAX_STEPS_REACHED
     3 = INTERNAL_ERROR / unexpected or malformed result

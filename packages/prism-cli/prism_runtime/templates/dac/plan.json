@@ -13,12 +13,6 @@
       "testbench": "workspace/testbenches/tb_dac4.sch"
     }
   },
-  "compute_budget": {
-    "max_cpu_minutes": 120,
-    "reserve_pct": 15,
-    "stop_pct": 100,
-    "warn_pct": 80
-  },
   "dag": {
     "integration_nodes": ["I_dac"],
     "work_nodes": ["W_dac"]

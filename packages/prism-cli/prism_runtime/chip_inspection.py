@@ -30,6 +30,8 @@ def inspection_files(layer, plan, dag, archive, base):
         key = meas['artifacts'][name]
         if not measured_file(node, name, key, meas, verified['manifest']):
             raise ValueError(f'unverified inspection file: {kind}')
+        if kind == 'gds' and layer['tapeout_artifacts']['final_gds_sha256'] == 'MISSING':
+            raise ValueError('cannot match inspection GDS: missing final_gds.gds')
         if kind == 'gds' and key != layer['tapeout_artifacts']['final_gds_sha256']:
             raise ValueError('inspection GDS differs from final GDS')
         raw = safe_path(archive, f'{node}/{name}').read_bytes()

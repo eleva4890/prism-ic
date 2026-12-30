@@ -68,8 +68,8 @@ class BayesianLoopRegretTests(unittest.TestCase):
                 budget_state={'remaining_cpu_ms': remaining,
                               'attempts_used': 1, 'attempts_max': 5},
             )['decision']
-        self.assertEqual(advice(0)['recommended_transition'], 'RECOMMEND_ABORT')
-        self.assertIsNone(advice(None)['recommended_transition'])
+        self.assertEqual(advice(0), advice(None))
+        self.assertEqual(advice(None)['recommended_transition'], 'CONTINUE_MICRO')
         self.assertFalse(advice(None)['can_auto_stop_within_envelope'])
 
     def test_optimal_early_stopping_when_evi_exhausted(self):
@@ -199,7 +199,7 @@ class BayesianLoopRegretTests(unittest.TestCase):
                 'nodes': [{'id': 'I_top', 'can_tapeout': False, 'lvs': 'PENDING'}],
                 'must_checks': [],
                 'budget_accounting': {
-                                      'max_cpu_minutes': 300, 'spent_cpu_minutes': 10},
+                                      },
             },
             'layer1_reviewer': {'model_id': 'openai-codex/gpt-6.3-astra', 'verdict': 'BLOCK', 'p0_count': 0},
         }
@@ -324,8 +324,6 @@ class BayesianLoopRegretTests(unittest.TestCase):
                                   'architect': 'A', 'builder': 'B', 'reviewer': 'R',
                                   'max_attempts': 5, 'escalation': 'human'},
                 },
-                'compute_budget': {'max_cpu_minutes': 60,
-                                   'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100},
                 'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
                 'regret_policy': {'failure_weight': 800_000, 'target_gap_weight': 5_000,
                                   'max_defect_risk_ppm': 5_000, 'min_net_evi': 20,

@@ -234,7 +234,7 @@ def hg1_manifest(report, *, plan=None, models=None):
         'oracle_write_protection_enforced': isinstance(plan, dict) and all(
             not any(p.startswith(('governance/', 'workspace/testbenches/')) for p in t['write_scope'])
             for t in plan.get('subagent_tasks', {}).values()),
-        'compute_budget_defined': isinstance(plan, dict) and 'compute_budget' in plan and 'abort_policy' in plan,
+        'attempt_policy_defined': isinstance(plan, dict) and 'subagent_tasks' in plan and 'abort_policy' in plan,
     }
     return {
         'schema': MANIFEST_SCHEMA,
@@ -250,7 +250,6 @@ def hg1_manifest(report, *, plan=None, models=None):
         'frozen_artifacts': frozen_artifacts,
         'dag': plan['dag'] if isinstance(plan, dict) and 'dag' in plan else None,
         'oracles': oracles,
-        'compute_budget': plan.get('compute_budget') if isinstance(plan, dict) else None,
         'abort_policy': plan.get('abort_policy') if isinstance(plan, dict) else None,
         'required_prechecks': prechecks,
     }
@@ -363,17 +362,15 @@ def hg1_dossier(report, *, plan=None, models=None, manifest=None):
     if not allocs:
         lines.append('- 配分データなし')
 
-    lines.extend(['', '## 6. Budget, Compute & Abort Policy（計算資源上限と撤退条件）'])
-    cb, ap = data['compute_budget'], data['abort_policy']
-    if cb and ap:
+    lines.extend(['', '## 6. Budget, Attempts & Abort Policy（計算資源上限と撤退条件）'])
+    ap = data['abort_policy']
+    if ap:
         lines.extend([
-        f'- **CPU上限**: `{cb["max_cpu_minutes"]} CPU-min`（予備枠 `{cb["reserve_pct"]}%`）',
-        f'- **探索予算**: `{cb["warn_pct"]}%` 到達で警告、`{cb["stop_pct"]}%` 超過で停止。試行回数は絶対上限、Pre-HG1 CPU は到達で停止。',
         f'- **停滞検知**: 同一 Work の失敗パターン反復などを `{ap["stagnation_limit"]}` 回で停止',
         f'- **人間の撤退判断の目安**: PEX 乖離 `{ap["physical_impossibility_pct"]}%`、Oracle 連続失敗 `{ap["max_oracle_failures"]}` 回。自動停止は保証しません。',
         ])
     else:
-        lines.append('- 未定義（`governance/plan.json` の `compute_budget` / `abort_policy` が必要）')
+        lines.append('- 未定義（`governance/plan.json` の `subagent_tasks` / `abort_policy` が必要）')
 
     lines.extend(['', '## 7. Known Risks & Explicit Exclusions'])
     watch = ', '.join(f'{x["id"]}={x["status"]}' for x in facts.get('watchlist', [])) or 'なし'
@@ -396,7 +393,7 @@ def hg1_dossier(report, *, plan=None, models=None, manifest=None):
         f'- {_check_box(pc["walking_skeleton_pass"])} **Walking Skeleton**: L1 最小回路検証に設計ブロッカーなし',
         f'- {_check_box(pc["cross_vendor_review_enforced"])} **Cross-Vendor Reviewer**: Builder と異ベンダーの Reviewer を強制',
         f'- {_check_box(pc["oracle_write_protection_enforced"])} **Oracle Write Protection**: Builder の `write_scope` が `governance/`・TB を除外',
-        f'- {_check_box(pc["compute_budget_defined"])} **Compute & Abort Policy**: ハードキャップと自動停止条件を数値固定',
+        f'- {_check_box(pc["attempt_policy_defined"])} **Attempts & Abort Policy**: ハードキャップと自動停止条件を数値固定',
         '', '### 8.2 Human Sign-Off（チップ外台帳による署名のみ有効）',
         '- **条件付き承認は禁止**: 修正が必要な場合は `Reject` し、変更を反映した新しいコミットで再提出する。',
         '- **承認の正本はチップ外台帳**: 本ファイルへの追記やチェック変更は一切の承認効力を持たない。',
@@ -516,13 +513,11 @@ def hg2_dossier(manifest, audit, *, fallback_comparison=None, rationale=None, ss
         lines.append('| — | — | Waiver 対象項目なし | — | — |')
 
     b = l0['budget_accounting']
-    rem_cpu = max(0, b['max_cpu_minutes'] - b['spent_cpu_minutes'])
     rem_att = max(0, b['max_attempts'] - b['attempts_used'])
     lines.extend([
         '', '## 5. Budget & Runtime Accounting（探索継続判断の材料）',
         '| 項目 | HG1 承認上限 | 消費済み実績 | 残余 |',
         '|---|---:|---:|---:|',
-        f'| 計算時間 | `{b["max_cpu_minutes"]} CPU-min` | `{b["spent_cpu_minutes"]} CPU-min` | `{rem_cpu} CPU-min` |',
         f'| 反復回数 | `{b["max_attempts"]}` | `{b["attempts_used"]}` | `{rem_att}` |',
     ])
 

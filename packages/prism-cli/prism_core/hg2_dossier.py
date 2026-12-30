@@ -216,7 +216,7 @@ def validate_layer0(layer0):
             )
 
     budget = layer0['budget_accounting']
-    allowed_bud = {'max_cpu_minutes', 'spent_cpu_minutes', 'attempts_used', 'max_attempts'}
+    allowed_bud = {'attempts_used', 'max_attempts'}
     for opt_b in ('usage_verified',):
         if isinstance(budget, dict) and opt_b in budget:
             allowed_bud.add(opt_b)
@@ -261,7 +261,11 @@ def unsupported_integrity_objection(audit):
 
 def validate_reviewer_audit(audit, models, layer0):
     """Verify Layer-1 independent cross-vendor Reviewer audit and enforce asymmetric Veto rules."""
-    expected_reviewer = assurance.independent_reviewer(models)
+    return validate_audit_body(audit, assurance.independent_reviewer(models), layer0)
+
+
+def validate_audit_body(audit, expected_reviewer, layer0):
+    """Shared semantics for the pinned Pi request, schema diagnostics and final audit."""
     fields(
         audit,
         {
@@ -316,7 +320,7 @@ def validate_reviewer_audit(audit, models, layer0):
     if not isinstance(findings, list):
         raise ValueError('audit.findings must be a list')
     finding_ids = set()
-    p0_ids, p1_ids = [], []
+    p0_ids, p1_ids, uncovered = [], [], []
     for row in findings:
         fields(row, {'id', 'severity', 'node', 'category', 'evidence_ref', 'summary', 'waiver_id'}, 'audit.finding')
         fid = _check_id(row['id'], 'audit.finding.id')
@@ -334,7 +338,9 @@ def validate_reviewer_audit(audit, models, layer0):
             p0_ids.append(fid)
         elif row['severity'] == 'P1':
             if wid is None:
-                raise ValueError(f'P1 finding {fid} must reference a waiver_id')
+                if audit['verdict'] != 'BLOCK':
+                    raise ValueError(f'P1 finding {fid} must reference a waiver_id')
+                uncovered.append(fid)
             p1_ids.append(fid)
 
     layer0_ok = layer0['all_can_tapeout']
@@ -351,6 +357,7 @@ def validate_reviewer_audit(audit, models, layer0):
     return {
         'p0_ids': p0_ids,
         'p1_ids': p1_ids,
+        'unwaived_p1_ids': uncovered,
         'waiver_ids': sorted(waiver_ids),
         'audit_sha256': digest(audit),
     }
@@ -425,6 +432,7 @@ def build_manifest(layer0, audit, models):
             'p0_count': len(summary['p0_ids']),
             'p1_count': len(summary['p1_ids']),
             'p0_ids': summary['p0_ids'],
+            **({'unwaived_p1_ids': summary['unwaived_p1_ids']} if summary['unwaived_p1_ids'] else {}),
             'audit_sha256': summary['audit_sha256'],
         },
         'required_waiver_ids': merged_waiver_ids,
@@ -475,7 +483,8 @@ def evaluate_human_decision(
 
     if lean_choice == 'Ship':
         # Layer-0 Hard Fail is never waivable or overridable (enforces HG2.lean `blocked`).
-        if not layer0_ok:
+        if not layer0_ok or manifest.get('layer1_reviewer', {}).get('unwaived_p1_ids'):
+            # A refusal is reviewable even without waivers. It cannot authorize shipment.
             ready = False
         elif escalation == 'BLOCKED_REVIEWER':
             # Reviewer false-positive escape hatch: ONLY when Layer-0 passed, with explicit reason + full coverage.
@@ -756,7 +765,6 @@ def build_chip_layer0_signoff(
     assumptions=None,
     oracle_amendments=None,
     effective_plan=None,
-    spent_cpu_minutes=None,
     attempts_used=None,
     allow_reused_receipts=False,
     fallback_archive_refs=(),
@@ -780,16 +788,16 @@ def build_chip_layer0_signoff(
     def _opt_nonneg(val, label):
         return None if val is None else _nonneg_int(val, label)
 
-    caller_cpu = _opt_nonneg(spent_cpu_minutes, 'spent_cpu_minutes')
-    dag_cpu = _opt_nonneg(dag_usage.get('spent_cpu_minutes'), 'dag_report.compute_budget_status.usage.spent_cpu_minutes') if dag_usage_ok else None
     dag_att = _opt_nonneg(dag_usage.get('attempts_used'), 'dag_report.compute_budget_status.usage.attempts_used') if dag_usage_ok else None
 
-    cpu_vals = [v for v in (caller_cpu, dag_cpu) if v is not None]
-    usage_verified = (
-        caller_cpu is not None
-        and not (isinstance(dag_cbs, dict) and dag_cbs.get('usage_verified') is False)
-    )
-    eff_spent_cpu = max(cpu_vals) if cpu_vals else 0
+    if attempts_used is not None:
+        _nonneg_int(attempts_used, 'attempts_used')
+    # A new contract requires the independently authenticated attempt snapshot.
+    # Diagnostic DAGs without a frozen contract can report their own measured counts.
+    usage_verified = (attempts_used is not None or
+                      ('design_contract' not in plan and dag_att is not None and isinstance(dag_cbs, dict) and dag_cbs.get('usage_verified') is True))
+    if isinstance(dag_cbs, dict) and dag_cbs.get('usage_verified') is False:
+        usage_verified = False
 
     frozen_commit = str(dag_report.get('frozen_commit') or '')
     cand_commit = str(dag_report.get('candidate_commit') or '')
@@ -1234,19 +1242,17 @@ def build_chip_layer0_signoff(
         'top_integration_covered_works': covered_by_top,
     }
 
-    cb = plan['compute_budget']
     att_vals = [v for v in (attempts_used, dag_att) if v is not None]
-    eff_attempts = max(att_vals) if att_vals else len(dag_report.get('executed_works') or [])
+    # A repeat measurement incurs no new attempt, but each executed Work
+    # requires at least one prior attempt even when no ledger is supplied.
+    eff_attempts = max([len(set(dag_report.get('executed_works') or [])), *att_vals])
     max_attempts = max(1, sum(int(t['max_attempts']) for t in plan['subagent_tasks'].values()))
 
     budget_accounting = {
-        'max_cpu_minutes': int(cb['max_cpu_minutes']),
-        'spent_cpu_minutes': eff_spent_cpu,
         'attempts_used': eff_attempts,
         'max_attempts': max_attempts,
         'usage_verified': bool(usage_verified),
     }
-    # P1-05: Enforce frozen compute budget hard caps!
     hard_blockers.extend(evaluate_compute_budget_compliance(budget_accounting))
 
     if 'design_contract' in plan:
@@ -1265,9 +1271,9 @@ def build_chip_layer0_signoff(
                 verified_calibration(updated, dag_report.get('requalification'))
         except (KeyError, TypeError, ValueError) as exc:
             hard_blockers.append(f'unverified oracle qualification: {exc}')
-        expected = [dict(o, obligation_id='contract:' + o['id']) for o in frozen.get('obligations', [])]
+        from .obligations import contract_items
+        expected = contract_items(frozen)
         if (digest(hg1_manifest.get('design_contract')) != digest(frozen)
-                or hg1_manifest.get('hg2_cpu_minutes') != plan['compute_budget']['hg2_cpu_minutes']
                 or hg1_manifest.get('design_contract_sha256') != digest(frozen)
                 or hg1_manifest.get('hg2_closure_items', []) != expected):
             hard_blockers.append('frozen design contract or obligations changed')
@@ -1325,7 +1331,7 @@ def build_chip_layer0_signoff(
                        g1_measurement=hg1_manifest.get('g1_measurement'),
                        requalification=dag_report.get('requalification') if oracle_amendments else None,
                        design_contract_sha256=digest(plan['design_contract']),
-                       hg2_cpu_minutes=plan['compute_budget']['hg2_cpu_minutes'])
+                       )
     if binding or review_documents:
         documents = review_documents or {}
         layer0['review_evidence'] = {

@@ -27,7 +27,8 @@ from prism_core.work_contract import (
 )
 
 from .documents import parse_json
-from .oracle_cpu import Samples, observe
+from contextlib import nullcontext
+from .oracle_cpu import Charge, Samples, charging, observe
 from .pre_hg1_cache_keys import _compute_work_control_cache_key
 from .pre_hg1_ledger import compute_runtime_hmac, resolve_runtime_hmac_key
 from .oracle_sandbox import (
@@ -42,7 +43,6 @@ from .oracle_sandbox import (
 from .toolchain_runner import resolve_oracle_toolchain_env
 
 Files = dict[str, bytes]
-
 
 def probe_write_scope_tamper_lock(files: Files, union_write_scope: list[str]) -> tuple[bool, str]:
     """Deterministically prove that a 1-byte modification to `verify/` is rejected by `verify_write_scope`."""
@@ -59,7 +59,6 @@ def probe_write_scope_tamper_lock(files: Files, union_write_scope: list[str]) ->
             return True, '保護領域への 1 バイト書込シミュレーションが境界違反として即座に遮断済'
         return True, '境界外書込が遮断済'
     return False, 'write_scope ロックがテストベンチ改変を遮断できませんでした'
-
 
 def exec_in_sandbox(
     files: Files,
@@ -89,7 +88,6 @@ def exec_in_sandbox(
         workspace = {k: v for k, v in files.items() if not k.startswith((GOVERNANCE_PREFIX, ORACLE_PREFIX))}
         _write_tree(scratch, {**workspace, **overlay}, readonly=True)
         return _exec_oracle(scratch, oracle_cmd, env, timeout=timeout, toolchain_env=toolchain_env)
-
 
 def probe_l1_oracle_controls(files: Files, l1_cmd: str, commit: str, *, timeout: int = 120, check_cpu: Callable[[], None] | None = None) -> dict[str, Any]:
     """Optional frozen positive/negative fixture controls for `verify/run_l1.py` under `verify/fixtures/L1/{good,bad}/`."""
@@ -134,7 +132,6 @@ def probe_l1_oracle_controls(files: Files, l1_cmd: str, commit: str, *, timeout:
             return failed(f'L1 {variant} fixture error: {exc}')
     return {'present': True, 'passed': True, 'detail': 'L1 good/bad controls verified'}
 
-
 def _map_fixture_overlay(
     files: Files,
     work_id: str,
@@ -167,7 +164,6 @@ def _map_fixture_overlay(
         overlay[dst] = content
     return overlay
 
-
 def select_spot_check_work(work_ids: list[str], *, seed: str) -> str:
     """Deterministically select 1 Work for H-5 pre-Critic spot re-verification."""
     if not work_ids:
@@ -176,14 +172,11 @@ def select_spot_check_work(work_ids: list[str], *, seed: str) -> str:
     idx = int(sha256(seed.encode('utf-8')).hexdigest()[:8], 16) % len(ordered)
     return ordered[idx]
 
-
 def _resolve_cache_hmac_key() -> bytes:
     return resolve_runtime_hmac_key()
 
-
 def _compute_cache_hmac(body: dict[str, Any]) -> str:
     return compute_runtime_hmac(b'prism-work-cache-v2:', body)
-
 
 def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str) -> dict[str, Any] | None:
     if cache_dir is None:
@@ -203,13 +196,11 @@ def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str) -> dict[s
     except (OSError, ValueError):
         return None
 
-
 def _cached_control(cache_dir: Path | None, wid: str, key: str, inputs: str) -> dict[str, Any] | None:
     entry = _read_work_cache(cache_dir, wid, key)
     if entry and entry.get('input_digest') == inputs and entry.get('control_passed') is True and isinstance(entry.get('control_result'), dict):
         return entry
     return None
-
 
 def has_cached_probe(entry: dict[str, Any] | None) -> bool:
     return bool(entry and 'real_probe_passed' in entry and isinstance(entry.get('real_probe_detail'), str))
@@ -260,6 +251,7 @@ class _Controls:
     commit: str
     timeout: int
     check_mode: str
+    diagnostic: tuple[str, str] | None = None
     input_digest: str = ''
     toolchain_env: Any = None
     good: dict[str, Files] = field(default_factory=dict)
@@ -364,6 +356,8 @@ def _load_per_check_fixtures(run: _Controls, wid: str, scope: list[str], is_neg_
     pairs: dict[str, tuple[Files | None, Files]] = {}
     missing: list[str] = []
     merged_good: Files = {}
+    if run.diagnostic and run.diagnostic[0] == wid:
+        req_checks = [run.diagnostic[1]]
     for chk in req_checks:
         base = f'{FIXTURES_PREFIX}{wid}/checks/{chk}'
         try:
@@ -643,6 +637,7 @@ def probe_work_oracle_controls(
     check_cpu: Callable[[], None] | None = None,
     cpu_samples: Samples | None = None,
     progress_emitter: Any = None,
+    diagnostic_check: str | None = None,
 ) -> dict[str, Any]:
     """Check whole-Work/per-check fixtures, including downstream negative_only and sampled cache hits."""
     work_prefixes = tuple(f'{FIXTURES_PREFIX}{wid}/' for wid in work_ids)
@@ -650,6 +645,15 @@ def probe_work_oracle_controls(
         return {'present': False, 'passed': False, 'results': {}, 'failures': [], 'negative_only_works': {}, 'cache_hits': []}
 
     run = _Controls(files, plan, budget, compiled_graph, commit, timeout, check_mode)
+    if diagnostic_check is not None:
+        if len(work_ids) != 1 or cache_dir is not None or use_cache:
+            raise ValueError('isolated Work diagnostic requires one Work and no cache')
+        target = work_ids[0]
+        if diagnostic_check not in plan['atomic_gates'][target]['required_checks']:
+            raise ValueError('unknown diagnostic check')
+        run.diagnostic = target, diagnostic_check
+        for upstream in run.upstream(target):
+            _load_fixtures(run, upstream, cache_dir=None, use_cache=False)
     run.input_digest = _input_digest(files, timeout, commit)
     spot_wid = _spot_work(files, work_ids, use_cache)
     for wid in work_ids:
@@ -739,7 +743,9 @@ def probe_work_oracle_controls(
         def timed_control(job: _Job) -> tuple[dict[str, Any] | None, str | None]:
             key = 'controls:' + job.wid
             with observe(cpu_samples, key):
-                result = _exec_raw(job)
+                isolation = charging(Charge(isolated=True)) if diagnostic_check is not None else nullcontext()
+                with isolation:
+                    result = _exec_raw(job)
                 if result[1] is not None and cpu_samples is not None:
                     cpu_samples[key].append(None)
                 return result

@@ -312,6 +312,10 @@ def render_margin_heatmap_svg(metrics: list[dict], *, title: str | None = None) 
         return ''
     rows = []
     for item in metrics:
+        if 'display_limit' in item:
+            rows.append(([item['name'], item['corner'], item['display_limit'], item['display_value'],
+                          item['margin_text']], item['tone']))
+            continue
         margin, tone = format_physical_margin(item)
         unit = item.get('unit')
         direction = {'min': '≥', 'max': '≤', 'eq': '='}.get(item.get('direction','max'), '')
@@ -467,6 +471,7 @@ def evaluate_signoff_ssot(
                               'limit': spec['limit'], 'measured': plot['worst'], 'direction': spec['direction'],
                               'corner': plot['condition'], 'spec_tier': 'hard' if spec['required'] else 'target',
                               'status': plot['status'].upper()})
+    from .review_measurements import display_scorecard, manifest_layer
     enriched_specs: list[dict] = []
     for row in eff_scorecard:
         m_txt, tone = format_physical_margin(row)
@@ -529,10 +534,6 @@ def evaluate_signoff_ssot(
             action['reason'] = '外部署名と全 Waiver の明示受容が必要' if verdict['required_waiver_ids'] else '外部署名が必要'
         elif choice == 'SCRAP_AND_REBUILD':
             action['reason'] = '参考候補として保存。出荷保証なし'
-    accounting = manifest['layer0_ci'].get('budget_accounting') or {}
-    cpu_max = int(accounting.get('max_cpu_minutes', 0))
-    # The percentage beside CPU hours must use CPU usage, independent of billing.
-    cpu_pct = round(bud['remaining_cpu_minutes'] * 100 / cpu_max) if cpu_max else 0
     falsify = view['falsify']
     return {
         'mechanical_blocker_count': len(mechanical_blockers(falsify)),
@@ -553,16 +554,13 @@ def evaluate_signoff_ssot(
         'ai_commentary': view['ai_commentary'],
         'loop_posterior': view['loop_posterior'],
         'budget': {
-            'remaining_pct': cpu_pct,
-            'remaining_cpu_h': round(bud['remaining_cpu_minutes'] / 60.0, 2),
-            'remaining_cpu_minutes': bud['remaining_cpu_minutes'],
             'attempts_used': bud['attempts_used'],
             'attempts_max': bud['attempts_max'],
             'attempts_exhausted': bud['attempts_exhausted'],
             'deadline': bud['deadline'],
         },
         'allowed_actions': view['allowed_actions'],
-        'derived_scorecard': enriched_specs,
+        'derived_scorecard': display_scorecard(manifest_layer(manifest), enriched_specs, view['match']['coverage']),
         'evidence_graph': graph,
         'cognitive_view': view,
     }
@@ -670,7 +668,7 @@ def hg2_review_md(
         f'| **Hard Blocker（機械違反は免除不可）** | **`{len(mechanical_blockers(ev))} 件`** | Reviewerの異議は別途表示 |',
         f'| **Pending Check（免除不可）** | **`{len(ev["pending_checks"])} 件`** | 必須検証の未完了・網羅性不足・未検証前提（Waiver 代替不可） |',
         f'| **Waivable Risk（人間裁定）** | **`{len(ev["waivable_risks"])} 件`** | 許容可能な残留リスク（明示的 Accept が必要） |',
-        f'| **残リソース / 試行枠** | 残り `{bud["remaining_cpu_minutes"]} CPU分`（残 {bud["remaining_pct"]}%） | 試行 `{bud["attempts_used"]} / {bud["attempts_max"]}`{" ⚠️ 追加試行には承認が必要" if bud["attempts_exhausted"] else ""} |',
+        f'| **試行枠** | {bud["attempts_max"]}回中 | {bud["attempts_used"]}回を使用 |',
         f'| **Approve Tapeout 可否** | **{"🟢 選択可能" if ev["tapeout_allowed"] else "🔴 選択不可（Unavailable）"}** | {_cell_safe(ev["allowed_actions"]["APPROVE_TAPEOUT"]["reason"])} |',
         '',
     ]
@@ -976,7 +974,7 @@ def hg2_review_md(
         '',
         '## 5. Decision Options（残予算と次の選択肢）',
         '探索予測は資源配分の参考情報です。製品の合否や測定実績と区別してください。',
-        f'現在残高：**残り `{bud["remaining_cpu_minutes"]} CPU分`（残 {bud["remaining_pct"]}%）**{att_note}{deadline_note}',
+        f'試行状況　{att_note}{deadline_note}',
         '',
     ])
     if lp_unc and lp_reg:
