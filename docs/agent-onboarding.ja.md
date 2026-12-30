@@ -109,7 +109,7 @@ pi --offline --list-models
 2. `prism.json` に起動ユーザー環境の `pi --offline --list-models` から選んだ異ベンダー `models` と、40 桁固定の `PRISM_CI_SHA` を記入する。
 3. `"$PRISM_CLI" sync --root "$CHIP"` を実行し、`.pi/pi-extensible-workflows/settings.json`（`modelAliases`）・5 本の `workflows/*.js`・SHA 固定版 `.github/workflows/prism-ci.yml` を生成する。
 4. `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode chip --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` を **実際に Pi を起動するユーザー** で確認して初回コミットする（専用環境への固定版配置には管理者スクリプト `tools/worker/provision-release.sh` を使用）。
-   - `project_trust` が `FAIL` になる場合（`.agents/skills/` や `.pi/*` を含む未信頼リポジトリ）：対話モードの Pi を一度このリポジトリで起動して `/trust` を承認するか、1 回限りの実行では `prism launch ... -- --approve`（`-a`）を明示指定する。
+   - `project_trust` が `FAIL` になる場合（`.agents/skills/` や `.pi/*` を含む未信頼リポジトリ）：対話モードの Pi を一度このリポジトリで起動して `/trust` を承認するか、1 回限りの実行では `prism launch ... -- --approve`（`-a`）を明示指定する。 この一時許可はその起動に限ります。単独の `prism doctor --strict` の `project_trust` 判定は変わりません。Worker の隔離要件、外部送信の許可、HG1・HG2 の承認は別に確認します。
 
 **同梱 `mock` / `undine` を新規初期化する場合**のみ、[Bootstrap](../BOOTSTRAP.ja.md) の §2〜6 に従って `prism init` → `prism sync --check` → `prism doctor --strict` → 初回コミット（`bootstrap/prism-v031`）を実行する。
 
@@ -159,7 +159,7 @@ HG1は、リスクと検証責任を明らかにして設計開始を判断す�
      自律修正ではチップ外の `cache_dir` または `resume_dir` が必須です。Work 探索の `trial_ledger` を含め、継続時は同じ記録先を使います。Dashboard の受領表示は Pi への引渡しを示します。完了は処理結果で確認してください。
   4. 審議完了（`READY_FOR_HG1_DOSSIER`）後、`prism hg1-dossier` で `hg1_manifest.json` とレビュー資料を生成し、**承認モード**（ローカル端末鍵 [trustful モード](trustful-hg1.ja.md) またはハードウェア [Strict（YubiKey）](yubikey-hg1.ja.md)）で **`ralplan.json` と `hg1_manifest.json` を束縛して** HG1 を署名・凍結する（インタビューを省略した場合は承認側にも `--skip-interview` の明示指定が必須となり、署名対象 subject に記録される）。
 
-`prism.ralplan/v2` の `REVIEW_COMPLETE` は監査の実施完了を示します。`ralplan-check` が合格したら、REVISE・REJECT・Oracleの重大指摘を含め、全巡の記録を `HG1_REVIEW.md` で所有者に提示してください。両フラグが false の前提は全巡分を確認し、異議とまとめて本人が明示受容した場合のみ `--accept-review-dissent <review_acceptance_sha256>` を指定します。予算の増額は含みません。該当前提がなく `review_dissent_count` が正の場合、チャット承認には本人の明示的な一括受容と、対象に一致する `--accept-review-dissent <review_dissent_sha256>` が必要です。必須検査とHG2の合否条件は免除されません。v1記録を移行するには再審議してください。
+`prism.ralplan/v2` の `REVIEW_COMPLETE` は監査の実施完了を示します。`ralplan-check` が合格したら、REVISE・REJECT・Oracleの重大指摘を含め、全巡の記録を `HG1_REVIEW.md` で所有者に提示してください。`owner_assumption_count` が 1 以上なら、未確定の前提を全巡分確認し、異議とまとめて本人が明示受容した場合のみ `--accept-review-dissent <review_acceptance_sha256>` を指定します。予算の増額は含みません。該当前提がなく `review_dissent_count` が正の場合、チャット承認には本人の明示的な一括受容と、対象に一致する `--accept-review-dissent <review_dissent_sha256>` が必要です。必須検査とHG2の合否条件は免除されません。v1記録を移行するには再審議してください。
 
 ### 引継ぎの実戦テスト
 
@@ -194,7 +194,7 @@ HG1は、リスクと検証責任を明らかにして設計開始を判断す�
 }
 ```
 
-- **途中ステップの高速化**：`workflows/pre-hg1.js` に `fast_check_steps: true` と `cache_dir`（または CLI に `--check-mode fast --cache-dir <dir>`）を渡すと、途中ステップのオラクルに `PRISM_CHECK_MODE=fast` が渡ります。合意直前にはキャッシュ無しの `full` 全件再検証が必ず走ります。
+- **途中ステップの高速化**：`workflows/pre-hg1.js` に `fast_check_steps: true` と `cache_dir`（または CLI に `--check-mode fast --cache-dir <dir>`）を渡すと、途中ステップのオラクルに `PRISM_CHECK_MODE=fast` が渡ります。独立審議の完了前にはキャッシュ無しの `full` 全件再検証が必ず走ります。
 - **負例フィクスチャの厳格化**：空 JSON `{}` や構文破壊による疑似 Fail は fail-closed 拒否されます。物理的に連動して複数チェックが落ちる場合は `verify/fixtures/<Work>/checks/<check>/expected-fail.json`（`{"expected_fail_checks": ["A", "B"]}`）または `atomic_gates.<Work>.expected_fail_checks` に宣言してください。
 - **原仕様トレーサビリティ（`governance/spec_traceability.json`）**：任意の `prism.spec-traceability/v1` に原仕様の P0 項目（`id`・`source_ref`・`parameter`・`bound_check` または `exclusion_rationale`）を列挙すると、未紐付け項目がある限り `PND-SPEC-TRACEABILITY` で HG1 凍結をブロックします。
 - **条件緩和の個別承認**：`base_revision`（実行間で自動記憶）に対し正当な緩和のみ許可する場合は、`allow_relaxation: true` ではなく項目単位の `approved_relaxations: [{"file": "...", "target": "...", "before": "...", "after": "..."}]` を指定してください。

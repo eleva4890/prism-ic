@@ -88,6 +88,10 @@ Pi の `workflow` は `name=tapeout-gate`、`scriptPath=workflows/tapeout-gate.j
 - 条件別の診断では、測定側が契約、条件、保存済み試料を照合し、残った条件だけを渡す。診断結果に昇格の効力はない。
 - Mock の候補探索では、検証済みの 3 戦略を別々の Worktree で実行する。中断後に届いた推論や試行の結果は使わない。すでに送信した推論の課金取消は保証しない。
 
+## 汎用チップの試行管理
+
+`chip` の自律探索にはチップ外の `trial_ledger` が必要です。継続時も同じ台帳を使います。`budget_stopped` は試行上限などによる停止を表します。CPU 時間は参考値です。[試行上限と審査資料](../prism-cli/README.ja.md#試行上限と審査資料)も参照してください。
+
 ## Mock の Type A 探索
 
 1. [prismRefineBlock](functions/prismRefineBlock.ts) は検証用 Worktree で回路を変えずに全条件測定する。Pass かつ収支警告なしなら起動元との一致を確認し推論ゼロで終了。未解放、不正入力、ツール障害、スナップショット変化は再設計せず停止する。

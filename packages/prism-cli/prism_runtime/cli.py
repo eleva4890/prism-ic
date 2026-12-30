@@ -113,7 +113,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         'ralplan-check': commands.add_parser(
             'ralplan-check',
-            help='verify Stage-2 ralplan consensus, Pre-Mortem bindings, cross-vendor Critic, and Macro guards',
+            help='verify completed Stage-2 RALPLAN review records, Pre-Mortem bindings, cross-vendor Critic, and Macro guards',
         ),
         'ralplan': commands.add_parser(
             'ralplan',

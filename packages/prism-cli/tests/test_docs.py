@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import tomllib
 import unittest
@@ -27,6 +28,60 @@ def guides():
 
 
 class DocumentationTests(unittest.TestCase):
+    def test_documented_reference_commands_discover_tests(self):
+        """Discover in isolated interpreters. Never execute shell text or EDA from the guides."""
+        command = re.compile(
+            r'\bunittest\s+discover\s+-s\s+(tests(?:_legacy)?)\s+-p\s+([\w.*-]+\.py)'
+            r'(?:\s+-k\s+([\w.*-]+))?'
+        )
+        selections = set()
+        for guide in ('docs/buffer-bank', 'packages/prism-cli/adapters/undine/README'):
+            variants = []
+            for suffix in ('.md', '.ja.md'):
+                text = (ROOT / (guide + suffix)).read_text(encoding='utf-8')
+                examples = set(command.findall(text))
+                self.assertTrue(examples, guide + suffix)
+                variants.append(examples)
+            self.assertEqual(*variants, msg=guide)
+            selections.update(variants[0])
+        self.assertIn(('tests_legacy', 'test_dac.py', ''), selections)
+        probe = """
+import sys
+import unittest
+
+folder, pattern, keyword = sys.argv[1:]
+loader = unittest.TestLoader()
+if keyword:
+    loader.testNamePatterns = [keyword if '*' in keyword else '*' + keyword + '*']
+suite = loader.discover(folder, pattern=pattern)
+if loader.errors:
+    raise SystemExit('\\n'.join(loader.errors))
+if not suite.countTestCases():
+    raise SystemExit('No matching tests')
+"""
+        for selection in sorted(selections):
+            with self.subTest(selection=selection):
+                result = subprocess.run([sys.executable, '-B', '-c', probe, *selection], cwd=CLI,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_review_samples_follow_quick_start(self):
+        for filename, lang, start, samples, docs in [
+            ('README.md', 'en', 'Quick Start', 'Design review samples', 'Documentation'),
+            ('README.ja.md', 'ja', '最初に試す', '審査資料の例', '目的から探す'),
+        ]:
+            text = (ROOT / filename).read_text(encoding='utf-8')
+            titles = re.findall(r'^## (.+)$', text, re.M)
+            index = titles.index(start)
+            self.assertEqual(titles[index:index + 3], [start, samples, docs])
+            anchors = [title.lower().replace(' ', '-') for title in titles]
+            nav = re.findall(r'<a href="#([^"]+)">', text)
+            self.assertEqual(nav, [anchor for anchor in anchors if anchor in nav])
+            self.assertIn(samples.lower().replace(' ', '-'), nav)
+            section = text.split('## ' + samples + '\n')[1].split('## ' + docs + '\n')[0]
+            for name in ('hg1', 'hg2', 'plot'):
+                self.assertIn(f'docs/images/{name}-{lang}.png', section)
+
     def test_guide_links_and_bash_syntax(self):
         pages = {p: p.read_text(encoding='utf-8') for p in guides()}
         visited = set()

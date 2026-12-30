@@ -80,7 +80,7 @@ Example 10-step × 10-minute invocation:
 
 ### Independent Work Audit
 
-For generic chip review, use the [design contract and tapeout guide (Japanese)](../../docs/rev51-design-contract.ja.md) to prepare a private request for the frozen design and measured candidate. Generating the file does not start a Reviewer.
+For generic chip review, use the [design contract and tapeout guide](../../docs/rev51-design-contract.md) to prepare a private request for the frozen design and measured candidate. Generating the file does not start a Reviewer.
 
 For isolated Undine verification, the Controller places the canonical JSON of the [Gatekeeper-pinned request](../../docs/hg2.md#obtaining-foreground-audit) in a dedicated file outside the chip (symlinks and group/world permissions are rejected), passing its absolute path via `PRISM_WORK_REVIEW_FILE` and its Gatekeeper-verified SHA-256 via `PRISM_WORK_REVIEW_SHA256`.
 
@@ -95,9 +95,9 @@ Invoke Pi `workflow` with `name=tapeout-gate`, `scriptPath=workflows/tapeout-gat
 
 ## Work Refinement by Mode
 
-[prismRefineBlock.ts](functions/prismRefineBlock.ts) dispatches to [chipRefineBlock.ts](functions/chipRefineBlock.ts) for chip-mode oracle verification and bounded patch attempts, or to [mockRefineBlock.ts](functions/mockRefineBlock.ts) for Mock Type A search. Pi does not recalculate CLI verdicts. A chip compute-budget stop ends refinement with `budget_stopped`; it does not trigger a Mock fallback.
+[prismRefineBlock.ts](functions/prismRefineBlock.ts) dispatches to [chipRefineBlock.ts](functions/chipRefineBlock.ts) for chip-mode oracle verification and bounded patch attempts, or to [mockRefineBlock.ts](functions/mockRefineBlock.ts) for Mock Type A search. Pi does not recalculate CLI verdicts. Reaching the Work attempt limit stops refinement with `budget_stopped`. CPU time is advisory. No Mock fallback runs.
 
-Chip refinement requires an explicit external `trial_ledger`. Reuse it across continuations. Keep `.budget.json` and `.lock` files together with the trials. A concurrent run on the same ledger is refused. If records are missing or interrupted, restore verified records before resuming. A standalone manual `oracle-work` check still accepts an omitted ledger. See [CLI compute accounting](../prism-cli/README.md#chip-compute-budget-and-layer-0-migration). The Builder replaces complete UTF-8 files only, up to 131,072 characters each and 262,144 input bytes in total. Assign binaries and larger inputs to a human or external tool. Scope and Oracle verification still apply.
+Chip refinement requires an explicit external `trial_ledger`. Reuse it across continuations. Keep `.budget.json` and `.lock` files together with the trials. A concurrent run on the same ledger is refused. If records are missing or interrupted, restore verified records before resuming. See [Work attempts and review evidence](../prism-cli/README.md#work-attempts-and-review-evidence) for the ledger required by a frozen contract. The Builder replaces complete UTF-8 files only, up to 131,072 characters each and 262,144 input bytes in total. Assign binaries and larger inputs to a human or external tool. Scope and Oracle verification still apply.
 
 ## Mock Type A Search
 

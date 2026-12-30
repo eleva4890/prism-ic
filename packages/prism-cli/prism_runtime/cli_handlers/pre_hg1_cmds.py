@@ -716,7 +716,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
         '--check-mode',
         choices=('full', 'fast'),
         default='full',
-        help='fast for intermediate steps (cannot reach consensus) or full (mandatory before consensus)',
+        help='fast for intermediate checks only or full for HG1 dossier readiness',
     )
     rp_ev.add_argument('--cache-dir', type=Path, help='optional external cache directory for unchanged per-Work controls (V-20)')
     rp_ev.add_argument('--no-cache', action='store_true', help='force full re-execution ignoring --cache-dir')

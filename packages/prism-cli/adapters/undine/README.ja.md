@@ -173,7 +173,7 @@ done
 2. Magic の `extresist` が抵抗だけの内部ネットも抽出するよう、再読込した検査用セルの既存配線上に無負荷の観測端子 8 点を置く。公開 GDS に書き戻さない。23 ネットの抵抗出力を要求し、配線抵抗を短絡し容量を除いた検査用コピーでも再度 LVS を行う。
 3. ngspice は抽出した RC 回路をそのまま使い、同じ TT・1.8 V・27 °C、固定入力と負荷で 900 µs を測る。`schematic` と `nominal`（RC 抽出後）で 36 点の観測値と公称の余裕を比較する。配線抵抗の簡約を有効にした開発用診断で、全条件の寄生検証、パッド・電源網、アンテナ、密度、シャトルの提出検査は含まない。
 
-実ツールでの回帰は `PRISM_TEST_DAC=1 python3 -m unittest discover -s tests -p test_dac_diagnostics.py -v`。試験用 GDS の幅変更、断線、端子入替がそれぞれ LVS で検出されることも確認する。
+実ツールでの回帰は `PRISM_TEST_DAC=1 python3 -m unittest discover -s tests_legacy -p test_dac_diagnostics.py -v`。試験用 GDS の幅変更、断線、端子入替がそれぞれ LVS で検出されることも確認する。
 
 ### SKY130A 参照タイル
 
@@ -182,7 +182,7 @@ done
 ```bash
 run=$(mktemp -d)
 uv run --locked python -m examples.dac_tile --width 4 --template "${PRISM_TEST_DEF:?}" --output "$run/tile"
-PRISM_TEST_DAC=1 uv run --locked python -m unittest discover -s tests -p test_dac_diagnostics.py -k TileTests
+PRISM_TEST_DAC=1 uv run --locked python -m unittest discover -s tests_legacy -p test_dac_diagnostics.py -k TileTests
 ```
 
 - 幅は 2/4 µm。GDS、LEF、`tile.json` と [独立検査用 ZIP](#階層回路図と独立-lvs) を新規出力する。コアを 180 度回転して入力側の長い metal4 を避ける。信号 51 端子と VGND・VDPWR を met4 とし、アナログ出力は `ua[0]` だけに接続する。
@@ -217,7 +217,7 @@ uv run --locked python -m examples.dac_bundle --width 4 --template "${PRISM_TEST
 
 - [判定](../../prism_core/dac_physical.py)は各段階の完了、技術ファイルの版、セル名、違反 0 件、空のアンテナフィードバックを要求する。出力 24 本と VGND が同一ネットであることを示す Magic の警告だけを照合して受け入れる。ほかの短絡や診断の欠落は停止する。
 - 抽出した 29 素子・23 ネット・29 端子から 2 µm と 4 µm を識別する。結果は `mask` に記録する。独立 LVS の ZIP があれば同じタイル GDS と抽出ネットリストの SHA-256、設計幅が一致することを要求する。便側の PDK と DAC 側の PDK が異なる場合も照合を省略しない。
-- 異常系の実行は `PRISM_TEST_TT_ZIP` と `PRISM_TEST_TT_SHA256` に固定した 4 µm の参照 ZIP とその指紋、`PRISM_TEST_TT_PDK` に 26e Action 用 PDK の親、`PRISM_TEST_TT_MAGIC` に Magic の絶対パスを設定する。KLayout Python を備えた隔離環境の `packages/prism-cli` で `python3 -m unittest discover -s tests -p test_dac_physical.py -v` を実行する。コピー内で幅不足の metal1、DRC を通る長い metal2 のアンテナ違反、未使用の入力と接地出力との短絡を別々に再現する。
+- 異常系の実行は `PRISM_TEST_TT_ZIP` と `PRISM_TEST_TT_SHA256` に固定した 4 µm の参照 ZIP とその指紋、`PRISM_TEST_TT_PDK` に 26e Action 用 PDK の親、`PRISM_TEST_TT_MAGIC` に Magic の絶対パスを設定する。KLayout Python を備えた隔離環境の `packages/prism-cli` で `python3 -m unittest discover -s tests_legacy -p test_dac_physical.py -v` を実行する。コピー内で幅不足の metal1、DRC を通る長い metal2 のアンテナ違反、未使用の入力と接地出力との短絡を別々に再現する。
 
 #### 階層回路図と独立 LVS
 
@@ -317,7 +317,7 @@ uv run --locked prism tt-inspect --reference "$run/source/reference.zip" \
 PRISM_TEST_TT_ZIP="$run/source/reference.zip" PRISM_TEST_TT_SHA256="${SOURCE_SHA256:?}" \
 PRISM_TEST_TT_TOOLS="${TT_TOOLS:?}" PRISM_TEST_TT_KLAYOUT_DEB="${TT_DEB:?}" \
 PRISM_TEST_TT_PDK="${TT_PDK_ROOT:?}" PRISM_TEST_TT_MAGIC="${TT_MAGIC:?}" \
-  "${TT_PYTHON:?}" -B -m unittest discover -s tests -p test_dac_origin.py -v
+  "${TT_PYTHON:?}" -B -m unittest discover -s tests_legacy -p test_dac_origin.py -v
 ```
 
 #### テスト ZIP
@@ -374,7 +374,7 @@ uv run --locked python -m examples.dac_micro --width 4 --route detour --output "
 uv run --locked python -m examples.dac_micro --route detour --max-attempts 1 --output "$run/limited"
 ```
 
-回帰は `PRISM_TEST_DAC=1 python3 -m unittest discover -s tests -p test_dac_micro.py -v` で実行する。
+回帰は `PRISM_TEST_DAC=1 python3 -m unittest discover -s tests_legacy -p test_dac_micro.py -v` で実行する。
 
 #### 物理検査ツールの動作確認
 
@@ -400,7 +400,7 @@ uv run --locked python -m examples.sky130_probe
 - 理想電荷バランス（3:1 × 4、4096 サイクル）、三角重み、Q0.16。9 相誤差と極性反転を与えた stress は決定論的な追加試算。コード間隔・端点 INL は実効分解能・校正後誤差・統計保証ではない。PNP の 3 温度で部分 RTL の TEMP_DATA を読み、理想バスで 100/400 kHz を試す。全レジスタ、アナログ結合、実チョッパ・DEM は未検証。
 - Yosys は部分 RTL の標準セル換算。`proxy_at_max_util_um2` はセル合計を 70% で割った見積で、仮配置結果ではない。`ready_for_review` は L1 疎通資料の準備完了のみ。面積超過など `official_blockers` を確認する。専用 runner で独立再測定しても面積超過見積が残る場合は HG1 の裁定へ進めない。Stage 1 の Gate 1 完了や Work 合格とは別。
 
-本体保守用の実 PDK 試験は上記環境で `packages/prism-cli` から `PRISM_STAGE1_SPEC="$PRISM_SPEC" PRISM_TEST_SENSOR=1 python3 -m unittest discover -s tests -p test_sensor.py -v`。専用一時 Git 内の試験であり正式なチップの初期化・承認ではない。
+本体保守用の実 PDK 試験は上記環境で `packages/prism-cli` から `PRISM_STAGE1_SPEC="$PRISM_SPEC" PRISM_TEST_SENSOR=1 python3 -m unittest discover -s tests_legacy -p test_sensor.py -v`。専用一時 Git 内の試験であり正式なチップの初期化・承認ではない。
 
 ## PDK 不要の参照測定
 
@@ -420,7 +420,7 @@ uv run --locked python -m examples.sky130_probe
 - `PRISM_TEST_UNDINE=1`：実 Undine ジョブ、UI 再実行の独立性、RTL との照合、候補改変の拒否。上記ツールも必要。
 
 ```bash
-PRISM_TEST_UNDINE=1 PRISM_TEST_REPLAY=1 python3 -m unittest discover -s tests -p test_undine.py -v
+PRISM_TEST_UNDINE=1 PRISM_TEST_REPLAY=1 python3 -m unittest discover -s tests_legacy -p test_undine.py -v
 ```
 
 ローカル閲覧用に実測結果を残す場合のみ、以下を別途実行する。

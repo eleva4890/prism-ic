@@ -141,7 +141,7 @@ for w in 2 4; do
 done
 ```
 
-Adding `--pvt` runs all 27 corners on the LVS-verified core RC. Regression: `PRISM_TEST_DAC=1 python3 -m unittest discover -s tests -p test_dac_diagnostics.py -v`.
+Adding `--pvt` runs all 27 corners on the LVS-verified core RC. Regression: `PRISM_TEST_DAC=1 python3 -m unittest discover -s tests_legacy -p test_dac_diagnostics.py -v`.
 
 ### SKY130A Reference Tile
 
@@ -150,7 +150,7 @@ Adding `--pvt` runs all 27 corners on the LVS-verified core RC. Regression: `PRI
 ```bash
 run=$(mktemp -d)
 uv run --locked python -m examples.dac_tile --width 4 --template "${PRISM_TEST_DEF:?}" --output "$run/tile"
-PRISM_TEST_DAC=1 uv run --locked python -m unittest discover -s tests -p test_dac_diagnostics.py -k TileTests
+PRISM_TEST_DAC=1 uv run --locked python -m unittest discover -s tests_legacy -p test_dac_diagnostics.py -k TileTests
 ```
 
 - Outputs GDS, LEF, `tile.json`, and [independent LVS ZIP](#hierarchical-schematic-and-independent-lvs) only when KLayout geometry/connectivity, 29-port Netgen LVS (24 grounded outputs merged with `VGND`), Magic full DRC, antenna, and `met_min_ca_density.lydrc` all pass.
@@ -172,7 +172,7 @@ uv run --locked python -m examples.dac_bundle --width 4 --template "${PRISM_TEST
 
 #### Final Mask Inspection
 
-Tile generation and `tt-inspect` share [dac_physical.py](../../prism_runtime/dac_physical.py) using Magic 8.3.678 and 3 pinned tech/config files from [tt_precheck.sha256](../../prism_runtime/tt_precheck.sha256) to run `drc(full)`, connectivity extraction, and antenna check in a single clean workspace (accepting only the verified 24-output/VGND merge warning). Negative-control tests run via `test_dac_physical.py` with `PRISM_TEST_TT_{ZIP,SHA256,PDK,MAGIC}`.
+Tile generation and `tt-inspect` share [dac_physical.py](../../prism_runtime/dac_physical.py) using Magic 8.3.678 and 3 pinned tech/config files from [tt_precheck.sha256](../../prism_runtime/tt_precheck.sha256) to run `drc(full)`, connectivity extraction, and antenna check in a single clean workspace (accepting only the verified 24-output/VGND merge warning). In an isolated environment with KLayout Python, set `PRISM_TEST_TT_ZIP` and `PRISM_TEST_TT_SHA256` to the pinned 4 µm reference archive and its digest, `PRISM_TEST_TT_PDK` to the parent of the 26e Action PDK, and `PRISM_TEST_TT_MAGIC` to the absolute Magic path. From `packages/prism-cli` run `python3 -m unittest discover -s tests_legacy -p test_dac_physical.py -v`. The tests use copies to check a narrow metal1 trace, a DRC-clean metal2 antenna violation and an input shorted to a grounded output.
 
 #### Hierarchical Schematic and Independent LVS
 
@@ -241,7 +241,7 @@ Offline regression test:
 PRISM_TEST_TT_ZIP="$run/source/reference.zip" PRISM_TEST_TT_SHA256="${SOURCE_SHA256:?}" \
 PRISM_TEST_TT_TOOLS="${TT_TOOLS:?}" PRISM_TEST_TT_KLAYOUT_DEB="${TT_DEB:?}" \
 PRISM_TEST_TT_PDK="${TT_PDK_ROOT:?}" PRISM_TEST_TT_MAGIC="${TT_MAGIC:?}" \
-  "${TT_PYTHON:?}" -B -m unittest discover -s tests -p test_dac_origin.py -v
+  "${TT_PYTHON:?}" -B -m unittest discover -s tests_legacy -p test_dac_origin.py -v
 ```
 
 #### Test ZIP
@@ -278,7 +278,7 @@ Cap attempts with `--max-attempts 1` (expects exit 1, `stop=attempt_limit`):
 uv run --locked python -m examples.dac_micro --route detour --max-attempts 1 --output "$run/limited"
 ```
 
-Regression: `PRISM_TEST_DAC=1 python3 -m unittest discover -s tests -p test_dac_micro.py -v`.
+Regression: `PRISM_TEST_DAC=1 python3 -m unittest discover -s tests_legacy -p test_dac_micro.py -v`.
 
 #### Physical Tool Smoke Probe
 
@@ -296,7 +296,7 @@ Pass `--dac-numerics` to `prism review` (with `--output` and `--json`, outside n
 
 - Measures `hbt_typ` at 1.08 V across −40…125 °C with ideal 0.5/4 µA forcing, ideal 3:1×4 charge balance (4096 cycles, Q0.16), deterministic 9-phase/polarity stress, and partial RTL `TEMP_DATA` I2C checks at 100/400 kHz.
 - Yosys maps partial RTL to standard-cell area (`proxy_at_max_util_um2` divides by 70%). `ready_for_review` indicates L1 brief readiness only; area overruns in `official_blockers` block HG1 decisions even after independent runner replay.
-- Real PDK test: `PRISM_STAGE1_SPEC="$PRISM_SPEC" PRISM_TEST_SENSOR=1 python3 -m unittest discover -s tests -p test_sensor.py -v`.
+- Real PDK test: `PRISM_STAGE1_SPEC="$PRISM_SPEC" PRISM_TEST_SENSOR=1 python3 -m unittest discover -s tests_legacy -p test_sensor.py -v`.
 
 ## PDK-Free Reference Measurements
 
@@ -307,7 +307,7 @@ Pass `--dac-numerics` to `prism review` (with `--output` and `--json`, outside n
 From `packages/prism-cli` in an isolated environment matching [the reference lock](../../examples/reference/fixtures/undine.lock):
 
 ```bash
-PRISM_TEST_UNDINE=1 PRISM_TEST_REPLAY=1 python3 -m unittest discover -s tests -p test_undine.py -v
+PRISM_TEST_UNDINE=1 PRISM_TEST_REPLAY=1 python3 -m unittest discover -s tests_legacy -p test_undine.py -v
 ```
 
 To keep local outputs for inspection (respecting [dashboard access boundaries](../../../../docs/dashboard.md#access-boundaries), never starting an unverified Undine server or committing artifacts):
