@@ -361,14 +361,6 @@ def _build_multi_work_chip(root: Path, *, with_integration_gate: bool = True) ->
             }
             for w in works
         },
-        'compute_budget': {
-
-
-            'max_cpu_minutes': 120,
-            'reserve_pct': 15,
-            'warn_pct': 80,
-            'stop_pct': 100,
-        },
         'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
     }
     if with_integration_gate:
@@ -825,8 +817,6 @@ class GenericChipDagAndMesoTests(unittest.TestCase):
                     'node': 'I_top', 'oracle_cmd': 'verify/run_integration.py',
                     'recipe': 'top/v1', 'corners': ['tt'], 'required_checks': ['top_drc'],
                 },
-                'compute_budget': {'max_cpu_minutes': 60,
-                                   'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100},
                 'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
             }
             sub_budget = {

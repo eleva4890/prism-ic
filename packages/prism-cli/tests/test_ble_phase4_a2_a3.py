@@ -55,7 +55,6 @@ class Phase4AssumptionsAutoStaleTests(unittest.TestCase):
             'atomic_gates': {'W_rf_pa': {'required_checks': ['drc_clean'], 'budget_axes': ['area_um2']}},
             'subagent_tasks': {'W_rf_pa': {'max_attempts': 4}},
             'integration_gate': {'node': 'I_top', 'required_checks': ['top_drc', 'top_lvs', 'top_pex'], 'corners': ['tt']},
-            'compute_budget': {'max_cpu_minutes': 120},
         }
         dag_report = {
             'frozen_commit': frozen,
@@ -87,7 +86,7 @@ class Phase4AssumptionsAutoStaleTests(unittest.TestCase):
             official_ci_run_id='ci-a3',
             assumptions=self._doc(),
 
-            spent_cpu_minutes=0,
+            attempts_used=0,
         )
         self.assertFalse(layer0['all_can_tapeout'])
         w_row = [n for n in layer0['nodes'] if n['id'] == 'W_rf_pa'][0]

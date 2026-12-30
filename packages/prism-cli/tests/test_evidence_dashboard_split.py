@@ -1,6 +1,6 @@
 """Behavior-preserving split of the Evidence Graph compiler and the dashboard progress projection (W3-F2).
 
-The frozen SHA-256 values below were computed from the unsplit modules at commit 171fcb96.
+The original 171fcb96 graph and view pins now reflect Rev.5.3 attempt-only records.
 """
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ from tests import test_contracts_golden as golden
 from tests.test_pre_hg1 import _build_ralplan_from_evidence, _init_chip_repo, _sample_intent
 
 PACKAGE = Path(__file__).parents[1]
-GRAPH_SHA256 = '7c9ae862a05308a0212e615581cf265b7bb3bd18d1481fe67a46f8ada1af7a9b'
-VIEW_SHA256 = {'hg2_trr': '7df943a2ef738aea6d21d95ea04cd383e4911d175b4262a136730acbcc10eb45', 'work_gate': '3199f893b88c1815054951ce9f54d940374fd6c12d23bada88e57c2aa7beaa5e', 'hg1_pdr': '3cfbb6eed418df95d5284bf13561770d3d5989ef79bc995157bcb60eb92334ef'}
+GRAPH_SHA256 = '5fd83ee063f089209b5471da2fc9089ae65503a75ab1f1cfc23b7e66272feb93'
+VIEW_SHA256 = {'hg2_trr': '7c6601f08745408b46d5f155a257ef96d4d9695d1c3c5a72b43ad2b1e04cf101', 'work_gate': '46dbfecc9baac3dbc5a2a3fd7c6bd9798397e2eb79b3dab138b0171313e5577d', 'hg1_pdr': '1b2b73fc42474333b1056e88737fc654ea4a9987b2cf4fac2bc3be87866aa324'}
 DASHBOARD_SHA256 = 'd20413fb15a05871f65cc8df598a0f824d44a183a739bddda65674375200a37f'
 
 
@@ -74,7 +74,7 @@ def _signoff_inputs() -> dict:
                 {'contract_id': 'C1', 'metric': 'psrr', 'worst_measured': '40', 'worst_corner': 'ff', 'must_limit': '60', 'passed': False},
             ],
             'budget_accounting': {
-                'max_cpu_minutes': 120, 'spent_cpu_minutes': 30,
+
                 'attempts_used': 4, 'max_attempts': 4,
             },
         },

@@ -216,7 +216,7 @@ def validate_layer0(layer0):
             )
 
     budget = layer0['budget_accounting']
-    allowed_bud = {'max_cpu_minutes', 'spent_cpu_minutes', 'attempts_used', 'max_attempts'}
+    allowed_bud = {'attempts_used', 'max_attempts'}
     for opt_b in ('usage_verified',):
         if isinstance(budget, dict) and opt_b in budget:
             allowed_bud.add(opt_b)
@@ -756,7 +756,6 @@ def build_chip_layer0_signoff(
     assumptions=None,
     oracle_amendments=None,
     effective_plan=None,
-    spent_cpu_minutes=None,
     attempts_used=None,
     allow_reused_receipts=False,
     fallback_archive_refs=(),
@@ -780,16 +779,16 @@ def build_chip_layer0_signoff(
     def _opt_nonneg(val, label):
         return None if val is None else _nonneg_int(val, label)
 
-    caller_cpu = _opt_nonneg(spent_cpu_minutes, 'spent_cpu_minutes')
-    dag_cpu = _opt_nonneg(dag_usage.get('spent_cpu_minutes'), 'dag_report.compute_budget_status.usage.spent_cpu_minutes') if dag_usage_ok else None
     dag_att = _opt_nonneg(dag_usage.get('attempts_used'), 'dag_report.compute_budget_status.usage.attempts_used') if dag_usage_ok else None
 
-    cpu_vals = [v for v in (caller_cpu, dag_cpu) if v is not None]
-    usage_verified = (
-        caller_cpu is not None
-        and not (isinstance(dag_cbs, dict) and dag_cbs.get('usage_verified') is False)
-    )
-    eff_spent_cpu = max(cpu_vals) if cpu_vals else 0
+    if attempts_used is not None:
+        _nonneg_int(attempts_used, 'attempts_used')
+    # A new contract requires the independently authenticated attempt snapshot.
+    # Diagnostic DAGs without a frozen contract can report their own measured counts.
+    usage_verified = (attempts_used is not None or
+                      ('design_contract' not in plan and dag_att is not None and isinstance(dag_cbs, dict) and dag_cbs.get('usage_verified') is True))
+    if isinstance(dag_cbs, dict) and dag_cbs.get('usage_verified') is False:
+        usage_verified = False
 
     frozen_commit = str(dag_report.get('frozen_commit') or '')
     cand_commit = str(dag_report.get('candidate_commit') or '')
@@ -1234,19 +1233,17 @@ def build_chip_layer0_signoff(
         'top_integration_covered_works': covered_by_top,
     }
 
-    cb = plan['compute_budget']
     att_vals = [v for v in (attempts_used, dag_att) if v is not None]
-    eff_attempts = max(att_vals) if att_vals else len(dag_report.get('executed_works') or [])
+    # A repeat measurement incurs no new attempt, but each executed Work
+    # requires at least one prior attempt even when no ledger is supplied.
+    eff_attempts = max([len(set(dag_report.get('executed_works') or [])), *att_vals])
     max_attempts = max(1, sum(int(t['max_attempts']) for t in plan['subagent_tasks'].values()))
 
     budget_accounting = {
-        'max_cpu_minutes': int(cb['max_cpu_minutes']),
-        'spent_cpu_minutes': eff_spent_cpu,
         'attempts_used': eff_attempts,
         'max_attempts': max_attempts,
         'usage_verified': bool(usage_verified),
     }
-    # P1-05: Enforce frozen compute budget hard caps!
     hard_blockers.extend(evaluate_compute_budget_compliance(budget_accounting))
 
     if 'design_contract' in plan:
@@ -1267,7 +1264,6 @@ def build_chip_layer0_signoff(
             hard_blockers.append(f'unverified oracle qualification: {exc}')
         expected = [dict(o, obligation_id='contract:' + o['id']) for o in frozen.get('obligations', [])]
         if (digest(hg1_manifest.get('design_contract')) != digest(frozen)
-                or hg1_manifest.get('hg2_cpu_minutes') != plan['compute_budget']['hg2_cpu_minutes']
                 or hg1_manifest.get('design_contract_sha256') != digest(frozen)
                 or hg1_manifest.get('hg2_closure_items', []) != expected):
             hard_blockers.append('frozen design contract or obligations changed')
@@ -1325,7 +1321,7 @@ def build_chip_layer0_signoff(
                        g1_measurement=hg1_manifest.get('g1_measurement'),
                        requalification=dag_report.get('requalification') if oracle_amendments else None,
                        design_contract_sha256=digest(plan['design_contract']),
-                       hg2_cpu_minutes=plan['compute_budget']['hg2_cpu_minutes'])
+                       )
     if binding or review_documents:
         documents = review_documents or {}
         layer0['review_evidence'] = {

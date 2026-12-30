@@ -31,7 +31,7 @@
 ### DAC
 
 - [固定回路](fixtures/dac/dac4.spice) と `tb_dac4.sch` の export が一致した場合だけ 900 µs 過渡解析を実行。0〜15→0→15 の各 40/48 µs で入力値・負荷端電圧・電源電流を照合。48 µs 値は `.meas` と raw の双方を検査。経路電流は全 raw 点、HTML は 1 µs 間隔の表示用。ピークの連続時間保証、実パッド、PVT、PEX、物理面積は未検証。
-- `ready_for_review` はローカル HG1 資料のみ。非 VETO の審査後に [実 EDA CI と HG1](../../../../docs/undine-hg1.ja.md) へ進む。Personal Freeze 後の [DAC Work](../../../../docs/undine-work.ja.md) は独立した公称測定を使う。L1 からの繰越や製造提出は不可。本体試験は `packages/prism-cli` で `PRISM_TEST_DAC=1 python3 -m unittest discover -s tests -p test_dac.py -v`。
+- `ready_for_review` はローカル HG1 資料のみ。非 VETO の審査後に [実 EDA CI と HG1](../../../../docs/undine-hg1.ja.md) へ進む。Personal Freeze 後の [DAC Work](../../../../docs/undine-work.ja.md) は独立した公称測定を使う。L1 からの繰越や製造提出は不可。本体試験は `packages/prism-cli` で `PRISM_TEST_DAC=1 python3 -m unittest discover -s tests_legacy -p test_dac.py -v`。
 
 #### 参照 DAC の PVT 診断
 
@@ -437,3 +437,4 @@ PY
 ```
 
 表示された各ディレクトリの出力をローカルで確認する。[閲覧の制約](../../../../docs/dashboard.ja.md#アクセス境界)に従い、読み取り専用が確認できない Undine サーバーは起動しない。成果物やログを Git に加えず、外部へ転送しない。
+**固定参照設計フロー（設定値 undine）** は Stage 0/1 の専用経路です。汎用 chip でも Undine を利用できます。ready_for_review はローカル資料を確認できる状態です。移行時の sync は固定入力を補いません。governance/plan.json を含む入力を固定テンプレートと照合し、意図した変更だけを新しい base にコミットしてください。作業ツリーをきれいにして doctor --strict で参照コミットと不足を確認し、L1 を再実行します。旧承認は移しません。

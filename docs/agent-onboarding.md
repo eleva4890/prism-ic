@@ -20,7 +20,7 @@ This guide is for users opening PRISM through a **host coding agent** (such as *
 PRISM Core is **chip- and PDK-agnostic**. Never add chip-specific PDKs or testbenches to the `prism` engine repository:
 
 1. **Derive a chip repository** from `prism-chip-template-public` on a native Linux filesystem.
-2. **Pre-HG1 Setup**: Define `governance/{dag.yaml, contract.json, budget.yaml, floorplan.yaml, plan.json}` (including `compute_budget`, `abort_policy`, and per-Work `oracle_cmd`), connect your PDK/EDA toolchain in `verify/run_l1.py` and `verify/run_work.py`, and configure cross-vendor models in `prism.json`.
+2. **Pre-HG1 Setup**: Define `governance/{dag.yaml, contract.json, budget.yaml, floorplan.yaml, plan.json}` (including `design_contract`, `abort_policy`, and per-Work `oracle_cmd`), connect your PDK/EDA toolchain in `verify/run_l1.py` and `verify/run_work.py`, and configure cross-vendor models in `prism.json`.
 3. **HG1 Review & Freeze**: Generate the deterministic `HG1_REVIEW.md` and Canonical JSON `hg1_manifest.json`. Approve via chat-delegated `trustful` (`prism hg1-trustful --mode chip --decision Approve --confirm-subject <subject_sha256>` → `prism hg1-trustful --mode chip --activate`) or hardware `Strict`, then activate the freeze via `prism hg1-decision --mode chip --activate` to lock `governance/` and `verify/`.
 4. **Micro & Meso Loops**: Iterate via Pi's `workflows/refine-block.js` (`{"node":"<WorkID>","base":"<HG1-frozen SHA>","repo_id":<REPO_ID>}`) or `prism oracle-work` / `prism oracle-dag`. Builders edit **only** `workspace/cells/<WorkID>/`; PRISM extracts `verify/` read-only from the HG1-frozen commit to evaluate Atomic Gates, cross-vendor Reviewer audits, and Level 1 physical budget ECOs (any edit to `verify/` or `governance/` is rejected fail-closed).
 5. **3-Layer HG2 Tapeout Gate**: Layer 0 deterministic CI (`CanTapeout`) → Layer 1 cross-vendor Reviewer (`REVIEWER_AUDIT.md`, Veto-only) → Layer 2 human sovereign decision (`HG2_DOSSIER.md`: `APPROVE_TAPEOUT` / `SCRAP_AND_REBUILD` / `ECO_ROLLBACK_TO_HG1` / `REJECT_TO_ITERATE` / `ABORT_PROJECT`, signed externally via YubiKey).
@@ -105,7 +105,7 @@ Floating router aliases (`openrouter/auto`, `-latest`, etc.) and unrecognized br
 ## Step 3: Sync, Verify, and Open the Dashboard
 
 For the **recommended generic `prism-chip-template-public` path** (`mode: "chip"`):
-1. Clone `https://github.com/eleva4890/prism-chip-template-public.git` into `$CHIP`.
+1. Clone the template as upstream.  `git clone --origin upstream https://github.com/eleva4890/prism-chip-template-public.git "$CHIP"` Register a dedicated chip origin when available. Local preparation does not publish chip data.
 2. Edit `prism.json` with your authenticated cross-vendor `models` (verified as the actual Pi launch user via `pi --offline --list-models`) and your pinned 40-char `PRISM_CI_SHA`.
 3. Run `"$PRISM_CLI" sync --root "$CHIP"` to generate `.pi/pi-extensible-workflows/settings.json` (`modelAliases`), 5 `workflows/*.js`, and pinned `.github/workflows/prism-ci.yml`.
 4. Verify with `"$PRISM_CLI" doctor --root "$CHIP" --strict --mode chip --engine-root "$ENGINE" --engine-sha "$PRISM_ENGINE_SHA" --ci-sha "$PRISM_CI_SHA" --json` as the launch user (use `tools/worker/provision-release.sh` to deploy pinned read-only releases on dedicated hosts), then commit the baseline.
@@ -121,6 +121,25 @@ Once initialized, open the read-only local dashboard in one command (`--mode` au
 
 ## Step 4: Hand Off to Pi & Unified Pre-HG1 Flow
 
+### What to check before deliberation
+
+HG1 makes risks and verification responsibilities visible. Mechanical prerequisites must pass. Record dissent for the approver, including serious objections and unresolved assumptions requiring explicit acceptance. Do not wait for unanimity or an empty issue list.
+
+A new freeze requires a [design contract](rev51-design-contract.ja.md). Map Interview requirement IDs into design_contract in plan.json. See make_plan and the controls in the [synthetic example](../packages/prism-cli/tests/test_rev51_contract.py). Initial diagnosis can run before this is complete.
+
+| Scope | Before HG1 | During implementation | HG2 |
+|---|---|---|---|
+| Function | Run the Walking Skeleton | Compare the implementation | Verify the final candidate |
+| DRC, LVS, PEX | Exercise registered checks with small controls | Inspect layout, connectivity and extraction | Check final GDS and post-extraction performance |
+| PVT, MC | Freeze conditions and qualify the method | Measure progressively | Match evidence for every frozen condition |
+
+HG1 does not require final GDS or post-PEX product performance. Binding a later obligation to a Work's required_checks also requires its controls before HG1. For example, detect missing RC on a reference before HG1, then close the adopted obligation with extraction evidence for the final candidate at HG2. Never remove checks to work around missing controls.
+
+- Run prism doctor --worker early. Local mechanical readiness is separate from the dedicated unprivileged Controller, rootless Docker and pinned image required for review. Provision the same commit and pinned EDA on the [isolated host](worker-isolation.md).
+- Run prism hg1-precheck --intent PATH --json to inspect committed controls and gaps. Compare the working tree reported by doctor, review any differences and commit intended changes before rerunning. Add --evidence PATH to inspect reported checks and feasibility from an explicit ralplan-evidence output. Matching the commit and snapshot does not authenticate results.
+- Run prism work-controls --diagnostic --work W_dac --check drc --json for a single per-check fixture pair. This cannot promote evidence. The formal pass still requires all registered controls.
+
+
 ### Review language
 
 Use `--lang ja` or `--lang en` for the intended reader. Write design explanations and editorial notes in that language while retaining the source and original review findings. For bilingual distribution, use separate output folders and check that first-time readers understand the same objections, unverified scope and approval authority. No extra deliberation or signature is needed for a language variant.
@@ -131,7 +150,7 @@ After the initial commit passes `doctor --strict`, the host stops directly editi
 - Launch Pi via `bash "$ENGINE/packages/pi-extension/start.sh"` (with `PRISM_ENGINE_SHA`, `PRISM_CI_SHA`, `PRISM_MODE`, `PRISM_CLI`, `PRISM_WORKER_IMAGE`, and `PRISM_STATE_DIR` set per [Worker Isolation](worker-isolation.md)).
 - Pi immediately displays your chip name and one-step commands (`/prism-dashboard` and `workflows/pre-hg1.js`). Run `/prism-dashboard` to connect the live monitor and `/prism-status` to verify all 5 workflows.
 - **Unified Pre-HG1 flow (`prism-interview` required whenever specs have ambiguity; `skip_interview: true` requires explicit human confirmation; `prism-ralplan` mandatory for HG1)**:
-  1. When specifications have any ambiguity, run `prism-interview` (`prism interview-check --intent <outside-chip/intent.json> --root . --json`). Omitting both `intent_path` and `skip_interview: true` stops fail-closed with `INTERVIEW_REQUIRED` (never auto-skips). Only when a human explicitly confirms zero ambiguity may you pass `{"skip_interview":true}`, which still checks all 6 structured governance essentials (PDK, numeric floorplan/die boundary, numeric `must` specs, CPU limits in `compute_budget`, PVT/check conditions, and interface/trade-off policy).
+  1. When specifications have any ambiguity, run `prism-interview` (`prism interview-check --intent <outside-chip/intent.json> --root . --json`). Omitting both `intent_path` and `skip_interview: true` stops fail-closed with `INTERVIEW_REQUIRED` (never auto-skips). Only when a human explicitly confirms zero ambiguity may you pass `{"skip_interview":true}`, which still checks all 5 structured governance essentials (PDK, numeric floorplan/die boundary, numeric `must` specs, PVT/check conditions, and interface/trade-off policy). The plan separately defines Work attempt limits and stopping conditions.
   2. Interview completion (or explicit skip) establishes intent only. In chat, Pi or a resumed interview, follow `next_step.id=prepare_evidence` from `interview` or `interview-check` JSON. Inspect current inputs and available evidence first. Report gaps, owners and next actions even when edits are outside scope. Mark unverified items as unknown. An `owner: ai` label assigns responsibility without scheduling work. Translate each decision into chip-specific limits, checks and controls. Assign binary artifacts such as GDS to a human or external tool under the same Oracle and scope checks. Connect the scaffold Oracles to actual measurements. Commit initial `governance/*` and `verify/*` (including whole-Work `verify/fixtures/<Work>/{good,bad}/` or per-check `verify/fixtures/<Work>/checks/<check>/{good,bad}/` controls for unimplemented Works).
   3. Inspect `prism ralplan-evidence --root . --json` for `EVIDENCE_READY` before deliberation. A blocked report lists the target, observed failure, owner and next action. The workflow runs this check itself. Run `workflows/pre-hg1.js` (`{"intent_path":"/abs/path/outside-chip/intent.json"}` or explicit `{"skip_interview":true}`). If stopped at `MECHANICAL_BLOCKED`, follow the structured `blocked_reasons` shown in Pi and at the top of `/prism-dashboard`, or pass `auto_repair_steps: true` / `findings` to repair `governance/` and `verify/` in bounded timeboxed steps (`1–50` steps). With an interview, add `--intent /absolute/path/to/intent.json` to preview hard and target coverage. The host coordinates chip-specific preparation with the Architect within the authorized scope. Coverage is rechecked at HG1.
      Autonomous repair requires an external `cache_dir` or `resume_dir`. Reuse the same accounting paths, including `trial_ledger` for Work search. A dashboard receipt confirms delivery to Pi only. Check the next result for completion.

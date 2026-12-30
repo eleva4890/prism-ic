@@ -9,11 +9,11 @@ from prism_core.canonical import digest
 
 from .review_editorial import categories, diagram, limits, mapped, table, tasks, text
 from .review_decision import (
-    action_labels,
     actions,
     amount,
     editorial_fields,
-    kickoff,
+    kickoff_status,
+    kickoff_scope,
     metric,
     observed,
     results,
@@ -21,7 +21,7 @@ from .review_decision import (
     trial_budget,
 )
 from .review_links import context, execution_status, execution_label, difference_label
-from .review_prose import review_with_appendix
+from .review_prose import review_with_appendix, condition_summary
 
 
 def _joined(title, parts):
@@ -166,6 +166,10 @@ def _issues(items):
                     r.get('state') or r.get('severity') or r.get('selected_state'),
                 )
             )
+        reassessments = [(i['ref'], q.get('disposition'), q.get('reason'), q.get('evidence_ref'))
+                         for i in entries if (q := i['record'].get('review_reply'))]
+        if reassessments:
+            yield table(['ID', tr('contract.state'), tr('review.reassessment'), tr('review.source_record')], reassessments)
         if comments_present := all(i['note'].get('concern') for i in entries):
             yield '<!-- ORIGINAL_ROWS_START -->'
         yield table([tr('review.source_record'), tr('review.suggested_assignment'), tr('review.original_objection_or_assumption'), tr('review.design_response'), tr('review.evidence_reference'), tr('review.recorded_status')], rows)
@@ -376,16 +380,12 @@ def _chapters(view, s, m, items, images):
                         for a in s.get('axis_reserves', [])
                     ],
                 ),
-                tr('review.search_cpu_budget')
-                + text(s['budget'].get('remaining_cpu_h'))
-                + tr('review.cpu_hours_this_setting_does_not'),
             ],
         )
         yield (
             tr('review.search_plan_and_exit_criteria'),
             [
                 _figures(images, [('hg1_dag_topology.svg', tr('review.work_sequence_only_arrows_do_not'))]),
-                tr('review.new_searches_stop_at_budget_use', percent=s['budget'].get('stop_pct', tr('gate.unconfirmed'))),
                 tr('review.workflow_and_decision_criteria_design_team'),
                 table(
                     [tr('review.design_team'), tr('review.independent_review'), tr('review.stagnation_limit'), tr('review.post_pex_deviation_guidance')],
@@ -536,10 +536,9 @@ def _contract_tables(summary, hg1, layer=None):
         exclusions = [text(x['point']) + ' — ' + text(x['reason']) + ' · ' + text(x.get('justification', ''))
                       for x in rule.get('exclusions', [])]
         rows.append([text(rid) + ' · ' + text(rule['node']) + '/' + text(rule['check']),
-                     text(rule['domain']), ' / '.join(text(c) + ' ' + text(p) for c, p in rule['conditions'].items()),
+                     text(rule['domain']), condition_summary(rule['conditions']),
                      ' / '.join(exclusions) or '—', text(rule.get('independent_method') or '—')])
     parts = [tr('contract.g1') if hg1 else tr('contract.g2'),
-             tr('contract.reserve', minutes=summary['hg2_cpu_minutes']),
              table([tr('contract.spec'), tr('contract.domain'), tr('contract.cases'), tr('contract.omit'), tr('contract.method')], rows)]
     for name in ('g1_measurement', 'requalification'):
         records = (summary.get(name) or {}).get('observed_controls', [])
@@ -548,8 +547,6 @@ def _contract_tables(summary, hg1, layer=None):
                                [[text(r['node']) + ' · ' + text(r['case']), text(r['input']), text(r['result'])]
                                 for r in records]))
     if layer:
-        budget = layer['budget_accounting']
-        parts.append(tr('contract.search', used=budget['spent_cpu_minutes'], total=budget['max_cpu_minutes']))
         changes = layer.get('oracle_amendments', [])
         if changes:
             parts.append(table([tr('contract.repair'), tr('contract.why'), tr('contract.repeat')],
@@ -620,8 +617,21 @@ def _contract_tables(summary, hg1, layer=None):
     return parts
 
 
+def preparation_view(s, m):
+    """Show pre-freeze choices without editing the SSOT or historical ballots."""
+    if 'freeze_allowed' not in s or 'design_contract' in m or not m.get('commit_sha'):
+        return s
+    choices = dict(s['allowed_actions'])
+    if 'APPROVE_SPEC_FREEZE' in choices:
+        choices['APPROVE_SPEC_FREEZE'] = dict(choices['APPROVE_SPEC_FREEZE'], available=False,
+                                              reason=tr('contract.prepare'))
+    return dict(s, freeze_allowed=False, allowed_actions=choices, preparation_only=True)
+
+
 def compose(s, m, original, images, *, audit=None, **inputs):
     """Produce prose once for all readers, after the official manifest has been constructed."""
+    source = s
+    s = preparation_view(s, m)
     view = context(m, s['evidence_graph'], **inputs)
     items, counts = tasks(view, s, m, audit)
     chapters = list(_chapters(view, s, m, items, images))
@@ -662,28 +672,25 @@ def compose(s, m, original, images, *, audit=None, **inputs):
     )
     if hg1 and 'design_contract' not in m and m.get('commit_sha'):
         head.append(tr('contract.prepare'))
+    proposal_rows = []
     if hg1 and 'design_contract' in m:
         obligations = m['design_contract'].get('obligations', [])
         adopted = {o['source'] for o in obligations}
-        proposals = [x for x in s.get('unconfirmed_items', []) if x.get('obligation_id')]
-        if proposals:
-            head.append(table([tr('contract.proposal'), tr('contract.state')],
-                              [[text(x['obligation_id']) + ' · ' + text(x.get('summary')),
-                                tr('contract.adopted') if x['obligation_id'] in adopted
-                                else tr('contract.proposed')] for x in proposals]))
+        for item in s.get('unconfirmed_items', []):
+            ref = item.get('obligation_id')
+            if ref:
+                state = 'adopted' if ref in adopted else 'proposed'
+            elif item.get('iteration') == (s.get('interruption') or {}).get('iteration', -1):
+                state = 'interrupted'
+            else:
+                state = 'unmapped'
+            proposal_rows.append([text(ref or item.get('id') or item.get('role')) + ' · ' + text(item.get('summary')), state])
     if hg1:
         head += [
             tr('review.should_development_proceed_with_these_specifications') if allowed else tr('review.check_the_following_before_starting_development'),
-            *kickoff(view, s, m),
-            tr('review.options')
-            + tr('gate.separator').join(
-                text(action_labels()[key][0])
-                for key, a in s['allowed_actions'].items()
-                if a.get('available') and key in action_labels()
-            )
-            + tr('review.approval_and_signing_conditions'),
+            *('* ' + text(reason) for reason in attention),
+            *kickoff_status(s),
         ]
-        head += ['* ' + text(reason) for reason in attention]
     else:
         more = any(a.get('available') and a.get('requires_attempt_override') for a in s['allowed_actions'].values())
         if allowed:
@@ -791,7 +798,7 @@ def compose(s, m, original, images, *, audit=None, **inputs):
             if not i['active']:
                 continue
             n, r = i['note'], i['record']
-            topic = text(n.get('topic') or i['ref'])
+            topic = text(n.get('topic') or r.get('scope') or i['ref'])
             original_issue = text(r.get('summary') or r.get('description') or i['ref'])
             if n.get('concern'):
                 source_rows.append([i['ref'], tr('ui.assumptions') if i['role'] == '前提' else i['role'], original_issue])
@@ -813,6 +820,13 @@ def compose(s, m, original, images, *, audit=None, **inputs):
                     '<!-- ORIGINAL_ROWS_END -->',
                 ]
             )
+    if hg1:
+        head.extend([actions(s, m), tr('review.approval_and_signing_conditions')])
+        head.extend(kickoff_scope(view, s, m))
+        if 'design_contract' in m:
+            head.append(tr('contract.summary_link', count=len(obligations),
+                           proposals=sum(state == 'proposed' for _, state in proposal_rows),
+                           other=sum(state in ('unmapped', 'interrupted') for _, state in proposal_rows)))
     questions = []
     for item in items:
         note = item['note']
@@ -840,12 +854,20 @@ def compose(s, m, original, images, *, audit=None, **inputs):
         head.append(tr('review.recheck') + tr('gate.separator').join(dict.fromkeys(difference_label(c['group']) for c in view['changes'])))
     summary = m if hg1 else m['layer0_ci'].get('review_evidence', {})
     label = gate
+    anchors = (['architecture', 'feasibility', 'requirements', 'budgets', 'search'] if hg1
+               else ['architecture', 'requirements', 'plots', 'candidates', 'risks'])
+    anchors += ['dissent', 'decision']
     if 'design_contract' in summary:
         label += ' · ' + (tr('contract.hg1') if hg1 else tr('contract.hg2'))
-        chapters.insert(0, (tr('contract.hg1') if hg1 else tr('contract.hg2'), _contract_tables(summary, hg1, None if hg1 else m['layer0_ci'])))
-    body = [_joined(tr('review.heading', gate=label, project=text(m['project'])), head)]
-    for i, (label, lines) in enumerate(chapters, 1):
-        body.append(_joined(f'## {i}. {label}', lines))
+        parts = _contract_tables(summary, hg1, None if hg1 else m['layer0_ci'])
+        if proposal_rows:
+            parts.append(table([tr('contract.proposal'), tr('contract.state')],
+                               [[value, tr('contract.' + state)] for value, state in proposal_rows]))
+        chapters.insert(0, (tr('contract.hg1') if hg1 else tr('contract.hg2'), parts))
+        anchors.insert(0, 'contract')
+    body = [_joined(tr('review.heading', gate=label, project=text(m['project'])) + '\n<a id="sec-summary"></a>', head)]
+    for i, (anchor, (label, lines)) in enumerate(zip(anchors, chapters, strict=True), 1):
+        body.append(_joined(f'## {i}. {label}\n<a id="sec-{anchor}"></a>', lines))
     location = 'hg1_manifest.json' if hg1 else 'hg2_manifest.json'
     # Retain the source document in the appendix without nesting a second review boundary.
     original = original.replace('<!-- review:appendix -->\n', '', 1).replace('\n## Appendix. Evidence Manifest\n', '\n' + tr('review.source_records') + '\n', 1)
@@ -909,7 +931,7 @@ def compose(s, m, original, images, *, audit=None, **inputs):
             original,
         ],
     )
-    s['reader'] = dict(
+    source['reader'] = dict(
         language=language(),
         counts=counts,
         status=status,

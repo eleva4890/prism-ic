@@ -270,7 +270,7 @@ export class PreHg1Run {
     { id: 'evidence', label: '機械検査', status: 'not_run' },
     { id: 'challenge', label: '反論', status: 'not_run' },
     { id: 'critic', label: '監査（別ベンダー）', status: 'not_run' },
-    { id: 'consensus', label: '合意', status: 'not_run' },
+    { id: 'consensus', label: '独立審議', status: 'not_run' },
     { id: 'hg1_dossier', label: 'HG1 の資料', status: 'not_run' },
   ];
   constructor(ctx: Context, opts: PreHg1Options) {
@@ -363,6 +363,7 @@ export class PreHg1Run {
       interview_skipped: this.opts.interviewSkipped,
       interview_scored_by: scoredBy ? `${String(scoredBy.role ?? 'unspecified')}/${String(scoredBy.agent ?? 'unspecified')}` : '',
       feasibility_verdict: 'FEASIBLE',
+      ...(record(this.evidence.cpu_observations) ? { cpu_observations: this.evidence.cpu_observations } : {}),
       ralplan_status: 'RUNNING',
       ralplan_iteration: 0,
       ralplan_max_iterations: this.maxIterations,

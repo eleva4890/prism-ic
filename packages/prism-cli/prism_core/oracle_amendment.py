@@ -256,7 +256,8 @@ def validate_oracle_amendment(
         {
             'schema', 'amendment_id', 'epoch', 'frozen_commit',
             'base_oracle_tree_sha256', 'new_oracle_tree_sha256',
-            'changed_files', 'affected_works', 'estimated_reverify_cpu_minutes',
+            'changed_files', 'affected_works',
+            *({'estimated_reverify_cpu_minutes'} if 'estimated_reverify_cpu_minutes' in amendment else set()),
             'direction', 'reason',
         },
         'oracle_amendment',
@@ -295,8 +296,8 @@ def validate_oracle_amendment(
     derived_works = derive_affected_works_from_files(changed, dag_nodes=dag_nodes, plan=plan or base_plan)
     combined_affected = sorted({str(w).strip() for w in amendment['affected_works'] if str(w).strip()} | set(derived_works))
     stale_nodes = compute_amended_stale_works(dag_nodes, combined_affected)
-    est_cpu = amendment['estimated_reverify_cpu_minutes']
-    if type(est_cpu) is not int or est_cpu < 0 or est_cpu > 100_000:
+    est_cpu = amendment.get('estimated_reverify_cpu_minutes')
+    if est_cpu is not None and (type(est_cpu) is not int or est_cpu < 0):
         raise ValueError('estimated_reverify_cpu_minutes must be a nonnegative integer')
     direction = str(amendment['direction'])
     if direction not in ('tighten', 'relax', 'bugfix'):

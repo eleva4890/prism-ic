@@ -603,35 +603,6 @@ def compute_pre_hg1_condition_diff(
                 else:
                     _add(tightenings, 'governance/plan.json', 'control_mode_upgraded', f'{wid}.pre_hg1_control_mode', mb, mh, f'{wid}: control mode upgraded to {mh}')
 
-        raw_cb_base = p_base.get('compute_budget')
-        raw_cb_head = p_head.get('compute_budget')
-        cb_base: dict[str, Any] = raw_cb_base if isinstance(raw_cb_base, dict) else {}
-        cb_head: dict[str, Any] = raw_cb_head if isinstance(raw_cb_head, dict) else {}
-        _cb_numeric_keys = (
-            'max_cpu_minutes', 'pre_hg1_max_cpu_minutes',
-            'stop_pct', 'warn_pct', 'reserve_pct', 'hg2_cpu_minutes',
-        )
-        for ck in sorted(set(cb_base) | set(cb_head)):
-            if ck in cb_base and ck not in cb_head:
-                _add(relaxations, 'governance/plan.json', f'compute_budget_{ck}_removed', f'compute_budget.{ck}', str(cb_base[ck]), '<removed>', f'compute_budget.{ck} removed (fail-closed relaxation)')
-            elif ck not in cb_base and ck in cb_head:
-                # RB2-01: Adding pre_hg1_max_cpu_minutes above implicit default max(15, max_cpu//10)
-                if ck == 'pre_hg1_max_cpu_minutes' and type(cb_head[ck]) is int:
-                    base_max_cpu = int(cb_base['max_cpu_minutes']) if type(cb_base.get('max_cpu_minutes')) is int else 60
-                    implicit_default = max(15, base_max_cpu // 10)
-                    bkt = relaxations if int(cb_head[ck]) > implicit_default else tightenings
-                else:
-                    bkt = needs_review
-                _add(bkt, 'governance/plan.json', f'compute_budget_{ck}_added', f'compute_budget.{ck}', '<absent>', str(cb_head[ck]), f'compute_budget.{ck} added ({cb_head[ck]})')
-            elif cb_base[ck] != cb_head[ck]:
-                if ck in _cb_numeric_keys and type(cb_base[ck]) is int and type(cb_head[ck]) is int:
-                    ov, nv = int(cb_base[ck]), int(cb_head[ck])
-                    relaxed = (nv < ov) if ck in ('reserve_pct', 'hg2_cpu_minutes') else (nv > ov)
-                    bucket = relaxations if relaxed else tightenings
-                    _add(bucket, 'governance/plan.json', f'compute_budget_{ck}', f'compute_budget.{ck}', str(ov), str(nv), f'compute_budget.{ck} changed ({ov} -> {nv})')
-                else:
-                    _add(relaxations, 'governance/plan.json', f'compute_budget_{ck}', f'compute_budget.{ck}', str(cb_base[ck]), str(cb_head[ck]), f'compute_budget.{ck} changed ({cb_base[ck]} -> {cb_head[ck]})')
-
         # B-2 / K-32 + RB1-07: Compare ALL remaining plan.json fields; classify security-sensitive
         # weakenings (tolerances, max_oracle_amendments, check_stages, check_tiers, waived_stages, timeouts)
         # as relaxations so --fail-on-relaxation and Pi guard catch them fail-closed.

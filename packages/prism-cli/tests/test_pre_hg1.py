@@ -34,7 +34,7 @@ def _git(root: Path, *args: str) -> str:
 
 def _sample_intent(epoch: int = 1) -> dict:
     doc = {
-        'schema': 'prism.intent-spec/v2',
+        'schema': 'prism.intent-spec/v3',
         'project': 'Reference Mixed-Signal Sensor & Regulator',
         'epoch': epoch,
         'process_pdk': 'GF180MCU gf180mcuD / wafer.space Run 3',
@@ -101,10 +101,6 @@ def _sample_intent(epoch: int = 1) -> dict:
                 'summary': 'Custom pad ESD structure excluded; shuttle standard IO frame assumed.',
             }
         ],
-        'compute_budget': {
-
-            'max_cpu_minutes': 180,
-        },
     }
     if epoch > 1:
         doc['eco_context'] = {
@@ -254,14 +250,6 @@ def _init_chip_repo(root: Path, *, headroom_uv: int = 62000, area_analog: int = 
                 'max_attempts': 3,
                 'escalation': 'level1_eco_or_human_review',
             },
-        },
-        'compute_budget': {
-
-
-            'max_cpu_minutes': 180,
-            'reserve_pct': 15,
-            'warn_pct': 80,
-            'stop_pct': 100,
         },
         'abort_policy': {
             'stagnation_limit': 3,
@@ -744,7 +732,6 @@ class PreHg1Tests(unittest.TestCase):
         inflated = _sample_intent()
         inflated['dimensions']['resource_abort_policy']['clarity_permille'] = 1000
         inflated['dimensions']['resource_abort_policy']['summary'] = ''
-        inflated['compute_budget']['max_cpu_minutes'] = 0
         res_inf = evaluate_interview_ambiguity(inflated)
         self.assertFalse(res_inf['ready_for_ralplan'])
         self.assertIn('resource_abort_policy', res_inf['blocking_dimensions'])
@@ -1622,15 +1609,13 @@ class PreHg1Tests(unittest.TestCase):
         from prism_runtime.progress import emit_interview_progress
 
         iv_sub = _sample_intent()
-        iv_sub['compute_budget'] = {'max_cpu_minutes': 120}
         res_sub = evaluate_interview_ambiguity(iv_sub)
         self.assertTrue(res_sub['ready_for_ralplan'], res_sub)
 
         iv_metered = _sample_intent()
         iv_metered['compute_budget'] = {'max_cpu_minutes': 0}
-        res_met = evaluate_interview_ambiguity(iv_metered)
-        self.assertFalse(res_met['ready_for_ralplan'])
-        self.assertIn('positive_compute_budget_required', res_met['missing_requirements'])
+        with self.assertRaisesRegex(ValueError, 'Legacy Interview'):
+            evaluate_interview_ambiguity(iv_metered)
 
         # H-09: Placeholder PDK text fails check_planning_essentials even when non-empty.
         ess_bad = check_planning_essentials(
@@ -1692,7 +1677,6 @@ class PreHg1Tests(unittest.TestCase):
             'epoch': 1,
             'atomic_gates': {'W_a': {'corners': ['typical', 'ss', 'ff'], 'required_checks': ['drc', 'lvs']}},
             'subagent_tasks': {'W_a': {'architect': 'Size analog core'}},
-            'compute_budget': {'max_cpu_minutes': 60},
             'abort_policy': {'stagnation_limit': 3},
         }
         ess_ok = check_planning_essentials(

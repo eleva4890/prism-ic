@@ -80,3 +80,9 @@ Recipes live outside PRISM Core under `toolchains/recipes/` (or any administrato
 Set the protected administrator variables `PRISM_CI_SHA` (trusted reusable workflow commit), `PRISM_EDA_RUNNER` (an ephemeral chip runner) and `PRISM_CI_TIMEOUT_MINUTES`. Use `PRISM_FROZEN=false` only before freeze while the verification branch is absent. Remove the override at freeze. Protect the caller workflow and require the trusted check so a PR cannot substitute a different workflow.
 
 Provision the PDK, tools and libraries in dedicated versioned directories. Verify that the disposable Linux runner supports `bwrap`. Keep credentials, signing keys and ledgers outside the sandbox. If the smoke test and execution resolve different versions, check PATH, installation roots and libraries before retrying.
+
+## Qualifying physical checks
+
+Magic may exit successfully and report clean DRC for nearly empty GDS. Check Tcl errors, top cell, expected layer geometry, pins and devices against a known reference. Netgen can report both Circuits match uniquely and Property errors were found. Reject property errors independently.
+
+Include a partial PEX failure with capacitance but no wire resistance and Nets extracted: 0. Check the expected RC types, devices, pin set and connectivity. Restore port attributes only from existing labels without changing geometry or inventing pins. Keep the original GDS and SHA. A comparison fingerprint ignoring only BGNLIB and BGNSTR timestamps cannot replace the signed original.

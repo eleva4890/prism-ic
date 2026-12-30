@@ -96,10 +96,6 @@ rules: {area_um2: Sum, idd_ua: Sum}
           max_attempts: 4, escalation: 'human_hg1',
         },
       },
-      compute_budget: {
-        max_cpu_minutes: 120,
-        reserve_pct: 15, warn_pct: 70, stop_pct: 85,
-      },
       abort_policy: { stagnation_limit: 8, physical_impossibility_pct: 30, max_oracle_failures: 2 },
     }),
     'governance/contract.json': JSON.stringify({

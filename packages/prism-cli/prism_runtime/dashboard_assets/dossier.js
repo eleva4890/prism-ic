@@ -7,22 +7,23 @@ const make = (tag, text, cls) => {
   return element;
 };
 function appendInlineMd(parent, text) {
-  const re = /(\[[^\]]+\]\(#(?:sec-[0-7]|records|measurements|conditions)\)|\*\*[^*]+\*\*|`[^`]+`)/g;
+  const literal = s => s.replace(/&#(124|60|62|91|93|96|42|92|38|126);/g, (_,n)=>String.fromCharCode(Number(n)));
+  const re = /(\[[^\]]+\]\(#(?:sec-(?:[0-9]+|summary|architecture|contract|feasibility|requirements|budgets|search|plots|candidates|risks|dissent|decision)|records|measurements|conditions)\)|\*\*[^*]+\*\*|`[^`]+`)/g;
   let last = 0, m;
   while ((m = re.exec(text)) !== null) {
-    if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
+    if (m.index > last) parent.append(document.createTextNode(literal(text.slice(last, m.index))));
     const tok = m[0];
     if(tok.startsWith('[')){
       const [name,anchor]=tok.slice(1,-1).split('](#');
       const link=make('a',name);
-      link.href='#'+select.value+'/'+(anchor.startsWith('sec-')?(anchor==='sec-0'?'overview':'document/'+(Number(anchor.slice(4))-1)):'audit/'+anchor);
+      link.href='#'+select.value+'/'+(anchor.startsWith('sec-')?(['sec-0','sec-summary'].includes(anchor)?'overview':'document/'+(/^sec-\d+$/.test(anchor)?Number(anchor.slice(4))-1:anchor)):'audit/'+anchor);
       parent.append(link);
     }
     else if (tok.startsWith('**')) parent.append(make('strong', tok.slice(2, -2)));
     else parent.append(make('code', tok.slice(1, -1)));
     last = re.lastIndex;
   }
-  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+  if (last < text.length) parent.append(document.createTextNode(literal(text.slice(last))));
 }
 function renderMarkdown(container, src) {
   container.replaceChildren();
@@ -31,6 +32,8 @@ function renderMarkdown(container, src) {
   const splitRow = l => l.trim().replace(/^\|/, '').replace(/([^\\])\|$/, '$1').split(/(?<!\\)\|/).map(c => c.replace(/\\\|/g, '|').trim());
   while (i < lines.length) {
     const line = lines[i];
+    const anchor=/^<a id="(sec-(?:summary|architecture|contract|feasibility|requirements|budgets|search|plots|candidates|risks|dissent|decision))"><\/a>$/.exec(line);
+    if(anchor){if(container.lastElementChild?.matches('h2'))container.lastElementChild.dataset.section=anchor[1];i++;continue;}
     const mark=/^<!-- review:(conditions|measurements|records) -->$/.exec(line);
     if(mark){const dest=make('div');dest.dataset.source=mark[1];container.append(dest);i++;continue;}
     if (line==='<!-- ORIGINAL_ROWS_START -->'){
@@ -345,7 +348,8 @@ function article(section) {
     const detail=marker.nextElementSibling?.nextElementSibling;
     if(detail?.matches('details'))detail.open=true;
     marker.scrollIntoView();
-  }else if(section && /^\d+$/.test(section) && headings[section])headings[section].scrollIntoView();
+  }else if(section?.startsWith('sec-'))headings.find(h=>h.dataset.section===section)?.scrollIntoView();
+  else if(section && /^\d+$/.test(section) && headings[section])headings[section].scrollIntoView();
 }
 function signing(){
   const m=current.summary || {},card=make('section',null,'card');

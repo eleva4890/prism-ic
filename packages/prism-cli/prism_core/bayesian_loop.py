@@ -352,9 +352,6 @@ def evaluate_loop_regret(
 
     # 2. Budget & Step Cost Calibration
     bud = budget_state or {}
-    remaining = bud.get('remaining_cpu_ms')
-    if remaining is None and type(bud.get('remaining_cpu_minutes')) is int:
-        remaining = bud['remaining_cpu_minutes'] * 60_000
     att_used = max(0, int(bud.get('attempts_used', len(trials or []) or 1)))
     att_max = max(0, int(bud.get('attempts_max', 5)))
     att_exhausted = att_max > 0 and att_used >= att_max
@@ -473,7 +470,7 @@ def evaluate_loop_regret(
     net_macro_points = evi_macro_points - macro_epoch_cost
 
     # 6. Regret-Minimizing Optimal Stopping & Loop Escalation Decision
-    can_afford_step = type(remaining) is int and remaining > 0 and not att_exhausted
+    can_afford_step = not att_exhausted
     can_afford_epoch = can_afford_step
     hard_gates_clear = (hard_blocker_count == 0 and pending_check_count == 0)
 
@@ -515,10 +512,6 @@ def evaluate_loop_regret(
     else:
         transition = 'RECOMMEND_ABORT'
         reason = '残予算内で正の純情報価値 (EVI > Cost) を持つループが存在しないため中止または人間介入を推奨'
-
-    if remaining is None and transition in ('RECOMMEND_ABORT', 'READY_FOR_HG2_SIGNOFF', 'CONVERGE_WORK_GATE'):
-        transition = None
-        reason = 'CPU残量が未確認のため探索提案を保留'
 
     # 7. Reconstruct Trial-by-Trial Uncertainty & Regret Trajectory
     trajectory: list[dict[str, Any]] = []

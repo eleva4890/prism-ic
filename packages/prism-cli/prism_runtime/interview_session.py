@@ -58,14 +58,14 @@ def build_starter_intent_spec(
     summary: str = '',
     epoch: int = 1,
 ) -> dict[str, Any]:
-    """Build an initial starter `prism.intent-spec/v2` ready for turn-by-turn `prism interview`."""
+    """Build an initial starter `prism.intent-spec/v3` ready for turn-by-turn `prism interview`."""
     starter_qs = {
         'process_shuttle_boundary': ['対象シャトル・ダイ/タイル面積枠・パッケージ境界は何ですか？'],
         'power_clock_interface': ['電源ドメイン・入力電圧・クロック・外部ピン／ケルビン接続の条件は？'],
         'hard_must_vs_target_specs': ['絶対に割ってはいけない Hard Spec と最適化目標（Target）の境界は？'],
         'pvt_mc_verification_scope': ['PVT コーナー・温度範囲・Monte Carlo 試行数・Post-PEX 検証範囲は？'],
         'tradeoff_hierarchy': ['面積・電力・性能・マージンの優先順位と AI へ委任する範囲は？'],
-    'resource_abort_policy': ['探索に使えるCPU時間と試行回数の上限、途中で止める条件は何ですか？'],
+    'resource_abort_policy': ['各Workの試行上限と、設計を見直す条件は何ですか？'],
     }
     doc: dict[str, Any] = {
         'schema': INTENT_SCHEMA,
@@ -89,7 +89,6 @@ def build_starter_intent_spec(
             'frozen_at_hg1': [],
         },
         'exclusions': [],
-        'compute_budget': {'max_cpu_minutes': 0},
         'decision_provenance': [],
     }
     canonical(doc)

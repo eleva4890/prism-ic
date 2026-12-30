@@ -354,10 +354,6 @@ class TestR22FixturesTraceabilityAndPlan(unittest.TestCase):
                     'architect': 'a', 'builder': 'b', 'reviewer': 'r', 'max_attempts': 3, 'escalation': 'e',
                 },
             },
-            'compute_budget': {
-                'max_cpu_minutes': 60,
-                'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100,
-            },
             'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
         }
         validate_plan(plan, nodes, budget, epoch=1)
@@ -448,10 +444,6 @@ class TestR22FixturesTraceabilityAndPlan(unittest.TestCase):
                     'write_scope': ['workspace/cells/W_ana/design.json'],
                     'architect': 'a', 'builder': 'b', 'reviewer': 'r', 'max_attempts': 3, 'escalation': 'e',
                 },
-            },
-            'compute_budget': {
-                'max_cpu_minutes': 60,
-                'reserve_pct': 15, 'warn_pct': 80, 'stop_pct': 100,
             },
             'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 30, 'max_oracle_failures': 2},
         }

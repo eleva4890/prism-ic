@@ -204,10 +204,6 @@ def validate_contract(plan, intent=None):
             _require(isinstance(rule['assumption_ids'], list) and all(isinstance(i, str) and i.strip()
                      for i in rule['assumption_ids']), 'invalid assumptions')
     if intent is not None:
-        cap = (intent.get('compute_budget') or {}).get('max_cpu_minutes')
-        if cap is not None:
-            _require(plan['compute_budget']['max_cpu_minutes'] <= cap,
-                     'Epoch CPU exceeds Interview limit; reconfirm the budget before freeze')
         for spec in intent.get('specifications', []):
             if spec['tier'] != 'hard':
                 continue
@@ -248,7 +244,6 @@ def validate_contract(plan, intent=None):
     from .work_contract import validate_oracle_path
     validate_oracle_path(contract.get('qualification_cmd', 'verify/run_l1.py'))
     validate_qualification_plan(contract)
-    _require('hg2_cpu_minutes' in plan['compute_budget'], 'missing final verification reserve')
 
 
 def qualification_cases(contract):

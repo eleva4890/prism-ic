@@ -462,7 +462,7 @@ function paint(data) {
   const chipTitle = data.project || 'Atomic Gate';
   if ($('chipTitle')) $('chipTitle').textContent = chipTitle;
   document.title = data.project ? data.project + ' · PRISM' : ui('ui.prism_development_monitor');
-  $('mode').textContent = data.mode === 'mock' ? 'MOCK' : (data.mode === 'chip' ? 'CHIP' : 'UNDINE');
+  $('mode').textContent = data.mode === 'mock' ? 'MOCK' : (data.mode === 'chip' ? 'CHIP' : ui('ui.fixed_reference_flow'));
   $('alert').hidden = data.source !== 'invalid';
   $('alert').textContent = ui('ui.cannot_read_the_report_check_the');
   if ($('emptyNotice')) {
@@ -1112,6 +1112,14 @@ function renderPreHg1(data) {
     } else if (typeof pre.min_reserve_pct === 'number') {
       resLabel = pre.min_reserve_pct + '%';
       resBad = pre.min_reserve_pct * 10 < reqPm;
+    }
+    const timing = pre.cpu_observations;
+    if (timing && typeof timing === 'object') {
+      const seconds = ms => Number.isFinite(ms) && ms >= 0 ? (ms / 1000).toFixed(3) + ' s' : ui('ui.no_timing');
+      const cpu = row => seconds(row?.cpu_ms) + (row?.status === 'partial' ? ' · ' + ui('ui.partial_timing') : '');
+      addKpi(ui('ui.cpu_reference'), cpu(timing));
+      addKpi(ui('ui.wall_time'), seconds(timing.wall_ms));
+      for (const [node, row] of Object.entries(timing.by_node || {})) addKpi(node + ' · CPU', cpu(row));
     }
     const review = pre.review_status;
     if (review?.independent) {

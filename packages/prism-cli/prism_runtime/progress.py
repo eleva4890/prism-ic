@@ -258,7 +258,6 @@ def emit_interview_progress(
         ('pdk', '対象 PDK / プロセス'),
         ('tile_boundary', 'タイル・面積境界'),
         ('must_specs', '必須仕様（Hard Spec / must）'),
-        ('compute_budget', '計算時間の上限'),
         ('pvt_conditions', 'PVT コーナー・検証条件'),
         ('interface_tradeoff', 'インターフェース・トレードオフ方針'),
     ]

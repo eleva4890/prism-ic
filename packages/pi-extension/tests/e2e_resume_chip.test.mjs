@@ -143,15 +143,6 @@ rules:
         escalation: 'human_hg1',
       },
     },
-    compute_budget: {
-
-
-
-      max_cpu_minutes: 120,
-      reserve_pct: 15,
-      warn_pct: 70,
-      stop_pct: 85,
-    },
     abort_policy: {
       stagnation_limit: 4,
       physical_impossibility_pct: 30,
@@ -506,7 +497,7 @@ test('W2-F1B: refine stops immediately with status=budget_stopped on compute_bud
           schema: 'prism.compute-budget-status/v2',
           status: 'STOP',
           hard_stop: true,
-          violations: ['compute_budget_exceeded:cpu_minutes (6120001ms > 120m * 85%)'],
+          violations: ['compute_budget_exceeded:attempts (5 > 4)'],
         };
         return { ...res, exitCode: 2, stdout: JSON.stringify(parsed) };
       }
@@ -523,7 +514,7 @@ test('W2-F1B: refine stops immediately with status=budget_stopped on compute_bud
   assert.equal(outHardStop.report.can_promote, false);
   assert.equal(outHardStop.report.can_checkpoint, false);
   assert.equal(outHardStop.report.compute_budget_status.hard_stop, true);
-  assert.match(String(outHardStop.report.budget_stop_reason), /compute_budget_exceeded:cpu_minutes/);
+  assert.match(String(outHardStop.report.budget_stop_reason), /compute_budget_exceeded:attempts/);
   const prog1 = readProgress(stateDir);
   assert.equal(prog1.commit_sha, head);
   assert.equal(prog1.candidate_commit, outHardStop.report.candidate_commit);

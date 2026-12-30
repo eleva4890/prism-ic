@@ -10,7 +10,7 @@ import { type StepOutcome, loadRepairSchema, recheckBeforeConsensus, runRepairSt
 import { PLANNER_SECTIONS, buildSectionSchema, mergePartialBlueprint } from './preHg1Resume.ts';
 import type { Fields, PreHg1Run, WorkflowResult } from './prismPreHg1.ts';
 import { DecisionChanged, modelInterruption, runStructuredSubagent, validateWithPrismCli } from './structuredSubagent.ts';
-import { TotalTimeExceeded, ensureTime, remainingTime, bindingGuidance, citationGuide, citedMaterial, reviewContext, recordReview, priorReview, openP0Ids, oracleAuditKey } from './preHg1Review.ts';
+import { validateReview, challengerIds, reviewSummary, deliberationGuidance, TotalTimeExceeded, ensureTime, remainingTime, bindingGuidance, citationGuide, citedMaterial, reviewContext, recordReview, priorReview, openP0Ids, oracleAuditKey } from './preHg1Review.ts';
 
 type RoleId = 'planner' | 'challenger' | 'critic';
 
@@ -76,16 +76,6 @@ const timingOf = (run: PreHg1Run, startMs: number, attemptsUsed: number): RoleTi
   startMs, durationS: run.secondsSince(startMs), retries: Math.max(0, attemptsUsed - 1),
 });
 
-/** Reviews must echo the evidence snapshot before the CLI validates their meaning. */
-const validateReview = (run: PreHg1Run, schemaName: string, current?: Fields) => async (payload: Fields) => {
-  if (run.snapshotSha && payload.snapshot_sha256 !== run.snapshotSha) {
-    return { valid: false, errors: ['$.snapshot_sha256 [snapshot_mismatch]: must match evidence snapshot_sha256'] };
-  }
-  const context = current && (openP0Ids(run).length || (Array.isArray(payload.prior_issue_reviews) && payload.prior_issue_reviews.length))
-    ? { prior_issue_ids: openP0Ids(run), current } : undefined;
-  return validateWithPrismCli(run.ctx, schemaName, payload, { root: '.', reviewContext: context });
-};
-
 /** Stage 2: Planner blueprint (E-02 explicit start & end events; V-18 total-step timebox). */
 async function runPlanner(run: PreHg1Run, round: Round): Promise<{ blueprint: Fields } | { outcome: StepOutcome }> {
   const { iteration, view } = round;
@@ -106,7 +96,7 @@ async function runPlanner(run: PreHg1Run, round: Round): Promise<{ blueprint: Fi
     timeoutMs: remainingTime(run),
     wrapUpMs: run.stepWrapUpMs,
     allowTimeoutHandoff: true,
-    task: ownerGuidance +
+    task: deliberationGuidance() + ownerGuidance +
       'Produce a canonical PRISM planner_blueprint JSON grounded in the provided intent, governance files, ' +
       'compiled_graph, and deterministic feasibility/walking-skeleton evidence. Every pre_mortem mitigation_ref ' +
       'must target an existing check/corner/plot_plan/dut_equivalence/write_scope_lock. ' +
@@ -159,7 +149,7 @@ async function runSectionalPlanner(run: PreHg1Run, round: Round, startMs: number
       timeoutMs: remainingTime(run),
       wrapUpMs: run.stepWrapUpMs,
       allowTimeoutHandoff: true,
-      task: ownerGuidance +
+      task: deliberationGuidance() + ownerGuidance +
         `Produce ONLY the ${sec.label} section (${sec.keys.join(', ')}) of PRISM planner_blueprint JSON. ` +
         'Preserve completed sections. Address prior objections with changes or counter-evidence.',
       data: {
@@ -240,25 +230,33 @@ async function runChallenger(run: PreHg1Run, round: Round, blueprint: Fields): P
     outputSchema: round.schemas.challenger,
     timeoutMs: remainingTime(run),
     wrapUpMs: run.stepWrapUpMs,
-    task:
+    task: deliberationGuidance() +
       'Challenge the planner_blueprint against the deterministic Feasibility Study, Walking Skeleton evidence, and governance files. ' +
       'HG1 is kickoff authorization (4 questions: unambiguous spec, oracle discriminates good/bad, realistic budget, bounded loss). ' +
       bindingGuidance +
       'PASS recommends kickoff. REVISE states substantive objections in kickoff_blockers. Both go to Critic and human review. ' +
       'Suggest nonblocking blueprint_revisions. Use hg2_closure_items only for required checks. Other proposals go in unconfirmed_items. ' +
-      (round.issues?.some(i => i.role === 'challenger') ? 'Reassess your earlier objections by issue_id in prior_issue_reviews using current evidence. ' : '') +
+      'Cite blueprint as planner_blueprint, feasibility as feasibility_evidence, measured.walking_skeleton_evidence as walking_skeleton_evidence. ' +
+      'Only reassess IDs from challenger_issue_ids in prior_issue_reviews. Use [] when none. Prior Critic IDs are context only. ' +
       `Set "model" strictly to the exact literal string ${JSON.stringify(expectedModel)} and echo the exact snapshot_sha256. ` +
       'Set requires_repo_edit=true ONLY if a kickoff_blocker requires modifying committed governance/* or verify/* files.',
     data: {
       iteration,
       ...reviewContext(run, 'challenger'), prior_objections: run.review,
+      challenger_issue_ids: challengerIds(round.issues),
+      ...(round.cachedOracleAudit ? { oracle_audit_review: round.cachedOracleAudit.review } : {}),
       ...(round.issues ? { issues: round.issues, planner_responses: round.responses ?? [] } : {}),
       assigned_model: expectedModel,
       snapshot_sha256: run.snapshotSha,
       blueprint,
     },
     normalizeBeforeValidate: alias ? payload => ({ ...payload, model: alias }) : undefined,
-    validateSemantic: validateReview(run, 'challenger_review'),
+    validateSemantic: validateReview(run, 'challenger_review', {
+      planner_blueprint: blueprint, walking_skeleton_evidence: run.evidence.walking_skeleton_evidence ?? {},
+      feasibility_evidence: run.evidence.feasibility_evidence ?? {},
+      measured: { oracle_controls: run.evidence.oracle_controls ?? {} },
+      ...(round.cachedOracleAudit ? { oracle_audit_review: round.cachedOracleAudit.review } : {}),
+    }, challengerIds(round.issues)),
   });
   const timing = timingOf(run, startMs, reply.attemptsUsed);
   run.lastChallengeVerdict = String(reply.payload.verdict);
@@ -323,13 +321,13 @@ async function runCritic(
     outputSchema: round.schemas.critic,
     timeoutMs: remainingTime(run),
     wrapUpMs: run.stepWrapUpMs,
-    task:
+    task: deliberationGuidance() +
       'Distinguish planned coverage from completed measurements. State the impact and resolution of any material objection. Identify shared evidence and untested conditions. ' +
       'Independently audit the blueprint against current measurements and challenger claims. Empty findings are valid. ' +
       bindingGuidance +
       'Aim for 600 characters in rationale and 480 per P0 summary. Preserve the evidence within the schema limits. ' +
       'Every P0 needs a stable ID, scope and checkable evidence in summary. Explain promotions and new P0s by changes or prior oversight. ' +
-      (openP0Ids(run).length ? 'Answer each open_p0_id once in prior_issue_reviews. Resolve only with a current evidence_ref, otherwise use unresolved or needs_human and REJECT. ' : '') +
+      (openP0Ids(run).length ? 'Answer each open_p0_id once in prior_issue_reviews. Resolve only with a current evidence_ref, otherwise use unresolved or needs_human and REJECT. An objection remains visible for the human decision. ' : 'No open Critic IDs. Return [] for prior_issue_reviews. ') +
       citationGuide(data) +
       '(measured.walking_skeleton_evidence, feasibility, blueprint, oracle_audit_review correspond to walking_skeleton_evidence, feasibility_evidence, planner_blueprint, oracle_audit_review). ' +
       'HG1 is kickoff authorization (4 questions: unambiguous spec, oracle discriminates good/bad, realistic budget, bounded loss). ' +
@@ -413,7 +411,7 @@ async function revise(run: PreHg1Run, round: Round, previous: Fields, issues: Fi
     schemaName: 'planner_blueprint', timeoutMs: remainingTime(run), wrapUpMs: run.stepWrapUpMs,
     outputSchema: { type: 'object', additionalProperties: false, required: ['updates', 'responses'],
       properties: { updates, responses } } as JsonSchema,
-    task: ownerGuidance + 'Answer each supplied issue_id individually using current evidence. Never edit files. ' +
+    task: deliberationGuidance() + ownerGuidance + 'Answer each supplied issue_id individually using current evidence. Never edit files. ' +
       (responseOnly ? 'Return empty updates. Explain repository changes for the owner.' :
         'Return only changed top-level fields in updates. Preserve unrelated content. Defer repository changes.'),
     data: { ...reviewContext(run, 'planner'), previous, issues, response_only: responseOnly, iteration: round.iteration },
@@ -529,7 +527,7 @@ async function finishReview(run: PreHg1Run, round: Round, mode: string): Promise
       ...live,
       action: `審議完了 (Iter ${iteration})`,
       outcome: 'PASS',
-      summary: '計画役・反論役・別ベンダー監査役の審議と ralplan-check を通過。HG1 資料生成が可能です',
+      summary: reviewSummary(gate),
       node: 'hg1',
       durationS,
       ralplanState: 'done',
@@ -553,7 +551,7 @@ async function finishReview(run: PreHg1Run, round: Round, mode: string): Promise
   round.feedback = { stage: 'ralplan_check', iteration, gate };
   const pending = Array.isArray(gate.pending_checks) ? gate.pending_checks.filter(record) : [];
   return run.finish('RALPLAN_CHECK_BLOCKED', 'ralplan_check', { used: iteration, interview: false, ralplanSha, reserve: true,
-    tail: { pending_checks: pending, hard_blockers: gate.hard_blockers ?? [] } });
+    tail: { ...review, review_handoff: run.review, pending_checks: pending, hard_blockers: gate.hard_blockers ?? [] } });
 }
 
 async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
@@ -672,7 +670,7 @@ export async function runOracleAudit(
     outputSchema: schema,
     timeoutMs: remainingTime(run),
     wrapUpMs: run.stepWrapUpMs,
-    task:
+    task: deliberationGuidance() +
       'Perform a read-only adversarial audit of the committed verify/ scripts and fixtures for loopholes. ' +
       `Set "model" strictly to ${JSON.stringify(expectedModel)}, echo snapshot_sha256 and verify_tree_sha256 verbatim. ` +
       'Every P0/P1 finding MUST name a concrete required_bad_fixture that exposes the loophole.',

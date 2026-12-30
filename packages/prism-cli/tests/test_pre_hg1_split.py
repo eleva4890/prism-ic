@@ -1,6 +1,6 @@
 """W4-F1b: the Pre-HG1 split keeps every result, every public name and an acyclic module graph.
 
-`PINNED` was computed with the unsplit `pre_hg1.py` and `pre_hg1_runner.py` of commit e5db920f.
+The original e5db920f baseline was updated for the Rev.5.3 intent and attempt-only records.
 """
 import ast
 import copy
@@ -24,16 +24,16 @@ RUNTIME = ('pre_hg1_runner', 'pre_hg1_controls', 'pre_hg1_bundle')
 SPLIT = [f'prism_core/{name}.py' for name in CORE] + [f'prism_runtime/{name}.py' for name in RUNTIME]
 
 PINNED = {
-    'evidence_ready': '9ab01e74907703ca5a8f5df6043de95af7310564efb75224c118784add86d855',
-    'gate_ready': '4f042b59f5ce79f9c83e95b720d290e2e745f663b54bafcb5ceabd020a86eae8',
-    'gate_blocked': '59497051e527f381cf8f55a459634f19a0411814f71425fcea7fdc3faf150816',
-    'manifest': '526f2f4d45a3f405931b0779394049f94347351019fc09be6ac530578c987d35',
+    'evidence_ready': '86ba2c57506651ba03fdaacbe57797d8f0fc670a4c96c78c54b489e60ca5f11c',
+    'gate_ready': 'bb6cd82a195905f7addd443e782c0f591b4e881f477c0a0b5504f2e91aed5ad1',
+    'gate_blocked': 'b88e84dca7d822d0f80bc5e747e78c9914a5a26fecb65c773487e4f67bb1150f',
+    'manifest': '186b39d4c42376544afe8d375e292c6f4b6d610eb74c1dce7367fa577d5df5f1',
     'visuals': 'ed56017256dddef989202ef24615a60800a585e9f340d0565b7711c44c25316c',
-    'controls_cold': 'e1dd6c2d42d3f55169a2b5995b37a3dc6a077657c80d7cd6b0f97a0705e46853',
-    'controls_cached': '7a9ab4288d6a87ee2c3caf0a2320ec43ff950c4c1c30dc39ffd33fc561d0f9a5',
-    'controls_failed': 'b9dd3073f18ba97abcc983f9acbdc4717635cbaebca698bf155e2bee5d14c833',
-    'contract_invalid': 'faf39f4c11993b35412282a5dcc8531bc1ca579660f38bd536bf9468769ebea5',
-    'infeasible': '6a7126a56b49e423fc6ac699327256a9f64b1657803f26ce63491ed05a5de720',
+    'controls_cold': '3d61f8f8a4e0ca1d7ba377711b30e8fbb9282c18d487d4fda50b57be514152ff',
+    'controls_cached': '2d7426dbb4d0ca840d41d886a40aa30f761395ed5be4bfdd5028c9d76e483a0f',
+    'controls_failed': 'ef8d8aafd7b5aece4dc1ad1690c7aa391e0e4ff576ec73f9cd5aaf9918f3e3d8',
+    'contract_invalid': 'e3f08cf9a9dfed06530142dcf97bfbae4be940fcee27b53ae88c7e74bff359a3',
+    'infeasible': '60f536533ced43f55c75f4f1065849b5cc1a8cbaa34e13481c3c56847130b287',
 }
 
 
@@ -98,7 +98,7 @@ def _fixtures(*, digital_bad: dict[str, list[str]] | None = None) -> dict[str, s
 def _evidence(root: Path, sha: str, **options) -> dict:
     with TemporaryDirectory(prefix='prism-split-progress-', dir='/tmp') as td:
         payload = pre_hg1_runner.run_ralplan_evidence_pass(root, sha, progress_out=Path(td) / 'progress.json', **options)
-    return {k: v for k, v in payload.items() if k != 'commit_sha'}
+    return {k: v for k, v in payload.items() if k not in ('commit_sha', 'cpu_observations')}
 
 
 def results() -> dict[str, dict]:
@@ -108,7 +108,7 @@ def results() -> dict[str, dict]:
         chip = Path(td) / 'chip'
         sha = _init_chip_repo(chip)
         ready = pre_hg1_runner.run_ralplan_evidence_pass(chip, sha)
-        out['evidence_ready'] = {k: v for k, v in ready.items() if k != 'commit_sha'}
+        out['evidence_ready'] = {k: v for k, v in ready.items() if k not in ('commit_sha', 'cpu_observations')}
         intent = _sample_intent(1)
         ralplan = _build_ralplan_from_evidence(intent, ready)
         gate_inputs = {
@@ -137,7 +137,7 @@ def results() -> dict[str, dict]:
         )
 
         bundle = pre_hg1_runner.compile_hg1_pdr_bundle(root=chip, intent_spec=intent, ralplan=ralplan, revision=sha)
-        out['manifest'] = {k: v for k, v in bundle['manifest'].items() if k != 'commit_sha'}
+        out['manifest'] = {k: v for k, v in bundle['manifest'].items() if k not in ('commit_sha', 'cpu_observations')}
         # PDR uses coverage instead of inferring electrical connections from a work DAG.
         assert set(bundle['visuals']) == {'hg1_coverage.svg', 'hg1_budget_breakdown.svg', 'hg1_dag_topology.svg'}
         out['visuals'] = bundle['visuals']
@@ -192,7 +192,7 @@ class PreHg1SplitTests(unittest.TestCase):
             for name in names:
                 with self.subTest(module=module, name=name):
                     self.assertIs(getattr(facade, name), getattr(importlib.import_module(module), name))
-        for facade, expected in ((pre_hg1, 46), (pre_hg1_runner, 15)):
+        for facade, expected in ((pre_hg1, 45), (pre_hg1_runner, 15)):
             self.assertEqual(len(set(facade.__all__)), expected)
             for name in facade.__all__:
                 self.assertTrue(hasattr(facade, name), name)

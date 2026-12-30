@@ -19,7 +19,8 @@ def _inline_html(text: str) -> str:
     escaped = re.sub(r'\*\*([^*]+)\*\*', r'<strong>\1</strong>', escaped)
     escaped = re.sub(r'`([^`]+)`', r'<code>\1</code>', escaped)
     escaped = re.sub(r'\[([^\]]+)\]\((\./[a-zA-Z0-9_.-]+)\)', r'<a href="\2">\1</a>', escaped)
-    return re.sub(r'\[([^\]]+)\]\((#(?:sec-[0-7]|measurements|records|conditions))\)',r'<a href="\2">\1</a>',escaped)
+    escaped = re.sub(r'&amp;#(124|60|62|91|93|96|42|92|38|126);', r'&#\1;', escaped)
+    return re.sub(r'\[([^\]]+)\]\((#(?:sec-(?:[0-9]+|summary|architecture|contract|feasibility|requirements|budgets|search|plots|candidates|risks|dissent|decision)|measurements|records|conditions))\)',r'<a href="\2">\1</a>',escaped)
 
 
 def _split_md_table_row(raw: str) -> list[str]:
@@ -106,9 +107,14 @@ def _md_to_html(md_text: str, visuals: dict[str, str]) -> tuple[str, list[tuple[
             text = hdr.group(2).strip()
             if lvl == 2:
                 sec_id = f'sec-{len(toc)}'
+                marker = re.fullmatch(r'<a id="(sec-(?:summary|architecture|contract|feasibility|requirements|budgets|search|plots|candidates|risks|dissent|decision))"></a>', lines[i+1] if i+1 < len(lines) else '')
+                alias = ''
+                if marker:
+                    i += 1
+                    alias = f'<a id="{marker[1]}"></a>'
                 jp = re.fullmatch(r'(\d+\. )?.+?（([^）]+)）', text)
-                toc.append((sec_id, (jp[1] or '') + jp[2] if jp else text))
-                out.append(f'<h2 id="{sec_id}">{_inline_html(text)}</h2>')
+                toc.append((marker[1] if marker else sec_id, (jp[1] or '') + jp[2] if jp else text))
+                out.append(f'<h2 id="{sec_id}">{alias}{_inline_html(text)}</h2>')
             else:
                 out.append(f'<h{lvl}>{_inline_html(text)}</h{lvl}>')
             i += 1
@@ -181,7 +187,6 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
             wm = {'label': '正式な一括受容対象', 'value': f'{dissent + owners}件',
                   'sub': f'重大異議 {dissent}件 ・ 未確定前提 {owners}件',
                   'tone': 'warn' if dissent or owners else 'ok'}
-        bud = ssot['budget']
         pnd_cnt = len(ssot['pending_checks'])
         blk_cnt = len(ssot['hard_blockers'])
         scope_val = '合格' if ssot['freeze_allowed'] else '保留'
@@ -223,7 +228,6 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
             f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
             f'<div class="kpi {scope_tone}"><small>着工前の機械検査</small><b>{_esc(scope_val)}</b><span>違反 {blk_cnt}件 ・ 未完了 {pnd_cnt}件</span></div>'
             f'<div class="kpi {res_tone}"><small>物理予算の予備枠</small><b>{raw_pct:.1f}%</b><span>{_esc(res_sub)}</span></div>'
-            f'<div class="kpi ok"><small>探索上限</small><b>{bud["remaining_cpu_h"]:.1f} CPU-h</b><span>{bud.get("stop_pct", 100)}%超で停止 · 予備 {bud.get("reserve_pct", 15)}%</span></div>'
             '</div>'
             f'<div class="hero-actions"><span class="act-lbl">裁定の選択肢</span>{"".join(chips)}</div>'
             '</section>'
@@ -264,7 +268,6 @@ def _render_decision_hero(ssot: dict, manifest: dict | None) -> str:
         '<div class="kpi-grid">'
         f'<div class="kpi {wm["tone"]}"><small>{_esc(wm["label"])}</small><b>{_esc(wm["value"])}</b><span>{_esc(wm["sub"])}</span></div>'
         f'<div class="kpi {scope_tone}"><small>必須検証</small><b>{_esc(scope_val)}</b><span>違反 {ssot.get("mechanical_blocker_count", len(ssot["hard_blockers"]))}件 ・ 未完了 {pnd_cnt}件</span></div>'
-        f'<div class="kpi ok"><small>残りの計算時間</small><b>{bud["remaining_cpu_h"]:.1f} CPU-h</b><span>CPU 残 {bud["remaining_pct"]}%</span></div>'
         f'<div class="kpi {att_tone}"><small>試行枠</small><b>{_esc(att_val)}</b><span>{_esc(att_sub)}</span></div>'
         '</div>'
         f'<div class="hero-actions"><span class="act-lbl">裁定の選択肢</span>{"".join(chips)}</div>'
@@ -288,7 +291,7 @@ for (const b of buttons) b.onclick = () => {
 };
 function openSection(hash) {
   if (['#appendix-manifest','#conditions','#measurements','#records'].includes(hash)) setMode('audit');
-  else if (hash==='#sec-0') setMode('decision');
+  else if (hash==='#sec-0' || hash==='#sec-summary') setMode('decision');
   else if (hash.startsWith('#sec-') && hash!=='#sec-0') setMode('engineering');
 }
 document.querySelectorAll('a[href^="#"]').forEach(a => a.onclick = () => openSection(a.hash));

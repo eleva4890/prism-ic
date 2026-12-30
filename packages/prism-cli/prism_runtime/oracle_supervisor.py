@@ -28,7 +28,7 @@ def main():
     status = None
     while True:
         try:
-            pid, rc, _ = os.wait4(-1, os.WNOHANG)
+            pid, rc = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
             break
         if pid == child.pid:

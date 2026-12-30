@@ -216,7 +216,7 @@ test('ten synthetic kickoff cases traverse role, guard, task, evidence and mock 
 
 test('auto repair checks all blockers including #17, before probes and after a patch', async () => {
   const fixes = Array.from({ length: 16 }, (_, i) => ({ code: 'REPAIR_' + i, owner: 'ai' }));
-  for (const code of ['BUDGET_ALLOCATION_OVER', 'PRE_HG1_BUDGET_REACHED', 'PRE_HG1_BUDGET_INSUFFICIENT']) {
+  for (const code of ['BUDGET_ALLOCATION_OVER', 'RESERVE_BELOW_THRESHOLD', 'FEASIBILITY_INFEASIBLE']) {
     const blocked = { status: 'MECHANICAL_BLOCKED', blocked_reasons: [...fixes, { code, owner: 'human' }] };
     const direct = host({ evidence: [blocked] });
     const r = await direct.run({ findings: FINDINGS, probe_models: true });
@@ -504,15 +504,15 @@ test('a scoped repair commits once, then everything is re-measured without cache
 
   forgetBaseline();
   const final = { status: 'MECHANICAL_BLOCKED', unverified_works: ['W_core'],
-    pre_hg1_estimate: { known_cpu_ms: 11220000, insufficient: true },
-    blocked_reasons: [{ code: 'PRE_HG1_BUDGET_INSUFFICIENT', actual: '187 / 91', owner: 'human' }] };
+    cpu_observations: { cpu_ms: null, status: 'unknown' },
+    blocked_reasons: [{ code: 'BUDGET_ALLOCATION_OVER', actual: '187 / 91', owner: 'human' }] };
   const failing = host({ replies: { pre_hg1_repair: [fix(12, 13)] }, evidence: [{}, {}, final] });
   const stopped = (await failing.run({ findings: FINDINGS, fast_check_steps: true })).report;
   assert.deepEqual([stopped.status, stopped.short_circuited_at], ['MECHANICAL_BLOCKED', 'pre_consensus_full_check']);
   assert.ok(!failing.modes().includes('pre_hg1_critic'));
   assert.deepEqual(stopped.unverified_works, ['W_core']);
-  assert.deepEqual(stopped.pre_hg1_estimate, final.pre_hg1_estimate);
-  assert.equal(stopped.blocked_reasons[0].code, 'PRE_HG1_BUDGET_INSUFFICIENT');
+  assert.deepEqual(stopped.cpu_observations, final.cpu_observations);
+  assert.equal(stopped.blocked_reasons[0].code, 'BUDGET_ALLOCATION_OVER');
 });
 
 test('an unapproved relaxation or an unreadable diff quarantines the step commit and restores HEAD', async () => {
@@ -699,7 +699,7 @@ test('E-2 (K-17, K-37): sectional planner saves completed section on timeout and
   assert.deepEqual(planCalls[2].data.partial_blueprint.adr, { decision: 'A', why_chosen: 'w' });
 });
 
-test('K-48 / RC3-03 / RC3-01: base_revision with full spot-checked cache skips redundant rerun, passes budget ledger, repair still forces full rerun', async () => {
+test('K-48 / RC3-03 / RC3-01: base_revision with full spot-checked cache skips redundant rerun, omits retired CPU ledger, repair still forces full rerun', async () => {
   const spotEvidence = {
     walking_skeleton_evidence: { cache_hits: ['W_a'] },
     oracle_controls: { present: true, passed: true, spot_checked_work: 'W_b' },
@@ -710,8 +710,8 @@ test('K-48 / RC3-03 / RC3-01: base_revision with full spot-checked cache skips r
   assert.equal(r1.report.status, 'READY_FOR_HG1_DOSSIER');
   const evCalls1 = evidenceCalls(cached.log);
   assert.equal(evCalls1.length, 1, 'spot-checked unchanged commit must not trigger redundant full uncached rerun');
-  assert.match(evCalls1[0].cmd, /--pre-hg1-budget-ledger/);
-  assert.ok(evCalls1[0].env.PRISM_PRE_HG1_BUDGET_LEDGER?.endsWith('pre_hg1_cpu_ledger.json'));
+  assert.doesNotMatch(evCalls1[0].cmd, /--pre-hg1-budget-ledger/);
+  assert.equal(evCalls1[0].env.PRISM_PRE_HG1_BUDGET_LEDGER, undefined);
 
   // 2. When a repair step actually commits, repairedInRun=true forces full uncached recheck before Critic!
   forgetBaseline();
@@ -724,11 +724,11 @@ test('K-48 / RC3-03 / RC3-01: base_revision with full spot-checked cache skips r
 
   forgetBaseline();
   const blocked = { status: 'MECHANICAL_BLOCKED', unverified_works: ['W_a'],
-    blocked_reasons: [{ code: 'PRE_HG1_BUDGET_REACHED', owner: 'human', actual: '780 / 780' }] };
+    blocked_reasons: [{ code: 'RESERVE_BELOW_THRESHOLD', owner: 'human', actual: '10% < 15%' }] };
   const stopped = host({ replies: { pre_hg1_repair: [fix(12, 14)] }, evidence: [spotEvidence, spotEvidence, blocked] });
   const result = await stopped.run({ findings: FINDINGS, fast_check_steps: false });
   assert.equal(result.report.short_circuited_at, 'pre_consensus_full_check');
-  assert.equal(result.report.blocked_reasons[0].code, 'PRE_HG1_BUDGET_REACHED');
+  assert.equal(result.report.blocked_reasons[0].code, 'RESERVE_BELOW_THRESHOLD');
   assert.deepEqual(result.report.unverified_works, ['W_a']);
   assert.deepEqual(stopped.modes(), ['pre_hg1_repair']);
   assert.ok(result.archive['RalplanEvidence.json']);
@@ -1105,9 +1105,9 @@ test('R-10/R-11 audit evidence and cache keys follow governance, model and snaps
     assert.match(checks.abort_policy_scope, /physical_impossibility_pct and max_oracle_failures as review criteria/);
   }
   const key = () => oracleAuditKey(run, 'tree', 'model');
-  run.evidence.pre_hg1_budget = { status: 'OK', spent_cpu_ms: 100 };
+  run.evidence.cpu_observations = { status: 'complete', cpu_ms: 100 };
   const first = key();
-  run.evidence.pre_hg1_budget.spent_cpu_ms = 200;
+  run.evidence.cpu_observations.cpu_ms = 200;
   run.iteration = 2;
   assert.equal(key(), first);
   plan.abort_policy.max_oracle_failures++;
@@ -1147,7 +1147,7 @@ test('R-03 explicit and saved bases are both checked; missing saved state on res
   }
   assert.deepEqual(log.shell.filter(x => x.cmd.includes('pre-hg1-diff')).map(x => x.env.PRISM_DIFF_BASE).sort(), [HEAD, opts.baseRevision].sort());
   rmSync(resolveOwnerBaseStateFile(opts.cacheDir));
-  writeFileSync(join(opts.cacheDir, 'pre_hg1_cpu_ledger.json'), '{}');
+  writeFileSync(join(opts.cacheDir, 'checkpoint.json'), '{}');
   await assert.rejects(guardOwnerBaseline(start('d'.repeat(40))), /baseline/);
 });
 

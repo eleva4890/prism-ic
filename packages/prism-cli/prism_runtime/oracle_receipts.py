@@ -331,7 +331,7 @@ def record_work_trial_and_regret(
     *, trial_ledger: Path | str, root_path: Path, plan: dict[str, Any], budget: dict[str, Any],
     compiled_graph: dict[str, Any], work_id: str, frozen_commit: str, candidate_commit: str,
     dut_sha256: str, oracle_tree_sha256: str, changed_files: list[str],
-    gate: dict[str, Any], measurement: dict[str, Any], spent_cpu_ms: int,
+    gate: dict[str, Any], measurement: dict[str, Any],
 ) -> dict[str, Any]:
     """Append a Work trial record to the external hash-chained ledger and compute Bayesian loop regret."""
     tl_path = Path(trial_ledger)
@@ -359,15 +359,12 @@ def record_work_trial_and_regret(
         _build_meso_siblings(work_id=work_id, gate=gate, budget=budget, compiled_graph=compiled_graph, all_epoch_trials=all_epoch_trials)
         if deficit_amt > 0 else []
     )
-    cb = plan['compute_budget']
     loop_advice = evaluate_loop_regret(
         specs=[{'id': work_id, 'name': f'{work_id} worst constraint', 'block': work_id, 'tier': 'hard', 'margin_ppm': cur_w_ppm}],
         trials=trial_series,
         hard_blocker_count=0 if gate['result'] == 'Pass' else 1,
         pending_check_count=0,
         budget_state={
-            'remaining_cpu_ms': max(0, min((cb['max_cpu_minutes'] - cb.get('hg2_cpu_minutes', 0)) * 60_000,
-                                            cb['max_cpu_minutes'] * 600 * cb['stop_pct']) - spent_cpu_ms),
             'attempts_used': len(history),
             'attempts_max': int(plan['subagent_tasks'][work_id]['max_attempts']),
         },
@@ -489,7 +486,7 @@ def execute_timed_dag_work(
         w_cpu_ms = accountant.charges[work_id].completed()
         with accountant.lock:
             charge = accountant.charges[work_id]
-            accountant.record_completion_locked(work_id, w_cpu_ms, is_work=charge.ms is not None and not charge.launch_failed)
+            accountant.record_completion_locked(work_id, w_cpu_ms, is_work=charge.attempted)
     if trial_ledger is not None:
         own_changed = [f for f in changed_files if f in set(plan['subagent_tasks'][work_id]['write_scope'])]
         with accountant.lock:

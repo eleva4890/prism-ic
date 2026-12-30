@@ -1,11 +1,10 @@
-"""Keyed runtime HMAC authentication for Pre-HG1 caches and cumulative CPU budget ledgers.
+"""Keyed runtime HMAC authentication for Pre-HG1 caches and authenticated attempt records.
 
 Leaf module inside `prism_runtime`: imported by `pre_hg1_controls`, `pre_hg1_runner`, and `pre_hg1_bundle`
 without introducing any dependency cycles.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 from hashlib import sha256
 import hmac
 import os
@@ -18,7 +17,7 @@ from prism_core.canonical import canonical
 
 from .documents import parse_json
 
-PRE_HG1_CPU_LEDGER_SCHEMA = 'prism.pre-hg1-cpu-ledger/v1'
+ATTEMPT_CHECKPOINT_SCHEMA = 'prism.attempt-checkpoint/v1'
 
 
 def accounting_home() -> Path:
@@ -68,68 +67,37 @@ def compute_runtime_hmac(domain: bytes, body: dict[str, Any]) -> str:
     return hmac.new(resolve_runtime_hmac_key(), domain + canonical(body), sha256).hexdigest()
 
 
-@contextmanager
-def exclusive_cpu_ledger(ledger: Path | None):
-    """Serialize the check, measurement and debit. Never silently restart a known ledger."""
-    if ledger is None:
-        yield
-        return
-    import fcntl
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    marker = ledger.with_name(ledger.name + '.lock')
-    fd = os.open(marker, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    with os.fdopen(fd, 'r+b') as stream:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError('invalid Pre-HG1 budget lock')
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ValueError('Pre-HG1 budget ledger already in use') from exc
-        if stream.read(1) and not ledger.is_file():
-            raise ValueError('missing previously used Pre-HG1 budget ledger')
-        try:
-            yield
-        finally:
-            if not info.st_size and ledger.is_file():
-                stream.write(b'1')
-
-
-def read_pre_hg1_cpu_ledger(ledger: Path) -> int:
-    return int(read_cpu_state(ledger)['spent_cpu_ms'])
-
-
-def read_cpu_state(ledger: Path) -> dict[str, Any]:
-    """RA3-01 / K-50: Read and HMAC-verify cumulative Pre-HG1 CPU ledger (fail-closed on tamper/symlink)."""
+def read_attempt_checkpoint(ledger: Path) -> dict[str, Any]:
+    """RA3-01 / K-50: Read and HMAC-verify authenticated attempt counter (fail-closed on tamper/symlink)."""
     if ledger.is_symlink():
-        raise ValueError(f'refusing symlinked Pre-HG1 budget ledger: {ledger}')
+        raise ValueError(f'refusing symlinked attempt checkpoint: {ledger}')
     if not ledger.exists():
-        return {'spent_cpu_ms': 0}
+        return {'attempts_used': 0}
     if not ledger.is_file():
-        raise ValueError('invalid Pre-HG1 budget ledger path')
+        raise ValueError('invalid attempt checkpoint path')
     doc = parse_json(ledger.read_bytes())
-    if not isinstance(doc, dict) or doc.get('schema') != PRE_HG1_CPU_LEDGER_SCHEMA:
-        raise ValueError('corrupted Pre-HG1 budget ledger schema')
-    spent = doc.get('spent_cpu_ms')
+    if not isinstance(doc, dict) or doc.get('schema') != ATTEMPT_CHECKPOINT_SCHEMA:
+        raise ValueError('corrupted attempt checkpoint schema')
+    spent = doc.get('attempts_used')
     if type(spent) is not int or spent < 0:
-        raise ValueError('invalid spent_cpu_ms in Pre-HG1 budget ledger')
+        raise ValueError('invalid attempts_used in attempt checkpoint')
     mac = doc.get('entry_hmac_sha256')
     body = {k: v for k, v in doc.items() if k != 'entry_hmac_sha256'}
-    expected = compute_runtime_hmac(b'prism-pre-hg1-cpu-ledger-v1:', body)
+    expected = compute_runtime_hmac(b'prism-attempt-checkpoint-v1:', body)
     if not isinstance(mac, str) or not hmac.compare_digest(mac, expected):
-        raise ValueError('Pre-HG1 budget ledger HMAC verification failed (possible tampering)')
+        raise ValueError('attempt checkpoint HMAC verification failed (possible tampering)')
     return body
 
 
-def write_pre_hg1_cpu_ledger(
-    ledger: Path, total_ms: int, *, timings: dict[str, Any] | None = None,
+def write_attempt_checkpoint(
+    ledger: Path, total_attempts: int, *, timings: dict[str, Any] | None = None,
 ) -> None:
     if ledger.is_symlink():
-        raise ValueError(f'refusing symlinked Pre-HG1 budget ledger: {ledger}')
-    body: dict[str, Any] = {'schema': PRE_HG1_CPU_LEDGER_SCHEMA, 'spent_cpu_ms': int(total_ms)}
+        raise ValueError(f'refusing symlinked attempt checkpoint: {ledger}')
+    body: dict[str, Any] = {'schema': ATTEMPT_CHECKPOINT_SCHEMA, 'attempts_used': int(total_attempts)}
     if timings:
         body['timings'] = timings
-    doc = {**body, 'entry_hmac_sha256': compute_runtime_hmac(b'prism-pre-hg1-cpu-ledger-v1:', body)}
+    doc = {**body, 'entry_hmac_sha256': compute_runtime_hmac(b'prism-attempt-checkpoint-v1:', body)}
     ledger.parent.mkdir(parents=True, exist_ok=True)
     from tempfile import NamedTemporaryFile
     with NamedTemporaryFile(dir=ledger.parent, delete=False) as stream:

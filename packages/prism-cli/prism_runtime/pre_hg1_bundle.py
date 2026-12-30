@@ -20,7 +20,6 @@ from prism_core.review_facts import kickoff_comparison, manifest_review
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities, publish
 from .git_snapshot import Revision, git, require_external
 from .oracle_runner import GOVERNANCE_PREFIX, ORACLE_PREFIX
-from .pre_hg1_ledger import read_pre_hg1_cpu_ledger
 from .progress import emit_hg1_dossier_progress, resolve_default_progress_path
 from .review_sheet import (
     compile_review_html,
@@ -250,18 +249,10 @@ def _build_kickoff_card(
     plan: dict[str, Any] | None,
     last_iter: dict[str, Any],
     hg2_closure_items: list[Any],
-    pre_hg1_budget_ledger: Path | None,
 ) -> str:
     """Render the H-6 5-item Kickoff Authorization Card (extracted to keep bundle complexity <= 60)."""
     from .hg1_review_sheet import render_kickoff_authorization_card
-    cb_plan = (plan.get('compute_budget') or {}) if isinstance(plan, dict) else {}
     ap_plan = (plan or {}).get('abort_policy') if isinstance(plan, dict) else {}
-    exp_cpu = int(cb_plan.get('max_cpu_minutes', 60)) if isinstance(cb_plan, dict) else 60
-    pre_cap = int(cb_plan.get('pre_hg1_max_cpu_minutes', max(15, exp_cpu // 10))) if isinstance(cb_plan, dict) else 15
-    spent_min: int | None = None
-    if pre_hg1_budget_ledger is not None and (pre_hg1_budget_ledger.is_symlink() or pre_hg1_budget_ledger.exists()):
-        spent_ms = read_pre_hg1_cpu_ledger(pre_hg1_budget_ledger)
-        spent_min = (spent_ms + 59_999) // 60_000 if spent_ms > 0 else 0
     unv_items: list[str] = [
         f'{c.get("id")}: {c.get("node")}.{c.get("check")} ({c.get("summary")})'
         for c in hg2_closure_items
@@ -294,12 +285,8 @@ def _build_kickoff_card(
         assignments.append(f'- {work}: {owner}')
     card = render_kickoff_authorization_card(
         frozen_summary=f'{intent_spec["project"]} (Epoch {intent_spec["epoch"]}, {intent_spec["process_pdk"]})',
-        exploration_cpu_minutes=min(exp_cpu - cb_plan.get('hg2_cpu_minutes', 0),
-                                    exp_cpu * cb_plan.get('stop_pct', 100) // 100),
         unverified_items=unv_items,
         abort_conditions=abort_conds,
-        pre_hg1_spent_cpu_minutes=spent_min,
-        pre_hg1_cap_cpu_minutes=pre_cap,
     )
     return card + '\n'.join([
         '', '### Work の作成担当', *assignments,
@@ -358,10 +345,10 @@ def _review_summary(ssot, record, comparison):
              f"- 重大異議　{len(items)}件　解消 {states['resolved']}　未解決 {states['unresolved']}　"
              f"説明なしに消失 {states['disappeared']}　中断 {states['interrupted']}",
              '- 監査勧告　' + ('反対意見あり' if review['review_dissent_count'] else '賛成'),
-             f"- 持ち主の判断が必要な前提　{len(owners)}件",
+             f"- 設計責任者が確認する前提　{len(owners)}件",
              f"- 一括裁定対象　{review['review_dissent_count'] + len(owners)}件",
              '- 状態　' + ('人間の判断待ち' if ssot['freeze_allowed'] else '承認保留'),
-             f"- HG2必須引継ぎ　{len(ssot['hg2_closure_items'])}件　検証先未確認・参考　{len(ssot['unconfirmed_items'])}件"]
+             f"- {'HG2への提案（未凍結）' if ssot.get('preparation_only') else 'HG2で確認する義務'}　{len(ssot['hg2_closure_items'])}件　検証先未確認・参考　{len(ssot['unconfirmed_items'])}件"]
     if owners:
         lines.append('- 前提を受け入れても、予算は増えず、必須検証も免除されません。')
     if not last['planner_blueprint']['pre_mortem']:
@@ -382,7 +369,7 @@ def _review_summary(ssot, record, comparison):
                        f"* **監査側の懸念**　{cell(item['summary'])}",
                        f"* **根拠**　{cell(item.get('evidence_ref') or '記載なし')}（{LABELS[item.get('reference_status', 'unspecified')]}）",
                        f"* **Architect の回答**　{cell(outcomes.get(decision, decision))}　{cell(reply.get('explanation', ''))}",
-                       f"* **再評価**　{cell(item.get('review_reason') or item.get('reason') or '理由の記載なし')}",
+                       f"* **再評価**　{cell((item.get('review_reply') or {}).get('reason') or item.get('review_reason') or item.get('reason') or '理由の記載なし')}　{cell((item.get('review_reply') or {}).get('evidence_ref', ''))}",
                        f"* **解消に必要な確認**　{cell(item.get('required_bad_fixture') or '個別の解消条件は未提示')}", ''])
     if not items:
         detail.append('重大異議なし')
@@ -403,7 +390,7 @@ def _review_summary(ssot, record, comparison):
         status = item['reference_status'] if item['evidence_ref'] else 'unspecified'
         checks = [{**c, '照合': LABELS[c['status']]} for c in item.get('reference_checks', [])]
         displayed.append({**item, 'reference_status': status, '参照照合': LABELS[status], 'reference_checks': checks})
-    for title, rows in [('持ち主の判断が必要な前提（全巡）', owners),
+    for title, rows in [('設計責任者が確認する前提（全巡）', owners),
                         ('全巡の重大異議と回答（参照先の確認は指摘の妥当性を保証しません）', displayed),
                         ('検証先未確認・中断巡の提案', ssot['unconfirmed_items']),
                         ('負例の失敗確認・未確認・記録不足（参考）', ssot['negative_coverage'])]:
@@ -448,7 +435,6 @@ def compile_hg1_pdr_bundle(
     min_reserve_permille: int | None = None,
     skip_interview: bool = False,
     progress_out: Path | None = None,
-    pre_hg1_budget_ledger: Path | None = None,
     review_notes: Path | None = None,
     previous_dossier: Path | None = None,
     condition_diff: Path | None = None,
@@ -556,7 +542,7 @@ def compile_hg1_pdr_bundle(
         **plot_fields(plan or {}),
         **({'design_contract_sha256': digest(plan['design_contract']), 'design_contract': plan['design_contract'],
             'g1_measurement': last_iter['walking_skeleton_evidence']['g1_measurement'],
-            'hg2_cpu_minutes': plan['compute_budget']['hg2_cpu_minutes']} if plan and 'design_contract' in plan else {}),
+            } if plan and 'design_contract' in plan else {}),
         **manifest_review(ssot),
         'schema': HG1_MANIFEST_SCHEMA,
         'project': intent_spec['project'],
@@ -574,7 +560,6 @@ def compile_hg1_pdr_bundle(
         'evidence_graph_sha256': ssot['cognitive_view']['graph_sha256'],
         'interview_policy_sha256': ssot.get('interview_policy_sha256') or '',
         'interview_policy': ssot.get('interview_policy') or {},
-        'compute_budget': intent_spec.get('compute_budget') or {},
         'spec_coverage_sha256': spec_cov.get('coverage_sha256') or '',
         'spec_coverage': {
             'hard_specs': int(spec_cov.get('hard_specs') or 0),
@@ -602,17 +587,22 @@ def compile_hg1_pdr_bundle(
     }
     canonical(manifest)
 
-    kickoff_card_md = _build_kickoff_card(intent_spec, plan, last_iter, hg2_closure_items, pre_hg1_budget_ledger)
+    kickoff_card_md = _build_kickoff_card(intent_spec, plan, last_iter, hg2_closure_items)
     comparison = kickoff_comparison(plan, compiled_graph, contract, intent_spec)
     from .interview_display import confirmation_rows
     ssot['interview_confirmation'] = confirmation_rows(intent_spec, plan)
     ssot['owner_exclusions'] = intent_spec.get('exclusions') or []
     ssot['commit_sha'] = commit
+    if ralplan.get('interruption'):
+        ssot['interruption'] = {'iteration': ralplan['interruption']['iteration']}
     ssot['adr'] = last_iter['planner_blueprint'].get('adr') or {}
     ssot['test_gates'] = dict((plan or {}).get('atomic_gates', {}))
     if integration := (plan or {}).get('integration_gate'):
         ssot['test_gates'][integration['node']] = integration
-    review_md = assemble_hg1_review(ssot, ralplan, comparison, kickoff_card_md, svg_map)
+    from .review_layout import preparation_view
+    draft = preparation_view(ssot, manifest)
+    review_md = assemble_hg1_review(draft, ralplan, comparison, kickoff_card_md, svg_map)
+    ssot['visual_names'] = draft['visual_names']
     from .review_layout import compose
     review_md = compose(ssot, manifest, review_md, svg_map, review_notes=review_notes,
                         previous_dossier=previous_dossier, condition_diff=condition_diff)

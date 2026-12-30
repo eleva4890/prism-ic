@@ -47,13 +47,7 @@ def preflight(root, current, proposal, new_plan, revision, dag, transition):
         raise ValueError('amendment revision does not match proposed tree and plan')
     path = epoch_usage.ledger(root, None, plan)
     with exclusive_work_ledgers(root, path, None, read_only=True):
-        state = epoch_usage.inspect(path, record['frozen_commit'], record['repository_id'], plan)
-        cpu = plan['compute_budget']
-        used = state['spent_cpu_ms']
-        reserve = (cpu['max_cpu_minutes'] - cpu['hg2_cpu_minutes']) * 60000
-        if (used >= reserve or used * 100 > cpu['max_cpu_minutes'] * 60000 * cpu['stop_pct']
-                or used + proposal['estimated_reverify_cpu_minutes'] * 60000 > reserve):
-            raise ValueError('insufficient search CPU for requalification; review resources before signing')
+        epoch_usage.inspect(path, record['frozen_commit'], record['repository_id'], plan)
 
 
 def measure(root, files, plan, frozen, repo, folder, change):
@@ -66,7 +60,6 @@ def measure(root, files, plan, frozen, repo, folder, change):
     with exclusive_work_ledgers(root, path, None) as session:
         acc = BudgetAccountant(root_path=root, plan=plan, work_ids=list(plan['atomic_gates']), budget_ledger=path)
         epoch_usage.bind(acc, path, frozen, repo, plan)
-        start = acc.state['spent_cpu_ms']
         session.begin(acc)
         try:
             result = requalify(plan, files, frozen, acc, env, timeout, budget, graph)
@@ -76,7 +69,7 @@ def measure(root, files, plan, frozen, repo, folder, change):
                 raise
             ok, result = False, dict(reason=str(exc))
         history = dict(frozen_commit=frozen, repository_id=repo, amendment_sha256=digest(change),
-                       qualified=ok, result=result, cpu_start_ms=start, cpu_end_ms=acc.state['spent_cpu_ms'])
+                       qualified=ok, result=result, cpu_observations=acc.telemetry.summary())
         # Immutable, private observation. Only its result digest is distributed.
         target = Path(folder) / ('qualification-' + digest(history) + '.json')
         if not target.exists():

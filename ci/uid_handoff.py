@@ -208,12 +208,6 @@ def _make_p101_chip_repo(path: Path) -> str:
                     'escalation': 'human_hg1',
                 },
             },
-            'compute_budget': {
-                'max_cpu_minutes': 60,
-                'reserve_pct': 15,
-                'warn_pct': 70,
-                'stop_pct': 85,
-            },
             'abort_policy': {
                 'stagnation_limit': 3,
                 'physical_impossibility_pct': 30,

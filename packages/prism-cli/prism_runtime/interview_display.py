@@ -40,16 +40,6 @@ def confirmation_rows(intent, plan=None, *, include_interview_summary=False):
     for name, key in [('frozen_at_hg1', 'frozen'), ('delegated_to_ai', 'delegated')]:
         for item in trade.get(name, []):
             rows.append((tr(('cli.default_' if skipped else 'cli.') + key), item, '—'))
-    cap = intent.get('compute_budget') or {}
-    for name, key in [
-        ('max_cpu_minutes', 'cpu'),
-    ]:
-        if name in cap:
-            rows.append((tr('cli.plan_cap' if skipped else 'cli.cap'), tr('cli.' + key), str(cap[name])))
-    policy = (plan or {}).get('compute_budget') or {}
-    for name, key in [('pre_hg1_max_cpu_minutes', 'pre'), ('max_cpu_minutes', 'epoch')]:
-        if name in policy:
-            rows.append((tr('cli.plan'), tr('cli.' + key), str(policy[name])))
     return rows
 
 

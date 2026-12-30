@@ -179,8 +179,6 @@ class GateAcceptance(OfflineCase):
 
     def layer_cli(self, report, *args, rc=0):
         extra = list(args)
-        if '--spent-cpu-minutes' not in extra:
-            extra.extend(['--spent-cpu-minutes', '0'])
         data = self.invoke('hg2-layer0', '--root', self.repo, '--hg1-manifest', self.hg1,
                            '--dag-report', write_json(self.base / 'dag.json', report), *extra, rc=rc)
         if rc != 2:
@@ -235,7 +233,7 @@ class GateAcceptance(OfflineCase):
             top['measurement_sha256'] = digest(top['measurement'])
         result = hg2_chip.build_layer0_from_dag(
             self.repo, write_json(self.base / 'missing-pex.json', report), self.hg1,
-            spent_cpu_minutes=0)
+            )
         layer = result['layer0']
         self.assertIs(result['can_tapeout'], False)
         self.assertEqual(
@@ -443,30 +441,31 @@ class GateAcceptance(OfflineCase):
         report = self.run_dag()
 
         def layer(**usage):
-            kwargs = {'spent_cpu_minutes': 0, **usage}
+            kwargs = {'attempts_used': 0, **usage}
+            evidence = dict(report)
+            if usage.get('attempts_used', 0) is None:
+                evidence.pop('compute_budget_status', None)
             return hg2_dossier.build_chip_layer0_signoff(
-                dag_report=report, hg1_manifest=self.manifest, plan=self.plan, budget=self.budget,
+                dag_report=evidence, hg1_manifest=self.manifest, plan=self.plan, budget=self.budget,
                 candidate_id='sample', official_ci_run_id='synthetic-23', **kwargs)
 
-        cap = self.plan['compute_budget']['max_cpu_minutes']
+        cap = sum(w['max_attempts'] for w in self.plan['subagent_tasks'].values())
         for spent in (cap - 1, cap, cap + 1, 999999, None, -1):
-            with self.subTest(cpu=spent):
+            with self.subTest(attempts=spent):
                 if spent == -1:
-                    with self.assertRaisesRegex(ValueError, 'spent_cpu_minutes'):
-                        layer(spent_cpu_minutes=spent)
+                    with self.assertRaisesRegex(ValueError, 'attempts_used'):
+                        layer(attempts_used=spent)
                     continue
-                result = layer(spent_cpu_minutes=spent)
+                result = layer(attempts_used=spent)
                 self.assertIs(result['all_can_tapeout'], spent is not None and spent <= cap)
                 if not result['all_can_tapeout']:
-                    reason = 'unverified' if spent is None else 'exceeded:cpu_minutes'
+                    reason = 'unverified' if spent is None else 'exceeded:attempts'
                     self.assertIn(f'compute_budget_{reason}', ' '.join(result['hard_blockers']))
                     with self.assertRaisesRegex(ValueError, 'disagrees'):
                         hg2_dossier.validate_layer0(dict(result, all_can_tapeout=True))
-
-        limits = {'max_cpu_minutes': 37, 'max_attempts': 5}
-        usage = dict(limits, spent_cpu_minutes=0, attempts_used=0, usage_verified=True)
-        for name, axis, limit in [('spent_cpu_minutes', 'cpu_minutes', 37),
-                                  ('attempts_used', 'attempts', 5)]:
+        limits = {'max_attempts': 5}
+        usage = dict(limits, attempts_used=0, usage_verified=True)
+        for name, axis, limit in [('attempts_used', 'attempts', 5)]:
             for amount in (limit - 1, limit, limit + 1, None, -1, True, 0.5):
                 with self.subTest(axis=axis, usage=amount):
                     accounting = dict(usage)
@@ -485,12 +484,7 @@ class GateAcceptance(OfflineCase):
                             self.assertEqual(issues, [f'compute_budget_exceeded:{axis} ({amount} > {limit})'])
                         else:
                             self.assertEqual(issues, [])
-        self.assertIs(layer(spent_cpu_minutes=None)['all_can_tapeout'], False)
-        # C05.A records r23's full-cap rule, even above stop_pct.
-        stop = self.plan['compute_budget']['stop_pct']
-        above = cap * stop // 100 + 1
-        self.assertLess(above, cap)
-        self.assertIs(layer(spent_cpu_minutes=above)['all_can_tapeout'], True)
+        self.assertIs(layer(attempts_used=None)['all_can_tapeout'], False)
 
     def test_p1_05_search_blocks_fifth_attempt_before_dispatch(self):
         self.freeze()
@@ -503,7 +497,6 @@ class GateAcceptance(OfflineCase):
                 self.repo, self.head, self.head, WORK, repo_id=REPO_ID,
                 freeze_attestation=self.att, trial_ledger=ledger)
 
-        previous_ms = 0
         for index in range(1, cap + 1):
             work = attempt()
             self.assertEqual(work['trial_index'], index)
@@ -512,9 +505,8 @@ class GateAcceptance(OfflineCase):
             self.assertEqual(status['limits']['max_attempts'], cap)
             self.assertEqual(status['usage']['attempts_used'], index)
             self.assertIs(status['hard_stop'], False)
-            self.assertEqual(status['status'], 'WARN' if index >= 3 else 'OK')
-            self.assertGreaterEqual(status['usage']['spent_cpu_ms'], previous_ms)
-            previous_ms = status['usage']['spent_cpu_ms']
+            self.assertEqual(status['status'], 'OK')
+            self.assertNotIn('spent_cpu_ms', status['usage'])
 
         accounting = self.base / 'usage.jsonl.budget.json'
         before = ledger.read_bytes(), accounting.read_bytes()
@@ -898,7 +890,7 @@ class SignoffAcceptance(OfflineCase):
         return hg2_dossier.build_chip_layer0_signoff(
             dag_report=report, hg1_manifest=manifest, plan=plan, budget=budget, candidate_id='demo',
             official_ci_run_id='local-f3', contract={'design_kind': kind}, dag_nodes_def=nodes,
-            spent_cpu_minutes=0)
+            attempts_used=0)
 
     def audit(self, layer):
         return {

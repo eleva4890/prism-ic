@@ -31,7 +31,7 @@ Run **only after the initial commit as a separate step**. `RUN` must be a new ab
 ### DAC
 
 - Runs a 900 µs transient only when `tb_dac4.sch` export matches [the pinned circuit](fixtures/dac/dac4.spice), checking codes 0–15→0→15 at 40/48 µs (`.meas` and raw both verified at 48 µs, path current across all raw points, HTML sampled every 1 µs). Continuous-time peaks, real pads, PVT, PEX, and physical area are unverified.
-- `ready_for_review` covers local HG1 briefs only. After non-VETO review, proceed to [Undine HG1](../../../../docs/undine-hg1.md). Post-Freeze [DAC Work](../../../../docs/undine-work.md) runs independent nominal measurements; L1 results never carry over. Core test: `PRISM_TEST_DAC=1 python3 -m unittest discover -s tests -p test_dac.py -v` in `packages/prism-cli`.
+- `ready_for_review` covers local HG1 briefs only. After non-VETO review, proceed to [Undine HG1](../../../../docs/undine-hg1.md). Post-Freeze [DAC Work](../../../../docs/undine-work.md) runs independent nominal measurements; L1 results never carry over. Core test: `PRISM_TEST_DAC=1 python3 -m unittest discover -s tests_legacy -p test_dac.py -v` in `packages/prism-cli`.
 
 #### Reference DAC PVT Diagnostics
 
@@ -322,3 +322,4 @@ print(run(folder, 'rc', ohms=1062))
 print(run(folder, 'skeleton'))
 PY
 ```
+**Fixed reference design flow (undine)** is specific to Stage 0/1. Generic chip projects may also use Undine. ready_for_review means local briefs are available. During migration, sync only updates managed files. Compare fixed inputs including governance/plan.json against the pinned template, review and commit intended changes on a new base, then run doctor --strict in a clean tree and remeasure L1. Do not transfer previous approvals.

@@ -392,7 +392,7 @@ class PreHg1Round2Tests(unittest.TestCase):
             bundle = compile_hg1_pdr_bundle(root=chip, intent_spec=intent, ralplan=rp, output_dir=base / 'hg1_out')
             self.assertTrue(bundle['ssot']['freeze_allowed'])
             self.assertEqual(bundle['manifest']['interview_policy_sha256'], pol_sha)
-            self.assertEqual(bundle['manifest']['compute_budget'], intent['compute_budget'])
+            self.assertNotIn('compute_budget', bundle['manifest'])
             self.assertNotIn(' tokens', bundle['review_md'])
 
             rp_bad = copy.deepcopy(rp)
@@ -431,7 +431,7 @@ class PreHg1Round2Tests(unittest.TestCase):
                     {'id': 'W_digital', 'node_type': 'DigitalRTL', 'can_tapeout': True, 'sim': 'PASS'},
                 ],
                 'must_checks': [],
-                'budget_accounting': {'max_cpu_minutes': 240, 'spent_cpu_minutes': 60},
+                'budget_accounting': {},
             },
             'layer1_reviewer': {'model_id': 'openai-codex/gpt-6.3-astra:high', 'verdict': 'ESCALATE_WITH_WAIVERS', 'p0_count': 0},
         }

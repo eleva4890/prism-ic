@@ -221,9 +221,6 @@ def export_json_schema(
                     0,
                     24,
                 ),
-                'compute_budget': _obj({
-                    'max_cpu_minutes': _int(1, 1_000_000),
-                }, required=['max_cpu_minutes']),
                 'platform': _obj(
                     {
                         'pdk_id': _str(1, 64),
@@ -295,7 +292,7 @@ def export_json_schema(
             },
             required=[
                 'schema', 'project', 'epoch', 'process_pdk', 'summary',
-                'dimensions', 'specifications', 'tradeoff_hierarchy', 'compute_budget',
+                'dimensions', 'specifications', 'tradeoff_hierarchy',
             ],
             title='PRISM Stage-1 IntentSpec',
         )
@@ -851,6 +848,16 @@ def validate_structured_output(
                         })
 
         elif schema_name == 'challenger_review':
+            if review_context is not None:
+                from .review_facts import validate_challenger_replies
+                try:
+                    prior = review_context.get('prior_issue_ids') if isinstance(review_context, dict) else None
+                    if (not isinstance(prior, list) or not all(isinstance(i, str) and i.startswith('challenger:') for i in prior)
+                            or not isinstance(review_context.get('current'), dict)):
+                        raise ValueError('invalid Challenger review context')
+                    validate_challenger_replies(payload, set(prior), review_context['current'])
+                except ValueError as exc:
+                    errors.append({'path': '$.prior_issue_reviews', 'code': 'prior_reference_error', 'message': str(exc)})
             if payload.get('verdict') == 'PASS' and payload.get('kickoff_blockers'):
                 errors.append({
                     'path': '$.verdict',

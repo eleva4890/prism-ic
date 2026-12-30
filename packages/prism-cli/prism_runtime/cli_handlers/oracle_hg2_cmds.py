@@ -183,7 +183,6 @@ def _hg2_layer0(args: Any) -> int:
         artifacts_dir=args.artifacts_dir,
         trial_ledger=args.trial_ledger,
         budget_ledger=args.budget_ledger,
-        spent_cpu_minutes=args.spent_cpu_minutes,
         allow_reused_receipts=bool(args.allow_reused_receipts),
         amendments_folder=args.amendments_folder,
         expected_signer_fingerprint=args.expected_signer_fingerprint,
@@ -682,7 +681,6 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_l0.add_argument('--artifacts-dir', type=Path, help='optional external --artifacts-out dir to re-hash and bind')
     h2_l0.add_argument('--trial-ledger', type=Path, help='optional external JSONL Trial Ledger for attempt count')
     h2_l0.add_argument('--budget-ledger', type=Path, help='optional external compute budget accounting JSON path')
-    h2_l0.add_argument('--spent-cpu-minutes', type=int, default=None)
     h2_l0.add_argument('--allow-reused-receipts', action='store_true', help='diagnostic-only: allow reused unsigned receipts in Layer-0 signoff')
     h2_l0.add_argument('--amendments-folder', type=Path, help='optional external folder with owner-signed oracle_amendments.json ledger')
     h2_l0.add_argument('--expected-signer-fingerprint', help='pinned SHA-256 fingerprint of owner amendment signer key (required with --amendments-folder)')

@@ -171,14 +171,12 @@ def verify_archived_artifacts(
 
 
 def _evaluate_ledger_budget_stop(plan: dict[str, Any], b_state: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate chip-wide and per-work stop_pct / attempt hard-stop against a read-only budget ledger (RA4-01)."""
+    """Evaluate chip-wide and per-work attempt hard-stop against a read-only budget ledger (RA4-01)."""
     total_policy = extract_plan_budget_policy(plan)
     status = evaluate_compute_budget(
         total_policy,
-        spent_cpu_ms=int(b_state['spent_cpu_ms']),
         attempts_used=int(b_state['attempts_used']),
         usage_verified=True,
-        enforce_stop_pct=True, completing='design_contract' in plan,
     )
     tasks = plan.get('subagent_tasks') or {}
     for wid, cnt in sorted((b_state.get('attempts_by_work') or {}).items()):
@@ -186,10 +184,8 @@ def _evaluate_ledger_budget_stop(plan: dict[str, Any], b_state: dict[str, Any]) 
             w_pol = extract_plan_budget_policy(plan, work_id=wid)
             w_st = evaluate_compute_budget(
                 w_pol,
-                spent_cpu_ms=int(b_state['spent_cpu_ms']),
                 attempts_used=int(cnt),
                 usage_verified=True,
-                enforce_stop_pct=True, completing='design_contract' in plan,
             )
             status = _merge_budget_statuses(status, w_st)
     return status
@@ -206,7 +202,6 @@ def build_layer0_from_dag(
     artifacts_dir: Path | None = None,
     trial_ledger: Path | None = None,
     budget_ledger: Path | None = None,
-    spent_cpu_minutes: int | None = None,
     allow_reused_receipts: bool = False,
     amendments_folder: Path | None = None,
     expected_signer_fingerprint: str | None = None,
@@ -320,7 +315,6 @@ def build_layer0_from_dag(
         )
 
     eff_attempts: int | None = None
-    eff_cpu = spent_cpu_minutes
     if budget_ledger is not None:
         require_external(root_path, budget_ledger)
         if budget_ledger.is_symlink() or not budget_ledger.is_file():
@@ -339,11 +333,8 @@ def build_layer0_from_dag(
             b_state, _ = _load_budget_accounting(
                 root_path, read_paths, epoch=int(plan['epoch']), trial_ledger=trial_ledger,
             )
-            acc_cpu_min = (int(b_state['spent_cpu_ms']) + 59_999) // 60_000 if int(b_state['spent_cpu_ms']) > 0 else 0
-            eff_cpu = max(eff_cpu, acc_cpu_min) if eff_cpu is not None else acc_cpu_min
-            # A legacy zero lower bound cannot establish measured metered spend.
             eff_attempts = max(eff_attempts or 0, int(b_state['attempts_used']))
-            # RA4-01: Enforce plan stop_pct and per-work attempt hard-stop from the authoritative ledger state
+            # RA4-01: Enforce project and per-work attempt hard-stop from the authoritative ledger state
             # without mutating the caller's ledger on disk.
             ledger_cbs = _evaluate_ledger_budget_stop(plan, b_state)
             if ledger_cbs['hard_stop']:
@@ -373,7 +364,6 @@ def build_layer0_from_dag(
         assumptions=assumptions_doc,
         oracle_amendments=verified_amendments,
         effective_plan=effective_plan,
-        spent_cpu_minutes=eff_cpu,
         attempts_used=eff_attempts,
         allow_reused_receipts=allow_reused_receipts,
     )
@@ -499,10 +489,10 @@ def _assert_fresh_layer0_matches(
         return
     if set(l0_bud.keys()) != set(f_bud.keys()):
         raise ValueError('layer0.budget_accounting keys do not match fresh Gate verification')
-    for bkey in ('max_cpu_minutes', 'max_attempts', 'usage_verified'):
+    for bkey in ('max_attempts', 'usage_verified'):
         if l0_bud.get(bkey) != f_bud.get(bkey):
             raise ValueError(f'layer0.budget_accounting.{bkey} does not match fresh Gate verification')
-    for mon_key in ('spent_cpu_minutes', 'attempts_used'):
+    for mon_key in ('attempts_used',):
         if int(l0_bud.get(mon_key, 0)) < int(f_bud.get(mon_key, 0)):
             raise ValueError(
                 f'layer0.budget_accounting.{mon_key} ({l0_bud.get(mon_key)}) is below fresh/ledger verified '
@@ -585,12 +575,6 @@ def _execute_fresh_verification(
                 fresh_dag.pop('artifact_manifest_path', None)
         fresh_dag_path = scratch_p / 'fresh_dag.json'
         fresh_dag_path.write_bytes(canonical(fresh_dag) + b'\n')
-        raw_bud_obj = layer0.get('budget_accounting')
-        raw_bud: dict[str, Any] = raw_bud_obj if isinstance(raw_bud_obj, dict) else {}
-        if budget_ledger is not None:
-            l0_cpu = None
-        else:
-            l0_cpu = raw_bud.get('spent_cpu_minutes') if raw_bud.get('usage_verified') is True else None
         fresh_l0 = build_layer0_from_dag(
             root_path,
             fresh_dag_path,
@@ -601,7 +585,6 @@ def _execute_fresh_verification(
             artifacts_dir=fresh_art_arg,
             trial_ledger=trial_ledger,
             budget_ledger=budget_ledger,
-            spent_cpu_minutes=l0_cpu,
             allow_reused_receipts=False,
             amendments_folder=amendments_folder,
             expected_signer_fingerprint=expected_amendment_signer_fingerprint,
@@ -610,6 +593,7 @@ def _execute_fresh_verification(
         'frozen_commit': eff_hg1_commit,
         'candidate_commit': cand_commit,
         'fresh_l0': fresh_l0,
+        'cpu_observations': fresh_dag.get('cpu_observations'),
         'strict_budget_exact': budget_ledger is not None,
     }
 
@@ -666,8 +650,6 @@ def _rebuild_and_bind(
         from .epoch_usage import ledger
         budget_ledger = ledger(root, budget_ledger, layer0['review_evidence'])
     if dag_report_path is not None:
-        raw_bud_in = layer0.get('budget_accounting') if isinstance(layer0, dict) else None
-        bud_in: dict[str, Any] = raw_bud_in if isinstance(raw_bud_in, dict) else {}
         rebuilt_l0 = build_layer0_from_dag(
             root, dag_report_path, hg1_manifest_path,
             revision=hg1_commit,
@@ -676,7 +658,6 @@ def _rebuild_and_bind(
             artifacts_dir=artifacts_dir,
             trial_ledger=trial_ledger,
             budget_ledger=budget_ledger,
-            spent_cpu_minutes=bud_in.get('spent_cpu_minutes') if bud_in.get('usage_verified') is True else None,
             allow_reused_receipts=False,
             amendments_folder=amendments_folder,
             expected_signer_fingerprint=eff_amd_fp,
@@ -763,7 +744,6 @@ def _rebuild_and_bind(
         if 'governance/toolchain.json' in frozen_files
         else digest({})
     )
-    measured_cpu: dict[str, int] = {}
     bud_ledger_sha = (
         sha256(budget_ledger.read_bytes()).hexdigest()
         if (budget_ledger is not None and budget_ledger.is_file())
@@ -772,7 +752,7 @@ def _rebuild_and_bind(
     if 'design_contract' in frozen_plan:
         from .usage_snapshot import snapshot
         budget_ledger = ledger(root, budget_ledger, frozen_plan)
-        bud_ledger_sha = snapshot(root, budget_ledger, repo_id, eff_hg1_commit, frozen_plan, measured_cpu)
+        bud_ledger_sha = snapshot(root, budget_ledger, repo_id, eff_hg1_commit, frozen_plan)
     eff_plan_sha = str(layer0['parent_hg1']['plan_sha256'])
     eff_l0_sha = digest(layer0)
     eff_cand_commit = commit_sha(str(layer0['worktree_ref']))
@@ -822,27 +802,29 @@ def _rebuild_and_bind(
         tolerances=plan_tolerances if isinstance(plan_tolerances, dict) else None,
     )
     if 'design_contract' in frozen_plan and fresh_receipt_path is None:
-        # The fresh measurement itself charged the final account. Use its post-run state.
         check_current(published)
-        bud_ledger_sha = snapshot(root, budget_ledger, repo_id, eff_hg1_commit, frozen_plan, measured_cpu)
+        if snapshot(root, budget_ledger, repo_id, eff_hg1_commit, frozen_plan) != bud_ledger_sha:
+            raise ValueError('compute_budget_unverified: attempts changed during fresh measurement')
     if write_fresh_receipt_path is not None and fresh_receipt_path is None:
         require_external(root, write_fresh_receipt_path)
-        issued_rec = issue_fresh_verification_receipt(
-            folder,
-            frozen_commit=eff_hg1_commit,
-            candidate_commit=eff_cand_commit,
-            plan_sha256=eff_plan_sha,
-            oracle_tree_sha256=frozen_oracle_sha,
-            toolchain_provenance_sha256=tc_prov_sha,
-            budget_ledger_sha256=bud_ledger_sha,
-            layer0_sha256=eff_l0_sha,
-            owner_fingerprint=str(owner.get('fingerprint') or ''),
-            fresh_l0=fresh_verification['fresh_l0'],
-            engine_sha=eff_eng_sha,
-            ttl_sec=fresh_receipt_ttl_sec,
-        )
-        write_fresh_receipt_path.parent.mkdir(parents=True, exist_ok=True)
-        write_fresh_receipt_path.write_bytes(canonical(issued_rec) + b'\n')
+        from .usage_snapshot import decision_window
+        with decision_window(root, {'publication': published, 'accounting': (budget_ledger, bud_ledger_sha), 'layer0': layer0}):
+            issued_rec = issue_fresh_verification_receipt(
+                folder,
+                frozen_commit=eff_hg1_commit,
+                candidate_commit=eff_cand_commit,
+                plan_sha256=eff_plan_sha,
+                oracle_tree_sha256=frozen_oracle_sha,
+                toolchain_provenance_sha256=tc_prov_sha,
+                budget_ledger_sha256=bud_ledger_sha,
+                layer0_sha256=eff_l0_sha,
+                owner_fingerprint=str(owner.get('fingerprint') or ''),
+                fresh_l0=fresh_verification['fresh_l0'],
+                engine_sha=eff_eng_sha,
+                ttl_sec=fresh_receipt_ttl_sec,
+            )
+            write_fresh_receipt_path.parent.mkdir(parents=True, exist_ok=True)
+            write_fresh_receipt_path.write_bytes(canonical(issued_rec) + b'\n')
 
     art_manifest_sha: str | None = None
     verified_artifacts = 0
@@ -907,8 +889,7 @@ def _rebuild_and_bind(
         'hg1_phase': phase_hg1,
         'publication': published,
         'accounting': (budget_ledger, bud_ledger_sha),
-        'cpu_limits': frozen_plan.get('compute_budget'),
-        'measured_cpu': measured_cpu,
+        'cpu_observations': fresh_verification.get('cpu_observations'),
     }
 
 
@@ -1015,7 +996,7 @@ def inspect_hg2(
             handoff = epoch_handoff(prior_records, bound['subject'], extract_compiled_guards(bound['ssot']['evidence_graph']))
         return {
             'status': 'hg2_preflight_ready',
-            **({'measured_cpu': bound['measured_cpu']} if bound.get('measured_cpu') else {}),
+            'cpu_observations': bound.get('cpu_observations'),
             **({'next_epoch_reference': handoff} if handoff else {}),
             'approval_mode': amode,
             'subject_sha256': bound['subject_sha256'],
@@ -1237,87 +1218,87 @@ def record(
         previous = digest(prior_records[-1]['ballot']) if prior_records else None
         now = int(time()) if now_override is None else int(now_override)
 
-        if amode == 'strict':
-            if challenge_sha256 is None:
-                raise ValueError(
-                    'Strict YubiKey HG2 signing requires two-phase ceremony: '
-                    'run --prepare-challenge first, then submit --challenge-sha256 <hex> with --webauthn-assertion <path>'
-                )
-            want_ch = hex_digest(challenge_sha256, 'challenge_sha256')
-            if webauthn_assertion_path is None:
-                raise ValueError(
-                    f'Strict YubiKey HG2 signing requires --webauthn-assertion <path> '
-                    f'for challenge_sha256={want_ch}'
-                )
-            c_file = safe_path(folder, f'hg2-challenge-{want_ch[:16]}.json')
-            consumed_file = safe_path(folder, f'hg2-challenge-{want_ch[:16]}.consumed.json')
-            if not c_file.is_file():
-                raise ValueError(f'unknown Strict HG2 challenge_sha256={want_ch[:16]}; run --prepare-challenge first')
-            if consumed_file.exists():
-                raise ValueError('Strict HG2 challenge has already been consumed (replay rejected)')
-            pending = load_json(c_file)
-            fields(pending, {'schema', 'challenge_sha256', 'issued_at', 'expires_at', 'ballot'}, 'HG2 pending challenge')
-            if pending['schema'] != CHIP_HG2_CHALLENGE_SCHEMA or pending['challenge_sha256'] != want_ch:
-                raise ValueError('corrupted or mismatched Strict HG2 pending challenge')
-            p_issued, p_expires = pending['issued_at'], pending['expires_at']
-            if type(p_issued) is not int or type(p_expires) is not int or p_expires <= p_issued:
-                raise ValueError('invalid Strict HG2 pending challenge timestamps')
-            if now + 60 < p_issued:
-                raise ValueError('Strict HG2 pending challenge issued_at is in the future')
-            if now > p_expires:
-                raise ValueError('Strict HG2 challenge has expired; run --prepare-challenge again')
-            ballot = pending['ballot']
-            if (ballot.get('sequence') != seq or ballot.get('previous') != previous
-                    or ballot.get('decision') != human_decision
-                    or ballot.get('accepted_waiver_ids') != eval_res['accepted_waiver_ids']
-                    or ballot.get('override_recorded') != eval_res['override_recorded']
-                    or ballot.get('override_sha256') != eval_res['override_sha256']
-                    or canonical(ballot.get('subject')) != canonical(bound['subject'])):
-                raise ValueError(
-                    'HG2 subject, freeze, candidate, ledger sequence, or decision changed since --prepare-challenge; '
-                    're-prepare a fresh challenge'
-                )
-            challenge_hex = chip_hg2_challenge_sha256(owner, ballot)
-            if challenge_hex != want_ch:
-                raise ValueError('recomputed Strict HG2 challenge_sha256 mismatch')
-            assertion = load_json(webauthn_assertion_path)
-            webauthn.verify_chip_hg2(owner, bytes.fromhex(challenge_hex), assertion)
-            proof: Any = assertion
-            # Atomically mark single-use challenge consumed before recording decision
-            personal.store(consumed_file, {
-                'schema': 'prism.chip-hg2-challenge-consumed/v1',
-                'challenge_sha256': want_ch,
-                'consumed_at': now,
-                'sequence': seq,
-            })
-        else:
-            ballot = {
-                'schema': CHIP_HG2_BALLOT_SCHEMA,
-                'sequence': seq,
-                'previous': previous,
-                'issued_at': now,
-                'decision': human_decision,
-                'lean_choice': eval_res['lean_choice'],
-                'effect': eval_res['effect'],
-                'accepted_waiver_ids': eval_res['accepted_waiver_ids'],
-                'override_recorded': eval_res['override_recorded'],
-                'override_sha256': eval_res['override_sha256'],
-                'subject_sha256': bound['subject_sha256'],
-                'subject': bound['subject'],
-            }
-            challenge_hex = chip_hg2_challenge_sha256(owner, ballot)
-            proof = _sign_trustful_hg2(root_path, owner, challenge_hex.encode('ascii'))
-
-        rec = {
-            'schema': CHIP_HG2_RECORD_SCHEMA,
-            'auth_mode': amode,
-            'recorded_at': now,
-            'ballot': ballot,
-            'proof': proof,
-        }
-        rec_file = safe_path(folder, f'hg2-decision-{seq:08d}.json')
         from .usage_snapshot import decision_window
         with decision_window(root_path, bound):
+            if amode == 'strict':
+                if challenge_sha256 is None:
+                    raise ValueError(
+                        'Strict YubiKey HG2 signing requires two-phase ceremony: '
+                        'run --prepare-challenge first, then submit --challenge-sha256 <hex> with --webauthn-assertion <path>'
+                    )
+                want_ch = hex_digest(challenge_sha256, 'challenge_sha256')
+                if webauthn_assertion_path is None:
+                    raise ValueError(
+                        f'Strict YubiKey HG2 signing requires --webauthn-assertion <path> '
+                        f'for challenge_sha256={want_ch}'
+                    )
+                c_file = safe_path(folder, f'hg2-challenge-{want_ch[:16]}.json')
+                consumed_file = safe_path(folder, f'hg2-challenge-{want_ch[:16]}.consumed.json')
+                if not c_file.is_file():
+                    raise ValueError(f'unknown Strict HG2 challenge_sha256={want_ch[:16]}; run --prepare-challenge first')
+                if consumed_file.exists():
+                    raise ValueError('Strict HG2 challenge has already been consumed (replay rejected)')
+                pending = load_json(c_file)
+                fields(pending, {'schema', 'challenge_sha256', 'issued_at', 'expires_at', 'ballot'}, 'HG2 pending challenge')
+                if pending['schema'] != CHIP_HG2_CHALLENGE_SCHEMA or pending['challenge_sha256'] != want_ch:
+                    raise ValueError('corrupted or mismatched Strict HG2 pending challenge')
+                p_issued, p_expires = pending['issued_at'], pending['expires_at']
+                if type(p_issued) is not int or type(p_expires) is not int or p_expires <= p_issued:
+                    raise ValueError('invalid Strict HG2 pending challenge timestamps')
+                if now + 60 < p_issued:
+                    raise ValueError('Strict HG2 pending challenge issued_at is in the future')
+                if now > p_expires:
+                    raise ValueError('Strict HG2 challenge has expired; run --prepare-challenge again')
+                ballot = pending['ballot']
+                if (ballot.get('sequence') != seq or ballot.get('previous') != previous
+                        or ballot.get('decision') != human_decision
+                        or ballot.get('accepted_waiver_ids') != eval_res['accepted_waiver_ids']
+                        or ballot.get('override_recorded') != eval_res['override_recorded']
+                        or ballot.get('override_sha256') != eval_res['override_sha256']
+                        or canonical(ballot.get('subject')) != canonical(bound['subject'])):
+                    raise ValueError(
+                        'HG2 subject, freeze, candidate, ledger sequence, or decision changed since --prepare-challenge; '
+                        're-prepare a fresh challenge'
+                    )
+                challenge_hex = chip_hg2_challenge_sha256(owner, ballot)
+                if challenge_hex != want_ch:
+                    raise ValueError('recomputed Strict HG2 challenge_sha256 mismatch')
+                assertion = load_json(webauthn_assertion_path)
+                webauthn.verify_chip_hg2(owner, bytes.fromhex(challenge_hex), assertion)
+                proof: Any = assertion
+                # Atomically mark single-use challenge consumed before recording decision
+                personal.store(consumed_file, {
+                    'schema': 'prism.chip-hg2-challenge-consumed/v1',
+                    'challenge_sha256': want_ch,
+                    'consumed_at': now,
+                    'sequence': seq,
+                })
+            else:
+                ballot = {
+                    'schema': CHIP_HG2_BALLOT_SCHEMA,
+                    'sequence': seq,
+                    'previous': previous,
+                    'issued_at': now,
+                    'decision': human_decision,
+                    'lean_choice': eval_res['lean_choice'],
+                    'effect': eval_res['effect'],
+                    'accepted_waiver_ids': eval_res['accepted_waiver_ids'],
+                    'override_recorded': eval_res['override_recorded'],
+                    'override_sha256': eval_res['override_sha256'],
+                    'subject_sha256': bound['subject_sha256'],
+                    'subject': bound['subject'],
+                }
+                challenge_hex = chip_hg2_challenge_sha256(owner, ballot)
+                proof = _sign_trustful_hg2(root_path, owner, challenge_hex.encode('ascii'))
+
+            rec = {
+                'schema': CHIP_HG2_RECORD_SCHEMA,
+                'auth_mode': amode,
+                'recorded_at': now,
+                'ballot': ballot,
+                'proof': proof,
+            }
+            rec_file = safe_path(folder, f'hg2-decision-{seq:08d}.json')
             personal.store(rec_file, rec)
         return {
             'status': 'hg2_recorded',

@@ -5,7 +5,7 @@ from .oracle_scheduling import _run_frontier_scheduler, _run_wave_scheduler
 import os
 from pathlib import Path
 import time
-from typing import Any, Callable
+from typing import Any
 
 from prism_core.assurance import independent_reviewer
 from prism_core.canonical import canonical, commit_sha, digest, hex_digest
@@ -178,10 +178,12 @@ def run_work_oracle(
                 raise ValueError('oracle returned measurement for a different work_id')
             failed = False
         finally:
-            if launched_t0 and (charge.ms is not None or charge.unknown):
-                rec_ms = exec_cpu_ms if exec_cpu_ms is not None else charge.completed()
+            if launched_t0 and (charge.attempted or charge.launch_failed):
+                rec_ms = charge.completed()
+                if exec_cpu_ms is not None:
+                    rec_ms = exec_cpu_ms
                 compute_budget_status = accountant.record_single_work_completion(
-                    work_id, rec_ms, attempted=not charge.launch_failed)
+                    work_id, rec_ms, attempted=charge.attempted)
             if failed:
                 session.finish()  # accounted exception before any trial was produced
 
@@ -194,6 +196,7 @@ def run_work_oracle(
             'plan_sha256': plan_sha, 'oracle_cmd': oracle_cmd, 'oracle_tree_sha256': oracle_sha,
             'dut_sha256': dut_sha, 'changed_files': changed, 'gate': gate,
             'measurement': measurement, 'compute_budget_status': compute_budget_status,
+            'cpu_observations': accountant.telemetry.summary(),
         }
         if tc_env is not None:
             out['toolchain_provenance'] = tc_env['provenance']
@@ -204,7 +207,7 @@ def run_work_oracle(
                 trial_ledger=trial_ledger, root_path=root_path, plan=plan, budget=budget, compiled_graph=compiled_graph,
                 work_id=work_id, frozen_commit=frozen_commit, candidate_commit=candidate_commit,
                 dut_sha256=dut_sha, oracle_tree_sha256=oracle_sha, changed_files=changed,
-                gate=gate, measurement=measurement, spent_cpu_ms=accountant.state['spent_cpu_ms'],
+            gate=gate, measurement=measurement,
             ))
         if release:
             check_current(release)
@@ -252,7 +255,7 @@ def _dag_verification(
 
 def run_chip_dag(
     root: Path | str, frozen_revision: str, candidate_revision: str | None = None, *,
-    ci_verification: bool = False, pre_hg1_cpu_ms: Callable[[], int] | None = None, cpu_samples: Samples | None = None,
+    ci_verification: bool = False, cpu_samples: Samples | None = None,
     repo_id: int | None = None, allow_unfrozen_dry_run: bool = False, status_only: bool = False,
     receipts_in: Path | str | None = None, receipts_out: Path | str | None = None,
     trial_ledger: Path | str | None = None, budget_ledger: Path | str | None = None,
@@ -265,9 +268,6 @@ def run_chip_dag(
 ) -> dict[str, Any]:
     root_path = Path(root)
     frozen_commit, candidate_commit = commit_sha(frozen_revision), commit_sha(candidate_revision or frozen_revision)
-    if pre_hg1_cpu_ms is not None and (not allow_unfrozen_dry_run or candidate_commit != frozen_commit or repo_id is not None
-        or any(p is not None for p in (trial_ledger, budget_ledger, receipts_in, receipts_out))):
-        raise ValueError('Pre-HG1 CPU accounting requires a standalone unfrozen evidence pass')
     if not 1 <= int(max_workers) <= 8:
         raise ValueError('max_workers must be in [1, 8]')
     if scheduler not in ('frontier', 'wave'):
@@ -324,12 +324,10 @@ def run_chip_dag(
         accountant = BudgetAccountant(
             root_path=root_path, plan=plan, work_ids=work_ids, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
             receipts_in=receipts_in, receipts_out=receipts_out,
-            usage_verified=usage_verified, status_only=status_only, pre_hg1_cpu_ms=pre_hg1_cpu_ms,
+            usage_verified=usage_verified, status_only=status_only,
         )
         if release and not ci_verification:
             epoch_usage.bind(accountant, budget_ledger, frozen_commit, repo_id, plan)
-            if accountant.final_meter:
-                accountant.final_meter.search = accountant.state['spent_cpu_ms']
         emitter = init_progress_emitter(
             progress_emitter=progress_emitter, progress_out=progress_out, root_path=root_path, frozen_files=frozen_files,
             nodes=nodes, work_ids=work_ids, compiled_graph=compiled_graph, plan=plan, budget=budget,
@@ -435,6 +433,7 @@ def run_chip_dag(
             'failed_works': {k: v['gate'] for k, v in ctx.failed_works.items()},
             'integration_results': integration_results, 'meso_proposals': meso_proposals,
             'compiled_graph': {k: compiled_graph[k] for k in ('compiled_graph_sha256', 'critical_path_works', 'critical_path_ms', 'max_parallelism')},
+            'cpu_observations': accountant.telemetry.summary(),
             'frontier_trace': ctx.frontier_trace, 'dag_status': final_dag, 'compute_budget_status': final_budget_status,
         }
         if calibration is not None:

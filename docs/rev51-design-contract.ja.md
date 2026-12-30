@@ -58,7 +58,7 @@
 - `digital, integration` では `good, bad` を用意する。`numeric` はさらに `boundary, missing`、`waveform` は `boundary, missing, reference`、`pdk` は `pdk` が必要。検査担当は不良の選び方も監査に示す。
 - Runtime は `PRISM_STAGE=QUALIFICATION` で各検証器に `PRISM_CONTROL_INPUT` のファイルを渡す。例は `{"valid":true,"observations":{"value":1000}}`。入力に対する実際の計算結果を返す。申告だけの校正や、この処理による通常の対照試験の省略は認めない。
 - 検証器のバグ修正には従来の署名済み Oracle Amendment を使う。変更した実行ファイルと計画は一組で照合する。修正後の DAG は候補を測る前に校正を再実行する。合格済みの結果は修正世代、入力、検証器を照合して再利用する。正式な HG2 には新しい測定が要る。判定基準や理想化の変更は HG1 で再審査する。
-- 計算時間は `compute_budget.pre_hg1_max_cpu_minutes` と `max_cpu_minutes` で分ける。後者の内数として `hg2_cpu_minutes` を確保する。探索停止率も維持する。署名前の再測定は凍結コミットごとに累積する。CPU を計測できない実行は未確認とする。
+- CPU時間は工程とWorkごとの参考値。実測値と経過時間を分け、計測できない場合は未計測と表示する。Workの試行回数、変更回数、タイムアウト、隔離、プロセス回収は引き続き確認する。
 
 ### 凍結前の配布・会計設定
 
@@ -71,7 +71,7 @@ Linux または WSL で `gh`、OpenSSH、ユーザー名前空間を使える `b
 
 共有台帳を使う場合は初版配布前に、管理者が Linux 上で `/var/lib/prism/epoch-usage/<repository_id>-<凍結コミット40桁>.jsonl` を空の通常ファイルとして用意する。親ディレクトリは root 所有でグループ・その他から書込み不可とする。ファイルは root 所有、会計専用グループ、0660 とし、ファイルシステムの追記専用属性（`chattr +a`）を付ける。WSL ではこの属性を利用できる Linux 側の領域で確認する。既存ファイルの再作成や切り詰めをしない。起動後に会計が未確定になったときは、原記録と署名を保全し、確認が取れるまで正式実行を再開しない。
 
-未凍結案件で旧予算を使っている場合は金額・トークン設定を削除し、CPU 分と試行回数をプロジェクト責任者と再確認する。探索の相対重みは `failure_weight`、`target_gap_weight`、`stale_reverify_weight`、`min_net_evi` を使う。サービス利用や外部送信の許可は別途確認する。
+未凍結案件で旧予算を使っている場合は原本を保存したうえで、未凍結のコピーから旧 compute_budget と金額・トークン設定を削除し、試行回数と撤退条件をプロジェクト責任者と再確認する。探索の相対重みは `failure_weight`、`target_gap_weight`、`stale_reverify_weight`、`min_net_evi` を使う。サービス利用や外部送信の許可は別途確認する。
 
 検証器が欠測を検出する対照例は `expected_valid: false` とし、拒否理由に対応する観測値を指定する。正常例は正式測定と同じ形式で証拠を出力する。集計形式 `condition-values/v1` に独立検証を指定するときは、計算済みの結果と分けて一次入力のファイル名を `independent_input` に設定する。
 
@@ -84,7 +84,7 @@ Linux または WSL で `gh`、OpenSSH、ユーザー名前空間を使える `b
 - 配布後、管理側で確定コミットを取得し、ローカルでも同じ Git オブジェクトを取得する。最新版を確認できないときは正式測定に使えない。台帳や版の明示引数で上書きできない。
 - 管理者が `python3 tools/recheck_work_prs.py REPOSITORY_ID TIP --rerun` で旧世代の検査を再依頼する。`TIP` は完全なコミット SHA。`--rerun` なしで再確認し、対象 PR がすべて現行世代で成功した後にマージを再開する。対象を確認できない PR はベースを更新して再検査する。
 
-未配布の修正は、資源を確認して同じ署名済み変更を再度ステージできる。取り消すときは配布を止め、管理者が `oracle-amend list --json` の対象レコードの `record_sha256` を照合する。既存の `oracle-amend approve --amendment FILE` に `schema` が `prism.cancel-pending-amendment/v1` で、`frozen_commit`、`cancelled_sha256`、`reason` を含む JSON を渡す。公開済み世代直後の未配布の 1 件だけを対象にする。署名付きの取消履歴を追記し、修正回数や使用済み CPU は戻さない。古いステージ済みファイルは配布しない。
+未配布の修正は、資源を確認して同じ署名済み変更を再度ステージできる。取り消すときは配布を止め、管理者が `oracle-amend list --json` の対象レコードの `record_sha256` を照合する。既存の `oracle-amend approve --amendment FILE` に `schema` が `prism.cancel-pending-amendment/v1` で、`frozen_commit`、`cancelled_sha256`、`reason` を含む JSON を渡す。公開済み世代直後の未配布の 1 件だけを対象にする。署名付きの取消履歴を追記し、修正回数は戻さない。古いステージ済みファイルは配布しない。
 
 ## HG2 で確認すること
 

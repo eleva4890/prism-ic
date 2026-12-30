@@ -100,7 +100,7 @@ class Phase2B1CheckStagesTests(unittest.TestCase):
             waived_stages={'drc': 'external drc', 'lvs': 'external lvs', 'pex_post_sim': 'external pex'})
         def layer0():
             return build_chip_layer0_signoff(dag_report=dag, hg1_manifest=man, plan=plan, budget=budget,
-                candidate_id='cand_003', official_ci_run_id='ci-1', spent_cpu_minutes=0,
+                candidate_id='cand_003', official_ci_run_id='ci-1', attempts_used=0,
                 dag_nodes_def=nodes)
         audit = _audit(verdict='PASS_TO_HUMAN', findings=[], waivers=[])
         self.assertIn('UNVERIFIED', hg2_review_md(build_manifest(layer0(), audit, MODELS), audit))
@@ -173,10 +173,6 @@ class Phase2B1CheckStagesTests(unittest.TestCase):
                 },
             },
             'integration_gate': ig_cfg,
-            'compute_budget': {
-                'max_cpu_minutes': 120,
-                'reserve_pct': 15, 'warn_pct': 70, 'stop_pct': 95,
-            },
             'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 20, 'max_oracle_failures': 3},
         }
         budget = {'allocations': {'W_a': {'area_um2': 500}}}
@@ -223,7 +219,7 @@ class Phase2B1CheckStagesTests(unittest.TestCase):
         layer0 = build_chip_layer0_signoff(
             dag_report=dag_report, hg1_manifest=manifest, plan=plan, budget=budget,
             candidate_id='cand_1', official_ci_run_id='ci-1',
-            spent_cpu_minutes=0, dag_nodes_def=nodes,
+            attempts_used=0, dag_nodes_def=nodes,
         )
         self.assertFalse(layer0['all_can_tapeout'])
         top_row = [n for n in layer0['nodes'] if n['id'] == 'I_top'][0]
@@ -242,7 +238,7 @@ class Phase2B1CheckStagesTests(unittest.TestCase):
         layer0_w = build_chip_layer0_signoff(
             dag_report=dag_w, hg1_manifest=man_w, plan=plan_w, budget=budget_w,
             candidate_id='cand_1', official_ci_run_id='ci-1',
-            spent_cpu_minutes=0, dag_nodes_def=nodes_w,
+            attempts_used=0, dag_nodes_def=nodes_w,
         )
         self.assertTrue(layer0_w['all_can_tapeout'], layer0_w['hard_blockers'])
         top_w = [n for n in layer0_w['nodes'] if n['id'] == 'I_top'][0]

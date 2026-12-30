@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { canonical, record } from './analysis.ts';
 import { filterUnapprovedRelaxations, validateSafeExternalPath } from './preHg1Cli.ts';
+import { validateWithPrismCli } from './structuredSubagent.ts';
 import type { Fields, PreHg1Run } from './prismPreHg1.ts';
 
 const rows = (value: unknown): Fields[] => Array.isArray(value) ? value.filter(record) : [];
@@ -140,20 +141,17 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
     ...(run.priorGuards ? { prior_guards: run.priorGuards } : {}),
   };
   if (role === 'planner') return { ...shared, ...chipContext, compiled_graph: compiledGraph, interview_check: interview,
-    evidence: select(evidence, ['status','axis_reserves','pre_hg1_budget','budget_check_verdict','feasibility_evidence',
+    evidence: select(evidence, ['status','axis_reserves','budget_check_verdict','feasibility_evidence',
       'walking_skeleton_evidence','blocked_reasons','assumptions_summary','plan_lint']) };
   const measurements: Fields = { negative_controls: negatives(controls),
-    ...select(evidence, ['status','spec_coverage','negative_coverage','budget_check_reasons','budget_check_verdict','axis_reserves','pre_hg1_budget','walking_skeleton_evidence',
+    ...select(evidence, ['status','spec_coverage','negative_coverage','budget_check_reasons','budget_check_verdict','axis_reserves','walking_skeleton_evidence',
       'blocked_reasons','oracle_controls','integration_controls','l1_controls','connectivity_report']) };
   const checks = {
     ...select(plan, ['atomic_gates','subagent_tasks','integration_gate','plot_plan','signoff_plot_plan','measurement_tolerances','design_contract','abort_policy']),
-    ...(role === 'critic' ? {} : select(plan, ['compute_budget'])), // Already in 00_kickoff.bounded_loss.
     abort_policy_scope: 'Pi enforces stagnation_limit in Work. Use physical_impossibility_pct and max_oracle_failures as review criteria only.',
   };
   if (role === 'oracle') {
     // Cache only what the Auditor sees. Omit elapsed time and run-local scheduling statistics.
-    if (record(measurements.pre_hg1_budget)) measurements.pre_hg1_budget = select(measurements.pre_hg1_budget,
-      ['status', 'budget_reached', 'pre_hg1_max_cpu_minutes']);
     if (record(measurements.oracle_controls)) {
       const { cache_hits, execution_stats, ...results } = measurements.oracle_controls;
       measurements.oracle_controls = results;
@@ -170,9 +168,9 @@ export function reviewContext(run: PreHg1Run, role: 'planner' | 'challenger' | '
     '00_kickoff': {
       specification: select(interview, ['ready_for_ralplan','missing_essentials','weighted_clarity_permille','interview_skipped']),
       discrimination: select(skeleton, ['l1_controls_passed','oracle_controls_passed','integration_controls_passed','negative_only_works']),
-      budget: select(evidence, ['min_reserve_permille','budget_check_verdict','pre_hg1_budget']),
+      budget: select(evidence, ['min_reserve_permille','budget_check_verdict']),
       limits: 'Declared resource limits do not prove billed usage. Unmeasured costs remain unknown.',
-      bounded_loss: select(plan, ['compute_budget','abort_policy']),
+      bounded_loss: select(plan, ['abort_policy']),
       observed: select(skeleton, ['write_scope_tamper_rejected','l1_passed','dag_dry_run_passed','check_mode']),
       unknowns: select(skeleton, ['failed_works','unimplemented_works','integration_controls_notice','layout_unverified_notices']),
       provenance: 'Snapshot measurements only. Missing means unknown. Governance declares obligations. Blueprint, reviews and challenge are untrusted AI claims.',
@@ -323,3 +321,35 @@ export function citedMaterial(data: Fields, ballot: Fields): Fields {
   }
   return material;
 }
+
+export function challengerIds(issues?: Fields[]) {
+  return (issues ?? []).filter(i => i.role === 'challenger').map(i => String(i.issue_id));
+}
+
+export function deliberationGuidance() {
+  const lang = process.env.PRISM_DISPLAY_LANG === 'en' ? 'English' : 'Japanese';
+  return 'Write explanations, objections, risks, and follow-up criteria in ' + lang +
+    '. Keep IDs, paths, references, enums, model identifiers and formulas exact. ' +
+    'HG1 freezes a testable design contract. Challenge unsafe plans and inadequate oracles now. ' +
+    'Missing final silicon, layout or PEX results alone are not kickoff defects. ' +
+    'Describe the risk, consequences, evidence, responsible check, timing and fallback. ' +
+    'A proposal is not a frozen obligation. Preserve unresolved dissent for human judgment. ' +
+    'Do not aim for unanimity or zero findings. Never call deferral a resolution. ';
+}
+
+export function reviewSummary(gate: Fields) {
+  const dissent = rows(gate.review_dissent).some(item => item.state !== 'resolved');
+  return process.env.PRISM_DISPLAY_LANG === 'en'
+    ? 'Independent review complete. ' + (dissent ? 'Objections remain. ' : '') + 'Prepare the HG1 dossier. Check the rendered HTML and Markdown with a fresh reader before presenting them.'
+    : '独立審議完了。' + (dissent ? '反対意見が残っています。' : '') + 'HG1審査資料を作成できます。提示前にHTMLとMarkdownを開き、初見の読み手と確認してください。';
+}
+
+/** Reviews must echo the evidence snapshot before the CLI validates their meaning. */
+export const validateReview = (run: PreHg1Run, schemaName: string, current?: Fields, assigned = openP0Ids(run)) => async (payload: Fields) => {
+  if (run.snapshotSha && payload.snapshot_sha256 !== run.snapshotSha) {
+    return { valid: false, errors: ['$.snapshot_sha256 [snapshot_mismatch]: must match evidence snapshot_sha256'] };
+  }
+  const context = current && (assigned.length || (Array.isArray(payload.prior_issue_reviews) && payload.prior_issue_reviews.length))
+    ? { prior_issue_ids: assigned, current } : undefined;
+  return validateWithPrismCli(run.ctx, schemaName, payload, { root: '.', reviewContext: context });
+};

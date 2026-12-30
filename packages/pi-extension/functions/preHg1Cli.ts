@@ -270,7 +270,7 @@ export async function runDeterministicEvidence(
   minReservePermille: number | null,
   maxWorkers: number,
   timeouts: { oracleSec: number; evidenceMs: number },
-  opts?: { checkMode?: 'full' | 'fast'; cacheDir?: string | null; noCache?: boolean; preHg1BudgetLedger?: string | null; intentPath?: string | null },
+  opts?: { checkMode?: 'full' | 'fast'; cacheDir?: string | null; noCache?: boolean; intentPath?: string | null },
 ): Promise<Record<string, JsonValue>> {
   const baseEnv = cliEnvironment();
   const env: Record<string, string> = {
@@ -298,10 +298,6 @@ export async function runDeterministicEvidence(
   if (opts?.intentPath) {
     env.PRISM_INTENT_PATH = opts.intentPath;
     cmd += ' --intent "$PRISM_INTENT_PATH"';
-  }
-  if (opts?.preHg1BudgetLedger) {
-    env.PRISM_PRE_HG1_BUDGET_LEDGER = opts.preHg1BudgetLedger;
-    cmd += ' --pre-hg1-budget-ledger "$PRISM_PRE_HG1_BUDGET_LEDGER"';
   }
   const res = await ctx.shell(cmd, { timeoutMs: timeouts.evidenceMs, env });
   if (res.exitCode !== 0 && res.exitCode !== 1) {

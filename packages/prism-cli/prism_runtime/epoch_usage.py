@@ -5,7 +5,7 @@ from pathlib import Path
 from .pre_hg1_ledger import accounting_home
 
 from .git_snapshot import require_external
-from .pre_hg1_ledger import read_cpu_state, write_pre_hg1_cpu_ledger
+from .pre_hg1_ledger import read_attempt_checkpoint, write_attempt_checkpoint
 
 
 def ledger(root, explicit, plan):
@@ -23,7 +23,7 @@ def ledger(root, explicit, plan):
 
 
 def _auth(path):
-    return path.with_name(path.name + '.cpu-auth')
+    return path.with_name(path.name + '.attempt-auth')
 
 
 def _subject(path, frozen, repo):
@@ -66,14 +66,14 @@ def _remember(frozen, repo, state):
     # The local guard is separate from the portable accounting files. An older
     # signed bundle cannot replace usage this principal already wrote or saw.
     target = _floor(frozen, repo)
-    prior = read_cpu_state(target)
-    keys = ('spent_cpu_ms', 'attempts_used')
+    prior = read_attempt_checkpoint(target)
+    keys = ('attempts_used',)
     current = {k: state.get(k, 0) for k in keys}
     current.update({'work.' + wid: n for wid, n in state.get('attempts_by_work', {}).items()})
     if any(current.get(k, 0) < n for k, n in prior.get('timings', {}).items()):
         raise ValueError('compute_budget_unverified: rolled back Epoch accounting')
     if current != prior.get('timings'):
-        write_pre_hg1_cpu_ledger(target, current['spent_cpu_ms'], timings=current)
+        write_attempt_checkpoint(target, current['attempts_used'], timings=current)
 
 
 def _checkpoint(path):
@@ -113,18 +113,18 @@ def _journal(repo, frozen, state, *, append=False, initializing=False):
             if info.st_size:
                 raise ValueError('compute_budget_unverified: shared journal already initialized')
             return
-        current = dict(cpu=state['spent_cpu_ms'], attempts=state['attempts_used'],
+        current = dict(attempts=state['attempts_used'],
                        works=state['attempts_by_work'])
         last = None
         for line in stream:
             row = parse_json(line)
-            if (last and (row['cpu'] < last['cpu'] or row['attempts'] < last['attempts']
+            if (last and (row['attempts'] < last['attempts']
                           or any(row['works'].get(k, 0) < n for k,n in last['works'].items()))):
                 raise ValueError('non-monotonic shared Epoch journal')
             last = row
         if current == last:
             return
-        if not append or (last and (current['cpu'] < last['cpu'] or current['attempts'] < last['attempts']
+        if not append or (last and (current['attempts'] < last['attempts']
                            or any(current['works'].get(k, 0) < n for k,n in last['works'].items()))):
             raise ValueError('compute_budget_unverified: rolled back or incomplete shared accounting')
         stream.write(canonical(current) + b'\n')
@@ -161,10 +161,10 @@ def inspect(path, frozen, repo, plan):
             raise ValueError('unrecognized accounting signer')
         _verify_bytes(pub, canonical(record), envelope['signature'], namespace=_NAMESPACE)
     else:
-        record = read_cpu_state(auth)
+        record = read_attempt_checkpoint(auth)
     state, _ = validate_accounting_document(parse_json(path.read_bytes()), epoch=1)
     if (record.get('timings') != _subject(path, frozen, repo)
-            or record.get('spent_cpu_ms') != state['spent_cpu_ms']):
+            or record.get('attempts_used') != state['attempts_used']):
         raise ValueError('compute_budget_unverified: unauthenticated search ledger')
     if signers and 'repository_id' in plan['design_contract']['distribution']:
         _journal(repo, frozen, state)
@@ -175,7 +175,7 @@ def inspect(path, frozen, repo, plan):
 def bind(accountant, path, frozen, repo, plan, *, initial=False):
     if not initial or path.exists() or _auth(path).exists() or _floor(frozen, repo).exists():
         state = inspect(path, frozen, repo, plan)
-        if state['spent_cpu_ms'] > accountant.state['spent_cpu_ms']:
+        if state['attempts_used'] > accountant.state['attempts_used']:
             raise ValueError('compute_budget_unverified: stale Epoch usage')
     signers = accounting_signers(plan)
     if signers and not (accountant.status_only or accountant.final_meter):
@@ -201,17 +201,17 @@ def seal(accountant):
     if not hasattr(accountant, 'epoch_binding'):
         return
     path, frozen, repo, signers = accountant.epoch_binding
-    total = accountant.state['spent_cpu_ms']
+    total = accountant.state['attempts_used']
     scope = _subject(path, frozen, repo)
     _remember(frozen, repo, accountant.state)
     if not signers:
-        write_pre_hg1_cpu_ledger(_auth(path), total, timings=scope)
+        write_attempt_checkpoint(_auth(path), total, timings=scope)
         return
     from tempfile import NamedTemporaryFile
     from prism_core.canonical import canonical
     from .ledger_signing import _sign_bytes, _verify_bytes
     key, pub = _writer(signers)
-    record = dict(spent_cpu_ms=total, timings=scope)
+    record = dict(attempts_used=total, timings=scope)
     signature = _sign_bytes(key, canonical(record), namespace=_NAMESPACE)
     _verify_bytes(pub, canonical(record), signature, namespace=_NAMESPACE)
     envelope = canonical(dict(public_key=pub, record=record, signature=signature))

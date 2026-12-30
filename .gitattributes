@@ -10,3 +10,4 @@ tools/worker/** text eol=lf
 formal/** text eol=lf
 *.md text eol=lf
 docs/epoch-protocol.json text eol=lf
+toolchains/recipes/**/*.json text eol=lf

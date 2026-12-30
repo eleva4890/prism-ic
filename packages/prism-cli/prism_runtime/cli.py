@@ -105,6 +105,8 @@ def _build_parser() -> argparse.ArgumentParser:
             'interview',
             help='run a Stage-1 specification interview lifecycle action (start/status/answer/diff/resume/export) with external ledgers',
         ),
+        'hg1-precheck': commands.add_parser('hg1-precheck', help='inspect HG1 preparation without executing a verifier'),
+        'work-controls': commands.add_parser('work-controls', help='run one isolated control pair for diagnosis only'),
         'ralplan-evidence': commands.add_parser(
             'ralplan-evidence',
             help='run Feasibility Study, Walking Skeleton, and write_scope tamper probe in read-only sandbox',

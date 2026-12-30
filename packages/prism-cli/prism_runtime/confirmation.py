@@ -185,7 +185,6 @@ def _v1_subject(
                 or l1.get('oracle_cmd') != raw_plan['design_contract'].get('qualification_cmd', 'verify/run_l1.py')
                 or digest(hg1_manifest.get('g1_measurement')) != digest(meas)
                 or ralplan['iterations'][-1]['walking_skeleton_evidence']['l1_measurement_sha256'] != digest(meas)
-                or hg1_manifest.get('hg2_cpu_minutes') != raw_plan['compute_budget']['hg2_cpu_minutes']
                 or digest(hg1_manifest.get('design_contract')) != digest(raw_plan['design_contract'])
                 or hg1_manifest.get('design_contract_sha256') != digest(raw_plan['design_contract'])):
             raise ValueError('HG1 contract or G1 measurement changed')

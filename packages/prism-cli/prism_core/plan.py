@@ -75,26 +75,6 @@ def _int_range(value, label, low, high):
 
 
 def _validate_compute_and_abort(plan):
-    cb = plan['compute_budget']
-    from .compute_budget import reject_legacy_budget
-    reject_legacy_budget(cb)
-    allowed_cb = {'max_cpu_minutes', 'reserve_pct', 'warn_pct', 'stop_pct'}
-    if isinstance(cb, dict) and 'pre_hg1_max_cpu_minutes' in cb:
-        allowed_cb.add('pre_hg1_max_cpu_minutes')
-    if isinstance(cb, dict) and 'hg2_cpu_minutes' in cb:
-        allowed_cb.add('hg2_cpu_minutes')
-    fields(cb, allowed_cb, 'compute_budget')
-    _int_range(cb['max_cpu_minutes'], 'compute_budget.max_cpu_minutes', 1, 1_000_000)
-    if 'pre_hg1_max_cpu_minutes' in cb:
-        _int_range(cb['pre_hg1_max_cpu_minutes'], 'compute_budget.pre_hg1_max_cpu_minutes', 1, 1_000_000)
-    if 'hg2_cpu_minutes' in cb:
-        _int_range(cb['hg2_cpu_minutes'], 'hg2_cpu_minutes', 1, cb['max_cpu_minutes'] - 1)
-    _int_range(cb['reserve_pct'], 'compute_budget.reserve_pct', 5, 40)
-    warn = _int_range(cb['warn_pct'], 'compute_budget.warn_pct', 10, 99)
-    stop = _int_range(cb['stop_pct'], 'compute_budget.stop_pct', 50, 100)
-    if warn >= stop:
-        raise ValueError('compute_budget.warn_pct must be less than stop_pct')
-
     ap = plan['abort_policy']
     fields(ap, {'stagnation_limit', 'physical_impossibility_pct', 'max_oracle_failures'}, 'abort_policy')
     _int_range(ap['stagnation_limit'], 'abort_policy.stagnation_limit', 1, 10)
@@ -104,7 +84,9 @@ def _validate_compute_and_abort(plan):
 
 def validate_plan(plan, nodes, budget=None, *, epoch=1):
     """Verify DevelopmentPlan matches the compiled DAG, write_scope, budget axes, and compute/abort policy."""
-    allowed_top = {'schema', 'epoch', 'dag', 'atomic_gates', 'subagent_tasks', 'compute_budget', 'abort_policy'}
+    allowed_top = {'schema', 'epoch', 'dag', 'atomic_gates', 'subagent_tasks', 'abort_policy'}
+    if isinstance(plan, dict) and 'compute_budget' in plan:
+        raise ValueError('Legacy compute_budget: preserve the original and remove this field in an unfrozen copy. Reconfirm max_attempts and abort_policy. Use the pinned engine for frozen projects.')
     if isinstance(plan, dict) and 'signoff_plot_plan' in plan:
         allowed_top.add('signoff_plot_plan')
     if isinstance(plan, dict) and 'regret_policy' in plan:

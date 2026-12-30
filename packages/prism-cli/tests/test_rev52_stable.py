@@ -125,15 +125,15 @@ class StableContract(unittest.TestCase):
             self.assertIn('relaxed', [k for _, k, *_ in classify(dict(requirements={'R': before}),
                                                                 dict(requirements={'R': dict(before, **change)}))])
 
-    def test_hg2_limit_at_completion_and_admission(self):
-        from prism_runtime.oracle_cpu import FinalMeter
-        meter = FinalMeter(90, 90*60000, {}, Path('unused'), search=10*60000, total=100*60000)
-        meter.check(completed=True)
-        with self.assertRaises(ValueError):
-            meter.check()
-        meter.prior += 1
-        with self.assertRaises(ValueError):
-            meter.check(completed=True)
+    def test_observation_status_is_separate_from_admission(self):
+        from prism_runtime.oracle_cpu import Observations
+        timing = Observations()
+        timing.add('A', None)
+        self.assertEqual(timing.summary()['status'], 'unknown')
+        timing.add('B', 9000000)
+        self.assertEqual(timing.summary()['status'], 'partial')
+        self.assertEqual(timing.summary()['cpu_ms'], 9000000)
+        self.assertEqual(timing.summary()['by_node']['B']['status'], 'complete')
 
     def test_bulk_review_preserves_failures_and_omissions(self):
         from prism_runtime.chip_audit import compact_facts

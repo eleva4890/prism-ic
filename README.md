@@ -83,7 +83,7 @@ The engineering view expands the vertical axis to show the worst point below the
 4. **Deterministic CI/CD, Guard Hooks, Structured Output & Evidence Graph**:
    Subjective AI judgment is excluded from pass/fail decisions. Runtime Pi Guard Hooks strip arbitrary shell and filesystem tools from subagents; terminating results are quarantined through **canonical integer JSON Schemas** with bounded schema-only repair (`prism schema`); frozen `verify/` testbenches execute read-only (`0o400`/`0o500`) in isolated sandboxes and CI; and the 2-tier **Evidence Graph $G$** (`P = T(G, Q, H)`) structurally forbids `origin: ai_unverified` prose from emitting `verifies` edges or hiding risks.
 5. **Walking Skeleton (`G1`) & Dual-Layer Budget Governance**:
-   Early-to-late rework risk is mitigated before exploration begins. Every `Work` unlock path is dominated by `G1_walking_skeleton` (end-to-end PDK/EDA flow readiness check + Feasibility Study requiring `>= 15%` physical reserve), while exact integer **Physical Budgets** (`Sum` / `RSS` conservation with protected reserves) and **Compute Budgets** (token / CPU / USD caps and abort thresholds) help reduce the risk of exceeding area, power, or cost limits.
+   Early-to-late rework risk is mitigated before exploration begins. Every `Work` unlock path is dominated by `G1_walking_skeleton` (end-to-end PDK/EDA flow readiness check + Feasibility Study requiring `>= 15%` physical reserve), while exact integer **Physical Budgets** (`Sum` / `RSS` conservation with protected reserves) and **per-Work attempt limits and abort criteria** govern exploration. CPU time is reported for reference only.
 6. **Explicit 3-Tier Loops on the DAG (Bayesian Uncertainty Reduction & Regret Minimization)**:
    Three nested loops improve quality iteratively without introducing cycles into the outer DAG: **Micro Loop** (intra-Work sizing & layout↔PEX convergence recorded in an external hash-chained Trial Ledger), **Meso Loop** (bounded Level-1 inter-Work budget slack transfer accounting for downstream `Stale` rework cost), and **Macro Loop** (cross-Epoch architecture pivot, EDV guard distillation, and killer-corner prior calibration). Loop termination and escalation are governed by conjugate Bayesian uncertainty reduction and **Expected Regret Minimization** ($\Delta \mathfrak{R} = \text{EVI} - c$).
 7. **Strict Subagent Privilege Separation**:
@@ -190,6 +190,8 @@ See [Agent Onboarding](docs/agent-onboarding.md) for the full 4-step handoff fro
 | License, security & maintenance | [Apache-2.0 License](LICENSE) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Agent Rules](AGENTS.md) · [Contributing & Release](CONTRIBUTING.md) |
 
 ## Current Scope
+
+**HG1 lets the design authority decide which risks to accept before exploration.** Mechanical prerequisites must pass. Reviewers may dissent. Approval requires explicit acceptance of serious objections and unresolved assumptions. Freeze the scope, owner, evidence and closure criteria for later checks. HG2 checks each adopted obligation against the final candidate. Audit suggestions alone create no obligation.
 
 New generic-chip freezes require a [design contract and signed verifier distribution](docs/rev51-design-contract.ja.md) in Epoch 1. This path is experimental. Keep existing freezes on their pinned engine. Diagnosis and interview can start before the contract is complete.
 

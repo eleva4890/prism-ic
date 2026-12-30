@@ -82,10 +82,6 @@ def _sample_plan():
             'W_a': {'write_scope': ['workspace/cells/W_a/dut.sp'], 'architect': 'a', 'builder': 'b', 'reviewer': 'r', 'max_attempts': 2, 'escalation': 'e'},
             'W_b': {'write_scope': ['workspace/cells/W_b/dut.sp'], 'architect': 'a', 'builder': 'b', 'reviewer': 'r', 'max_attempts': 2, 'escalation': 'e'},
         },
-        'compute_budget': {
-            'max_cpu_minutes': 60,
-            'reserve_pct': 15, 'warn_pct': 70, 'stop_pct': 90,
-        },
         'abort_policy': {'stagnation_limit': 3, 'physical_impossibility_pct': 20, 'max_oracle_failures': 2},
         'max_oracle_amendments': 2,
     }
@@ -96,7 +92,7 @@ class Round1OracleAmendmentSecurityTests(unittest.TestCase):
         dag = _sample_dag()
         base_plan = _sample_plan()
         mutated = json.loads(json.dumps(base_plan))
-        mutated['compute_budget']['max_cpu_minutes'] = 999_999
+        mutated['compute_budget'] = {'max_cpu_minutes': 999_999}
         amend = {
             'schema': AMENDMENT_SCHEMA,
             'amendment_id': 'AMD-PLAN-1',
@@ -247,7 +243,7 @@ class Round1FreshReceiptAndHg2CoreTests(unittest.TestCase):
             dag_report=dag_report,
             hg1_manifest={'schema': 'prism.hg1-manifest/v1', 'project': 'p', 'epoch': 1, 'commit_sha': 'a' * 40, 'plan_sha256': p_sha},
             plan=plan, budget=budget, candidate_id='cand_1', official_ci_run_id='ci-1',
-            spent_cpu_minutes=0, dag_nodes_def=dag,
+            attempts_used=0, dag_nodes_def=dag,
         )
         self.assertTrue(l0['all_can_tapeout'], (l0['hard_blockers'], l0['nodes'], l0['must_checks']))
         self.assertEqual(
@@ -314,16 +310,16 @@ class Round1FreshReceiptAndHg2CoreTests(unittest.TestCase):
     def test_rb1_06_07_10_11_diff_catches_budget_tolerance_duplicate_line_and_non_py(self) -> None:
         p1 = _sample_plan()
         p2 = json.loads(json.dumps(p1))
-        p2['compute_budget']['pre_hg1_max_cpu_minutes'] = 30
+        p2['abort_policy']['stagnation_limit'] = 3
         p3 = json.loads(json.dumps(p2))
-        p3['compute_budget']['pre_hg1_max_cpu_minutes'] = 60
+        p3['abort_policy']['stagnation_limit'] = 6
         p3['max_oracle_amendments'] = 5
         d_bud = compute_pre_hg1_condition_diff(
             {'governance/plan.json': canonical(p2)},
             {'governance/plan.json': canonical(p3)},
         )
         self.assertTrue(d_bud['relaxation_detected'])
-        self.assertTrue(any('pre_hg1_max_cpu_minutes' in r['target'] for r in d_bud['relaxations']))
+        self.assertTrue(any('stagnation_limit' in r['target'] for r in d_bud['relaxations']))
         self.assertTrue(any('max_oracle_amendments' in r['target'] for r in d_bud['relaxations']))
 
         # RB1-10: deleting one copy of a duplicate guard line is detected
@@ -421,7 +417,7 @@ class Round1FreshReceiptAndHg2CoreTests(unittest.TestCase):
         # RB2-01: Adding pre_hg1_max_cpu_minutes above implicit default (max(15, 60//10)=15) is relaxation
         p1 = _sample_plan()
         p2 = json.loads(json.dumps(p1))
-        p2['compute_budget']['pre_hg1_max_cpu_minutes'] = 50
+        p2['abort_policy']['stagnation_limit'] += 5
         d = compute_pre_hg1_condition_diff(
             {'governance/plan.json': canonical(p1)},
             {'governance/plan.json': canonical(p2)},
@@ -554,12 +550,9 @@ class Round3AndRetest8SecurityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'at least 32'):
                 resolve_runtime_hmac_key()
 
-    def test_ra3_01_rc3_01_k50_pre_hg1_budget_ledger_accumulates_halts_and_renders_kickoff(self) -> None:
+    def test_pre_hg1_observations_do_not_require_a_ledger(self):
         from prism_runtime import cli as prism_cli
-        from prism_runtime.pre_hg1_bundle import compile_hg1_pdr_bundle
-        from prism_runtime.pre_hg1_ledger import read_pre_hg1_cpu_ledger, write_pre_hg1_cpu_ledger
-        from prism_runtime.pre_hg1_runner import run_ralplan_evidence_pass
-        from tests.test_pre_hg1 import _build_ralplan_from_evidence, _init_chip_repo, _sample_intent
+        from tests.test_pre_hg1 import _init_chip_repo
 
         with tempfile.TemporaryDirectory(prefix='prism-r3-bud-', dir='/tmp') as td:
             root = Path(td) / 'chip'
@@ -570,56 +563,18 @@ class Round3AndRetest8SecurityTests(unittest.TestCase):
 
             rc1 = prism_cli.main([
                 'ralplan-evidence', '--root', str(root), '--revision', sha,
-                '--pre-hg1-budget-ledger', str(ledger), '--output', str(out1), '--json',
+                '--output', str(out1), '--json',
             ])
             self.assertEqual(rc1, 0)
-            ms1 = read_pre_hg1_cpu_ledger(ledger)
-            self.assertGreater(ms1, 0)
-
-            rc2 = prism_cli.main([
-                'ralplan-evidence', '--root', str(root), '--revision', sha,
-                '--pre-hg1-budget-ledger', str(ledger), '--output', str(out2), '--json',
-            ])
+            rc2 = prism_cli.main(['ralplan-evidence', '--root', str(root), '--revision', sha,
+                                  '--output', str(out2), '--json'])
             self.assertEqual(rc2, 0)
-            ms2 = read_pre_hg1_cpu_ledger(ledger)
-            self.assertGreater(ms2, ms1)
-
-            from unittest.mock import patch
-            from prism_runtime.pre_hg1_ledger import exclusive_cpu_ledger
-            with exclusive_cpu_ledger(ledger), self.assertRaisesRegex(ValueError, 'already in use'):
-                run_ralplan_evidence_pass(root, sha, pre_hg1_budget_ledger=ledger)
-            with patch('prism_runtime.pre_hg1_runner._run_feasibility', side_effect=ValueError('oracle error')):
-                with self.assertRaisesRegex(ValueError, 'oracle error'):
-                    run_ralplan_evidence_pass(root, sha, pre_hg1_budget_ledger=ledger)
-            self.assertGreater(read_pre_hg1_cpu_ledger(ledger), ms2)
-            ledger.unlink()
-            with self.assertRaisesRegex(ValueError, 'missing previously used'):
-                run_ralplan_evidence_pass(root, sha, pre_hg1_budget_ledger=ledger)
-
-            # Kickoff Authorization Card renders real spent minutes (not 0 / 未計測)
-            ev2 = json.loads(out2.read_text(encoding='utf-8'))
-            intent = _sample_intent(1)
-            ralplan = _build_ralplan_from_evidence(intent, ev2)
-            write_pre_hg1_cpu_ledger(ledger, 7 * 60_000)
-            bundle = compile_hg1_pdr_bundle(
-                root=root, intent_spec=intent, ralplan=ralplan, revision=sha, pre_hg1_budget_ledger=ledger,
-            )
-            self.assertIn('7 / 18 CPU min', bundle['review_md'])
-
-            # Pre-check halts BEFORE running oracles when cap is already reached
-            write_pre_hg1_cpu_ledger(ledger, 18 * 60_000)
-            with patch('prism_runtime.pre_hg1_runner._check_contract', side_effect=AssertionError('cap must take precedence')):
-                halted = run_ralplan_evidence_pass(root, sha, pre_hg1_budget_ledger=ledger)
-            self.assertEqual(halted['status'], 'MECHANICAL_BLOCKED')
-            self.assertEqual(halted['blocked_reasons'][0]['code'], 'PRE_HG1_BUDGET_REACHED')
-            self.assertTrue(halted.get('unverified_works'))
-
-            # Tampered ledger (edited spent_cpu_ms without HMAC key) MUST fail closed
-            raw_doc = json.loads(ledger.read_text(encoding='utf-8'))
-            raw_doc['spent_cpu_ms'] = 1
-            ledger.write_text(json.dumps(raw_doc), encoding='utf-8')
-            with self.assertRaisesRegex(ValueError, 'HMAC'):
-                read_pre_hg1_cpu_ledger(ledger)
+            for output in (out1, out2):
+                ev = json.loads(output.read_bytes())
+                self.assertEqual(ev['status'], 'EVIDENCE_READY')
+                self.assertIn('cpu_observations', ev)
+                self.assertNotIn('pre_hg1_budget', ev)
+            self.assertFalse(ledger.exists())
 
     def test_ra3_02_hg2_layer0_amendments_folder_requires_pinned_fingerprint(self) -> None:
         from prism_runtime.hg2_chip import build_layer0_from_dag

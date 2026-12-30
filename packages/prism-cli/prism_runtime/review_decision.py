@@ -41,7 +41,8 @@ def actions(s, m, *, brief=False):
         if not action.get('available'):
             state = tr('gate.unavailable')
             effect = (
-                tr('gate.all_mandatory_conditions_must_be_met')
+                tr('contract.prepare') if key == 'APPROVE_SPEC_FREEZE' and s.get('preparation_only')
+                else tr('gate.all_mandatory_conditions_must_be_met')
                 if key == 'APPROVE_SPEC_FREEZE'
                 or (key == 'APPROVE_TAPEOUT' and (s.get('mechanical_blocker_count') or s['pending_checks']))
                 else tr('gate.overriding_the_independent_review_requires_a')
@@ -123,11 +124,6 @@ def trial_budget(s):
         parts.append(tr('gate.attempts_used', total=cap, used=used))
     if b.get('attempts_exhausted'):
         parts.append(tr('gate.additional_attempts_require_approval_label'))
-    minutes = b.get('remaining_cpu_minutes')
-    if minutes is not None:
-        parts.append(tr('gate.cpu_budget_remaining_min', minutes=minutes))
-    elif b.get('remaining_cpu_h') is not None:
-        parts.append(tr('gate.cpu_budget_remaining_about_h', hours=b['remaining_cpu_h']))
     return ''.join(parts)
 
 
@@ -251,6 +247,11 @@ def results(s, m):
 
 
 def kickoff(view, s, m):
+    yield from kickoff_status(s)
+    yield from kickoff_scope(view, s, m)
+
+
+def kickoff_status(s):
     review = s.get('review_status', {})
     if review.get('mechanical') == 'passed':
         yield tr('gate.pre_design_checks_passed_circuit_performance')
@@ -266,6 +267,10 @@ def kickoff(view, s, m):
     if review.get('recommendation') == 'dissent':
         independent += tr('gate.reviewers_object_to_starting_development_objections')
     yield independent
+
+
+def kickoff_scope(view, s, m):
+    review = s.get('review_status', {})
     oracle = {'not_requested': tr('gate.not_requested'), 'performed': tr('gate.completed')}.get(
         review.get('oracle'), tr('gate.completion_unconfirmed')
     )

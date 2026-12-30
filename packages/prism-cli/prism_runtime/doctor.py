@@ -307,10 +307,48 @@ def _chip(root, config):
     validate_plan(plan, nodes, budget, epoch=plan['epoch'])
 
 
-def doctor(root, *, mode=None, strict=False, expected_ci=None, engine=None, engine_sha=None):
+def _worker_check(paths):
+    if not paths:
+        return 'Verified external engine and offline Worker extension required'
+    try:
+        probe = subprocess.run(['/usr/bin/node', str(paths[-1]/'worker-check.mjs')], cwd='/',
+                               env={'PATH': '/usr/bin:/bin', 'PRISM_WORKER_IMAGE': os.getenv('PRISM_WORKER_IMAGE', '')},
+                               capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return 'Worker isolation preflight unavailable or timed out'
+    if not probe.returncode:
+        return ''
+    reason = (probe.stderr if isinstance(probe.stderr, bytes) else b'').decode('utf-8', errors='replace').strip()
+    if re.fullmatch(r'PRISM Worker blocked: [A-Za-z0-9 ,.()_-]{1,180}', reason):
+        return reason
+    return 'Check the dedicated account, rootless Docker and pinned Worker image'
+
+
+def doctor(root, *, mode=None, strict=False, expected_ci=None, engine=None, engine_sha=None, worker=False):
     with TemporaryDirectory(prefix='prism-pi-deps-') as folder:
-        return _diagnose(root, Path(folder), mode=mode, strict=strict, expected_ci=expected_ci,
-                         engine=engine, engine_sha=engine_sha)[0]
+        report, paths = _diagnose(root, Path(folder), mode=mode, strict=strict, expected_ci=expected_ci,
+                                  engine=engine, engine_sha=engine_sha)
+        report['worker'] = 'not_checked'
+        if worker:
+            reason = _worker_check(paths)
+            report['worker'] = 'blocked' if reason else 'ready'
+            report['checks'].append({'name': 'worker_isolation', 'status': 'FAIL' if reason else 'PASS',
+                                     'detail': reason or 'Pinned Worker isolation probe passed'})
+            report['ok'] = report['ok'] and not reason
+        report['input'] = {'toolchain': 'working_tree'}
+        try:
+            head = git(root, 'rev-parse', '--verify', 'HEAD').decode().strip()
+            from .input_origin import source_info
+            source = source_info(root, head)
+            report['input']['ralplan'] = source
+            if report['mode'] == 'undine':
+                from .git_snapshot import Revision
+                snapshot = Revision.at(root, head).read_head()
+                report['input']['undine'] = {'commit_sha': head, 'missing': [
+                    key for key in (PLAN_PATH, DAG, 'governance/budget.yaml', 'prism.json') if key not in snapshot]}
+        except ERRORS:
+            report['input']['ralplan'] = {'source': 'unavailable'}
+        return report
 
 
 # Only these exact, data-free diagnoses may cross from doctor into launch output.
@@ -399,11 +437,8 @@ def launch(root, engine, engine_sha, ci_sha, args, *, mode):
                    PRISM_DISPLAY_LANG=language())
         # Only the pinned, offline-tested extension may launch a Worker. Do not give
         # the probe model credentials or inherit project-specific Node options.
-        preflight = subprocess.run(['/usr/bin/node', str(paths[-1]/'worker-check.mjs')], cwd='/',
-                                   env={'PATH': '/usr/bin:/bin', 'PRISM_WORKER_IMAGE': env.get('PRISM_WORKER_IMAGE', '')},
-                                   stdout=subprocess.DEVNULL, timeout=60)
-        if preflight.returncode:
-            raise ValueError('Worker isolation preflight failed')
+        if reason := _worker_check(paths):
+            raise ValueError(f'Worker isolation preflight failed. {reason}')
         return subprocess.run([*_pi_args(paths), *args], cwd=root, env=env).returncode
 
 

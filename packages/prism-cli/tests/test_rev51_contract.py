@@ -53,8 +53,6 @@ def _controls(root, plan):
 
 def make_plan():
     return dict(epoch=1, atomic_gates={'W_osc': {'required_checks': ['step'], 'oracle_cmd': 'verify/run_work.py'}},
-                compute_budget={'max_cpu_minutes': 100, 'hg2_cpu_minutes': 20,
-                                'warn_pct': 70, 'stop_pct': 85},
                 design_contract=dict(schema='prism.design-contract/v1', requirements={'R1': rule()},
                                      inspection=dict(node='W_osc', schematic='a.sch', gds='top.gds'),
                                      probes=dict(functional=_case(1), environment=_case(2), feasibility=_case(3)),
@@ -75,7 +73,6 @@ def install_contract(root):
     from tests.test_pre_hg1 import _git
     target = root / 'governance/plan.json'
     plan = json.loads(target.read_bytes())
-    plan['compute_budget']['hg2_cpu_minutes'] = 5
     c = plan['design_contract'] = make_plan()['design_contract']
     c['inspection']['node'] = 'W_analog'
     c['requirements']['R1'].update(node='W_analog', check='headroom')
@@ -190,13 +187,11 @@ class ContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dc.inspection_targets(dict(schematic='chip.sch', gds='top.gds', dependencies=[name]))
 
-    def test_hg2_reserve_does_not_change_pre_hg1_or_absolute_cap(self):
+    def test_only_attempts_bound_execution(self):
         policy = extract_plan_budget_policy(make_plan(), max_attempts=5)
-        args = dict(spent_cpu_ms=80 * 60000, attempts_used=1)
-        self.assertTrue(evaluate_compute_budget(policy, **args)['hard_stop'])
-        self.assertFalse(evaluate_compute_budget(policy, enforce_stop_pct=False, **args)['hard_stop'])
-        self.assertFalse(evaluate_compute_budget(policy, final_verification=True, **args)['hard_stop'])
-        self.assertTrue(evaluate_compute_budget(policy, final_verification=True, spent_cpu_ms=101 * 60000)['hard_stop'])
+        self.assertEqual(policy, {'max_attempts': 5})
+        self.assertFalse(evaluate_compute_budget(policy, attempts_used=5)['hard_stop'])
+        self.assertTrue(evaluate_compute_budget(policy, attempts_used=6)['hard_stop'])
 
     def test_no_pass_flip_inside_tolerance(self):
         row = dict(contract_id='W_osc', metric='step', passed=True, must_limit='<=60000', worst_measured='59999')
@@ -273,36 +268,17 @@ class AccountingTests(unittest.TestCase):
         self.assertGreaterEqual(busy[0], 159)
         self.assertEqual(busy[1], 3)
 
-    def test_final_allocation_charges_and_detects_interruption(self):
-        from unittest.mock import patch
+    def test_final_measurement_interruption_does_not_poison_retry(self):
         from prism_runtime.oracle_cpu import final_meter, hg2_verification
-        from tests.test_adversarial_p0_budget import _make_chip_repo, _git
-        with TemporaryDirectory(dir='/tmp') as td:
-            base = Path(td)
-            root = base / 'repo'
-            root.mkdir()
-            _make_chip_repo(root)
-            p = root / 'governance/plan.json'
-            plan = json.loads(p.read_bytes())
-            plan['compute_budget']['hg2_cpu_minutes'] = 1
-            p.write_text(json.dumps(plan))
-            _git(root, 'commit', '-am', 'freeze synthetic CPU allocation')
-            frozen = _git(root, 'rev-parse', 'HEAD')
-            with patch('prism_runtime.personal.directory', return_value=base), patch.dict(
-                    'os.environ', PRISM_CACHE_HMAC_KEY='tmp-test-' * 5):
-                with hg2_verification(root, 7, frozen):
-                    meter = final_meter.get()
-                    meter.begin()
-                    meter.end(59999)
-                with self.assertRaisesRegex(ValueError, 'hg2_cpu_minutes'):
-                    with hg2_verification(root, 7, frozen):
-                        final_meter.get().check(1)
-                with self.assertRaisesRegex(ValueError, 'incomplete'):
-                    with hg2_verification(root, 7, frozen):
-                        final_meter.get().begin()
-                with self.assertRaisesRegex(ValueError, 'interrupted'):
-                    with hg2_verification(root, 7, frozen):
-                        self.fail('unverified consumption was lost')
+        with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+            with hg2_verification(None, 7, 'a'*40) as meter:
+                meter.add('W', None)
+                raise RuntimeError('interrupted')
+        self.assertIsNone(final_meter.get())
+        with hg2_verification(None, 7, 'a'*40) as meter:
+            self.assertIsNone(meter.summary()['cpu_ms'])
+            meter.add('W', 60001)
+            self.assertEqual(meter.summary()['cpu_ms'], 60001)
 
     def test_layer0_preserves_all_missing_obligations_and_unapproved_freeze(self):
         from tests.test_adversarial_p0_budget import _make_chip_repo
@@ -324,7 +300,7 @@ class AccountingTests(unittest.TestCase):
             (base/'dag').write_bytes(canonical(report))
             (base/'hg1').write_bytes(canonical(manifest))
             out = hg2_chip.build_layer0_from_dag(root, base/'dag', base/'hg1', artifacts_dir=base/'art',
-                                                 spent_cpu_minutes=1)
+                                                 )
             self.assertFalse(out['all_can_tapeout'])
             self.assertEqual(sum('unclosed_hg2_closure_item:' in b for b in out['hard_blockers']), 14)
             models = json.loads((root/'prism.json').read_bytes())['models']
@@ -350,7 +326,6 @@ class AccountingTests(unittest.TestCase):
             _make_chip_repo(root)
             target = root/'governance/plan.json'
             plan = json.loads(target.read_bytes())
-            plan['compute_budget']['hg2_cpu_minutes'] = 5
             c = make_plan()['design_contract']
             c['inspection'] = dict(node='I_top', schematic='candidate.sch', gds='final_gds.gds',
                                    dependencies=['block.sch', 'block.sym'])
@@ -407,13 +382,13 @@ if art_dir:
             observed = run_l1_oracle(root, head)
             manifest = dict(schema='prism.hg1-manifest/v1', project='adversarial-demo', epoch=1,
                             commit_sha=head, plan_sha256=digest(plan), hg2_closure_items=frozen_items,
-                            design_contract=c, design_contract_sha256=digest(c), hg2_cpu_minutes=5,
+                            design_contract=c, design_contract_sha256=digest(c),
                             g1_measurement=observed['measurement'])
             (base/'dag').write_bytes(canonical(report))
             (base/'hg1').write_bytes(canonical(manifest))
             def build():
                 return hg2_chip.build_layer0_from_dag(root, base/'dag', base/'hg1', artifacts_dir=base/'art',
-                                                       spent_cpu_minutes=1)
+                                                       )
             out = build()
             self.assertFalse(out['all_can_tapeout'])  # unapproved dry run stays diagnostic
             self.assertFalse([b for b in out['hard_blockers'] if any(

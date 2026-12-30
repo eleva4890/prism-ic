@@ -149,15 +149,6 @@ rules:
         escalation: 'human_hg1',
       },
     },
-    compute_budget: {
-
-
-
-      max_cpu_minutes: 120,
-      reserve_pct: 15,
-      warn_pct: 70,
-      stop_pct: 85,
-    },
     abort_policy: {
       stagnation_limit: 2,
       physical_impossibility_pct: 30,
@@ -511,7 +502,7 @@ test('R-12 distinguish preflight and completion stops from execution errors', as
   for (const status of ['STOP', 'UNVERIFIED']) {
     const expected = status === 'STOP' ? 'budget_stopped' : 'budget_unverified';
     assert.equal(result({ compute_budget_status: { status, hard_stop: true, violations: [] } }).kind, expected);
-    assert.equal(result({ error: status === 'STOP' ? 'compute_budget_exceeded:cpu' : 'compute_budget_unverified:cpu' }).kind, expected);
+    assert.equal(result({ error: status === 'STOP' ? 'compute_budget_exceeded:attempts' : 'compute_budget_unverified:attempts' }).kind, expected);
   }
   assert.throws(() => result({ error: 'actual fault' }), /actual fault/);
 });

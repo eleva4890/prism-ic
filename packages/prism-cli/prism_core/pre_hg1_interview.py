@@ -1,10 +1,10 @@
-"""Stage-1 Pre-HG1 specification interview (`prism-interview` / `prism.intent-spec/v2`).
+"""Stage-1 Pre-HG1 specification interview (`prism-interview` / `prism.intent-spec/v3`).
 
 Pure functional core module (zero I/O, zero floats, 100% chip/PDK-agnostic):
-- Validates `prism.intent-spec/v2` including exact scaled-integer comparators
+- Validates `prism.intent-spec/v3` including exact scaled-integer comparators
   (`min`, `max`, `eq`, `range`, `enum`), numeric/unit display consistency,
   structured measurement definitions, verification bindings, platform metadata,
-  evidence provenance refs, CPU limit, and frozen interview policy.
+  evidence provenance refs, and frozen interview policy.
 - Detects cross-dimension and platform contradictions (e.g. excluded PDK/shuttle,
   conflicting supply rails, pin limits, missing measurement definitions).
 - Scores ambiguity across 6 Mixed-Signal IC dimensions in integer permille,
@@ -17,7 +17,7 @@ from typing import Any
 from .analysis import text, vendor
 from .canonical import canonical, digest, fields, hex_digest
 
-INTENT_SCHEMA = 'prism.intent-spec/v2'
+INTENT_SCHEMA = 'prism.intent-spec/v3'
 INTERVIEW_GATE_SCHEMA = 'prism.interview-gate/v1'
 
 DIMENSION_WEIGHTS: dict[str, int] = {
@@ -35,7 +35,7 @@ DIMENSION_LABELS: dict[str, str] = {
     'hard_must_vs_target_specs': 'Hard Spec (Disqualification) vs Optimization Targets',
     'pvt_mc_verification_scope': 'PVT Corners / Monte Carlo / Post-PEX Signoff Scope',
     'tradeoff_hierarchy': 'Engineering Trade-off Hierarchy & Freeze Boundary',
-    'resource_abort_policy': 'Exploration Spend Cap & Automatic Stop Rules',
+    'resource_abort_policy': 'Work Attempt Limits & Automatic Stop Rules',
 }
 
 # Topological interview dependency DAG:
@@ -84,11 +84,6 @@ def _is_placeholder_text(value: object) -> bool:
         or 'REPLACE_WITH' in s.upper()
         or s.upper() in ('TBD', 'TODO', 'UNFILLED', 'NONE')
     )
-
-
-def _compute_budget_satisfied(compute_budget: dict[str, Any]) -> bool:
-    cpu = compute_budget.get('max_cpu_minutes')
-    return type(cpu) is int and cpu > 0
 
 
 def _clean_line(val: object, label: str, max_len: int = 240) -> str:
@@ -374,10 +369,9 @@ def scaled_margin_ppm(measured_scaled: int, limit_scaled: int, direction: str, u
 
 
 def validate_intent_spec(intent_spec: dict[str, Any]) -> str:
-    """Validate Stage-1 IntentSpec (`prism.intent-spec/v2`) and return its canonical SHA-256."""
-    if isinstance(intent_spec, dict) and ('spend_cap' in intent_spec or intent_spec.get('schema') == 'prism.intent-spec/v1'):
-        raise ValueError('Legacy Interview: remove spend_cap, reconfirm CPU and attempt limits and regenerate '
-                         'the intent with compute_budget. Use the pinned engine for frozen projects.')
+    """Validate Stage-1 IntentSpec (`prism.intent-spec/v3`) and return its canonical SHA-256."""
+    if isinstance(intent_spec, dict) and ('spend_cap' in intent_spec or 'compute_budget' in intent_spec or intent_spec.get('schema') in ('prism.intent-spec/v1', 'prism.intent-spec/v2')):
+        raise ValueError('Legacy Interview: preserve the original, remove spend_cap / compute_budget in an unfrozen copy, reconfirm attempt and abort policy, and regenerate the intent. Frozen projects must use the pinned engine.')
     if not isinstance(intent_spec, dict) or intent_spec.get('schema') != INTENT_SCHEMA:
         raise ValueError('unsupported intent spec schema')
     allowed = {
@@ -389,7 +383,6 @@ def validate_intent_spec(intent_spec: dict[str, Any]) -> str:
         'dimensions',
         'specifications',
         'tradeoff_hierarchy',
-        'compute_budget',
     }
     for opt in (
         'exclusions',
@@ -691,13 +684,6 @@ def validate_intent_spec(intent_spec: dict[str, Any]) -> str:
     for k in ('non_negotiable', 'acceptable_compromises', 'delegated_to_ai', 'frozen_at_hg1'):
         _string_list(th[k], f'tradeoff_hierarchy.{k}', allow_empty=True, max_items=24)
 
-    sc = intent_spec['compute_budget']
-    from .compute_budget import reject_legacy_budget
-    reject_legacy_budget(sc)
-    sc_allowed = {'max_cpu_minutes'}
-    fields(sc, sc_allowed, 'intent_spec.compute_budget')
-    _safe_int(sc['max_cpu_minutes'], 'compute_budget.max_cpu_minutes', 0, 1_000_000)
-
     if 'exclusions' in intent_spec:
         if not isinstance(intent_spec['exclusions'], list):
             raise ValueError('intent_spec.exclusions must be a list')
@@ -917,10 +903,6 @@ def evaluate_interview_ambiguity(
         missing_requirements.append('at_least_one_hard_specification_required')
     if not intent_spec['tradeoff_hierarchy']['non_negotiable']:
         missing_requirements.append('tradeoff_non_negotiable_required')
-    sc = intent_spec['compute_budget']
-    if not _compute_budget_satisfied(sc):
-        missing_requirements.append('positive_compute_budget_required')
-
     contradictions = detect_intent_contradictions(intent_spec)
     measurement_issues = (
         []
@@ -944,10 +926,6 @@ def evaluate_interview_ambiguity(
     if not intent_spec['tradeoff_hierarchy']['non_negotiable']:
         structural_penalties['tradeoff_hierarchy'] = (
             '最優先で死守する制約（面積・電力・安定性など）の優先順位を指定してください。'
-        )
-    if not _compute_budget_satisfied(sc):
-        structural_penalties['resource_abort_policy'] = (
-            '設計探索に使えるCPU時間の上限を分単位で指定してください。'
         )
 
     weighted_sum = 0
@@ -1304,15 +1282,6 @@ def check_planning_essentials(
             'next_action': 'governance/contract.json の "must" に数値制約（min_* / *_max 等の整数境界）を最低 1 件記入してください',
         })
 
-    cb = plan.get('compute_budget') if isinstance(plan, dict) else None
-    has_spend = isinstance(cb, dict) and _compute_budget_satisfied(cb)
-    if not has_spend:
-        missing.append({
-            'field': 'compute_budget',
-            'label': '計算時間の上限',
-            'next_action': 'governance/plan.json の compute_budget に max_cpu_minutes を正の整数で指定してください。',
-        })
-
     gates = plan.get('atomic_gates') if isinstance(plan, dict) else None
     has_pvt = (
         isinstance(gates, dict)
@@ -1364,7 +1333,7 @@ def check_planning_essentials(
         'hard_must_vs_target_specs': has_must,
         'pvt_mc_verification_scope': has_pvt,
         'tradeoff_hierarchy': has_interface_tradeoff,
-        'resource_abort_policy': has_spend and isinstance(plan.get('abort_policy') if isinstance(plan, dict) else None, dict),
+        'resource_abort_policy': isinstance(plan.get('abort_policy') if isinstance(plan, dict) else None, dict),
     }
 
     out = {'ok': len(missing) == 0, 'pdk': pdk, 'missing': missing, 'dimension_ready': dimension_ready}
@@ -1380,7 +1349,7 @@ def synthesize_skipped_intent(
     floorplan_text: str | None,
     plan: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Build a canonical `prism.intent-spec/v2` from committed governance/ when interview is skipped."""
+    """Build a canonical `prism.intent-spec/v3` from committed governance/ when interview is skipped."""
     ess = check_planning_essentials(contract=contract, budget=budget, floorplan_text=floorplan_text, plan=plan)
     if not ess['ok']:
         labels = ', '.join(f'{m["field"]} ({m["label"]})' for m in ess['missing'])
@@ -1390,7 +1359,6 @@ def synthesize_skipped_intent(
     proj = _clean_line(contract.get('chip_name') or contract.get('project') or project_name, 'project', 120)
     ep = _safe_int(plan.get('epoch', contract.get('epoch', 1)), 'epoch', 1, 10_000)
     pdk = _clean_line(ess['pdk'], 'process_pdk', 160)
-    cb = plan['compute_budget']
     specs: list[dict[str, Any]] = []
     idx = 0
     for block, rules in sorted((contract.get('must') or {}).items()):
@@ -1442,10 +1410,6 @@ def synthesize_skipped_intent(
         })
 
     dim_ready = ess.get('dimension_ready') or {}
-    compute_budget_doc: dict[str, Any] = {
-        'max_cpu_minutes': int(cb['max_cpu_minutes']),
-    }
-
     doc: dict[str, Any] = {
         'schema': INTENT_SCHEMA,
         'project': proj,
@@ -1473,7 +1437,6 @@ def synthesize_skipped_intent(
             'delegated_to_ai': ['Block circuit topology, transistor sizing, and cell layout within write_scope'],
             'frozen_at_hg1': ['governance/* contracts, budgets, plan.json, and verify/* testbenches'],
         },
-        'compute_budget': compute_budget_doc,
     }
     validate_intent_spec(doc)
     return doc
