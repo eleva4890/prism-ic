@@ -122,6 +122,11 @@ def diagnose(root: Path, *, revision=None, intent=None, evidence=None, work=None
     from .distribution_check import diagnose_distribution
     return {**report, 'status': 'DIAGNOSTIC_ONLY', 'contract': prep,
             'control_summary': _control_summary(checks), 'signoff_plots': _plot_inventory(plan),
+            'remeasurement_guidance': {
+                'byte_identical': ['final_gds', 'extracted_netlist', 'ordinary_measurement_sources'],
+                'numeric_tolerance': 'frozen condition-values/v1 only, same verdict',
+                'recommendation': 'Compare original hashes from two runs of a small reference before HG1.',
+            },
             'distribution': diagnose_distribution(root, plan, repository),
             'interview': interview, 'reported_evidence': recorded,
             'feasibility': {'status': 'reported' if recorded.get('feasibility') else 'not_measured_here',

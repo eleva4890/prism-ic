@@ -749,6 +749,8 @@ def emit_hg1_dossier_progress(
     pm_bound = sum(1 for p in pms if isinstance(p, dict) and p.get('mitigation_ref'))
     eff_works = work_nodes or ['W_core']
     waves_txt = ' → '.join('[' + ', '.join(wv) + ']' for wv in (work_waves or [eff_works]))
+    from .review_decision import preparation_view
+    draft = preparation_view(ssot, manifest)
     feas_ev = ((ssot.get('evidence_graph') or {}).get('nodes') or [])
     feas_ok = any(n.get('kind') == 'Verification' and n.get('status') == 'Verified' for n in feas_ev) or bool(ssot.get('freeze_allowed'))
     min_raw_pm = int(ssot.get('min_raw_reserve_permille', ssot.get('min_axis_reserve_permille', 0)))
@@ -772,7 +774,7 @@ def emit_hg1_dossier_progress(
             'interview': 'skipped' if iv_skipped else 'Pass',
             'ralplan': 'Pass' if ssot.get('freeze_allowed') else 'Pending',
             'skeleton': 'Valid' if ssot.get('freeze_allowed') else 'Unverified',
-            'hg1': str(manifest['overall_status'])[:40] if ssot.get('freeze_allowed') else 'plan_incomplete',
+            'hg1': str(manifest['overall_status'])[:40] if draft.get('freeze_allowed') else 'plan_incomplete',
             'freeze': 'unfrozen',
             'work': f'0 / {len(eff_works)} Pending',
             'budget': 'Pending',
@@ -809,7 +811,7 @@ def emit_hg1_dossier_progress(
             'min_reserve_pct': max(0, min_raw_pm // 10),
             'min_reserve_permille': min_raw_pm,
             'required_reserve_permille': req_pm,
-            'freeze_allowed': bool(ssot.get('freeze_allowed')),
+            'freeze_allowed': bool(draft.get('freeze_allowed')),
         },
         'trajectory': [{
             'ts': _now_label(),
@@ -817,7 +819,7 @@ def emit_hg1_dossier_progress(
             'model': str(manifest.get('reviewer_model') or 'prism.pre-hg1/v1')[:64],
             'action': f'HG1 PDR Dossier (Epoch {manifest.get("epoch", 1)})',
             'outcome': str(manifest['overall_status'])[:24],
-            'summary': f'freeze_allowed={bool(ssot.get("freeze_allowed"))}, blockers={len(ssot.get("hard_blockers") or [])}, pending={len(ssot.get("pending_checks") or [])}',
+            'summary': f'freeze_allowed={bool(draft.get("freeze_allowed"))}, blockers={len(ssot.get("hard_blockers") or [])}, pending={len(ssot.get("pending_checks") or [])}',
             'start_s': 0,
             'duration_s': 1,
             'node': 'hg1',
@@ -825,7 +827,7 @@ def emit_hg1_dossier_progress(
     }
     if root is not None:
         require_external(Path(root), target)
-    publish_documents(target, doc, {'hg1': review_md}, manifest, ssot, _atomic_write_json)
+    publish_documents(target, doc, {'hg1': review_md}, manifest, draft, _atomic_write_json)
     return write_progress_atomic(target, doc, chip_root=root)
 
 
@@ -867,7 +869,13 @@ def emit_hg2_dossier_progress(
     budget_state = ('Fail' if evaluate_compute_budget_compliance(budget) else 'Pass') if budget and hg1_ok else 'Unverified'
     all_pass = bool(ssot.get('tapeout_allowed')) and hg1_ok
 
+    from .review_measurements import contract_results, coverage_availability, coverage_counts, manifest_layer
+    measures = contract_results(manifest_layer(manifest), ssot.get('coverage', []))
+    passed_count, total_count = coverage_counts(measures)[-1]
     scorecard = ssot.get('derived_scorecard') or []
+    priority = [dict(name=r['name'], measured=r['display_value'], limit=r['display_limit'],
+                     margin=r['margin_text'], corner=r['corner'], tone=r['tone'])
+                for r in scorecard if 'display_value' in r and (r['tone'] == 'fail' or r.get('at_limit'))]
     near_cliffs: list[dict[str, Any]] = []
     spec_margins: list[dict[str, Any]] = []
     for row in scorecard:
@@ -880,7 +888,8 @@ def emit_hg2_dossier_progress(
                                      'measured': str(row['measured']), 'limit': str(row['limit']), 'direction': row['direction'],
                                      'corner': row.get('corner', ''), 'status': row['tone'].upper(),
                                      **({'physical_margin': row['margin_text'], 'display_limit': row['display_limit'],
-                                         'display_value': row['display_value']} if 'display_limit' in row else {})})
+                                         'display_value': row['display_value'], 'at_limit': row.get('at_limit', False)}
+                                        if 'display_limit' in row else {})})
             continue
         passed = row.get('passed') is True
         tone = 'pass' if passed else 'fail'
@@ -907,6 +916,11 @@ def emit_hg2_dossier_progress(
                 'status': 'PASS' if passed else 'FAIL',
             })
 
+    if 'near_cliff_top3' in ssot:
+        near_cliffs = [dict(name=r['name'], measured=r['measured_str'], limit=r['limit_str'],
+                            margin=r['margin_text'], corner=r['corner'], tone=r['tone'])
+                       for r in ssot['near_cliff_top3']]
+    cliffs = priority + [r for r in near_cliffs if not any(p['name'] == r['name'] for p in priority)]
     eg = ssot.get('evidence_graph') or {}
     eg_nodes = eg.get('nodes') or []
     lp = ssot.get('loop_posterior') or {}
@@ -954,9 +968,10 @@ def emit_hg2_dossier_progress(
             'dut_equivalence_ok': ssot.get('dut_equivalence_ok'),
             'hard_blockers': len(ssot.get('hard_blockers') or []),
             'pending_checks': len(ssot.get('pending_checks') or []),
-            'near_cliffs': [{'name': r['name'], 'measured': r['measured_str'], 'limit': r['limit_str'],
-                             'margin': r['margin_text'], 'corner': r['corner'], 'tone': r['tone']}
-                            for r in ssot['near_cliff_top3']] if 'near_cliff_top3' in ssot else near_cliffs,
+            'near_cliffs': cliffs[:3],
+            'remaining_cliffs': max(0, len(priority) - 3),
+            **({'requirements_passed': passed_count, 'requirements_total': total_count}
+               if coverage_availability(measures)[2] else {'requirements_unverified': True}),
             'trials': trial_rows,
             'regret_summary': {
                 'recommended_transition': str((lp.get('decision') or {}).get('recommended_transition') or '')[:48],

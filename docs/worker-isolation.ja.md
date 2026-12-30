@@ -170,6 +170,8 @@ export PRISM_TEST_DOCKER_IMAGE
 
 `hg2-layer0 --trial-ledger /secure/trials.jsonl` には、同じEpochに試行履歴がある場合、隣接する `/secure/trials.jsonl.budget.json` も必要です。これは試行回数の記録です。CPU時間は参考値です。元の記録・認証・巻き戻し検知を保ったまま指定の書き手が照合してください。別UIDへ渡すために鍵や台帳を単純コピーしたり、空のファイルで補ったりしないでください。
 
+配布管理者が署名者・配布先・公開鍵を確認し、試行台帳の指定書き手が認証付き台帳と付随ファイルを照合します。閲覧側で不足分を新規作成せず、各担当の UID で `hg1-precheck` を実行してください。
+
 単一 UID の場合は、同じ UID で試行回数を記録します。Gate と Worker を分ける場合は、次の準備をしてから凍結候補を決めます。
 
 1. 管理者が専用の prism-accounting グループに両者を登録します。チップ外に台帳の親ディレクトリと、その隣に「親の名前.prism-checkpoints」を作成し、どちらも root:prism-accounting、02770 にします。個人のホームは共有しません。

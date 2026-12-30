@@ -599,7 +599,7 @@ def compile_hg1_pdr_bundle(
     ssot['test_gates'] = dict((plan or {}).get('atomic_gates', {}))
     if integration := (plan or {}).get('integration_gate'):
         ssot['test_gates'][integration['node']] = integration
-    from .review_layout import preparation_view
+    from .review_decision import preparation_view
     draft = preparation_view(ssot, manifest)
     review_md = assemble_hg1_review(draft, ralplan, comparison, kickoff_card_md, svg_map)
     ssot['visual_names'] = draft['visual_names']

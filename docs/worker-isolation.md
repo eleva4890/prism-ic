@@ -140,6 +140,8 @@ In `single_uid` mode, run `doctor --strict` as the designated attempt ledger wri
 
 For `hg2-layer0 --trial-ledger /secure/trials.jsonl`, prior trials in the same Epoch also require the adjacent `/secure/trials.jsonl.budget.json`. It tracks attempts. CPU time is advisory. Have the writer verify the records with the original authentication and rollback protection intact. Never copy keys, move a bare ledger between UIDs or create an empty replacement.
 
+The distribution administrator checks the signer, destination and public key. The designated ledger writer verifies the authenticated trial history and its sidecar. Run `hg1-precheck` under the relevant UIDs. A reader must never fabricate a missing record.
+
 Use the same UID throughout for a single writer. For a shared ledger, complete these steps before freezing the candidate.
 
 1. Enroll Gate and Worker in a dedicated prism-accounting group. Provision the external ledger directory and its sibling named after that directory with .prism-checkpoints appended. Both use root:prism-accounting and mode 02770. Keep personal homes private.

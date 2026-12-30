@@ -4,6 +4,27 @@ from .i18n import tr
 from .review_prose import table, text
 
 
+def preparation_view(s, m):
+    """Show pre-freeze choices without editing the SSOT or historical ballots."""
+    if 'freeze_allowed' not in s or not m.get('commit_sha'):
+        return s
+    reason = tr('contract.prepare')
+    if 'design_contract' in m:
+        from prism_core.design_contract import distribution_anchor
+        try:
+            distribution_anchor({'design_contract': m['design_contract']})
+        except (ValueError, TypeError, AttributeError, KeyError):
+            reason = tr('review.distribution_missing')
+        else:
+            return s
+    choices = dict(s['allowed_actions'])
+    if 'APPROVE_SPEC_FREEZE' in choices:
+        choices['APPROVE_SPEC_FREEZE'] = dict(choices['APPROVE_SPEC_FREEZE'], available=False,
+                                              reason=reason)
+    return dict(s, freeze_allowed=False, allowed_actions=choices, preparation_only=True,
+                headline_reason=reason.replace('**', '') if s['freeze_allowed'] else s.get('headline_reason') or reason)
+
+
 def action_labels():
     return {
         'APPROVE_SPEC_FREEZE': (
@@ -41,7 +62,7 @@ def actions(s, m, *, brief=False):
         if not action.get('available'):
             state = tr('gate.unavailable')
             effect = (
-                tr('contract.prepare') if key == 'APPROVE_SPEC_FREEZE' and s.get('preparation_only')
+                action['reason'] if key == 'APPROVE_SPEC_FREEZE' and s.get('preparation_only')
                 else tr('gate.all_mandatory_conditions_must_be_met')
                 if key == 'APPROVE_SPEC_FREEZE'
                 or (key == 'APPROVE_TAPEOUT' and (s.get('mechanical_blocker_count') or s['pending_checks']))
@@ -129,8 +150,32 @@ def trial_budget(s):
     return ''.join(parts)
 
 
-def results(s, m):
+def _equal_number(a, b):
+    from decimal import Decimal, InvalidOperation
+    try:
+        return Decimal(str(a)).is_finite() and Decimal(str(a)) == Decimal(str(b))
+    except InvalidOperation:
+        return False
+
+
+def results(s, m, measurements=None):
+    from .review_links import execution_label
+    from .review_measurements import margin_label
     rows = []
+    for rid, row in (measurements or {}).items():
+        p = row['worst']
+        if not row['usable'] or not p:
+            rows.append((rid, row['limit'], tr('gate.unconfirmed'), execution_label(row['status'])))
+        elif not row['passed'] or (p['delta'] == 0 and row['rule']['direction'] in ('min', 'max', 'range')
+                                  and 'mc' not in row['rule']):
+            note = margin_label(row, p)
+            if not row['complete']:
+                note += ' · ' + tr('measure.partial')
+            if p['delta'] < 0:
+                note = tr('gate.failed') + ' · ' + note
+            elif not row['passed']:
+                note += ' · ' + tr('review.pending')
+            rows.append((rid, row['limit'], tr('gate.at_corner', value=p['value'], corner=text(p['id'])), note))
     for p in m['layer0_ci'].get('review_evidence', {}).get('plots', []):
         spec = p['spec']
         if p['status'] != 'fail':
@@ -155,7 +200,7 @@ def results(s, m):
             r.get('claim_status') == 'Verified'
             and r.get('tier') == 'hard'
             and r.get('measured_str') is not None
-            and r['measured_str'] == r.get('limit_str')
+            and _equal_number(r['measured_str'], r.get('limit_str'))
         ):
             rows.append(
                 (

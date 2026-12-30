@@ -643,6 +643,9 @@ test('E-3 (K-28, K-37) + RA1-07/08/RC1-13/14: checkpoint resume requires non-emp
     assert.ok(loadValidCheckpoint(resumeDir, binding)?.evidence);
     assert.equal(loadValidCheckpoint(resumeDir, { ...binding, verify_tree_sha: '2'.repeat(40) }), null, 'verify/ drift must invalidate resume');
 
+    // A resumable workflow has saved the owner baseline before its first checkpoint.
+    const { resolveOwnerBaseStateFile, writePersistedOwnerBase } = await import('../functions/preHg1Cli.ts');
+    writePersistedOwnerBase(resolveOwnerBaseStateFile(join(root, 'cache')), HEAD, true);
     // Host with matching HEAD:verify -> skips initial ralplan-evidence (0 evidence calls!)
     const h1 = host();
     const origShell = h1.ctx.shell;
@@ -1367,4 +1370,32 @@ test('review input preserves every change and distinguishes authority, facts and
   assert.match(guide,/\/owner_baselines\/0/);
   assert.match(guide,/governance~1contract.json/);
   assert.doesNotMatch(guide,/untrusted-key/);
+});
+
+test('separate resume checkpoint cannot reset a missing cache baseline', async () => {
+  const { guardOwnerBaseline } = await import('../functions/preHg1Repair.ts');
+  const { ctx } = host();
+  const opts = { cacheDir: join(root, 'c'), resumeDir: join(root, 'r'), initialFindings: [] };
+  mkdirSync(opts.resumeDir);
+  writeFileSync(join(opts.resumeDir, 'checkpoint.json'), '{}');
+  const run = Object.assign(new facade.PreHg1Run(ctx, opts), { commitSha: HEAD });
+  await assert.rejects(guardOwnerBaseline(run), /Missing owner baseline/);
+});
+
+test('only one first writer publishes the owner baseline and a lost marker is recoverable', async () => {
+  const { guardOwnerBaseline } = await import('../functions/preHg1Repair.ts');
+  const { resolveOwnerBaseStateFile } = await import('../functions/preHg1Cli.ts');
+  const { ctx, log } = host();
+  const opts = { cacheDir: join(root, 'race'), initialFindings: [], approvedRelaxations: [] };
+  const run = commitSha => guardOwnerBaseline(Object.assign(new facade.PreHg1Run(ctx, opts), { commitSha }));
+  const file = resolveOwnerBaseStateFile(opts.cacheDir);
+  const shas = [HEAD, 'd'.repeat(40)];
+  const results = await Promise.allSettled(shas.map(run));
+  const winners = shas.filter((_, i) => results[i].status === 'fulfilled');
+  assert.equal(winners.length, 1);
+  assert.equal(JSON.parse(readFileSync(file)).base_sha, winners[0]);
+  rmSync(file + '.initialized');
+  assert.equal(await run('f'.repeat(40)), null);
+  assert.ok(log.shell.some(x => x.cmd.includes('pre-hg1-diff') && x.env.PRISM_DIFF_BASE === winners[0]));
+  assert.equal(readFileSync(file + '.initialized', 'utf8').trim(), 'initialized');
 });

@@ -98,5 +98,8 @@ def diagnose_distribution(root, plan, repository=None):
                           next_action='repeat as each writer; verify the append-only file at initial distribution')
         else:
             report['next_action'] = 'use the same UID for all trial ledger writes'
+    if any(c['status'] == 'FAIL' for c in checks):
+        report['remediation'] = ('Ask the distribution administrator to check the repository and public key. '
+                                 'The designated ledger writer must check the authenticated history and sidecars.')
     report['status'] = 'blocked' if any(c['status'] == 'FAIL' for c in checks) else 'local_checks_passed'
     return report

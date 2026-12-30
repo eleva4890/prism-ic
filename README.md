@@ -43,7 +43,7 @@ At **HG1**, reviewers identify unmeasured properties, record dissent and assign 
   - `packages/pi-extension`: Narrowing-only guard hooks, disposable rootless worker isolation, dynamic frontier scheduling, proof-bound structured subagents, and cross-vendor review orchestration.
 
 > [!IMPORTANT]
-> This release candidate **does not authorize tapeout or manufacturing submission** (`can_tapeout` is always `false` in the current release). Local personal ledgers cannot detect full-disk rollback.
+> This release candidate **does not authorize tapeout or manufacturing submission**. The node flag `can_tapeout` and Layer 0 aggregate `all_can_tapeout` report technical readiness. Trustful pre-ship verification is a rehearsal with `can_ship=false`. Local personal ledgers cannot detect full-disk rollback.
 
 ## Seven Pillars and Trust Foundations
 
@@ -193,9 +193,27 @@ Most guides are available in both languages. The [Stage 0 specification](docs/St
 
 HG2 reports physical margins, check execution, valid measurements, mandatory requirements passed and HG1 traceability separately. A pass at the limit has no margin. Missing HG1 evidence makes traceability unavailable.
 
-For the synthetic DAC4 in generic `chip` mode, local PDK diagnostics do not establish tapeout readiness. Exact re-extraction, a fresh owner-approved HG1, formal HG2 audit and remeasurement, and hardware-backed Strict signing have yet to be demonstrated together. See [scope and migration](docs/rev53-release.md).
+### Rev.5.3.3 assurance scope
 
-[Rev.5.3 changes and migration](docs/rev53-release.md)
+**HG2 remeasurement requires byte-identical final GDS, extracted netlist and ordinary source files.** Even a timestamp change in these files breaks the match. Numeric tolerances apply only to the measurements specified at freeze. See [design contract and source identity](docs/rev51-design-contract.md).
+
+The decision view prioritizes measured violations and zero margins. A violation observed in a partial sweep leaves the other conditions open. Stale or unqualified results are for reference only.
+
+#### Checks performed on Rev.5.3.2
+
+**The synthetic DAC4 in generic `chip` mode has reached local diagnostics with a real PDK.** Repeated extraction from the same GDS produced different PEX files. The evidence is insufficient for a tapeout decision.
+
+| Area | Verified | Limits |
+|---|---|---|
+| Framework and review dossiers | Synthetic cases exercised successful and blocked HG1 and HG2 paths. English and Japanese dossiers identify a passing value exactly at the limit as having zero margin. | Synthetic results cannot establish a physical chip’s performance or readiness for fabrication. |
+| Fresh install and upgrade | In isolated WSL environments, sync preserved the contents of `governance/`, `verify/` and `workspace/`. The rootless Docker Worker passed its checks and Pi started offline with one-time approval. | Persistent trust settings were unchanged. Only `project_trust` failed in standalone `doctor --strict`. |
+| GitHub Actions | Framework regression tests and template distribution checks ran successfully. | The derived DAC4 project stopped before measurement because the default runner lacked the required EDA tools and PDK. |
+| Synthetic DAC4 verifier | All six pre-HG1 controls passed locally with SKY130A. | These controls exercise the verifier. The final candidate requires its own measurement evidence. |
+| Synthetic DAC4 re-extraction | GDS and LVS results matched for an isolated candidate. Repeated extraction produced different resistor networks and waveforms. | Replaying a fixed extracted model cannot establish byte-for-byte reproducibility of fresh extractions. |
+
+This DAC4 has yet to undergo live-model deliberation, fresh HG1 approval, formal DAG execution, independent HG2 audit, Gatekeeper remeasurement or hardware-backed Strict signing. Results from fixed reference designs (`undine`) and test keys below confer no approval on this project. See [scope and migration](docs/rev53-release.md).
+
+### HG1 and HG2 scope
 
 **HG1 lets the design authority decide which risks to accept before exploration.** Mechanical prerequisites must pass and independent review must finish. Reviewers may dissent. Approval requires explicit acceptance of serious objections and unresolved assumptions. Freeze the scope, owner, evidence and closure criteria for later checks. HG2 checks each adopted obligation against the final candidate. Audit suggestions alone create no obligation.
 

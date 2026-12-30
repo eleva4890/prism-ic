@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { JsonSchema, JsonValue, WorkflowFunctionContext } from 'pi-extensible-workflows/types';
@@ -465,14 +465,16 @@ export async function readPersistedOwnerBase(
   }
 }
 
-export function writePersistedOwnerBase(stateFile: string, baseSha: string): void {
+export function writePersistedOwnerBase(stateFile: string, baseSha: string, initial = false): void {
   if (!/^[a-f0-9]{40}$/.test(baseSha)) throw new Error('Invalid baseline HEAD');
   mkdirSync(dirname(stateFile), { recursive: true });
   const temp = stateFile + '.' + randomUUID();
   try {
     writeFileSync(temp, canonical({ schema: 'prism.pre-hg1-owner-base/v1', repo_root: resolve('.'), base_sha: baseSha }),
       { flag: 'wx', mode: 0o600, flush: true });
-    renameSync(temp, stateFile);
+    // Publish the complete first record without replacing another initial writer.
+    if (initial) linkSync(temp, stateFile);
+    else renameSync(temp, stateFile);
   } finally {
     rmSync(temp, { force: true });
   }

@@ -8,6 +8,12 @@ A new formal freeze in `chip` mode requires `design_contract` in `governance/pla
 
 ## HG1 decisions
 
+**Check reproducibility before HG1.** Run a small positive control twice with the same inputs. Compare source file hashes and check for timestamps, randomized content and parallel output order. The final GDS and product PEX measurements can come later.
+
+HG2 requires byte-identical final GDS and extracted netlist. Replaying a fixed extraction cannot demonstrate reproducible extraction from the GDS. Ordinary measurement sources must match their recorded hashes on each run and across runs. Core checks identity and the reported values. It does not recalculate arbitrary metrics from waveforms. Use known inputs and independent review to check the calculation.
+
+To bind deterministic values directly to a numeric source, freeze `condition-values/v1` at HG1. Each run must match its own canonical JSON for every condition. Only comparisons across runs use `measurement_tolerances`. The default is zero and any verdict reversal fails. Preserve the originals without post-processing or substitution.
+
 The design authority reviews the requirements, operating envelope, interfaces, assumptions, permitted idealizations, verification methods, outstanding obligations, physical budgets, attempt limits and exit criteria. HG1 authorizes design exploration. Tapeout needs a separate review.
 
 1. Separate mandatory requirements from targets in the Interview. Lean 4 is optional for mathematical properties. State the assumptions behind any proof and check PDK interpretations separately.

@@ -4,7 +4,11 @@
 
 This candidate targets generic chips (`chip`) in Epoch 1. Operational acceptance requires independent deliberation, personal approval, Work PR checks, an HG2 review and pre-ship verification on a derived project. A fixed reference design (`undine`) or the official template's distribution checks alone cannot exercise these paths.
 
-## Rev.5.3.2 evidence boundary
+## Rev.5.3.3 evidence boundary
+
+Rev.5.3.3 shows known violations alongside incomplete coverage. A pass with zero margin remains distinct from a violation. Evidence Graph claims and contract requirements use different denominators. Paired limits for the same unit, measurement window and calculation use scale-aware comparison.
+
+Resume checks checkpoints in both `cache_dir` and `resume_dir`. A surviving baseline still requires ancestry and condition checks. If only a marker or checkpoint survives, restore the original baseline. Older caches missing the baseline, marker and checkpoint cannot be distinguished from a first run. Verify the original baseline commit and recheck the diff.
 
 The HG2 dossier reads condition measurements reconciled by Layer 0. A zero physical margin denotes a pass exactly at the limit. Check execution, measurement validity, mandatory requirements and HG1 traceability have distinct denominators. Unmatched rates are unavailable. Display changes leave the signed decision unchanged.
 

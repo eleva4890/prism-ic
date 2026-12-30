@@ -79,7 +79,7 @@ def _unique(rows, key):
 def trace(graph, layer=None, coverage_rows=()):
     """Only explicit, fully qualified work/check bindings can join two gates."""
     tables = graph['tables']
-    measurements = contract_results(layer)
+    measurements = contract_results(layer, coverage_rows)
     coverage = _unique(tables['spec_coverage'], lambda r: r['spec_id'])
     specs = tables['target_specs']
     ids = Counter(s['id'] for s in specs)
@@ -320,6 +320,9 @@ def context(manifest, graph, *, review_notes=None, previous_dossier=None, hg1_do
 
 
 EXECUTION_LABELS = {
+    '失効': 'review.invalidated',
+    '検証器認定未確認': 'measure.qualification',
+    '独立検証未確認': 'measure.independent',
     '測定記録なし': 'evidence.no_measurement_record',
     '検査記録が不整合': 'evidence.conflicting_check_records',
     '未実行': 'evidence.not_run',

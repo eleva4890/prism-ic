@@ -264,6 +264,8 @@ def _spec_margins(raw):
             'corner': _text(m, 'corner', 32),
             'status': _text(m, 'status', 16, 'PASS'),
         }
+        if m.get('at_limit') is True:
+            margin['at_limit'] = True
         for field in ('physical_margin', 'display_limit', 'display_value'):
             _copy_text(margin, m, field, 120)
         if m.get('target') is not None:
@@ -343,6 +345,9 @@ def _evidence_summary(raw):
         'hard_blockers': number(raw.get('hard_blockers', 0)),
         'pending_checks': number(raw.get('pending_checks', 0)),
         'near_cliffs': cliffs,
+        **({'requirements_unverified': True} if raw.get('requirements_unverified') is True else {}),
+        **{k: number(raw[k]) for k in ('remaining_cliffs', 'requirements_total', 'requirements_passed')
+           if k in raw},
         'trials': trials,
     }
     reg = raw.get('regret_summary')

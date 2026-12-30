@@ -409,21 +409,36 @@ def condition_values(rule, rows):
 def check_aggregates(rules, records, metrics):
     """A scalar is unambiguous only for a single worst value or a named requirement."""
     by_metric: dict[str, list[tuple[str, int]]] = {}
-    seen: dict[tuple[str, str], int] = {}
+    encoded: dict[tuple, int | str] = {}
+    seen: dict[tuple, tuple[int, int]] = {}
+
+    def compare(key, rule, value, rid):
+        # Scale describes the encoding. Keep the existing exact check for equal
+        # encodings, including categories. Never convert physical values to floats.
+        scale = rule['scale']
+        _require(encoded.setdefault((*key, scale), value) == value, f'{rid}: contradictory readings')
+        if rule['direction'] != 'enum':
+            prior, factor = seen.setdefault(key, (value, scale))
+            _require(prior * scale == value * factor, f'{rid}: contradictory readings')
+
     for rid, rule in rules.items():
         metric = rule['metric']
         rows = records[rid]
         signature = digest({k: rule.get(k) for k in
-                            ('node', 'check', 'metric', 'unit', 'scale', 'calculation', 'window', 'stimulus', 'mode')})
+                            ('node', 'check', 'metric', 'unit', 'calculation', 'window', 'stimulus', 'mode')})
         scores = {}
         for cid, row in rows.items():
+            key = (signature, digest(row['point']))
             if 'mc' in rule:
                 scores[cid] = statistics(rule, row['samples'])
-                continue
-            key = (signature, digest(row['point']))
-            value = row['value']
-            _require(digest(seen.setdefault(key, value)) == digest(value), f'{rid}: contradictory readings')
-            scores[cid] = _margin(rule, value)
+                mc = rule['mc']
+                cohort = (mc['model'], mc['variation'], mc['first_seed'], mc['samples'])
+                for sample in row['samples']:
+                    compare((*key, cohort, sample['seed']), rule, sample['value'], rid)
+            else:
+                value = row['value']
+                scores[cid] = _margin(rule, value)
+                compare(key, rule, value, rid)
         worst = min(scores, key=lambda c: (scores[c], c))
         expected = rule['mc']['max_violations'] - scores[worst] if 'mc' in rule else rows[worst]['value']
         by_metric.setdefault(metric, []).append((rid, expected))

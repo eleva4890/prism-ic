@@ -399,7 +399,12 @@ if art_dir:
             from prism_runtime.review_measurements import contract_results
             from prism_runtime.review_layout import _electrical
             summary = contract_results(out['layer0'])
-            self.assertTrue(summary['R1']['passed'], summary['R1'])
+            # The complete readings from an unfrozen dry run stay visible as references only.
+            self.assertFalse(out['layer0']['hg1_freeze_intact'])
+            self.assertTrue(summary['R1']['complete'], summary['R1'])
+            self.assertTrue(all(pt['state'] == 'valid' and pt['delta'] >= 0 for pt in summary['R1']['points']))
+            self.assertFalse(summary['R1']['usable'])
+            self.assertFalse(summary['R1']['passed'])
             self.assertIn('59003 Hz', ''.join(_electrical({'measurements': summary})))
             self.assertEqual(summary['R1']['worst']['margin'], '997 Hz')
             review = out['layer0']['review_evidence']

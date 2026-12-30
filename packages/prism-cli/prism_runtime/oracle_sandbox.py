@@ -70,7 +70,7 @@ def _load_budget_accounting(
         prior_trials = [r for r in load_trial_ledger(Path(trial_ledger), chip_root=root_path) if r['epoch'] == epoch]
         if prior_trials and not _external_sidecar(root_path, trial_ledger).is_file():
             name = _external_sidecar(root_path, trial_ledger).name
-            raise ValueError(f'compute_budget_unverified:missing trial budget accounting ({name})')
+            raise ValueError(f'compute_budget_unverified:missing trial budget accounting ({name}). Ask the designated ledger writer to verify the original and its authentication')
         work_counts: dict[str, int] = {}
         for rec in prior_trials:
             wid = str(rec['work'])

@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs';
+import { lstatSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
 import { conditionSummary, ensureTime, remainingTime } from './preHg1Review.ts';
@@ -135,11 +135,11 @@ export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult
   const dir = opts.cacheDir ?? opts.resumeDir;
   const baseFile = resolveOwnerBaseStateFile(dir);
   const prior = await readPersistedOwnerBase(ctx, baseFile, commitSha);
-  // A cache-only run has no checkpoint. This repository-specific marker can only block,
-  // never supply a baseline or replace the ancestry and diff checks on the saved record.
   const marker = baseFile + '.initialized';
   const initialized = dir && lstatSync(marker, { throwIfNoEntry: false });
-  if (!prior && dir && (initialized || existsSync(join(dir, 'checkpoint.json')))) {
+  const resuming = () => [opts.cacheDir, opts.resumeDir].some(folder =>
+    folder && lstatSync(join(folder, 'checkpoint.json'), { throwIfNoEntry: false }));
+  if (!prior && dir && (initialized || resuming())) {
     throw new Error('Missing owner baseline. Restore it before resuming.');
   }
   const bases = [...new Set([prior, opts.baseRevision].filter((b): b is string => !!b && b !== commitSha))];
@@ -148,11 +148,10 @@ export async function guardOwnerBaseline(run: PreHg1Run): Promise<WorkflowResult
     const blocked = await checkBaseline(run, base, name, base !== prior);
     if (blocked) return blocked;
   }
-  if (dir && !initialized) {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(marker, 'initialized\n', { flag: 'wx', mode: 0o600, flush: true });
-  }
-  if (prior !== commitSha) writePersistedOwnerBase(baseFile, commitSha);
+  // After interruption the saved baseline alone is recoverable. A marker alone
+  // still signals loss and must never authorize initializing from the current HEAD.
+  if (prior !== commitSha) writePersistedOwnerBase(baseFile, commitSha, !prior);
+  if (dir && !initialized) writeFileSync(marker, 'initialized\n', { flag: 'wx', mode: 0o600, flush: true });
   return null;
 }
 

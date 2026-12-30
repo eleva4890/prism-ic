@@ -9,6 +9,7 @@ from prism_core.canonical import digest
 
 from .review_editorial import categories, diagram, limits, mapped, table, tasks, text
 from .review_decision import (
+    preparation_view,
     actions,
     amount,
     editorial_fields,
@@ -22,7 +23,7 @@ from .review_decision import (
 )
 from .review_links import context, execution_status, execution_label, difference_label
 from .review_prose import review_with_appendix, condition_summary
-from .review_measurements import contract_results, coverage_counts, margin_label, manifest_layer
+from .review_measurements import contract_results, coverage_availability, coverage_counts, margin_label, manifest_layer, requirement_outcomes
 
 
 def _joined(title, parts):
@@ -159,7 +160,8 @@ def _issues(items):
             answer = r.get('planner_response') or {}
             rows.append(
                 (
-                    (tr('ui.assumptions') if i['role'] == '前提' else i['role']) + ' · ' + i['ref'],
+                    (tr('ui.assumptions') if i['role'] == '前提' else i['role']) + ' · ' + i['ref']
+                    + (' · ' + text(r['waiver_id']) if r.get('waiver_id') else ''),
                     categories()[i['kind']] if i['active'] else tr('review.resolved'),
                     r.get('summary') or r.get('description'),
                     answer.get('explanation'),
@@ -297,8 +299,12 @@ def _electrical(view):
     for rid, row in view.get('measurements', {}).items():
         p = row['worst']
         status = tr('review.passed') if row['passed'] else tr('review.pending')
-        if row['status'] == '検査未達' or (p and p['delta'] < 0):
+        if not row['usable']:
+            status = execution_label(row['status'])
+        elif p and p['delta'] < 0:
             status = tr('gate.failed')
+        if not row['complete'] and p:
+            status += ' · ' + tr('measure.partial')
         condition = p['id'] + ' · ' + text(p['point']) if p else '—'
         rows.append((rid, row['limit'], p['value'] if p else '—', condition,
                      margin_label(row, p) if p else '—', _ratio(row['valid'], len(row['points'])), status))
@@ -332,16 +338,17 @@ def _coverage(s, view):
     results = view.get('measurements')
     if results:
         counts = coverage_counts(results)
-        rates = [_ratio(n, d) for n, d in counts]
-        if any(not r['bound'] or r['status'] == '検査記録が不整合'
-               or any(p['state'] == 'unmatched' for p in r['points']) for r in results.values()):
-            rates = [tr('review.not_computable')] * 3
+        rates = [_ratio(n, d) if available else tr('review.not_computable')
+                 for (n, d), available in zip(counts, coverage_availability(results))]
+        outcomes = list(requirement_outcomes(results))
         rates.append(_ratio(matched, len(required)) if required and any(linked(r) for r in required)
                      else tr('review.not_computable'))
         return [
             tr('review.verification_coverage'),
             table([tr('review.test'), tr('review.run_planned'), tr('review.valid_planned'), tr('review.passed_valid'), tr('gate.failed'), tr('gate.invalid'), tr('review.result'), tr('review.evidence_check')], rows),
             table([tr('measure.' + k) for k in ('run', 'valid', 'pass', 'trace')], [rates]),
+            tr('measure.counts', **{k: outcomes.count(k) for k in ('ok', 'fail', 'pending', 'stale')})
+            if rates[2] != tr('review.not_computable') else '',
             tr('review.before_reusing_results_check_the_test'),
         ]
     return [
@@ -475,6 +482,8 @@ def _chapters(view, s, m, items, images):
                         for r in graph['tables']['specs']
                     ],
                 ),
+                tr('measure.plot_scope') if view.get('measurements') and
+                m['layer0_ci'].get('review_evidence', {}).get('plots') else '',
                 *_electrical(view),
                 _figures(
                     images, [('hg2_margin_dashboard.svg', tr('review.limits_and_worst_values_margins_use'))]
@@ -601,13 +610,25 @@ def _contract_tables(summary, hg1, layer=None, measurements=None):
                     case += ' · ' + (tr('contract.worst') if row['complete'] else tr('measure.observed'))
                 value = {'unmatched': tr('measure.unmatched'), 'missing': tr('contract.absent'),
                          'invalid': tr('contract.invalid')}.get(point['state'], point['value'])
+                if not row['usable']:
+                    case += ' · ' + execution_label(row['status']) + ' · ' + tr('measure.obsolete')
                 measured.append([text(rid), case, text(row['limit']), text(value), text(margin_label(row, point)),
                                  text(point['source'])])
         parts.append(table([tr('contract.spec'), tr('contract.cases'), tr('gate.requirement'), tr('contract.value'),
                             tr('contract.margin'), tr('contract.raw')], measured))
         inspection = contract.get('inspection', {})
         if inspection:
-            parts.append(tr('contract.view', files=' · '.join(text(inspection[k]) for k in ('schematic', 'gds'))))
+            reasons = (layer or {}).get('hard_blockers', [])
+            if ((layer or {}).get('tapeout_artifacts', {}).get('final_gds_sha256') == 'MISSING'
+                    or any(r.startswith('missing_required_artifact:final_gds') for r in reasons)):
+                parts.append(tr('measure.inspection_missing'))
+            elif any('wrong tapeout GDS' in r or r.startswith('artifact_hash_mismatch:final_gds') for r in reasons):
+                parts.append(tr('measure.inspection_mismatch'))
+            elif any(r.startswith(('unverified_inspection', 'inspection:')) for r in reasons):
+                parts.append(tr('measure.inspection_invalid'))
+            else:
+                parts.append(tr('contract.view', files=' · '.join(text(inspection[k]) for k in ('schematic', 'gds'))))
+                parts.append(tr('measure.view_only'))
     for item in contract.get('obligations', []):
         status = summary.get('obligation_results', {}).get('contract:' + item['id'])
         tasks.append([text(item['id']) + ' · ' + text(item['summary']), text(item['owner']),
@@ -619,17 +640,6 @@ def _contract_tables(summary, hg1, layer=None, measurements=None):
         parts.append(tr('contract.model') + ' · ' + ' / '.join(
             text(entry[k]) for k in ('model', 'interpretation', 'scope', 'comparison', 'obligation_id')))
     return parts
-
-
-def preparation_view(s, m):
-    """Show pre-freeze choices without editing the SSOT or historical ballots."""
-    if 'freeze_allowed' not in s or 'design_contract' in m or not m.get('commit_sha'):
-        return s
-    choices = dict(s['allowed_actions'])
-    if 'APPROVE_SPEC_FREEZE' in choices:
-        choices['APPROVE_SPEC_FREEZE'] = dict(choices['APPROVE_SPEC_FREEZE'], available=False,
-                                              reason=tr('contract.prepare'))
-    return dict(s, freeze_allowed=False, allowed_actions=choices, preparation_only=True)
 
 
 def compose(s, m, original, images, *, audit=None, **inputs):
@@ -788,16 +798,20 @@ def compose(s, m, original, images, *, audit=None, **inputs):
             )
         if not allowed and not blockers:
             head.append(text(s['headline_reason']))
+        measured = list(results(s, m, view.get('measurements')))
+        if measured and not allowed:
+            head.append(tr('review.measurements_and_coverage'))
+        head.extend(measured)
         if m.get('required_waiver_ids'):
             head.append(
                 tr('review.waivers_requiring_individual_acceptance')
                 + _list(m['required_waiver_ids'])
                 + tr('review.mandatory_violations_and_incomplete_tests_cannot')
             )
-        measured = list(results(s, m))
-        if measured and not allowed:
-            head.append(tr('review.measurements_and_coverage'))
-        head.extend(measured)
+            accepted = [(text(w['id']), text(w['source']), text(w['impact'])) for w in (audit or {}).get('waivers', [])
+                        if w['id'] in m['required_waiver_ids']]
+            if accepted:
+                head.append(table(['Waiver', tr('measure.finding'), tr('measure.impact')], accepted))
         head.append(editorial_fields(notes))
         head += [tr('review.options_label'), actions(s, m, brief=True), tr('review.the_approver_confirms_the_chosen_action')]
     if hg1:

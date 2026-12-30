@@ -326,6 +326,9 @@ def compile_review_html(
 ) -> str:
     """Compile a 1360px read-only executive Human Decision Interface HTML with sticky TOC & SSOT-synced manifest."""
     from .review_figures import safe_svg
+    if manifest and ssot and 'freeze_allowed' in ssot:
+        from .review_decision import preparation_view
+        ssot = preparation_view(ssot, manifest)
     merged_visuals = {name: safe_svg(svg) for name, svg in (visuals or {}).items()}
     if ssot is not None and 'hg2_uncertainty_regret.svg' not in merged_visuals:
         lp = ssot.get('loop_posterior')

@@ -415,7 +415,11 @@ def _hg1_dossier(args: Any) -> int:
         from ..i18n import tr as translate
         print(translate('cli.edit_tip', options=', '.join(missing)), file=sys.stderr)
     ssot = bundle['ssot']
+    from ..review_decision import preparation_view
+    draft = preparation_view(ssot, bundle['manifest'])
     payload = {
+        'preparation_only': bool(draft.get('preparation_only')),
+        'freeze_action_available': bool(draft['freeze_allowed']),
         'manifest': bundle['manifest'],
         'manifest_sha256': bundle['manifest_sha256'],
         'overall_status': ssot['overall_status'],
@@ -432,7 +436,7 @@ def _hg1_dossier(args: Any) -> int:
         print(
             ssot['reader']['status'] + ' · ' +
             f'HG1 DOSSIER · {bundle["manifest"]["project"]} (Rev. {bundle["manifest"]["epoch"]}) · '
-            f'{ssot["overall_status"]} · freeze_allowed={ssot["freeze_allowed"]}'
+            f'{ssot["overall_status"]} · freeze_action_available={draft["freeze_allowed"]}'
         )
     return 0 if ssot['freeze_allowed'] else 1
 

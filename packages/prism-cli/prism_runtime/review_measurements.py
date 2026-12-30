@@ -10,11 +10,16 @@ from .i18n import tr
 def manifest_layer(manifest):
     # Build a temporary view. These two identifiers live outside layer0_ci in a signed dossier.
     return dict(manifest['layer0_ci'], worktree_ref=manifest.get('worktree_ref'),
-                parent_hg1=manifest.get('parent_hg1'))
+                parent_hg1=manifest.get('parent_hg1'), tapeout_artifacts=manifest.get('tapeout_artifacts') or {})
 
 
 def _amount(rule, number):
-    return (str(Decimal(number) / Decimal(rule['scale'])) + ' ' + rule['unit']).strip()
+    value = Decimal(number) / rule['scale']
+    shown = format(value, '.6g')
+    numerator, denominator = Decimal(shown).as_integer_ratio()
+    if numerator * rule['scale'] != number * denominator:
+        shown = '≈' + shown
+    return (shown + ' ' + rule['unit']).strip()
 
 
 def _limit(rule):
@@ -34,7 +39,7 @@ def _point(rule, point, record, files, vector):
             or digest(record.get('point')) != digest(point) or record.get('file') != rule['evidence']):
         return 'unmatched', None, '—', '—'
     if record.get('valid') is not True:
-        return 'invalid', None, '—', '—'
+        return ('invalid' if record.get('valid') is False else 'unmatched'), None, '—', '—'
     meta = files.get(rule['evidence'], {})
     used = record.get('idealizations')
     if (meta.get('relpath') != rule['node'] + '/' + rule['evidence'] or not meta.get('bytes', 0) > 0
@@ -113,15 +118,55 @@ def execution_status(layer, check, coverage=()):
     return '検査合格' if check['passed'] else '検査未達'
 
 
+def _scope(layer, blockers):
+    # These are the existing Layer 0 facts. An unrelated blocker (e.g. an absent
+    # layout) must not invalidate a verified electrical measurement.
+    stale = {n['id'] for n in layer.get('nodes', []) if str(n.get('pre_sim', '')).startswith('STALE')}
+    stale.update(b.split(':', 2)[1] for b in blockers if b.startswith('assumption_violated_stale_work:'))
+    frozen = (layer.get('hg1_freeze_intact') is True and not any(
+        b.startswith(('design_contract: ', 'frozen design contract or obligations changed')) for b in blockers))
+    qualified = not any(b.startswith('unverified oracle qualification:') for b in blockers)
+    return stale, frozen, qualified
+
+
+def _result_status(status, reasons, points, extra, worst):
+    # Only recognize a technical failure when the bound records support it.
+    missing = any(p['state'] == 'missing' for p in points)
+    invalid = any(p['state'] == 'invalid' for p in points)
+    if extra or any(p['state'] == 'unmatched' for p in points):
+        return '検査記録が不整合'
+    for reason in reasons:
+        if reason.endswith(': limit violated') and worst and worst['delta'] < 0:
+            continue
+        if reason.endswith('incomplete or unexpected condition set') and missing:
+            continue
+        if reason.endswith(': stale/invalid condition') and invalid:
+            continue
+        if 'independent' in reason:
+            return '独立検証未確認'
+        return '検査記録が不整合'
+    if worst and worst['delta'] < 0:
+        return '検査未達'
+    if missing or invalid:
+        return '一部実行' if worst else '検証未完了・有効な測定を要確認'
+    return status
+
+
 def contract_results(layer, coverage=()):
     """Keep partial measurements visible. A missing case cannot make a specification pass."""
-    ev = (layer or {}).get('review_evidence') or {}
+    if not layer:
+        return {}
+    ev = layer.get('review_evidence') or {}
     contract = ev.get('design_contract') or {}
     results, bound = {}, {}
     blockers = (layer or {}).get('hard_blockers', [])
-    unavailable = any(b.startswith(('design_contract: ', 'frozen design contract or obligations changed'))
-                      for b in blockers)
-    conflicted = {r['node'] for name, r in contract.get('requirements', {}).items()
+    stale, frozen, qualified = _scope(layer, blockers)
+    mismatched = {b.split(':', 1)[0] for b in blockers if ':dut_mismatch' in b}
+    mismatched.update(n['id'] for n in layer.get('nodes', [])
+                      if len({b.get('dut_sha256') for b in n.get('check_bindings', []) if b.get('dut_sha256')}) > 1)
+    def group(rule):
+        return rule['node'], rule['check'], rule['metric']
+    conflicted = {group(r) for name, r in contract.get('requirements', {}).items()
                   if any(b.startswith(name + ': ') and b.endswith(('aggregate mismatch', 'contradictory readings'))
                          for b in blockers)}
     for rid, rule in contract.get('requirements', {}).items():
@@ -157,6 +202,7 @@ def contract_results(layer, coverage=()):
             if isinstance(second, dict) and delta is not None:
                 source += ' · ' + str(second.get('method')) + ' · ' + str(second.get('file'))
             points.append(dict(id=cid, point=point, state=state, delta=delta, value=value,
+                               scaled=rec.get('value') if isinstance(rec, dict) else None,
                                margin=margin, source=source))
         valid = [p for p in points if p['state'] == 'valid']
         worst = min(valid, key=lambda p: (p['delta'], p['id']), default=None)
@@ -165,11 +211,22 @@ def contract_results(layer, coverage=()):
         ck = checks[0] if len(checks) == 1 else {}
         complete = bool(points and len(valid) == len(points) and set(cases) == set(rule['conditions']))
         status = execution_status(layer, ck, coverage) if ck else '検査記録なし・対応未確認'
-        if unavailable or node in conflicted or any(b.startswith(rid + ': ') for b in blockers):
+        reasons = [b for b in blockers if b.startswith(rid + ': ')]
+        inconsistent_count = complete and status in ('未実行', '一部実行')
+        if (not frozen or not files or group(rule) in conflicted or node in mismatched
+                or status == '検査記録が不整合'):
             status = '検査記録が不整合'
+        elif node in stale:
+            status = '失効'
+        elif not qualified:
+            status = '検証器認定未確認'
+        else:
+            status = _result_status(status, reasons, points, cases.keys() - rule['conditions'].keys(), worst)
+        usable = status not in ('検査記録が不整合', '失効', '検証器認定未確認', '独立検証未確認')
         passed = complete and worst is not None and worst['delta'] >= 0 and status == '検査合格'
         results[rid] = dict(rule=rule, limit=_limit(rule), points=points, worst=worst, complete=complete,
-                            bound=bool(files), valid=len(valid), passed=passed, ci=ck.get('ci_ref'), status=status)
+                            count_mismatch=inconsistent_count, bound=bool(files) and frozen, usable=usable, valid=len(valid) if usable else 0,
+                            passed=passed, ci=ck.get('ci_ref'), status=status)
     return results
 
 
@@ -179,36 +236,57 @@ def margin_label(row, p):
     return p['margin']
 
 
+def _same_sweep(points, worst, axis, plot):
+    # Match full frozen IDs, or a one-to-one single-axis alias. Never collapse
+    # repeated temperatures or two distinct IDs that differ only in case.
+    ids = [p['id'] for p in points]
+    labels = plot['spec']['conditions']
+    if set(ids) == set(labels):
+        return worst['id'] == plot['condition']
+    if len(ids) != len(labels) or not all(set(p['point']) == {axis} for p in points):
+        return False
+    names = [str(p['point'][axis]) for p in points]
+    for keys in (ids, names):
+        if set(keys) == set(labels) and len(set(keys)) == len(keys):
+            return keys[ids.index(worst['id'])] == plot['condition']
+        folded = {k.casefold() for k in keys}
+        if len(folded) == len(labels) and folded == {k.casefold() for k in labels}:
+            return keys[ids.index(worst['id'])].casefold() == plot['condition'].casefold()
+    return False
+
+
 def display_scorecard(layer, specs, coverage=()):
     """Add verified electrical rows after the official graph and decisions are finalized."""
     rows = []
-    series = set()
+    series = []
     for rid, row in contract_results(layer, coverage).items():
         rule = row['rule']
         p = row['worst']
-        if (not row['complete'] or 'mc' in rule
-                or (row['status'] not in ('検査合格', '検査未達') and p['delta'] >= 0)
+        if (not p or not row['usable'] or 'mc' in rule
                 or rule['direction'] not in ('min', 'max', 'range')):
             continue
-        value = p['value'].removesuffix(' ' + rule['unit'])
+        value = str(Decimal(p['scaled']) / rule['scale'])
         bound = rule['limit_scaled']
         direction = rule['direction']
         if direction == 'range':
             low = rule.get('min_scaled', bound)
-            direction = 'min' if Decimal(value) * rule['scale'] - low == p['delta'] else 'max'
+            direction = 'min' if p['scaled'] - low == p['delta'] else 'max'
             bound = low if direction == 'min' else rule['max_scaled']
         limit = str(Decimal(bound) / Decimal(rule['scale']))
         axis = rule.get('corner_axis', 'corner')
-        corners = tuple(sorted(str(q['point'].get(axis, q['id'])) for q in row['points']))
         corner = str(p['point'].get(axis, p['id']))
-        series.add((corners, corner, rule['node'], rule['check'], rule['metric'], rule['unit'], direction,
-                    Decimal(limit), Decimal(value)))
-        tone = 'fail' if not row['passed'] else 'warn' if not p['delta'] else 'pass'
+        if row['complete']:
+            series.append(((rule['node'], rule['check'], rule['metric'], rule['unit'], direction,
+                            Decimal(limit), Decimal(value)), row['points'], p, axis))
+        tone = 'fail' if p['delta'] < 0 else 'warn' if not row['passed'] or not p['delta'] else 'pass'
+        note = '' if row['complete'] else ' · ' + tr('measure.partial')
+        if row['complete'] and not row['passed'] and p['delta'] >= 0:
+            note = ' · ' + tr('review.pending')
         rows.append(dict(name=rid + ' · ' + rule['metric'], block=rule['node'], unit=rule['unit'],
                          limit=limit, measured=value, direction=direction,
                          corner=p['id'] if corner == p['id'] else p['id'] + ' · ' + corner,
-                         spec_tier='hard', status='FAIL' if tone == 'fail' else 'PASS',
-                         margin_text=margin_label(row, p), tone=tone,
+                         spec_tier='hard', status='FAIL' if tone == 'fail' else 'PASS' if row['passed'] else 'PENDING',
+                         margin_text=margin_label(row, p) + note, tone=tone, at_limit=p['delta'] == 0,
                          display_limit=row['limit'], display_value=p['value']))
     if not rows:
         return specs
@@ -216,9 +294,10 @@ def display_scorecard(layer, specs, coverage=()):
     base = len(specs) - len(plots)
     for spec, plot in zip(specs[base:], plots):
         cfg = plot['spec']
-        key = (tuple(sorted(cfg['conditions'])), plot['condition'], cfg['node'], cfg['check'], cfg['metric'], cfg['unit'], cfg['direction'],
+        key = (cfg['node'], cfg['check'], cfg['metric'], cfg['unit'], cfg['direction'],
                Decimal(str(cfg['limit'])), Decimal(str(plot['worst'])))
-        if not cfg['required'] or key not in series:
+        if not cfg['required'] or sum(_same_sweep(pts, worst, axis, plot)
+                                      for k, pts, worst, axis in series if k == key) != 1:
             rows.append(spec)
     return sorted(rows + specs[:base], key=lambda r: {'fail': 0, 'warn': 1}.get(r.get('tone'), 2))
 
@@ -232,7 +311,7 @@ def traced_results(results, sid, check, corner, links, key, state):
         if (rule['node'], rule['check']) != (check['contract_id'], check['metric']):
             continue
         relevant = [x for x in links if (x['metric'], x['unit']) == (rule['metric'], rule['unit'])]
-        if row['status'] not in ('検査合格', '検査未達'):
+        if not row['usable'] or row['status'] not in ('検査合格', '検査未達'):
             yield dict(key=key, status=row['status'], plots=relevant)
             continue
         points = [p for p in row['points'] if not corner
@@ -247,18 +326,43 @@ def traced_results(results, sid, check, corner, links, key, state):
                    limit=row['limit'], margin=margin_label(row, p))
 
 
+def requirement_outcomes(results):
+    grouped: dict[str, list[dict]] = {}
+    for rid, row in results.items():
+        grouped.setdefault(row['rule'].get('requirement_id', rid), []).append(row)
+    for rows in grouped.values():
+        if all(r['passed'] for r in rows):
+            yield 'ok'
+        elif any(r['usable'] and r['worst'] and r['worst']['delta'] < 0 for r in rows):
+            yield 'fail'
+        elif any(r['status'] == '失効' for r in rows):
+            yield 'stale'
+        else:
+            yield 'pending'
+
+
+def coverage_availability(results):
+    # A contradictory binding does not say which of the recorded points was run.
+    if any(not r['bound'] or r.get('count_mismatch') for r in results.values()):
+        return False, False, False
+    if any(r['status'] == '検査記録が不整合' for r in results.values()):
+        known = all(p['state'] != 'unmatched' for r in results.values() for p in r['points'])
+        return known, False, False
+    return True, True, True
+
+
 def coverage_counts(results):
     """Count each frozen check/point and each metric/point once, even with paired limits."""
     checks: dict[tuple, list[bool]] = {}
     metrics: dict[tuple, list[bool]] = {}
-    requirements: dict[str, list[bool]] = {}
-    for rid, row in results.items():
+    for row in results.values():
         rule = row['rule']
-        requirements.setdefault(rule.get('requirement_id', rid), []).append(row['passed'])
         for p in row['points']:
             key = (rule['node'], rule['check'], p['id'], digest(p['point']))
             checks.setdefault(key, []).append(p['state'] in ('valid', 'invalid'))
             measure = (*key, digest({k: rule.get(k) for k in
-                                     ('metric', 'unit', 'scale', 'calculation', 'window', 'stimulus', 'mode')}))
-            metrics.setdefault(measure, []).append(p['state'] == 'valid')
-    return [(sum(all(v) for v in group.values()), len(group)) for group in (checks, metrics, requirements)]
+                                     ('metric', 'unit', 'calculation', 'window', 'stimulus', 'mode')}))
+            metrics.setdefault(measure, []).append(row['usable'] and p['state'] == 'valid')
+    outcomes = list(requirement_outcomes(results))
+    return [(sum(all(v) for v in group.values()), len(group)) for group in (checks, metrics)] + [
+        (outcomes.count('ok'), len(outcomes))]
