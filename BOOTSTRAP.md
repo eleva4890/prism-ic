@@ -1,6 +1,6 @@
 # PRISM v0.3.1 — Bootstrap Runbook (**English** · [日本語](BOOTSTRAP.ja.md))
 
-Use the text at your externally received `RUNBOOK_SHA` from a trusted PRISM checkout. Stop if you cannot obtain a commit verified per [Release](CONTRIBUTING.md#release).
+This runbook covers initial setup for `mock` and the fixed `undine` reference flow. For a new generic `chip` project, start with [agent onboarding](docs/agent-onboarding.md) and the [chip template README](https://github.com/eleva4890/prism-chip-template-public/blob/main/README.md). Use the text at your externally received `RUNBOOK_SHA` from a trusted PRISM checkout. Stop if you cannot obtain a commit verified per [Release](CONTRIBUTING.md#release).
 **For new empty directories only.** For existing chips, check [operating prerequisites](docs/undine-hg1.md#prerequisites-and-trust-boundaries). Never perform mock Freeze, HG1 approval, design edits, inference, remote setup, push, PR, or merge here.
 
 Verify the target path and pinned runbook in Bash outside the chip (agents must stop at the same boundary):
@@ -16,8 +16,8 @@ git --no-replace-objects show "$RUNBOOK_SHA:BOOTSTRAP.md"
 - `PRISM_ENGINE_TOKEN` is for GitHub Actions only—never prompt, display, or store it locally.
 - Tokenized URLs, `curl | sh`, reading credential files, and exfiltrating transcripts are forbidden.
 ```bash
-export PRISM_ENGINE_SHA=a5898e1368f0fecaa02216866e034df11a89ad42
-export PRISM_CI_SHA=5db1061321084f5862bb7122379cbf4c510ef144
+export PRISM_ENGINE_SHA=ed43165cb20b82975904a097d4dc9d8df16625e9
+export PRISM_CI_SHA=63c3aba3ce26560ba7580d8d5000ee9a4e3a02fd
 ```
 
 ## 1 Check Environment
