@@ -123,11 +123,17 @@ class ReleaseLookup(unittest.TestCase):
             (keys/'epoch-accounting').touch(mode=0o600)
             cfg = plan['design_contract']['distribution'] = dict(repository_id=77,
                 signer_sha256=sha256(pub.encode()).hexdigest(), ledger_path_sha256=sha256(os.fsencode(ledger)).hexdigest())
-            with patch.dict(os.environ, PRISM_EPOCH_LEDGER=str(ledger),PRISM_AMENDMENTS_FOLDER=td), \
+            # The hosting Actions repository is not this disposable chip repository.
+            with patch.dict(os.environ, GITHUB_REPOSITORY_ID='77',
+                            PRISM_EPOCH_LEDGER=str(ledger), PRISM_AMENDMENTS_FOLDER=td), \
                  patch.object(epoch_usage,'accounting_home',return_value=private), \
                  patch('prism_runtime.distribution_check._journal_root'):
                 self.assertEqual(diagnose_distribution(chip, plan, 77)['mode'],'single_uid')
                 self.assertEqual(diagnose_distribution(chip, plan, 78)['status'],'blocked')
+                with patch.dict(os.environ, GITHUB_REPOSITORY_ID='78'):
+                    foreign = diagnose_distribution(chip, plan)
+                    self.assertEqual(foreign['status'], 'blocked')
+                    self.assertIn('distribution', [c['name'] for c in foreign['checks'] if c['status'] == 'FAIL'])
                 cfg['accounting_signers']=['2'*64]
                 bad = diagnose_distribution(chip,plan)
                 self.assertEqual({c['name'] for c in bad['checks'] if c['status']=='FAIL'},
