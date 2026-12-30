@@ -1,6 +1,6 @@
 <p align="center">
   <strong>PRISM — Proof-backed Reviewable IC Synthesis for Mixed-Signal</strong><br>
-  Review AI-assisted mixed-signal designs against measured results and the risks that remain.
+  Freeze design contracts with visible risks, unleash autonomous AI circuit exploration, and verify every promise against primary evidence at tapeout.
 </p>
 
 <p align="center">
@@ -33,123 +33,135 @@
 
 **Dashboard · Mock demo.** The front-end block passed its checks. The physical budget check is still on hold, and submission remains blocked. [Watch the workflow](docs/images/prism-dag-hero.gif) · [Run the dashboard](docs/dashboard.md)
 
-### Overview
+## Overview
 
-In mixed-signal IC design, some problems become apparent only after layout and parasitic extraction. It is impossible to eliminate all uncertainty before design begins.
+Bringing AI agents into mixed-signal IC design exposes teams to two opposite failure modes. Traditional semiconductor Stage-Gate flows place human review meetings after every sub-phase, throttling AI iteration speed down to human calendar time. Simply removing gates, however, invites reward hacking: AI agents evaluate their own circuits at benign nominal corners, weaken testbenches, trigger late-stage layout parasitic (PEX) or cross-block budget blowups, and mask unverified performance behind confident prose.
 
+**PRISM** resolves this tension as a **design-contract and verification governance framework** built on a clear engineering principle: **never let AI grade its own silicon, never stall mid-flow exploration on human wait states, and never confuse accepting early uncertainty with waiving final verification.**
 
+1. **HG1 (Design Contract Freeze) — Make Risks Visible Instead of Pretending They Are Zero**
+   Before layout and parasitic extraction exist, mixed-signal uncertainty cannot be eliminated—demanding unanimity or zero open issues before kickoff only produces circular debate or false confidence. **HG1** surfaces **unverified physical assumptions, serious cross-vendor objections, verifier defect-detection controls, and who will verify what with which evidence in later stages (verification obligations)**, letting the design authority explicitly accept known risks and freeze a binding **Design Contract**.
+2. **Design Exploration — AI Iterates at Full Speed Under Frozen Physics**
+   Routine exploration between HG1 and HG2 requires no intermediate human approval. Isolated AI Builders modify circuits strictly within their authorized `write_scope`, read-only independent verifiers take measurements, and PRISM mechanically checks every result against the frozen specifications, integer physical budgets (`Sum` / `RSS`), and evidence rules. Unverified AI prose is structurally barred from certifying a pass.
+3. **HG2 (Tapeout Readiness Review) — Verify Every Promise Against Primary Candidate Evidence**
+   Cross-checks the final implementation's measurements, physical sign-off checks, margins relative to specification limits (explicitly highlighting zero-margin passes at the limit), schematic/final-GDS identity, and every verification obligation carried over from HG1. The design authority evaluates residual risks and decides whether to authorize tapeout.
 
-When we entrust design exploration to AI, we must also prevent it from choosing favorable conditions to evaluate its own circuits or reporting a pass for performance it has not verified.
-
-
-
-PRISM addresses this challenge through a design contract, independent verifiers, evidence tracking, and two human reviews.
-
-
-
-**1. HG1 — Make risks visible and freeze the design contract**
-
-
-
-The review identifies unverified physical characteristics, serious objections, and design assumptions. It establishes who will verify what at later stages and what evidence they will use. The design authority decides whether to begin exploration.
-
-
-
-**2. Design exploration — AI iterates under the frozen verification conditions**
-
-
-
-AI modifies the circuit within the authorized design scope. Independent verifiers take measurements, and PRISM checks the results for consistency with the frozen specifications, physical budgets, and evidence. Routine exploration requires no intermediate approval.
-
-
-
-**3. HG2 — Use evidence from the final candidate to confirm that verification obligations have been met**
-
-
-
-The review cross-checks the final implementation’s measurement results, physical verification results, margins relative to the specifications, and verification obligations carried over from HG1. The design authority assesses the residual risks and decides whether to proceed with tapeout.
-
-> **Accepting uncertainty at HG1 does not waive mandatory verification of the final product. Even when verification is deferred to a later stage, the responsibility to verify remains.**
+> **Accepting uncertainty at HG1 does not waive mandatory verification of the final product. Deferring a check to a later stage never removes the responsibility to verify it.**
 
 ### Roles and responsibilities
 
-| Who | Responsibility |
+| Actor | Role and Authority Boundary |
 |---|---|
-| Design authority | Sets requirements and risk limits. Decides whether to start design and whether to authorize submission. |
-| AI agents | The Architect plans, the Builder explores circuits, and a Reviewer from a different model vendor challenges the evidence. Agents cannot certify their own designs. |
-| Verifiers, PRISM and CI | Verifiers measure. PRISM checks requirements, physical budgets, evidence and authority. Independent CI tests changes in a separate environment. |
+| **Human Design Authority** | Defines requirements and acceptable risks, and makes the sovereign decisions to freeze the design contract at **HG1** and authorize submission at **HG2** (out-of-repo ledger + hardware or device-key signature). |
+| **Verifiers, PRISM and Independent CI** | Frozen verifiers measure; PRISM mechanically checks requirements, physical budgets, evidence, obligation closure, and authority; independent CI verifies changes in a separate environment. |
+| **AI Agents (Architect / Builder / Cross-Vendor Reviewer)** | The Architect plans, the Builder explores circuits inside `write_scope`, and a Reviewer from a different model vendor challenges the evidence and records objections. **Agents never hold pass/fail grading, verifier-editing, or self-approval authority.** |
 
 > [!IMPORTANT]
-> **Technical readiness alone does not authorize submission.** `can_tapeout` and `all_can_tapeout` report whether technical requirements are met. Trustful pre-ship verification is a rehearsal with `can_ship=false`.
+> **Fail-closed & submission boundary**: Measurement pass, independent CI agreement, signed human approval, and work release are distinct facts—never auto-merged or substituted with Mocks on failure. Technical readiness (`can_tapeout` / `all_can_tapeout`) alone never authorizes submission, and Trustful pre-ship verification is a rehearsal with `can_ship = false`.
 
 ## Seven Pillars and Trust Foundations
 
 ### The 7 Architectural Pillars
 
-1. **Two human reviews.** HG1 authorizes exploration. HG2 reviews the final candidate. Passing measurements, independent CI agreement, a signed decision and permission to start work are separate facts.
-2. **Parallel work based on dependencies.** The DAG separates execution prerequisites (`unlock`) from dependencies that determine result validity (`bind`). Independent Work nodes can run in parallel. Unchanged upstream port digests can spare downstream nodes a repeat check.
-3. **One decision per Work node (Atomic Gate).** PRISM checks edit scope, design-under-test (DUT) identity, frozen PVT conditions, physical budgets and any required DRC, LVS or PEX checks. A candidate with incomplete mandatory checks cannot advance.
-4. **Traceable evidence (Evidence Graph).** Requirements and decisions link back to measurement records. Unverified AI text cannot establish a pass. PRISM never substitutes Mock results after failure or merges changes automatically.
-5. **Prerequisites for work (G1).** G1 checks a minimal executable model (the Walking Skeleton), its connections, the PDK and EDA execution path, verifier controls and physical feasibility. Final product performance still requires measurements on the implementation.
-6. **Bounded exploration.** Per-Work iterations (Micro) and transfers of physical budget between blocks (Meso) have attempt and change limits. Physical budgets (`Sum` / `RSS`) reserve 15% by default. CPU time is advisory. Changes of architecture across Epochs (Macro) are covered by reference exercises. Formal freezes for generic `chip` projects cover Epoch 1 only.
-7. **Separate privileges.** Builders edit only within their assigned `write_scope`. Architects and Reviewers have read-only access. Reviewers can raise objections but cannot grant approval.
+1. **Two Hard Gates Only (`HG1` & `HG2`) — Eliminating Stage-Gate Stagnation**:
+   Routine human wait states are reduced to two sovereign checkpoints: **HG1 (Design Contract Freeze)** before committing heavy exploration resources, and **HG2 (Tapeout Readiness Review)** on the final candidate—eliminating mid-flow approval bottlenecks. Mid-flow verifier fixes (Oracle Amendments) and risk waivers follow their own dedicated signed procedures.
+2. **Parallel Execution via Acyclic Merkle DAG & Dependency-Frontier Scheduling**:
+   Chip development is statically compiled into an acyclic graph separating execution prerequisites (`unlock`) from data-validity dependencies (`bind`), proving pairwise `write_scope` disjointness and multi-hop transitive overlays. Independent `Work` blocks run dynamically on a **Dependency-Frontier scheduler** (no global wave barriers), cascading `0ms` Merkle **early cutoff** when bound port digests remain unchanged and selectively quarantining only transitive dependents on failure.
+3. **Self-Contained Atomic Gates**:
+   To preserve quality without intermediate human stage-gates, each `Work` node is governed by a self-contained **Atomic Gate**. Promotion requires passing all frozen contracts, frozen PVT conditions, required physical checks (DRC/LVS/PEX), `write_scope` boundaries, allocated physical budgets, and mechanical DUT hash equivalence (`dut_sha256`) across testbenches as a single indivisible unit.
+4. **Deterministic CI/CD, Guard Hooks, Structured Output & Evidence Graph**:
+   Subjective AI judgment is excluded from pass/fail decisions. Runtime Pi Guard Hooks strip arbitrary shell and filesystem tools from subagents; terminating results are quarantined through **canonical integer JSON Schemas** with bounded schema-only repair (`prism schema`, forbidding `VETO`/`BLOCK` downgrades); frozen `verify/` testbenches execute read-only (`0o400`/`0o500`) in isolated sandboxes and CI; and the 2-tier **Evidence Graph $G$** (`P = T(G, Q, H)`) structurally forbids `origin: ai_unverified` prose from emitting `verifies` edges or hiding risks.
+5. **Walking Skeleton (`G1`), Physical Reserves & Exploration Limits**:
+   Every `Work` unlock path is dominated by `G1_walking_skeleton`—verifying a minimal executable functional model and its connections, the PDK/EDA toolchain path, positive/negative verifier defect controls, and physical feasibility before block exploration begins. Exact integer physical budgets (`Sum` / `RSS`) protect a 15% reserve by default (alternatives require a frozen rationale in `reserve_policy`), while authenticated out-of-repo ledgers enforce per-Work attempt limits and exit criteria (CPU time is recorded as advisory reference).
+6. **Explicit 3-Tier Loops on the DAG (Bayesian Uncertainty Reduction & Regret Minimization)**:
+   Three nested loops refine designs without introducing cycles into the outer DAG: **Micro Loop** (intra-Work sizing & schematic↔PEX iteration logged to an external hash-chained Trial Ledger), **Meso Loop** (bounded Level-1 inter-Work physical budget slack transfer accounting for downstream `Stale` rework cost), and **Macro Loop** (cross-Epoch topology pivot, EDV guard distillation, and killer-corner prior calibration). Loop continuation and escalation are governed by conjugate Bayesian uncertainty reduction and **Expected Regret Minimization** ($\Delta \mathfrak{R} = \text{EVI} - c$). *(In the current alpha, formal generic `chip` freezes target Epoch 1; cross-Epoch Macro transitions are exercised on reference and Mock designs.)*
+7. **Strict Subagent Privilege Separation**:
+   Zero-trust boundaries separate every role: **Architect** (read-only strategy, `SearchCharter`, and donor proposals — no code edits or self-approval), **Builder** (unprivileged disposable worker strictly confined to its assigned `workspace/cells/<WorkID>/` `write_scope`), **Reviewer** (read-only **mandatory cross-vendor** auditor with `BLOCK` / `ESCALATE` and dissent authority only — never Approve authority), and **Verifier / CI** (deterministic non-LLM measurement and checking).
 
 ### The 3 Supporting Trust Foundations
 
-- **[Isolated execution](docs/worker-isolation.md).** Disposable rootless Docker Workers run separately from the Gatekeeper. Approved verifiers run read-only. Builders have no access to signing keys or ledgers.
-- **[Signatures and ledgers](docs/personal.md).** Decisions bind to the manifest digest and are recorded outside the repository. [Strict](docs/yubikey-hg1.md) uses a YubiKey. [Trustful](docs/trustful-hg1.md) uses a device key. A local personal ledger alone cannot detect a full-disk rollback.
-- **Lean 4 proofs.** PRISM proves selected rules for [HG1 authority](docs/hg1-proof.md), [HG2 submission](docs/hg2.md), [DAG execution and invalidation](docs/dag-proof.md) and [physical budget conservation and transfers](docs/budget-proof.md), then checks the corresponding Python behavior against those models. Measurement accuracy and physical model fidelity are outside the proofs.
+The seven pillars rest on three tamper-resistant security and verification foundations so neither an AI agent, a prompt injection, nor a policy bug can silently subvert governance:
+
+- **Rootless Isolated Execution Environment ([Worker Isolation](docs/worker-isolation.md))**:
+  Untrusted AI reasoning runs inside disposable **Rootless Docker** worker containers (`prism-worker`) with strict resource/network isolation and cross-UID kernel peer-credential handoff separating the privileged Gatekeeper/Controller from workers. Approved `governance/` and `verify/` oracle trees are materialized read-only (`0o400`/`0o500`) inside ephemeral `/tmp` sandboxes so Builders cannot access signing keys, external ledgers, or modify testbenches.
+- **Cryptographic Signing & Out-of-Repo Ledgers ([Personal Ledger](docs/personal.md) · [Strict: YubiKey WebAuthn](docs/yubikey-hg1.md) · [Trustful: Device Key](docs/trustful-hg1.md))**:
+  Sovereign human rulings at `HG1` and `HG2` are bound to canonical manifest SHA-256 digests and recorded in an external ledger—using FIDO2/WebAuthn ES256 physical touch on a **YubiKey** in `Strict` mode (or an out-of-repo Gatekeeper device key in `Trustful` mode). Approval state never lives in repository files or chat transcripts where an agent could spoof it *(note: a local personal ledger alone cannot detect full-disk rollback)*.
+- **Machine-Checked Formal Proofs (Lean 4)**:
+  Four core governance kernels are formally proved in Lean 4 and cross-checked against `prism_core` on every CI run *(raw measurement accuracy and physical model fidelity lie outside formal proofs and are checked via verifier qualification controls and primary EDA evidence)*:
+  - **[HG1 Proof](docs/hg1-proof.md)** (`formal/hg1`): Enrollment, mode immutability, revocation, and work-release authority.
+  - **[HG2 Proof](docs/hg2.md)** (`formal/hg2`): 3-layer release gating, non-waivable Layer-0 blockers, and zero authority inheritance across `NextEpoch` / `EarlyPivot`.
+  - **[DAG Proof](docs/dag-proof.md)** (`formal/dag`): `G1` Walking Skeleton dominance, `unlock` vs `bind` safety, and Merkle `Stale` invalidation / early cutoff.
+  - **[Budget Proof](docs/budget-proof.md)** (`formal/budget`): Exact integer `Sum` / `RSS` conservation, block-to-chip composition, and bounded Level-1 slack transfers.
 
 ## Architecture
 
 ```mermaid
-flowchart TD
-    A["Requirements, operating range and verification plan"] --> B["Functional model, environment, verifier controls and feasibility"]
-    B --> C["Automated checks and independent review<br/>Record dissent and open questions"]
-    C --> H1{"HG1<br/>Start design?"}
-    H1 -->|Approved and activated| W["Edit within the assigned scope"]
-    W --> V["Measure with approved verifiers"]
-    V -->|Revise and retest| W
-    V --> F["Check final evidence and obligations, then audit independently"]
-    F --> H2{"HG2<br/>Authorize submission?"}
-    H2 -->|Approved| S["Recheck signatures and artifacts before submission"]
+flowchart LR
+    subgraph PRE["Pre-HG1: Disambiguation & Independent Deliberation"]
+        IV["prism-interview (Ambiguity <= 15%)"]
+        RP["prism-ralplan (G1 + Verifier Controls + Reserve + Dissent Record)"]
+        IV --> RP
+    end
+
+    RP --> HG1["HG1: Design Contract & Graph Freeze (Risk Acceptance + Out-of-Repo Signature)"]
+
+    subgraph EXEC["Post-HG1: Rootless Isolated Frontier Exploration"]
+        direction TB
+        FR["Dependency-Frontier Scheduler (0ms Early Cutoff)"]
+        AG["Atomic Gates (Frozen verify/ + DUT Hash + Write-Scope Lock)"]
+        LP["3 Loops: Micro / Meso / Macro (Bayesian Regret Minimization)"]
+        FR --> AG --> LP
+    end
+
+    HG1 --> EXEC
+    EXEC --> HG2["HG2: 3-Layer Tapeout Review (Evidence & Obligations -> Cross-Vendor Audit -> Sign-Off)"]
+
+    subgraph TRUST["3 Supporting Trust Foundations"]
+        T1["Rootless Docker & Read-Only Sandboxes"]
+        T2["YubiKey WebAuthn & Out-of-Repo Ledger"]
+        T3["Lean 4 Formal Proofs (HG1 / HG2 / DAG / Budget)"]
+    end
+
+    TRUST -.-> PRE
+    TRUST -.-> EXEC
+    TRUST -.-> HG2
 ```
 
-| Package | Responsibility |
+| Package | Architectural Boundary |
 |---|---|
-| `prism_core` | Evaluates contracts, dependencies, physical budgets and evidence validity. |
-| `prism_runtime` | Materializes Git snapshots, runs isolated verifiers, records trials and produces review dossiers. Provides the CLI and dashboard. |
-| `adapters` | Provides reference measurements using EDA tools and PDKs, plus Mock inputs for tests. |
-| `packages/pi-extension` | Restricts agent permissions and coordinates parallel exploration and independent review. |
+| `prism_core` | Pure policy, Physical-Merkle Graph Compiler, Dependency-Frontier state machine, physical budget conservation, Evidence Graph, Bayesian regret stopping, canonical integer JSON Schemas, and gate decision kernels (zero I/O, zero floats, formally cross-checked against Lean 4). |
+| `prism_runtime` | Isolated read-only oracle execution, Git snapshots, external hash-chained Trial Ledger, CLI, cognitive PDR/TRR review dossiers, and read-only loopback dashboard. |
+| `adapters` | Real EDA / PDK measurements (`Undine` + SKY130A / IHP SG13G2 / GF180MCU) and deterministic Mock inputs. |
+| `packages/pi-extension` | Narrowing-only Guard Hooks, disposable Rootless Worker isolation, dynamic Frontier scheduling, proof-bound structured subagents, and cross-vendor review orchestration. |
 
 ## Basic Workflow
 
-1. **Try the [local demo](#quick-start).** See how the verifier detects current and power overruns and remeasures a corrected design.
-2. **Start a generic chip.** Follow [Agent Onboarding](docs/agent-onboarding.md) to create a dedicated repository from the [chip template](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.3.3). Prepare the PDK, EDA tools, verifiers and design contract on the chip side. [Bootstrap](BOOTSTRAP.md) is for Mock and fixed reference designs only.
-3. **Prepare for HG1.** Check requirements with `prism interview-check` and identify gaps with `prism hg1-precheck`. After `prism ralplan-evidence` and independent deliberation, generate the review with `prism hg1-dossier`.
-4. **Explore and prepare for HG2.** After approval and activation, [distribute the signed verifiers](docs/rev51-design-contract.md), explore the design and run the formal DAG checks. At [HG2](docs/hg2.md), the evidence for the final candidate and each obligation informs the independent audit and the human decision.
+1. **Try the zero-dependency [local demo](#quick-start)**: Experience Atomic Gate budget overflow detection across corners and post-fix remeasurement without a chip repository, Pi, EDA tools, or model credentials.
+2. **Create a dedicated chip repository**: Follow [Agent Onboarding](docs/agent-onboarding.md) to clone the [chip template](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.3.3), keeping chip-specific PDKs, verifiers (`verify/`), design contracts (`governance/`), and DUTs (`workspace/cells/<WorkID>/`) in the chip repo while PRISM Core stays chip-agnostic ([Bootstrap](BOOTSTRAP.md) is for `Mock` and fixed `undine` reference designs only).
+3. **Review and freeze the design contract (HG1)**: Disambiguate requirements with `prism interview-check` and diagnose verifier controls and contract gaps with `prism hg1-precheck`. After `prism ralplan-evidence` and cross-vendor deliberation complete, generate the review dossier with `prism hg1-dossier`. Dissent may remain open for human review; kickoff requires explicit acceptance of serious objections and unresolved assumptions plus an out-of-repo signature.
+4. **Explore autonomously and review the final candidate (HG2)**: After activation and [signed verifier distribution](docs/rev51-design-contract.md), Builders edit strictly inside `write_scope` while isolated frozen verifiers enforce Atomic Gates and [physical budgets / Level 1 ECO](packages/prism-cli/examples/atomic/BUDGET.md). At [HG2](docs/hg2.md), primary candidate evidence and obligation closure feed independent audit and sovereign human sign-off.
 
 ## Quick Start
 
-Run this command from the repository root on Linux or WSL2 with Git, Python 3.11+ and `uv`. The first run downloads dependencies. You can run it without a chip repository, Pi, EDA tools or model credentials. [Environment prerequisites](BOOTSTRAP.md#1-check-environment)
+Requires Linux or WSL2 with Git, Python 3.11+, and `uv` (see [Environment Prerequisites](BOOTSTRAP.md#1-check-environment)). Run from the repository root—no chip repository, Pi, EDA toolchain, or LLM credentials are needed.
 
 ```bash
 (cd packages/prism-cli && uv run --locked python -m examples.atomic.demo)
 ```
 
-**`fast: Pass` → `over: Fail` → `pass: Pass` is the expected sequence.** A circuit that passes at the nominal corner exceeds its current and power budgets at the FF corner. The demo remeasures the corrected design and discards its temporary Git repository on exit.
+**Expected sequence: `fast: Pass` → `over: Fail` → `pass: Pass`.** A circuit that passes at the nominal corner exceeds its current and power budgets at the FF corner; the demo verifies a fix and discards its temporary Git repository on exit.
 
-The [Walking Skeleton demo](packages/prism-cli/examples/atomic/README.md#walking-skeleton) shows synthetic signals, budgets, outstanding checks and reasons for stopping.
+To inspect the pre-approval decision brief—showing synthetic signals, physical budgets, unverified items, and stop reasons—see the [Walking Skeleton demo](packages/prism-cli/examples/atomic/README.md#walking-skeleton).
 
 ### Start with Your Coding Agent (Claude Code / Codex / Antigravity)
 
 > **External services.** Get permission before sending data externally. PRISM does not enforce spending, token or CPU time limits. Check provider limits and monitor usage.
 
-With the repository open, you can give your coding agent this request.
+If you opened PRISM through a coding agent, paste a prompt like:
 
 > *"Help me start a new PRISM chip project using `docs/agent-onboarding.md`. Check my environment and authenticated Pi models (`pi --offline --list-models`), propose a cross-vendor model pairing from my available models, initialize a new chip in a native Linux directory, and launch the local dashboard."*
 
-See [Agent Onboarding](docs/agent-onboarding.md) for supported providers and the handoff to Pi.
+See [Agent Onboarding](docs/agent-onboarding.md) for the full handoff into Pi and supported model providers (`openai` / `openai-codex`, `anthropic`, `google` / `google-vertex` / `google-ai-ultra` / `google-gemini-cli`, and pinned OpenRouter Gemini IDs).
 
 ## Design review samples
 
@@ -202,22 +214,22 @@ The engineering view expands the vertical axis to show the worst point below the
 
 ### Generic chip projects (Epoch 1)
 
-Formal HG1 freeze and Work release in `chip` mode cover **Epoch 1** only. Later Epochs support investigation, planning and reference dossiers. You can start the interview and diagnostics while preparing the contract. New freezes require a [design contract and signed verifier distribution settings](docs/rev51-design-contract.md). Keep frozen projects on their original pinned engine.
+Formal HG1 design-contract freeze and Work release in generic `chip` mode cover **Epoch 1** only (later Epochs support investigation, planning, and reference dossiers; interview and diagnostics remain available while preparing a contract). New freezes require a [design contract and signed verifier distribution settings](docs/rev51-design-contract.md). Keep existing frozen projects on their original pinned engine.
 
-| Review | When to proceed | Open issues |
+| Review Gate | Condition to Enter Review | Handling of Uncertainties & Open Risks |
 |---|---|---|
-| HG1 · Design Contract Freeze | Once mandatory automated checks pass and independent deliberation is complete, the design authority can review the plan even if reviewers dissent. | Approval requires explicit acceptance of serious objections and unresolved assumptions. Only proposals adopted into the contract become verification obligations. |
-| HG2 · Tapeout Readiness | Check measurements for each frozen condition and evidence satisfying each obligation’s closure criteria on the final candidate. | Missing mandatory evidence blocks submission. Passing a related check alone cannot close an obligation. |
+| **HG1** · Design Contract Freeze | Mandatory automated checks pass and independent deliberation finishes—even when reviewer dissent remains open. | Kickoff requires explicit owner acceptance of serious objections and unresolved assumptions. Only proposals adopted into the contract become verification obligations. |
+| **HG2** · Tapeout Readiness | Cross-checks measurements across every frozen condition and primary evidence satisfying each obligation's closure criteria on the final candidate. | Missing mandatory evidence blocks submission. Passing a related check alone never closes an individual obligation. |
 
 ### Rev.5.3.3 assurance scope
 
-**HG2 remeasurement requires byte-identical final GDS, extracted netlist and ordinary measurement source files.** Even a changed timestamp inside a file breaks the match. Numeric tolerances apply only to measurements specified at freeze. A change in pass/fail outcome still counts as a mismatch within tolerance.
+**HG2 remeasurement verifies byte-identical final GDS, extracted netlists, and ordinary measurement source files.** Even an altered internal timestamp breaks parity. Numeric tolerances apply only to quantities frozen in the contract, and any flip in pass/fail outcome remains a mismatch even within tolerance.
 
-- **Verdicts and margins.** The decision view highlights measured violations and zero-margin passes. A passing value exactly at the limit has zero margin. Paired limits with the same unit, measurement window and calculation are compared on a common scale.
-- **Incomplete coverage.** A violation in a partial sweep appears alongside the remaining untested conditions. Stale results and measurements without confirmed verifier qualification are for reference only.
-- **Coverage and traceability.** Check execution, measurement validity, mandatory passes and HG1 traceability use separate denominators. They count planned checks by condition, planned measurements by condition, mandatory requirements and the HG1 requirements to trace, respectively. A rate is unavailable when the source records cannot be matched. Evidence Graph claims and contract requirements are counted separately.
+- **Verdicts and physical margins**: The decision view prioritizes confirmed violations and zero-margin passes (measurements sitting right on the specification limit). Paired upper/lower limits sharing a unit, window, and calculation are compared on a common scale.
+- **Incomplete coverage**: Violations observed in a partial sweep are displayed alongside the remaining untested conditions. Stale results and measurements without confirmed verifier qualification remain reference-only.
+- **Four distinct coverage ratios**: Check execution, measurement validity, mandatory requirement pass rate, and HG1 traceability use separate denominators (planned condition checks, planned condition measurements, mandatory contract requirements, and traceable HG1 requirements, respectively). Unmatched source records render a ratio uncomputable (`算出不能` / unavailable), and Evidence Graph claims are counted separately from contract requirements.
 
-Fresh installation and upgrade checks in isolated WSL environments covered synchronization and offline Pi startup with one-time approval. Persistent trust settings stayed unchanged. Framework regression tests and template integrity checks do not establish physical measurements or hardware signing on a derived chip.
+Fresh installation and upgrade checks in isolated WSL environments verified synchronization and offline Pi startup with one-time approval (`--approve`) without altering persistent trust settings. Framework regression tests and template integrity checks do not substitute for physical EDA measurements or hardware signing on a derived chip.
 
 [Rev.5.3.3 distribution pins](https://github.com/eleva4890/prism-ic/releases/tag/v5.3.3) · [Chip template](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.3.3) · [Resume baselines and migration](docs/rev53-release.md)
 
