@@ -191,6 +191,10 @@ Most guides are available in both languages. The [Stage 0 specification](docs/St
 
 ## Current Scope
 
+HG2 reports physical margins, check execution, valid measurements, mandatory requirements passed and HG1 traceability separately. A pass at the limit has no margin. Missing HG1 evidence makes traceability unavailable.
+
+For the synthetic DAC4 in generic `chip` mode, local PDK diagnostics do not establish tapeout readiness. Exact re-extraction, a fresh owner-approved HG1, formal HG2 audit and remeasurement, and hardware-backed Strict signing have yet to be demonstrated together. See [scope and migration](docs/rev53-release.md).
+
 [Rev.5.3 changes and migration](docs/rev53-release.md)
 
 **HG1 lets the design authority decide which risks to accept before exploration.** Mechanical prerequisites must pass and independent review must finish. Reviewers may dissent. Approval requires explicit acceptance of serious objections and unresolved assumptions. Freeze the scope, owner, evidence and closure criteria for later checks. HG2 checks each adopted obligation against the final candidate. Audit suggestions alone create no obligation.

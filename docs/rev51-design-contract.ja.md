@@ -92,6 +92,32 @@ Linux または WSL で `gh`、OpenSSH、ユーザー名前空間を使える `b
 
 ## HG2 で確認すること
 
+### 検証器の出力例
+
+`design_contract.inspection` の対象ノードで回路図、依存セル、閲覧GDSを登録します。チップ全体の正式成果物には、例えば `final_gds.gds` と `extracted_netlist.spice` を使用し、実際のファイル名と原本SHA-256を `artifacts` に記録します。閲覧GDSは正式GDSと同一である必要があります。正式ファイルが特定できない場合、形式が読み込めない場合、SHA不一致を分けて確認します。拡張子だけで提出対象を選びません。
+
+次は、凍結済み義務と実測結果から検証器が作る出力の抜粋です。`document` は下記の識別情報を含む `prism_review.json` の内容、`checks` は同じ測定の判定です。`digest` はCoreと同じ正準形式を使います。チップの隔離環境で本体コードのインポートは不要です。
+
+```python
+item = dict(obligation, obligation_id="contract:" + obligation["id"])
+key = digest(item)
+source = item["evidence"]
+result = evaluate_criterion(item, measured)
+checks["closure:" + key] = result
+document["closures"].append(dict(
+    obligation_id=item["obligation_id"], obligation_sha256=key,
+    check=item["check"], result=result, evidence=source, sha256=artifacts[source],
+    plan_sha256=document["plan_sha256"], oracle_tree_sha256=document["oracle_tree_sha256"],
+))
+document["requirements"][rid][cid] = dict(
+    point=rule["conditions"][cid], valid=valid, value=scaled_integer,
+    contract_sha256=digest(rule), idealizations=used, file=rule["evidence"],
+    sha256=artifacts[rule["evidence"]],
+)
+```
+
+[実行できる合成例](../packages/prism-cli/tests/test_rev51_contract.py) の `test_measured_archive_and_readonly_review_with_no_release` は原本の保存、条件別測定、3件の独立した解消判定までを検査します。資料はLayer 0で照合した記録を表示します。署名前の原本再照合は別途実施します。
+
 テープアウト審査（Tapeout Readiness Review）で承認者が最終候補、証拠、独立監査、残るリスクを確認する。以下は既存の DRC、LVS、PEX、物理予算、例外受容、署名、提出直前の照合と併せて確認する。
 
 ### 最終候補の証拠

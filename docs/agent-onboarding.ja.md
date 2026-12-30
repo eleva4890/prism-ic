@@ -199,6 +199,14 @@ HG1は、リスクと検証責任を明らかにして設計開始を判断す�
 - **原仕様トレーサビリティ（`governance/spec_traceability.json`）**：任意の `prism.spec-traceability/v1` に原仕様の P0 項目（`id`・`source_ref`・`parameter`・`bound_check` または `exclusion_rationale`）を列挙すると、未紐付け項目がある限り `PND-SPEC-TRACEABILITY` で HG1 凍結をブロックします。
 - **条件緩和の個別承認**：`base_revision`（実行間で自動記憶）に対し正当な緩和のみ許可する場合は、`allow_relaxation: true` ではなく項目単位の `approved_relaxations: [{"file": "...", "target": "...", "before": "...", "after": "..."}]` を指定してください。
 
+### 設計判断と段階的な置換
+
+重大な仮定は「外れたときの再設計範囲」「今できる手計算・小規模解析」「後で確認する理由と撤退条件」の順で比較します。参照できた資料と未確認の引用元を分け、設計側の反証と元の異議を並べます。検査の対照値は条件と基準がそろった場合だけ示します。最終製品の測定とは区別してください。正式な義務は署名前に `design_contract.obligations` に採用し、契約を変更したら再審議します。
+
+汎用 `chip` でもUndineを利用できます。端子の意味と共有テストベンチを保ち、`substitute` で機能モデルからPDK受動素子、トランジスタへ順に置換します。段階ごとにネットリストを出力して同じ刺激と測定方法で比較し、最終GDSからのPEX後にも確認します。理想電源やバッファの残存は、許容する理想化・`model_interpretations`・検証義務と実測で確認します。代替ビューアも利用できます。
+
+HG1有効化後は署名済み検証器を配布・同期し、`refine-block` で探索、`oracle-dag` で正式検査、`hg2-layer0` で照合、Piの `tapeout-gate` で独立監査、`hg2-dossier` で審査資料を作成します。本人による判断は別途必要です。`sync` の前に旧版の記録を保存してください。配布ピンだけの更新でも、対象コミットが変われば再検査・再審議が必要です。既存の凍結は固定版のまま運用します。
+
 ## モデル変更・旧テンプレートからの移行
 
 - **Engine / CI の SHA ペア**：`PRISM_CI_SHA` は `eleva4890/prism-ic` 上で `PRISM_ENGINE_SHA` の**異なる子孫コミット**である必要があります（最新ペアは [BOOTSTRAP.ja.md](../BOOTSTRAP.ja.md#0-信頼元を固定する) に集約）。

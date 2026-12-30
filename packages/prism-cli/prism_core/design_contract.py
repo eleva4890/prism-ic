@@ -2,9 +2,32 @@
 from math import prod
 
 from .analysis import text
-from .canonical import digest, fields
+from .canonical import digest, fields, hex_digest
 from .obligations import archive_matches, document_matches, measured_file
 from .review_facts import gates
+
+
+def accounting_signers(plan):
+    """Shared mode is opt-in and frozen. Neither UID ever reads the other UID's key."""
+    dist = plan['design_contract']['distribution']
+    if 'accounting_signers' not in dist:
+        return ()
+    names = dist['accounting_signers']
+    if not isinstance(names, list) or not names or dist.get('signer_sha256') in names:
+        raise ValueError('use dedicated Epoch accounting public keys')
+    return tuple(hex_digest(s, 'accounting signer') for s in names)
+
+
+def distribution_anchor(plan, repository=None):
+    config = plan['design_contract'].get('distribution', {})
+    if not isinstance(config, dict):
+        raise ValueError('invalid design_contract.distribution')
+    repo = config.get('repository_id')
+    if type(repo) is not int or repo <= 0 or (repository is not None and repo != repository):
+        raise ValueError('missing or mismatched verification distribution repository_id')
+    accounting_signers(plan)
+    hex_digest(config.get('ledger_path_sha256'), 'Epoch ledger path')
+    return repo, hex_digest(config.get('signer_sha256'), 'verification signer')
 
 
 def _require(ok, label):

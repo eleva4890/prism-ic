@@ -1151,6 +1151,43 @@ test('R-03 explicit and saved bases are both checked; missing saved state on res
   await assert.rejects(guardOwnerBaseline(start('d'.repeat(40))), /baseline/);
 });
 
+test('K-99 cache without a checkpoint remembers the owner baseline and requires a verified restore', async () => {
+  const { guardOwnerBaseline } = await import('../functions/preHg1Repair.ts');
+  const { resolveOwnerBaseStateFile } = await import('../functions/preHg1Cli.ts');
+  const { ctx, log } = host();
+  const opts = { cacheDir: join(root, 'cache-only'), approvedRelaxations: [], allowRelaxation: false, initialFindings: [] };
+  const start = commitSha => Object.assign(new facade.PreHg1Run(ctx, opts), { commitSha });
+  const file = resolveOwnerBaseStateFile(opts.cacheDir);
+  assert.equal(await guardOwnerBaseline(start(HEAD)), null);
+  const original = readFileSync(file);
+  rmSync(file);
+  const next = 'd'.repeat(40);
+  await assert.rejects(guardOwnerBaseline(start(next)), /Missing owner baseline/);
+  writeFileSync(file, original);
+  assert.equal(await guardOwnerBaseline(start(next)), null);
+  assert.ok(log.shell.some(x => x.cmd.includes('merge-base --is-ancestor') && x.env.PRISM_BASE_SHA === HEAD));
+  assert.ok(log.shell.some(x => x.cmd.includes('pre-hg1-diff') && x.env.PRISM_DIFF_BASE === HEAD));
+});
+
+test('K-99 a resume-only run remembers its own comparison even before saving a checkpoint', async () => {
+  const { guardOwnerBaseline } = await import('../functions/preHg1Repair.ts');
+  const { resolveOwnerBaseStateFile } = await import('../functions/preHg1Cli.ts');
+  const { ctx } = host();
+  const opts = { cacheDir: null, resumeDir: join(root, 'resume-only'), initialFindings: [] };
+  const start = commitSha => Object.assign(new facade.PreHg1Run(ctx, opts), { commitSha });
+  assert.equal(await guardOwnerBaseline(start(HEAD)), null);
+  rmSync(resolveOwnerBaseStateFile(opts.resumeDir));
+  await assert.rejects(guardOwnerBaseline(start('b'.repeat(40))), /Missing owner baseline/);
+});
+
+test('reviewers challenge high-impact assumptions without requiring a new fixture for every objection', async () => {
+  const { deliberationGuidance } = await import('../functions/preHg1Review.ts');
+  const text = deliberationGuidance();
+  for (const cue of ['cheapest check', 'unavailable references', 'counterexample when available', 'Preserve unresolved dissent']) {
+    assert.ok(text.includes(cue));
+  }
+});
+
 test('the commit measured by the Oracle must match the owner comparison', async () => {
   const h = host({ evidence: [{ commit_sha: '9'.repeat(40) }] });
   await assert.rejects(h.run({}), /Evidence HEAD/);

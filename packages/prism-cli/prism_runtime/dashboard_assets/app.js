@@ -626,9 +626,11 @@ function renderPerf(data) {
     if (m.corner) head.append(make('span', m.corner, 'spec-corner'));
     const tone = /FAIL/i.test(m.status) ? 'bad' : /WARN/i.test(m.status) ? 'warn' : '';
     const unit = m.unit ? ' ' + m.unit : '';
-    head.append(make('span', m.measured.toLocaleString('ja-JP') + unit, 'spec-val' + (tone ? ' ' + tone : '')));
+    head.append(make('span', m.display_value || m.measured.toLocaleString('ja-JP') + unit, 'spec-val' + (tone ? ' ' + tone : '')));
     let marginText = m.status || 'PASS';
-    if (m.limit > 0) {
+    if (m.physical_margin && m.display_limit) {
+      marginText = m.display_limit + ' · ' + ui('ui.margin') + m.physical_margin;
+    } else if (m.limit > 0) {
       const pct = m.direction === 'min'
         ? ((m.measured - m.limit) / m.limit) * 100
         : ((m.limit - m.measured) / m.limit) * 100;

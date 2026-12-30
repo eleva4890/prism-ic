@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
@@ -69,6 +70,10 @@ export const prismTapeoutGate: WorkflowFunction = {
           audit.reviewer_model !== data.facts.reviewer_model || audit.schema !== 'prism.hg2-reviewer-audit/v1') {
         throw new Error('Different HG2 audit target or reviewer');
       }
+      // No agent tools or extra launches. The same Core check runs again on import.
+      execFileSync(env.PRISM_CLI, ['schema', '--validate', 'hg2_reviewer_audit', '--input', '-',
+        '--review-context', path, '--json'], { input: canonical(audit), timeout: 30000,
+        stdio: ['pipe', 'pipe', 'pipe'], env: { PATH: process.env.PATH, ...env, PRISM_CHIP_REVIEW_PIN: pin } });
       return { report: { schema: 'prism.chip-review-result/v1', request_sha256: pin,
         facts_sha256: data.facts_sha256, audit }, archive: {} };
     }

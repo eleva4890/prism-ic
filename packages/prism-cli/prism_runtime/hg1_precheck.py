@@ -3,6 +3,8 @@ from pathlib import Path
 
 from prism_core.design_contract import validate_contract
 from prism_core.plan import PLAN_PATH
+from prism_core.review_plots import plot_fields
+from prism_core.work_contract import resolve_top_integration_node
 from prism_core.pre_hg1_interview import evaluate_interview_ambiguity
 from .documents import parse_json, parse_quantities
 from .git_snapshot import Revision
@@ -12,23 +14,65 @@ from .pre_hg1_controls import FIXTURES_PREFIX, probe_work_oracle_controls
 from .pre_hg1_runner import _compile_schedule, _resolve_commit, _resolve_oracle_timeout
 from .toolchain_runner import check_toolchain, resolve_oracle_toolchain_env
 
+
+def _control(files, gate, node, scope, check=None):
+    prefix = f'{FIXTURES_PREFIX}{node}/'
+    if scope == 'per_check':
+        prefix += f'checks/{check}/'
+    negative = gate.get('pre_hg1_control_mode') == 'negative_only'
+    required = ['bad'] if negative else ['good', 'bad']
+    missing = [v for v in required if not node or not any(p.startswith(prefix + v + '/') for p in files)]
+    issues = []
+    if not node:
+        issues.append('ambiguous_integration_node')
+    if gate.get('oracle_cmd') not in files:
+        issues.append('missing_oracle')
+    if negative and not str(gate.get('pre_hg1_negative_only_reason') or '').strip():
+        issues.append('missing_negative_only_reason')
+    return {'work': node, 'check': check, 'scope': scope, 'required': required,
+            'missing': missing, 'issues': issues, 'mode': 'negative_only' if negative else 'full',
+            'status': 'unimplemented' if missing or issues else 'not_run'}
+
+
 def inventory(plan, files):
     rows = []
     for wid in sorted(plan.get('subagent_tasks', {})):
         gate = plan.get('atomic_gates', {}).get(wid, {})
         prefix = f'{FIXTURES_PREFIX}{wid}/'
         whole = any(p.startswith((prefix+'good/', prefix+'bad/')) for p in files)
-        variants = ['bad'] if gate.get('pre_hg1_control_mode') == 'negative_only' else ['good', 'bad']
         for check in gate.get('required_checks', []):
-            where = prefix if whole else f'{prefix}checks/{check}/'
-            missing = [v for v in variants if not any(p.startswith(where+v+'/') for p in files)]
-            rows.append({'work': wid, 'check': check, 'scope': 'whole_work' if whole else 'per_check',
-                         'required': variants, 'missing': missing,
-                         'status': 'unimplemented' if missing or gate.get('oracle_cmd') not in files else 'not_run'})
+            rows.append(_control(files, gate, wid, 'whole_work' if whole else 'per_check', check))
+    gate = plan.get('integration_gate')
+    if isinstance(gate, dict):
+        node = resolve_top_integration_node(plan, require_unambiguous=False)
+        # The top oracle uses one fixture pair for all checks, never one pair per check.
+        rows.append({**_control(files, gate, node, 'whole_integration'), 'checks': gate.get('required_checks', [])})
     return rows
 
 
-def diagnose(root: Path, *, revision=None, intent=None, evidence=None, work=None, check=None, timeout=None):
+def _plot_inventory(plan):
+    """Show proposed freeze inputs without treating absence as a new gate."""
+    try:
+        fields = plot_fields(plan)
+    except (KeyError, TypeError, ValueError) as exc:
+        return {'status': 'invalid', 'detail': str(exc)}
+    if not fields:
+        return {'status': 'not_configured', 'required': [], 'plots': []}
+    plots = fields['signoff_plot_plan']['plots']
+    return {'status': 'configured', 'sha256': fields['signoff_plot_plan_sha256'],
+            'required': [p['id'] for p in plots if p['required']], 'plots': plots}
+
+
+def _control_summary(rows):
+    counts = {state: sum(r['status'] == state for r in rows)
+              for state in ('unimplemented', 'not_run', 'passed', 'failed')}
+    missing = {(r['work'], r['check'] if r['scope'] == 'per_check' else None, v)
+               for r in rows for v in r['missing']}
+    return {'total': len(rows), 'missing_fixtures': len(missing),
+            'prepared': len(rows) - counts['unimplemented'], **counts}
+
+
+def diagnose(root: Path, *, revision=None, intent=None, evidence=None, work=None, check=None, timeout=None, repository=None):
     root = root.resolve()
     commit = _resolve_commit(root, revision)
     files = Revision.at(root, commit).read_head()
@@ -75,7 +119,10 @@ def diagnose(root: Path, *, revision=None, intent=None, evidence=None, work=None
             interview['ready_for_ralplan'] = evaluate_interview_ambiguity(intent)['ready_for_ralplan']
         except ValueError as exc:
             interview.update(ready_for_ralplan=False, detail=str(exc))
+    from .distribution_check import diagnose_distribution
     return {**report, 'status': 'DIAGNOSTIC_ONLY', 'contract': prep,
+            'control_summary': _control_summary(checks), 'signoff_plots': _plot_inventory(plan),
+            'distribution': diagnose_distribution(root, plan, repository),
             'interview': interview, 'reported_evidence': recorded,
             'feasibility': {'status': 'reported' if recorded.get('feasibility') else 'not_measured_here',
                             'assumptions': contract.get('assumptions', []),
@@ -96,16 +143,42 @@ def _preview(evidence, files, commit, rows):
             or evidence.get('commit_sha') != commit
             or evidence.get('snapshot_sha256') != compute_pre_hg1_snapshot_sha256(files)):
         return {'status': 'unmatched'}
-    results = (evidence.get('oracle_controls') or {}).get('results') or {}
+
+    def mapping(value):
+        return value if isinstance(value, dict) else {}
+
+    controls = mapping(evidence.get('oracle_controls'))
+    results = mapping(controls.get('results'))
+    failed = controls.get('failures')
+    expected = {'good': 'Pass', 'bad': 'Fail'}
     for row in rows:
-        work = results.get(row['work']) or {}
-        outcome = work if row['scope'] == 'whole_work' else work.get('checks', {}).get(row['check'], {})
-        if outcome and not row['missing']:
-            row['observed'] = {k: outcome.get(k) for k in row['required']}
-            if any(v in ('Pass', 'Fail', 'Error') for v in row['observed'].values()):
-                row['status'] = 'reported'
+        if row['status'] == 'unimplemented':
+            continue
+        if row['scope'] == 'whole_integration':
+            outcome = mapping(evidence.get('integration_controls'))
+            mode = 'negative_only' if row['mode'] == 'negative_only' else 'whole_integration'
+            if (outcome.get('node') != row['work'] or outcome.get('mode') != mode
+                    or outcome.get('present') is not True or outcome.get('configured') is not True):
+                continue
+            accepted = outcome.get('passed')
+        else:
+            work = mapping(results.get(row['work']))
+            outcome = (mapping(mapping(work.get('checks')).get(row['check']))
+                       if row['scope'] == 'per_check' else work)
+            # A rejected Work may have the expected Pass/Fail pair but fail the
+            # coupled-check test. Do not claim its individual controls passed.
+            accepted = row['work'] not in failed if isinstance(failed, list) else controls.get('passed')
+        if not outcome:
+            continue
+        observed = {k: outcome.get(k) for k in row['required']}
+        row['observed'] = observed
+        if any(v in ('Error', 'Invalid', 'Mismatch') or (v in ('Pass', 'Fail') and v != expected[k])
+               for k, v in observed.items()):
+            row['status'] = 'failed'
+        elif all(v == expected[k] for k, v in observed.items()) and type(accepted) is bool:
+            row['status'] = 'passed' if accepted else 'failed'
     return {'status': 'matching_inputs_only', 'reported_status': evidence.get('status'),
-            'feasibility': (evidence.get('feasibility_evidence') or {}).get('report'),
+            'feasibility': mapping(evidence.get('feasibility_evidence')).get('report'),
             'blockers': evidence.get('blocked_reasons', []),
             'environment': evidence.get('toolchain_provenance'),
             'cpu_observations': evidence.get('cpu_observations')}

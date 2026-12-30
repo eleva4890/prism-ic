@@ -878,7 +878,9 @@ def emit_hg2_dossier_progress(
             if max(abs(measured), abs(limit)) <= 1e12:
                 spec_margins.append({'name': row['name'], 'unit': row.get('unit', ''),
                                      'measured': str(row['measured']), 'limit': str(row['limit']), 'direction': row['direction'],
-                                     'corner': row.get('corner', ''), 'status': row['tone'].upper()})
+                                     'corner': row.get('corner', ''), 'status': row['tone'].upper(),
+                                     **({'physical_margin': row['margin_text'], 'display_limit': row['display_limit'],
+                                         'display_value': row['display_value']} if 'display_limit' in row else {})})
             continue
         passed = row.get('passed') is True
         tone = 'pass' if passed else 'fail'

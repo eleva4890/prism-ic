@@ -221,3 +221,5 @@ Gatekeeper と確認画面は独立に、検査名、今回の結果、測定ま
 1. **チャレンジ発行**: `prism hg2-decision --mode chip --prepare-challenge <DECISION> --confirm-subject <subject_sha256> [--ttl-sec 300] ... --json` を実行し、Personal 台帳に固定票を保存して `challenge_sha256` を取得する。
 2. **YubiKey 署名**: 取得した `challenge_sha256` に対してハードウェア YubiKey で WebAuthn アサーションを生成する。
 3. **裁定記録**: `prism hg2-decision --mode chip --decision <DECISION> --confirm-subject <subject_sha256> --challenge-sha256 <challenge_sha256> --webauthn-assertion <assertion.json> ... --json` を実行する。期限切れ・再利用（リプレイ）・対象改変はすべて fail-closed で拒否される。
+
+独立監査が BLOCK の場合、Waiver 未設定の P1 を含めて差戻し資料を作成できます。未設定の P1 が残る限り、監査への異議申立てでもテープアウトできません。提出に進む場合は引き続き各 P1 に有効な Waiver が必要です。

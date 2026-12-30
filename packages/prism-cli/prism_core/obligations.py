@@ -18,6 +18,11 @@ def measured_file(node, name, sha, measurement, archive):
                 and measurement.get('artifacts', {}).get(name) == sha)
 
 
+def contract_items(contract):
+    """The qualified ID is part of the exact object hashed by the closure check."""
+    return [dict(item, obligation_id='contract:' + item['id']) for item in contract.get('obligations', [])]
+
+
 def document_matches(doc, node, report):
     return (isinstance(doc, dict) and doc.get('schema') == 'prism.review-measurements/v1'
             and doc.get('node') == node

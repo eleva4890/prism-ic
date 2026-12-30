@@ -69,7 +69,8 @@ def _load_budget_accounting(
     if trial_ledger is not None:
         prior_trials = [r for r in load_trial_ledger(Path(trial_ledger), chip_root=root_path) if r['epoch'] == epoch]
         if prior_trials and not _external_sidecar(root_path, trial_ledger).is_file():
-            raise ValueError('compute_budget_unverified:missing trial budget accounting')
+            name = _external_sidecar(root_path, trial_ledger).name
+            raise ValueError(f'compute_budget_unverified:missing trial budget accounting ({name})')
         work_counts: dict[str, int] = {}
         for rec in prior_trials:
             wid = str(rec['work'])

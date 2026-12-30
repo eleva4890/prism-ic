@@ -673,7 +673,8 @@ export async function runOracleAudit(
     task: deliberationGuidance() +
       'Perform a read-only adversarial audit of the committed verify/ scripts and fixtures for loopholes. ' +
       `Set "model" strictly to ${JSON.stringify(expectedModel)}, echo snapshot_sha256 and verify_tree_sha256 verbatim. ` +
-      'Every P0/P1 finding MUST name a concrete required_bad_fixture that exposes the loophole.',
+      'For each P0/P1 finding describe a concrete proposed negative case in required_bad_fixture. ' +
+      'A description suffices. Do not suppress concerns when no runnable example is available.',
     data: {
       iteration,
       assigned_model: expectedModel,

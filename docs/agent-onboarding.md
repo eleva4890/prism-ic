@@ -196,6 +196,14 @@ Configure optional Pre-HG1 timebox and oracle control fields in `governance/plan
 - **Source-spec traceability (`governance/spec_traceability.json`)**: Optional `prism.spec-traceability/v1` manifest listing every P0 source requirement (`id`, `source_ref`, `parameter`, and either executable `bound_check` or non-empty `exclusion_rationale`); omitted entries block HG1 freeze with `PND-SPEC-TRACEABILITY`.
 - **Relaxation approval**: Pass `base_revision` (persisted automatically across runs) and approve individual justified relaxations via `approved_relaxations: [{"file": "...", "target": "...", "before": "...", "after": "..."}]` (avoid blanket `allow_relaxation: true`).
 
+### Review assumptions and replace models in stages
+
+For each critical assumption compare the redesign at stake, a cheap calculation or focused experiment available now, and the reason to defer with a test and exit criterion. Distinguish reviewed sources from unavailable references and keep rebuttals beside objections. Report control values only with known conditions and criteria. They describe the verifier test. Adopt binding obligations in `design_contract.obligations` before signing and repeat deliberation after a contract change.
+
+In generic `chip` mode, Undine can `substitute` PDK passives and then transistor implementations for behavioral models while preserving pin meanings and the shared testbench. Export a netlist for each stage. Compare the same stimulus and measurements, then repeat with PEX from the final GDS. Check remaining ideal sources and buffers against permitted idealizations, `model_interpretations`, obligations and measured evidence. Other viewers remain supported.
+
+After HG1 activation, distribute and synchronize the signed verifier, explore with `refine-block`, run formal `oracle-dag`, reconcile `hg2-layer0`, run the independent Pi `tapeout-gate` audit and prepare `hg2-dossier` for the owner. Save previous records before `sync`. Even a pin-only change can require fresh checks and deliberation when the target commit changes. Keep frozen projects on their original release.
+
 ## Changing Your Models Later & Migrating Legacy Templates
 
 - **Engine / CI SHA pair**: `PRISM_CI_SHA` must be a **distinct descendant commit** of `PRISM_ENGINE_SHA` in `eleva4890/prism-ic` (see the pinned pair in [Bootstrap](../BOOTSTRAP.md#0-pin-trust-roots)).

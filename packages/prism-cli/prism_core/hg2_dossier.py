@@ -261,7 +261,11 @@ def unsupported_integrity_objection(audit):
 
 def validate_reviewer_audit(audit, models, layer0):
     """Verify Layer-1 independent cross-vendor Reviewer audit and enforce asymmetric Veto rules."""
-    expected_reviewer = assurance.independent_reviewer(models)
+    return validate_audit_body(audit, assurance.independent_reviewer(models), layer0)
+
+
+def validate_audit_body(audit, expected_reviewer, layer0):
+    """Shared semantics for the pinned Pi request, schema diagnostics and final audit."""
     fields(
         audit,
         {
@@ -316,7 +320,7 @@ def validate_reviewer_audit(audit, models, layer0):
     if not isinstance(findings, list):
         raise ValueError('audit.findings must be a list')
     finding_ids = set()
-    p0_ids, p1_ids = [], []
+    p0_ids, p1_ids, uncovered = [], [], []
     for row in findings:
         fields(row, {'id', 'severity', 'node', 'category', 'evidence_ref', 'summary', 'waiver_id'}, 'audit.finding')
         fid = _check_id(row['id'], 'audit.finding.id')
@@ -334,7 +338,9 @@ def validate_reviewer_audit(audit, models, layer0):
             p0_ids.append(fid)
         elif row['severity'] == 'P1':
             if wid is None:
-                raise ValueError(f'P1 finding {fid} must reference a waiver_id')
+                if audit['verdict'] != 'BLOCK':
+                    raise ValueError(f'P1 finding {fid} must reference a waiver_id')
+                uncovered.append(fid)
             p1_ids.append(fid)
 
     layer0_ok = layer0['all_can_tapeout']
@@ -351,6 +357,7 @@ def validate_reviewer_audit(audit, models, layer0):
     return {
         'p0_ids': p0_ids,
         'p1_ids': p1_ids,
+        'unwaived_p1_ids': uncovered,
         'waiver_ids': sorted(waiver_ids),
         'audit_sha256': digest(audit),
     }
@@ -425,6 +432,7 @@ def build_manifest(layer0, audit, models):
             'p0_count': len(summary['p0_ids']),
             'p1_count': len(summary['p1_ids']),
             'p0_ids': summary['p0_ids'],
+            **({'unwaived_p1_ids': summary['unwaived_p1_ids']} if summary['unwaived_p1_ids'] else {}),
             'audit_sha256': summary['audit_sha256'],
         },
         'required_waiver_ids': merged_waiver_ids,
@@ -475,7 +483,8 @@ def evaluate_human_decision(
 
     if lean_choice == 'Ship':
         # Layer-0 Hard Fail is never waivable or overridable (enforces HG2.lean `blocked`).
-        if not layer0_ok:
+        if not layer0_ok or manifest.get('layer1_reviewer', {}).get('unwaived_p1_ids'):
+            # A refusal is reviewable even without waivers. It cannot authorize shipment.
             ready = False
         elif escalation == 'BLOCKED_REVIEWER':
             # Reviewer false-positive escape hatch: ONLY when Layer-0 passed, with explicit reason + full coverage.
@@ -1262,7 +1271,8 @@ def build_chip_layer0_signoff(
                 verified_calibration(updated, dag_report.get('requalification'))
         except (KeyError, TypeError, ValueError) as exc:
             hard_blockers.append(f'unverified oracle qualification: {exc}')
-        expected = [dict(o, obligation_id='contract:' + o['id']) for o in frozen.get('obligations', [])]
+        from .obligations import contract_items
+        expected = contract_items(frozen)
         if (digest(hg1_manifest.get('design_contract')) != digest(frozen)
                 or hg1_manifest.get('design_contract_sha256') != digest(frozen)
                 or hg1_manifest.get('hg2_closure_items', []) != expected):

@@ -82,8 +82,8 @@ def _interview_check(args: Any) -> int:
         # Evaluate synthesized intent honestly using governance-verified dimension clarity (700/1000) rather than forcing True.
         report = evaluate_interview_ambiguity(
             synth,
-            max_ambiguity_permille=350,
-            min_dimension_clarity_permille=700,
+            max_ambiguity_permille=args.max_ambiguity_permille,
+            min_dimension_clarity_permille=args.min_dimension_clarity_permille,
             allow_skipped=True,
         )
     else:
@@ -453,6 +453,11 @@ def _pre_hg1_diff(args: Any) -> int:
         head_revision=head_rev,
     )
     payload = {**report, 'can_promote': False, 'can_approve_from_file': False}
+    path = 'governance/plan.json'
+    if path in base_files and path in head_files:
+        before, after = parse_json(base_files[path]), parse_json(head_files[path])
+        if isinstance(before, dict) and isinstance(after, dict) and 'compute_budget' in before and 'compute_budget' not in after:
+            print(tr('measure.migration'), file=sys.stderr)
     if args.full_out is not None:
         from ..git_snapshot import require_external
         require_external(args.root, args.full_out)
@@ -577,6 +582,14 @@ def _schema_cmd(args: Any) -> int:
     if len(raw) > 524288:
         raise ValueError('structured output payload exceeds 512 KiB')
     instance = parse_json(raw)
+    chip_review = None
+    if args.review_context is not None and args.validate == 'hg2_reviewer_audit':
+        from hashlib import sha256
+        from os import environ
+        request = read_file(args.review_context)
+        if sha256(request).hexdigest() != environ.get('PRISM_CHIP_REVIEW_PIN'):
+            raise ValueError('different HG2 review request')
+        chip_review = parse_json(request)
     res = validate_structured_output(
         args.validate,
         instance,
@@ -586,6 +599,7 @@ def _schema_cmd(args: Any) -> int:
         eligible_donors=donors,
         review_context=load_json(args.review_context) if args.review_context is not None and args.validate in ('critic_review', 'challenger_review') else None,
         layer0=load_json(args.layer0) if args.layer0 is not None and args.validate == 'hg2_reviewer_audit' else None,
+        chip_review=chip_review,
     )
     payload = {**res, 'can_promote': False, 'can_approve_from_file': False}
     if args.json:

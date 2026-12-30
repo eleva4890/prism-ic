@@ -93,6 +93,9 @@ def _oracle_dag(args: Any) -> int:
 
     from ..progress import resolve_default_progress_path
     cand = args.candidate or git(args.root, 'rev-parse', 'HEAD').decode().strip()
+    if cand == args.frozen:
+        from ..i18n import tr
+        print(tr('measure.no_change'), file=sys.stderr)
     eff_progress = args.progress_out if args.progress_out is not None else resolve_default_progress_path(args.root)
     report = run_chip_dag(
         args.root,
@@ -145,7 +148,7 @@ def _decision(args: Any) -> Any:
     if args.request_card is not None:
         return gate_card.request(args)
     from ..approval import FREEZE_ATTESTATION_DEFAULT_TTL_SEC, decide
-    return decide(
+    result = decide(
         args.root,
         args.repo_id,
         args.engine_root,
@@ -164,11 +167,20 @@ def _decision(args: Any) -> Any:
         attestation_issued_at=getattr(args, 'attestation_issued_at', None),
         attestation_ttl_sec=getattr(args, 'attestation_ttl_sec', FREEZE_ATTESTATION_DEFAULT_TTL_SEC),
     )
+    return _activated(result, args)
+
+
+def _activated(result, args):
+    if (getattr(args, 'activate', False) and getattr(args, 'mode', None) == 'chip'
+            and isinstance(result, dict) and result.get('g1_frozen') is True):
+        from ..i18n import tr
+        print(tr('measure.after_freeze'), file=sys.stderr)
+    return result
 
 
 def _trustful(args: Any) -> Any:
     from ..trustful import run
-    return run(args)
+    return _activated(run(args), args)
 
 
 def _hg2_layer0(args: Any) -> int:

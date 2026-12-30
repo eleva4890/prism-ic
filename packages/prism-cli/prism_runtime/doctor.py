@@ -324,7 +324,7 @@ def _worker_check(paths):
     return 'Check the dedicated account, rootless Docker and pinned Worker image'
 
 
-def doctor(root, *, mode=None, strict=False, expected_ci=None, engine=None, engine_sha=None, worker=False):
+def doctor(root, *, mode=None, strict=False, expected_ci=None, engine=None, engine_sha=None, worker=False, repository=None):
     with TemporaryDirectory(prefix='prism-pi-deps-') as folder:
         report, paths = _diagnose(root, Path(folder), mode=mode, strict=strict, expected_ci=expected_ci,
                                   engine=engine, engine_sha=engine_sha)
@@ -341,6 +341,22 @@ def doctor(root, *, mode=None, strict=False, expected_ci=None, engine=None, engi
             from .input_origin import source_info
             source = source_info(root, head)
             report['input']['ralplan'] = source
+            if report['mode'] == 'chip':
+                from .distribution_check import diagnose_distribution
+                from .git_snapshot import Revision
+                files = Revision.at(root, head).read_head()
+                plan = parse_json(files[PLAN_PATH]) if PLAN_PATH in files else {}
+                outcome = diagnose_distribution(root, plan, repository)
+                report['distribution'] = outcome
+                failures = [row['name'] + ': ' + row['detail'] for row in outcome['checks'] if row['status'] == 'FAIL']
+                status = ('FAIL' if strict else 'WARN') if failures else (
+                    'INFO' if outcome['status'] == 'not_configured' else 'PASS')
+                detail = ', '.join(failures) or outcome['next_action']
+                if outcome['mode'] == 'single_uid':
+                    detail += ' (single_uid: check the attempt ledger as its designated writer UID)'
+                report['checks'].append({'name': 'verification_distribution', 'status': status, 'detail': detail})
+                if status == 'FAIL':
+                    report['ok'] = False
             if report['mode'] == 'undine':
                 from .git_snapshot import Revision
                 snapshot = Revision.at(root, head).read_head()
@@ -460,6 +476,7 @@ def review_preflight(root, config, engine, revision, ci, bench, *, resume):
 def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=None, engine_sha=None,
               measuring=False, trust_override=None):
     root = resolve_root(root)
+    implicit_engine = engine is None
     engine = (engine or Path(__file__).resolve().parents[3]).resolve()
     expected_ci = expected_ci or os.environ.get('PRISM_CI_SHA')
     engine_sha = engine_sha or os.environ.get('PRISM_ENGINE_SHA')
@@ -474,7 +491,11 @@ def _diagnose(root, scratch, *, mode, strict=False, expected_ci=None, engine=Non
         try:
             fn()
         except ERRORS as exc:
-            if key in ('engine', 'dependencies') and isinstance(exc, ValueError) and str(exc) in _PIN_DETAILS:
+            if key == 'engine' and implicit_engine:
+                detail = tr('doctor.missing_engine_root')
+                if isinstance(exc, ValueError) and str(exc) in _PIN_DETAILS:
+                    detail += ' (' + str(exc) + ')'
+            elif key in ('engine', 'dependencies') and isinstance(exc, ValueError) and str(exc) in _PIN_DETAILS:
                 detail = _PIN_DETAILS[str(exc)]
             elif 'dubious ownership' in str(exc):
                 detail = (

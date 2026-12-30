@@ -106,7 +106,8 @@ export function citationGuide(data: Fields): string {
     else if (part != null) {
       add([key], part);
       for (const sub of ['governance/contract.json','governance/budget.yaml','hard_specs','upstream','atomic_gates',
-        'negative_coverage','oracle_controls','walking_skeleton_evidence','exclusions','decision_provenance',
+        'negative_coverage','oracle_controls','integration_controls','walking_skeleton_evidence','exclusions','decision_provenance',
+        'design_contract','integration_gate','evidence_refs','specifications',
         'assumptions_and_exclusions','planned_coverage','findings','bounded_loss','search_settings']) {
         add([key,sub], object(part)[sub]);
       }
@@ -333,6 +334,12 @@ export function deliberationGuidance() {
     'HG1 freezes a testable design contract. Challenge unsafe plans and inadequate oracles now. ' +
     'Missing final silicon, layout or PEX results alone are not kickoff defects. ' +
     'Describe the risk, consequences, evidence, responsible check, timing and fallback. ' +
+    'For assumptions that could force redesign, name the affected design and the cheapest check available now. ' +
+    'If deferred, explain why, how to test it and what result would change the decision. ' +
+    'PRISM checks evidence identity and frozen criteria. Model validity and physical coverage need engineering review. ' +
+    'HG2 needs each frozen obligation’s own evidence and closure:<digest> result alongside the related check. ' +
+    'Cite supplied source IDs, name unavailable references and keep rebuttals beside objections. ' +
+    'For possible false passes, name the checks examined and a counterexample when available. ' +
     'A proposal is not a frozen obligation. Preserve unresolved dissent for human judgment. ' +
     'Do not aim for unanimity or zero findings. Never call deferral a resolution. ';
 }

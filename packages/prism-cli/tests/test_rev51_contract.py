@@ -396,6 +396,12 @@ if art_dir:
             (base/'hg1').write_bytes(canonical(dict(manifest, g1_measurement=None)))
             self.assertTrue(any('qualification' in b for b in build()['hard_blockers']))
             (base/'hg1').write_bytes(canonical(manifest))
+            from prism_runtime.review_measurements import contract_results
+            from prism_runtime.review_layout import _electrical
+            summary = contract_results(out['layer0'])
+            self.assertTrue(summary['R1']['passed'], summary['R1'])
+            self.assertIn('59003 Hz', ''.join(_electrical({'measurements': summary})))
+            self.assertEqual(summary['R1']['worst']['margin'], '997 Hz')
             review = out['layer0']['review_evidence']
             self.assertEqual(review['obligation_results'], {f'contract:Q{i}': 'closed' for i in range(3)})
             for lang in ('en', 'ja'):

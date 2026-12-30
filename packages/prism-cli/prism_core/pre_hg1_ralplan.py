@@ -808,8 +808,8 @@ def validate_ralplan_record(
     if plan and 'design_contract' in plan:
         # Reviewer proposals remain visible. Only explicit frozen obligations are binding.
         notes.extend(closures)
-        closures = [dict(o, obligation_id='contract:' + o['id'])
-                    for o in plan['design_contract'].get('obligations', [])]
+        from .obligations import contract_items
+        closures = contract_items(plan['design_contract'])
     controls = last.get('measured', {}).get('oracle_controls', {})
     negative_rows = negative_coverage(plan, controls)
     dissent = review_dissent(ralplan, macro, negative_rows if plan and 'measured' in last else None)

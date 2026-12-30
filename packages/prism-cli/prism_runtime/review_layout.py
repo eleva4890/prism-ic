@@ -22,6 +22,7 @@ from .review_decision import (
 )
 from .review_links import context, execution_status, execution_label, difference_label
 from .review_prose import review_with_appendix, condition_summary
+from .review_measurements import contract_results, coverage_counts, margin_label, manifest_layer
 
 
 def _joined(title, parts):
@@ -291,6 +292,21 @@ def _plots(view, m, images):
     return lines or [tr('review.no_plots_could_be_matched_to')]
 
 
+def _electrical(view):
+    rows = []
+    for rid, row in view.get('measurements', {}).items():
+        p = row['worst']
+        status = tr('review.passed') if row['passed'] else tr('review.pending')
+        if row['status'] == '検査未達' or (p and p['delta'] < 0):
+            status = tr('gate.failed')
+        condition = p['id'] + ' · ' + text(p['point']) if p else '—'
+        rows.append((rid, row['limit'], p['value'] if p else '—', condition,
+                     margin_label(row, p) if p else '—', _ratio(row['valid'], len(row['points'])), status))
+    if rows:
+        yield table([tr('contract.spec'), tr('gate.requirement'), tr('measure.observed'), tr('cli.conditions'),
+                     tr('contract.margin'), tr('measure.valid'), tr('review.state')], rows)
+
+
 def _coverage(s, view):
     rows = []
     for c in s.get('coverage', []):
@@ -313,6 +329,21 @@ def _coverage(s, view):
 
     matched = sum(linked(r) for r in required)
     passed = sum(linked(r) and all(x['status'] == '検査合格' for x in r['results']) for r in required)
+    results = view.get('measurements')
+    if results:
+        counts = coverage_counts(results)
+        rates = [_ratio(n, d) for n, d in counts]
+        if any(not r['bound'] or r['status'] == '検査記録が不整合'
+               or any(p['state'] == 'unmatched' for p in r['points']) for r in results.values()):
+            rates = [tr('review.not_computable')] * 3
+        rates.append(_ratio(matched, len(required)) if required and any(linked(r) for r in required)
+                     else tr('review.not_computable'))
+        return [
+            tr('review.verification_coverage'),
+            table([tr('review.test'), tr('review.run_planned'), tr('review.valid_planned'), tr('review.passed_valid'), tr('gate.failed'), tr('gate.invalid'), tr('review.result'), tr('review.evidence_check')], rows),
+            table([tr('measure.' + k) for k in ('run', 'valid', 'pass', 'trace')], [rates]),
+            tr('review.before_reusing_results_check_the_test'),
+        ]
     return [
         tr('review.verification_coverage'),
         table([tr('review.test'), tr('review.run_planned'), tr('review.valid_planned'), tr('review.passed_valid'), tr('gate.failed'), tr('gate.invalid'), tr('review.result'), tr('review.evidence_check')], rows),
@@ -444,6 +475,7 @@ def _chapters(view, s, m, items, images):
                         for r in graph['tables']['specs']
                     ],
                 ),
+                *_electrical(view),
                 _figures(
                     images, [('hg2_margin_dashboard.svg', tr('review.limits_and_worst_values_margins_use'))]
                 ),
@@ -489,6 +521,8 @@ def _chapters(view, s, m, items, images):
             tr('review.residual_risks_and_budget'),
             [
                 trial_budget(s),
+                _figures(images, [('hg2_uncertainty_regret.svg', tr('measure.exploration'))])
+                if len((s.get('loop_posterior') or {}).get('uncertainty_trajectory') or []) >= 2 else '',
                 tr('review.use_measured_runtimes_to_check_whether'),
                 tr('review.individual_waivers_required') + (_list(m.get('required_waiver_ids')) or tr('review.no')),
             ],
@@ -520,6 +554,8 @@ def _chapters(view, s, m, items, images):
                 if hg1 and (m['review_dissent_count'] or m.get('owner_assumption_count'))
                 else ''
             ),
+            (tr('review.unwaived_p1') + _list(m['layer1_reviewer']['unwaived_p1_ids']))
+            if m.get('layer1_reviewer', {}).get('unwaived_p1_ids') else '',
             tr('review.waivers_required_for') + _list(m['required_waiver_ids']) + tr('review.waiver_end')
             if m.get('required_waiver_ids')
             else '',
@@ -529,7 +565,7 @@ def _chapters(view, s, m, items, images):
     )
 
 
-def _contract_tables(summary, hg1, layer=None):
+def _contract_tables(summary, hg1, layer=None, measurements=None):
     contract = summary['design_contract']
     rows = []
     for rid, rule in contract['requirements'].items():
@@ -543,6 +579,7 @@ def _contract_tables(summary, hg1, layer=None):
     for name in ('g1_measurement', 'requalification'):
         records = (summary.get(name) or {}).get('observed_controls', [])
         if records:
+            parts.append(tr('measure.control'))
             parts.append(table([tr('contract.' + name), tr('contract.input'), tr('contract.value')],
                                [[text(r['node']) + ' · ' + text(r['case']), text(r['input']), text(r['result'])]
                                 for r in records]))
@@ -556,50 +593,17 @@ def _contract_tables(summary, hg1, layer=None):
     if hg1:
         parts.append(tr('contract.epoch'))
     else:
-        from prism_core.design_contract import _margin, statistics
         measured = []
-        for rid, rule in contract['requirements'].items():
-            doc = summary.get('documents', {}).get(rule['node'], {})
-            cases = doc.get('requirements', {}).get(rid, {})
-            ranked = []
-            for cid in rule['conditions']:
-                rec = cases.get(cid)
-                delta = None
-                result = tr('contract.absent')
-                margin = '—'
-                if rec is not None:
-                    try:
-                        if (rec.get('valid') is not True or rec.get('point') != rule['conditions'][cid]
-                                or rec.get('contract_sha256') != digest(rule) or rec.get('file') != rule['evidence']):
-                            raise ValueError('invalid record')
-                        if 'mc' in rule:
-                            delta = statistics(rule, rec['samples'])
-                            result = tr('contract.violations', n=rule['mc']['max_violations']-delta,
-                                        total=rule['mc']['samples'])
-                            margin = str(delta)
-                        elif rule['direction'] == 'enum':
-                            result = text(rec['value'])
-                        else:
-                            from decimal import Decimal
-                            scale = Decimal(rule['scale'])
-                            unit = ' ' + text(rule['unit'])
-                            delta = _margin(rule, rec['value'])
-                            result = str(Decimal(rec['value']) / scale) + unit
-                            margin = str(Decimal(delta) / scale) + unit
-                    except (KeyError, TypeError, ValueError, AttributeError):
-                        result, delta = tr('contract.invalid'), None
-                source = text(rule['node']) + '/' + text(rule['evidence'])
-                second = (rec or {}).get('independent') if isinstance(rec, dict) else None
-                if isinstance(second, dict):
-                    source += ' · ' + text(second.get('method')) + ' · ' + text(second.get('file'))
-                row = [text(rid), text(cid), result, margin, source]
-                measured.append(row)
-                if delta is not None:
-                    ranked.append((delta, cid, row))
-            if ranked:
-                worst = min(ranked)[2]
-                worst[1] += ' · ' + tr('contract.worst')
-        parts.append(table([tr('contract.spec'), tr('contract.cases'), tr('contract.value'),
+        for rid, row in (measurements if measurements is not None else contract_results(layer)).items():
+            for point in row['points']:
+                case = text(point['id']) + ' · ' + text(point['point'])
+                if point is row['worst']:
+                    case += ' · ' + (tr('contract.worst') if row['complete'] else tr('measure.observed'))
+                value = {'unmatched': tr('measure.unmatched'), 'missing': tr('contract.absent'),
+                         'invalid': tr('contract.invalid')}.get(point['state'], point['value'])
+                measured.append([text(rid), case, text(row['limit']), text(value), text(margin_label(row, point)),
+                                 text(point['source'])])
+        parts.append(table([tr('contract.spec'), tr('contract.cases'), tr('gate.requirement'), tr('contract.value'),
                             tr('contract.margin'), tr('contract.raw')], measured))
         inspection = contract.get('inspection', {})
         if inspection:
@@ -674,6 +678,13 @@ def compose(s, m, original, images, *, audit=None, **inputs):
         head.append(tr('contract.prepare'))
     proposal_rows = []
     if hg1 and 'design_contract' in m:
+        from prism_core.design_contract import distribution_anchor
+        try:
+            distribution_anchor({'design_contract': m['design_contract']})
+        except (ValueError, TypeError, AttributeError, KeyError):
+            head.append(tr('review.distribution_missing'))
+        else:
+            head.append(tr('review.distribution_check'))
         obligations = m['design_contract'].get('obligations', [])
         adopted = {o['source'] for o in obligations}
         for item in s.get('unconfirmed_items', []):
@@ -764,7 +775,9 @@ def compose(s, m, original, images, *, audit=None, **inputs):
                 head.append('* ' + text(reason))
         if m.get('layer1_reviewer', {}).get('verdict') == 'BLOCK':
             head.append(tr('review.independent_reviewers_also_object_to_tapeout'))
-        if (
+        if m.get('layer1_reviewer', {}).get('unwaived_p1_ids'):
+            head.append(tr('review.unwaived_p1') + _list(m['layer1_reviewer']['unwaived_p1_ids']))
+        elif (
             m.get('escalation_state') == 'BLOCKED_REVIEWER'
             and m['layer0_ci'].get('all_can_tapeout')
             and not s['mechanical_blocker_count']
@@ -859,7 +872,7 @@ def compose(s, m, original, images, *, audit=None, **inputs):
     anchors += ['dissent', 'decision']
     if 'design_contract' in summary:
         label += ' · ' + (tr('contract.hg1') if hg1 else tr('contract.hg2'))
-        parts = _contract_tables(summary, hg1, None if hg1 else m['layer0_ci'])
+        parts = _contract_tables(summary, hg1, None if hg1 else manifest_layer(m), view.get('measurements'))
         if proposal_rows:
             parts.append(table([tr('contract.proposal'), tr('contract.state')],
                                [[value, tr('contract.' + state)] for value, state in proposal_rows]))

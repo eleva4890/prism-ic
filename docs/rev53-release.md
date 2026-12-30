@@ -4,6 +4,12 @@
 
 This candidate targets generic chips (`chip`) in Epoch 1. Operational acceptance requires independent deliberation, personal approval, Work PR checks, an HG2 review and pre-ship verification on a derived project. A fixed reference design (`undine`) or the official template's distribution checks alone cannot exercise these paths.
 
+## Rev.5.3.2 evidence boundary
+
+The HG2 dossier reads condition measurements reconciled by Layer 0. A zero physical margin denotes a pass exactly at the limit. Check execution, measurement validity, mandatory requirements and HG1 traceability have distinct denominators. Unmatched rates are unavailable. Display changes leave the signed decision unchanged.
+
+The generic synthetic DAC4 exercise covers local diagnostics with a real PDK. Repeat extraction from identical GDS has produced different resistor networks and waveforms. Replaying a fixed extracted model does not demonstrate re-extraction. This exercise does not establish independent deliberation, a new owner-approved HG1, a formal DAG, HG2 audit, Gatekeeper remeasurement or hardware-backed Strict signing.
+
 ## Changes since Rev.5.2
 
 - HG1 separates mechanical prerequisites, completed deliberation, technical objections and human decisions. Reviewers reassess their own findings. Serious dissent and unresolved assumptions require explicit acceptance. At HG2, check each adopted obligation against evidence from the final candidate.

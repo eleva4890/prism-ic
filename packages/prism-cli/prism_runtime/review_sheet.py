@@ -312,6 +312,10 @@ def render_margin_heatmap_svg(metrics: list[dict], *, title: str | None = None) 
         return ''
     rows = []
     for item in metrics:
+        if 'display_limit' in item:
+            rows.append(([item['name'], item['corner'], item['display_limit'], item['display_value'],
+                          item['margin_text']], item['tone']))
+            continue
         margin, tone = format_physical_margin(item)
         unit = item.get('unit')
         direction = {'min': '≥', 'max': '≤', 'eq': '='}.get(item.get('direction','max'), '')
@@ -467,6 +471,7 @@ def evaluate_signoff_ssot(
                               'limit': spec['limit'], 'measured': plot['worst'], 'direction': spec['direction'],
                               'corner': plot['condition'], 'spec_tier': 'hard' if spec['required'] else 'target',
                               'status': plot['status'].upper()})
+    from .review_measurements import display_scorecard, manifest_layer
     enriched_specs: list[dict] = []
     for row in eff_scorecard:
         m_txt, tone = format_physical_margin(row)
@@ -555,7 +560,7 @@ def evaluate_signoff_ssot(
             'deadline': bud['deadline'],
         },
         'allowed_actions': view['allowed_actions'],
-        'derived_scorecard': enriched_specs,
+        'derived_scorecard': display_scorecard(manifest_layer(manifest), enriched_specs, view['match']['coverage']),
         'evidence_graph': graph,
         'cognitive_view': view,
     }

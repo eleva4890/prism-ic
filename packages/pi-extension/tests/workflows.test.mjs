@@ -101,7 +101,7 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
   process.env.PRISM_MODE = 'mock';
   await assert.rejects(launch(), /Unassigned/);
   process.env.PRISM_MODE = 'chip';
-  const layer0 = { candidate_id: 'C01', hg1_freeze_intact: true };
+  const layer0 = { candidate_id: 'C01', hg1_freeze_intact: true, all_can_tapeout: false };
   const input = { schema: 'prism.chip-review-facts/v1', layer0, reviewer_model: 'test-reviewer' };
   const assign = () => {
     const body = canonical({ ...request, schema: 'prism.chip-review-request/v1', facts: input,
@@ -113,7 +113,19 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
   };
   await assert.rejects(prismTapeoutGate.run(assign(), bridge), /Unbound HG2/);
   input.layer0_sha256 = sha(canonical(layer0));
-  const response = { schema: 'prism.hg2-reviewer-audit/v1', reviewer_model: input.reviewer_model, candidate_id: 'C01' };
+  const cli = join(temp, 'prism');
+  const src = new URL('../../prism-cli/', import.meta.url).pathname;
+  writeFileSync(cli, '#!/bin/sh\ncd "' + src + '" || exit 1\nexec python3 -E -s -B -c "from prism_runtime.cli import main; raise SystemExit(main())" "$@"\n', { mode: 0o700 });
+  process.env.PRISM_CLI = cli;
+  t.after(() => { process.env.PRISM_CLI = previous.PRISM_CLI; });
+  const response = { schema: 'prism.hg2-reviewer-audit/v1', reviewer_model: input.reviewer_model, candidate_id: 'C01',
+    verdict: 'BLOCK', integrity_checks: {hg1_oracle_intact: true, test_conditions_valid: true,
+      physical_sanity_ok: false, no_margin_cliff: true},
+    findings: [{id: 'F-008', node:'I_top', category:'layout', severity:'P1', summary:'Confirm extraction',
+      evidence_ref:'PEX', waiver_id:null}], waivers:[], recommendation:'ITERATE', rationale:'Blocked' };
+  await assert.rejects(prismTapeoutGate.run(assign(), { ...bridge, agent: async () => ({
+    ...response, verdict: 'ESCALATE_WITH_WAIVERS' }) }));
+
   const result = await prismTapeoutGate.run(assign(), { ...bridge, agent: async (prompt, config) => {
     assert.deepEqual(config.tools, ['!*']);
     assert.deepEqual(config.contextFiles, []);

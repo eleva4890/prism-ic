@@ -91,3 +91,5 @@ In `chip/v1` Strict mode (`hg2-decision --mode chip`), signing uses a single-use
 1. **Prepare challenge**: run `prism hg2-decision --mode chip --prepare-challenge <DECISION> --confirm-subject <subject_sha256> [--ttl-sec 300] ... --json` to persist a time-bounded, single-use ballot challenge in the Personal ledger and obtain `challenge_sha256`.
 2. **Sign externally**: obtain the YubiKey WebAuthn assertion over `challenge_sha256`.
 3. **Record decision**: run `prism hg2-decision --mode chip --decision <DECISION> --confirm-subject <subject_sha256> --challenge-sha256 <challenge_sha256> --webauthn-assertion <assertion.json> ... --json`. Replayed, expired, or modified-subject challenges are rejected fail-closed.
+
+A BLOCK audit may document P1 findings without waivers for rework. These findings prevent tapeout even with a reviewer override. Every P1 still requires a matching waiver to proceed.

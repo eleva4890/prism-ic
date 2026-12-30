@@ -264,6 +264,8 @@ def _spec_margins(raw):
             'corner': _text(m, 'corner', 32),
             'status': _text(m, 'status', 16, 'PASS'),
         }
+        for field in ('physical_margin', 'display_limit', 'display_value'):
+            _copy_text(margin, m, field, 120)
         if m.get('target') is not None:
             margin['target'] = float_num(m['target'])
         margins.append(margin)

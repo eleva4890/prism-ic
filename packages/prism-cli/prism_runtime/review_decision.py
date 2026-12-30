@@ -45,6 +45,8 @@ def actions(s, m, *, brief=False):
                 else tr('gate.all_mandatory_conditions_must_be_met')
                 if key == 'APPROVE_SPEC_FREEZE'
                 or (key == 'APPROVE_TAPEOUT' and (s.get('mechanical_blocker_count') or s['pending_checks']))
+                else tr('review.unwaived_p1') + text(', '.join(m['layer1_reviewer']['unwaived_p1_ids']))
+                if key == 'APPROVE_TAPEOUT' and m.get('layer1_reviewer', {}).get('unwaived_p1_ids')
                 else tr('gate.overriding_the_independent_review_requires_a')
                 if key == 'APPROVE_TAPEOUT' and m.get('escalation_state') == 'BLOCKED_REVIEWER'
                 else tr('gate.the_conditions_for_reopening_the_specification')

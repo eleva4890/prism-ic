@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .i18n import tr
+from .review_measurements import contract_results, execution_status as execution_status, manifest_layer, traced_results
 from collections import Counter
 from pathlib import Path
 import re
@@ -75,46 +76,10 @@ def _unique(rows, key):
     return {k: row for k, row in zip(keys, rows) if counts[k] == 1 and k}
 
 
-def execution_status(layer, check, coverage=()):
-    """A CI location can exist even if its planned measurement never ran."""
-    value = check.get('worst_measured')
-    if not value or str(value).casefold() in {'missing', 'pending', 'unverified', 'notrun', 'unknown', 'n/a'}:
-        return '測定記録なし'
-    counts = [
-        b
-        for n in layer.get('nodes', [])
-        if n['id'] == check['contract_id']
-        for b in n.get('check_bindings', [])
-        if b['check'] == check['metric']
-    ]
-    if counts:
-        b = counts[0]
-        if (
-            len(counts) != 1
-            or not 0 <= b['failed'] <= b['executed'] <= b['planned']
-            or (b['failed'] and check['passed'])
-        ):
-            return '検査記録が不整合'
-        if not b['executed']:
-            return '未実行'
-        if b['executed'] != b['planned']:
-            return '一部実行'
-    name = check['contract_id'] + '.' + check['metric']
-    scope = [c for c in coverage if c['test'] == name]
-    if len(scope) > 1:
-        return '検証範囲の対応未確認'
-    if scope:
-        fact = scope[0]
-        if fact.get('note') == '根拠不整合' or fact.get('invalid') or fact.get('status') == 'PENDING':
-            return '検証未完了・有効な測定を要確認'
-        if fact.get('status') == 'FAIL':
-            return '検査未達'
-    return '検査合格' if check['passed'] else '検査未達'
-
-
 def trace(graph, layer=None, coverage_rows=()):
     """Only explicit, fully qualified work/check bindings can join two gates."""
     tables = graph['tables']
+    measurements = contract_results(layer)
     coverage = _unique(tables['spec_coverage'], lambda r: r['spec_id'])
     specs = tables['target_specs']
     ids = Counter(s['id'] for s in specs)
@@ -164,6 +129,10 @@ def trace(graph, layer=None, coverage_rows=()):
                             condition=plot.get('condition'),
                         )
                     )
+            if measurements and spec['tier'] == 'hard':
+                matches = list(traced_results(measurements, sid, chk, corner, links, key, state))
+                row['results'].extend(matches or [dict(key=key, status='検証範囲の対応未確認')])
+                continue
             if corner:
                 # worst_corner is sometimes the planned list. A matching raw
                 # series is a navigation link, not a per-corner verdict.
@@ -322,6 +291,8 @@ def context(manifest, graph, *, review_notes=None, previous_dossier=None, hg1_do
     view: dict = dict(gate=gate, notes={}, warnings=[], changes=None, trace=[], diff=None)
     if gate == 'HG1':
         view['trace'] = trace(graph)
+    else:
+        view['measurements'] = contract_results(manifest_layer(m), graph.get('tables', {}).get('coverage', []))
     for title, path in [
         ('編集補足', review_notes),
         ('前回資料', previous_dossier),
@@ -340,7 +311,7 @@ def context(manifest, graph, *, review_notes=None, previous_dossier=None, hg1_do
                 view['previous'] = digest(pair[0])
             elif title == '凍結元資料':
                 _, parent = _read_bundle(file, 'HG1', m, True)
-                view['trace'] = trace(parent, m['layer0_ci'], graph.get('tables', {}).get('coverage', []))
+                view['trace'] = trace(parent, manifest_layer(m), graph.get('tables', {}).get('coverage', []))
             else:
                 view['diff'] = _relaxations(file, m)
         except (ValueError, OSError, KeyError, IndexError, TypeError, AttributeError, RecursionError, OverflowError):

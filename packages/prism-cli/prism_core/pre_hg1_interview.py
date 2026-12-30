@@ -295,7 +295,9 @@ def resolve_interview_policy(
         if (base_amb > DEFAULT_MAX_AMBIGUITY_PERMILLE or base_clar < DEFAULT_MIN_DIMENSION_CLARITY_PERMILLE) and not rationale:
             raise ValueError('intent_spec.interview_policy requires non-empty rationale when relaxing defaults')
 
-    eff_amb = base_amb
+    # Explicit Interview omission synthesizes dimensions at the governance-only threshold.
+    # Resolve it here so Pi, CLI, dossier and both signers bind the same policy digest.
+    eff_amb = 350 if allow_skipped and raw_pol is None else base_amb
     eff_clar = base_clar
     if cli_max_ambiguity_permille is not None:
         c_amb = _safe_int(cli_max_ambiguity_permille, 'max_ambiguity_permille', 0, 500)

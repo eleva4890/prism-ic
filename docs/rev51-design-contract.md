@@ -89,6 +89,32 @@ For an unpublished amendment, retry staging the same signed change once ready. T
 
 ## HG2 evidence
 
+### Example verifier output
+
+Use `design_contract.inspection` to select the node, schematic, dependencies and GDS for reading. For chip-level artifacts use explicit names such as `final_gds.gds` and `extracted_netlist.spice`. Register each original filename and byte SHA-256 in `artifacts`. Match the viewed GDS to the final GDS. Distinguish a missing submission from an unreadable format or a digest mismatch. An extension alone cannot identify the final output.
+
+This excerpt builds verifier output from a frozen obligation and actual results. `document` holds the `prism_review.json` fields described below. `checks` belongs to the same measurement. Use Core canonicalization for `digest` without requiring the engine in the chip sandbox.
+
+```python
+item = dict(obligation, obligation_id="contract:" + obligation["id"])
+key = digest(item)
+source = item["evidence"]
+result = evaluate_criterion(item, measured)
+checks["closure:" + key] = result
+document["closures"].append(dict(
+    obligation_id=item["obligation_id"], obligation_sha256=key,
+    check=item["check"], result=result, evidence=source, sha256=artifacts[source],
+    plan_sha256=document["plan_sha256"], oracle_tree_sha256=document["oracle_tree_sha256"],
+))
+document["requirements"][rid][cid] = dict(
+    point=rule["conditions"][cid], valid=valid, value=scaled_integer,
+    contract_sha256=digest(rule), idealizations=used, file=rule["evidence"],
+    sha256=artifacts[rule["evidence"]],
+)
+```
+
+The [executable example](../packages/prism-cli/tests/test_rev51_contract.py) `test_measured_archive_and_readonly_review_with_no_release` archives the originals, records measurements by condition and verifies three separate closures. The dossier displays Layer 0 records. The gate rechecks originals before signing.
+
 Review the final candidate, primary evidence, independent audit and residual risks alongside the existing physical checks, physical budgets, exceptions, signatures and pre-submission checks.
 
 - Emit the originals and `prism_review.json` under `PRISM_ARTIFACTS_DIR`. Include each file's SHA-256 in `artifacts`. Use [Core canonicalization](../packages/prism-cli/prism_core/canonical.py) for object digests.

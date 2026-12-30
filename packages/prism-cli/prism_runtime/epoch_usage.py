@@ -2,6 +2,7 @@
 from hashlib import sha256
 import os
 from pathlib import Path
+from prism_core.design_contract import accounting_signers as accounting_signers
 from .pre_hg1_ledger import accounting_home
 
 from .git_snapshot import require_external
@@ -29,18 +30,6 @@ def _auth(path):
 def _subject(path, frozen, repo):
     return dict(frozen_commit=frozen, repository_id=repo, phase='search',
                 ledger_sha256=sha256(path.read_bytes()).hexdigest())
-
-
-def accounting_signers(plan):
-    """Shared mode is opt-in and frozen. Neither UID ever reads the other UID's key."""
-    from prism_core.canonical import hex_digest
-    dist = plan['design_contract']['distribution']
-    if 'accounting_signers' not in dist:
-        return ()
-    names = dist['accounting_signers']
-    if not isinstance(names, list) or not names or dist['signer_sha256'] in names:
-        raise ValueError('use dedicated Epoch accounting public keys')
-    return tuple(hex_digest(s, 'accounting signer') for s in names)
 
 
 def _writer(signers):
