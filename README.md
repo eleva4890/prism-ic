@@ -33,15 +33,45 @@
 
 **Dashboard · Mock demo.** The front-end block passed its checks. The physical budget check is still on hold, and submission remains blocked. [Watch the workflow](docs/images/prism-dag-hero.gif) · [Run the dashboard](docs/dashboard.md)
 
-## Overview
+### Overview
 
-How much phase margin will an amplifier lose to wiring capacitance? Designers can estimate the effect early and check it with parasitic extraction (PEX) once the layout exists. PRISM records what is known when design starts, what remains uncertain and how the team will check the final candidate.
+In mixed-signal IC design, some problems become apparent only after layout and parasitic extraction. It is impossible to eliminate all uncertainty before design begins.
 
-> **A deferred check remains an obligation.** Accepting a risk at HG1 does not waive a mandatory check at HG2.
 
-1. **Freeze the design contract at HG1.** The design authority reviews open assumptions and dissent, then decides which risks to accept. For each deferred check, the team specifies an owner, test conditions, required evidence and acceptance criteria.
-2. **Explore under the frozen criteria.** AI agents change circuits within their assigned scope. Approved verifiers measure each candidate. Routine iterations need no intermediate approval. Changes to requirements, exceptions and verifier fixes follow their own approval procedures.
-3. **Review tapeout readiness at HG2.** The design authority examines the final candidate’s measurement records, margins, untested conditions and independent audit. Before accepting the remaining risks, the design authority checks each obligation carried over from HG1.
+
+When we entrust design exploration to AI, we must also prevent it from choosing favorable conditions to evaluate its own circuits or reporting a pass for performance it has not verified.
+
+
+
+PRISM addresses this challenge through a design contract, independent verifiers, evidence tracking, and two human reviews.
+
+
+
+**1. HG1 — Make risks visible and freeze the design contract**
+
+
+
+The review identifies unverified physical characteristics, serious objections, and design assumptions. It establishes who will verify what at later stages and what evidence they will use. The design authority decides whether to begin exploration.
+
+
+
+**2. Design exploration — AI iterates under the frozen verification conditions**
+
+
+
+AI modifies the circuit within the authorized design scope. Independent verifiers take measurements, and PRISM checks the results for consistency with the frozen specifications, physical budgets, and evidence. Routine exploration requires no intermediate approval.
+
+
+
+**3. HG2 — Use evidence from the final candidate to confirm that verification obligations have been met**
+
+
+
+The review cross-checks the final implementation’s measurement results, physical verification results, margins relative to the specifications, and verification obligations carried over from HG1. The design authority assesses the residual risks and decides whether to proceed with tapeout.
+
+> **Accepting uncertainty at HG1 does not waive mandatory verification of the final product. Even when verification is deferred to a later stage, the responsibility to verify remains.**
+
+### Roles and responsibilities
 
 | Who | Responsibility |
 |---|---|
