@@ -1,6 +1,6 @@
 [English](BOOTSTRAP.md) · **日本語**
 
-# PRISM v0.3.1.dev22 — 公開版 Bootstrap（M7 検証用、運用 HG1 の変更なし）
+# PRISM v0.3.1 — 配布手順（新規環境用）
 
 本体の信頼済み checkout で、外部から受け取った `RUNBOOK_SHA` の本文を使う。[配布手順](CONTRIBUTING.ja.md#release)に従って検証されたコミットを取得できない場合は停止する。
 **新規の空ディレクトリ専用。** 既存チップの更新は[運用前提](docs/undine-hg1.ja.md#準備と信頼境界)を確認する。ここでは模擬 Freeze、HG1 の承認、設計変更、推論、リモート登録、push、PR、マージを行わない。
@@ -18,8 +18,8 @@ git --no-replace-objects show "$RUNBOOK_SHA:BOOTSTRAP.md"
 - `PRISM_ENGINE_TOKEN` は Actions 専用。ローカルで要求・表示・保存しない。
 - トークン付き URL、`curl | sh`、認証ファイルの読み出し、対話履歴の転送は禁止。
 ```bash
-export PRISM_ENGINE_SHA=948d6be636e4561c6a2760d3452f25df97d0cbc7
-export PRISM_CI_SHA=5084bac2d62a54ff76b273c7c6c89ab11175d020
+export PRISM_ENGINE_SHA=58d7050e70e040875bea4b5c043e772ad31c1003
+export PRISM_CI_SHA=1a51562282271ec71f4b3d6fd1becd8178d33805
 ```
 
 ## 1 環境を確認する
