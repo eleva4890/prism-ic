@@ -5,7 +5,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-22c55e"></a>
-  <img alt="Status: Alpha (Non-Production)" src="https://img.shields.io/badge/status-alpha%20%C2%B7%20non--production-e6c88f">
+  <img alt="Status: Release candidate (Non-Production)" src="https://img.shields.io/badge/status-release%20candidate%20%C2%B7%20non--production-e6c88f">
   <img alt="Isolation: Rootless Docker" src="https://img.shields.io/badge/isolation-rootless%20docker-0ea5e9">
   <img alt="Formal Proofs: Lean 4" src="https://img.shields.io/badge/formal%20proofs-Lean%204%20(HG1%20%C2%B7%20HG2%20%C2%B7%20Budget%20%C2%B7%20DAG)-2dd4bf">
   <img alt="Signing: YubiKey WebAuthn" src="https://img.shields.io/badge/signing-YubiKey%20WebAuthn-f59e0b">
@@ -43,7 +43,7 @@ At **HG1**, reviewers identify unmeasured properties, record dissent and assign 
   - `packages/pi-extension`: Narrowing-only guard hooks, disposable rootless worker isolation, dynamic frontier scheduling, proof-bound structured subagents, and cross-vendor review orchestration.
 
 > [!IMPORTANT]
-> PRISM is research-stage alpha software and **does not authorize tapeout or manufacturing submission** (`can_tapeout` is always `false` in the current release). Local personal ledgers cannot detect full-disk rollback.
+> This release candidate **does not authorize tapeout or manufacturing submission** (`can_tapeout` is always `false` in the current release). Local personal ledgers cannot detect full-disk rollback.
 
 ## Seven Pillars and Trust Foundations
 
@@ -191,9 +191,11 @@ Most guides are available in both languages. The [Stage 0 specification](docs/St
 
 ## Current Scope
 
+[Rev.5.3 changes and migration](docs/rev53-release.md)
+
 **HG1 lets the design authority decide which risks to accept before exploration.** Mechanical prerequisites must pass and independent review must finish. Reviewers may dissent. Approval requires explicit acceptance of serious objections and unresolved assumptions. Freeze the scope, owner, evidence and closure criteria for later checks. HG2 checks each adopted obligation against the final candidate. Audit suggestions alone create no obligation.
 
-New generic-chip freezes require a [design contract and signed verifier distribution](docs/rev51-design-contract.md) in Epoch 1. This path is experimental. Keep existing freezes on their pinned engine. Diagnosis and interview can start before the contract is complete.
+New generic-chip freezes require a [design contract and signed verifier distribution](docs/rev51-design-contract.md). This candidate targets Epoch 1 only. Keep existing freezes on their pinned engine. Diagnosis and interview can start before the contract is complete.
 
 Generic chip HG1 freeze and formal Work release cover Epoch 1. Later Epochs support investigation, planning and reference dossiers only. Mock and Undine reference transitions are unchanged.
 

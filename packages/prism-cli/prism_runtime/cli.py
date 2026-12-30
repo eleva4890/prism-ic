@@ -42,7 +42,7 @@ _schema_cmd = pre_hg1_cmds._schema_cmd
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog='prism', description='PRISM v0.3.1 development CLI')
+    parser = argparse.ArgumentParser(prog='prism', description='PRISM v0.3.1 CLI')
     commands = parser.add_subparsers(required=True, dest='command')
     parsers: dict[str, argparse.ArgumentParser] = {
         'dashboard': commands.add_parser('dashboard', help='open a local development monitor without gate authority'),

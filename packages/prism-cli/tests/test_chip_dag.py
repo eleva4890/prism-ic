@@ -67,13 +67,15 @@ class TemplateDistributionTests(unittest.TestCase):
             self.assertNotEqual(self.run_step('scope', **env).returncode, 0)
             self.assertEqual(self.out.read_text(), '')
 
-    def prepare_merge(self, change=None, folder=None, *, missing=None):
+    def prepare_merge(self, change=None, folder=None, *, missing=None, base_plan=None):
         chip = (folder or self.root) / 'chip'
         initialize(chip, 'chip', self.pin, {
             'prism-architect': 'google-ai-ultra/gemini-3.1-pro:high',
             'prism-builder': 'google-ai-ultra/gemini-3.1-pro:medium',
             'prism-reviewer': 'anthropic/claude-opus-4-6:high',
         })
+        if base_plan is not None:
+            (chip / 'governance/plan.json').write_bytes(base_plan)
         if missing:
             (chip / missing).unlink()
         self.env['BASE_SHA'] = _commit(chip, 'template')
@@ -112,6 +114,33 @@ class TemplateDistributionTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn('unconnected_eda_oracle', proc.stdout)
         self.assertEqual(self.out.read_text(), 'phase=pre_hg1_l1\nresult=Fail\n')
+
+    def test_only_reviewed_template_cpu_removal_is_a_distribution_change(self):
+        # Replay the published starter bytes, not the independent CLI scaffold.
+        current = (self.cli / 'tests/fixtures/rev53-template-plan.json').read_bytes()
+        previous = dict(json.loads(current), compute_budget=dict(
+            hg2_cpu_minutes=27, max_cpu_minutes=180, reserve_pct=15, stop_pct=85, warn_pct=70))
+        original = (json.dumps(previous, sort_keys=True, indent=2) + '\n').encode()
+        for case in ('migration', 'other-base', 'other-target', 'extra-file', 'mode-change'):
+            with self.subTest(case=case), TemporaryDirectory(dir=self.root) as folder:
+                self.env['GITHUB_WORKSPACE'] = folder
+                def migrate(chip):
+                    plan = chip / 'governance/plan.json'
+                    plan.write_bytes(current + (b' ' if case == 'other-target' else b''))
+                    if case == 'extra-file':
+                        (chip / 'verify/extra.py').write_text('pass\n')
+                    if case == 'mode-change':
+                        plan.chmod(0o755)
+
+                source = original + (b' ' if case == 'other-base' else b'')
+                self.prepare_merge(migrate, Path(folder), base_plan=source)
+                proc = self.run_step('template')
+                if case == 'migration':
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                else:
+                    self.assertNotEqual(proc.returncode, 0, case)
+                    self.assertIn('Starter inputs changed', proc.stdout)
+                self.assertEqual(self.out.read_text(), '')
 
     def test_rejects_modified_starter_inputs(self):
         for key in ('verify/run_l1.py', 'governance/plan.json', 'governance/toolchain.json',

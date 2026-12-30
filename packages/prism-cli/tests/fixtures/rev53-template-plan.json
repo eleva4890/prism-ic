@@ -1,0 +1,87 @@
+{
+  "abort_policy": {
+    "max_oracle_failures": 2,
+    "physical_impossibility_pct": 30,
+    "stagnation_limit": 3
+  },
+  "atomic_gates": {
+    "W_analog": {
+      "budget_axes": [
+        "area_um2",
+        "idd_ua"
+      ],
+      "corners": [
+        "tt",
+        "ss",
+        "ff"
+      ],
+      "oracle_cmd": "verify/run_work.py",
+      "recipe": "chip-analog-l3/v1",
+      "required_checks": [
+        "headroom",
+        "drc",
+        "lvs"
+      ],
+      "testbench": "verify/run_work.py"
+    },
+    "W_digital": {
+      "budget_axes": [
+        "area_um2",
+        "idd_ua"
+      ],
+      "corners": [
+        "tt",
+        "ss",
+        "ff"
+      ],
+      "oracle_cmd": "verify/run_work.py",
+      "recipe": "chip-digital-l3/v1",
+      "required_checks": [
+        "functional",
+        "drc",
+        "lvs"
+      ],
+      "testbench": "verify/run_work.py"
+    }
+  },
+  "dag": {
+    "integration_nodes": [
+      "I_top"
+    ],
+    "work_nodes": [
+      "W_analog",
+      "W_digital"
+    ]
+  },
+  "epoch": 1,
+  "regret_policy": {
+    "failure_weight": 1000000,
+    "max_defect_risk_ppm": 5000,
+    "min_net_evi": 25,
+    "stale_reverify_weight": 150,
+    "target_gap_weight": 10000
+  },
+  "schema": "prism.development-plan/v1",
+  "subagent_tasks": {
+    "W_analog": {
+      "architect": "Define analog topology, corner headroom strategy, and physical floorplan constraints",
+      "builder": "Edit only workspace/cells/W_analog/design.json within frozen budget and contract",
+      "escalation": "level1_eco_or_human_review",
+      "max_attempts": 3,
+      "reviewer": "Independently audit W_analog margins, PVT corners, layout sanity, and oracle integrity",
+      "write_scope": [
+        "workspace/cells/W_analog/design.json"
+      ]
+    },
+    "W_digital": {
+      "architect": "Define digital control/interface synthesis targets and area/power ceilings",
+      "builder": "Edit only workspace/cells/W_digital/design.json within frozen budget and contract",
+      "escalation": "level1_eco_or_human_review",
+      "max_attempts": 3,
+      "reviewer": "Independently audit W_digital timing, functional coverage, area utilization, and coupling",
+      "write_scope": [
+        "workspace/cells/W_digital/design.json"
+      ]
+    }
+  }
+}

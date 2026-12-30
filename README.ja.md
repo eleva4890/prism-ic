@@ -5,7 +5,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-22c55e"></a>
-  <img alt="Status: Alpha (Non-Production)" src="https://img.shields.io/badge/status-alpha%20%C2%B7%20non--production-e6c88f">
+  <img alt="Status: Release candidate (Non-Production)" src="https://img.shields.io/badge/status-release%20candidate%20%C2%B7%20non--production-e6c88f">
   <img alt="Isolation: Rootless Docker" src="https://img.shields.io/badge/isolation-rootless%20docker-0ea5e9">
   <img alt="Formal Proofs: Lean 4" src="https://img.shields.io/badge/formal%20proofs-Lean%204%20(HG1%20%C2%B7%20HG2%20%C2%B7%20Budget%20%C2%B7%20DAG)-2dd4bf">
   <img alt="Signing: YubiKey WebAuthn" src="https://img.shields.io/badge/signing-YubiKey%20WebAuthn-f59e0b">
@@ -185,15 +185,17 @@ SS コーナー、負荷電流 1 mA での位相余裕は **38.5°**。下限の
 
 ## 現行版の到達点
 
+[Rev.5.3 の変更点と移行方法](docs/rev53-release.ja.md)
+
 **HG1では、設計を始めるためにどのリスクを引き受けるかを決めます。** 機械検査に合格し、独立審議が完了すれば、重大な反対意見を残したまま人間が審査できます。必須条件の不備は修正し、重大異議と未確定前提は承認者が明示的に受容します。実装後に確かめる項目は対象、担当、証拠、解消条件を契約に残します。HG2では最終候補の証拠で一件ずつ照合します。監査役の提案だけで義務は増えません。
 
-汎用チップの新規凍結には [設計契約と署名済み検証器の配布設定](docs/rev51-design-contract.ja.md) が必要です。試験導入の対象は Epoch 1 です。既存の凍結案件は当時の固定 Engine で継続してください。診断と面接は契約の完成前にも始められます。
+汎用チップの新規凍結には [設計契約と署名済み検証器の配布設定](docs/rev51-design-contract.ja.md) が必要です。リリース候補の受入対象は Epoch 1 です。既存の凍結案件は当時の固定 Engine で継続してください。診断と面接は契約の完成前にも始められます。
 
 汎用 chip の HG1 凍結と正式な Work 解放は Epoch 1 が対象です。Epoch 2 以降は調査、計画、参考審査資料の作成まで利用できます。Mock と Undine の参照試験は従来の世代交代を維持します。
 
 Stage 0 と Stage 1 は設計題材、Phase 0 は初期の骨格審査を指す。HG1 は本人による裁定で、G1 は骨格の依存関係を表す DAG 上のゲート。承認後に手動取込と有効化が完了すると G1 が凍結され、対象の作業単位（Work）に着手できる。
 
-開発版の Personal HG1 では、登録時に **Strict**（YubiKey）または **trustful**（Gatekeeper の対話確認と専用ソフトウェア鍵）を選ぶ。裁定は Gatekeeper の[ローカル台帳](docs/personal.ja.md#対象と前提)だけに記録する。古い状態への復元は検出できず、取り消した承認が再び有効になり得る。配布済みの固定版で使えるコマンドは、その版の `prism --help` で確認する。
+Personal HG1 では、登録時に **Strict**（YubiKey）または **trustful**（Gatekeeper の対話確認と専用ソフトウェア鍵）を選ぶ。裁定は Gatekeeper の[ローカル台帳](docs/personal.ja.md#対象と前提)だけに記録する。古い状態への復元は検出できず、取り消した承認が再び有効になり得る。配布済みの固定版で使えるコマンドは、その版の `prism --help` で確認する。
 
 **[M7 本体の完了判定](docs/roadmap.ja.md#完了の判定)は本人の実機受入待ち。** 配布時の Engine・CI の固定値と手順書の取得方法は [BOOTSTRAP.md](BOOTSTRAP.md#0-pin-trust-roots) を参照。判定の対象は 1 Epoch の審査から提出直前検査まで。
 
