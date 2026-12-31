@@ -168,7 +168,10 @@ def validate_contract(plan, intent=None):
     contract = plan['design_contract']
     _require(isinstance(contract, dict) and contract.get('schema') == 'prism.design-contract/v1', 'schema')
     _require(set(contract) <= {'schema', 'requirements', 'qualification', 'qualification_cmd', 'inspection',
-                              'obligations', 'model_interpretations', 'probes', 'distribution'}, 'unknown contract section')
+                              'obligations', 'model_interpretations', 'probes', 'distribution',
+                              'pex_policy'}, 'unknown contract section')
+    if 'pex_policy' in contract:
+        validate_pex_policy(contract['pex_policy'])
     requirements = contract.get('requirements')
     _require(isinstance(requirements, dict) and requirements, 'missing requirements')
     allowed = gates(plan)
@@ -504,7 +507,40 @@ def verify_results(rule, rows, node, measurement, archive, tolerances, *, groupe
     return margins
 
 
-def signoff_blockers(plan, report, documents, archive, archive_sha, gds):
+def validate_pex_policy(policy):
+    """Validate optional design_contract.pex_policy controlling SPICE PEX structural checks."""
+    from .pex_netlist import is_spice_pex_filename
+    _require(isinstance(policy, dict), 'pex_policy must be an object')
+    allowed = {
+        'mode', 'require_devices', 'forbid_dangling_stubs', 'forbid_unported_substrate',
+        'forbid_severed_ports', 'allowed_disconnected_ports', 'min_parasitic_r_count',
+        'min_inter_net_c_zf', 'reference_netlist', 'max_c_drop_ppm', 'top_subckt',
+    }
+    _require(set(policy) <= allowed, f'unknown pex_policy keys: {sorted(set(policy) - allowed)}')
+    _require(policy.get('mode') in ('rc', 'c_only'), 'pex_policy.mode must be rc or c_only')
+    for bkey in ('require_devices', 'forbid_dangling_stubs', 'forbid_unported_substrate', 'forbid_severed_ports'):
+        if bkey in policy:
+            _require(type(policy[bkey]) is bool, f'pex_policy.{bkey} must be bool')
+    for ikey in ('min_parasitic_r_count', 'min_inter_net_c_zf'):
+        if ikey in policy:
+            _require(type(policy[ikey]) is int and policy[ikey] >= 0, f'pex_policy.{ikey} must be nonnegative int')
+    if 'max_c_drop_ppm' in policy:
+        ppm = policy['max_c_drop_ppm']
+        _require(type(ppm) is int and 0 <= ppm <= 1_000_000, 'pex_policy.max_c_drop_ppm must be in [0, 1000000]')
+    if 'allowed_disconnected_ports' in policy:
+        ports = policy['allowed_disconnected_ports']
+        _require(isinstance(ports, list) and all(isinstance(p, str) and p.strip() for p in ports),
+                 'pex_policy.allowed_disconnected_ports must be a list of strings')
+    if 'top_subckt' in policy:
+        text(policy['top_subckt'], 'pex_policy.top_subckt')
+    if 'reference_netlist' in policy:
+        ref = policy['reference_netlist']
+        _require(isinstance(ref, str) and ref and ref not in ('.', '..', 'prism_review.json')
+                 and '/' not in ref and '\\' not in ref and is_spice_pex_filename(ref),
+                 'pex_policy.reference_netlist must be a safe SPICE filename')
+
+
+def signoff_blockers(plan, report, documents, archive, archive_sha, gds, *, pex_inspections=None, adopted_pex=None):
     contract = plan.get('design_contract')
     if not contract:
         return []
@@ -540,4 +576,21 @@ def signoff_blockers(plan, report, documents, archive, archive_sha, gds):
                 _require(sha == gds, 'wrong tapeout GDS')
     except (KeyError, TypeError, ValueError) as exc:
         blockers.append(f'inspection: {exc}')
+    if 'pex_policy' in contract:
+        from .pex_netlist import evaluate_pex_policy
+        policy = contract['pex_policy']
+        target_node = adopted_pex[0] if (adopted_pex and adopted_pex[0]) else contract['inspection']['node']
+        adopted_diag = adopted_pex[2] if (adopted_pex and len(adopted_pex) >= 3) else None
+        ref_insp = None
+        if ref_name := policy.get('reference_netlist'):
+            source = 'work_results' if target_node in plan['atomic_gates'] else 'integration_results'
+            meas = report.get(source, {}).get(target_node, {}).get('measurement', {})
+            ref_meta = (archive.get('nodes') or {}).get(target_node, {}).get('files', {}).get(ref_name)
+            ref_sha = ref_meta.get('sha256') if isinstance(ref_meta, dict) else None
+            if not (ref_sha and measured_file(target_node, ref_name, ref_sha, meas, archive)):
+                blockers.append(f'pex_policy: missing or unverified reference_netlist {ref_name}')
+            else:
+                ref_insp = (pex_inspections or {}).get(target_node, {}).get(ref_name)
+        for err in evaluate_pex_policy(adopted_diag, policy, reference_inspection=ref_insp):
+            blockers.append(f'pex_policy: {err}')
     return blockers

@@ -28,7 +28,9 @@ from prism_core.hg2_dossier import (
     compare_must_checks_with_tolerance,
     evaluate_human_decision,
 )
+from prism_core.pex_netlist import inspect_pex_netlist, is_spice_pex_filename
 from prism_core.plan import PLAN_PATH, validate_plan
+from prism_core.review_comparison import is_equivalent_layer0_pex
 
 from . import approval, personal, release, webauthn
 from .documents import load_json, parse_dag, parse_json, parse_quantities, safe_path
@@ -98,6 +100,7 @@ def verify_archived_artifacts(
         raise ValueError('artifact_manifest plan_sha256 mismatch')
 
     review_documents = {}
+    pex_inspections: dict[str, dict[str, dict[str, Any]]] = {}
     verified_count = 0
     verified_shas: set[str] = set()
     verified_by_node: dict[str, dict[str, str]] = {}
@@ -134,6 +137,14 @@ def verify_archived_artifacts(
                             and doc.get('node') == nid and doc.get('candidate_commit') == expected_candidate_commit
                             and doc.get('frozen_commit') == expected_frozen_commit):
                         review_documents[nid] = doc
+            elif is_spice_pex_filename(rel) and relpath == f'{nid}/{rel}':
+                try:
+                    pex_text = raw.decode('utf-8')
+                except UnicodeDecodeError:
+                    pex_inspections.setdefault(nid, {})[rel] = inspect_pex_netlist('')
+                    pex_inspections[nid][rel]['parse_errors'] = ['invalid utf-8']
+                else:
+                    pex_inspections.setdefault(nid, {})[rel] = inspect_pex_netlist(pex_text)
             verified_count += 1
             verified_shas.add(actual_sha)
             node_map[rel] = actual_sha
@@ -167,6 +178,7 @@ def verify_archived_artifacts(
         'manifest_sha256': actual_manifest_sha,
         'verified_files': verified_count,
         'review_documents': review_documents,
+        'pex_inspections': pex_inspections,
     }
 
 
@@ -357,6 +369,7 @@ def build_layer0_from_dag(
         official_ci_run_id=eff_run_id,
         artifact_manifest=art_manifest,
         review_documents=art_info['review_documents'] if art_manifest is not None else None,
+        pex_inspections=art_info['pex_inspections'] if art_manifest is not None else None,
         artifact_manifest_sha256=art_manifest_sha or (str(dag_art_manifest_sha) if dag_art_manifest_sha else None),
         archive_verification_error=archive_err,
         contract=contract,
@@ -475,9 +488,11 @@ def _assert_fresh_layer0_matches(
         raise ValueError('layer0.integration_policy does not match fresh Gate oracle-dag verification')
     l0_arts = layer0.get('tapeout_artifacts') or {}
     f_arts = fresh_l0.get('tapeout_artifacts') or {}
-    for akey in ('final_gds_sha256', 'extracted_netlist_sha256'):
-        if l0_arts.get(akey) != f_arts.get(akey):
-            raise ValueError(f'layer0.tapeout_artifacts.{akey} does not match fresh Gate oracle-dag verification')
+    if l0_arts.get('final_gds_sha256') != f_arts.get('final_gds_sha256'):
+        raise ValueError('layer0.tapeout_artifacts.final_gds_sha256 does not match fresh Gate oracle-dag verification')
+    if l0_arts.get('extracted_netlist_sha256') != f_arts.get('extracted_netlist_sha256'):
+        if not (contract and is_equivalent_layer0_pex(layer0, fresh_l0)):
+            raise ValueError('layer0.tapeout_artifacts.extracted_netlist_sha256 does not match fresh Gate oracle-dag verification')
     # RB3-03: Enforce presence AND value equality for artifact_manifest_sha256 (stripping it cannot skip archive verification).
     if not contract and fresh_l0.get('artifact_manifest_sha256') != layer0.get('artifact_manifest_sha256'):
         raise ValueError('layer0.artifact_manifest_sha256 does not match fresh Gate oracle-dag verification')

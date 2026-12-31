@@ -758,6 +758,7 @@ def build_chip_layer0_signoff(
     official_ci_run_id,
     artifact_manifest=None,
     review_documents=None,
+    pex_inspections=None,
     artifact_manifest_sha256=None,
     archive_verification_error=None,
     contract=None,
@@ -1255,6 +1256,27 @@ def build_chip_layer0_signoff(
     }
     hard_blockers.extend(evaluate_compute_budget_compliance(budget_accounting))
 
+    adopted_pex = None
+    adopted_pex_diag = None
+    if isinstance(artifact_manifest, dict) and extracted_netlist_sha:
+        from .pex_netlist import is_spice_pex_filename
+        nodes_map = artifact_manifest.get('nodes') or {}
+        candidates = []
+        for nid in sorted(nodes_map):
+            if f'artifact_manifest:{nid}' not in adopted:
+                continue
+            files_map = (nodes_map.get(nid) or {}).get('files') or {}
+            for rel, meta in sorted(files_map.items()):
+                if (isinstance(meta, dict) and meta.get('sha256') == extracted_netlist_sha
+                        and is_spice_pex_filename(rel)):
+                    preferred = 0 if _classify_artifact_file(rel)[1] in netlist_keys else 1
+                    candidates.append((preferred, nid, rel))
+        if candidates:
+            candidates.sort()
+            _, pex_node, pex_rel = candidates[0]
+            adopted_pex_diag = (pex_inspections or {}).get(pex_node, {}).get(pex_rel)
+            adopted_pex = (pex_node, pex_rel, adopted_pex_diag)
+
     if 'design_contract' in plan:
         from .design_contract import signoff_blockers, verified_calibration
         frozen = plan['design_contract']
@@ -1278,7 +1300,8 @@ def build_chip_layer0_signoff(
                 or hg1_manifest.get('hg2_closure_items', []) != expected):
             hard_blockers.append('frozen design contract or obligations changed')
         hard_blockers.extend(signoff_blockers(plan, dag_report, review_documents, artifact_manifest,
-                                              artifact_manifest_sha256, final_gds_sha))
+                                              artifact_manifest_sha256, final_gds_sha,
+                                              pex_inspections=pex_inspections, adopted_pex=adopted_pex))
     all_can_tapeout = (
         hg1_freeze_intact
         and not missing_artifacts
@@ -1325,12 +1348,25 @@ def build_chip_layer0_signoff(
     from .review_plots import assess_plots, verify_freeze
     binding = verify_freeze(plan, hg1_manifest)
     if 'design_contract' in plan:
+        pex_binding = {}
+        if adopted_pex is not None and adopted_pex_diag is not None:
+            pex_node, pex_rel, _ = adopted_pex
+            pex_diag_entry = {'node': pex_node, 'relpath': f'{pex_node}/{pex_rel}', **adopted_pex_diag}
+            ref_name = (plan['design_contract'].get('pex_policy') or {}).get('reference_netlist')
+            if ref_name:
+                ref_diag = (pex_inspections or {}).get(pex_node, {}).get(ref_name)
+                if ref_diag is not None:
+                    pex_diag_entry['reference_diagnostics'] = {
+                        'relpath': f'{pex_node}/{ref_name}', **ref_diag,
+                    }
+            pex_binding['pex_diagnostics'] = pex_diag_entry
         binding = dict(binding, design_contract=plan['design_contract'], obligation_results=obligation_results,
                        verification_release=dag_report.get('verification_release'),
                        archive=artifact_manifest,
                        g1_measurement=hg1_manifest.get('g1_measurement'),
                        requalification=dag_report.get('requalification') if oracle_amendments else None,
                        design_contract_sha256=digest(plan['design_contract']),
+                       **pex_binding,
                        )
     if binding or review_documents:
         documents = review_documents or {}

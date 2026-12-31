@@ -86,3 +86,5 @@ PDK、ツール、共有ライブラリをチップ管理側で用意し、専�
 Magic の終了値や DRC 違反ゼロだけでは空に近い GDS を見逃します。Tcl エラー、トップセル、対象層の形状、端子とデバイスの数を小規模な既知回路と照合します。Netgen では Circuits match uniquely と Property errors were found が併記される場合があります。属性不一致は独立して検出してください。
 
 PEX の負例には、容量が出ても Nets extracted: 0 で配線抵抗が欠けた結果を含めます。期待する RC の種類、デバイス、ピン集合、接続を照合します。既存ラベルからポート属性を復元する場合も形状を変更したりピンを推測で追加したりしません。GDS の原本と SHA は保存します。BGNLIB / BGNSTR の時刻だけを除いた比較用指紋を署名対象の SHA の代わりには使えません。
+
+SPICE PEX の校正では、`extresist` 前の C のみ抽出（`c_only`）と `flatten` + `extresist` を伴う `rc` 抽出を分離し、`design_contract.pex_policy`（`reference_netlist`）で R 縮約後のアクティブ接続と総容量の保存を照合して、Magic `< 8.3.713` における `ResReadNode` の対地容量欠落や `ResSplitX`・部分的 `extresist` 断線を検出します。`ext2spice lvs` は `cthresh` / `rthresh` を `infinite` に戻すため、しきい値指定は `ext2spice lvs` の後に置き、`ext2spice short resistor` や `scale off` との相互作用に注意してください。マルチフィンガーや HBT の `nx` 倍率整合性も確認し、未端子化の基板アイランド（`unported_substrate_islands`）・断線ポート（`severed_ports`）・1 ピンのアクティブスタブ（`dangling_active_stubs`）を拒否します。

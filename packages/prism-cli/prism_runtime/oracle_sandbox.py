@@ -334,7 +334,8 @@ def _exec_oracle(
         extra_env.update(PRISM_NODE_ID=node, PRISM_INTEGRATION_ID=node)
     env = {
         'PATH': tc_path or os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'),
-        'LC_ALL': 'C', 'HOME': str(fake_home), **tc_env, **art_env, **extra_env,
+        'LC_ALL': 'C', 'TZ': 'UTC', 'OMP_NUM_THREADS': '1', 'HOME': str(fake_home),
+        **tc_env, **art_env, **extra_env,
     }
     if 'PRISM_FROZEN_COMMIT' in extra_env:
         # These are the bytes actually executed, including signed amendments.
@@ -343,12 +344,15 @@ def _exec_oracle(
     plan_file = scratch / 'governance/plan.json'
     if (active_charge().isolated or os.environ.get('GITHUB_ACTIONS') == 'true'
             or (plan_file.is_file() and 'design_contract' in parse_json(plan_file.read_bytes()))):
-        from .oracle_isolation import isolate
+        from .oracle_isolation import SANDBOX_ROOT, isolate
         from .oracle_cpu import OracleExecutionError
         try:
             cmd = isolate(cmd, scratch, toolchain_env)
         except ValueError as exc:
             raise OracleExecutionError(str(exc)) from exc
+        env['HOME'] = f'{SANDBOX_ROOT}/.oracle_home'
+        if artifacts_dir is not None and artifacts_dir.is_relative_to(scratch):
+            env['PRISM_ARTIFACTS_DIR'] = f'{SANDBOX_ROOT}/{artifacts_dir.relative_to(scratch).as_posix()}'
     proc = run_oracle_process(cmd, cwd=scratch, env=env, stdin=subprocess.DEVNULL, timeout=timeout)
     if proc.returncode != 0:
         raw_err = proc.stderr.decode('utf-8', errors='replace').strip()
