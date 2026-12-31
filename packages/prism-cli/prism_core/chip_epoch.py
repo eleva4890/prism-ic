@@ -38,8 +38,9 @@ _INFRA_BLOCKER_PREFIXES = (
     'check_binding',
 )
 _TOOL_ERROR_RE = re.compile(
-    r'\b(error|timeout|timed out|crash|crashed|aborted|nonconverged|non-converged|'
-    r'non-convergence|nonconvergence|unconverged|parse_error|exception|segfault|oom)\b',
+    r'(\berror\b|\btimeout\b|\btimed\s+out\b|\bcrash(?:ed)?\b|\baborted\b|did\s+not\s+converge|'
+    r'nonconverged|non-converged|non-convergence|nonconvergence|unconverged|'
+    r'singular\s+matrix|timestep\s+too\s+small|parse_error|\bexception\b|\bsegfault\b|\boom\b)',
     re.IGNORECASE,
 )
 _FAIL_STAGE_RE = re.compile(r'^FAIL\s*\(([^)]+)\)$')
@@ -124,6 +125,19 @@ def _blocker_node_id(btxt: str) -> str | None:
     return None
 
 
+def _strip_structured_gate_reasons(tail: str) -> list[str]:
+    """Return non-structured reason tokens after excluding declared check_failed:/budget_exceeded: IDs (RR-04)."""
+    out: list[str] = []
+    for part in tail.split(','):
+        tok = part.strip()
+        if not tok:
+            continue
+        if tok.startswith('check_failed:') or tok.startswith('budget_exceeded:'):
+            continue
+        out.append(tok)
+    return out
+
+
 def _has_infra_disqualifier(layer0_ci: dict[str, Any]) -> list[str]:
     reasons: list[str] = []
     if layer0_ci.get('hg1_freeze_intact') is not True:
@@ -143,9 +157,11 @@ def _has_infra_disqualifier(layer0_ci: dict[str, Any]) -> list[str]:
             reasons.append(btxt[:160])
         elif 'pex_policy: parse_error' in blow or 'pex_policy: duplicate .subckt' in blow:
             reasons.append(btxt[:160])
-        elif ((' failed Atomic Gate:' in btxt or ' integration gate failed:' in btxt)
-              and _is_tool_error_text(btxt.split(':', 1)[1])):
-            reasons.append(btxt[:160])
+        elif ' failed Atomic Gate:' in btxt or ' integration gate failed:' in btxt:
+            tail = btxt.split(':', 1)[1]
+            unstruct = _strip_structured_gate_reasons(tail)
+            if any(_is_tool_error_text(t) or t.startswith('recipe_mismatch:') for t in unstruct):
+                reasons.append(btxt[:160])
     re_ev = layer0_ci.get('review_evidence') or {}
     pex_diag = re_ev.get('pex_diagnostics') or {}
     if isinstance(pex_diag, dict) and pex_diag.get('parse_errors'):
@@ -167,7 +183,7 @@ def _has_infra_disqualifier(layer0_ci: dict[str, Any]) -> list[str]:
             if fm:
                 items = [x.strip() for x in fm.group(1).split(',') if x.strip()]
                 if items and all(x in known_checks.get(nid, set()) for x in items):
-                    # Structured `FAIL (check_name)` referencing declared checks (e.g. `gain_error`) is a design failure (P1-11).
+                    # Structured `FAIL (check_name)` referencing declared checks (e.g. `gain_error`, `room_temp`) is a design failure (RR-04/P1-11).
                     continue
                 if any(_is_tool_error_text(x) for x in items):
                     reasons.append(f'tool_error:{nid}.{stage}')
@@ -323,7 +339,12 @@ def _extract_contract_requirement_witnesses(
                             or any(i not in (rule.get('idealizations') or []) for i in second['idealizations'])
                             or not isinstance(in_meta, dict)
                             or second.get('input_sha256') != in_meta.get('sha256')
-                            or ('independent_input' in rule and in_meta.get('sha256') == fsha)):
+                            or ('independent_input' in rule and (
+                                not in_meta.get('sha256')
+                                or in_meta.get('sha256') == meta.get('sha256')
+                                or in_meta.get('sha256') == fsha
+                                or (vec_sha is not None and in_meta.get('sha256') == vec_sha)
+                            ))):
                         disqualifiers.append(f'invalid_independent_counterexample:{rid}.{cid}')
                         continue
                     sec_file = str(second.get('file') or '')
@@ -332,17 +353,23 @@ def _extract_contract_requirement_witnesses(
                             or sec_meta.get('sha256') != second.get('sha256') or sec_meta.get('bytes', 0) <= 0):
                         disqualifiers.append(f'unarchived_independent_counterexample:{rid}.{cid}')
                         continue
+                    other_m: int | None = None
                     try:
                         other_m = statistics(rule, second.get('samples')) if 'mc' in rule else _margin(rule, second.get('value'))
-                        if 'mc' in rule:
-                            diff_ok = abs(other_m - margin) == 0
-                        elif rule.get('direction') == 'enum':
-                            diff_ok = second.get('value') == row.get('value')
-                        else:
-                            tol = tols.get(f'{node}.{rule.get("metric")}', 0)
-                            diff_ok = type(tol) is int and abs(second['value'] - row['value']) <= tol
                     except (ValueError, KeyError, TypeError):
-                        diff_ok = False
+                        disqualifiers.append(f'invalid_independent_counterexample:{rid}.{cid}')
+                        continue
+                    if 'mc' in rule:
+                        diff_ok = abs(other_m - margin) == 0
+                    elif rule.get('direction') == 'enum':
+                        diff_ok = second.get('value') == row.get('value')
+                    else:
+                        v1, v2 = row.get('value'), second.get('value')
+                        if type(v1) is not int or type(v2) is not int:
+                            disqualifiers.append(f'invalid_independent_counterexample:{rid}.{cid}')
+                            continue
+                        tol = tols.get(f'{node}.{rule.get("metric")}', 0)
+                        diff_ok = type(tol) is int and tol >= 0 and abs(v2 - v1) <= tol
                     if other_m >= 0 or not diff_ok:
                         disqualifiers.append(f'independent_disagrees:{rid}.{cid}')
                         continue
@@ -397,6 +424,10 @@ def extract_chip_pivot_witnesses(manifest: dict[str, Any]) -> dict[str, Any]:
             node_outcomes[str(nd['id'])] = nd['execution_outcomes']
     for blk in layer0_ci.get('hard_blockers') or []:
         btxt = str(blk)
+        if ' failed Atomic Gate:' in btxt or ' integration gate failed:' in btxt:
+            unstruct = _strip_structured_gate_reasons(btxt.split(':', 1)[1])
+            if not any(_is_tool_error_text(t) or t.startswith('recipe_mismatch:') for t in unstruct):
+                continue
         if _is_tool_error_text(btxt):
             bnid = _blocker_node_id(btxt)
             if bnid:
@@ -758,15 +789,11 @@ def _obligation_context_changed(
         if prior_files.get(rel) != current_files.get(rel):
             reasons.append(f'design_file_changed:{rel}')
 
-    # Monitor ALL verify/** files including verify/fixtures/** (only skip unrelated Work control fixtures) (P1-15).
-    all_known_works = set(p_tasks) | set(c_tasks)
+    # Monitor ALL verify/** files unconditionally (RR-06/P1-15): oracle sandbox mounts verify/** without proving
+    # that verify/controls/<other_work>/** is unreferenced.
     for k in sorted(set(prior_files) | set(current_files)):
         if not k.startswith('verify/'):
             continue
-        if k.startswith('verify/controls/'):
-            parts = k.split('/', 3)
-            if len(parts) >= 3 and parts[2] in all_known_works and parts[2] not in relevant_nodes:
-                continue
         if prior_files.get(k) != current_files.get(k):
             reasons.append(f'verify_input_changed:{k}')
 
@@ -848,6 +875,7 @@ def validate_epoch_lineage(
             'advisories': advisories,
             'not_applicable_obligations': [],
             'major_objections': [],
+            'prior_owner_assumptions': [],
             'prior_waivers_not_inherited': [],
             'ai_advisories_not_promoted': [],
         }
@@ -866,6 +894,7 @@ def validate_epoch_lineage(
             'advisories': advisories,
             'not_applicable_obligations': [],
             'major_objections': [],
+            'prior_owner_assumptions': [],
             'prior_waivers_not_inherited': [],
             'ai_advisories_not_promoted': [],
         }
@@ -996,6 +1025,28 @@ def validate_epoch_lineage(
             'summary': f'前世代の重大技術的異議 {len(major_objections)} 件を HG1 審査書で再提示します（自動停止には昇格しません）。',
         })
 
+    # 5. Prior owner-accepted assumptions stay visible as reference ONLY — NEVER auto-approved in Epoch 2 (RR-07/P1-16).
+    raw_oa = handoff.get('prior_owner_assumptions')
+    prior_owner_assumptions: list[dict[str, Any]] = []
+    if raw_oa is not None:
+        if not isinstance(raw_oa, list) or any(not isinstance(x, dict) for x in raw_oa):
+            pending_checks.append({
+                'code': 'PND-EPOCH-HANDOFF-BINDING',
+                'scope': 'Governance',
+                'category': 'Invalid Prior Owner Assumptions',
+                'summary': 'epoch_handoff.prior_owner_assumptions の形式が不正です。',
+                'resolution': 'prism epoch-transition で再生成してください。',
+            })
+        else:
+            prior_owner_assumptions = [dict(x) for x in raw_oa]
+    if prior_owner_assumptions:
+        advisories.append({
+            'code': 'ADV-EPOCH-PRIOR-ASSUMPTIONS',
+            'scope': 'Governance',
+            'category': 'Prior-Epoch Owner Assumptions Re-presented',
+            'summary': f'前世代の本人受容前提 {len(prior_owner_assumptions)} 件を HG1 審査書で参考再提示します（新世代では自動承認されません）。',
+        })
+
     # 6. AI advisories are informational ONLY — NEVER promoted to obligations or pending_checks (E2-23).
     ai_advisories = [dict(x) for x in (handoff.get('ai_advisories') or []) if isinstance(x, dict)]
 
@@ -1005,6 +1056,7 @@ def validate_epoch_lineage(
         'advisories': advisories,
         'not_applicable_obligations': not_applicable_items,
         'major_objections': major_objections,
+        'prior_owner_assumptions': prior_owner_assumptions,
         'prior_waivers_not_inherited': prior_waivers,
         'ai_advisories_not_promoted': ai_advisories,
     }

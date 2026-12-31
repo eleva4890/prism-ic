@@ -47,15 +47,27 @@ fi
   exit 2
 }
 
-# P1-23: Reject unsupported container-dependent locks before invoking Docker build.
-python3 -I - "$REPO_ROOT/packages/prism-cli" "$LOCK_FILE" <<'PYLOCK'
-import json, sys
+CTX="$(mktemp -d /tmp/prism-eda-runner-ctx.XXXXXX)"
+trap 'rm -rf "$CTX"' EXIT
+STAGED_LOCK="${CTX}/toolchain.lock.json"
+cp -- "$LOCK_FILE" "$STAGED_LOCK"
+chmod 0444 "$STAGED_LOCK"
+
+# RR-16 / P1-23: Validate and bind the single immutable staged lock copy across build, probe, and profile output.
+EXPECTED_LOCK_SHA256="$(python3 -I - "$REPO_ROOT/packages/prism-cli" "$STAGED_LOCK" <<'PYLOCK'
+import hashlib, json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from prism_core.toolchain import validate_lock_for_eda_runner
-lock = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
+raw = Path(sys.argv[2]).read_bytes()
+lock = json.loads(raw.decode('utf-8'))
 validate_lock_for_eda_runner(lock)
+print(json.dumps({
+    'lock_sha256': lock['lock_sha256'],
+    'staged_file_sha256': hashlib.sha256(raw).hexdigest(),
+}, sort_keys=True))
 PYLOCK
+)"
 
 RUNNER_SHA256="54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f"
 PYYAML_NAME="PyYAML-6.0.5-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
@@ -70,9 +82,6 @@ PYYAML_WHL="${DOWNLOADS_DIR}/${PYYAML_NAME}"
 echo "${RUNNER_SHA256}  ${RUNNER_TGZ}" | sha256sum -c -
 echo "${PYYAML_SHA256}  ${PYYAML_WHL}" | sha256sum -c -
 
-CTX="$(mktemp -d /tmp/prism-eda-runner-ctx.XXXXXX)"
-trap 'rm -rf "$CTX"' EXIT
-cp "$LOCK_FILE" "${CTX}/toolchain.lock.json"
 cp "${REPO_ROOT}/tools/worker/provision-toolchain.sh" "${CTX}/provision-toolchain.sh"
 cp "${REPO_ROOT}/tools/worker/eda-runner.Dockerfile" "${CTX}/Dockerfile"
 mkdir -p "${CTX}/wheels"
@@ -94,7 +103,7 @@ PROBE_JSON="$(docker run -i --rm --pull=never --network=none --read-only \
   --entrypoint /opt/prism-python/bin/python \
   -v "${REPO_ROOT}/packages/prism-cli:/tmp/prism-cli:ro" \
   -v "${REPO_ROOT}/toolchains/recipes:/tmp/recipes:ro" \
-  -v "${LOCK_FILE}:/tmp/toolchain.lock.json:ro" \
+  -v "${STAGED_LOCK}:/tmp/toolchain.lock.json:ro" \
   "$RUNNER_ID" - <<'PYPROBE'
 import hashlib, json, os, shutil, subprocess, sys
 from pathlib import Path
@@ -104,7 +113,9 @@ sys.path.insert(0, '/tmp/prism-cli')
 from prism_core.canonical import digest
 from prism_runtime.toolchain_runner import read_runner_lock_stamp, resolve_oracle_toolchain_env
 
-lock = json.loads(Path('/tmp/toolchain.lock.json').read_text(encoding='utf-8'))
+lock_raw = Path('/tmp/toolchain.lock.json').read_bytes()
+lock = json.loads(lock_raw.decode('utf-8'))
+staged_file_sha = hashlib.sha256(lock_raw).hexdigest()
 stamp = read_runner_lock_stamp(lock['lock_sha256'])
 if stamp is None:
     raise SystemExit('missing runner lock stamp in image')
@@ -153,6 +164,8 @@ assert env_info is not None
 tc_sha = digest(env_info['provenance'])
 print(json.dumps({
     'toolchain_sha256': tc_sha,
+    'lock_sha256': lock['lock_sha256'],
+    'staged_file_sha256': staged_file_sha,
     'bwrap_verified': bwrap_ok,
     'readonly_mounts_verified': ro_ok,
     'cli_deps_verified': cli_ok,
@@ -164,18 +177,25 @@ if (( probe_rc != 0 )) || [[ -z "${PROBE_JSON//[[:space:]]/}" ]]; then
   exit 1
 fi
 
-python3 - "$LOCK_FILE" "$OUTPUT_PROFILE" "$RUNNER_ID" "$PROXY_ID" "$ENGINE_SHA" "$CI_SHA" "$RUNNER_SHA256" "$PYYAML_SHA256" "$PROBE_JSON" <<'PYOUT'
+python3 - "$STAGED_LOCK" "$EXPECTED_LOCK_SHA256" "$OUTPUT_PROFILE" "$RUNNER_ID" "$PROXY_ID" "$ENGINE_SHA" "$CI_SHA" "$RUNNER_SHA256" "$PYYAML_SHA256" "$PROBE_JSON" <<'PYOUT'
 import hashlib, json, os, re, sys
 from pathlib import Path
 
-lock_file, out_path, runner_img, proxy_img, eng_sha, ci_sha, run_sha, pyyaml_sha, probe_raw = sys.argv[1:]
-lock = json.loads(Path(lock_file).read_text(encoding='utf-8'))
+lock_file, expected_raw, out_path, runner_img, proxy_img, eng_sha, ci_sha, run_sha, pyyaml_sha, probe_raw = sys.argv[1:]
+lock_raw = Path(lock_file).read_bytes()
+lock = json.loads(lock_raw.decode('utf-8'))
+expected = json.loads(expected_raw)
+staged_sha = hashlib.sha256(lock_raw).hexdigest()
+if staged_sha != expected['staged_file_sha256'] or lock['lock_sha256'] != expected['lock_sha256']:
+    raise SystemExit('staged lock file changed during build (TOCTOU rejected)')
 try:
     probe = json.loads(probe_raw)
 except json.JSONDecodeError as exc:
     raise SystemExit(f'invalid probe JSON: {exc}') from exc
 if not isinstance(probe, dict):
     raise SystemExit('probe output must be a JSON object')
+if probe.get('staged_file_sha256') != staged_sha or probe.get('lock_sha256') != lock['lock_sha256']:
+    raise SystemExit('probe lock mismatch against immutable staged lock copy')
 tc_sha = probe.get('toolchain_sha256')
 if not isinstance(tc_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', tc_sha):
     raise SystemExit('probe missing valid toolchain_sha256')

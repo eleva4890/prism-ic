@@ -398,8 +398,14 @@ def load_active_epoch_transition(folder: Path, *, to_epoch: int = 2, require_com
         comp = load_json(comp_path)
         if (not isinstance(comp, dict)
                 or comp.get('schema') != EPOCH_TRANSITION_COMPLETED_SCHEMA
+                or comp.get('repository_id') != rec.get('repository_id')
+                or comp.get('from_epoch') != rec.get('from_epoch')
+                or comp.get('to_epoch') != int(to_epoch)
                 or comp.get('hg2_ballot_sha256') != rec.get('hg2_ballot_sha256')
-                or comp.get('retired_freeze_sha256') != rec.get('retired_freeze_sha256')):
+                or comp.get('retired_freeze_sha256') != rec.get('retired_freeze_sha256')
+                or type(comp.get('transition_event_sequence')) is not int
+                or comp['transition_event_sequence'] < 2
+                or comp.get('revocations_verified') is not True):
             raise ValueError('corrupted or mismatched Epoch 1 -> 2 transition completion record')
     return rec
 

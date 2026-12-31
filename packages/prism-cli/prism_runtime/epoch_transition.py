@@ -78,11 +78,11 @@ def resolve_prior_closure_files(
     handoff: dict[str, Any] | None,
     prior_frozen_files: dict[str, bytes] | None,
 ) -> dict[str, bytes] | None:
-    """Reconstruct the exact Epoch 1 design + verifier tree that closed obligations (P1-14)."""
+    """Reconstruct the exact Epoch 1 design + verifier tree that closed obligations (RR-08/P1-14)."""
     if prior_frozen_files is None:
         return None
     if not isinstance(handoff, dict) or not handoff.get('prior_closure_commit'):
-        return prior_frozen_files
+        return None
     try:
         from .oracle_tree import ORACLE_PREFIX, oracle_tree_digest
         cand_commit = commit_sha(str(handoff['prior_closure_commit']))
@@ -173,27 +173,34 @@ def build_epoch_handoff(
                 or digest(dissent_src) != exp_d_sha
                 or sum(isinstance(i, dict) and i.get('state') != 'resolved' for i in dissent_src) != exp_d_cnt):
             raise ValueError('hg1_manifest review_dissent items do not match review_dissent_sha256')
-    if 'review_acceptance_sha256' in hg1_manifest or int(hg1_manifest.get('owner_assumption_count') or 0) > 0:
-        exp_o_cnt = int(hg1_manifest.get('owner_assumption_count') or 0)
+    exp_o_cnt = int(hg1_manifest.get('owner_assumption_count') or 0)
+    if 'review_acceptance_sha256' in hg1_manifest or exp_o_cnt > 0:
         exp_a_sha = hg1_manifest.get('review_acceptance_sha256')
         if (not isinstance(owners_src, list)
                 or len(owners_src) != exp_o_cnt
                 or digest({'review_dissent': dissent_src or [], 'owner_assumptions': owners_src}) != exp_a_sha):
             raise ValueError('hg1_manifest owner_assumptions items missing or mismatched against review_acceptance_sha256')
+    elif owners_src is not None:
+        if not isinstance(owners_src, list) or len(owners_src) != 0:
+            raise ValueError('hg1_manifest recorded 0 owner assumptions, but non-empty owner_assumptions were supplied')
 
     major_objections: list[dict[str, Any]] = []
     for item in dissent_src or []:
         if isinstance(item, dict):
             oid = str(item.get('issue_id') or item.get('id') or '')
             occs = item.get('occurrences') if isinstance(item.get('occurrences'), list) else []
-            last_occ_sum = str((occs[-1] if occs and isinstance(occs[-1], dict) else {}).get('summary') or '')
+            last_occ = occs[-1] if occs and isinstance(occs[-1], dict) else {}
+            last_occ_sum = str(last_occ.get('summary') or '')
             major_objections.append({
                 'source': 'epoch1_hg1_review_dissent',
                 'id': oid,
                 'issue_id': oid,
                 'role': str(item.get('role') or ''),
                 'state': str(item.get('state') or ''),
+                'scope': str(item.get('scope') or ''),
+                'severity': str(item.get('severity') or last_occ.get('severity') or ''),
                 'summary': str(item.get('summary') or last_occ_sum or item.get('category') or ''),
+                'evidence_ref': str(item.get('evidence_ref') or last_occ.get('evidence_ref') or ''),
             })
     for finding in audit.get('findings') or []:
         if isinstance(finding, dict) and finding.get('severity') in ('P0', 'P1'):
@@ -550,6 +557,7 @@ def run_epoch_transition(
             folder,
             retired_decision_sha256=retired_decision_sha,
             retired_subject_sha256=retired_subject_sha,
+            prior_max_epoch=from_epoch,
         )
         last_after, _, phase_after = personal.history(folder, owner)
         vote_after = last_after['response']['signed'] if last_after else {}

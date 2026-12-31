@@ -138,9 +138,10 @@ def _verify_referenced_workflows(run_data: dict, expected_workflow_sha: str) -> 
         _check(isinstance(ref, dict), 'malformed referenced_workflows entry')
         path = str(ref.get('path') or '')
         sha = str(ref.get('sha') or '')
-        if path.startswith(_TRUSTED_GATE_WORKFLOW):
-            _check(sha == expected_workflow_sha,
-                   f'referenced reusable workflow SHA mismatch: {sha} != {expected_workflow_sha}')
+        wf_path, sep, wf_ref = path.partition('@')
+        if wf_path == _TRUSTED_GATE_WORKFLOW and sep == '@':
+            _check(sha == expected_workflow_sha and wf_ref == expected_workflow_sha,
+                   f'referenced reusable workflow SHA mismatch: path={path!r} sha={sha!r} != {expected_workflow_sha!r}')
             matched = True
         else:
             raise ValueError(f'unexpected referenced workflow in chip gate run: {path}')
@@ -148,21 +149,46 @@ def _verify_referenced_workflows(run_data: dict, expected_workflow_sha: str) -> 
 
 
 def _verify_admin_frozen_state(api, pr_kind: str) -> bool:
+    """Fail-closed check of repository PRISM_FROZEN variable and protected verification branch (RR-02)."""
+    if pr_kind not in ('work_pr', 'oracle_amendment_pr', 'pre_freeze_l1', 'epoch_transition_pr'):
+        raise ValueError(f'unknown pr_kind: {pr_kind!r}')
+    try:
+        var_doc = api('/actions/variables/PRISM_FROZEN')
+    except (sp.CalledProcessError, KeyError, TypeError, ValueError, OSError) as exc:
+        raise ValueError(f'failed to read administrator PRISM_FROZEN variable (fail closed): {exc}') from exc
+    _check(isinstance(var_doc, dict), 'malformed PRISM_FROZEN variable response')
+    raw_val = str(var_doc.get('value', '')).strip().lower()
+    _check(raw_val in ('true', 'false'), f'PRISM_FROZEN must be explicit true/false, got {raw_val!r}')
     if pr_kind in ('work_pr', 'oracle_amendment_pr'):
+        _check(raw_val == 'true', f'PRISM_FROZEN={raw_val} conflicts with frozen {pr_kind}')
         try:
-            fv = api('/actions/variables/PRISM_FROZEN').get('value', '')
-        except (sp.CalledProcessError, KeyError, TypeError, ValueError):
-            fv = 'true'
-        _check(str(fv).lower() != 'false', f'PRISM_FROZEN=false conflicts with frozen {pr_kind}')
-        branches = api('/branches?protected=true')
-        _check(any(str(b.get('name', '')).startswith('prism/verification/epoch-') for b in branches),
+            branches = api('/branches?protected=true')
+        except (sp.CalledProcessError, KeyError, TypeError, ValueError, OSError) as exc:
+            raise ValueError(f'failed to read protected branches (fail closed): {exc}') from exc
+        _check(isinstance(branches, list)
+               and any(isinstance(b, dict) and str(b.get('name', '')).startswith('prism/verification/epoch-') for b in branches),
                f'no protected verification branch found for {pr_kind}')
         return True
-    if pr_kind in ('pre_freeze_l1', 'epoch_transition_pr'):
-        fv = api('/actions/variables/PRISM_FROZEN').get('value', '')
-        _check(str(fv).lower() == 'false', f'{pr_kind} requires administrator PRISM_FROZEN=false')
-        return False
-    raise ValueError(f'unknown pr_kind: {pr_kind!r}')
+    _check(raw_val == 'false', f'{pr_kind} requires administrator PRISM_FROZEN=false')
+    return False
+
+
+def _list_active_runs(api) -> list[dict]:
+    """Enumerate all active/queued runs across pages; fail closed on API errors or overflow (RR-02)."""
+    seen: dict[int, dict] = {}
+    for st in sorted(_ACTIVE_RUN_STATES):
+        for page in range(1, 11):
+            resp = api(f'/actions/runs?status={st}&per_page=100&page={page}')
+            _check(isinstance(resp, dict), f'malformed runs list response for status={st} page={page}')
+            batch = resp.get('workflow_runs')
+            _check(isinstance(batch, list), f'malformed workflow_runs for status={st} page={page}')
+            for row in batch:
+                if isinstance(row, dict) and type(row.get('id')) is int:
+                    seen[row['id']] = row
+            if len(batch) < 100:
+                break
+            _check(page < 10, f'active runs pagination overflow for status={st} (fail closed)')
+    return list(seen.values())
 
 
 @contextmanager
@@ -255,7 +281,7 @@ def _verify_queued_pr_job(
     parents = [p['sha'] for p in (merge_commit.get('parents') or [])]
     _check(parents == [base_sha, head_sha], f'merge commit parents mismatch: {parents} != [{base_sha}, {head_sha}]')
 
-    runs_list = api('/actions/runs?per_page=50').get('workflow_runs') or []
+    runs_list = _list_active_runs(api)
     competing = [
         r['id'] for r in runs_list
         if r.get('id') != run_id and r.get('status') in _ACTIVE_RUN_STATES
@@ -336,30 +362,47 @@ def _preflight_repo(api, *, profile: dict, repository: str, repo_id: int, runner
     }
 
 
+def _run_cleanup_cmd(cmd: list[str], *, timeout: int = 30) -> tuple[int | None, str, str]:
+    """Run one teardown/inspection command without letting timeout or OS error abort later steps (RR-15)."""
+    try:
+        proc = sp.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return proc.returncode, proc.stdout or '', proc.stderr or ''
+    except sp.TimeoutExpired:
+        return None, '', f'timeout after {timeout}s'
+    except (OSError, sp.SubprocessError) as exc:
+        return None, '', f'{type(exc).__name__}: {exc}'
+
+
 def _cleanup_docker_resources(*, runner_container: str | None, proxy_container: str | None,
                               networks: list[str]) -> list[str]:
-    """Remove owned resources strictly in order: runner -> proxy -> networks, aggregating errors (P1-26)."""
+    """Remove owned resources strictly in order: runner -> proxy -> networks, surviving timeouts (RR-15/P1-26)."""
     errors: list[str] = []
     if runner_container:
-        proc = sp.run(['docker', 'rm', '-f', runner_container], capture_output=True, text=True, timeout=30)
-        if proc.returncode != 0 and 'no such container' not in (proc.stderr or '').lower():
-            errors.append(f'runner rm failed ({runner_container}): {(proc.stderr or "").strip()[:120]}')
-        chk = sp.run(['docker', 'container', 'inspect', runner_container], capture_output=True, text=True, timeout=15)
-        if chk.returncode == 0:
+        rc, _out, err = _run_cleanup_cmd(['docker', 'rm', '-f', runner_container], timeout=30)
+        if rc is None or (rc != 0 and 'no such container' not in err.lower()):
+            errors.append(f'runner rm failed ({runner_container}): {err.strip()[:120]}')
+        chk_rc, _chk_out, chk_err = _run_cleanup_cmd(['docker', 'container', 'inspect', runner_container], timeout=15)
+        if chk_rc is None:
+            errors.append(f'runner inspect failed ({runner_container}): {chk_err.strip()[:120]}')
+        elif chk_rc == 0:
             errors.append(f'runner container still present after cleanup: {runner_container}')
     if proxy_container:
-        proc = sp.run(['docker', 'rm', '-f', proxy_container], capture_output=True, text=True, timeout=30)
-        if proc.returncode != 0 and 'no such container' not in (proc.stderr or '').lower():
-            errors.append(f'proxy rm failed ({proxy_container}): {(proc.stderr or "").strip()[:120]}')
-        chk = sp.run(['docker', 'container', 'inspect', proxy_container], capture_output=True, text=True, timeout=15)
-        if chk.returncode == 0:
+        rc, _out, err = _run_cleanup_cmd(['docker', 'rm', '-f', proxy_container], timeout=30)
+        if rc is None or (rc != 0 and 'no such container' not in err.lower()):
+            errors.append(f'proxy rm failed ({proxy_container}): {err.strip()[:120]}')
+        chk_rc, _chk_out, chk_err = _run_cleanup_cmd(['docker', 'container', 'inspect', proxy_container], timeout=15)
+        if chk_rc is None:
+            errors.append(f'proxy inspect failed ({proxy_container}): {chk_err.strip()[:120]}')
+        elif chk_rc == 0:
             errors.append(f'proxy container still present after cleanup: {proxy_container}')
     for net_name in reversed(networks):
-        proc = sp.run(['docker', 'network', 'rm', net_name], capture_output=True, text=True, timeout=30)
-        if proc.returncode != 0 and 'not found' not in (proc.stderr or '').lower():
-            errors.append(f'network rm failed ({net_name}): {(proc.stderr or "").strip()[:120]}')
-        chk = sp.run(['docker', 'network', 'inspect', net_name], capture_output=True, text=True, timeout=15)
-        if chk.returncode == 0:
+        rc, _out, err = _run_cleanup_cmd(['docker', 'network', 'rm', net_name], timeout=30)
+        if rc is None or (rc != 0 and 'not found' not in err.lower()):
+            errors.append(f'network rm failed ({net_name}): {err.strip()[:120]}')
+        chk_rc, _chk_out, chk_err = _run_cleanup_cmd(['docker', 'network', 'inspect', net_name], timeout=15)
+        if chk_rc is None:
+            errors.append(f'network inspect failed ({net_name}): {chk_err.strip()[:120]}')
+        elif chk_rc == 0:
             errors.append(f'network still present after cleanup: {net_name}')
     return errors
 
@@ -390,7 +433,7 @@ def chip_egress_sidecar(proxy_image: str, run_id: int, *, runner_container_name:
         _check(',' not in str(cfg_path), 'invalid proxy config mount path')
         try:
             for net_name, extra in ((private, ['--internal']), (public, [])):
-                sp.run(['docker', 'network', 'create', *extra, net_name], check=True)
+                sp.run(['docker', 'network', 'create', *extra, net_name], check=True, timeout=30)
                 made.append(net_name)
             container = sp.check_output([
                 'docker', 'create', '--pull=never', '--network', private, '--name', proxy_name,
@@ -434,18 +477,49 @@ def chip_egress_sidecar(proxy_image: str, run_id: int, *, runner_container_name:
 def _verify_completed_run(api, gh: list[str], base: str, *, profile: dict, run_id: int,
                           job_id: int, runner_id: int,
                           expected_frozen_bound: bool,
-                          expected_head_sha: str | None = None) -> dict:
+                          expected_head_sha: str | None = None,
+                          expected_runner_name: str | None = None,
+                          expected_pr_number: int | None = None,
+                          expected_base_sha: str | None = None,
+                          expected_merge_sha: str | None = None,
+                          repo_id: int | None = None) -> dict:
     _check(type(expected_frozen_bound) is bool, 'expected_frozen_bound must be an explicit bool')
+    if expected_pr_number is not None or expected_base_sha is not None or expected_merge_sha is not None:
+        _check(expected_pr_number is not None and expected_base_sha is not None
+               and expected_head_sha is not None and expected_merge_sha is not None
+               and repo_id is not None,
+               'PR provenance binding requires pr_number, base_sha, head_sha, merge_sha, and repo_id')
+        pr_data = api(f'/pulls/{expected_pr_number}')
+        _check(pr_data['number'] == expected_pr_number
+               and pr_data['head']['sha'] == expected_head_sha
+               and pr_data['head']['repo']['id'] == repo_id
+               and pr_data['base']['sha'] == expected_base_sha
+               and pr_data['base']['repo']['id'] == repo_id,
+               'completed run PR metadata does not match requested base/head commits or repository')
+        if pr_data.get('merge_commit_sha'):
+            _check(pr_data['merge_commit_sha'] == expected_merge_sha,
+                   'completed run PR merge_commit_sha disagrees with requested merge_sha')
+        merge_commit = api(f'/commits/{expected_merge_sha}')
+        parents = [p['sha'] for p in (merge_commit.get('parents') or [])]
+        _check(parents == [expected_base_sha, expected_head_sha],
+               f'completed run merge commit parents mismatch: {parents} != [{expected_base_sha}, {expected_head_sha}]')
     run_data = api(f'/actions/runs/{run_id}')
     _check(run_data['status'] == 'completed' and run_data['conclusion'] == 'success'
            and run_data['run_attempt'] == 1, 'run did not complete successfully')
     _verify_referenced_workflows(run_data, profile['ci_sha'])
     if expected_head_sha is not None:
         _check(run_data.get('head_sha') == expected_head_sha, 'completed run head_sha mismatch')
+    if expected_pr_number is not None:
+        linked = run_data.get('pull_requests') or []
+        _check(any(p.get('number') == expected_pr_number for p in linked),
+               'completed run does not reference requested PR number')
     jobs = api(f'/actions/runs/{run_id}/attempts/1/jobs')['jobs']
     _check(len(jobs) == 1 and jobs[0]['id'] == job_id and jobs[0]['runner_id'] == runner_id
            and jobs[0]['conclusion'] == 'success', 'unexpected completed job or runner ID')
     job = jobs[0]
+    if expected_runner_name is not None and 'runner_name' in job:
+        _check(job.get('runner_name') == expected_runner_name,
+               f'completed job runner_name mismatch: {job.get("runner_name")!r} != {expected_runner_name!r}')
     if expected_head_sha is not None:
         _check(job.get('head_sha') == expected_head_sha, 'completed job head_sha mismatch')
     steps = job.get('steps') or []
@@ -544,7 +618,9 @@ def supply_chip_runner(
     reg_name = f'prism-chip-{run_id}'
     runner_container_name = f'prism-chip-runner-{run_id}-{uuid.uuid4().hex[:12]}'
     with one_chip_jit_runner(api, gh, base, reg_name, job_labels) as (runner_id, config_stream):
-        # P0-03: Re-confirm queued job did not change while registering the JIT runner.
+        # P0-03 / RR-02: Re-confirm admin state AND queued job did not change while registering the JIT runner.
+        admin_frozen_now = _verify_admin_frozen_state(api, pr_kind)
+        _check(admin_frozen_now == admin_frozen, 'repository PRISM_FROZEN state changed during runner registration')
         job_id_now, job_labels_now = _verify_queued_pr_job(
             api,
             repository=repository,
@@ -579,6 +655,11 @@ def supply_chip_runner(
         api, gh, base, profile=profile, run_id=run_id, job_id=job_id, runner_id=runner_id,
         expected_frozen_bound=bool(admission['requires_frozen_provenance']),
         expected_head_sha=head_sha,
+        expected_runner_name=reg_name,
+        expected_pr_number=pr_number,
+        expected_base_sha=base_sha,
+        expected_merge_sha=merge_sha,
+        repo_id=repo_id,
     )
     return {
         **verified,
@@ -629,12 +710,25 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.verify:
         run_id, job_id, runner_id = args.verify
-        _check(bool(args.pr_kind), '--pr-kind required for --verify (derived frozen state must be verified)')
-        exp_frozen = _verify_admin_frozen_state(api, args.pr_kind)
+        _check(
+            bool(args.pr_kind and args.pr and args.base_sha and args.head_sha and args.merge_sha),
+            '--pr-kind, --pr, --base-sha, --head-sha, and --merge-sha are required for standalone --verify (RR-14)',
+        )
+        exp_frozen = args.pr_kind in ('work_pr', 'oracle_amendment_pr')
+        if exp_frozen:
+            branches = api('/branches?protected=true')
+            _check(isinstance(branches, list)
+                   and any(isinstance(b, dict) and str(b.get('name', '')).startswith('prism/verification/epoch-') for b in branches),
+                   f'no protected verification branch found for {args.pr_kind}')
         print(json.dumps(_verify_completed_run(api, gh, base, profile=profile, run_id=run_id,
                                                job_id=job_id, runner_id=runner_id,
                                                expected_frozen_bound=exp_frozen,
-                                               expected_head_sha=args.head_sha), indent=2, sort_keys=True))
+                                               expected_head_sha=args.head_sha,
+                                               expected_runner_name=f'prism-chip-{run_id}',
+                                               expected_pr_number=args.pr,
+                                               expected_base_sha=args.base_sha,
+                                               expected_merge_sha=args.merge_sha,
+                                               repo_id=args.repo_id), indent=2, sort_keys=True))
         return 0
     res = supply_chip_runner(
         api=api, gh=gh, base=base, profile=profile, repository=args.repository, repo_id=args.repo_id,

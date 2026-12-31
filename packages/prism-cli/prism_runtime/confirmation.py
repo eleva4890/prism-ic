@@ -189,11 +189,13 @@ def _v1_subject(
                 ledger_folder, owner, hg2_ballot_sha256=parent_hg2_ballot_sha,
             ):
                 raise ValueError('Epoch 2 HG1 requires prior EpochTransition event in Personal ledger')
-            approval.verify_prior_attestations_revoked(
+            if not approval.verify_prior_attestations_revoked(
                 ledger_folder,
                 retired_decision_sha256=tr.get('retired_decision_sha256'),
                 retired_subject_sha256=tr.get('retired_subject_sha256'),
-            )
+                prior_max_epoch=1,
+            ):
+                raise ValueError('PND-MACRO-EPOCH: prior Epoch 1 Worker attestations are not fully revoked')
             if epoch_handoff is None:
                 epoch_handoff = dict(tr['handoff'])
             elif digest(epoch_handoff) != digest(tr['handoff']):

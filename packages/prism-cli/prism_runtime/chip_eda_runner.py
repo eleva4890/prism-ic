@@ -350,18 +350,17 @@ def confirm_chip_actions_log(
     frozen_bound = frozen_bound_str == 'True'
     if frozen_bound != expected_frozen_bound:
         raise ValueError(f'Actions log frozen_bound mismatch: {frozen_bound} != {expected_frozen_bound}')
-    if step_logs is not None or trusted_step_number is not None:
-        if not isinstance(step_logs, dict) or type(trusted_step_number) is not int or trusted_step_number not in step_logs:
-            raise ValueError('trusted toolchain step log is required for provenance confirmation')
-        trusted_matches: list[tuple[str, str, str]] = []
-        for s_num, (s_name, s_text) in sorted(step_logs.items()):
-            s_hits = _LOG_MARKER_RE.findall(s_text)
-            if s_num == trusted_step_number:
-                trusted_matches = s_hits
-            elif s_hits:
-                raise ValueError(f'unexpected PRISM_CHIP_TOOLCHAIN_OK marker in untrusted step {s_num} ({s_name})')
-        if len(trusted_matches) != 1 or trusted_matches[0] != matches[0]:
-            raise ValueError(f'expected exactly 1 matching marker in trusted step {trusted_step_number}')
+    if not isinstance(step_logs, dict) or type(trusted_step_number) is not int or trusted_step_number not in step_logs:
+        raise ValueError('trusted step_logs and trusted_step_number are required for provenance confirmation')
+    trusted_matches: list[tuple[str, str, str]] = []
+    for s_num, (s_name, s_text) in sorted(step_logs.items()):
+        s_hits = _LOG_MARKER_RE.findall(s_text)
+        if s_num == trusted_step_number:
+            trusted_matches = s_hits
+        elif s_hits:
+            raise ValueError(f'unexpected PRISM_CHIP_TOOLCHAIN_OK marker in untrusted step {s_num} ({s_name})')
+    if len(trusted_matches) != 1 or trusted_matches[0] != matches[0]:
+        raise ValueError(f'expected exactly 1 matching marker in trusted step {trusted_step_number}')
     return {
         'lock_sha256': lock_sha,
         'toolchain_sha256': tc_sha,

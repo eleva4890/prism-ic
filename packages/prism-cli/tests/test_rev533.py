@@ -495,6 +495,8 @@ class Rev6Bf4Tests(TestCase):
             self.assertNotIn('| Waiver |', dissent_md)
 
     def test_p2_01_exact_id_still_verifies_contract_2d_sweep_grid(self):
+        # RR-23: In _multi_axis_layer (scale=10), raw value 20 equals scaled worst='2', so pre-fix 1D shortcut
+        # WOULD falsely collapse mismatched x='99' into 1 row!
         conds = {
             'NOM_25C': {'corner': 'TT', 'temp_c': 25},
             'SS_HOT': {'corner': 'SS', 'temp_c': 125},
@@ -504,24 +506,37 @@ class Rev6Bf4Tests(TestCase):
             node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
             direction='max', conditions=['NOM_25C', 'SS_HOT'], x_axis='temp_c', x_points=['-40', '25', '125'],
         )
-        # Exact same condition ID (`NOM_25C`) with mismatched x-axis value (`99` not in `['-40','25','125']`)
+        # Exact same condition ID (`SS_HOT`) & matching scaled worst (`2`) with mismatched x-axis value (`99`)
         # MUST NOT collapse into the contract row!
         layer_mismatch = {**base_layer, 'review_evidence': {**base_layer['review_evidence'], 'plots': [
-            dict(spec=spec_2d, condition='NOM_25C', x='99', worst='2', status='pass'),
+            dict(spec=spec_2d, condition='SS_HOT', x='99', worst='2', status='pass'),
         ]}}
         self.assertEqual(len(display_scorecard(layer_mismatch, [{}])), 2)
 
         # Case-folded exact ID with mismatched 2D x-axis value also stays 2 rows.
         layer_cf_mismatch = {**base_layer, 'review_evidence': {**base_layer['review_evidence'], 'plots': [
-            dict(spec=spec_2d, condition='nom_25c', x='99', worst='2', status='pass'),
+            dict(spec=spec_2d, condition='ss_hot', x='99', worst='2', status='pass'),
         ]}}
         self.assertEqual(len(display_scorecard(layer_cf_mismatch, [{}])), 2)
 
-        # Valid 2D point matching contract grid collapses cleanly to 1 row.
-        layer_match = {**base_layer, 'review_evidence': {**base_layer['review_evidence'], 'plots': [
-            dict(spec=spec_2d, condition='NOM_25C', x='25', worst='2', status='pass'),
+        # Positive control: complete 2x3 2D product grid matching spec['conditions'] x spec['x_points']
+        # genuinely collapses to 1 row!
+        conds_2d = {
+            f'{c}_{t}': {'corner': c, 'temp_c': int(t)}
+            for c in ('TT', 'SS')
+            for t in ('-40', '25', '125')
+        }
+        vals_2d = {k: (20 if k == 'SS_125' else 10) for k in conds_2d}
+        full_2d_base = self._multi_axis_layer(conds_2d, vals_2d)
+        spec_2d_full = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['TT', 'SS'], x_axis='temp_c', x_points=['-40', '25', '125'],
+        )
+        full_2d_match = {**full_2d_base, 'review_evidence': {**full_2d_base['review_evidence'], 'plots': [
+            dict(spec=spec_2d_full, condition='SS', x='125', worst='2', status='pass'),
         ]}}
-        self.assertEqual(len(display_scorecard(layer_match, [{}])), 2)
+        self.assertEqual(len(display_scorecard(full_2d_match, [{}])), 1)
+
         # 1D PVT spec with matching condition ID collapses cleanly to 1 row.
         conds_1d = {'tt': {'corner': 'TT'}, 'ss': {'corner': 'SS'}}
         layer_1d_base = self._multi_axis_layer(conds_1d, {'tt': 10, 'ss': 20})

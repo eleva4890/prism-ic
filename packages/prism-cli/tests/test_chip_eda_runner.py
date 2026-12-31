@@ -432,21 +432,22 @@ class ChipEdaRunnerTests(unittest.TestCase):
             tc_sha = 'd' * 64
             profile = _sample_profile(lock, tc_sha)
             log_line = f'PRISM_CHIP_TOOLCHAIN_OK lock_sha256={lock["lock_sha256"]} toolchain_sha256={tc_sha} frozen_bound=True\n'
+            step_ok = {3: ('Verify locked EDA toolchain and runner provenance', log_line)}
             proof = chip_eda_runner.confirm_chip_actions_log(
                 log_line, expected_lock_sha256=lock['lock_sha256'], expected_toolchain_sha256=tc_sha,
-                expected_frozen_bound=True,
+                expected_frozen_bound=True, step_logs=step_ok, trusted_step_number=3,
             )
             self.assertTrue(proof['frozen_bound'])
             with self.assertRaises(ValueError):
                 chip_eda_runner.confirm_chip_actions_log(
                     log_line + log_line, expected_lock_sha256=lock['lock_sha256'], expected_toolchain_sha256=tc_sha,
-                    expected_frozen_bound=True,
+                    expected_frozen_bound=True, step_logs=step_ok, trusted_step_number=3,
                 )
             with self.assertRaises(ValueError):
                 chip_eda_runner.confirm_chip_actions_log(
                     log_line.replace(tc_sha, 'e' * 64),
                     expected_lock_sha256=lock['lock_sha256'], expected_toolchain_sha256=tc_sha,
-                    expected_frozen_bound=True,
+                    expected_frozen_bound=True, step_logs=step_ok, trusted_step_number=3,
                 )
 
             # Build Actions log ZIP fixture and mock gh api endpoints.
@@ -479,8 +480,10 @@ class ChipEdaRunnerTests(unittest.TestCase):
                     }
                 if path == '/commits/' + '5' * 40:
                     return {'sha': '5' * 40, 'parents': [{'sha': '3' * 40}, {'sha': '4' * 40}]}
-                if path == '/actions/runs?per_page=50':
-                    return {'workflow_runs': [{'id': 500, 'status': state['status']}]}
+                if path.startswith('/actions/runs?status='):
+                    if 'status=queued' in path and 'page=1' in path:
+                        return {'workflow_runs': [{'id': 500, 'status': state['status']}]}
+                    return {'workflow_runs': []}
                 if path == '/actions/runners':
                     return {'total_count': len(state['runners']), 'runners': list(state['runners'])}
                 if path == '/actions/runs/500':
@@ -667,17 +670,23 @@ class ChipEdaRunnerTests(unittest.TestCase):
         for flag in ('--read-only', '--user=proxy', '--cap-drop=ALL', '--security-opt=no-new-privileges', '/usr/sbin/squid'):
             self.assertIn(flag, create_cmd)
 
-        # F-09: confirm_chip_actions_log enforces expected_frozen_bound.
+        # F-09 / RR-14: confirm_chip_actions_log enforces expected_frozen_bound AND mandatory step provenance.
         lock_sha, tc_sha = 'a' * 64, 'c' * 64
         line = f'PRISM_CHIP_TOOLCHAIN_OK lock_sha256={lock_sha} toolchain_sha256={tc_sha} frozen_bound=False\n'
+        step_unfr = {3: ('Verify locked EDA toolchain and runner provenance', line)}
         with self.assertRaisesRegex(ValueError, 'frozen_bound mismatch'):
             chip_eda_runner.confirm_chip_actions_log(
                 line, expected_lock_sha256=lock_sha, expected_toolchain_sha256=tc_sha,
-                expected_frozen_bound=True,
+                expected_frozen_bound=True, step_logs=step_unfr, trusted_step_number=3,
+            )
+        with self.assertRaisesRegex(ValueError, 'required'):
+            chip_eda_runner.confirm_chip_actions_log(
+                line, expected_lock_sha256=lock_sha, expected_toolchain_sha256=tc_sha,
+                expected_frozen_bound=False,
             )
         ok_res = chip_eda_runner.confirm_chip_actions_log(
             line, expected_lock_sha256=lock_sha, expected_toolchain_sha256=tc_sha,
-            expected_frozen_bound=False,
+            expected_frozen_bound=False, step_logs=step_unfr, trusted_step_number=3,
         )
         self.assertFalse(ok_res['frozen_bound'])
 
@@ -722,8 +731,10 @@ class ChipEdaRunnerTests(unittest.TestCase):
                     }
                 if path == '/commits/' + '5' * 40:
                     return {'sha': '5' * 40, 'parents': [{'sha': '3' * 40}, {'sha': '4' * 40}]}
-                if path == '/actions/runs?per_page=50':
-                    return {'workflow_runs': [{'id': 500, 'status': 'queued'}]}
+                if path.startswith('/actions/runs?status='):
+                    if 'status=queued' in path and 'page=1' in path:
+                        return {'workflow_runs': [{'id': 500, 'status': 'queued'}]}
+                    return {'workflow_runs': []}
                 if path == '/actions/runners':
                     return {'total_count': 0, 'runners': []}
                 if path == '/actions/runs/500':
@@ -750,12 +761,28 @@ class ChipEdaRunnerTests(unittest.TestCase):
 
             bad_cases = [
                 ('bad_workflow_sha', lambda p, d: d.update(referenced_workflows=[{'path': 'eleva4890/prism-ic/.github/workflows/prism-chip-gate.yml@' + 'f' * 40, 'sha': 'f' * 40}]) if p == '/actions/runs/500' else d, 'work_pr'),
+                ('spoofed_workflow_prefix', lambda p, d: d.update(referenced_workflows=[{'path': 'eleva4890/prism-ic/.github/workflows/prism-chip-gate.yml.evil.yml@' + '2' * 40, 'sha': '2' * 40}]) if p == '/actions/runs/500' else d, 'work_pr'),
                 ('unfrozen_for_work_pr', lambda p, d: {'name': 'PRISM_FROZEN', 'value': 'false'} if p == '/actions/variables/PRISM_FROZEN' else d, 'work_pr'),
                 ('frozen_for_transition_pr', lambda p, d: {'name': 'PRISM_FROZEN', 'value': 'true'} if p == '/actions/variables/PRISM_FROZEN' else d, 'epoch_transition_pr'),
                 ('bad_merge_parent', lambda p, d: {'sha': '5' * 40, 'parents': [{'sha': '9' * 40}, {'sha': '4' * 40}]} if p == '/commits/' + '5' * 40 else d, 'work_pr'),
                 ('wrong_pr_number', lambda p, d: d.update(pull_requests=[{'number': 99}]) if p == '/actions/runs/500' else d, 'work_pr'),
-                ('competing_run', lambda p, d: {'workflow_runs': [{'id': 500, 'status': 'queued'}, {'id': 501, 'status': 'in_progress'}]} if p == '/actions/runs?per_page=50' else d, 'work_pr'),
+                ('competing_run', lambda p, d: {'workflow_runs': [{'id': 500, 'status': 'queued'}, {'id': 501, 'status': 'in_progress'}]} if 'status=queued&per_page=100&page=1' in p else d, 'work_pr'),
             ]
+            # RR-02: API error reading PRISM_FROZEN MUST fail closed (NOT default to 'true')!
+            def api_frozen_err(path: str):
+                if path == '/actions/variables/PRISM_FROZEN':
+                    raise subprocess.CalledProcessError(1, 'gh api', stderr='503 unavailable')
+                return base_api(path)
+            with self.assertRaisesRegex(ValueError, 'fail closed'):
+                chip_runner.supply_chip_runner(
+                    api=api_frozen_err, gh=['gh', 'api'], base='repos/o/r', profile=profile,
+                    repository='o/r', repo_id=77, pr_number=5, run_id=500,
+                    base_sha='3' * 40, head_sha='4' * 40, merge_sha='5' * 40,
+                    workflow_sha='2' * 40, runner_label='prism-chip-eda', pr_kind='work_pr',
+                    target_lock_sha256=lock['lock_sha256'], expected_toolchain_sha256=tc_sha,
+                    boot_fn=fail_boot,
+                )
+            self.assertEqual(boot_calls, 0)
             for label, mut, pkind in bad_cases:
                 with self.subTest(case=label):
                     def api_mut(path: str, _mut=mut):
@@ -803,6 +830,8 @@ class ChipEdaRunnerTests(unittest.TestCase):
         self.assertNotIn('\nHOME=/home/runner', df)
 
     def test_p1_22_build_script_passes_stdin_probe_and_fails_closed(self):
+        # RR-16 / RR-22: Fake docker writes --iidfile & fake sha256sum passes exact filenames so execution
+        # genuinely reaches `docker run -i`, captures non-empty Python probe on stdin, and uses the single staged lock!
         script = ENGINE / 'tools/worker/build-eda-runner.sh'
         with TemporaryDirectory() as td:
             base = Path(td)
@@ -810,12 +839,24 @@ class ChipEdaRunnerTests(unittest.TestCase):
             bin_dir.mkdir()
             capture = base / 'docker_stdin.txt'
             args_log = base / 'docker_args.txt'
+            fake_sha = bin_dir / 'sha256sum'
+            fake_sha.write_text('#!/usr/bin/env bash\nexit 0\n', encoding='utf-8')
+            fake_sha.chmod(0o755)
             fake_docker = bin_dir / 'docker'
             fake_docker.write_text(
                 '#!/usr/bin/env bash\n'
                 'echo "$*" >> "$ARGS_LOG"\n'
-                'if [[ "$1" == "build" ]]; then exit 0; fi\n'
-                'if [[ "$1" == "image" && "$2" == "inspect" ]]; then echo "sha256:' + 'a' * 64 + '"; exit 0; fi\n'
+                'if [[ "$1" == "build" ]]; then\n'
+                '  prev=""\n'
+                '  for arg in "$@"; do\n'
+                '    if [[ "$prev" == "--iidfile" ]]; then\n'
+                '      echo -n "sha256:' + 'a' * 64 + '" > "$arg"\n'
+                '    fi\n'
+                '    prev="$arg"\n'
+                '  done\n'
+                '  if [[ -n "${MUTATE_LOCK:-}" ]]; then echo "corrupt" > "$MUTATE_LOCK"; fi\n'
+                '  exit 0\n'
+                'fi\n'
                 'if [[ "$1" == "run" ]]; then\n'
                 '  cat > "$CAPTURE"\n'
                 '  echo "$PROBE_OUT"\n'
@@ -828,19 +869,27 @@ class ChipEdaRunnerTests(unittest.TestCase):
             chip, base_sha, _ = _make_chip_repo(base)
             lock = compile_snapshot_toolchain_lock(chip, revision=base_sha)
             lock_p = base / 'lock.json'
-            lock_p.write_bytes(canonical(lock))
+            lock_raw = canonical(lock)
+            import hashlib
+            lock_file_sha = hashlib.sha256(lock_raw).hexdigest()
+            lock_p.write_bytes(lock_raw)
             prof_out = base / 'profile.json'
             dl_dir = base / 'downloads'
             dl_dir.mkdir()
-            (dl_dir / f'actions-runner-linux-x64-{PINNED_ACTIONS_RUNNER_VERSION}.tar.gz').write_bytes(b'fake')
-            (dl_dir / 'PyYAML-6.0.5-cp312-cp312-manylinux2014_x86_64.whl').write_bytes(b'fake')
-            # Empty / failing / cli_deps_verified=false probes must exit non-zero and not write profile.
+            (dl_dir / 'runner.tar.gz').write_bytes(b'fake')
+            (dl_dir / 'PyYAML-6.0.5-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl').write_bytes(b'fake')
             for label, probe_out in (
                 ('empty', ''),
                 ('not_json', 'not-json'),
-                ('deps_false', json.dumps({'cli_deps_verified': False, 'toolchain_sha256': 'd' * 64, 'runner_version': PINNED_ACTIONS_RUNNER_VERSION})),
+                ('deps_false', json.dumps({
+                    'toolchain_sha256': 'd' * 64, 'lock_sha256': lock['lock_sha256'],
+                    'staged_file_sha256': lock_file_sha,
+                    'bwrap_verified': True, 'readonly_mounts_verified': True, 'cli_deps_verified': False,
+                })),
             ):
                 with self.subTest(probe=label):
+                    if capture.exists():
+                        capture.unlink()
                     env = {
                         'PATH': f'{bin_dir}:{os.environ["PATH"]}',
                         'ARGS_LOG': str(args_log),
@@ -859,12 +908,35 @@ class ChipEdaRunnerTests(unittest.TestCase):
                         capture_output=True, text=True, env=env,
                     )
                     self.assertNotEqual(proc.returncode, 0, f'{label} must fail closed')
+                    self.assertTrue(capture.is_file() and capture.stat().st_size > 100, f'{label} must reach docker run -i probe')
                     self.assertFalse(prof_out.exists())
-            # Verify script passes -i to docker run self-probe and checks cli_deps_verified.
-            script_txt = script.read_text(encoding='utf-8')
-            self.assertIn(' -i ', script_txt)
-            self.assertIn('cli_deps_verified', script_txt)
-            self.assertIn('/opt/prism-python/bin/python', script_txt)
+            # Valid probe JSON succeeds EVEN when original $LOCK_FILE is mutated mid-build (RR-16)!
+            valid_probe = json.dumps({
+                'toolchain_sha256': 'd' * 64, 'lock_sha256': lock['lock_sha256'],
+                'staged_file_sha256': lock_file_sha,
+                'bwrap_verified': True, 'readonly_mounts_verified': True, 'cli_deps_verified': True,
+            })
+            env_ok = {
+                'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+                'ARGS_LOG': str(args_log),
+                'CAPTURE': str(capture),
+                'PROBE_OUT': valid_probe,
+                'MUTATE_LOCK': str(lock_p),
+            }
+            ok_proc = subprocess.run(
+                [
+                    'bash', str(script),
+                    '--lock', str(lock_p),
+                    '--downloads', str(dl_dir),
+                    '--engine-sha', '1' * 40,
+                    '--ci-sha', '2' * 40,
+                    '--output-profile', str(prof_out),
+                ],
+                capture_output=True, text=True, env=env_ok,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+            self.assertTrue(prof_out.is_file())
+            self.assertEqual(json.loads(prof_out.read_text(encoding='utf-8'))['lock_sha256'], lock['lock_sha256'])
 
     def test_p1_23_runner_dependencies_and_container_lock_rejection(self):
         from prism_core.toolchain import validate_lock_for_eda_runner
@@ -915,6 +987,23 @@ class ChipEdaRunnerTests(unittest.TestCase):
             trusted_step_number=3,
         )
         self.assertTrue(ok['frozen_bound'])
+        # RR-14: Standalone --verify requires --pr, --base-sha, --head-sha, --merge-sha.
+        chip_runner = _load_chip_runner_module()
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            chip, base_sha, _ = _make_chip_repo(base)
+            lock = compile_snapshot_toolchain_lock(chip, revision=base_sha)
+            prof = _sample_profile(lock, 'd' * 64)
+            import hashlib
+            raw_p = canonical(prof)
+            prof_p = base / 'profile.json'
+            prof_p.write_bytes(raw_p)
+            with self.assertRaisesRegex(ValueError, '--pr'):
+                chip_runner.main([
+                    '--profile', str(prof_p), '--profile-sha256', hashlib.sha256(raw_p).hexdigest(),
+                    '--repository', 'o/r', '--repo-id', '77', '--pr-kind', 'work_pr',
+                    '--verify', '500', '700', '9',
+                ])
 
     def test_p1_25_single_fd_profile_and_egress_loads_without_duplicate_codeload(self):
         chip_runner = _load_chip_runner_module()
@@ -955,6 +1044,8 @@ class ChipEdaRunnerTests(unittest.TestCase):
         def fake_run(cmd, *a, **kw):
             if cmd[:3] == ['docker', 'rm', '-f']:
                 order.append(f'rm:{cmd[3]}')
+                if cmd[3] == 'cid-runner':
+                    raise subprocess.TimeoutExpired(cmd, 30)
                 if cmd[3] == 'cid-proxy':
                     return subprocess.CompletedProcess(cmd, 1, '', 'simulated rm failure')
             elif cmd[:3] == ['docker', 'network', 'rm']:
@@ -967,6 +1058,7 @@ class ChipEdaRunnerTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 1, '', 'No such object')
             return subprocess.CompletedProcess(cmd, 0, '', '')
 
+        # RR-15: TimeoutExpired on runner rm MUST NOT abort proxy/network teardown!
         with patch.object(chip_runner.sp, 'run', side_effect=fake_run):
             errs = chip_runner._cleanup_docker_resources(
                 runner_container='cid-runner',
@@ -974,6 +1066,7 @@ class ChipEdaRunnerTests(unittest.TestCase):
                 networks=['net-local', 'net-uplink'],
             )
         self.assertEqual(order, ['rm:cid-runner', 'rm:cid-proxy', 'netrm:net-uplink', 'netrm:net-local'])
+        self.assertTrue(any('timeout' in e.lower() and 'cid-runner' in e for e in errs), errs)
         self.assertTrue(any('cid-proxy' in e for e in errs), errs)
 
     def test_p2_06_lock_stamp_dirfd_nofollow_and_ownership_checks(self):

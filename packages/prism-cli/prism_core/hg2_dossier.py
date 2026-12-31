@@ -166,14 +166,22 @@ def validate_layer0(layer0):
         fields(row, allowed_node, 'layer0.node')
         if 'execution_outcomes' in row:
             eo = row['execution_outcomes']
-            fields(eo, {'oracle_status', 'checks'}, 'layer0.node.execution_outcomes')
-            if eo['oracle_status'] not in ('completed', 'infra_error', 'unmeasured', 'budget_stopped'):
+            allowed_eo = {'oracle_status', 'checks'}
+            if isinstance(eo, dict) and 'reason_codes' in eo:
+                allowed_eo.add('reason_codes')
+            fields(eo, allowed_eo, 'layer0.node.execution_outcomes')
+            if eo['oracle_status'] not in ('completed', 'infra_error', 'unmeasured', 'incomplete_measurement', 'budget_stopped'):
                 raise ValueError('invalid layer0.node.execution_outcomes.oracle_status')
             if not isinstance(eo['checks'], dict) or any(
                 not isinstance(ck, str) or cv not in ('pass', 'design_fail', 'infra_error', 'unmeasured')
                 for ck, cv in eo['checks'].items()
             ):
                 raise ValueError('invalid layer0.node.execution_outcomes.checks')
+            if 'reason_codes' in eo and (
+                not isinstance(eo['reason_codes'], list)
+                or any(not isinstance(x, str) or not x for x in eo['reason_codes'])
+            ):
+                raise ValueError('invalid layer0.node.execution_outcomes.reason_codes')
         nid = _check_id(row['id'], 'layer0.node.id')
         if nid in seen_nodes:
             raise ValueError(f'duplicate node in layer0: {nid}')
@@ -773,6 +781,14 @@ def _archived_files(artifact_manifest):
     ]
 
 
+_RUNTIME_INFRA_RE = re.compile(
+    r'(\btimeout\b|\btimed\s+out\b|\bcrash(?:ed)?\b|did\s+not\s+converge|non[-_ ]?converg|'
+    r'unconverged|singular\s+matrix|timestep\s+too\s+small|parse[_ ]error|\bexception\b|'
+    r'\bsandbox\b|\bschema\b|\boom\b|\bkilled\b|\babort(?:ed)?\b|\bsegfault\b)',
+    re.IGNORECASE,
+)
+
+
 def _classify_execution_outcomes(
     required_checks: list[str],
     measured_checks: dict[str, Any],
@@ -780,18 +796,46 @@ def _classify_execution_outcomes(
     is_failed: bool,
     is_budget_stopped: bool,
     reasons: list[Any],
+    binding_errors: list[Any] | tuple[Any, ...] = (),
 ) -> dict[str, Any]:
-    """Emit structured oracle_status and per-check outcome distinct from display strings (P1-11)."""
-    reason_low = ' '.join(str(r) for r in reasons).lower()
-    infra_tokens = ('timeout', 'timed out', 'crash', 'non-converg', 'nonconverg', 'parse_error', 'exception', 'sandbox', 'schema', 'oom', 'killed', 'abort')
+    """Emit structured oracle_status and per-check outcome without substring collisions on check names (RR-04/P1-11)."""
+    structured_design_reasons: list[str] = []
+    incomplete_reasons: list[str] = []
+    infra_reasons: list[str] = list(str(e) for e in binding_errors if str(e))
+    for raw_r in reasons:
+        r_str = str(raw_r).strip()
+        if not r_str:
+            continue
+        # Never run free-text infra regexes against declared check/axis IDs (e.g. `check_failed:room_temp` != `oom`).
+        if r_str.startswith('check_failed:') or r_str.startswith('budget_exceeded:'):
+            structured_design_reasons.append(r_str)
+        elif (r_str.startswith('missing_corner:')
+              or r_str.startswith('missing_budget_axis:')
+              or r_str == 'missing_area_estimate'):
+            incomplete_reasons.append(r_str)
+        elif r_str.startswith('recipe_mismatch:'):
+            infra_reasons.append(r_str)
+        elif _RUNTIME_INFRA_RE.search(r_str):
+            infra_reasons.append(r_str)
+        else:
+            # Unknown non-structured failure reasons fail closed rather than becoming design counterexamples.
+            infra_reasons.append(f'unclassified_reason:{r_str}')
+
+    reason_codes: list[str] = []
     if is_budget_stopped:
         oracle_status = 'budget_stopped'
-    elif any(tok in reason_low for tok in infra_tokens) or (is_failed and not measured_checks):
+        reason_codes.append('budget_stopped')
+    elif infra_reasons or (is_failed and not measured_checks and not incomplete_reasons):
         oracle_status = 'infra_error'
+        reason_codes.extend(infra_reasons[:16])
+    elif incomplete_reasons:
+        oracle_status = 'incomplete_measurement'
+        reason_codes.extend(incomplete_reasons[:16])
     elif not measured_checks:
         oracle_status = 'unmeasured'
     else:
         oracle_status = 'completed'
+
     checks_map: dict[str, str] = {}
     for chk in required_checks:
         if chk not in measured_checks:
@@ -805,10 +849,15 @@ def _classify_execution_outcomes(
             checks_map[chk] = 'unmeasured'
         elif raw == 'Fail' and oracle_status == 'completed':
             checks_map[chk] = 'design_fail'
+        elif raw == 'Fail' and oracle_status in ('incomplete_measurement', 'unmeasured', 'budget_stopped'):
+            checks_map[chk] = 'unmeasured'
         else:
             checks_map[chk] = 'infra_error'
             oracle_status = 'infra_error'
-    return {'oracle_status': oracle_status, 'checks': checks_map}
+    result: dict[str, Any] = {'oracle_status': oracle_status, 'checks': checks_map}
+    if reason_codes:
+        result['reason_codes'] = reason_codes
+    return result
 
 
 def build_chip_layer0_signoff(
@@ -961,6 +1010,7 @@ def build_chip_layer0_signoff(
             is_failed=(wid in failed_works),
             is_budget_stopped=(wid in (dag_report.get('budget_stopped_works') or ())),
             reasons=list(w_reasons),
+            binding_errors=errors,
         )
         layer0_nodes.append({
             'id': wid,
@@ -1084,6 +1134,7 @@ def build_chip_layer0_signoff(
                 is_failed=(not i_ok),
                 is_budget_stopped=(iid in (dag_report.get('budget_stopped_works') or ())),
                 reasons=list(i_reasons),
+                binding_errors=errors,
             )
             layer0_nodes.append({
                 'id': iid,
@@ -1447,6 +1498,8 @@ def build_chip_layer0_signoff(
                        g1_measurement=hg1_manifest.get('g1_measurement'),
                        requalification=dag_report.get('requalification') if oracle_amendments else None,
                        design_contract_sha256=digest(plan['design_contract']),
+                       **({'measurement_tolerances': dict(plan['measurement_tolerances'])}
+                          if isinstance(plan.get('measurement_tolerances'), dict) else {}),
                        **pex_binding,
                        )
     if binding or review_documents:

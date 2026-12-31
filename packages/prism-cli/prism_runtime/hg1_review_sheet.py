@@ -521,6 +521,17 @@ def hg1_pdr_review_md(
                 lines.append('**前世代の重大技術的異議（原文再提示・自動停止非昇格）:**')
                 for obj in obj_rows:
                     lines.append(f'- [{_cell_safe(obj.get("source"))}] {_cell_safe(obj.get("id"))}: {_cell_safe(obj.get("summary"))}')
+            oa_rows = ep_lin.get('prior_owner_assumptions') or []
+            if oa_rows:
+                lines.append('')
+                lines.append('**前世代の本人受容前提（参考再提示・新世代では自動承認なし）:**')
+                for oa in oa_rows:
+                    oa_id = oa.get('issue_id') or oa.get('id') or ''
+                    oa_scope = oa.get('scope') or ''
+                    oa_state = oa.get('state') or ''
+                    oa_sum = oa.get('summary') or oa.get('statement') or ''
+                    tag = f'{oa_scope}/{oa_state}'.strip('/') or 'reference'
+                    lines.append(f'- [{_cell_safe(tag)}] {_cell_safe(oa_id)}: {_cell_safe(oa_sum)}')
         lines.append('')
 
     lines.extend([

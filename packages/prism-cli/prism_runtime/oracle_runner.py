@@ -199,16 +199,14 @@ def run_work_oracle(
         if release:
             check_current(release)
             out.update(verification_release=release['head'], effective_plan_sha256=digest(plan))
-        if freeze_verified:
-            try:
-                _verify_hg1_freeze(root_path, repo_id=repo_id, freeze_attestation=freeze_attestation,
-                                   allow_unfrozen_dry_run=False, frozen_commit=frozen_commit, work_ids=[work_id],
-                                   frozen_files=original_files, release=release, check_verifier_sync=bool(release))
-            except ValueError as auth_err:
-                out['freeze_verified'] = False
-                out['work_released'] = False
-                out['authority_revoked_during_run'] = True
-                out['authority_revoked_reason'] = str(auth_err)
+        with approval.hold_epoch_work_authority(
+            root_path, repo_id=repo_id, freeze_attestation=freeze_attestation,
+            allow_unfrozen_dry_run=not freeze_verified, frozen_commit=frozen_commit, work_ids=[work_id],
+            frozen_files=original_files, release=release, check_verifier_sync=bool(release),
+        ) as (still_ok, revoked_err):
+            if freeze_verified and not still_ok:
+                out.update(freeze_verified=False, work_released=False,
+                           authority_revoked_during_run=True, authority_revoked_reason=revoked_err)
         return out
 
 
@@ -270,6 +268,7 @@ def run_chip_dag(
     if scheduler not in ('frontier', 'wave'):
         raise ValueError("scheduler must be 'frontier' or 'wave'")
     frozen_files = Revision.at(root_path, frozen_commit).read_head()
+    original_frozen_files = frozen_files
     candidate_files = Revision.at(root_path, candidate_commit).read_head()
     nodes, budget, plan, eff_timeout, compiled_graph = _load_frozen_governance(
         frozen_files, timeout=timeout, include_models=True, duration_hints_ms=duration_hints_ms,
@@ -416,25 +415,24 @@ def run_chip_dag(
         ) if meso_propose and ctx.failed_works else []
         check_current(release)
         revoked_err: str | None = None
-        if freeze_verified and not status_only:
-            try:
-                _verify_hg1_freeze(
-                    root_path, repo_id=repo_id, freeze_attestation=freeze_attestation, allow_unfrozen_dry_run=False,
-                    frozen_commit=frozen_commit, work_ids=work_ids, frozen_files=frozen_files, release=release,
-                    loaded_receipts=[*active_receipts.values(), *active_integration_receipts.values()],
-                    check_verifier_sync=bool(release), context_label='DAG Work',
-                )
-            except ValueError as auth_err:
+        with approval.hold_epoch_work_authority(
+            root_path, repo_id=repo_id, freeze_attestation=freeze_attestation,
+            allow_unfrozen_dry_run=(not freeze_verified or status_only), frozen_commit=frozen_commit,
+            work_ids=work_ids, frozen_files=original_frozen_files, release=release,
+            loaded_receipts=[*active_receipts.values(), *active_integration_receipts.values()],
+            check_verifier_sync=bool(release), context_label='DAG Work',
+        ) as (still_ok, auth_err):
+            if freeze_verified and not status_only and not still_ok:
                 freeze_verified = False
-                revoked_err = str(auth_err)
-        if revoked_err is None:
-            write_receipt_bundle(
-                bound=reuse_bound if release and freeze_verified else None,
-                root_path=root_path, receipts_out=receipts_out, epoch=plan['epoch'], oracle_tree_sha256=oracle_sha,
-                active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
-                work_results=ctx.work_results, integration_results=integration_results, final_dag=final_dag,
-                receipt_archived_artifacts=receipt_archived_artifacts,
-            )
+                revoked_err = auth_err
+            elif revoked_err is None:
+                write_receipt_bundle(
+                    bound=reuse_bound if release and freeze_verified else None,
+                    root_path=root_path, receipts_out=receipts_out, epoch=plan['epoch'], oracle_tree_sha256=oracle_sha,
+                    active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
+                    work_results=ctx.work_results, integration_results=integration_results, final_dag=final_dag,
+                    receipt_archived_artifacts=receipt_archived_artifacts,
+                )
         final_budget_status = accountant.finalize_dag(has_stopped_works=bool(ctx.budget_stopped_works))
         if emitter is not None:
             emitter.finish_dag(final_dag=final_dag, meso_count=len(meso_proposals),
