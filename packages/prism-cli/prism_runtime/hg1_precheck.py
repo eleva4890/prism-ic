@@ -63,6 +63,36 @@ def _plot_inventory(plan):
             'required': [p['id'] for p in plots if p['required']], 'plots': plots}
 
 
+def _audit_context_budget(files: dict[str, bytes]) -> dict:
+    """Warn BEFORE HG1 freeze when verify/ files risk exceeding the 256 KiB HG2 audit budget (Proposal 3.7)."""
+    verify_exts = ('.py', '.sh', '.sp', '.spice', '.cir', '.sv', '.v', '.va', '.tcl', '.yaml', '.yml', '.json')
+    sized = sorted(
+        ((p, len(raw)) for p, raw in files.items() if p.startswith('verify/') and p.endswith(verify_exts)),
+        key=lambda kv: (-kv[1], kv[0]),
+    )
+    total = sum(sz for _, sz in sized)
+    oversized = [{'path': p, 'bytes': sz} for p, sz in sized if sz > 98_304]
+    warnings: list[str] = []
+    if oversized:
+        names = ', '.join(f'{x["path"]} ({x["bytes"]} B)' for x in oversized[:5])
+        warnings.append(
+            f'Large verify/ file(s) may not fit whole in the 256 KiB HG2 audit request: {names}. '
+            'Split large verification scripts before HG1 freeze or plan to use path#symbol / path:Lstart-Lend excerpts.'
+        )
+    elif total > 163_840:
+        warnings.append(
+            f'Total verify/ size ({total} B) exceeds 160 KiB, leaving < 96 KiB for mandatory Layer-0 facts inside the 256 KiB HG2 audit request.'
+        )
+    return {
+        'max_request_bytes': 262144,
+        'verify_total_bytes': total,
+        'largest_verify_files': [{'path': p, 'bytes': sz} for p, sz in sized[:8]],
+        'oversized_files': oversized,
+        'warning': bool(warnings),
+        'warnings': warnings,
+    }
+
+
 def _control_summary(rows):
     counts = {state: sum(r['status'] == state for r in rows)
               for state in ('unimplemented', 'not_run', 'passed', 'failed')}
@@ -122,6 +152,7 @@ def diagnose(root: Path, *, revision=None, intent=None, evidence=None, work=None
     from .distribution_check import diagnose_distribution
     return {**report, 'status': 'DIAGNOSTIC_ONLY', 'contract': prep,
             'control_summary': _control_summary(checks), 'signoff_plots': _plot_inventory(plan),
+            'audit_context_budget': _audit_context_budget(files),
             'remeasurement_guidance': {
                 'byte_identical': ['final_gds', 'extracted_netlist', 'ordinary_measurement_sources'],
                 'numeric_tolerance': 'frozen condition-values/v1 only, same verdict',

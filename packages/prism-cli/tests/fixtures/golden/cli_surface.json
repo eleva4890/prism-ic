@@ -611,6 +611,8 @@
     ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], true, "Path"],
     ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], true, null],
     ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", null, null, null, "work_review", null, null, ["--work-review"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "dry_run", null, 0, ["--dry-run"], false, null],
     ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
    ],
    "positionals": [["_StoreAction", null, null, null, "pi_args", null, "...", [], true, null]]

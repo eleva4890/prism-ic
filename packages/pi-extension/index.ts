@@ -7,7 +7,7 @@ import { prismGuardHooks, roles } from './hooks/prismGuardHooks.ts';
 import { prismRefineBlock } from './functions/prismRefineBlock.ts';
 import { prismSkeletonGate } from './functions/prismSkeletonGate.ts';
 import { prismDistillEpoch } from './functions/prismDistillEpoch.ts';
-import { prismTapeoutGate } from './functions/prismTapeoutGate.ts';
+import { prismTapeoutGate, setActiveToolsReader } from './functions/prismTapeoutGate.ts';
 import { prismPreHg1Ralplan } from './functions/prismPreHg1.ts';
 import { registerDashboard } from './functions/dashboard.ts';
 export { runFrontier } from './functions/parallel.ts';
@@ -55,6 +55,7 @@ export default function extension(pi: ExtensionAPI) {
     }
   }
   const functions = { prismPreHg1Ralplan, prismSkeletonGate, prismRefineBlock, prismDistillEpoch, prismTapeoutGate };
+  setActiveToolsReader(() => pi.getActiveTools());
   registerWorkflowExtension({ ...metadata, source: import.meta.url, functions, ...prismGuardHooks });
   registerDashboard(pi);
   let welcomed = false;

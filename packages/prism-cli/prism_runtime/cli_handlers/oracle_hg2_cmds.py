@@ -300,6 +300,13 @@ def _hg2_dossier(args: Any) -> int:
     models = models_doc['models'] if isinstance(models_doc, dict) and 'models' in models_doc else models_doc
     priors = load_json(args.bayesian_priors) if getattr(args, 'bayesian_priors', None) is not None else None
     manifest = build_manifest(layer0, audit, models)
+    if getattr(args, 'review_notes', None) is not None:
+        from ..review_links import verify_review_notes_cli
+        try:
+            verify_review_notes_cli(Path(args.review_notes), manifest)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f'ERROR [--review-notes]: {exc}', file=sys.stderr)
+            return 2
     trials = None
     if args.trial_ledger is not None:
         records = load_trial_ledger(args.trial_ledger)

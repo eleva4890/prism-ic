@@ -266,6 +266,42 @@ def _relaxations(file, m):
     return dict(base=d['base_revision'], head=d['head_revision'], rows=rows)
 
 
+def verify_review_notes_cli(path: Path, manifest: dict) -> dict:
+    """Fail-closed CLI validator for explicit --review-notes (Proposal 7 / K-110)."""
+    gate = 'HG2' if 'parent_hg1' in manifest else 'HG1'
+    if path.is_symlink() or not path.exists():
+        raise ValueError(f'review-notes file not found or symlink: {path}')
+    if not path.is_file():
+        raise ValueError(f'review-notes path is not a regular file: {path}')
+    if path.stat().st_size > 4 * 1024**2:
+        raise ValueError(f'oversized editorial notes ({path.stat().st_size} bytes > 4 MiB): {path}')
+    n = parse_json(path.read_bytes())
+    if not isinstance(n, dict):
+        raise ValueError(f'review-notes must be a JSON object: {path}')
+    digest(n)
+    focus = 'commit_sha' if gate == 'HG1' else 'candidate_id'
+    if n.get('gate') != gate:
+        raise ValueError(f'review-notes target mismatch: expected gate={gate!r}, actual {n.get("gate")!r}')
+    if n.get('project') != manifest.get('project'):
+        raise ValueError(
+            f'review-notes target mismatch: expected project={manifest.get("project")!r}, actual {n.get("project")!r}'
+        )
+    if type(n.get('epoch')) is not int or n.get('epoch') != _epoch(manifest):
+        raise ValueError(
+            f'review-notes target mismatch: expected epoch={_epoch(manifest)!r}, actual {n.get("epoch")!r}'
+        )
+    if n.get(focus) != manifest.get(focus):
+        raise ValueError(
+            f'review-notes target mismatch: expected {focus}={manifest.get(focus)!r}, actual {n.get(focus)!r}'
+        )
+    if gate == 'HG2' and n.get('worktree_ref') != manifest.get('worktree_ref'):
+        raise ValueError(
+            f'review-notes target mismatch: expected worktree_ref={manifest.get("worktree_ref")!r}, '
+            f'actual {n.get("worktree_ref")!r}'
+        )
+    return n
+
+
 def _read_notes(file, m, gate):
     if file.stat().st_size > 4 * 1024**2:
         raise ValueError('oversized editorial notes')

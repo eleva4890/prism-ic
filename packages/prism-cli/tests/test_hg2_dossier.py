@@ -83,7 +83,7 @@ def _audit(*, verdict='ESCALATE_WITH_WAIVERS', findings=None, waivers=None):
         **({'integrity_finding_ids': {'no_margin_cliff': [(findings or [{'id': 'F-01'}])[0]['id']]}}
            if verdict != 'PASS_TO_HUMAN' and findings != [] else {}),
         'findings': findings if findings is not None else [
-            {'id': 'F-01', 'severity': 'P1', 'node': 'W_analog', 'category': 'Margin / PVT',
+            {'id': 'F-01', 'severity': 'P1', 'basis': 'counterexample', 'node': 'W_analog', 'category': 'Margin / PVT',
              'evidence_ref': 'ci_signoff.json#C-01',
              'summary': 'Cold corner headroom margin is thin at 1.08V <script>alert(1)</script>',
              'waiver_id': 'W-01'},

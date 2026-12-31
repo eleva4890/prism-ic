@@ -17,7 +17,7 @@ from typing import Any
 
 from .analysis import AUDIT, EDV, HASH, ID, TEXT, validate_audit
 from .canonical import canonical, digest
-from .hg2_dossier import RECOMMENDATIONS, SEVERITIES, VERDICTS as HG2_VERDICTS, WAIVER_ASSESSMENTS
+from .hg2_dossier import FINDING_BASES, RECOMMENDATIONS, SEVERITIES, VERDICTS as HG2_VERDICTS, WAIVER_ASSESSMENTS
 from .pre_hg1 import (
     DIMENSION_WEIGHTS,
     INTENT_SCHEMA,
@@ -629,13 +629,24 @@ def export_json_schema(
             {
                 'id': _str(1, 32),
                 'severity': {'type': 'string', 'enum': list(SEVERITIES)},
+                'basis': {
+                    'type': 'string',
+                    'enum': list(FINDING_BASES),
+                    'description': 'Whether backed by a concrete violation ("counterexample") or omitted source/data ("insufficient_evidence").',
+                },
                 'node': _str(1, 64),
                 'category': _str(1, 64),
-                'evidence_ref': _str(1, 120),
+                'evidence_ref': {
+                    **_str(1, 120),
+                    'description': 'Concrete Layer-0 check, measurement file, or disclosed source supporting this finding.',
+                },
                 'summary': _str(1, 240),
-                'waiver_id': {'anyOf': [_str(1, 32), {'type': 'null'}]},
+                'waiver_id': {
+                    'anyOf': [_str(1, 32), {'type': 'null'}],
+                    'description': 'Null when unwaived; otherwise an exact ID declared in waivers[].id (never "X" or "KEEP").',
+                },
             },
-            required=['id', 'severity', 'node', 'category', 'evidence_ref', 'summary', 'waiver_id'],
+            required=['id', 'severity', 'basis', 'node', 'category', 'evidence_ref', 'summary', 'waiver_id'],
         )
         waiver_item = _obj(
             {
@@ -660,20 +671,32 @@ def export_json_schema(
                 'candidate_id': _str(1, 64, pattern=r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$'),
                 'reviewer_model': hg2_rev_field,
                 'verdict': {'type': 'string', 'enum': list(HG2_VERDICTS)},
-                'integrity_checks': _obj({
-                    'hg1_oracle_intact': {'type': 'boolean'},
-                    'test_conditions_valid': {'type': 'boolean'},
-                    'physical_sanity_ok': {'type': 'boolean'},
-                    'no_margin_cliff': {'type': 'boolean'},
-                }),
-                'integrity_finding_ids': _obj({
-                    key: _arr(_str(1, 32), 1, 32, unique=True) for key in
-                    ('hg1_oracle_intact', 'test_conditions_valid', 'physical_sanity_ok', 'no_margin_cliff')
-                }, required=[]),
+                'integrity_checks': {
+                    **_obj({
+                        'hg1_oracle_intact': {'type': 'boolean'},
+                        'test_conditions_valid': {'type': 'boolean'},
+                        'physical_sanity_ok': {'type': 'boolean'},
+                        'no_margin_cliff': {'type': 'boolean'},
+                    }),
+                    'description': 'Boolean integrity checks; every false check requires at least one supporting finding ID in integrity_finding_ids.',
+                },
+                'integrity_finding_ids': {
+                    **_obj({
+                        key: _arr(_str(1, 32), 0, 32, unique=True) for key in
+                        ('hg1_oracle_intact', 'test_conditions_valid', 'physical_sanity_ok', 'no_margin_cliff')
+                    }, required=[]),
+                    'description': 'Map each false integrity check to one or more findings[].id with evidence_ref; true checks may omit the key, use [], or list valid finding IDs.',
+                },
                 'findings': _arr(finding_item, 0, 32),
-                'waivers': _arr(waiver_item, 0, 16),
+                'waivers': {
+                    **_arr(waiver_item, 0, 16),
+                    'description': 'Explicit waiver proposals referenced by findings[].waiver_id; empty array when no waiver is proposed.',
+                },
                 'recommendation': {'type': 'string', 'enum': list(RECOMMENDATIONS)},
-                'rationale': _str(1, 300),
+                'rationale': {
+                    **_str(1, 300),
+                    'description': 'Concrete engineering rationale for the verdict (never placeholder text).',
+                },
             },
             required=['schema', 'candidate_id', 'reviewer_model', 'verdict', 'integrity_checks', 'findings',
                       'waivers', 'recommendation', 'rationale'],
@@ -1079,7 +1102,9 @@ def validate_structured_output(
                     layer0 = {'candidate_id': payload['candidate_id'], 'all_can_tapeout': True}
                 validate_audit_body(payload, reviewer, layer0)
             except (ValueError, KeyError, TypeError) as exc:
-                errors.append({'path': '$', 'code': 'invalid_hg2_audit', 'message': str(exc)})
+                msg = str(exc)
+                code = 'audit_failure' if msg.startswith('reviewer audit failure:') else 'invalid_hg2_audit'
+                errors.append({'path': '$', 'code': code, 'message': msg})
 
     # Legacy AUDIT helper compatibility when validating 5-axis Work/Gate AuditReport
     if schema_name == 'legacy_audit' and isinstance(payload, dict):

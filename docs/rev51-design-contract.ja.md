@@ -143,9 +143,9 @@ document["requirements"][rid][cid] = dict(
 
 1. 通常の `hg2-layer0` で照合済みの `--artifacts-dir` と、チップ外の新しい `--inspection-out` を指定する。閲覧用コピーと `identity.json` で候補、回路、最終 GDS を確認する。Undine を標準とし、形式に合う Xschem や KLayout も使える。主要階層や重要な接続が読めるか、変換時に省いた部分がないかは実際に開いて確認する。ファイル一致だけでは閲覧性を保証できない。
 2. 再実行は同じ入力と検証器、再抽出は同じ GDS からの抽出やり直し、独立検証は別の方法で同じ量を確認する作業。別環境での同一コードの実行は再実行に当たる。
-3. キャッシュを使わず測った DAG と凍結済み HG1 を基に、`hg2-layer0` の `--audit-request-out` と `--audit-engine-sha` で専用ファイルを作る。修正済み検証器は署名済み配布記録と照合する。`--audit-source` は提示を許可した検証ファイル単位で繰り返す。省略したファイルは `omitted_sources` で確認する。出力だけで外部送信は始まらない。
-4. 契約、仮定、検査結果、ソース、未提示範囲を点検し、送信の許可範囲を確認する。Controller が `PRISM_WORK_REVIEW_FILE`、`PRISM_WORK_REVIEW_SHA256`、`PRISM_ENGINE_SHA` を固定し、Pi の `tapeout-gate` を `work_review_sha256` 付きで前景実行する。Reviewer にツールを渡さない。初回で全 Work が合格しても省略しない。
-5. `--audit` に Controller の元の実行ディレクトリを渡す。正式な処理では依頼内容を再構成し、実行記録、モデル、候補、監査票を照合する。監査票の単独ファイルだけではこの契約の正式承認に使えない。
+3. キャッシュを使わず測った DAG と凍結済み HG1 を基に、`hg2-layer0` の `--audit-request-out` と `--audit-engine-sha` で専用ファイルを作る。修正済み検証器は署名済み配布記録と照合する。`--audit-source` は提示を許可した `verify/` または `governance/` ファイル単位で繰り返す。256 KiB に収まらない場合は関数・行範囲抜粋（`verify/run_work.py#func_name` や `verify/run_work.py:L10-L80`。元ファイル全体の SHA-256 束縛付き）を使う。入らない指定や不正 UTF-8 は非ゼロ終了する。省略したファイルは `omitted_sources` で確認する。出力だけで外部送信は始まらない。
+4. 契約、仮定、検査結果、ソース、未提示範囲を点検し、送信の許可範囲を確認する。Controller は `~/prism-chips/<同名>` で `HOME="$(mktemp -d /var/tmp/prism-pi.XXXXXXXX)"` とし、まず `prism launch --mode chip --work-review <request.json> --dry-run -- --tools workflow` で前提を確認してから `--tools workflow` 付きで Pi を起動する。`tapeout-gate` は `foreground=true`、`budget={"agentLaunches":{"hard":3}}`、`args={"work_review_sha256":"<sha256>"}` で実行する（判定・確認項目真偽・指摘コア不変の範囲で最大 2 回まで構造修復可能。`dry_run:true` は推論 0 回で確認のみ）。Reviewer にツールを渡さない。初回で全 Work が合格しても省略しない。
+5. 共有前に `handoff.py --pi-run <run> --work-review --dry-run` で取込前提を確認し、`--audit` に Controller の元の実行ディレクトリを渡す。正式な処理では依頼内容を再構成し、実行記録、全修復試行の判定不変性、モデル、候補、監査票を照合する。監査票の単独ファイルだけではこの契約の正式承認に使えない。
 
 ### 設計が行き詰まった場合
 

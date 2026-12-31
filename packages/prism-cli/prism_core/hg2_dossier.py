@@ -20,7 +20,12 @@ APPROVAL_AUTHORITY = 'external_hg2_webauthn_ledger'
 
 VERDICTS = ('PASS_TO_HUMAN', 'ESCALATE_WITH_WAIVERS', 'BLOCK')
 SEVERITIES = ('P0', 'P1', 'P2', 'P3')
+FINDING_BASES = ('counterexample', 'insufficient_evidence')
 WAIVER_ASSESSMENTS = ('ACCEPTABLE', 'ACCEPTABLE_WITH_CAUTION', 'REJECT_RECOMMENDED')
+_PLACEHOLDER_RE = re.compile(
+    r'^(?:placeholder|tbd|todo|n/?a|none|unused|fill[ _-]*in|dummy|\.+|-+)$',
+    re.IGNORECASE,
+)
 RECOMMENDATIONS = (
     'APPROVE_TAPEOUT',
     'APPROVE_WITH_WAIVER',
@@ -259,15 +264,21 @@ def validate_layer0(layer0):
 
 
 def unsupported_integrity_objection(audit):
-    """Only explicit evidence links count. Reviewers assess their relevance."""
-    required = {key for key, value in audit['integrity_checks'].items() if value is False}
+    """Require explicit evidence links for every False integrity check; allow valid links on True checks."""
+    checks = audit['integrity_checks']
+    required = {key for key, value in checks.items() if value is False}
     links = audit.get('integrity_finding_ids', {})
-    if not isinstance(links, dict) or set(links) != required:
+    if not isinstance(links, dict) or not (set(links) <= set(checks)) or not (required <= set(links)):
         return True
     known = {item['id'] for item in audit['findings'] if str(item.get('evidence_ref') or '').strip()}
-    return any(not isinstance(ids, list) or not ids or len(ids) > 32
-               or any(not isinstance(fid, str) or fid not in known for fid in ids)
-               or len(set(ids)) != len(ids) for ids in links.values())
+    for key, ids in links.items():
+        if not isinstance(ids, list) or len(ids) > 32 or len(set(ids)) != len(ids):
+            return True
+        if any(not isinstance(fid, str) or fid not in known for fid in ids):
+            return True
+        if key in required and not ids:
+            return True
+    return False
 
 
 def validate_reviewer_audit(audit, models, layer0):
@@ -304,6 +315,8 @@ def validate_audit_body(audit, expected_reviewer, layer0):
     if audit['recommendation'] not in RECOMMENDATIONS:
         raise ValueError('invalid reviewer recommendation')
     text(audit['rationale'], 'audit.rationale')
+    if _PLACEHOLDER_RE.fullmatch(audit['rationale'].strip()):
+        raise ValueError('reviewer audit failure: placeholder rationale is not a valid HG2 audit ruling')
 
     integrity = audit['integrity_checks']
     fields(integrity, {'hg1_oracle_intact', 'test_conditions_valid', 'physical_sanity_ok', 'no_margin_cliff'},
@@ -333,18 +346,28 @@ def validate_audit_body(audit, expected_reviewer, layer0):
     finding_ids = set()
     p0_ids, p1_ids, uncovered = [], [], []
     for row in findings:
-        fields(row, {'id', 'severity', 'node', 'category', 'evidence_ref', 'summary', 'waiver_id'}, 'audit.finding')
+        allowed_f = {'id', 'severity', 'node', 'category', 'evidence_ref', 'summary', 'waiver_id'}
+        if isinstance(row, dict) and 'basis' in row:
+            allowed_f.add('basis')
+        fields(row, allowed_f, 'audit.finding')
         fid = _check_id(row['id'], 'audit.finding.id')
         if fid in finding_ids:
             raise ValueError(f'duplicate finding id: {fid}')
         finding_ids.add(fid)
         if row['severity'] not in SEVERITIES:
             raise ValueError(f'invalid severity for {fid}')
+        if 'basis' in row and row['basis'] not in FINDING_BASES:
+            raise ValueError(f'invalid basis for {fid}: expected one of {FINDING_BASES}')
         for key in ('node', 'category', 'evidence_ref', 'summary'):
             text(row[key], f'audit.finding.{key}')
+        if _PLACEHOLDER_RE.fullmatch(row['summary'].strip()) or _PLACEHOLDER_RE.fullmatch(row['evidence_ref'].strip()):
+            raise ValueError(f'reviewer audit failure: placeholder text in finding {fid}')
         wid = row['waiver_id']
         if wid is not None and wid not in waiver_ids:
-            raise ValueError(f'finding {fid} references unknown waiver {wid}')
+            raise ValueError(
+                f'finding {fid} references unknown waiver_id {wid!r} '
+                '(use null when unwaived, or an exact id declared in waivers)'
+            )
         if row['severity'] == 'P0':
             p0_ids.append(fid)
         elif row['severity'] == 'P1':
@@ -355,6 +378,11 @@ def validate_audit_body(audit, expected_reviewer, layer0):
             p1_ids.append(fid)
 
     layer0_ok = layer0['all_can_tapeout']
+    if layer0_ok and audit['verdict'] == 'BLOCK' and not findings:
+        raise ValueError(
+            'reviewer audit failure: verdict=BLOCK with zero findings on passing Layer-0 is an empty audit failure, '
+            'not a valid BLOCK'
+        )
     if layer0_ok and unsupported_integrity_objection(audit):
         raise ValueError('negative integrity checks require explicit integrity_finding_ids with evidence_ref')
     verdict = audit['verdict']
@@ -372,6 +400,75 @@ def validate_audit_body(audit, expected_reviewer, layer0):
         'waiver_ids': sorted(waiver_ids),
         'audit_sha256': digest(audit),
     }
+
+
+def verify_hg2_audit_repair_invariance(
+    raw_attempts: list[Any],
+    final_audit: dict[str, Any],
+    *,
+    expected_reviewer: str,
+    layer0: dict[str, Any],
+    is_valid_attempt: Any | None = None,
+) -> None:
+    """Verify bounded (1..3) HG2 audit repair history never altered ruling or finding core."""
+    if not isinstance(raw_attempts, list) or not (1 <= len(raw_attempts) <= 3):
+        raise ValueError('HG2 audit attempts must contain 1 to 3 entries')
+    if canonical_equal := (digest(raw_attempts[-1]) == digest(final_audit) if isinstance(raw_attempts[-1], dict) else False):
+        del canonical_equal
+    else:
+        raise ValueError('final HG2 audit does not match last attempt record')
+    validate_audit_body(final_audit, expected_reviewer, layer0)
+    if len(raw_attempts) == 1:
+        return
+
+    for idx, prev in enumerate(raw_attempts[:-1]):
+        if is_valid_attempt is not None:
+            prior_valid = bool(is_valid_attempt(prev))
+        else:
+            prior_valid = False
+            if isinstance(prev, dict):
+                try:
+                    validate_audit_body(prev, expected_reviewer, layer0)
+                    prior_valid = True
+                except (ValueError, KeyError, TypeError):
+                    prior_valid = False
+        if prior_valid:
+            raise ValueError(f'unnecessary HG2 audit retry after valid attempt {idx + 1}')
+        if not isinstance(prev, dict):
+            continue
+        prev_verdict = prev.get('verdict')
+        if isinstance(prev_verdict, str) and prev_verdict.strip() in VERDICTS:
+            if final_audit['verdict'] != prev_verdict.strip():
+                raise ValueError('DecisionChanged: HG2 audit verdict changed during structural repair')
+        prev_rec = prev.get('recommendation')
+        if isinstance(prev_rec, str) and prev_rec.strip() in RECOMMENDATIONS:
+            if final_audit['recommendation'] != prev_rec.strip():
+                raise ValueError('DecisionChanged: HG2 audit recommendation changed during structural repair')
+        prev_ic = prev.get('integrity_checks')
+        if isinstance(prev_ic, dict):
+            for k, v in prev_ic.items():
+                if k in final_audit['integrity_checks'] and type(v) is bool and final_audit['integrity_checks'][k] is not v:
+                    raise ValueError(f'DecisionChanged: integrity_checks.{k} changed during structural repair')
+        if 'findings' in prev:
+            prev_f = prev['findings']
+            final_f = final_audit['findings']
+            if not isinstance(prev_f, list) or len(prev_f) != len(final_f):
+                raise ValueError('DecisionChanged: findings count changed during structural repair')
+            for p_row, f_row in zip(prev_f, final_f):
+                if not isinstance(p_row, dict):
+                    continue
+                for core_key in ('id', 'node', 'category', 'summary'):
+                    pv = p_row.get(core_key)
+                    if isinstance(pv, str) and pv.strip() and f_row[core_key] != pv:
+                        raise ValueError(
+                            f'DecisionChanged: finding id, severity, target, or summary changed during structural repair ({core_key})'
+                        )
+                p_sev = p_row.get('severity')
+                if isinstance(p_sev, str) and p_sev.strip() in SEVERITIES and f_row['severity'] != p_sev.strip():
+                    raise ValueError('DecisionChanged: finding id, severity, target, or summary changed during structural repair (severity)')
+                p_basis = p_row.get('basis')
+                if isinstance(p_basis, str) and p_basis.strip() in FINDING_BASES and 'basis' in f_row and f_row['basis'] != p_basis.strip():
+                    raise ValueError('DecisionChanged: finding basis changed during structural repair')
 
 
 def build_manifest(layer0, audit, models):

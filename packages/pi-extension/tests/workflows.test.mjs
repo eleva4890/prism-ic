@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 const { prismSkeletonGate } = await import('../functions/prismSkeletonGate.ts');
-const { prismTapeoutGate } = await import('../functions/prismTapeoutGate.ts');
+const { prismTapeoutGate, setActiveToolsReader } = await import('../functions/prismTapeoutGate.ts');
 const { prismDistillEpoch } = await import('../functions/prismDistillEpoch.ts');
 
 const { canonical } = await import('../functions/analysis.ts');
@@ -121,11 +121,82 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
   const response = { schema: 'prism.hg2-reviewer-audit/v1', reviewer_model: input.reviewer_model, candidate_id: 'C01',
     verdict: 'BLOCK', integrity_checks: {hg1_oracle_intact: true, test_conditions_valid: true,
       physical_sanity_ok: false, no_margin_cliff: true},
-    findings: [{id: 'F-008', node:'I_top', category:'layout', severity:'P1', summary:'Confirm extraction',
+    findings: [{id: 'F-008', basis: 'counterexample', node:'I_top', category:'layout', severity:'P1', summary:'Confirm extraction',
       evidence_ref:'PEX', waiver_id:null}], waivers:[], recommendation:'ITERATE', rationale:'Blocked' };
   await assert.rejects(prismTapeoutGate.run(assign(), { ...bridge, agent: async () => ({
     ...response, verdict: 'ESCALATE_WITH_WAIVERS' }) }));
 
+  // Proposal 2 (K-117): Standard tools enabled stops with 0 agent calls and mentions --tools workflow.
+  setActiveToolsReader(() => ['read', 'bash', 'edit', 'write', 'workflow']);
+  t.after(() => setActiveToolsReader(null));
+  let toolBlockedCalls = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), { ...bridge, agent: async () => { toolBlockedCalls++; return response; } }),
+    /--tools workflow/,
+  );
+  assert.equal(toolBlockedCalls, 0);
+  setActiveToolsReader(() => ['workflow']);
+
+  // Proposal 2 (K-117): dry_run returns ok with 0 agent calls.
+  let dryCalls = 0;
+  const dryRes = await prismTapeoutGate.run(
+    { ...assign(), dry_run: true },
+    { ...bridge, agent: async () => { dryCalls++; return response; } },
+  );
+  assert.equal(dryRes.status, 'dry_run_ok');
+  assert.equal(dryCalls, 0);
+
+  // Proposal 1 (K-115): Repair invalid waiver_id 'X' -> null in 2 attempts while preserving prior_attempts.
+  const badWaiverResp = {
+    ...response,
+    findings: [{ ...response.findings[0], waiver_id: 'X' }],
+  };
+  let repairCall = 0;
+  const repaired = await prismTapeoutGate.run(assign(), {
+    ...bridge,
+    agent: async (_prompt, config) => {
+      repairCall++;
+      if (repairCall === 1) {
+        assert.equal(config.label, 'work_review');
+        return badWaiverResp;
+      }
+      assert.equal(config.label, 'work_review_repair_1');
+      return response;
+    },
+  });
+  assert.equal(repairCall, 2);
+  assert.equal(repaired.report.attempts_used, 2);
+  assert.equal(repaired.report.prior_attempts.length, 1);
+  assert.deepEqual(repaired.report.audit, response);
+
+  // Proposal 1 (K-115): Changing severity P1 -> P2 during repair MUST abort with DecisionChanged.
+  let dcCall = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async () => {
+        dcCall++;
+        if (dcCall === 1) return badWaiverResp;
+        return { ...response, findings: [{ ...response.findings[0], severity: 'P2', waiver_id: null }] };
+      },
+    }),
+    /DecisionChanged/,
+  );
+
+  // Proposal 1.5: Final validation failure surfaces concrete error and saved_response path.
+  const prevMaxRep = process.env.PRISM_HG2_MAX_REPAIRS;
+  process.env.PRISM_HG2_MAX_REPAIRS = '0';
+  try {
+    await assert.rejects(
+      prismTapeoutGate.run(assign(), { ...bridge, agent: async () => badWaiverResp }),
+      /saved_response=/,
+    );
+  } finally {
+    if (prevMaxRep === undefined) delete process.env.PRISM_HG2_MAX_REPAIRS;
+    else process.env.PRISM_HG2_MAX_REPAIRS = prevMaxRep;
+  }
+
+  // Normal single-attempt pass preserves exact 4-key report shape.
   const result = await prismTapeoutGate.run(assign(), { ...bridge, agent: async (prompt, config) => {
     assert.deepEqual(config.tools, ['!*']);
     assert.deepEqual(config.contextFiles, []);
@@ -135,6 +206,7 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
     return response;
   } });
   assert.deepEqual(result.report.audit, response);
+  assert.equal(Object.hasOwn(result.report, 'prior_attempts'), false);
   assert.deepEqual(result.archive, {});
 });
 
