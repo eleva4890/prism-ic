@@ -814,7 +814,12 @@ def validate_schema_instance(schema: dict[str, Any], instance: Any, path: str = 
         if schema.get('additionalProperties') is False:
             for k in sorted(instance.keys()):
                 if k not in props:
-                    errors.append({'path': f'{path}.{k}', 'code': 'unexpected_property', 'message': f'unexpected property {k!r}'})
+                    errors.append({
+                        'path': f'{path}.{k}',
+                        'parent_path': path,
+                        'code': 'unexpected_property',
+                        'message': f'unexpected property {k!r}',
+                    })
         for k, sub_schema in props.items():
             if k in instance:
                 errors.extend(validate_schema_instance(sub_schema, instance[k], f'{path}.{k}'))
@@ -1143,22 +1148,51 @@ def validate_structured_output(
         except ValueError as exc:
             errors.append({'path': '$', 'code': 'audit_error', 'message': str(exc)})
 
-    if schema_name == 'hg2_reviewer_audit' and errors:
+    if schema_name == 'hg2_reviewer_audit':
+        from .assurance import independent_reviewer
         from .hg2_dossier import is_hg2_audit_core_lockable, normalize_hg2_validation_errors
         eff_layer0_ok = True
-        if isinstance(layer0, dict) and type(layer0.get('all_can_tapeout')) is bool:
-            eff_layer0_ok = layer0['all_can_tapeout']
-        elif (
-            isinstance(chip_review, dict)
-            and isinstance(chip_review.get('facts'), dict)
-            and isinstance(chip_review['facts'].get('layer0'), dict)
-            and type(chip_review['facts']['layer0'].get('all_can_tapeout')) is bool
-        ):
-            eff_layer0_ok = chip_review['facts']['layer0']['all_can_tapeout']
+        eff_expected_candidate: str | None = None
+        eff_expected_reviewer: str | None = None
+        if isinstance(chip_review, dict) and isinstance(chip_review.get('facts'), dict):
+            facts_obj = chip_review['facts']
+            l0_obj = facts_obj.get('layer0') if isinstance(facts_obj.get('layer0'), dict) else {}
+            if type(l0_obj.get('all_can_tapeout')) is bool:
+                eff_layer0_ok = l0_obj['all_can_tapeout']
+            if isinstance(l0_obj.get('candidate_id'), str):
+                eff_expected_candidate = l0_obj['candidate_id']
+            if models is not None:
+                try:
+                    eff_expected_reviewer = independent_reviewer(models)
+                except ValueError:
+                    eff_expected_reviewer = None
+            elif isinstance(facts_obj.get('reviewer_model'), str):
+                eff_expected_reviewer = facts_obj['reviewer_model']
+        else:
+            if isinstance(layer0, dict):
+                if type(layer0.get('all_can_tapeout')) is bool:
+                    eff_layer0_ok = layer0['all_can_tapeout']
+                if isinstance(layer0.get('candidate_id'), str):
+                    eff_expected_candidate = layer0['candidate_id']
+            if models is not None:
+                try:
+                    eff_expected_reviewer = independent_reviewer(models)
+                except ValueError:
+                    eff_expected_reviewer = None
         errors = normalize_hg2_validation_errors(errors)
-        ok_lock, lock_reason = is_hg2_audit_core_lockable(payload, layer0_ok=eff_layer0_ok)
+        ok_lock, lock_reason = is_hg2_audit_core_lockable(
+            payload,
+            layer0_ok=eff_layer0_ok,
+            expected_candidate_id=eff_expected_candidate,
+            expected_reviewer=eff_expected_reviewer,
+        )
         if not ok_lock and not any(e['code'] == 'audit_failure' for e in errors):
             errors.append({'path': '$', 'code': 'audit_failure', 'message': f'reviewer audit failure: {lock_reason}'})
+    elif errors:
+        errors = [
+            {'path': str(e['path']), 'code': str(e['code']), 'message': str(e['message'])}
+            for e in errors
+        ]
 
     repair_lines: list[str] = []
     if errors:

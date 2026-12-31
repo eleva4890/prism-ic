@@ -573,8 +573,15 @@ def preflight_work_review_launch(
                 or digest(l0) != facts.get('layer0_sha256')
             ):
                 raise ValueError('HG2 audit preflight failed [work_review_request]: unbound HG2 candidate')
-            if not isinstance(req.get('audit_schema'), dict):
-                raise ValueError('HG2 audit preflight failed [work_review_request]: missing audit_schema')
+            aud_s = req.get('audit_schema')
+            if (
+                not isinstance(aud_s, dict)
+                or aud_s.get('type') != 'object'
+                or not isinstance(aud_s.get('properties'), dict)
+                or not aud_s['properties']
+                or aud_s.get('additionalProperties') is not False
+            ):
+                raise ValueError('HG2 audit preflight failed [work_review_request]: invalid or empty audit_schema')
             rev_model = facts.get('reviewer_model')
             if not isinstance(rev_model, str) or not (1 <= len(rev_model.strip()) <= 120):
                 raise ValueError('HG2 audit preflight failed [work_review_request]: invalid or overlong reviewer_model')

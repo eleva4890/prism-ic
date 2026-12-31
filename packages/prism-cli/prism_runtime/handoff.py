@@ -9,12 +9,10 @@ import subprocess
 
 from adapters.undine import dac, sensor
 from prism_core.attestation import RUN_ID
-from prism_core.canonical import canonical, digest, hex_digest
+from prism_core.canonical import digest, hex_digest
 from .documents import file_hashes, load_json, parse_json, parse_metadata, read_file, safe_path
 from .intake import RECORDS, require
 from .native_evidence import ARTIFACTS
-
-_REVIEW_WRAPPER = 'return await prismTapeoutGate(args);\n'
 
 
 def selected(home, run, measurement, *, work_review=False):
@@ -30,69 +28,13 @@ def selected(home, run, measurement, *, work_review=False):
     result = load_json(run/'result.json')
     refs = result['archive']
     if work_review:
-        report_obj = result.get('report') if isinstance(result, dict) else None
-        report_schema = report_obj.get('schema') if isinstance(report_obj, dict) else None
-        require(measurement is None and refs == {} and report_schema in (
-                    'prism.work-review-result/v1', 'prism.chip-review-result/v1'),
-                'expected a standalone Work or chip review')
+        from .hg2_audit import validate_work_review_structure
+        require(measurement is None and refs == {}, 'expected a standalone Work or chip review')
         raw_wf = read_file(safe_path(run, 'workflow.js'))
         snap = load_json(safe_path(run, 'snapshot.json'))
         st = parse_metadata(read_file(safe_path(run, 'state.json')))
         journal = parse_json(read_file(safe_path(run, 'journal.json')))
-        require(raw_wf == _REVIEW_WRAPPER.encode() and snap.get('script') == _REVIEW_WRAPPER,
-                'workflow_wrapper: wrapper script mismatch')
-        require(st.get('id') == run.name and st.get('sessionId') == run.parent.parent.name,
-                'session_id: run id or session id mismatch')
-        require('parentRunId' not in st and 'retry' not in st,
-                'standalone_run: parentRunId or retry present')
-        require(st.get('workflowName') == 'tapeout-gate' and snap.get('metadata', {}).get('name') == 'tapeout-gate',
-                f'workflow_name: expected tapeout-gate, actual {st.get("workflowName")!r}')
-        require(snap.get('identityVersion') == 6,
-                f'identity_version: expected 6, actual {snap.get("identityVersion")!r}')
-        require(snap.get('launchMode') == 'foreground' and st.get('delivery') == {'mode': 'foreground', 'state': 'delivered'},
-                f'delivery_mode: expected foreground delivered, actual {st.get("delivery")!r}')
-        require(journal.get('awaiting') == {} and journal.get('decisions') == {},
-                'journal_clean: pending awaiting/decisions present')
-        req_sha = report_obj.get('request_sha256') if isinstance(report_obj, dict) else None
-        require(isinstance(req_sha, str) and len(req_sha) == 64 and snap.get('args') == {'work_review_sha256': req_sha},
-                f'request_sha256: snapshot.args mismatch against report.request_sha256 ({snap.get("args")!r})')
-        raw_b_snap = snap.get('budget')
-        raw_b_state = st.get('budget')
-        require(canonical(raw_b_snap) == canonical(raw_b_state),
-                'agent_budget: snapshot and state budgets differ')
-        b_hard = raw_b_state.get('agentLaunches', {}).get('hard') if isinstance(raw_b_state, dict) and isinstance(raw_b_state.get('agentLaunches'), dict) else None
-        allowed_budgets = (1,) if report_schema == 'prism.work-review-result/v1' else (1, 2, 3)
-        require(
-            type(b_hard) is int
-            and b_hard in allowed_budgets
-            and canonical(raw_b_state) == canonical({'agentLaunches': {'hard': b_hard}}),
-            f'agent_budget: expected hard in {allowed_budgets}, actual {raw_b_state!r}',
-        )
-        assert isinstance(b_hard, int)
-        launches = st.get('usage', {}).get('agentLaunches') if isinstance(st.get('usage'), dict) else None
-        require(type(launches) is int and 1 <= launches <= b_hard,
-                f'agent_launches: expected 1..{b_hard}, actual {launches!r}')
-        assert isinstance(launches, int)
-        agents = st.get('agents')
-        require(isinstance(agents, list) and len(agents) == launches,
-                f'agents_count: expected {launches}, actual {len(agents) if isinstance(agents, list) else type(agents).__name__}')
-        sessions_all = st.get('agentSessions')
-        require(isinstance(sessions_all, list) and len(sessions_all) == launches,
-                f'agent_sessions: expected {launches}, actual {len(sessions_all) if isinstance(sessions_all, list) else type(sessions_all).__name__}')
-        sess_ids: list[str] = []
-        for s_item in sessions_all:
-            if isinstance(s_item, dict):
-                sid = s_item.get('sessionId')
-                if isinstance(sid, str) and sid.strip():
-                    sess_ids.append(sid)
-        require(len(sess_ids) == launches and len(set(sess_ids)) == launches,
-                'session_reuse: distinct non-empty sessionId required per attempt')
-        require(snap.get('tools') == [],
-                f'foreground_tools: expected [] (start Pi with --tools workflow), actual {snap.get("tools")!r}')
-        require(st.get('scriptCalls', []) == [],
-                f'script_calls: expected [], actual {st.get("scriptCalls")!r}')
-        require(st.get('state') == 'completed',
-                f'run_state: expected completed, actual {st.get("state")!r}')
+        validate_work_review_structure(run, raw_wf, st, snap, journal, result)
     expected = set() if work_review else {'HG1Intent.json'} if measurement is None else {
         'ReviewManifest.json', 'MachineFacts.json', 'HG1Submission.json', 'Narrative.json',
         'AuditReport.json', 'review_manifest.md', 'WalkingSkeleton.html'}

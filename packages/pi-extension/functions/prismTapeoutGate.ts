@@ -35,21 +35,57 @@ const REPAIRABLE_HG2_ERROR_CODES = new Set([
   'min_items',
   'invalid_hg2_audit',
 ]);
-const SAFE_SCHEMA_PATH_RE = /^\$(?:\.[a-z_]+|\[\d+\])*$/;
+const HG2_KNOWN_SCHEMA_PATH_RE = /^\$(?:\.(?:schema|candidate_id|reviewer_model|verdict|recommendation|rationale)|\.integrity_checks(?:\.(?:hg1_oracle_intact|test_conditions_valid|physical_sanity_ok|no_margin_cliff))?|\.integrity_finding_ids(?:\.(?:hg1_oracle_intact|test_conditions_valid|physical_sanity_ok|no_margin_cliff)(?:\[\d+\])?)?|\.findings(?:\[\d+\](?:\.(?:id|severity|basis|node|category|evidence_ref|summary|waiver_id))?)?|\.waivers(?:\[\d+\](?:\.(?:id|source|rule|impact|reviewer_assessment))?)?)?$/;
 const CANDIDATE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const INTERNAL_WORKFLOW_TOOLS = new Set([
   'workflow', 'workflow_respond', 'workflow_stop', 'workflow_status', 'workflow_resume', 'workflow_retry', 'workflow_catalog',
 ]);
 const PLACEHOLDER_RE = /^(?:placeholder|tbd|todo|n\/?a|none|unused|fill[ _-]*in|dummy|\.+|-+)$/i;
 
+function codePointLength(value: string): number {
+  return Array.from(value).length;
+}
+
 function isValidNonPlaceholderStr(value: unknown, maxLen: number): value is string {
-  if (typeof value !== 'string' || value.length > maxLen) return false;
+  if (typeof value !== 'string' || /[\uD800-\uDFFF]/u.test(value) || codePointLength(value) > maxLen) return false;
   const trimmed = value.trim();
   return trimmed.length > 0 && !PLACEHOLDER_RE.test(trimmed);
 }
 
-function isHg2AuditCoreLockable(audit: unknown, layer0Ok: boolean): [boolean, string] {
+function projectTrustedHg2Path(rawPath: string): string {
+  if (HG2_KNOWN_SCHEMA_PATH_RE.test(rawPath)) return rawPath;
+  const cuts: number[] = [];
+  for (let i = 0; i < rawPath.length; i++) {
+    if (rawPath[i] === '.' || rawPath[i] === '[') cuts.push(i);
+  }
+  for (let idx = cuts.length - 1; idx >= 0; idx--) {
+    const prefix = rawPath.slice(0, cuts[idx]);
+    if (HG2_KNOWN_SCHEMA_PATH_RE.test(prefix)) return prefix;
+  }
+  return '$';
+}
+
+function isHg2AuditCoreLockable(
+  audit: unknown,
+  layer0Ok: boolean,
+  expectedCandidateId?: string,
+  expectedReviewer?: string,
+): [boolean, string] {
   if (!record(audit)) return [false, 'audit response is not a JSON object'];
+  if (audit.schema !== 'prism.hg2-reviewer-audit/v1') return [false, 'missing or unsupported schema'];
+  if (
+    typeof audit.candidate_id !== 'string' ||
+    !CANDIDATE_ID_RE.test(audit.candidate_id) ||
+    (expectedCandidateId !== undefined && audit.candidate_id !== expectedCandidateId)
+  ) {
+    return [false, 'missing, invalid, or mismatched candidate_id'];
+  }
+  if (
+    !isValidNonPlaceholderStr(audit.reviewer_model, 120) ||
+    (expectedReviewer !== undefined && audit.reviewer_model !== expectedReviewer)
+  ) {
+    return [false, 'missing, invalid, or mismatched reviewer_model'];
+  }
   if (typeof audit.verdict !== 'string' || !VALID_HG2_VERDICTS.has(audit.verdict)) {
     return [false, 'missing or invalid verdict'];
   }
@@ -97,11 +133,14 @@ function isHg2AuditCoreLockable(audit: unknown, layer0Ok: boolean): [boolean, st
     if (typeof f.severity !== 'string' || !VALID_HG2_SEV.has(f.severity)) {
       return [false, `findings[${i}].severity is missing or invalid`];
     }
+    if (typeof f.basis !== 'string' || !VALID_HG2_BASES.has(f.basis)) {
+      return [false, `findings[${i}].basis is missing or invalid`];
+    }
     if (!isValidNonPlaceholderStr(f.node, 64)) return [false, `findings[${i}].node is missing or placeholder`];
     if (!isValidNonPlaceholderStr(f.category, 64)) return [false, `findings[${i}].category is missing or placeholder`];
     if (!isValidNonPlaceholderStr(f.summary, 240)) return [false, `findings[${i}].summary is missing or placeholder`];
-    if (typeof f.evidence_ref === 'string' && f.evidence_ref.trim() && PLACEHOLDER_RE.test(f.evidence_ref.trim())) {
-      return [false, `findings[${i}].evidence_ref is placeholder text`];
+    if (!isValidNonPlaceholderStr(f.evidence_ref, 120)) {
+      return [false, `findings[${i}].evidence_ref is missing, overlong, or placeholder`];
     }
   }
   if (layer0Ok && audit.verdict === 'BLOCK' && audit.findings.length === 0) {
@@ -115,12 +154,9 @@ function normalizeHg2ValidationErrors(errors: { path: string; code: string; mess
     const rawPath = String(err.path ?? '$');
     const code = String(err.code ?? 'invalid_hg2_audit');
     if (code === 'unexpected_property') {
-      const idx = rawPath.lastIndexOf('.');
-      const parent = idx >= 0 ? rawPath.slice(0, idx) : '$';
-      const safePath = SAFE_SCHEMA_PATH_RE.test(parent) ? parent : '$';
-      return { path: safePath, code, message: 'unexpected property not allowed by schema' };
+      return { path: projectTrustedHg2Path(rawPath), code, message: 'unexpected property not allowed by schema' };
     }
-    const safePath = SAFE_SCHEMA_PATH_RE.test(rawPath) ? rawPath : '$';
+    const safePath = HG2_KNOWN_SCHEMA_PATH_RE.test(rawPath) ? rawPath : projectTrustedHg2Path(rawPath);
     const message = String(err.message ?? '').replace(/[\r\n]+/g, ' ').trim();
     return { path: safePath, code, message };
   });
@@ -165,23 +201,46 @@ function assertExternalReviewRequestPath(reqPath: string): void {
     probe = parent;
   }
   if (hasGitMarker) {
-    const commonRaw = execFileSync('git', ['-C', realCwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+    // R2-P2-04: Scrub all inherited GIT_* variables and enforce --separate-git-dir boundary parity with git_snapshot.py.
+    const cleanGitEnv: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (!k.startsWith('GIT_')) cleanGitEnv[k] = v;
+    }
+    cleanGitEnv.GIT_GRAFT_FILE = '/dev/null';
+    const gitPrefix = ['--no-replace-objects', '-c', 'core.fsmonitor=false', '-C', realCwd];
+    const commonRaw = execFileSync('git', [...gitPrefix, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: cleanGitEnv,
       timeout: 5000,
     }).trim();
-    roots.add(realpathSync(commonRaw));
-    const wtBuf = execFileSync('git', ['-C', realCwd, 'worktree', 'list', '--porcelain', '-z'], {
+    const absGitRaw = execFileSync('git', [...gitPrefix, 'rev-parse', '--absolute-git-dir'], {
+      encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: cleanGitEnv,
+      timeout: 5000,
+    }).trim();
+    const commonDir = realpathSync(commonRaw);
+    const absGitDir = realpathSync(absGitRaw);
+    roots.add(commonDir);
+    roots.add(absGitDir);
+    const wtBuf = execFileSync('git', [...gitPrefix, 'worktree', 'list', '--porcelain', '-z'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: cleanGitEnv,
       timeout: 5000,
     });
     for (const entry of wtBuf.toString('utf8').split('\0\0')) {
       if (!entry) continue;
-      const firstLine = entry.split('\0', 1)[0];
+      const fields = entry.split('\0');
+      const firstLine = fields[0];
       if (!firstLine.startsWith('worktree /')) {
         throw new Error('Unsafe Work review request: cannot establish worktree boundary');
       }
-      roots.add(realpathSync(firstLine.slice('worktree '.length)));
+      const checkout = realpathSync(firstLine.slice('worktree '.length));
+      if (checkout === commonDir && !fields.includes('bare') && absGitDir !== commonDir) {
+        throw new Error('Unsafe Work review request: cannot establish external main worktree boundary');
+      }
+      roots.add(checkout);
     }
   }
   // Check no symlink component exists along reqPath parents.
@@ -213,11 +272,22 @@ function assertHg2RepairInvariance(
   prior: Record<string, JsonValue>[],
   next: Record<string, JsonValue>,
   layer0Ok: boolean,
+  expectedCandidateId: string,
+  expectedReviewer: string,
 ): void {
   for (const prev of prior) {
-    const [lockable, reason] = isHg2AuditCoreLockable(prev, layer0Ok);
+    const [lockable, reason] = isHg2AuditCoreLockable(prev, layer0Ok, expectedCandidateId, expectedReviewer);
     if (!lockable) {
       throw new Error(`HG2 reviewer audit failure: unrepairable initial response (${reason})`);
+    }
+    if (next.schema !== prev.schema) {
+      throw new Hg2DecisionChanged('schema changed');
+    }
+    if (next.candidate_id !== prev.candidate_id) {
+      throw new Hg2DecisionChanged('candidate_id changed');
+    }
+    if (next.reviewer_model !== prev.reviewer_model) {
+      throw new Hg2DecisionChanged('reviewer_model changed');
     }
     const pVerdict = prev.verdict as string;
     if (next.verdict !== pVerdict) {
@@ -328,6 +398,7 @@ function validateChipAuditViaCli(
     encoding: 'utf8' as const,
   };
   let stdout = '';
+  let exitCode = 0;
   try {
     stdout = execFileSync(
       env.PRISM_CLI,
@@ -338,6 +409,7 @@ function validateChipAuditViaCli(
     const e = err as { status?: number | null; signal?: string | null; stdout?: string | Buffer; code?: string };
     if (e.status === 1 && e.stdout && String(e.stdout).trim()) {
       stdout = String(e.stdout);
+      exitCode = 1;
     } else {
       // W1-P1-04: Validator CLI infrastructure failures (exit >= 2, timeout/signal, spawn error) abort immediately with 0 extra LLM calls.
       const reason = e.code ? `spawn=${e.code}` : e.signal ? `signal=${e.signal}` : `exit=${String(e.status)}`;
@@ -350,7 +422,17 @@ function validateChipAuditViaCli(
   } catch {
     throw new Error('HG2 audit validator CLI returned malformed JSON envelope; aborting without retry');
   }
-  if (!record(parsed) || parsed.schema !== 'prism.structured-validation/v1' || typeof parsed.valid !== 'boolean' || !Array.isArray(parsed.errors)) {
+  if (
+    !record(parsed) ||
+    parsed.schema !== 'prism.structured-validation/v1' ||
+    parsed.target_schema !== 'hg2_reviewer_audit' ||
+    typeof parsed.valid !== 'boolean' ||
+    typeof parsed.error_count !== 'number' ||
+    !Number.isInteger(parsed.error_count) ||
+    parsed.error_count < 0 ||
+    typeof parsed.payload_sha256 !== 'string' ||
+    !Array.isArray(parsed.errors)
+  ) {
     throw new Error('HG2 audit validator CLI returned invalid validation envelope; aborting without retry');
   }
   const errors = parsed.errors.map(x => {
@@ -359,6 +441,24 @@ function validateChipAuditViaCli(
     }
     return { path: x.path, code: x.code, message: x.message };
   });
+  // R2-P1-05: Enforce full cross-field consistency between exit code, valid, error_count, errors, and payload_sha256.
+  let expectedSha = '';
+  if (record(candidateAudit)) {
+    try {
+      expectedSha = createHash('sha256').update(canonical(candidateAudit)).digest('hex');
+    } catch {
+      expectedSha = '';
+    }
+  }
+  if (parsed.valid === true) {
+    if (exitCode !== 0 || parsed.error_count !== 0 || errors.length !== 0 || !expectedSha || parsed.payload_sha256 !== expectedSha) {
+      throw new Error('HG2 audit validator CLI returned inconsistent validation envelope; aborting without retry');
+    }
+  } else {
+    if (exitCode !== 1 || parsed.error_count < 1 || errors.length !== Math.min(parsed.error_count, 24) || parsed.payload_sha256 !== '') {
+      throw new Error('HG2 audit validator CLI returned inconsistent validation envelope; aborting without retry');
+    }
+  }
   return {
     valid: parsed.valid === true,
     errors,
@@ -498,8 +598,8 @@ export const prismTapeoutGate: WorkflowFunction = {
         data.facts.layer0_sha256 !== createHash('sha256').update(canonical(data.facts.layer0)).digest('hex'))) {
       throw new Error('Unbound HG2 candidate');
     }
-    // W1-P2-03: Validate all side-effect-free runtime settings BEFORE dry_run returns.
-    if (typeof data.instruction !== 'string' || !data.instruction) {
+    // W1-P2-03 & R2-P2-02: Validate all side-effect-free runtime settings BEFORE dry_run returns.
+    if (typeof data.instruction !== 'string' || !data.instruction.trim()) {
       throw new Error('Missing Work review instruction');
     }
     const instruction = data.instruction;
@@ -507,12 +607,15 @@ export const prismTapeoutGate: WorkflowFunction = {
       throw new Error('Missing chip audit_schema');
     }
     const outputSchema = schema({ audit: data.audit_schema }, 'audit');
+    if (chip && Object.keys((outputSchema.properties ?? {}) as Record<string, unknown>).length === 0) {
+      throw new Error('Empty chip audit_schema');
+    }
     const rawMaxRepairs = process.env.PRISM_HG2_MAX_REPAIRS;
     if (chip && rawMaxRepairs !== undefined && !/^[012]$/.test(rawMaxRepairs.trim())) {
       throw new Error('PRISM_HG2_MAX_REPAIRS must be an integer in [0, 2]');
     }
     const maxRepairs = rawMaxRepairs === undefined ? 2 : Number(rawMaxRepairs.trim());
-    if (chip && (typeof data.facts.reviewer_model !== 'string' || !data.facts.reviewer_model.trim() || data.facts.reviewer_model.trim().length > 120)) {
+    if (chip && (typeof data.facts.reviewer_model !== 'string' || !isValidNonPlaceholderStr(data.facts.reviewer_model, 120))) {
       throw new Error('Invalid or overlong reviewer_model in chip review request');
     }
     if (dryRun) {
@@ -543,7 +646,10 @@ export const prismTapeoutGate: WorkflowFunction = {
     }
 
     // Proposal 1 (K-115): Bounded in-place structural/reference repair (up to 2 retries) with ruling invariance.
-    const layer0Ok = (data.facts.layer0 as Record<string, JsonValue>).all_can_tapeout === true;
+    const layer0Obj = data.facts.layer0 as Record<string, JsonValue>;
+    const layer0Ok = layer0Obj.all_can_tapeout === true;
+    const expectedCandidateId = String(layer0Obj.candidate_id ?? '');
+    const expectedReviewer = String(data.facts.reviewer_model ?? '');
     const priorAttempts: { attempt: number; response: JsonValue; errors: string[] }[] = [];
     const priorPayloads: Record<string, JsonValue>[] = [];
     let attemptData: JsonValue = data.facts;
@@ -563,7 +669,7 @@ export const prismTapeoutGate: WorkflowFunction = {
 
       if (priorPayloads.length > 0) {
         try {
-          assertHg2RepairInvariance(priorPayloads, audit, layer0Ok);
+          assertHg2RepairInvariance(priorPayloads, audit, layer0Ok, expectedCandidateId, expectedReviewer);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const savedPath = saveFailedAuditDiagnostic(pin, [...priorAttempts, { attempt: attempt + 1, response: audit, errors: [msg] }]);
@@ -573,6 +679,11 @@ export const prismTapeoutGate: WorkflowFunction = {
 
       const check = validateChipAuditViaCli(env, path, pin, audit);
       if (check.valid) {
+        const [coreOkFinal, coreReasonFinal] = isHg2AuditCoreLockable(audit, layer0Ok, expectedCandidateId, expectedReviewer);
+        if (!coreOkFinal) {
+          const savedPath = saveFailedAuditDiagnostic(pin, [...priorAttempts, { attempt: attempt + 1, response: audit, errors: [coreReasonFinal] }]);
+          throw new Error(`HG2 reviewer audit failure: ${coreReasonFinal} (saved_response=${savedPath})`);
+        }
         const baseReport: Record<string, JsonValue> = {
           schema: 'prism.chip-review-result/v1',
           request_sha256: pin,
@@ -587,7 +698,7 @@ export const prismTapeoutGate: WorkflowFunction = {
       }
 
       const errMessages = formatHg2ValidationErrors(check.errors);
-      const [coreLockable] = isHg2AuditCoreLockable(audit, layer0Ok);
+      const [coreLockable] = isHg2AuditCoreLockable(audit, layer0Ok, expectedCandidateId, expectedReviewer);
       const isAuditFailure = !coreLockable
         || check.errors.length === 0
         || check.errors.some(e => e.code === 'audit_failure' || !REPAIRABLE_HG2_ERROR_CODES.has(e.code));

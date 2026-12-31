@@ -104,9 +104,10 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
   process.env.PRISM_MODE = 'chip';
   const layer0 = { candidate_id: 'C01', hg1_freeze_intact: true, all_can_tapeout: false };
   const input = { schema: 'prism.chip-review-facts/v1', layer0, reviewer_model: 'test-reviewer' };
+  const validChipSchema = { type: 'object', properties: { schema: { type: 'string' } }, additionalProperties: false };
   const assign = () => {
     const body = canonical({ ...request, schema: 'prism.chip-review-request/v1', facts: input,
-      instruction: 'Inspect the final evidence', audit_schema: {type: 'object', properties: {}, additionalProperties: false},
+      instruction: 'Inspect the final evidence', audit_schema: validChipSchema,
       facts_sha256: sha(canonical(input)) });
     writeFileSync(file, body);
     process.env.PRISM_WORK_REVIEW_SHA256 = sha(body);
@@ -219,17 +220,19 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
     /DecisionChanged/,
   );
 
-  // W1-P2-01: reviewer_model typo missing thinking suffix enters bounded repair cleanly.
+  // R2-P1-02: Mismatched reviewer_model MUST abort immediately with 1 agent call (not enter repair).
   let modelCall = 0;
-  const modelRepaired = await prismTapeoutGate.run(assign(), {
-    ...bridge,
-    agent: async () => {
-      modelCall++;
-      return modelCall === 1 ? { ...response, reviewer_model: 'wrong-alias' } : response;
-    },
-  });
-  assert.equal(modelCall, 2);
-  assert.equal(modelRepaired.report.audit.reviewer_model, response.reviewer_model);
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async () => {
+        modelCall++;
+        return { ...response, reviewer_model: 'wrong-alias' };
+      },
+    }),
+    /HG2 reviewer audit failure/,
+  );
+  assert.equal(modelCall, 1);
 
   // W1-P2-03.1: Placeholder finding summary aborts immediately without wasting repair retries.
   let phCalls = 0;
@@ -269,7 +272,7 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
   // W1-P3-02 (Round 2): Update 178 KiB test assertions cleanly; also verify all Wave 1 Round 2 TS invariants.
   // Shared fixture verification (W1-P1-01..03, W1-P1-04, W1-P1-02, W1-P1-08, W1-P2-02, W1-P2-03, W1-P2-05).
   const sharedCases = JSON.parse(readFileSync(new URL('../../prism-cli/tests/fixtures/hg2_audit_wave1_cases.json', import.meta.url), 'utf8'));
-  const remapModel = obj => (obj && typeof obj === 'object' && !Array.isArray(obj) && Object.hasOwn(obj, 'reviewer_model')
+  const remapModel = (obj, keepModel = false) => (!keepModel && obj && typeof obj === 'object' && !Array.isArray(obj) && Object.hasOwn(obj, 'reviewer_model')
     ? { ...obj, reviewer_model: input.reviewer_model }
     : obj);
   const w1ValidBlock = remapModel(sharedCases.valid_block);
@@ -280,14 +283,14 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
     const l0Pass = { candidate_id: 'C01', hg1_freeze_intact: true, all_can_tapeout: true };
     const inPass = { schema: 'prism.chip-review-facts/v1', layer0: l0Pass, layer0_sha256: sha(canonical(l0Pass)), reviewer_model: input.reviewer_model };
     const body = canonical({ ...request, schema: 'prism.chip-review-request/v1', facts: inPass,
-      instruction: 'Inspect the final evidence', audit_schema: {type: 'object', properties: {}, additionalProperties: false},
+      instruction: 'Inspect the final evidence', audit_schema: validChipSchema,
       facts_sha256: sha(canonical(inPass)) });
     writeFileSync(file, body);
     process.env.PRISM_WORK_REVIEW_SHA256 = sha(body);
     return { work_review_sha256: sha(body) };
   };
 
-  // W1-P1-03 & W1-P1-01: Every unrepairable/incomplete initial case terminates after EXACTLY 1 agent() call.
+  // W1-P1-03, W1-P1-01, R2-P1-02, R2-P1-04: Every unrepairable/incomplete/placeholder case terminates after EXACTLY 1 agent() call.
   for (const uc of sharedCases.unrepairable_cases) {
     let uCalls = 0;
     const expectedErr = uc.name === 'null_response'
@@ -295,18 +298,69 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
       : /HG2 reviewer audit failure/;
     const reqArgs = uc.name === 'empty_block' ? assignPass() : assign();
     await assert.rejects(
-      prismTapeoutGate.run(reqArgs, { ...bridge, agent: async () => { uCalls++; return remapModel(uc.payload); } }),
+      prismTapeoutGate.run(reqArgs, { ...bridge, agent: async () => { uCalls++; return remapModel(uc.payload, uc.keep_model === true); } }),
       expectedErr,
       `expected immediate audit failure for ${uc.name}`,
     );
     assert.equal(uCalls, 1, `expected 1 agent call for ${uc.name}`);
   }
 
-  // W1-P1-04: Validator CLI infrastructure failures (exit 2, malformed JSON, missing binary) abort with 0 extra LLM calls.
+  // R2-P1-01: Dotted/array-like/nested unknown property names MUST NOT leak into repair prompt banner!
+  for (const ucase of sharedCases.unknown_property_cases) {
+    let uCall = 0;
+    let repairPrompt = '';
+    const badObj = ucase.parent === 'root'
+      ? { ...w1ValidBlock, [ucase.key]: 1 }
+      : { ...w1ValidBlock, findings: [{ ...w1ValidBlock.findings[0], [ucase.key]: 1 }] };
+    const repairedU = await prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async (p) => {
+        uCall++;
+        if (uCall === 2) repairPrompt = p;
+        return uCall === 1 ? badObj : w1ValidBlock;
+      },
+    });
+    assert.equal(uCall, 2);
+    assert.deepEqual(repairedU.report.audit, w1ValidBlock);
+    assert.ok(repairPrompt.includes(`- ${ucase.expected_path} [unexpected_property]`), `missing safe path for ${ucase.name}`);
+    const bannerPart = repairPrompt.slice(0, repairPrompt.lastIndexOf('\n'));
+    for (const tok of ucase.forbidden_tokens) {
+      assert.ok(!bannerPart.includes(tok), `forbidden token ${tok} leaked into banner for ${ucase.name}`);
+    }
+  }
+
+  // R2-P2-07: Non-BMP Unicode rationale (152 code points) repairs cleanly in 2 calls; 301 code points fails immediately!
+  const u152 = sharedCases.unicode_rationale_cases.valid_152_cp;
+  let u152Calls = 0;
+  const u152Res = await prismTapeoutGate.run(assign(), {
+    ...bridge,
+    agent: async () => {
+      u152Calls++;
+      return u152Calls === 1 ? { ...w1BadWid, rationale: u152 } : { ...w1ValidBlock, rationale: u152 };
+    },
+  });
+  assert.equal(u152Calls, 2);
+  assert.equal(u152Res.report.audit.rationale, u152);
+  let u301Calls = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async () => { u301Calls++; return { ...w1BadWid, rationale: '🔍'.repeat(301) }; },
+    }),
+    /HG2 reviewer audit failure/,
+  );
+  assert.equal(u301Calls, 1);
+
+  // W1-P1-04 & R2-P1-05: Validator CLI failures AND contradictory envelopes abort with 0 extra LLM calls.
   const savedCli = process.env.PRISM_CLI;
+  const envBase = (obj) => `#!/bin/sh\ncat <<'EOF'\n${JSON.stringify(obj)}\nEOF\n`;
   for (const [label, scriptBody] of [
     ['exit2', '#!/bin/sh\necho "diagnosis unavailable" >&2\nexit 2\n'],
     ['malformed_json', '#!/bin/sh\necho "NOT-JSON"\nexit 0\n'],
+    ['exit1_valid_true', `${envBase({ schema: 'prism.structured-validation/v1', target_schema: 'hg2_reviewer_audit', valid: true, error_count: 1, payload_sha256: '', errors: [{ path: '$', code: 'x', message: 'm' }] })}exit 1\n`],
+    ['wrong_target_schema', `${envBase({ schema: 'prism.structured-validation/v1', target_schema: 'work_audit', valid: false, error_count: 1, payload_sha256: '', errors: [{ path: '$', code: 'invalid_hg2_audit', message: 'm' }] })}exit 1\n`],
+    ['bad_payload_sha', `${envBase({ schema: 'prism.structured-validation/v1', target_schema: 'hg2_reviewer_audit', valid: true, error_count: 0, payload_sha256: '0'.repeat(64), errors: [] })}exit 0\n`],
+    ['missing_envelope_fields', `${envBase({ schema: 'prism.structured-validation/v1', valid: true, errors: [] })}exit 0\n`],
   ]) {
     const badCli = join(temp, `bad-cli-${label}`);
     writeFileSync(badCli, scriptBody, { mode: 0o700 });
@@ -316,6 +370,7 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
     await assert.rejects(
       prismTapeoutGate.run(assign(), { ...bridge, agent: async (p) => { cCalls++; promptsSeen.push(p); return w1ValidBlock; } }),
       /validator CLI/,
+      `expected CLI abort for ${label}`,
     );
     assert.equal(cCalls, 1, `CLI failure ${label} must not trigger extra LLM calls`);
     assert.ok(!promptsSeen.join('\n').includes('diagnosis unavailable'));
@@ -355,11 +410,11 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
     /dry_run/,
   );
 
-  // W1-P2-03: dry_run: true rejects missing instruction, missing audit_schema, and bad PRISM_HG2_MAX_REPAIRS!
+  // W1-P2-03 & R2-P2-02: dry_run: true rejects missing/whitespace instruction, missing/empty audit_schema, and bad PRISM_HG2_MAX_REPAIRS!
   const assignCustom = (overrides = {}, removeKeys = []) => {
     const obj = {
       ...request, schema: 'prism.chip-review-request/v1', facts: input,
-      instruction: 'Inspect the final evidence', audit_schema: {type: 'object', properties: {}, additionalProperties: false},
+      instruction: 'Inspect the final evidence', audit_schema: validChipSchema,
       facts_sha256: sha(canonical(input)),
       ...overrides,
     };
@@ -370,7 +425,10 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
     return { work_review_sha256: sha(body) };
   };
   await assert.rejects(prismTapeoutGate.run({ ...assignCustom({}, ['instruction']), dry_run: true }, bridge), /instruction/);
+  await assert.rejects(prismTapeoutGate.run({ ...assignCustom({ instruction: '   ' }), dry_run: true }, bridge), /instruction/);
   await assert.rejects(prismTapeoutGate.run({ ...assignCustom({}, ['audit_schema']), dry_run: true }, bridge), /audit_schema/);
+  await assert.rejects(prismTapeoutGate.run({ ...assignCustom({ audit_schema: {} }), dry_run: true }, bridge), /Missing CLI schema: audit|audit_schema/);
+  await assert.rejects(prismTapeoutGate.run({ ...assignCustom({ audit_schema: { type: 'object', properties: {}, additionalProperties: false } }), dry_run: true }, bridge), /audit_schema/);
   process.env.PRISM_HG2_MAX_REPAIRS = '3';
   await assert.rejects(prismTapeoutGate.run({ ...assign(), dry_run: true }, bridge), /PRISM_HG2_MAX_REPAIRS/);
   delete process.env.PRISM_HG2_MAX_REPAIRS;
@@ -385,14 +443,22 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
   execFileSync('git', ['-C', fakeChip, 'add', 'README.md']);
   execFileSync('git', ['-C', fakeChip, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-q', '-m', 'init']);
   execFileSync('git', ['-C', fakeChip, 'worktree', 'add', '-q', '-b', 'wt1', fakeLinkedWt]);
+  // R2-P2-04: Poisoned inherited GIT_DIR/GIT_WORK_TREE MUST NOT bypass linked-worktree rejection!
+  const poisonRepo = join(temp, 'poison-repo');
+  mkdirSync(poisonRepo);
+  execFileSync('git', ['init', '-q', poisonRepo]);
   const validReqBytes = canonical({
     ...request, schema: 'prism.chip-review-request/v1', facts: input,
-    instruction: 'Inspect the final evidence', audit_schema: {type: 'object', properties: {}, additionalProperties: false},
+    instruction: 'Inspect the final evidence', audit_schema: validChipSchema,
     facts_sha256: sha(canonical(input)),
   });
   const prevWrFile = process.env.PRISM_WORK_REVIEW_FILE;
   const prevWrPin = process.env.PRISM_WORK_REVIEW_SHA256;
+  const prevGitDir = process.env.GIT_DIR;
+  const prevGitWt = process.env.GIT_WORK_TREE;
   process.chdir(fakeChip);
+  process.env.GIT_DIR = join(poisonRepo, '.git');
+  process.env.GIT_WORK_TREE = poisonRepo;
   try {
     for (const badPath of [join(fakeChip, 'req.json'), join(fakeLinkedWt, 'req.json'), join(fakeChip, '.git', 'req.json')]) {
       writeFileSync(badPath, validReqBytes, { mode: 0o600 });
@@ -409,6 +475,10 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
     process.chdir(savedCwd);
     process.env.PRISM_WORK_REVIEW_FILE = prevWrFile;
     process.env.PRISM_WORK_REVIEW_SHA256 = prevWrPin;
+    if (prevGitDir === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = prevGitDir;
+    if (prevGitWt === undefined) delete process.env.GIT_WORK_TREE;
+    else process.env.GIT_WORK_TREE = prevGitWt;
   }
 
   // W1-P2-05: Strict isolated HOME rejects non-existent and world-writable directories with 0 agent calls!

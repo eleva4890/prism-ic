@@ -22,47 +22,88 @@ def request(candidate, build, tile, receipts):
     return assurance.review_request(facts, candidate['engine_sha'], candidate['ci_sha'])
 
 
-def _inspect(root, run, data, raw, *, chip_models=None):
-    state = parse_metadata(raw['state.json'])
-    snapshot = parse_json(raw['snapshot.json'])
-    journal = parse_json(raw['journal.json'])
-    result = parse_json(raw['result.json'])
-    intake.foreground(state, snapshot, journal, root, run)
-    models = MODELS if chip_models is None else chip_models
-    model = assurance.independent_reviewer(models)
-    request_sha = digest(data)
-
-    # Proposal 2 (K-117): Granular diagnostics naming exact condition, expected, and actual values.
-    if raw['workflow.js'] != WRAPPER.encode() or snapshot['script'] != WRAPPER:
+def validate_work_review_structure(
+    run: Path,
+    raw_wf: bytes,
+    state: dict,
+    snapshot: dict,
+    journal: dict,
+    result: dict,
+    *,
+    expected_request_sha: str | None = None,
+    chip_mode: bool | None = None,
+) -> dict:
+    """Shared structural validator called by both handoff.selected() and Gatekeeper _inspect()."""
+    if raw_wf != WRAPPER.encode() or snapshot.get('script') != WRAPPER:
         raise ValueError('unexpected foreground Work review [workflow_wrapper]: wrapper script mismatch')
-    if state['workflowName'] != 'tapeout-gate' or snapshot['metadata']['name'] != state['workflowName']:
+    if state.get('id') != run.name or state.get('sessionId') != run.parent.parent.name:
+        raise ValueError('unexpected foreground Work review [session_id]: run id or session id mismatch')
+    if 'parentRunId' in state or 'retry' in state:
+        raise ValueError('unexpected foreground Work review [standalone_run]: parentRunId or retry present')
+    if state.get('workflowName') != 'tapeout-gate' or snapshot.get('metadata', {}).get('name') != 'tapeout-gate':
         raise ValueError(
             f'unexpected foreground Work review [workflow_name]: expected tapeout-gate, actual {state.get("workflowName")!r}'
         )
-    if 'parentRunId' in state or 'retry' in state:
-        raise ValueError('unexpected foreground Work review [standalone_run]: parentRunId or retry present')
-    if snapshot['args'] != {'work_review_sha256': request_sha}:
+    if snapshot.get('identityVersion') != 6:
         raise ValueError(
-            f'unexpected foreground Work review [request_sha256]: expected {request_sha}, actual {snapshot.get("args")!r}'
+            f'unexpected foreground Work review [identity_version]: expected 6, actual {snapshot.get("identityVersion")!r}'
         )
-    if snapshot['modelAliases'] != models or snapshot['settings']['modelAliases'] != models:
-        raise ValueError('unexpected foreground Work review [model_aliases]: aliases differ from pinned models')
-    # Pi omits scriptCalls until its first script tool or shell call.
-    if snapshot['tools'] != []:
+    delivery = state.get('delivery')
+    if (
+        snapshot.get('launchMode') != 'foreground'
+        or not isinstance(delivery, dict)
+        or delivery.get('mode') != 'foreground'
+        or delivery.get('state') != 'delivered'
+    ):
+        raise ValueError(f'unexpected foreground Work review [delivery_mode]: actual {delivery!r}')
+    if state.get('state') != 'completed':
+        raise ValueError(f'unexpected foreground Work review [run_state]: expected completed, actual {state.get("state")!r}')
+    if snapshot.get('tools') != []:
         raise ValueError(
-            f'unexpected foreground Work review [foreground_tools]: expected [] (start Pi with --tools workflow), actual {snapshot["tools"]!r}'
+            f'unexpected foreground Work review [foreground_tools]: expected [] (start Pi with --tools workflow), actual {snapshot.get("tools")!r}'
         )
     if state.get('scriptCalls', []) != []:
         raise ValueError(
             f'unexpected foreground Work review [script_calls]: expected [], actual {state.get("scriptCalls")!r}'
         )
+    if journal.get('awaiting') != {} or journal.get('decisions') != {}:
+        raise ValueError('unexpected foreground Work review [journal_clean]: pending awaiting/decisions present')
+
+    if not isinstance(result, dict):
+        raise ValueError('unexpected foreground Work review [result_shape]: result must be JSON object')
+    fields(result, {'report', 'archive'}, 'review result')
+    if result['archive'] != {} or not isinstance(result['report'], dict):
+        raise ValueError('unexpected foreground Work review [result_shape]: invalid report or archive')
+    report = result['report']
+    report_schema = report.get('schema')
+    if report_schema not in ('prism.work-review-result/v1', 'prism.chip-review-result/v1'):
+        raise ValueError(f'unexpected foreground Work review [report_schema]: actual {report_schema!r}')
+    is_chip = report_schema == 'prism.chip-review-result/v1'
+    if chip_mode is not None and is_chip != chip_mode:
+        raise ValueError('unexpected foreground Work review [report_schema]: mode mismatch')
+    req_sha = hex_digest(report.get('request_sha256'), 'request_sha256')
+    if expected_request_sha is not None and req_sha != expected_request_sha:
+        raise ValueError(
+            f'unexpected foreground Work review [request_sha256]: expected {expected_request_sha}, actual {req_sha}'
+        )
+    if snapshot.get('args') != {'work_review_sha256': req_sha}:
+        raise ValueError(
+            f'unexpected foreground Work review [request_sha256]: expected {req_sha}, actual {snapshot.get("args")!r}'
+        )
+    hex_digest(report.get('facts_sha256'), 'facts_sha256')
+    if not isinstance(report.get('audit'), dict):
+        raise ValueError('unexpected foreground Work review [report_audit]: missing audit object')
 
     raw_budget_snap = snapshot.get('budget')
     raw_budget_state = state.get('budget')
     if canonical(raw_budget_snap) != canonical(raw_budget_state):
         raise ValueError('unexpected foreground Work review [agent_budget]: snapshot and state budgets differ')
-    budget_hard = raw_budget_state.get('agentLaunches', {}).get('hard') if isinstance(raw_budget_state, dict) else None
-    allowed_budgets = (1,) if chip_models is None else (1, 2, 3)
+    budget_hard = (
+        raw_budget_state.get('agentLaunches', {}).get('hard')
+        if isinstance(raw_budget_state, dict) and isinstance(raw_budget_state.get('agentLaunches'), dict)
+        else None
+    )
+    allowed_budgets = (1, 2, 3) if is_chip else (1,)
     if (
         type(budget_hard) is not int
         or budget_hard not in allowed_budgets
@@ -71,29 +112,90 @@ def _inspect(root, run, data, raw, *, chip_models=None):
         raise ValueError(
             f'unexpected foreground Work review [agent_budget]: expected hard in {allowed_budgets}, actual {raw_budget_state!r}'
         )
+    assert isinstance(budget_hard, int)
 
-    launches = state['usage']['agentLaunches']
+    launches = state.get('usage', {}).get('agentLaunches') if isinstance(state.get('usage'), dict) else None
     if type(launches) is not int or not (1 <= launches <= budget_hard):
         raise ValueError(
             f'unexpected foreground Work review [agent_launches]: expected 1..{budget_hard}, actual {launches!r}'
         )
-    agents = state['agents']
+    assert isinstance(launches, int)
+    agents = state.get('agents')
     if not isinstance(agents, list) or len(agents) != launches:
         raise ValueError(
             f'unexpected foreground Work review [agents_count]: expected {launches}, actual {len(agents) if isinstance(agents, list) else type(agents).__name__}'
         )
-    sessions_all = state['agentSessions']
+    sessions_all = state.get('agentSessions')
     if not isinstance(sessions_all, list) or len(sessions_all) != launches:
         raise ValueError(
             f'unexpected foreground Work review [agent_sessions]: expected {launches} sessions, actual {len(sessions_all) if isinstance(sessions_all, list) else type(sessions_all).__name__}'
         )
 
-    actual_prior = None
-    if launches > 1:
-        actual_prior = result['report'].get('prior_attempts')
+    agent_configs = snapshot.get('agentConfigurations')
+    if not isinstance(agent_configs, dict):
+        raise ValueError('unexpected Work reviewer [agent_configs]: missing agentConfigurations')
+    agent_keys: list[str] = []
+    seen_sessions: list[dict] = []
+    for idx, agent in enumerate(agents):
+        if not isinstance(agent, dict):
+            raise ValueError(f'unexpected Work reviewer [agent_shape]: invalid agent on attempt {idx + 1}')
+        expected_label = LABEL if idx == 0 else f'{LABEL}_repair_{idx}'
+        key = agent.get('resultPath')
         if (
-            chip_models is None
-            or result['report'].get('attempts_used') != launches
+            not isinstance(key, str)
+            or not key.startswith('agent/')
+            or agent.get('label') != expected_label
+            or agent.get('name') != expected_label
+            or key not in agent_configs
+        ):
+            raise ValueError(
+                f'unexpected Work reviewer [agent_label]: expected {expected_label!r}, actual {agent.get("label")!r}'
+            )
+        if (
+            agent.get('state') != 'completed'
+            or type(agent.get('attempts')) is not int
+            or agent['attempts'] != 1
+            or agent.get('tools') != []
+            or agent.get('toolCalls') != []
+        ):
+            raise ValueError(f'unexpected Work reviewer [agent_shape]: invalid execution state on attempt {idx + 1}')
+        att_list = agent.get('attemptDetails')
+        if not isinstance(att_list, list) or len(att_list) != 1 or not isinstance(att_list[0], dict):
+            raise ValueError(f'unexpected Work reviewer [session]: invalid attemptDetails on attempt {idx + 1}')
+        att = att_list[0]
+        sess = att.get('session')
+        if (
+            type(att.get('attempt')) is not int
+            or att['attempt'] != 1
+            or att.get('error') is not None
+            or att.get('transport') != 'local'
+            or not isinstance(sess, dict)
+            or sess.get('transport') != 'local'
+            or not isinstance(sess.get('sessionId'), str)
+            or not sess['sessionId'].strip()
+        ):
+            raise ValueError(f'unexpected Work reviewer [session]: invalid session on attempt {idx + 1}')
+        seen_sessions.append(sess)
+        agent_keys.append(key)
+
+    if set(agent_configs.keys()) != set(agent_keys):
+        raise ValueError('unexpected Work reviewer [agent_configs]: mismatch against executed agents')
+    if canonical(sessions_all) != canonical(seen_sessions):
+        raise ValueError('unexpected Work reviewer [sessions_mismatch]')
+    if len({s['sessionId'] for s in seen_sessions}) != launches:
+        raise ValueError('unexpected Work reviewer [session_reuse]: distinct sessionId required per attempt')
+
+    actual_prior = None
+    if launches == 1:
+        fields(report, {'schema', 'request_sha256', 'facts_sha256', 'audit'}, 'report')
+    else:
+        if not is_chip:
+            raise ValueError('different Work review output [prior_attempts]')
+        fields(report, {'schema', 'request_sha256', 'facts_sha256', 'audit', 'attempts_used', 'prior_attempts'}, 'report')
+        actual_prior = report['prior_attempts']
+        if (
+            type(report['attempts_used']) is not int
+            or report['attempts_used'] != launches
             or not isinstance(actual_prior, list)
             or len(actual_prior) != launches - 1
         ):
@@ -109,6 +211,62 @@ def _inspect(root, run, data, raw, *, chip_models=None):
                 or any(not isinstance(e, str) or not e or '\n' in e or '\r' in e for e in p_errs)
             ):
                 raise ValueError('different Work review output [prior_attempts]')
+
+    entries = journal.get('completed')
+    if not isinstance(entries, dict):
+        raise ValueError('different Work review output [journal_completed]')
+    expected_journal_keys = {*agent_keys, 'function/prismTapeoutGate/1'}
+    fields(entries, expected_journal_keys, 'review journal')
+    for k_path in expected_journal_keys:
+        entry = entries[k_path]
+        if not isinstance(entry, dict) or entry.get('path') != k_path or 'value' not in entry:
+            raise ValueError('different Work review output [journal_completed]')
+    if canonical(entries['function/prismTapeoutGate/1']['value']) != canonical(result):
+        raise ValueError('different Work review output [journal_result]')
+    if canonical(entries[agent_keys[-1]]['value']) != canonical(report['audit']):
+        raise ValueError('different Work review output [journal_audit]')
+    if actual_prior is not None:
+        for i in range(launches - 1):
+            if canonical(entries[agent_keys[i]]['value']) != canonical(actual_prior[i]['response']):
+                raise ValueError('different Work review output [prior_attempts]')
+    return {
+        'launches': launches,
+        'budget_hard': budget_hard,
+        'agent_keys': agent_keys,
+        'actual_prior': actual_prior,
+        'report': report,
+        'request_sha256': req_sha,
+    }
+
+
+def _inspect(root, run, data, raw, *, chip_models=None):
+    state = parse_metadata(raw['state.json'])
+    snapshot = parse_json(raw['snapshot.json'])
+    journal = parse_json(raw['journal.json'])
+    result = parse_json(raw['result.json'])
+    intake.foreground(state, snapshot, journal, root, run)
+    models = MODELS if chip_models is None else chip_models
+    model = assurance.independent_reviewer(models)
+    request_sha = digest(data)
+
+    # Proposal 2 (K-117) & R2-P2-03: Shared structural check identical to handoff.selected().
+    meta = validate_work_review_structure(
+        run,
+        raw['workflow.js'],
+        state,
+        snapshot,
+        journal,
+        result,
+        expected_request_sha=request_sha,
+        chip_mode=(chip_models is not None),
+    )
+    if snapshot['modelAliases'] != models or snapshot['settings']['modelAliases'] != models:
+        raise ValueError('unexpected foreground Work review [model_aliases]: aliases differ from pinned models')
+
+    launches = meta['launches']
+    actual_prior = meta['actual_prior']
+    agents = state['agents']
+    sessions_all = state['agentSessions']
 
     entries = journal['completed']
     agent_keys: list[str] = []
@@ -203,6 +361,7 @@ def _inspect(root, run, data, raw, *, chip_models=None):
                 if (
                     p_data['facts_sha256'] != data['facts_sha256']
                     or canonical(p_data['facts']) != canonical(data['facts'])
+                    or type(p_data['repair_attempt']) is not int
                     or p_data['repair_attempt'] != idx + 1
                     or canonical(p_data['previous_response']) != canonical(raw_attempts[idx])
                     or canonical(p_data['validation_errors']) != canonical(expected_err_strs)

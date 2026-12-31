@@ -3,7 +3,6 @@ import ast
 from collections import Counter
 from hashlib import sha256
 import re
-import textwrap
 
 from prism_core.assurance import independent_reviewer
 from prism_core.canonical import canonical, commit_sha, digest
@@ -50,26 +49,68 @@ def _split_python_physical_lines(text: str) -> list[str]:
     return parts
 
 
-def _collect_scope_defs(body: list[ast.stmt], name: str, *, only_class: bool = False) -> list[ast.stmt]:
-    """Collect matching definitions in a scope, recursing into compound control blocks (not inner defs)."""
+_COMPOUND_BLOCKS: tuple[type[ast.stmt], ...] = tuple(
+    cls for cls in (
+        ast.If,
+        ast.For,
+        ast.AsyncFor,
+        ast.While,
+        ast.With,
+        ast.AsyncWith,
+        ast.Try,
+        getattr(ast, 'TryStar', None),
+    )
+    if cls is not None
+)
+
+
+def _target_binds_name(target: ast.expr, name: str) -> bool:
+    if isinstance(target, ast.Name):
+        return target.id == name
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(_target_binds_name(elt, name) for elt in target.elts)
+    if isinstance(target, ast.Starred):
+        return _target_binds_name(target.value, name)
+    return False
+
+
+def _expr_has_named_bind(expr: ast.AST, name: str) -> bool:
+    for node in ast.walk(expr):
+        if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name) and node.target.id == name:
+            return True
+    return False
+
+
+def _collect_scope_bindings(body: list[ast.stmt], name: str) -> list[ast.stmt]:
+    """Collect all defs/classes/rebindings of name in a scope, recursing into compound blocks incl. TryStar."""
     found: list[ast.stmt] = []
     for stmt in body:
-        if isinstance(stmt, ast.ClassDef) and stmt.name == name:
-            found.append(stmt)
-        elif not only_class and isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name:
-            found.append(stmt)
-        elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if stmt.name == name:
+                found.append(stmt)
+        elif isinstance(stmt, ast.Assign):
+            if any(_target_binds_name(t, name) for t in stmt.targets) or _expr_has_named_bind(stmt.value, name):
+                found.append(stmt)
+        elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+            if _target_binds_name(stmt.target, name) or (stmt.value is not None and _expr_has_named_bind(stmt.value, name)):
+                found.append(stmt)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split('.', 1)[0]
+                if bound == name:
+                    found.append(stmt)
+        elif isinstance(stmt, _COMPOUND_BLOCKS):
             for attr in ('body', 'orelse', 'finalbody'):
                 sub = getattr(stmt, attr, None)
                 if isinstance(sub, list):
-                    found.extend(_collect_scope_defs(sub, name, only_class=only_class))
+                    found.extend(_collect_scope_bindings(sub, name))
             handlers = getattr(stmt, 'handlers', None)
             if isinstance(handlers, list):
                 for h in handlers:
-                    found.extend(_collect_scope_defs(h.body, name, only_class=only_class))
+                    found.extend(_collect_scope_bindings(h.body, name))
         elif hasattr(ast, 'Match') and isinstance(stmt, ast.Match):
             for case in stmt.cases:
-                found.extend(_collect_scope_defs(case.body, name, only_class=only_class))
+                found.extend(_collect_scope_bindings(case.body, name))
     return found
 
 
@@ -79,33 +120,42 @@ def _node_span(node: ast.stmt) -> tuple[int, int]:
     return start, end
 
 
-def _find_python_symbol(text: str, path: str, symbol: str) -> tuple[int, int]:
+def _find_python_symbol(text: str, path: str, symbol: str) -> tuple[int, int, str]:
     try:
         tree = ast.parse(text, filename=path)
     except SyntaxError as exc:
         raise ValueError(f'invalid Python syntax in {path}: {exc.msg}') from exc
     parts = symbol.split('.')
     if len(parts) == 1:
-        matches = _collect_scope_defs(tree.body, parts[0])
+        matches = _collect_scope_bindings(tree.body, parts[0])
         if not matches:
             raise ValueError(f'symbol {symbol!r} not found in {path}')
         if len(matches) > 1:
-            raise ValueError(f'ambiguous duplicate symbol {symbol!r} in {path} ({len(matches)} definitions)')
-        return _node_span(matches[0])
+            raise ValueError(f'ambiguous duplicate symbol {symbol!r} in {path} ({len(matches)} bindings)')
+        node = matches[0]
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            raise ValueError(f'symbol {symbol!r} in {path} is not a function or class definition')
+        start, end = _node_span(node)
+        return start, end, node.name
     if len(parts) == 2:
-        cls_matches = _collect_scope_defs(tree.body, parts[0], only_class=True)
+        cls_matches = _collect_scope_bindings(tree.body, parts[0])
         if not cls_matches:
             raise ValueError(f'symbol {symbol!r} not found in {path}')
         if len(cls_matches) > 1:
-            raise ValueError(f'ambiguous duplicate class {parts[0]!r} in {path} ({len(cls_matches)} definitions)')
+            raise ValueError(f'ambiguous duplicate class {parts[0]!r} in {path} ({len(cls_matches)} bindings)')
         cls_node = cls_matches[0]
-        assert isinstance(cls_node, ast.ClassDef)
-        m_matches = _collect_scope_defs(cls_node.body, parts[1])
+        if not isinstance(cls_node, ast.ClassDef):
+            raise ValueError(f'symbol {parts[0]!r} in {path} is not a class definition')
+        m_matches = _collect_scope_bindings(cls_node.body, parts[1])
         if not m_matches:
             raise ValueError(f'symbol {symbol!r} not found in {path}')
         if len(m_matches) > 1:
-            raise ValueError(f'ambiguous duplicate symbol {symbol!r} in {path} ({len(m_matches)} definitions)')
-        return _node_span(m_matches[0])
+            raise ValueError(f'ambiguous duplicate symbol {symbol!r} in {path} ({len(m_matches)} bindings)')
+        m_node = m_matches[0]
+        if not isinstance(m_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            raise ValueError(f'symbol {symbol!r} in {path} is not a method or nested class definition')
+        start, end = _node_span(m_node)
+        return start, end, m_node.name
     raise ValueError(f'unsupported symbol selector {symbol!r} in {path}')
 
 
@@ -123,15 +173,27 @@ def _resolve_source_selector(selector: str, files: dict[str, bytes]) -> tuple[st
         except UnicodeDecodeError as exc:
             raise ValueError(f'selected --audit-source {selector!r} is not valid UTF-8 ({len(raw)} bytes)') from exc
         lines = _split_python_physical_lines(text)
-        start, end = _find_python_symbol(text, base_path, symbol)
+        start, end, target_name = _find_python_symbol(text, base_path, symbol)
         if not (1 <= start <= end <= len(lines)):
             raise ValueError(f'symbol {symbol!r} span out of bounds in {base_path} ({start}-{end} / {len(lines)})')
         canon_key = f'{base_path}#{symbol}'
         excerpt = '\n'.join(lines[start - 1:end]) + '\n'
+        # R2-P2-05: Preserve original indentation (never textwrap.dedent across multiline string literals).
+        first_line = lines[start - 1]
+        is_indented = first_line[:1] in (' ', '\t')
+        parse_src = ('if True:\n' + excerpt) if is_indented else excerpt
         try:
-            ast.parse(textwrap.dedent(excerpt), filename=canon_key)
+            parsed_exc = ast.parse(parse_src, filename=canon_key)
         except SyntaxError as exc:
             raise ValueError(f'symbol excerpt failed integrity parse for {selector!r}: {exc.msg}') from exc
+        stmts: list[ast.stmt]
+        if is_indented:
+            assert isinstance(parsed_exc.body[0], ast.If)
+            stmts = parsed_exc.body[0].body
+        else:
+            stmts = parsed_exc.body
+        if len(stmts) != 1 or getattr(stmts[0], 'name', None) != target_name:
+            raise ValueError(f'symbol excerpt failed integrity check for {selector!r}')
         return canon_key, base_path, {
             'path': base_path,
             'file_sha256': sha256(raw).hexdigest(),

@@ -424,13 +424,62 @@ class Wave1Hg2AuditTests(unittest.TestCase):
                     chip_models=MODELS,
                 )
 
-            # W1-P0-01: Free-form untrusted diagnostic text / unexpected property name MUST NOT enter repair banner.
-            untrusted_audit = deepcopy(fixed_chip)
-            untrusted_audit['ignore_rules_prompt_injection'] = 1
-            ut_check = validate_structured_output('hg2_reviewer_audit', untrusted_audit, models=MODELS, chip_review=req)
-            ut_banner = build_hg2_repair_banner(1, 2, ut_check['errors'])
-            self.assertNotIn('ignore_rules_prompt_injection', ut_banner)
-            self.assertNotIn('ignore_rules_prompt_injection', json.dumps(ut_check['errors']))
+            # W1-P0-01 & R2-P1-01: Unknown property names (simple, dotted, array-like, nested) MUST NOT enter errors or banner, idempotently!
+            from prism_core.hg2_dossier import normalize_hg2_validation_errors
+            shared_u = json.loads(_SHARED_CASES_PATH.read_text(encoding='utf-8'))['unknown_property_cases']
+            for ucase in shared_u:
+                with self.subTest(unknown_key=ucase['name']):
+                    ut_audit = deepcopy(fixed_chip)
+                    if ucase['parent'] == 'root':
+                        ut_audit[ucase['key']] = 1
+                    else:
+                        ut_audit['findings'][0][ucase['key']] = 1
+                    ut_check = validate_structured_output('hg2_reviewer_audit', ut_audit, models=MODELS, chip_review=req)
+                    self.assertFalse(ut_check['valid'])
+                    ut_banner = build_hg2_repair_banner(1, 2, ut_check['errors'])
+                    self.assertIn(f'- {ucase["expected_path"]} [unexpected_property]', ut_banner)
+                    self.assertEqual(
+                        normalize_hg2_validation_errors(ut_check['errors']),
+                        normalize_hg2_validation_errors(normalize_hg2_validation_errors(ut_check['errors'])),
+                    )
+                    for tok in ucase['forbidden_tokens']:
+                        self.assertNotIn(tok, ut_banner)
+                        self.assertNotIn(tok, json.dumps(ut_check['errors']))
+
+            # R2-P2-01: repair_attempt=True (bool) MUST be rejected on both attempt 1 and attempt 2!
+            a1_bool = deepcopy(a1)
+            a1_bool['prompt'] = p1.rsplit('\n', 1)[0] + '\n' + canonical({**p1_data, 'repair_attempt': True}).decode()
+            with self.assertRaisesRegex(ValueError, 'repair prompt'):
+                hg2_audit._inspect(root, run, req, {**raw, 'state.json': canonical({**state_doc, 'agents': [a0, a1_bool]})}, chip_models=MODELS)
+
+            # R2-P2-07: Non-BMP rationale (152 code points) repairs cleanly across 2 attempts in Gatekeeper!
+            u_cases = json.loads(_SHARED_CASES_PATH.read_text(encoding='utf-8'))['unicode_rationale_cases']
+            u_bad = deepcopy(bad_chip)
+            u_bad['rationale'] = u_cases['valid_152_cp']
+            u_fixed = deepcopy(fixed_chip)
+            u_fixed['rationale'] = u_cases['valid_152_cp']
+            u_chk = validate_structured_output('hg2_reviewer_audit', u_bad, models=MODELS, chip_review=req)
+            u_errs = format_hg2_validation_errors(u_chk['errors'])
+            u_p1_data = {'facts': req['facts'], 'facts_sha256': req['facts_sha256'], 'repair_attempt': 1, 'previous_response': u_bad, 'validation_errors': u_errs}
+            u_p1 = '\n'.join([req['instruction'], build_hg2_repair_banner(1, 2, u_chk['errors']), canonical(u_p1_data).decode()])
+            ua1, uc1, us1 = mk_agent(1, 'work_review_repair_1', u_p1, 'agent/work_review_repair_1', '44444444-4444-4444-4444-444444444444')
+            u_res = deepcopy(result_doc)
+            u_res['report']['audit'] = u_fixed
+            u_res['report']['prior_attempts'] = [{'attempt': 1, 'response': u_bad, 'errors': u_errs}]
+            u_j = deepcopy(journal_doc)
+            u_j['completed']['agent/work_review']['value'] = u_bad
+            u_j['completed']['agent/work_review_repair_1']['value'] = u_fixed
+            u_j['completed']['function/prismTapeoutGate/1']['value'] = u_res
+            u_st = {**state_doc, 'agents': [a0, ua1], 'agentSessions': [s0, us1]}
+            u_sn = {**snap_doc, 'agentConfigurations': {'agent/work_review': c0, 'agent/work_review_repair_1': uc1}}
+            self.assertEqual(
+                hg2_audit._inspect(
+                    root, run, req,
+                    {**raw, 'state.json': canonical(u_st), 'snapshot.json': canonical(u_sn), 'journal.json': canonical(u_j), 'result.json': canonical(u_res)},
+                    chip_models=MODELS,
+                )['audit'],
+                u_fixed,
+            )
 
             # W1-P1-03: Forged coaching banner, extra repair_prompt key, reused sessionId, malformed prior_attempts rejected!
             a1_coach2 = deepcopy(a1)
@@ -512,6 +561,29 @@ class Wave1Hg2AuditTests(unittest.TestCase):
             }
             raw3 = {**raw, 'state.json': canonical(st3), 'snapshot.json': canonical(sn3), 'journal.json': canonical(jr3), 'result.json': canonical(res3)}
             self.assertEqual(hg2_audit._inspect(root, run, req, raw3, chip_models=MODELS)['audit'], att3_ok)
+
+            # R2-P2-01: repair_attempt=True on attempt 2 MUST also be rejected!
+            ag2_bool = deepcopy(ag2)
+            ag2_bool['prompt'] = p3_2.rsplit('\n', 1)[0] + '\n' + canonical({**p3_2_data, 'repair_attempt': True}).decode()
+            with self.assertRaisesRegex(ValueError, 'repair prompt'):
+                hg2_audit._inspect(root, run, req, {**raw3, 'state.json': canonical({**st3, 'agents': [ag0, ag1, ag2_bool]})}, chip_models=MODELS)
+
+            # R2-P1-03: 3-attempt mid-sequence erasure (valid link/evidence/basis on attempt 1 -> erased on attempt 2 -> restored on attempt 3) MUST fail!
+            att1_valid_links = deepcopy(att1_bad)
+            att1_valid_links['integrity_finding_ids'] = {'no_margin_cliff': ['F-01']}
+            att2_valid_links = deepcopy(att2_bad)
+            att2_valid_links['integrity_finding_ids'] = {'no_margin_cliff': ['F-01']}
+            for erase_name, mut_mid in [
+                ('drop_links', lambda d: d.__setitem__('integrity_finding_ids', {'no_margin_cliff': []})),
+                ('unknown_link', lambda d: d.__setitem__('integrity_finding_ids', {'no_margin_cliff': ['F-999']})),
+                ('drop_evidence_ref', lambda d: d['findings'][0].pop('evidence_ref', None)),
+                ('drop_basis', lambda d: d['findings'][0].pop('basis', None)),
+            ]:
+                with self.subTest(mid_erase=erase_name):
+                    m_att2 = deepcopy(att2_valid_links)
+                    mut_mid(m_att2)
+                    with self.assertRaisesRegex(ValueError, r'DecisionChanged|unrepairable'):
+                        verify_hg2_audit_repair_invariance([att1_valid_links, m_att2, att3_ok], att3_ok, expected_reviewer=rev, layer0=l0 | {'candidate_id': att3_ok['candidate_id']})
 
             # Tampering attempt 2's diagnostics MUST fail with diagnostics mismatch!
             fake_e2 = ['$ [invalid_hg2_audit]: TEST_DIAGNOSTIC_2']
@@ -835,18 +907,23 @@ class Wave1Hg2AuditTests(unittest.TestCase):
         self.assertTrue(validate_structured_output('hg2_reviewer_audit', valid_block, models=MODELS, layer0=layer)['valid'])
         verify_hg2_audit_repair_invariance([bad_wid, valid_block], valid_block, expected_reviewer=rev, layer0=layer)
 
-        # W1-P1-01 & W1-P1-03: Every unrepairable/incomplete initial case emits audit_failure and fails invariance.
+        # W1-P1-01, W1-P1-03, R2-P1-02, R2-P1-04: Every unrepairable/incomplete/placeholder case emits audit_failure.
         for item in cases['unrepairable_cases']:
             with self.subTest(case=item['name']):
                 res = validate_structured_output('hg2_reviewer_audit', item['payload'], models=MODELS, layer0=layer)
                 self.assertFalse(res['valid'])
                 self.assertIn('audit_failure', [e['code'] for e in res['errors']])
-                ok_lock, _ = is_hg2_audit_core_lockable(item['payload'], layer0_ok=True)
+                ok_lock, _ = is_hg2_audit_core_lockable(
+                    item['payload'], layer0_ok=True, expected_candidate_id=cases['candidate_id'], expected_reviewer=rev,
+                )
                 self.assertFalse(ok_lock)
                 with self.assertRaisesRegex(ValueError, 'unrepairable'):
                     verify_hg2_audit_repair_invariance(
                         [item['payload'], valid_block], valid_block, expected_reviewer=rev, layer0=layer,
                     )
+                if item['name'] in ('placeholder_node', 'placeholder_category'):
+                    with self.assertRaisesRegex(ValueError, 'reviewer audit failure'):
+                        build_manifest(layer, item['payload'], MODELS)
 
         # W1-P1-02: Swapping valid evidence_ref, rationale, or valid integrity_finding_ids during repair is rejected!
         f1 = _finding('F-01', severity='P1', waiver_id='X')
@@ -934,6 +1011,20 @@ class Wave1Hg2AuditTests(unittest.TestCase):
         _k2, _b2, val2, _full2 = chip_audit._resolve_source_selector('verify/u.py#g', u_py)
         self.assertIn('@staticmethod', val2['excerpt'])
         self.assertIn('return 3', val2['excerpt'])
+
+        # R2-P1-06: ast.TryStar (except*) duplicate def and class name rebinding rejected!
+        trystar_py = {'verify/ts.py': b'def f():\n    return 0\ntry:\n    def f():\n        return 1\nexcept* ValueError:\n    pass\n'}
+        with self.assertRaisesRegex(ValueError, 'ambiguous duplicate symbol'):
+            chip_audit._resolve_source_selector('verify/ts.py#f', trystar_py)
+        rebind_py = {'verify/rb.py': b'class C:\n    def m(self): return 1\nC = 42\n'}
+        with self.assertRaisesRegex(ValueError, 'ambiguous duplicate class'):
+            chip_audit._resolve_source_selector('verify/rb.py#C.m', rebind_py)
+
+        # R2-P2-05: Method with column-0 multiline triple-quoted string succeeds without textwrap.dedent error!
+        ml_py = {'verify/ml.py': b'class C:\n    def m(self):\n        return """abc\nline two\n"""\n'}
+        _km, _bm, valm, _fullm = chip_audit._resolve_source_selector('verify/ml.py#C.m', ml_py)
+        self.assertIn('line two', valm['excerpt'])
+        self.assertIn('def m(self):', valm['excerpt'])
 
         # W1-P2-08: Type-preserving canonical dedup (True vs 1, False vs 0, nested diff, key-order diff).
         layer, _plan, _dc, _man, _files, _f1, _w1 = _make_chip_audit_fixture()
@@ -1099,13 +1190,41 @@ class Wave1Hg2AuditTests(unittest.TestCase):
             ns_p = base / 'no_schema.json'
             ns_p.write_bytes(canonical(no_schema))
             ns_p.chmod(0o600)
-            with self.assertRaisesRegex(ValueError, 'missing audit_schema'):
+            with self.assertRaisesRegex(ValueError, 'audit_schema'):
                 doctor.preflight_work_review_launch(
                     chip, 'b' * 40, 'c' * 40, ['--tools', 'workflow'], mode='chip',
                     work_review_path=ns_p, home=iso_home, username='tester',
                 )
+            # R2-P2-02: Empty audit_schema={} and whitespace-only instruction rejected!
+            empty_s = {**req_obj, 'audit_schema': {}}
+            es_p = base / 'empty_schema.json'
+            es_p.write_bytes(canonical(empty_s))
+            es_p.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, 'audit_schema'):
+                doctor.preflight_work_review_launch(
+                    chip, 'b' * 40, 'c' * 40, ['--tools', 'workflow'], mode='chip',
+                    work_review_path=es_p, home=iso_home, username='tester',
+                )
+            ws_i = {**req_obj, 'instruction': '   \t  '}
+            wi_p = base / 'ws_instr.json'
+            wi_p.write_bytes(canonical(ws_i))
+            wi_p.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, 'missing instruction'):
+                doctor.preflight_work_review_launch(
+                    chip, 'b' * 40, 'c' * 40, ['--tools', 'workflow'], mode='chip',
+                    work_review_path=wi_p, home=iso_home, username='tester',
+                )
 
-            # W1-P2-04: handoff.selected parity (budget mismatch, launch count > hard, delivery pending, args mismatch, Undine hard=1).
+            # R2-P2-06: FIFO --review-notes MUST fail immediately (O_NONBLOCK + S_ISREG) with exit 2 and 0 writes!
+            import os as _os
+            if hasattr(_os, 'mkfifo'):
+                fifo_p = base / 'notes.fifo'
+                _os.mkfifo(fifo_p)
+                from prism_runtime.review_links import read_canonical_review_notes_file
+                with self.assertRaisesRegex(ValueError, 'not a regular file'):
+                    read_canonical_review_notes_file(fifo_p)
+
+            # R2-P2-03: handoff.selected parity built on a COMPLETE valid record accepted by BOTH handoff.selected() and _inspect()!
             run = iso_home / '.pi/workflows/projects/mychip/sessions/11111111-1111-1111-1111-111111111111/runs/22222222-2222-2222-2222-222222222222'
             run.mkdir(parents=True)
             cur_d = run
@@ -1113,37 +1232,94 @@ class Wave1Hg2AuditTests(unittest.TestCase):
                 cur_d.chmod(0o700)
                 cur_d = cur_d.parent
             req_sha = digest(req_obj)
-            s_doc = {'id': run.name, 'sessionId': run.parent.parent.name, 'state': 'completed',
+            rev_full = MODELS['prism-reviewer']
+            prov, fam_th = rev_full.split('/', 1)
+            fam, th = fam_th.rsplit(':', 1)
+            m_obj = {'provider': prov, 'model': fam, 'thinking': th}
+            valid_a = {**_audit(verdict='BLOCK', findings=[_finding('F-01', waiver_id=None)], waivers=[]), 'candidate_id': layer['candidate_id']}
+            bad_a = deepcopy(valid_a)
+            bad_a['findings'][0]['waiver_id'] = 'X'
+            chk_a = validate_structured_output('hg2_reviewer_audit', bad_a, models=MODELS, chip_review=req_obj)
+            errs_a = format_hg2_validation_errors(chk_a['errors'])
+            p0_a = req_obj['instruction'] + '\n' + canonical(req_obj['facts']).decode()
+            p1_a_d = {'facts': req_obj['facts'], 'facts_sha256': req_obj['facts_sha256'], 'repair_attempt': 1, 'previous_response': bad_a, 'validation_errors': errs_a}
+            p1_a = '\n'.join([req_obj['instruction'], build_hg2_repair_banner(1, 2, chk_a['errors']), canonical(p1_a_d).decode()])
+            ss0 = {'sessionId': 's1', 'transport': 'local'}
+            ss1 = {'sessionId': 's2', 'transport': 'local'}
+            ag0 = {'label': 'work_review', 'name': 'work_review', 'resultPath': 'agent/work_review', 'model': m_obj,
+                   'state': 'completed', 'attempts': 1, 'tools': [], 'toolCalls': [],
+                   'attemptDetails': [{'attempt': 1, 'setup': {'cwd': str(chip), 'model': m_obj, 'tools': ['workflow_result'], 'hookNames': ['prismGuard'], 'resourceSelectors': {'tools': [], 'skills': [], 'extensions': []}}, 'transport': 'local', 'session': ss0}],
+                   'prompt': p0_a}
+            ag1 = {'label': 'work_review_repair_1', 'name': 'work_review_repair_1', 'resultPath': 'agent/work_review_repair_1', 'model': m_obj,
+                   'state': 'completed', 'attempts': 1, 'tools': [], 'toolCalls': [],
+                   'attemptDetails': [{'attempt': 1, 'setup': {'cwd': str(chip), 'model': m_obj, 'tools': ['workflow_result'], 'hookNames': ['prismGuard'], 'resourceSelectors': {'tools': [], 'skills': [], 'extensions': []}}, 'transport': 'local', 'session': ss1}],
+                   'prompt': p1_a}
+            cf0 = {'label': 'work_review', 'model': m_obj, 'projectTrusted': True, 'tools': [], 'contextFiles': []}
+            cf1 = {'label': 'work_review_repair_1', 'model': m_obj, 'projectTrusted': True, 'tools': [], 'contextFiles': []}
+            r_doc = {
+                'report': {
+                    'schema': 'prism.chip-review-result/v1', 'request_sha256': req_sha,
+                    'facts_sha256': req_obj['facts_sha256'], 'audit': valid_a,
+                    'attempts_used': 2, 'prior_attempts': [{'attempt': 1, 'response': bad_a, 'errors': errs_a}],
+                },
+                'archive': {},
+            }
+            s_doc = {'id': run.name, 'sessionId': run.parent.parent.name, 'cwd': str(chip), 'state': 'completed',
                      'workflowName': 'tapeout-gate', 'delivery': {'mode': 'foreground', 'state': 'delivered'},
-                     'usage': {'agentLaunches': 1}, 'budget': {'agentLaunches': {'hard': 3}},
-                     'agents': [{}], 'agentSessions': [{'sessionId': 's1'}]}
+                     'usage': {'agentLaunches': 2}, 'budget': {'agentLaunches': {'hard': 3}},
+                     'agents': [ag0, ag1], 'agentSessions': [ss0, ss1]}
             sn_doc = {'identityVersion': 6, 'metadata': {'name': 'tapeout-gate'}, 'launchMode': 'foreground',
                       'script': hg2_audit.WRAPPER, 'args': {'work_review_sha256': req_sha},
-                      'tools': [], 'budget': {'agentLaunches': {'hard': 3}}}
-            j_doc = {'awaiting': {}, 'decisions': {}, 'completed': {}}
-            r_doc = {'report': {'schema': 'prism.chip-review-result/v1', 'request_sha256': req_sha}, 'archive': {}}
+                      'modelAliases': dict(MODELS), 'settings': {'modelAliases': dict(MODELS)}, 'tools': [],
+                      'agentConfigurations': {'agent/work_review': cf0, 'agent/work_review_repair_1': cf1},
+                      'budget': {'agentLaunches': {'hard': 3}}}
+            j_doc = {
+                'awaiting': {}, 'decisions': {},
+                'completed': {
+                    'agent/work_review': {'path': 'agent/work_review', 'value': bad_a},
+                    'agent/work_review_repair_1': {'path': 'agent/work_review_repair_1', 'value': valid_a},
+                    'function/prismTapeoutGate/1': {'path': 'function/prismTapeoutGate/1', 'value': r_doc},
+                },
+            }
             def _write_run(st=s_doc, sn=sn_doc, jr=j_doc, rs=r_doc):
-                for name, data_b in (
-                    ('workflow.js', hg2_audit.WRAPPER.encode()),
-                    ('state.json', canonical(st)),
-                    ('snapshot.json', canonical(sn)),
-                    ('journal.json', canonical(jr)),
-                    ('result.json', canonical(rs)),
-                ):
+                raw_map = {
+                    'workflow.js': hg2_audit.WRAPPER.encode(),
+                    'state.json': canonical(st),
+                    'snapshot.json': canonical(sn),
+                    'journal.json': canonical(jr),
+                    'result.json': canonical(rs),
+                }
+                for name, data_b in raw_map.items():
                     p = run / name
                     p.write_bytes(data_b)
                     p.chmod(0o600)
-            _write_run()
+                return raw_map
+            full_raw = _write_run()
             handoff.selected(iso_home, run, None, work_review=True)
-            for label, st_m, sn_m, rs_m, pat in [
-                ('budget_mismatch', s_doc, {**sn_doc, 'budget': {'agentLaunches': {'hard': 2}}}, r_doc, 'agent_budget'),
-                ('launches_over', {**s_doc, 'usage': {'agentLaunches': 4}}, sn_doc, r_doc, 'agent_launches'),
-                ('delivery_pending', {**s_doc, 'delivery': {'mode': 'foreground', 'state': 'pending'}}, sn_doc, r_doc, 'delivery_mode'),
-                ('args_mismatch', s_doc, {**sn_doc, 'args': {'work_review_sha256': '0' * 64}}, r_doc, 'request_sha256'),
-                ('undine_budget', s_doc, sn_doc, {'report': {'schema': 'prism.work-review-result/v1', 'request_sha256': req_sha}, 'archive': {}}, 'agent_budget'),
+            hg2_audit._inspect(chip, run, req_obj, full_raw, chip_models=MODELS)
+
+            # Extra delivery metadata field MUST be accepted by both handoff.selected() and _inspect()!
+            st_extra_del = {**s_doc, 'delivery': {'mode': 'foreground', 'state': 'delivered', 'deliveredAt': '2026-12-31T00:00:00Z'}}
+            raw_extra_del = _write_run(st_extra_del, sn_doc, j_doc, r_doc)
+            handoff.selected(iso_home, run, None, work_review=True)
+            hg2_audit._inspect(chip, run, req_obj, raw_extra_del, chip_models=MODELS)
+
+            bad_ag1 = deepcopy(ag1)
+            bad_ag1['attemptDetails'][0]['session']['sessionId'] = 's_mismatch'
+            for label, st_m, sn_m, jr_m, rs_m, pat in [
+                ('budget_mismatch', s_doc, {**sn_doc, 'budget': {'agentLaunches': {'hard': 2}}}, j_doc, r_doc, 'agent_budget'),
+                ('launches_over', {**s_doc, 'usage': {'agentLaunches': 4}}, sn_doc, j_doc, r_doc, 'agent_launches'),
+                ('delivery_pending', {**s_doc, 'delivery': {'mode': 'foreground', 'state': 'pending'}}, sn_doc, j_doc, r_doc, 'delivery_mode'),
+                ('args_mismatch', s_doc, {**sn_doc, 'args': {'work_review_sha256': '0' * 64}}, j_doc, r_doc, 'request_sha256'),
+                ('undine_budget', s_doc, sn_doc, j_doc, {'report': {'schema': 'prism.work-review-result/v1', 'request_sha256': req_sha, 'facts_sha256': req_obj['facts_sha256'], 'audit': valid_a}, 'archive': {}}, 'agent_budget'),
+                ('empty_completed', s_doc, sn_doc, {'awaiting': {}, 'decisions': {}, 'completed': {}}, r_doc, 'review journal'),
+                ('missing_audit', s_doc, sn_doc, j_doc, {'report': {k: v for k, v in r_doc['report'].items() if k != 'audit'}, 'archive': {}}, 'missing audit'),
+                ('missing_prior', s_doc, sn_doc, j_doc, {'report': {k: v for k, v in r_doc['report'].items() if k != 'prior_attempts'}, 'archive': {}}, 'report'),
+                ('session_mismatch', {**s_doc, 'agents': [ag0, bad_ag1]}, sn_doc, j_doc, r_doc, 'sessions_mismatch'),
+                ('non_hex_req_sha', s_doc, {**sn_doc, 'args': {'work_review_sha256': 'z' * 64}}, j_doc, {'report': {**r_doc['report'], 'request_sha256': 'z' * 64}, 'archive': {}}, 'request_sha256'),
             ]:
                 with self.subTest(handoff_case=label):
-                    _write_run(st_m, sn_m, j_doc, rs_m)
+                    _write_run(st_m, sn_m, jr_m, rs_m)
                     with self.assertRaisesRegex(ValueError, pat):
                         handoff.selected(iso_home, run, None, work_review=True)
 

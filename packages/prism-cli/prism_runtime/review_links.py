@@ -276,7 +276,7 @@ def read_canonical_review_notes_file(path: Path) -> dict:
         raise ValueError(f'review-notes file not found or symlink: {path}')
     if not abs_p.exists():
         raise ValueError(f'review-notes file not found or symlink: {path}')
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     try:
         fd = os.open(abs_p, flags)
     except OSError as exc:
