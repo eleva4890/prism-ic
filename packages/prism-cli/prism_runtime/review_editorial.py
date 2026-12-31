@@ -55,14 +55,17 @@ def tasks(view, ssot, manifest, audit):
     src = list(records(manifest, ssot, audit))
     notes = mapped(view, 'items', [r[0] for r in src])
     waivers = (audit or {}).get('waivers') or []
-    source_counts = Counter(
-        w['source'] for w in waivers
-        if isinstance(w, dict) and isinstance(w.get('source'), str) and isinstance(w.get('id'), str)
-    )
+    clean_waivers = [
+        (w['source'].strip(), w['id'].strip())
+        for w in waivers
+        if isinstance(w, dict)
+        and isinstance(w.get('source'), str) and w['source'].strip()
+        and isinstance(w.get('id'), str) and w['id'].strip()
+    ]
+    source_counts = Counter(src_id for src_id, _wid in clean_waivers)
     waiver_by_source = {
-        w['source']: w['id'] for w in waivers
-        if isinstance(w, dict) and isinstance(w.get('source'), str) and isinstance(w.get('id'), str)
-        and source_counts[w['source']] == 1
+        src_id: wid for src_id, wid in clean_waivers
+        if source_counts[src_id] == 1
     }
     counts = dict.fromkeys(categories(), 0)
     items = []

@@ -177,7 +177,9 @@ def _v1_subject(
             parent_hg2_ballot_sha = str(tr['hg2_ballot_sha256'])
             if raw_plan['epoch_lineage']['parent_hg2_ballot_sha256'] != parent_hg2_ballot_sha:
                 raise ValueError('Epoch 2 plan.epoch_lineage disagrees with committed Epoch transition record')
-            if prior_vote is None or prior_vote.get('decision') != 'EpochTransition' or prior_vote.get('hg2_ballot_sha256') != parent_hg2_ballot_sha:
+            if not personal.has_active_epoch_transition_vote(
+                ledger_folder, owner, hg2_ballot_sha256=parent_hg2_ballot_sha,
+            ):
                 raise ValueError('Epoch 2 HG1 requires prior EpochTransition event in Personal ledger')
             if epoch_handoff is None:
                 epoch_handoff = dict(tr['handoff'])

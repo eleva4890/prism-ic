@@ -160,7 +160,8 @@ def _issues(items, *, show_waiver: bool = False):
             answer = r.get('planner_response') or {}
             source = (tr('ui.assumptions') if i['role'] == '前提' else i['role']) + ' · ' + i['ref']
             if show_waiver:
-                wid = i.get('waiver_id') or (r.get('waiver_id') if isinstance(r, dict) else None)
+                raw_wid = i['waiver_id'] if 'waiver_id' in i else (r.get('waiver_id') if isinstance(r, dict) else None)
+                wid = raw_wid.strip() if isinstance(raw_wid, str) and raw_wid.strip() else None
                 rows.append(
                     (
                         source,

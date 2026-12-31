@@ -1,9 +1,36 @@
 """Separate immutable per-run evidence from cross-run numerical repeatability."""
+import re
+
 from .canonical import canonical, digest, hex_digest
 from .design_contract import _margin, condition_values
-from .hg2_dossier import stage_status
 from .pex_netlist import compare_pex_inspections, is_spice_pex_filename
 from .review_plots import _SCALE, _evaluate, assess_plots, number
+
+_LVS_PASS_HEADS = {'PASS', 'PASSED', 'CLEAN', 'MATCH', 'MATCHED'}
+_LVS_DISQUALIFY_RE = re.compile(
+    r'\b(FAIL|FAILED|ERROR|ERRORS|WARN|WARNING|SKIP|SKIPPED|WAIVE|WAIVED|PENDING|UNVERIFIED|MISSING|BLOCK|BLOCKED|VIOLATION|PROPERTY)\b',
+)
+
+
+def _strict_lvs_passed(value) -> bool:
+    """Require an explicit passing LVS verdict (rejects N/A, NA, 0, WAIVED, PASS_WITH_ERRORS, OK_SKIPPED)."""
+    s = str(value or '').strip().upper()
+    if not s or s in ('N/A', 'NA', '0', 'NONE'):
+        return False
+    norm = s.replace('_', ' ').replace('-', ' ')
+    if _LVS_DISQUALIFY_RE.search(norm):
+        return False
+    head = norm.split()[0]
+    return head in _LVS_PASS_HEADS
+
+
+def _is_safe_rel_spice(pex_rel: str) -> bool:
+    if not isinstance(pex_rel, str) or not pex_rel or pex_rel.startswith('/') or '\\' in pex_rel:
+        return False
+    parts = pex_rel.split('/')
+    if any(not p or p in ('.', '..') for p in parts):
+        return False
+    return is_spice_pex_filename(pex_rel)
 
 
 def _tree(value):
@@ -116,6 +143,11 @@ def _compare_independent_files(a, b, rule, old, new, tol, orig_shas):
                 raise ValueError('fresh independent_input hash mismatch')
             if vec_sha is not None and orig_in_sha == vec_sha:
                 raise ValueError('independent_input cannot be a copy of computed values')
+            prim_file = rule['evidence']
+            if prim_file in second_files:
+                orig_prim_sha = orig_shas.get((node, prim_file), second_files[prim_file]['sha256'])
+                if orig_in_sha == orig_prim_sha:
+                    raise ValueError('independent_input cannot be a copy of primary evidence')
             _reconcile_archive_file(a, b, node, in_name, orig_shas)
             new_ind['input_sha256'] = first_files[in_name]['sha256']
         ind_file = new_ind['file']
@@ -152,6 +184,10 @@ def _compare_plots(a, b, tolerances):
         node, pid = spec['node'], spec['id']
         rec_a = ((a['documents'].get(node) or {}).get('plots') or {}).get(pid)
         rec_b = ((b['documents'].get(node) or {}).get('plots') or {}).get(pid)
+        if not spec.get('required', True) and rec_a is None and rec_b is None:
+            continue
+        if (rec_a is None) != (rec_b is None):
+            raise ValueError(f'plot {pid} missing on one run')
         eval_a = _evaluate(spec, rec_a)
         eval_b = _evaluate(spec, rec_b)
         assert isinstance(rec_a, dict) and isinstance(rec_b, dict)
@@ -162,7 +198,9 @@ def _compare_plots(a, b, tolerances):
             if (r.get('node') == node and r.get('metric') == spec['metric']
                 and r.get('unit') == spec['unit'] and r.get('mode') == 'deterministic'
                 and r.get('direction') not in ('enum', 'eq'))
-        } or {1}
+        }
+        if not scales:
+            raise ValueError(f'plot {pid} has nonzero tolerance without a unit-matched deterministic requirement')
         low = spec['direction'] == 'min'
         limit = number(spec['limit'])
         xs, ys = (list(map(number, spec[ax + '_range'])) for ax in ('x', 'y'))
@@ -214,11 +252,11 @@ def _pex_target(left, right):
     if not relpath.startswith(prefix):
         return None
     pex_rel = relpath[len(prefix):]
-    if '/' in pex_rel or not is_spice_pex_filename(pex_rel):
+    if not _is_safe_rel_spice(pex_rel):
         return None
     for layer in (left, right):
         rows = [r for r in (layer.get('nodes') or []) if isinstance(r, dict) and r.get('id') == pex_node]
-        if len(rows) != 1 or stage_status(rows[0].get('lvs')) != 'PASS':
+        if len(rows) != 1 or not _strict_lvs_passed(rows[0].get('lvs')):
             return None
     if not compare_pex_inspections(left_diag, right_diag)['ok']:
         return None
@@ -255,10 +293,11 @@ def _reconcile_equivalent_pex(left, right, a, b, orig_shas):
         if pex_node and right_diag.get('node') == pex_node:
             l_files = ((a.get('archive') or {}).get('nodes') or {}).get(pex_node, {}).get('files', {})
             r_files = ((b.get('archive') or {}).get('nodes') or {}).get(pex_node, {}).get('files', {})
-            if ref_name in l_files and ref_name in r_files and l_files[ref_name]['sha256'] != r_files[ref_name]['sha256']:
+            orig_ref_sha_r = orig_shas.get((pex_node, ref_name), r_files[ref_name]['sha256']) if ref_name in r_files else None
+            if ref_name in l_files and ref_name in r_files and l_files[ref_name]['sha256'] != orig_ref_sha_r:
                 gds_l, gds_r = left_arts.get('final_gds_sha256'), right_arts.get('final_gds_sha256')
                 lvs_ok = all(
-                    len(rows) == 1 and stage_status(rows[0].get('lvs')) == 'PASS'
+                    len(rows) == 1 and _strict_lvs_passed(rows[0].get('lvs'))
                     for rows in (
                         [r for r in (layer.get('nodes') or []) if isinstance(r, dict) and r.get('id') == pex_node]
                         for layer in (left, right)
@@ -266,11 +305,11 @@ def _reconcile_equivalent_pex(left, right, a, b, orig_shas):
                 )
                 l_ref = left_diag.get('reference_diagnostics')
                 r_ref = right_diag.get('reference_diagnostics')
-                if (not is_spice_pex_filename(ref_name)
+                if (not _is_safe_rel_spice(ref_name)
                         or not (_is_hex64(gds_l) and _is_hex64(gds_r) and gds_l == gds_r)
                         or not lvs_ok
                         or l_files[ref_name].get('sha256') == gds_l
-                        or r_files[ref_name].get('sha256') == gds_r
+                        or orig_ref_sha_r == gds_r
                         or l_files[ref_name].get('relpath') != f'{pex_node}/{ref_name}'
                         or r_files[ref_name].get('relpath') != f'{pex_node}/{ref_name}'
                         or not isinstance(l_ref, dict) or not isinstance(r_ref, dict)
@@ -278,7 +317,8 @@ def _reconcile_equivalent_pex(left, right, a, b, orig_shas):
                         or r_ref.get('relpath') != f'{pex_node}/{ref_name}'
                         or not compare_pex_inspections(l_ref, r_ref)['ok']):
                     raise ValueError('reference_netlist differs electrically or lacks verified GDS/LVS provenance')
-                _reconcile_archive_file(a, b, pex_node, ref_name, orig_shas)
+                if r_files[ref_name]['sha256'] != l_files[ref_name]['sha256']:
+                    _reconcile_archive_file(a, b, pex_node, ref_name, orig_shas)
 
 
 def compare_review(left, right, tolerances):

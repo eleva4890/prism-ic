@@ -848,7 +848,12 @@ def read_runner_lock_stamp(
 ) -> dict[str, Any] | None:
     """Read and validate an administrator-installed runner lock stamp if present."""
     t_base = _effective_tools_base(tools_base)
-    stamp_path = t_base / '.prism-toolchain-locks' / f'{lock_sha256}.json'
+    if t_base.is_symlink():
+        raise ValueError(f'tools base must not be a symlink: {t_base}')
+    stamps_dir = t_base / '.prism-toolchain-locks'
+    if stamps_dir.is_symlink():
+        raise ValueError(f'runner lock stamp directory must not be a symlink: {stamps_dir}')
+    stamp_path = stamps_dir / f'{lock_sha256}.json'
     if not stamp_path.is_file():
         return None
     if stamp_path.is_symlink():

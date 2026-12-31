@@ -126,7 +126,7 @@ def _has_infra_disqualifier(layer0_ci: dict[str, Any]) -> list[str]:
             continue
         for stage in ('formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim'):
             val = str(node.get(stage) or '').lower()
-            if any(tok in val for tok in _TOOL_ERROR_MARKERS) and 'fail' not in val.split('(')[0]:
+            if any(tok in val for tok in _TOOL_ERROR_MARKERS):
                 reasons.append(f'tool_error:{node.get("id")}.{stage}')
     return reasons
 
@@ -362,8 +362,10 @@ def _obligation_context_changed(
     if not prior_files or not current_files:
         return True, ['files_unavailable_for_unchanged_proof']
     reasons: list[str] = []
-    node = str(ob.get('node') or '')
-    check = str(ob.get('check') or '')
+    node = str(ob.get('node') or '').strip()
+    check = str(ob.get('check') or '').strip()
+    if not node:
+        return True, ['missing_obligation_node']
 
     prior_contract = _json_from_bytes(prior_files.get('governance/contract.json'))
     cur_contract = _json_from_bytes(current_files.get('governance/contract.json'))
@@ -371,24 +373,63 @@ def _obligation_context_changed(
         reasons.append('pdk_changed')
     if prior_files.get('governance/toolchain.json') != current_files.get('governance/toolchain.json'):
         reasons.append('toolchain_changed')
+    if prior_files.get('governance/dag.yaml') != current_files.get('governance/dag.yaml'):
+        reasons.append('dag_changed')
 
     prior_plan = _json_from_bytes(prior_files.get('governance/plan.json'))
     cur_plan = _json_from_bytes(current_files.get('governance/plan.json'))
-    p_task = (prior_plan.get('subagent_tasks') or {}).get(node) or {}
-    c_task = (cur_plan.get('subagent_tasks') or {}).get(node) or {}
+    if digest(prior_plan.get('measurement_tolerances')) != digest(cur_plan.get('measurement_tolerances')):
+        reasons.append('measurement_tolerances_changed')
+
+    prior_verify = {
+        k: prior_files.get(k) for k in sorted(set(prior_files) | set(current_files))
+        if k.startswith('verify/') and not k.startswith('verify/fixtures/')
+    }
+    cur_verify = {
+        k: current_files.get(k) for k in sorted(set(prior_files) | set(current_files))
+        if k.startswith('verify/') and not k.startswith('verify/fixtures/')
+    }
+    if prior_verify != cur_verify:
+        reasons.append('verify_runtime_changed')
+
+    prior_integ_nodes = set(((prior_plan.get('dag') or {}).get('integration_nodes') or []))
+    cur_integ_nodes = set(((cur_plan.get('dag') or {}).get('integration_nodes') or []))
+    prior_known_nodes = set((prior_plan.get('atomic_gates') or {}).keys()) | prior_integ_nodes
+    cur_known_nodes = set((cur_plan.get('atomic_gates') or {}).keys()) | cur_integ_nodes
+    if node not in prior_known_nodes or node not in cur_known_nodes:
+        reasons.append(f'unscoped_obligation_node:{node}')
+
+    p_tasks = prior_plan.get('subagent_tasks') or {}
+    c_tasks = cur_plan.get('subagent_tasks') or {}
+    p_task = p_tasks.get(node) or {}
+    c_task = c_tasks.get(node) or {}
     p_scope = list(p_task.get('write_scope') or [])
     c_scope = list(c_task.get('write_scope') or [])
     if p_scope != c_scope:
         reasons.append(f'write_scope_changed:{node}')
-    for rel in sorted(set(p_scope) | set(c_scope)):
+    watched_files = set(p_scope) | set(c_scope)
+    if node in prior_integ_nodes or node in cur_integ_nodes:
+        for task_map in (p_tasks, c_tasks):
+            for t in task_map.values():
+                if isinstance(t, dict):
+                    watched_files.update(t.get('write_scope') or [])
+    else:
+        dag_text = (prior_files.get('governance/dag.yaml') or b'').decode('utf-8', errors='replace')
+        for other_id in sorted((set(p_tasks) | set(c_tasks)) - {node}):
+            if other_id in dag_text and f'to: {node}' in dag_text:
+                for line in dag_text.splitlines():
+                    if f'from: {other_id}' in line and f'to: {node}' in line:
+                        watched_files.update((p_tasks.get(other_id) or {}).get('write_scope') or [])
+                        watched_files.update((c_tasks.get(other_id) or {}).get('write_scope') or [])
+    for rel in sorted(watched_files):
         if prior_files.get(rel) != current_files.get(rel):
             reasons.append(f'design_file_changed:{rel}')
 
     p_gate = (prior_plan.get('atomic_gates') or {}).get(node) or (
-        prior_plan.get('integration_gate') if node in ((prior_plan.get('dag') or {}).get('integration_nodes') or []) else {}
+        prior_plan.get('integration_gate') if node in prior_integ_nodes else {}
     ) or {}
     c_gate = (cur_plan.get('atomic_gates') or {}).get(node) or (
-        cur_plan.get('integration_gate') if node in ((cur_plan.get('dag') or {}).get('integration_nodes') or []) else {}
+        cur_plan.get('integration_gate') if node in cur_integ_nodes else {}
     ) or {}
     if digest(p_gate) != digest(c_gate):
         reasons.append(f'gate_changed:{node}')

@@ -142,11 +142,12 @@ jobs:
           d = json.load(sys.stdin)
           if not isinstance(d, dict) or d.get("pr_kind") not in ("pre_freeze_l1", "work_pr", "oracle_amendment_pr", "epoch_transition_pr"):
               sys.exit("Invalid ci-verifier verdict")
+          pr_kind = d["pr_kind"]
+          epoch = d["epoch"]
+          branch_encoded = d["branch_encoded"]
+          tip = d.get("tip", "")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
-              stream.write(f"pr_kind={d[\"pr_kind\"]}\n")
-              stream.write(f"epoch={d[\"epoch\"]}\n")
-              stream.write(f"branch_encoded={d[\"branch_encoded\"]}\n")
-              stream.write(f"tip={d.get(\"tip\", \"\")}\n")
+              stream.write(f"pr_kind={pr_kind}\nepoch={epoch}\nbranch_encoded={branch_encoded}\ntip={tip}\n")
           '
       - name: Prepare bubblewrap userns isolation on GitHub-hosted fallback
         if: steps.scope.outputs.template != 'true' && runner.environment == 'github-hosted'

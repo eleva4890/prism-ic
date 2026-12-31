@@ -560,3 +560,76 @@ class ChipEdaRunnerTests(unittest.TestCase):
         self.assertIn('PRISM_EXPECTED_TOOLCHAIN_SHA256', verify_step['env'])
         self.assertIn('toolchain_lock_sha256', wf['jobs']['chip-gate']['outputs'])
         self.assertIn('toolchain_sha256', wf['jobs']['chip-gate']['outputs'])
+
+    def test_phase45_f01_f02_f09_f10_regressions(self) -> None:
+        import ast
+        import re
+        # F-01: Every inline python `-c '...'` snippet in prism-chip-gate.yml must parse cleanly under Python 3.12.
+        wf = yaml.safe_load((ENGINE / '.github/workflows/prism-chip-gate.yml').read_text(encoding='utf-8'))
+        checked_snippets = 0
+        for step in wf['jobs']['chip-gate']['steps']:
+            run_txt = str(step.get('run') or '')
+            for m in re.finditer(r"-I -c '\n(.*?)\n'", run_txt, re.S):
+                snippet = m.group(1)
+                lines = snippet.splitlines()
+                indent = min(len(ln) - len(ln.lstrip()) for ln in lines if ln.strip())
+                dedented = '\n'.join(ln[indent:] for ln in lines)
+                ast.parse(dedented)
+                checked_snippets += 1
+        self.assertGreaterEqual(checked_snippets, 3)
+
+        # F-02: proxy stage defines CMD and chip_egress_sidecar uses dual networks + codeload.github.com + hardening.
+        df_txt = (ENGINE / 'tools/worker/eda-runner.Dockerfile').read_text(encoding='utf-8')
+        self.assertIn('CMD ["/usr/sbin/squid", "-N", "-f", "/squid.conf"]', df_txt)
+        chip_runner = _load_chip_runner_module()
+        docker_calls: list[list[str]] = []
+
+        def fake_run(cmd, *a, **kw):
+            docker_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+
+        def fake_check_output(cmd, *a, **kw):
+            docker_calls.append(list(cmd))
+            if cmd[:2] == ['docker', 'create']:
+                return 'cid-proxy\n'
+            if cmd[:2] == ['docker', 'inspect']:
+                return '172.30.0.2\n'
+            if cmd[:3] == ['docker', 'network', 'inspect']:
+                return 'true\n'
+            return ''
+
+        with patch.object(chip_runner.sp, 'run', side_effect=fake_run), \
+             patch.object(chip_runner.sp, 'check_output', side_effect=fake_check_output):
+            with chip_runner.chip_egress_sidecar('sha256:' + 'b' * 64, 501) as (priv, ip):
+                self.assertEqual(ip, '172.30.0.2')
+                self.assertTrue(priv.endswith('-local'))
+        net_creates = [c for c in docker_calls if c[:3] == ['docker', 'network', 'create']]
+        self.assertEqual(len(net_creates), 2)
+        self.assertTrue(any('--internal' in c for c in net_creates))
+        create_cmd = next(c for c in docker_calls if c[:2] == ['docker', 'create'])
+        for flag in ('--read-only', '--user=proxy', '--cap-drop=ALL', '--security-opt=no-new-privileges', '/usr/sbin/squid'):
+            self.assertIn(flag, create_cmd)
+
+        # F-09: confirm_chip_actions_log enforces expected_frozen_bound.
+        lock_sha, tc_sha = 'a' * 64, 'c' * 64
+        line = f'PRISM_CHIP_TOOLCHAIN_OK lock_sha256={lock_sha} toolchain_sha256={tc_sha} frozen_bound=False\n'
+        with self.assertRaisesRegex(ValueError, 'frozen_bound mismatch'):
+            chip_eda_runner.confirm_chip_actions_log(
+                line, expected_lock_sha256=lock_sha, expected_toolchain_sha256=tc_sha,
+                expected_frozen_bound=True,
+            )
+        ok_res = chip_eda_runner.confirm_chip_actions_log(
+            line, expected_lock_sha256=lock_sha, expected_toolchain_sha256=tc_sha,
+            expected_frozen_bound=False,
+        )
+        self.assertFalse(ok_res['frozen_bound'])
+
+        # F-10: read_runner_lock_stamp rejects symlinked .prism-toolchain-locks directory.
+        with TemporaryDirectory() as td:
+            tbase = Path(td) / 'tools'
+            real_dir = Path(td) / 'real-stamps'
+            tbase.mkdir()
+            real_dir.mkdir()
+            (tbase / '.prism-toolchain-locks').symlink_to(real_dir)
+            with self.assertRaisesRegex(ValueError, 'must not be a symlink'):
+                read_runner_lock_stamp(lock_sha, tools_base=tbase)

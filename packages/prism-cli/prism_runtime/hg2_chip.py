@@ -66,6 +66,7 @@ def verify_archived_artifacts(
     expected_oracle_tree_sha256: str | None = None,
     expected_node_artifacts: dict[str, dict[str, str]] | None = None,
     expected_required_shas: dict[str, str] | None = None,
+    expected_pex_top: str | None = None,
 ) -> dict[str, Any]:
     """Independently re-hash every file in `artifact_manifest.json` and bind to DAG/measurement evidence (P0-02)."""
     art_dir = artifacts_dir.resolve(strict=True)
@@ -144,7 +145,9 @@ def verify_archived_artifacts(
                     pex_inspections.setdefault(nid, {})[rel] = inspect_pex_netlist('')
                     pex_inspections[nid][rel]['parse_errors'] = ['invalid utf-8']
                 else:
-                    pex_inspections.setdefault(nid, {})[rel] = inspect_pex_netlist(pex_text)
+                    pex_inspections.setdefault(nid, {})[rel] = inspect_pex_netlist(
+                        pex_text, expected_top=expected_pex_top,
+                    )
             verified_count += 1
             verified_shas.add(actual_sha)
             node_map[rel] = actual_sha
@@ -300,6 +303,8 @@ def build_layer0_from_dag(
     art_verified = None
     archive_err = None
     if artifacts_dir is not None:
+        pex_pol = ((effective_plan or plan).get('design_contract') or {}).get('pex_policy') or {}
+        exp_pex_top = pex_pol.get('top_subckt') if isinstance(pex_pol, dict) else None
         art_info = verify_archived_artifacts(
             artifacts_dir,
             chip_root=root_path,
@@ -309,6 +314,7 @@ def build_layer0_from_dag(
             expected_manifest_sha256=str(dag_art_manifest_sha) if dag_art_manifest_sha else None,
             expected_oracle_tree_sha256=str(dag_report.get('oracle_tree_sha256') or '') or None,
             expected_node_artifacts=expected_node_arts,
+            expected_pex_top=exp_pex_top if isinstance(exp_pex_top, str) and exp_pex_top else None,
         )
         art_manifest = art_info['manifest']
         if 'design_contract' in plan and not allow_reused_receipts and dag_report.get('freeze_verified'):

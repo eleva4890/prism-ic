@@ -344,6 +344,7 @@ class ChipEpoch2Tests(unittest.TestCase):
             ],
         }
         hg2_subj = {
+            'repository_id': self.repo_id,
             'hg1_merged_sha': self.e1_commit,
             'hg1_freeze_sha256': digest(freeze_anchor),
             'hg2_manifest_sha256': '5' * 64,
@@ -964,3 +965,161 @@ class ChipEpoch2Tests(unittest.TestCase):
         })
         self.assertIsNotNone(_cached_control(cache_dir, 'W_core', k1, 'inp', expected_epoch=1))
         self.assertIsNone(_cached_control(cache_dir, 'W_core', k1, 'inp', expected_epoch=2))
+
+    # Phase 4.5 regressions: F-03, F-04, F-05, F-06 (epoch_transition_pr lineage & work_changes), F-07, F-08.
+    def test_phase45_f03_f04_f05_f06_f07_regressions(self) -> None:
+        # F-03: has_active_epoch_transition_vote remains True after a subsequent Epoch 2 HG1 Reject.
+        seeded = self._seed_epoch1_approval_freeze_and_hg2()
+        tr_res = epoch_transition.run_epoch_transition(
+            self.repo, self.repo_id,
+            hg1_manifest_path=seeded['ext'] / 'hg1_manifest.json',
+            layer0_path=seeded['ext'] / 'layer0.json',
+            audit_path=seeded['ext'] / 'audit.json',
+            handoff_out=seeded['ext'] / 'handoff.json',
+            transition_cert_out=seeded['ext'] / 'epoch_transition.json',
+            amendments_folder=self.amd_dir,
+        )
+        self.assertTrue(personal.has_active_epoch_transition_vote(
+            self.owner_dir, self.owner, hg2_ballot_sha256=tr_res['hg2_ballot_sha256'],
+        ))
+        # Append a signed Reject for an Epoch 2 HG1 candidate.
+        last_ev, _, _ = personal.history(self.owner_dir, self.owner)
+        rej_prev = last_ev['response']['signed']
+        rej_now = max(int(time.time()), int(rej_prev['issued_at']))
+        rej_subj = {
+            **seeded['event_row']['response']['signed']['subject'],
+            'ci': {
+                **seeded['event_row']['response']['signed']['subject']['ci'],
+                'base_sha': 'c' * 40,
+            },
+            'hg1': {
+                **seeded['event_row']['response']['signed']['subject']['hg1'],
+                'epoch': 2,
+                'parent_hg2_ballot_sha256': tr_res['hg2_ballot_sha256'],
+            },
+        }
+        rej_vote = {
+            'schema': 'prism.personal-hg1/v1',
+            'issued_at': rej_now,
+            'approver': self.owner['approver'],
+            'subject': rej_subj,
+            'subject_sha256': digest(rej_subj),
+            'sequence': int(rej_prev['sequence']) + 1,
+            'previous': digest(rej_prev),
+            'decision': 'Reject',
+            'checkpoint_run_id': '00000000-0000-0000-0000-000000000099',
+            'Reject理由': 'revise margin',
+            '追加制約': 'keep pdk',
+            '方針ヒント': 'resize',
+        }
+        rej_proof = {'journal_sha256': '6' * 64, 'vote': personal.original_vote(rej_vote)}
+        rej_binding = {
+            'schema': hg1.BINDINGS[personal.TRUSTFUL],
+            'owner_sha256': digest(self.owner),
+            'nonce': '7' * 64,
+            'checkpoint_sha256': digest(rej_proof),
+            'brief_sha256': '8' * 64,
+            'display_sha256': '9' * 64,
+        }
+        from prism_core.attestation import signature_challenge
+        rej_chal = signature_challenge(self.owner, rej_vote, rej_binding)
+        rej_sig = subprocess.run(
+            ['/usr/bin/ssh-keygen', '-q', '-Y', 'sign', '-f', 'signer', '-n', personal.TRUSTFUL_NAMESPACE],
+            cwd=self.owner_dir, env=personal.KEY_ENV, input=rej_chal, capture_output=True, check=True,
+        ).stdout.decode('ascii')
+        personal.append(
+            self.owner_dir, self.owner,
+            {'signed': rej_vote, 'signature': rej_sig, 'binding': rej_binding},
+            rej_now, rej_proof,
+        )
+        # Even after Reject, the EpochTransition remains active for a revised Epoch 2 HG1 approval.
+        self.assertTrue(personal.has_active_epoch_transition_vote(
+            self.owner_dir, self.owner, hg2_ballot_sha256=tr_res['hg2_ballot_sha256'],
+        ))
+
+        # F-07: _verify_epoch_transition_bundle rejects mismatched repository_id / hg2_sequence / freeze SHA.
+        tr_event = load_json(self.owner_dir / 'event-00000002.json')
+        bad_bundle = json.loads(canonical(tr_event['response']).decode('utf-8'))
+        bad_bundle['signed']['hg2_sequence'] = 99
+        with self.assertRaisesRegex(ValueError, 'EpochTransition does not match signed HG2 NextEpoch ballot'):
+            personal._verify_epoch_transition_bundle(self.owner, bad_bundle)
+
+        # F-04: "fail (timeout)" and "FAIL: non-converged" MUST be disqualified as tool errors.
+        for bad_stage in ('fail (timeout)', 'FAIL: non-converged', 'Fail (crash)'):
+            manifest_bad = {
+                'layer0_ci': {
+                    'hg1_freeze_intact': True,
+                    'all_can_tapeout': False,
+                    'hard_blockers': [],
+                    'nodes': [{'id': 'W_core', 'formal': 'PASS', 'pre_sim': bad_stage, 'drc': 'PASS', 'lvs': 'PASS', 'pex_post_sim': 'PASS'}],
+                    'must_checks': [{'contract_id': 'W_core', 'metric': 'freq_ok', 'must_limit': 'Pass', 'worst_measured': 'Fail', 'passed': False}],
+                },
+            }
+            ev = extract_chip_pivot_witnesses(manifest_bad)
+            self.assertFalse(ev['eligible'], f'expected {bad_stage!r} to be disqualified')
+            self.assertTrue(any('tool_error' in d for d in ev['disqualifiers']))
+
+        # F-05: empty node, measurement_tolerances change, and shared verify/ helper change block verified_unchanged.
+        handoff = load_json(seeded['ext'] / 'handoff.json')
+        cur_tol_plan = json.loads(canonical(self.prior_plan).decode('utf-8'))
+        cur_tol_plan['measurement_tolerances'] = {'W_core.freq_ok': 10}
+        plan_empty_node = _base_plan(2, signer_sha=self.dist_fp, lineage={
+            'schema': EPOCH_LINEAGE_SCHEMA, 'from_epoch': 1, 'to_epoch': 2,
+            'parent_hg2_ballot_sha256': handoff['source_ballot_sha256'],
+            'parent_hg2_manifest_sha256': handoff['source_manifest_sha256'],
+            'prior_frozen_commit': self.e1_commit, 'prior_plan_sha256': digest(self.prior_plan),
+            'prior_contract_sha256': digest(self.prior_contract),
+            'obligation_dispositions': [{'obligation_id': 'contract:OB_PLL', 'disposition': 'verified_unchanged', 'prior_status': 'closed', 'rationale': 'same'}],
+        })
+        handoff_empty_node = json.loads(canonical(handoff).decode('utf-8'))
+        handoff_empty_node['formal_obligations'][0]['node'] = ''
+        self.assertFalse(validate_epoch_lineage(
+            plan_empty_node, handoff=handoff_empty_node, current_files=self.e1_files, prior_files=self.e1_files,
+        )['ok'])
+        files_tol = {**self.e1_files, 'governance/plan.json': canonical(cur_tol_plan)}
+        self.assertFalse(validate_epoch_lineage(
+            plan_empty_node, handoff=handoff, current_files=files_tol, prior_files=self.e1_files,
+        )['ok'])
+        files_helper = {**self.e1_files, 'verify/shared_helper.py': b'x = 2\n'}
+        self.assertFalse(validate_epoch_lineage(
+            plan_empty_node, handoff=handoff, current_files=files_helper, prior_files=self.e1_files,
+        )['ok'])
+
+        # F-06: epoch_transition_pr rejects workspace/cells/ edits and mismatched prior_plan_sha256.
+        tip1 = self._create_protected_release_branch('prism/verification/epoch-1', 1, self.e1_commit, self.prior_plan)
+        cert_bytes = (seeded['ext'] / 'epoch_transition.json').read_bytes()
+        p2 = _base_plan(2, signer_sha=self.dist_fp, lineage={
+            'schema': EPOCH_LINEAGE_SCHEMA, 'from_epoch': 1, 'to_epoch': 2,
+            'parent_hg2_ballot_sha256': handoff['source_ballot_sha256'],
+            'parent_hg2_manifest_sha256': handoff['source_manifest_sha256'],
+            'prior_frozen_commit': self.e1_commit, 'prior_plan_sha256': digest(self.prior_plan),
+            'prior_contract_sha256': digest(self.prior_contract),
+            'obligation_dispositions': [{'obligation_id': 'contract:OB_PLL', 'disposition': 'not_applicable', 'prior_status': 'closed', 'rationale': 'ext clk'}],
+        })
+        def lookup(ep: int):
+            return {'protected': True, 'name': 'prism/verification/epoch-1', 'commit': {'sha': tip1}} if ep == 1 else None
+
+        _git(self.repo, 'checkout', '-B', 'tr-ws', self.e1_commit)
+        ws_commit = _commit_files(self.repo, {
+            'governance/plan.json': canonical(p2),
+            'governance/epoch_transition.json': cert_bytes,
+            'workspace/cells/W_core/design.json': b'{"hacked": 1}\n',
+        }, 'transition with workspace edit')
+        with self.assertRaisesRegex(ValueError, 'cannot modify workspace/cells'):
+            verification_release.classify_ci_pr(
+                self.repo, base_sha=self.e1_commit, head_sha=ws_commit, merge_sha=ws_commit,
+                repo_id=self.repo_id, prism_frozen=False, branch_lookup=lookup,
+            )
+
+        _git(self.repo, 'checkout', '-B', 'tr-lin', self.e1_commit)
+        p2_bad_lin = json.loads(canonical(p2).decode('utf-8'))
+        p2_bad_lin['epoch_lineage']['prior_plan_sha256'] = 'f' * 64
+        lin_commit = _commit_files(self.repo, {
+            'governance/plan.json': canonical(p2_bad_lin),
+            'governance/epoch_transition.json': cert_bytes,
+        }, 'transition with bad lineage')
+        with self.assertRaisesRegex(ValueError, 'lineage disagrees with signed transition certificate'):
+            verification_release.classify_ci_pr(
+                self.repo, base_sha=self.e1_commit, head_sha=lin_commit, merge_sha=lin_commit,
+                repo_id=self.repo_id, prism_frozen=False, branch_lookup=lookup,
+            )

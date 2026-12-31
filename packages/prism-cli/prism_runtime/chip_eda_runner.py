@@ -312,6 +312,7 @@ def confirm_chip_actions_log(
     *,
     expected_lock_sha256: str,
     expected_toolchain_sha256: str,
+    expected_frozen_bound: bool | None = None,
 ) -> dict[str, Any]:
     """Verify exactly one matching PRISM_CHIP_TOOLCHAIN_OK marker in the Actions job log."""
     exp_lock = hex_digest(expected_lock_sha256, 'expected_lock_sha256')
@@ -324,8 +325,11 @@ def confirm_chip_actions_log(
         raise ValueError(f'Actions log toolchain lock mismatch: {lock_sha} != {exp_lock}')
     if tc_sha != exp_tc:
         raise ValueError(f'Actions log toolchain_sha256 mismatch: {tc_sha} != {exp_tc}')
+    frozen_bound = frozen_bound_str == 'True'
+    if expected_frozen_bound is not None and frozen_bound != expected_frozen_bound:
+        raise ValueError(f'Actions log frozen_bound mismatch: {frozen_bound} != {expected_frozen_bound}')
     return {
         'lock_sha256': lock_sha,
         'toolchain_sha256': tc_sha,
-        'frozen_bound': frozen_bound_str == 'True',
+        'frozen_bound': frozen_bound,
     }

@@ -252,9 +252,17 @@ def _match_1d(keys, labels):
     return None
 
 
+def _typed_key(val):
+    return (type(val).__qualname__, val)
+
+
+def _typed_eq(a, b):
+    return type(a) is type(b) and a == b
+
+
 def _same_sweep(points, worst, axis, plot):
-    # Match full frozen IDs, a one-to-one axis alias, or a full (trace_axis, x_axis) grid.
-    # Never collapse repeated temperatures, subset sweeps, or distinct case-colliding IDs.
+    # Match full frozen IDs, a full 2D (trace_axis, x_axis) grid, or a constant-other-axes 1D alias.
+    # Never collapse repeated temperatures, subset sweeps, mismatched x_axis grids, or case-colliding IDs.
     if not points:
         return False
     ids = [p['id'] for p in points]
@@ -265,22 +273,10 @@ def _same_sweep(points, worst, axis, plot):
         idx = mapping.get(plot['condition'])
         return idx is not None and points[idx]['scaled'] == worst['scaled']
 
-    alias_axis = None
-    if all(isinstance(p.get('point'), dict) and axis in p['point'] for p in points):
-        alias_axis = axis
-    elif (all(isinstance(p.get('point'), dict) and len(p['point']) == 1 for p in points)
-          and len({next(iter(p['point'])) for p in points}) == 1):
-        alias_axis = next(iter(points[0]['point']))
-    if alias_axis is not None:
-        names = [str(p['point'][alias_axis]) for p in points]
-        mapping = _match_1d(names, labels)
-        if mapping is not None:
-            idx = mapping.get(plot['condition'])
-            return idx is not None and points[idx]['scaled'] == worst['scaled']
-
     x_axis = spec.get('x_axis')
     x_points = spec.get('x_points')
-    if (isinstance(x_axis, str) and isinstance(x_points, list) and bool(x_points)
+    has_2d_spec = isinstance(x_axis, str) and bool(x_axis) and isinstance(x_points, list) and bool(x_points)
+    if (has_2d_spec
             and 'x' in plot and len(points) == len(labels) * len(x_points)
             and all(isinstance(p.get('point'), dict) and x_axis in p['point'] for p in points)
             and all(set(p['point']) == set(points[0]['point']) for p in points)):
@@ -292,12 +288,12 @@ def _same_sweep(points, worst, axis, plot):
             if len(rem) == 1:
                 c_axis = next(iter(rem))
             elif rem:
-                varying = [k for k in sorted(rem) if len({p['point'][k] for p in points}) > 1]
+                varying = [k for k in sorted(rem) if len({_typed_key(p['point'][k]) for p in points}) > 1]
                 if len(varying) == 1:
                     c_axis = varying[0]
         if c_axis is not None:
             other_axes = set(points[0]['point']) - {c_axis, x_axis}
-            if all(p['point'].get(k) == points[0]['point'].get(k) for p in points for k in other_axes):
+            if all(_typed_eq(p['point'].get(k), points[0]['point'].get(k)) for p in points for k in other_axes):
                 raw_c = {str(p['point'][c_axis]) for p in points}
                 if (len({s.casefold() for s in raw_c}) == len(raw_c)
                         and len({lbl.casefold() for lbl in labels}) == len(labels)):
@@ -317,6 +313,22 @@ def _same_sweep(points, worst, axis, plot):
                     if len(by_coord) == len(points) and set(by_coord) == expected_coords:
                         matched = by_coord.get(target_coord)
                         return matched is not None and matched['scaled'] == worst['scaled']
+
+    if has_2d_spec and any(isinstance(p.get('point'), dict) and x_axis in p['point'] for p in points):
+        return False
+
+    alias_axis = None
+    if all(isinstance(p.get('point'), dict) and axis in p['point'] for p in points):
+        alias_axis = axis
+    elif (all(isinstance(p.get('point'), dict) and len(p['point']) == 1 for p in points)
+          and len({next(iter(p['point'])) for p in points}) == 1):
+        alias_axis = next(iter(points[0]['point']))
+    if alias_axis is not None:
+        names = [str(p['point'][alias_axis]) for p in points]
+        mapping = _match_1d(names, labels)
+        if mapping is not None:
+            idx = mapping.get(plot['condition'])
+            return idx is not None and points[idx]['scaled'] == worst['scaled']
     return False
 
 

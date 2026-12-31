@@ -767,6 +767,223 @@ class PexSignoffIntegrationTests(unittest.TestCase):
             self.assertEqual(cmd[-1], f'{SANDBOX_ROOT}/verify/check.py')
             self.assertIn(SANDBOX_ROOT, cmd)
 
+    def test_phase45_pex_adversarial_regressions(self):
+        # BF1-01: Forbidden / unknown directives fail closed; electrical directives alter hash.
+        for bad in (
+            '.subckt t A B\n.include foo.sp\nM0 A B B B nmos w=1u l=0.15u\n.ends t\n',
+            '.subckt t A B\n.lib sky.lib tt\nM0 A B B B nmos w=1u l=0.15u\n.ends t\n',
+            '.subckt t A B\n.control\nrun\n.endc\nM0 A B B B nmos w=1u l=0.15u\n.ends t\n',
+            '.subckt t A B\n.mystery 123\nM0 A B B B nmos w=1u l=0.15u\n.ends t\n',
+        ):
+            self.assertTrue(inspect_pex_netlist(bad)['parse_errors'], bad)
+        opt_a = inspect_pex_netlist('.option scale=1u\n.subckt t A B\nM0 A B B B nmos w=1 l=0.15\n.ends t\n')
+        opt_b = inspect_pex_netlist('.option scale=2u\n.subckt t A B\nM0 A B B B nmos w=1 l=0.15\n.ends t\n')
+        self.assertNotEqual(opt_a['devices_sha256'], opt_b['devices_sha256'])
+        self.assertNotEqual(opt_a['electrical_sha256'], opt_b['electrical_sha256'])
+
+        # BF1-02: Braced expr, spaced '=', params: marker, and '$' prefix preservation.
+        br_a = inspect_pex_netlist('.subckt t A B\nX0 A B sub params: w = {1 + 2} $x=1\n.ends t\n')
+        br_b = inspect_pex_netlist('.subckt t A B\nX0 A B sub w={1 + 2} $x=1\n.ends t\n')
+        br_c = inspect_pex_netlist('.subckt t A B\nX0 A B sub w={1 + 2} x=1\n.ends t\n')
+        self.assertEqual(br_a['electrical_sha256'], br_b['electrical_sha256'])
+        self.assertNotEqual(br_a['electrical_sha256'], br_c['electrical_sha256'])
+
+        # BF1-05: Negative scalar R/C and overflow exponents fail closed; 0F cap doesn't flag substrate.
+        neg_r = inspect_pex_netlist('.subckt t A B\nR0 A B -10\nM0 A B B B nmos w=1u l=0.15u\n.ends t\n')
+        ovf_c = inspect_pex_netlist('.subckt t A B\nC0 A B 1e500f\nM0 A B B B nmos w=1u l=0.15u\n.ends t\n')
+        self.assertTrue(neg_r['parse_errors'])
+        self.assertTrue(ovf_c['parse_errors'])
+        zero_c = inspect_pex_netlist('.subckt t A B\nC0 float_n B 0f\nM0 A B B B nmos w=1u l=0.15u\n.ends t\n')
+        self.assertEqual(zero_c['unported_substrate_islands'], [])
+        self.assertEqual(zero_c['parse_errors'], [])
+
+        # BF1-06: Resistor-chain Elmore shift alters electrical hash while staying permutation-invariant.
+        el_a = inspect_pex_netlist(
+            '.subckt t IN OUT VDD VSS\n'
+            'R1 IN n1 10\nR2 n1 n2 20\nR3 n2 n3 30\nR4 n3 n4 40\n'
+            'C1 n1 VSS 1f\nC2 n4 VSS 1f\n'
+            'M0 OUT n4 VSS VSS nmos w=1u l=0.15u\n'
+            '.ends t\n'
+        )
+        el_b = inspect_pex_netlist(
+            '.subckt t IN OUT VDD VSS\n'
+            'R1 IN n1 10\nR2 n1 n2 20\nR3 n2 n3 30\nR4 n3 n4 40\n'
+            'C1 n2 VSS 1f\nC2 n3 VSS 1f\n'
+            'M0 OUT n4 VSS VSS nmos w=1u l=0.15u\n'
+            '.ends t\n'
+        )
+        el_a_perm = inspect_pex_netlist(
+            '.subckt t IN OUT VDD VSS\n'
+            'M0 OUT p4 VSS VSS nmos w=1u l=0.15u\n'
+            'C2 p4 VSS 1f\nR4 p3 p4 40\nR2 p1 p2 20\nC1 p1 VSS 1f\nR3 p2 p3 30\nR1 IN p1 10\n'
+            '.ends t\n'
+        )
+        self.assertNotEqual(el_a['electrical_sha256'], el_b['electrical_sha256'])
+        self.assertEqual(el_a['electrical_sha256'], el_a_perm['electrical_sha256'])
+
+        # BF1-07: Hierarchy instance-weighted counts, cycle guard, multi-root ambiguity & expected_top.
+        hier = inspect_pex_netlist(
+            '.subckt leaf A B\nC0 A B 10f\nM0 A B B B nmos w=1u l=0.15u\n.ends leaf\n'
+            '.subckt top A B\nX1 A B leaf\nX2 A B leaf\n.ends top\n'
+        )
+        self.assertEqual(hier['c_total_zf'], 20_000_000)
+        cyc = inspect_pex_netlist(
+            '.subckt a A B\nX1 A B b\n.ends a\n'
+            '.subckt b A B\nX1 A B a\n.ends b\n'
+        )
+        self.assertTrue(cyc['parse_errors'])
+        multi = (
+            '.subckt r1 A B\nM0 A B B B nmos w=1u l=0.15u\n.ends r1\n'
+            '.subckt r2 A B\nM0 A B B B nmos w=1u l=0.15u\n.ends r2\n'
+        )
+        self.assertTrue(inspect_pex_netlist(multi)['parse_errors'])
+        self.assertEqual(inspect_pex_netlist(multi, expected_top='r1')['parse_errors'], [])
+
+        # BF1-08: 1-node IR distinguishes C6 vs K3+K3 regular graphs.
+        c6 = inspect_pex_netlist(
+            '.subckt g V0\n'
+            'C0 V0 n1 1f\nC1 n1 n2 1f\nC2 n2 n3 1f\nC3 n3 n4 1f\nC4 n4 n5 1f\nC5 n5 V0 1f\n'
+            'M0 V0 V0 V0 V0 nmos w=1u l=0.15u\n'
+            '.ends g\n'
+        )
+        k3k3 = inspect_pex_netlist(
+            '.subckt g V0\n'
+            'C0 V0 n1 1f\nC1 n1 n2 1f\nC2 n2 V0 1f\n'
+            'C3 n3 n4 1f\nC4 n4 n5 1f\nC5 n5 n3 1f\n'
+            'M0 V0 V0 V0 V0 nmos w=1u l=0.15u\n'
+            '.ends g\n'
+        )
+        self.assertNotEqual(c6['electrical_sha256'], k3k3['electrical_sha256'])
+
+        # BF1-10: Active R-collapsed topology stays equal between c_only and rc.
+        c_only = inspect_pex_netlist(
+            '.subckt t IN OUT VDD VSS\nC0 IN OUT 1f\nM0 OUT IN VSS VSS nmos w=1u l=0.15u\n.ends t\n'
+        )
+        rc_net = inspect_pex_netlist(
+            '.subckt t IN OUT VDD VSS\nR0 IN n1 5\nC0 n1 OUT 1f\nM0 OUT n1 VSS VSS nmos w=1u l=0.15u\n.ends t\n'
+        )
+        self.assertEqual(c_only['r_collapsed_topology_sha256'], rc_net['r_collapsed_topology_sha256'])
+
+        # BF1-12: Generic 4-pin X instance does not falsely flag unported substrate.
+        x4 = inspect_pex_netlist('.subckt t A B C\nX0 A B C mystery_n subcell\n.ends t\n')
+        self.assertEqual(x4['unported_substrate_islands'], [])
+
+        # BF1-03 / BF1-04 / BF1-09 / BF1-13: strict LVS, optional plot symmetry, non-vector & orig_shas.
+        from prism_core.review_comparison import (
+            _compare_independent_files,
+            _compare_plots,
+            _reconcile_equivalent_pex,
+            _strict_lvs_passed,
+        )
+        self.assertTrue(_strict_lvs_passed('PASS'))
+        for bad_lvs in ('N/A', 'NA', '0', 'NONE', 'WAIVED', 'PASS_WITH_ERRORS', 'OK_SKIPPED'):
+            self.assertFalse(_strict_lvs_passed(bad_lvs), bad_lvs)
+
+        opt_plan = {
+            'plots': [{
+                'id': 'opt', 'node': 'n', 'metric': 'm', 'unit': 'V',
+                'direction': 'min', 'limit': '1', 'x_range': ['0', '1'], 'y_range': ['0', '2'],
+                'conditions': ['c0'], 'required': False,
+            }],
+        }
+        a_opt = {
+            'signoff_plot_plan': opt_plan,
+            'signoff_plot_plan_sha256': digest(opt_plan),
+            'documents': {'n': {'plots': {}}},
+            'design_contract': {'requirements': {'r': {
+                'node': 'n', 'metric': 'm', 'unit': 'V', 'mode': 'deterministic',
+                'direction': 'min', 'scale': 1,
+            }}},
+        }
+        a_opt['plots'] = assess_plots(opt_plan, a_opt['documents'])
+        b_opt_missing = {**a_opt, 'documents': {'n': {'plots': {}}}}
+        b_opt_missing['plots'] = assess_plots(opt_plan, b_opt_missing['documents'])
+        _compare_plots(a_opt, b_opt_missing, {'n.m': 1})
+
+        b_opt_present = {
+            **a_opt,
+            'documents': {'n': {'plots': {'opt': {'traces': {'c0': [['0', '1.5']]}}}}},
+        }
+        b_opt_present['plots'] = assess_plots(opt_plan, b_opt_present['documents'])
+        with self.assertRaises(ValueError):
+            _compare_plots(a_opt, b_opt_present, {'n.m': 1})
+
+        # BF1-04: No `or {1}` fallback when unit-matched deterministic requirement is absent.
+        req_plan = {
+            'plots': [{
+                'id': 'p', 'node': 'n', 'metric': 'm', 'unit': 'GHz',
+                'direction': 'min', 'limit': '1', 'x_range': ['0', '1'], 'y_range': ['0', '2'],
+                'conditions': ['c0'], 'required': True,
+            }],
+        }
+        a_unit = {
+            'signoff_plot_plan': req_plan,
+            'signoff_plot_plan_sha256': digest(req_plan),
+            'documents': {'n': {'plots': {'p': {'traces': {'c0': [['0', '1.5']]}}}}},
+            'design_contract': {'requirements': {'r': {
+                'node': 'n', 'metric': 'm', 'unit': 'mV', 'mode': 'deterministic',
+                'direction': 'min', 'scale': 1,
+            }}},
+        }
+        a_unit['plots'] = assess_plots(req_plan, a_unit['documents'])
+        b_unit = {
+            **a_unit,
+            'documents': {'n': {'plots': {'p': {'traces': {'c0': [['0', '1.6']]}}}}},
+        }
+        b_unit['plots'] = assess_plots(req_plan, b_unit['documents'])
+        with self.assertRaises(ValueError):
+            _compare_plots(a_unit, b_unit, {'n.m': 1})
+
+        # BF1-09: Non-vector independent_input cannot equal primary evidence hash.
+        same_sha = 'a' * 64
+        rule = {
+            'node': 'n', 'direction': 'min', 'conditions': ['c0'],
+            'evidence': 'prim.txt', 'independent_method': 'alt', 'independent_input': 'in.txt',
+        }
+        ind_meta = {
+            'valid': True, 'method': 'alt', 'command': 'cmd', 'contract_sha256': 'c' * 64,
+            'point': {'v': 1}, 'file': 'ind.txt', 'sha256': 'b' * 64, 'input_sha256': same_sha,
+            'value': 10,
+        }
+        ev_a = {'archive': {'nodes': {'n': {'files': {
+            'prim.txt': {'sha256': 'd' * 64},
+            'in.txt': {'sha256': same_sha},
+            'ind.txt': {'sha256': 'b' * 64},
+        }}}}}
+        ev_b = {'archive': {'nodes': {'n': {'files': {
+            'prim.txt': {'sha256': same_sha},
+            'in.txt': {'sha256': same_sha},
+            'ind.txt': {'sha256': 'b' * 64},
+        }}}}}
+        with self.assertRaises(ValueError):
+            _compare_independent_files(
+                ev_a, ev_b, rule,
+                {'c0': {'value': 10, 'independent': dict(ind_meta)}},
+                {'c0': {'value': 10, 'independent': dict(ind_meta)}},
+                1, {},
+            )
+
+        # BF1-13: Prior reconciliation cannot bypass orig_shas check on reference_netlist.
+        gds_sha = 'e' * 64
+        ref_left = {'node': 'n', 'relpath': 'n/ref.spice', 'electrical_sha256': '1' * 64}
+        ref_right = {'node': 'n', 'relpath': 'n/ref.spice', 'electrical_sha256': '2' * 64}
+        layer_l = {'tapeout_artifacts': {'final_gds_sha256': gds_sha, 'extracted_netlist_sha256': 'a' * 64},
+                   'nodes': [{'id': 'n', 'lvs': 'PASS'}]}
+        layer_r = {'tapeout_artifacts': {'final_gds_sha256': gds_sha, 'extracted_netlist_sha256': 'a' * 64},
+                   'nodes': [{'id': 'n', 'lvs': 'PASS'}]}
+        doc_a = {
+            'design_contract': {'pex_policy': {'reference_netlist': 'ref.spice'}},
+            'pex_diagnostics': {'node': 'n', 'reference_diagnostics': ref_left},
+            'archive': {'nodes': {'n': {'files': {'ref.spice': {'sha256': '1' * 64, 'relpath': 'n/ref.spice'}}}}},
+        }
+        doc_b = {
+            'design_contract': {'pex_policy': {'reference_netlist': 'ref.spice'}},
+            'pex_diagnostics': {'node': 'n', 'reference_diagnostics': ref_right},
+            'archive': {'nodes': {'n': {'files': {'ref.spice': {'sha256': '1' * 64, 'relpath': 'n/ref.spice'}}}}},
+        }
+        with self.assertRaises(ValueError):
+            _reconcile_equivalent_pex(layer_l, layer_r, doc_a, doc_b, {('n', 'ref.spice'): '2' * 64})
+
 
 if __name__ == '__main__':
     unittest.main()

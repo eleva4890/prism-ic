@@ -8,6 +8,7 @@ FROM noble AS proxy
 RUN apt-get install -y --no-install-recommends squid \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+CMD ["/usr/sbin/squid", "-N", "-f", "/squid.conf"]
 
 FROM noble AS eda-runner
 RUN apt-get install -y --no-install-recommends \

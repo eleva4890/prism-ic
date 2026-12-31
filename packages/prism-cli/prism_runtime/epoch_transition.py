@@ -343,6 +343,8 @@ def run_epoch_transition(
                 raise ValueError('duplicate or conflicting Epoch 2 transition already committed')
             if prior_vote.get('decision') == 'EpochTransition' and prior_vote.get('hg2_ballot_sha256') == ballot_sha:
                 resumed = True
+            elif prior_vote.get('decision') == 'Approve' and int(prior_vote.get('sequence', -1)) != int(existing_tr.get('retired_hg1_sequence', -2)):
+                raise ValueError('duplicate Epoch 2 transition refused: Epoch 2 Freeze is already active')
             elif prior_vote.get('decision') != 'Approve':
                 raise ValueError('duplicate Epoch 2 transition refused after ledger moved past Epoch 1 approval')
             else:
@@ -351,13 +353,23 @@ def run_epoch_transition(
             if prior_vote.get('decision') != 'Approve':
                 raise ValueError('cannot transition without an active Epoch 1 Approve record')
 
+        parent_ok = (
+            ballot.get('effect') == 'NextEpoch'
+            and ballot.get('decision') in ('SCRAP_AND_REBUILD', 'ECO_ROLLBACK_TO_HG1')
+        )
+        prior_retired_ok = (
+            prior_vote.get('decision') == 'Approve'
+            or (prior_vote.get('decision') == 'EpochTransition' and prior_vote.get('hg2_ballot_sha256') == ballot_sha)
+        )
+        obligations_ok = isinstance(audit, dict) and isinstance(layer0, dict)
+        dup_flag = existing_tr is not None and not resumed
         if not chip_epoch_transition_admissible(
             from_epoch=from_epoch,
             to_epoch=to_epoch,
-            parent_next_epoch=True,
-            prior_retired=True,
-            obligations_accounted=True,
-            duplicate_transition=False,
+            parent_next_epoch=parent_ok,
+            prior_retired=prior_retired_ok,
+            obligations_accounted=obligations_ok,
+            duplicate_transition=dup_flag,
         ):
             raise ValueError('PND-MACRO-EPOCH: transition denied by Epoch policy kernel')
 

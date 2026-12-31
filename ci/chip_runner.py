@@ -9,13 +9,16 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import subprocess as sp
 import sys
+from tempfile import TemporaryDirectory
 import time
+import uuid
 import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -205,8 +208,63 @@ def _preflight_repo(api, *, profile: dict, repository: str, repo_id: int, runner
     }
 
 
+@contextmanager
+def chip_egress_sidecar(proxy_image: str, run_id: int):
+    """Launch a hardened Squid CONNECT-only sidecar bridging an internal runner network to GitHub."""
+    _check(bool(re.fullmatch(r'sha256:[0-9a-f]{64}', proxy_image)), 'immutable local proxy image ID required')
+    _check(_sha256_file(EGRESS_CONF) == EGRESS_CONF_SHA256, 'unreviewed egress.conf policy')
+    uid = uuid.uuid4().hex[:12]
+    private = f'prism-chip-{run_id}-{uid}-local'
+    public = f'prism-chip-{run_id}-{uid}-uplink'
+    proxy_name = f'prism-chip-proxy-{run_id}-{uid}'
+    made: list[str] = []
+    container: str | None = None
+    with TemporaryDirectory(prefix='prism-chip-egress-') as temp:
+        cfg_path = Path(temp) / 'squid.conf'
+        text = EGRESS_CONF.read_text(encoding='utf-8')
+        marker = 'acl actions dstdomain -n '
+        _check(text.count(marker) == 1, 'expected exact CONNECT policy marker in egress.conf')
+        text = text.replace(marker, marker + 'codeload.github.com ')
+        cfg_path.write_text(text, encoding='utf-8')
+        cfg_path.chmod(0o644)
+        _check(',' not in str(cfg_path), 'invalid proxy config mount path')
+        try:
+            for net_name, extra in ((private, ['--internal']), (public, [])):
+                sp.run(['docker', 'network', 'create', *extra, net_name], check=True)
+                made.append(net_name)
+            container = sp.check_output([
+                'docker', 'create', '--pull=never', '--network', private, '--name', proxy_name,
+                '--read-only', '--user=proxy', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+                '--pids-limit=48', '--memory=256m',
+                '--tmpfs=/tmp:rw,noexec,nodev,nosuid,size=8m',
+                '--mount', f'type=bind,src={cfg_path},dst=/squid.conf,readonly',
+                proxy_image, '/usr/sbin/squid', '-N', '-f', '/squid.conf',
+            ], text=True, timeout=30).strip()
+            sp.run(['docker', 'network', 'connect', public, container], check=True, timeout=30)
+            sp.run(['docker', 'start', container], check=True, timeout=30)
+            raw_ip = sp.check_output([
+                'docker', 'inspect', '--format',
+                f'{{{{(index .NetworkSettings.Networks "{private}").IPAddress}}}}',
+                container,
+            ], text=True, timeout=30).strip()
+            address = ipaddress.IPv4Address(raw_ip)
+            internal_flag = sp.check_output(
+                ['docker', 'network', 'inspect', '--format', '{{.Internal}}', private],
+                text=True, timeout=30,
+            ).strip()
+            _check(address.is_private and not address.is_loopback and internal_flag == 'true',
+                   'expected isolated internal proxy network')
+            yield private, str(address)
+        finally:
+            if container:
+                sp.run(['docker', 'rm', '-f', container], check=False, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
+            for net_name in reversed(made):
+                sp.run(['docker', 'network', 'rm', net_name], check=False, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
+
+
 def _verify_completed_run(api, gh: list[str], base: str, *, profile: dict, run_id: int,
-                          job_id: int, runner_id: int) -> dict:
+                          job_id: int, runner_id: int,
+                          expected_frozen_bound: bool | None = None) -> dict:
     run_data = api(f'/actions/runs/{run_id}')
     _check(run_data['status'] == 'completed' and run_data['conclusion'] == 'success'
            and run_data['run_attempt'] == 1, 'run did not complete successfully')
@@ -218,6 +276,7 @@ def _verify_completed_run(api, gh: list[str], base: str, *, profile: dict, run_i
         _extract_job_log(raw_log),
         expected_lock_sha256=profile['lock_sha256'],
         expected_toolchain_sha256=profile['toolchain_sha256'],
+        expected_frozen_bound=expected_frozen_bound,
     )
     _check(not api(f'/actions/runs/{run_id}/artifacts')['total_count'], 'unexpected uploaded artifacts')
     _check(not api('/actions/runners')['total_count'], 'runner still registered')
@@ -286,21 +345,7 @@ def supply_chip_runner(
         if boot_fn is not None:
             boot_fn(profile, name, config_stream)
         else:
-            net_name = f'prism-chip-net-{run_id}'
-            proxy_name = f'prism-chip-proxy-{run_id}'
-            sp.run(['docker', 'network', 'create', '--internal', net_name], check=True)
-            try:
-                sp.run([
-                    'docker', 'run', '--pull=never', '--rm', '-d',
-                    '--name', proxy_name,
-                    '--network', net_name,
-                    '--mount', f'type=bind,src={EGRESS_CONF},dst=/etc/squid/squid.conf,readonly',
-                    profile['proxy_image'],
-                ], check=True)
-                proxy_ip = sp.check_output(
-                    ['docker', 'inspect', '-f', f'{{{{(index .NetworkSettings.Networks "{net_name}").IPAddress}}}}', proxy_name],
-                    text=True,
-                ).strip()
+            with chip_egress_sidecar(profile['proxy_image'], run_id) as (net_name, proxy_ip):
                 cmd = build_disposable_runner_command(
                     runner_image=profile['runner_image'],
                     container_name=name,
@@ -308,14 +353,14 @@ def supply_chip_runner(
                     proxy_ip=proxy_ip,
                 )
                 sp.run(cmd, stdin=config_stream, timeout=3600, check=True)
-            finally:
-                sp.run(['docker', 'stop', '-t', '2', proxy_name], check=False, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-                sp.run(['docker', 'network', 'rm', net_name], check=False, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
     for _ in range(30):
         if api(f'/actions/runs/{run_id}')['status'] == 'completed':
             break
         time.sleep(2)
-    verified = _verify_completed_run(api, gh, base, profile=profile, run_id=run_id, job_id=job_id, runner_id=runner_id)
+    verified = _verify_completed_run(
+        api, gh, base, profile=profile, run_id=run_id, job_id=job_id, runner_id=runner_id,
+        expected_frozen_bound=bool(admission['requires_frozen_provenance']),
+    )
     return {
         **verified,
         'admission': admission,
@@ -364,8 +409,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.verify:
         run_id, job_id, runner_id = args.verify
+        exp_frozen = None
+        if args.pr_kind is not None:
+            exp_frozen = args.pr_kind in ('work_pr', 'oracle_amendment_pr')
         print(json.dumps(_verify_completed_run(api, gh, base, profile=profile, run_id=run_id,
-                                               job_id=job_id, runner_id=runner_id), indent=2, sort_keys=True))
+                                               job_id=job_id, runner_id=runner_id,
+                                               expected_frozen_bound=exp_frozen), indent=2, sort_keys=True))
         return 0
     res = supply_chip_runner(
         api=api, gh=gh, base=base, profile=profile, repository=args.repository, repo_id=args.repo_id,

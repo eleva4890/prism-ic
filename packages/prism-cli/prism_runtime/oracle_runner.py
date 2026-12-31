@@ -60,7 +60,19 @@ def _verify_hg1_freeze(
         if allow_unfrozen_dry_run:
             raise ValueError('cannot combine --repo-id with --dry-run-unfrozen')
         frozen_plan = parse_json(frozen_files[PLAN_PATH])
-        require_chip_release_epoch(frozen_plan['epoch'], frozen_plan)
+        active_epoch = int(frozen_plan['epoch'])
+        require_chip_release_epoch(active_epoch, frozen_plan)
+        from prism_core.chip_epoch import chip_epoch_work_admissible
+        if not chip_epoch_work_admissible(
+            active_epoch=active_epoch,
+            receipt_epoch=active_epoch,
+            verifier_epoch=active_epoch,
+            prior_retired=(active_epoch == 1 or 'epoch_lineage' in frozen_plan),
+            new_hg1_approved=True,
+            new_freeze_active=True,
+            verifier_synced=True,
+        ):
+            raise ValueError('PND-MACRO-EPOCH: Work denied by formal Epoch work-admissibility kernel')
         root_dir = Path(root_path)
         for wid in work_ids:
             if eff_attestation is not None:
@@ -487,51 +499,49 @@ def run_chip_pr_ci(
     if touches_protected and touches_workspace:
         raise ValueError('PR cannot mix governance/verify edits with post-HG1 workspace/cells edits')
 
+    is_amd_sync, dag_target = False, merge_sha
     if os.environ.get('PRISM_VERIFICATION_HEAD') and (touches_protected or
             'design_contract' not in parse_json(base_files[PLAN_PATH])):
-        raise ValueError('frozen chip PR requires Work-only changes and the protected verification release')
-    if touches_protected:
+        if touches_protected and not touches_workspace and 'design_contract' in parse_json(base_files[PLAN_PATH]):
+            rel_check = current_release(root_path, base_files, base_sha, None, ci=True)
+            latest_amd = rel_check['record']['amendments'][-1] if rel_check['record']['generation'] >= 1 else None
+            if (latest_amd is not None and set(changed) == set(latest_amd.get('changed_files') or [])
+                    and all(merge_files.get(k) == rel_check['files'].get(k) for k in changed)):
+                is_amd_sync, dag_target = True, base_sha
+        if not is_amd_sync:
+            raise ValueError('frozen chip PR requires Work-only changes and the protected verification release')
+    if touches_protected and not is_amd_sync:
         nodes, budget, plan = compile_dag(parse_dag(merge_files['governance/dag.yaml'])), parse_quantities(merge_files['governance/budget.yaml']), parse_json(merge_files[PLAN_PATH])
         plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
         cmd = plan.get('design_contract', {}).get('qualification_cmd', 'verify/run_l1.py')
         l1 = run_l1_oracle(root_path, merge_sha, oracle_cmd=cmd, timeout=timeout)
-        out_l1: dict[str, Any] = {
+        out: dict[str, Any] = {
             'schema': 'prism.chip-ci/v1', 'phase': 'pre_hg1_l1', 'base_sha': base_sha, 'head_sha': head_sha,
             'merge_sha': merge_sha, 'changed_files': changed, 'plan_sha256': plan_sha, 'oracle_tree_sha256': l1['oracle_tree_sha256'],
             'result': 'Pass' if len(l1['measurement']['blockers']) == 0 else 'Fail', 'l1': l1, 'can_promote': False, 'can_tapeout': False,
         }
         if 'governance/toolchain.json' in merge_files:
-            tc_lock = compile_snapshot_toolchain_lock(None, files=merge_files)
-            out_l1['toolchain_lock_sha256'] = tc_lock['lock_sha256']
+            out['toolchain_lock_sha256'] = compile_snapshot_toolchain_lock(None, files=merge_files)['lock_sha256']
             if 'toolchain_provenance' in l1:
-                out_l1['toolchain_sha256'] = digest(l1['toolchain_provenance'])
-        exp_tc_sha = os.environ.get('PRISM_EXPECTED_TOOLCHAIN_SHA256', '').strip()
-        if exp_tc_sha:
-            actual_tc_sha = out_l1.get('toolchain_sha256')
-            if actual_tc_sha != hex_digest(exp_tc_sha, 'PRISM_EXPECTED_TOOLCHAIN_SHA256'):
-                raise ValueError(f'CI toolchain_sha256 drift between preflight and L1 oracle: {actual_tc_sha} != {exp_tc_sha}')
-        canonical(out_l1)
-        return out_l1
-
-    pr_nodes = compile_dag(parse_dag(base_files['governance/dag.yaml']))
-    dag_run = run_chip_dag(root_path, base_sha, merge_sha, allow_unfrozen_dry_run=True, ci_verification=True, max_workers=max_workers, timeout=timeout, scheduler=scheduler)
-    passed, ci_extra = evaluate_pr_ci_work_verdict(dag_run, dag_nodes_def=pr_nodes)
-    out_work: dict[str, Any] = {
-        'schema': 'prism.chip-ci/v1', 'phase': 'post_hg1_work_dag', 'base_sha': base_sha, 'head_sha': head_sha,
-        'merge_sha': merge_sha, 'changed_files': changed, 'plan_sha256': dag_run['plan_sha256'], 'oracle_tree_sha256': dag_run['oracle_tree_sha256'],
-        'executed_works': dag_run['executed_works'], 'failed_works': dag_run['failed_works'], 'meso_proposals': dag_run['meso_proposals'],
-        'verification_release': dag_run.get('verification_release'),
-        'ci_compute_usage': dag_run.get('compute_budget_status', {}).get('usage'),
-        **ci_extra, 'result': 'Pass' if passed else 'Fail', 'can_promote': False, 'can_tapeout': False,
-    }
-    if dag_run.get('toolchain_lock_sha256'):
-        out_work['toolchain_lock_sha256'] = dag_run['toolchain_lock_sha256']
-    if dag_run.get('toolchain_sha256'):
-        out_work['toolchain_sha256'] = dag_run['toolchain_sha256']
+                out['toolchain_sha256'] = digest(l1['toolchain_provenance'])
+    else:
+        pr_nodes = compile_dag(parse_dag(base_files['governance/dag.yaml']))
+        dag_run = run_chip_dag(root_path, base_sha, dag_target, allow_unfrozen_dry_run=True, ci_verification=True, max_workers=max_workers, timeout=timeout, scheduler=scheduler)
+        passed, ci_extra = evaluate_pr_ci_work_verdict(dag_run, dag_nodes_def=pr_nodes)
+        out = {
+            'schema': 'prism.chip-ci/v1', 'phase': 'post_hg1_work_dag', 'base_sha': base_sha, 'head_sha': head_sha,
+            'merge_sha': merge_sha, 'changed_files': changed, 'plan_sha256': dag_run['plan_sha256'], 'oracle_tree_sha256': dag_run['oracle_tree_sha256'],
+            'executed_works': dag_run['executed_works'], 'failed_works': dag_run['failed_works'], 'meso_proposals': dag_run['meso_proposals'],
+            'verification_release': dag_run.get('verification_release'),
+            'ci_compute_usage': dag_run.get('compute_budget_status', {}).get('usage'),
+            **({'oracle_amendment_sync': True} if is_amd_sync else {}),
+            **ci_extra, 'result': 'Pass' if passed else 'Fail', 'can_promote': False, 'can_tapeout': False,
+        }
+        for key in ('toolchain_lock_sha256', 'toolchain_sha256'):
+            if dag_run.get(key):
+                out[key] = dag_run[key]
     exp_tc_sha = os.environ.get('PRISM_EXPECTED_TOOLCHAIN_SHA256', '').strip()
-    if exp_tc_sha:
-        actual_tc_sha = out_work.get('toolchain_sha256')
-        if actual_tc_sha != hex_digest(exp_tc_sha, 'PRISM_EXPECTED_TOOLCHAIN_SHA256'):
-            raise ValueError(f'CI toolchain_sha256 drift between preflight and Work DAG: {actual_tc_sha} != {exp_tc_sha}')
-    canonical(out_work)
-    return out_work
+    if exp_tc_sha and out.get('toolchain_sha256') != hex_digest(exp_tc_sha, 'PRISM_EXPECTED_TOOLCHAIN_SHA256'):
+        raise ValueError(f"CI toolchain_sha256 drift between preflight and {out['phase']}: {out.get('toolchain_sha256')} != {exp_tc_sha}")
+    canonical(out)
+    return out

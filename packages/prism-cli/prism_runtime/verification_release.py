@@ -364,6 +364,8 @@ def classify_ci_pr(
     # Case 3: Signed Epoch 1 -> 2 transition / preparation PR (E2-27 allowed, E2-28 spoof blocked).
     if TRANSITION_CERT in merge_files and base_epoch == 1:
         next_epoch = 2
+        if work_changes:
+            raise ValueError('Epoch transition PR cannot modify workspace/cells/ before Epoch 2 freeze')
         if branch_lookup(next_epoch) is not None:
             raise ValueError('epoch-2 verification branch already exists; transition PR cannot bypass frozen verifier')
         if prism_frozen:
@@ -376,13 +378,17 @@ def classify_ci_pr(
         if not isinstance(pub_key, str) or _pub_fingerprint(pub_key) != signer:
             raise ValueError('epoch transition certificate signer differs from protected base pin')
         _verify_bytes(pub_key, canonical(cert), sig)
+        if digest(base_plan) != row['plan_sha256']:
+            raise ValueError('protected base governance/plan.json disagrees with active Epoch 1 verification release')
+        retired_frozen_files = Revision.at(root, row['frozen_commit']).read_head()
+        retired_frozen_plan = parse_json(retired_frozen_files[PLAN])
         validate_epoch_transition_cert(
             cert,
             expected_repo_id=repo,
             expected_from_epoch=1,
             expected_to_epoch=2,
             expected_frozen_commit=row['frozen_commit'],
-            expected_plan_sha256=digest(base_plan),
+            expected_plan_sha256=digest(retired_frozen_plan),
         )
         # Ensure base_SHA actually descends from the retired Epoch 1 frozen commit.
         git(root, 'merge-base', '--is-ancestor', row['frozen_commit'], base_rev)
@@ -390,8 +396,12 @@ def classify_ci_pr(
         if merge_plan.get('epoch') != 2:
             raise ValueError('Epoch transition PR must target governance/plan.json epoch=2')
         require_chip_release_epoch(2, merge_plan)
-        if merge_plan['epoch_lineage']['parent_hg2_ballot_sha256'] != cert['parent_hg2_ballot_sha256']:
-            raise ValueError('Epoch transition PR lineage ballot disagrees with signed transition certificate')
+        lineage = merge_plan['epoch_lineage']
+        if (lineage['parent_hg2_ballot_sha256'] != cert['parent_hg2_ballot_sha256']
+                or lineage['parent_hg2_manifest_sha256'] != cert['parent_hg2_manifest_sha256']
+                or lineage['prior_frozen_commit'] != cert['retired_frozen_commit']
+                or lineage['prior_plan_sha256'] != cert['retired_plan_sha256']):
+            raise ValueError('Epoch transition PR lineage disagrees with signed transition certificate')
         return {
             'pr_kind': 'epoch_transition_pr',
             'epoch': 2,

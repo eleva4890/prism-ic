@@ -396,6 +396,58 @@ class Rev6Bf4Tests(TestCase):
         layer_sub['review_evidence']['plots'] = [dict(spec=bad_spec, condition='tt', worst='2', status='pass')]
         self.assertEqual(len(display_scorecard(layer_sub, [{}])), 2)
 
+        # Negative 5 (BF4-01): Multi-axis contract with temp_c must not collapse via 1D alias_axis against incompatible x_points.
+        mismatch_2d_spec = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['tt', 'ss'], x_axis='temp_c', x_points=['-40', '125'],
+        )
+        layer_sub['review_evidence']['plots'] = [
+            dict(spec=mismatch_2d_spec, condition='ss', x='125', worst='2', status='pass'),
+        ]
+        self.assertEqual(len(display_scorecard(layer_sub, [{}])), 2)
+
+        # Negative 6 (BF4-03): Python bool False vs int 0 must not be treated as equal fixed axis values on a 2D grid.
+        bool_int_conds = {
+            'tt_cold': {'corner': 'TT', 'temp_c': -40, 'flag': False},
+            'tt_hot': {'corner': 'TT', 'temp_c': 125, 'flag': False},
+            'ss_cold': {'corner': 'SS', 'temp_c': -40, 'flag': 0},
+            'ss_hot': {'corner': 'SS', 'temp_c': 125, 'flag': 0},
+        }
+        layer_bi = self._multi_axis_layer(
+            bool_int_conds, {'tt_cold': 10, 'tt_hot': 12, 'ss_cold': 15, 'ss_hot': 20},
+        )
+        bi_spec = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['tt', 'ss'], x_axis='temp_c', x_points=['-40', '125'],
+        )
+        layer_bi['review_evidence']['plots'] = [
+            dict(spec=bi_spec, condition='ss', x='125', worst='2', status='pass'),
+        ]
+        self.assertEqual(len(display_scorecard(layer_bi, [{}])), 2)
+
+    def test_bf4_02_whitespace_waiver_renders_dash(self):
+        layer, _ = sample()
+        findings = [
+            {'id': 'F-01', 'severity': 'P1', 'node': 'W_analog', 'category': 'Margin / PVT',
+             'evidence_ref': 'ci_signoff.json#C-01', 'summary': 'Thin margin', 'waiver_id': 'W-01'},
+        ]
+        waivers = [
+            {'id': 'W-01', 'source': 'F-01', 'rule': 'Blank id',
+             'impact': 'None', 'reviewer_assessment': 'ACCEPTABLE_WITH_CAUTION'},
+        ]
+        audit = _audit(verdict='ESCALATE_WITH_WAIVERS', findings=findings, waivers=waivers)
+        manifest = build_manifest(layer, audit, MODELS)
+        ssot = evaluate_signoff_ssot(manifest, audit)
+        raw_audit = {
+            **audit,
+            'findings': [{**findings[0], 'waiver_id': '   '}],
+            'waivers': [{**waivers[0], 'id': '   ', 'source': '   '}],
+        }
+        with display_language('en'):
+            md = compose(ssot, manifest, '', {}, audit=raw_audit)
+        self.assertIn('| Reviewer · F-01 | — |', md)
+        self.assertNotIn('| Reviewer · F-01 | W-01 |', md)
+
     def test_hg2_chapter7_waiver_column_and_manifest_immutability(self):
         layer, _ = sample()
         findings = [

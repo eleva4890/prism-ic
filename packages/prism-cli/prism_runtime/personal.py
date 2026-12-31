@@ -310,10 +310,16 @@ def _verify_epoch_transition_bundle(owner, bundle):
         raise ValueError('invalid EpochTransition binding')
     ballot = binding['hg2_ballot']
     ballot_sha = digest(ballot)
-    if (ballot_sha != vote.get('hg2_ballot_sha256')
+    if (not isinstance(ballot, dict)
+            or not isinstance(ballot.get('subject'), dict)
+            or ballot_sha != vote.get('hg2_ballot_sha256')
             or ballot_sha != binding['display_sha256']
             or ballot.get('effect') != 'NextEpoch'
-            or ballot.get('decision') not in ('SCRAP_AND_REBUILD', 'ECO_ROLLBACK_TO_HG1')):
+            or ballot.get('decision') not in ('SCRAP_AND_REBUILD', 'ECO_ROLLBACK_TO_HG1')
+            or ballot['subject'].get('hg1_freeze_sha256') != vote.get('retired_freeze_sha256')
+            or ballot.get('sequence') != vote.get('hg2_sequence')
+            or ballot['subject'].get('repository_id') != vote.get('repository_id')
+            or vote.get('repository_id') != owner['repo_id']):
         raise ValueError('EpochTransition does not match signed HG2 NextEpoch ballot')
     challenge_hex = chip_hg2_challenge_sha256(owner, ballot)
     if owner['schema'] == YUBIKEY:
@@ -361,6 +367,26 @@ def load_active_epoch_transition(folder: Path, *, to_epoch: int = 2) -> dict:
     if not isinstance(rec, dict) or rec.get('schema') != EPOCH_TRANSITION_RECORD_SCHEMA:
         raise ValueError('corrupted Epoch transition record schema')
     return rec
+
+
+def has_active_epoch_transition_vote(folder: Path, owner: dict, *, hg2_ballot_sha256: str) -> bool:
+    """Return True iff the latest non-Reject verified ledger decision is the matching EpochTransition."""
+    last, _, phase = history(folder, owner)
+    if last is None or phase != 'clear':
+        return False
+    last_non_reject = None
+    for i, path in enumerate(sorted(folder.glob('event-*.json')), start=1):
+        if path != safe_path(folder, f'event-{i:08d}.json'):
+            raise ValueError('Personal sequence gap')
+        rec = load_json(path)
+        vote = rec['response']['signed']
+        if vote.get('decision') != 'Reject':
+            last_non_reject = vote
+    return (
+        isinstance(last_non_reject, dict)
+        and last_non_reject.get('decision') == 'EpochTransition'
+        and last_non_reject.get('hg2_ballot_sha256') == hg2_ballot_sha256
+    )
 
 
 def check_owner(owner, vote):
