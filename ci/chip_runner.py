@@ -702,18 +702,27 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(_qualify_offline(profile), indent=2, sort_keys=True))
         return 0
     _check(bool(args.repository and args.repo_id), '--repository and --repo-id required')
-    api, gh, base = operator_api(args.gh, args.repository)
     if args.preflight:
         _check(bool(args.runner_label), '--runner-label required for --preflight')
+    elif args.verify:
+        _check(
+            bool(args.pr_kind and args.pr and args.base_sha and args.head_sha and args.merge_sha),
+            '--pr-kind, --pr, --base-sha, --head-sha, and --merge-sha are required for standalone --verify (RR-14)',
+        )
+    else:
+        _check(
+            bool(args.pr and args.run and args.base_sha and args.head_sha and args.merge_sha
+                 and args.workflow_sha and args.runner_label and args.pr_kind and args.target_lock_sha256),
+            '--pr, --run, --base-sha, --head-sha, --merge-sha, --workflow-sha, '
+            '--runner-label, --pr-kind, and --target-lock-sha256 are required for --supply',
+        )
+    api, gh, base = operator_api(args.gh, args.repository)
+    if args.preflight:
         print(json.dumps(_preflight_repo(api, profile=profile, repository=args.repository,
                                          repo_id=args.repo_id, runner_label=args.runner_label), indent=2, sort_keys=True))
         return 0
     if args.verify:
         run_id, job_id, runner_id = args.verify
-        _check(
-            bool(args.pr_kind and args.pr and args.base_sha and args.head_sha and args.merge_sha),
-            '--pr-kind, --pr, --base-sha, --head-sha, and --merge-sha are required for standalone --verify (RR-14)',
-        )
         exp_frozen = args.pr_kind in ('work_pr', 'oracle_amendment_pr')
         if exp_frozen:
             branches = api('/branches?protected=true')

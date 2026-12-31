@@ -998,12 +998,26 @@ class ChipEdaRunnerTests(unittest.TestCase):
             raw_p = canonical(prof)
             prof_p = base / 'profile.json'
             prof_p.write_bytes(raw_p)
-            with self.assertRaisesRegex(ValueError, '--pr'):
-                chip_runner.main([
-                    '--profile', str(prof_p), '--profile-sha256', hashlib.sha256(raw_p).hexdigest(),
-                    '--repository', 'o/r', '--repo-id', '77', '--pr-kind', 'work_pr',
-                    '--verify', '500', '700', '9',
-                ])
+            with patch.object(chip_runner.sp, 'check_output',
+                              side_effect=AssertionError('must not invoke gh before local argument validation')):
+                with self.assertRaisesRegex(ValueError, '--pr'):
+                    chip_runner.main([
+                        '--profile', str(prof_p), '--profile-sha256', hashlib.sha256(raw_p).hexdigest(),
+                        '--repository', 'o/r', '--repo-id', '77', '--pr-kind', 'work_pr',
+                        '--verify', '500', '700', '9',
+                    ])
+                with self.assertRaisesRegex(ValueError, '--runner-label'):
+                    chip_runner.main([
+                        '--profile', str(prof_p), '--profile-sha256', hashlib.sha256(raw_p).hexdigest(),
+                        '--repository', 'o/r', '--repo-id', '77',
+                        '--preflight',
+                    ])
+                with self.assertRaisesRegex(ValueError, '--run'):
+                    chip_runner.main([
+                        '--profile', str(prof_p), '--profile-sha256', hashlib.sha256(raw_p).hexdigest(),
+                        '--repository', 'o/r', '--repo-id', '77', '--pr', '1',
+                        '--supply',
+                    ])
 
     def test_p1_25_single_fd_profile_and_egress_loads_without_duplicate_codeload(self):
         chip_runner = _load_chip_runner_module()

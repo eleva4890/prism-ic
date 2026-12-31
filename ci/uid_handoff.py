@@ -89,9 +89,60 @@ def exercise(root, home):
         assert not os.access(left.parent, os.X_OK) and not os.access(card.SOCKET_DIR, os.W_OK)
         handoff.share(home, run, None, gate.pw_uid)
         review.mkdir()
-        for name in intake.RECORDS:
-            (review/name).write_bytes(b'{}')
-        (review/'result.json').write_bytes(canonical({'archive': {}, 'report': {'schema': 'prism.work-review-result/v1'}}))
+        req_sha = 'a' * 64
+        facts_sha = 'b' * 64
+        audit_doc = {'verdict': 'PASS'}
+        sess_obj = {'transport': 'local', 'sessionId': 'sess-uid-1'}
+        review_res = {
+            'archive': {},
+            'report': {
+                'schema': 'prism.work-review-result/v1',
+                'request_sha256': req_sha,
+                'facts_sha256': facts_sha,
+                'audit': audit_doc,
+            },
+        }
+        (review/'workflow.js').write_bytes(hg2_audit.WRAPPER.encode())
+        (review/'snapshot.json').write_bytes(canonical({
+            'script': hg2_audit.WRAPPER,
+            'metadata': {'name': 'tapeout-gate'},
+            'identityVersion': 6,
+            'launchMode': 'foreground',
+            'tools': [],
+            'args': {'work_review_sha256': req_sha},
+            'budget': {'agentLaunches': {'hard': 1}},
+            'agentConfigurations': {'agent/work_review/1': {'role': 'prism-reviewer'}},
+        }))
+        (review/'state.json').write_bytes(canonical({
+            'id': review.name,
+            'sessionId': review.parent.parent.name,
+            'workflowName': 'tapeout-gate',
+            'state': 'completed',
+            'delivery': {'mode': 'foreground', 'state': 'delivered'},
+            'scriptCalls': [],
+            'budget': {'agentLaunches': {'hard': 1}},
+            'usage': {'agentLaunches': 1},
+            'agents': [{
+                'label': hg2_audit.LABEL,
+                'name': hg2_audit.LABEL,
+                'resultPath': 'agent/work_review/1',
+                'state': 'completed',
+                'attempts': 1,
+                'tools': [],
+                'toolCalls': [],
+                'attemptDetails': [{'attempt': 1, 'error': None, 'transport': 'local', 'session': sess_obj}],
+            }],
+            'agentSessions': [sess_obj],
+        }))
+        (review/'journal.json').write_bytes(canonical({
+            'awaiting': {},
+            'decisions': {},
+            'completed': {
+                'agent/work_review/1': {'path': 'agent/work_review/1', 'value': audit_doc},
+                'function/prismTapeoutGate/1': {'path': 'function/prismTapeoutGate/1', 'value': review_res},
+            },
+        }))
+        (review/'result.json').write_bytes(canonical(review_res))
         (review/'unrelated').write_bytes(b'private')
         handoff.share(home, review, None, gate.pw_uid, work_review=True)
     wait(child(worker, produce))
