@@ -22,6 +22,23 @@ VERDICTS = ('PASS_TO_HUMAN', 'ESCALATE_WITH_WAIVERS', 'BLOCK')
 SEVERITIES = ('P0', 'P1', 'P2', 'P3')
 FINDING_BASES = ('counterexample', 'insufficient_evidence')
 WAIVER_ASSESSMENTS = ('ACCEPTABLE', 'ACCEPTABLE_WITH_CAUTION', 'REJECT_RECOMMENDED')
+INTEGRITY_KEYS = ('hg1_oracle_intact', 'test_conditions_valid', 'physical_sanity_ok', 'no_margin_cliff')
+REPAIRABLE_HG2_ERROR_CODES = frozenset({
+    'enum_mismatch',
+    'const_mismatch',
+    'any_of_mismatch',
+    'type_error',
+    'min_length',
+    'max_length',
+    'pattern_mismatch',
+    'missing_required',
+    'unexpected_property',
+    'duplicate_item',
+    'max_items',
+    'min_items',
+    'invalid_hg2_audit',
+})
+_SAFE_SCHEMA_PATH_RE = re.compile(r'^\$(?:\.[a-z_]+|\[\d+\])*$')
 _PLACEHOLDER_RE = re.compile(
     r'^(?:placeholder|tbd|todo|n/?a|none|unused|fill[ _-]*in|dummy|\.+|-+)$',
     re.IGNORECASE,
@@ -272,13 +289,123 @@ def unsupported_integrity_objection(audit):
         return True
     known = {item['id'] for item in audit['findings'] if str(item.get('evidence_ref') or '').strip()}
     for key, ids in links.items():
-        if not isinstance(ids, list) or len(ids) > 32 or len(set(ids)) != len(ids):
+        if not isinstance(ids, list) or len(ids) > 32:
             return True
         if any(not isinstance(fid, str) or fid not in known for fid in ids):
+            return True
+        if len(set(ids)) != len(ids):
             return True
         if key in required and not ids:
             return True
     return False
+
+
+def _valid_non_placeholder_str(value: Any, max_len: int) -> bool:
+    if not isinstance(value, str) or len(value) > max_len:
+        return False
+    stripped = value.strip()
+    return bool(stripped) and not bool(_PLACEHOLDER_RE.fullmatch(stripped))
+
+
+def normalize_hg2_validation_errors(errors: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Produce deterministic, prompt-safe validation errors without echoing untrusted keys/prose."""
+    out: list[dict[str, str]] = []
+    for err in errors:
+        raw_path = str(err.get('path', '$')) if isinstance(err, dict) else '$'
+        code = str(err.get('code', 'invalid_hg2_audit')) if isinstance(err, dict) else 'invalid_hg2_audit'
+        raw_msg = err.get('message', '') if isinstance(err, dict) else str(err)
+        if code == 'unexpected_property':
+            parent = raw_path.rsplit('.', 1)[0] if '.' in raw_path else '$'
+            safe_path = parent if _SAFE_SCHEMA_PATH_RE.fullmatch(parent) else '$'
+            msg = 'unexpected property not allowed by schema'
+        else:
+            safe_path = raw_path if _SAFE_SCHEMA_PATH_RE.fullmatch(raw_path) else '$'
+            msg = ' '.join(str(raw_msg).splitlines()).strip()
+        out.append({'path': safe_path, 'code': code, 'message': msg})
+    return out
+
+
+def format_hg2_validation_errors(errors: list[dict[str, Any]]) -> list[str]:
+    """Deterministic single-line diagnostic strings shared by Pi and Gatekeeper."""
+    return [f'{e["path"]} [{e["code"]}]: {e["message"]}' for e in normalize_hg2_validation_errors(errors)]
+
+
+def build_hg2_repair_banner(attempt_num: int, max_repairs: int, errors: list[dict[str, Any]]) -> str:
+    """Trusted instruction banner embedding ONLY schema path and code tokens (never free-form prose)."""
+    norm = normalize_hg2_validation_errors(errors)
+    return '\n'.join([
+        f'SCHEMA REPAIR REQUIRED (attempt {attempt_num}/{max_repairs}):',
+        'Fix ONLY the schema/reference errors below. NEVER change verdict, recommendation, rationale, integrity_checks booleans, waivers, valid evidence_ref, valid integrity_finding_ids, or finding id/severity/basis/node/category/summary.',
+        'For unwaived findings set waiver_id to null (never "X" or "KEEP"). Every false integrity check needs >= 1 valid finding ID in integrity_finding_ids.',
+        *(f'- {e["path"]} [{e["code"]}]' for e in norm[:8]),
+    ])
+
+
+def is_hg2_audit_core_lockable(audit: Any, *, layer0_ok: bool = True) -> tuple[bool, str]:
+    """Return (True, '') iff audit has a complete lockable ruling, waivers, and findings core."""
+    if not isinstance(audit, dict):
+        return False, 'audit response is not a JSON object'
+    verdict = audit.get('verdict')
+    if not isinstance(verdict, str) or verdict not in VERDICTS:
+        return False, 'missing or invalid verdict'
+    rec = audit.get('recommendation')
+    if not isinstance(rec, str) or rec not in RECOMMENDATIONS:
+        return False, 'missing or invalid recommendation'
+    if not _valid_non_placeholder_str(audit.get('rationale'), 300):
+        return False, 'missing, overlong, or placeholder rationale'
+    ic = audit.get('integrity_checks')
+    if (
+        not isinstance(ic, dict)
+        or set(ic.keys()) != set(INTEGRITY_KEYS)
+        or any(type(ic[k]) is not bool for k in INTEGRITY_KEYS)
+    ):
+        return False, 'missing or invalid integrity_checks booleans'
+    waivers = audit.get('waivers')
+    if not isinstance(waivers, list) or len(waivers) > 16:
+        return False, 'missing or invalid waivers array'
+    seen_wids: set[str] = set()
+    for idx, w in enumerate(waivers):
+        if not isinstance(w, dict):
+            return False, f'waivers[{idx}] is not a JSON object'
+        wid = w.get('id')
+        if not isinstance(wid, str) or not _CANDIDATE_ID.fullmatch(wid) or wid in seen_wids:
+            return False, f'waivers[{idx}].id is missing, invalid, or duplicate'
+        seen_wids.add(wid)
+        if not _valid_non_placeholder_str(w.get('source'), 64):
+            return False, f'waivers[{idx}].source is missing or placeholder'
+        if not _valid_non_placeholder_str(w.get('rule'), 240):
+            return False, f'waivers[{idx}].rule is missing or placeholder'
+        if not _valid_non_placeholder_str(w.get('impact'), 240):
+            return False, f'waivers[{idx}].impact is missing or placeholder'
+        wa = w.get('reviewer_assessment')
+        if not isinstance(wa, str) or wa not in WAIVER_ASSESSMENTS:
+            return False, f'waivers[{idx}].reviewer_assessment is missing or invalid'
+    findings = audit.get('findings')
+    if not isinstance(findings, list) or len(findings) > 32:
+        return False, 'missing or invalid findings array'
+    seen_fids: set[str] = set()
+    for idx, f_row in enumerate(findings):
+        if not isinstance(f_row, dict):
+            return False, f'findings[{idx}] is not a JSON object'
+        fid = f_row.get('id')
+        if not isinstance(fid, str) or not _CANDIDATE_ID.fullmatch(fid) or fid in seen_fids:
+            return False, f'findings[{idx}].id is missing, invalid, or duplicate'
+        seen_fids.add(fid)
+        sev = f_row.get('severity')
+        if not isinstance(sev, str) or sev not in SEVERITIES:
+            return False, f'findings[{idx}].severity is missing or invalid'
+        if not _valid_non_placeholder_str(f_row.get('node'), 64):
+            return False, f'findings[{idx}].node is missing or placeholder'
+        if not _valid_non_placeholder_str(f_row.get('category'), 64):
+            return False, f'findings[{idx}].category is missing or placeholder'
+        if not _valid_non_placeholder_str(f_row.get('summary'), 240):
+            return False, f'findings[{idx}].summary is missing or placeholder'
+        ev_ref = f_row.get('evidence_ref')
+        if isinstance(ev_ref, str) and ev_ref.strip() and _PLACEHOLDER_RE.fullmatch(ev_ref.strip()):
+            return False, f'findings[{idx}].evidence_ref is placeholder text'
+    if layer0_ok and verdict == 'BLOCK' and len(findings) == 0:
+        return False, 'verdict=BLOCK with zero findings on passing Layer-0 is an empty audit failure'
+    return True, ''
 
 
 def validate_reviewer_audit(audit, models, layer0):
@@ -337,6 +464,12 @@ def validate_audit_body(audit, expected_reviewer, layer0):
         waiver_ids.add(wid)
         for key in ('source', 'rule', 'impact'):
             text(row[key], f'audit.waiver.{key}')
+        if (
+            _PLACEHOLDER_RE.fullmatch(row['source'].strip())
+            or _PLACEHOLDER_RE.fullmatch(row['rule'].strip())
+            or _PLACEHOLDER_RE.fullmatch(row['impact'].strip())
+        ):
+            raise ValueError(f'reviewer audit failure: placeholder text in waiver {wid}')
         if row['reviewer_assessment'] not in WAIVER_ASSESSMENTS:
             raise ValueError(f'invalid reviewer_assessment for {wid}')
 
@@ -346,17 +479,18 @@ def validate_audit_body(audit, expected_reviewer, layer0):
     finding_ids = set()
     p0_ids, p1_ids, uncovered = [], [], []
     for row in findings:
-        allowed_f = {'id', 'severity', 'node', 'category', 'evidence_ref', 'summary', 'waiver_id'}
-        if isinstance(row, dict) and 'basis' in row:
-            allowed_f.add('basis')
-        fields(row, allowed_f, 'audit.finding')
+        fields(
+            row,
+            {'id', 'severity', 'basis', 'node', 'category', 'evidence_ref', 'summary', 'waiver_id'},
+            'audit.finding',
+        )
         fid = _check_id(row['id'], 'audit.finding.id')
         if fid in finding_ids:
             raise ValueError(f'duplicate finding id: {fid}')
         finding_ids.add(fid)
         if row['severity'] not in SEVERITIES:
             raise ValueError(f'invalid severity for {fid}')
-        if 'basis' in row and row['basis'] not in FINDING_BASES:
+        if row['basis'] not in FINDING_BASES:
             raise ValueError(f'invalid basis for {fid}: expected one of {FINDING_BASES}')
         for key in ('node', 'category', 'evidence_ref', 'summary'):
             text(row[key], f'audit.finding.{key}')
@@ -365,7 +499,7 @@ def validate_audit_body(audit, expected_reviewer, layer0):
         wid = row['waiver_id']
         if wid is not None and wid not in waiver_ids:
             raise ValueError(
-                f'finding {fid} references unknown waiver_id {wid!r} '
+                f'finding {fid} references unknown waiver_id '
                 '(use null when unwaived, or an exact id declared in waivers)'
             )
         if row['severity'] == 'P0':
@@ -458,69 +592,78 @@ def verify_hg2_audit_repair_invariance(
                     prior_valid = False
         if prior_valid:
             raise ValueError(f'unnecessary HG2 audit retry after valid attempt {idx + 1}')
-        if not isinstance(prev, dict):
-            continue
-        prev_verdict = prev.get('verdict')
-        if isinstance(prev_verdict, str) and prev_verdict.strip() in VERDICTS:
-            if final_audit['verdict'] != prev_verdict.strip():
-                raise ValueError('DecisionChanged: HG2 audit verdict changed during structural repair')
-        prev_rec = prev.get('recommendation')
-        if isinstance(prev_rec, str) and prev_rec.strip() in RECOMMENDATIONS:
-            if final_audit['recommendation'] != prev_rec.strip():
-                raise ValueError('DecisionChanged: HG2 audit recommendation changed during structural repair')
-        prev_ic = prev.get('integrity_checks')
-        if isinstance(prev_ic, dict):
-            for k, v in prev_ic.items():
-                if k in final_audit['integrity_checks'] and type(v) is bool and final_audit['integrity_checks'][k] is not v:
-                    raise ValueError(f'DecisionChanged: integrity_checks.{k} changed during structural repair')
-        prev_waivers = prev.get('waivers')
+        ok_lock, lock_reason = is_hg2_audit_core_lockable(prev, layer0_ok=bool(layer0['all_can_tapeout']))
+        if not ok_lock:
+            raise ValueError(f'unrepairable initial HG2 audit failure ({lock_reason})')
+        prev_verdict = prev['verdict']
+        if final_audit['verdict'] != prev_verdict:
+            raise ValueError('DecisionChanged: HG2 audit verdict changed during structural repair')
+        if final_audit['recommendation'] != prev['recommendation']:
+            raise ValueError('DecisionChanged: HG2 audit recommendation changed during structural repair')
+        if final_audit['rationale'] != prev['rationale']:
+            raise ValueError('DecisionChanged: HG2 audit rationale changed during structural repair')
+        prev_ic = prev['integrity_checks']
+        for k in INTEGRITY_KEYS:
+            if final_audit['integrity_checks'][k] is not prev_ic[k]:
+                raise ValueError(f'DecisionChanged: integrity_checks.{k} changed during structural repair')
+        prev_waivers = prev['waivers']
+        final_waivers = final_audit['waivers']
+        if len(prev_waivers) != len(final_waivers):
+            raise ValueError('DecisionChanged: waivers count changed during structural repair')
         prev_waiver_ids: set[str] = set()
-        if isinstance(prev_waivers, list):
-            final_waivers = final_audit['waivers']
-            if len(prev_waivers) != len(final_waivers):
-                raise ValueError('DecisionChanged: waivers count changed during structural repair')
-            for pw, fw in zip(prev_waivers, final_waivers):
-                if not isinstance(pw, dict):
-                    continue
-                if isinstance(pw.get('id'), str) and pw['id'].strip():
-                    prev_waiver_ids.add(pw['id'].strip())
-                for wk in ('id', 'source', 'rule', 'impact'):
-                    pv = pw.get(wk)
-                    if isinstance(pv, str) and pv.strip() and fw[wk] != pv:
-                        raise ValueError(f'DecisionChanged: waiver {wk} changed during structural repair')
-                p_wa = pw.get('reviewer_assessment')
-                if isinstance(p_wa, str) and p_wa.strip() in WAIVER_ASSESSMENTS and fw['reviewer_assessment'] != p_wa.strip():
-                    raise ValueError('DecisionChanged: waiver reviewer_assessment changed during structural repair')
-        if 'findings' in prev or final_audit['findings']:
-            prev_f = prev.get('findings')
-            final_f = final_audit['findings']
-            if not isinstance(prev_f, list) or len(prev_f) != len(final_f):
-                raise ValueError('DecisionChanged: findings count changed during structural repair')
-            for p_row, f_row in zip(prev_f, final_f):
-                if not isinstance(p_row, dict):
-                    continue
-                for core_key in ('id', 'node', 'category', 'summary'):
-                    pv = p_row.get(core_key)
-                    if isinstance(pv, str) and pv.strip() and f_row[core_key] != pv:
-                        raise ValueError(
-                            f'DecisionChanged: finding id, severity, target, or summary changed during structural repair ({core_key})'
-                        )
-                p_sev = p_row.get('severity')
-                if isinstance(p_sev, str) and p_sev.strip() in SEVERITIES and f_row['severity'] != p_sev.strip():
-                    raise ValueError('DecisionChanged: finding id, severity, target, or summary changed during structural repair (severity)')
-                p_basis = p_row.get('basis')
-                if isinstance(p_basis, str) and p_basis.strip() in FINDING_BASES and f_row.get('basis') != p_basis.strip():
-                    raise ValueError('DecisionChanged: finding basis changed during structural repair')
-                if 'waiver_id' in p_row:
-                    p_wid = p_row['waiver_id']
-                    p_sev_s = p_sev.strip() if isinstance(p_sev, str) else ''
-                    p_verd_s = prev_verdict.strip() if isinstance(prev_verdict, str) else ''
-                    p_wid_was_valid = (
-                        (isinstance(p_wid, str) and p_wid in prev_waiver_ids)
-                        or (p_wid is None and not (p_sev_s == 'P1' and p_verd_s in VERDICTS and p_verd_s != 'BLOCK'))
+        for pw, fw in zip(prev_waivers, final_waivers):
+            prev_waiver_ids.add(pw['id'])
+            for wk in ('id', 'source', 'rule', 'impact', 'reviewer_assessment'):
+                if fw[wk] != pw[wk]:
+                    raise ValueError(f'DecisionChanged: waiver {wk} changed during structural repair')
+        prev_f = prev['findings']
+        final_f = final_audit['findings']
+        if len(prev_f) != len(final_f):
+            raise ValueError('DecisionChanged: findings count changed during structural repair')
+        prev_known_fids: set[str] = set()
+        for p_row, f_row in zip(prev_f, final_f):
+            for core_key in ('id', 'severity', 'node', 'category', 'summary'):
+                if f_row[core_key] != p_row[core_key]:
+                    raise ValueError(
+                        f'DecisionChanged: finding id, severity, target, or summary changed during structural repair ({core_key})'
                     )
-                    if p_wid_was_valid and f_row['waiver_id'] != p_wid:
-                        raise ValueError('DecisionChanged: valid finding waiver_id changed during structural repair')
+            p_basis = p_row.get('basis')
+            if isinstance(p_basis, str) and p_basis in FINDING_BASES and f_row['basis'] != p_basis:
+                raise ValueError('DecisionChanged: finding basis changed during structural repair')
+            p_ev = p_row.get('evidence_ref')
+            if _valid_non_placeholder_str(p_ev, 120):
+                prev_known_fids.add(p_row['id'])
+                if f_row['evidence_ref'] != p_ev:
+                    raise ValueError('DecisionChanged: valid finding evidence_ref changed during structural repair')
+            if 'waiver_id' in p_row:
+                p_wid = p_row['waiver_id']
+                p_sev_s = p_row['severity']
+                p_wid_was_valid = (
+                    (isinstance(p_wid, str) and p_wid in prev_waiver_ids)
+                    or (p_wid is None and not (p_sev_s == 'P1' and prev_verdict != 'BLOCK'))
+                )
+                if p_wid_was_valid and f_row['waiver_id'] != p_wid:
+                    raise ValueError('DecisionChanged: valid finding waiver_id changed during structural repair')
+        prev_links = prev.get('integrity_finding_ids')
+        final_links = final_audit.get('integrity_finding_ids')
+        if isinstance(prev_links, dict):
+            for ikey in INTEGRITY_KEYS:
+                if ikey not in prev_links:
+                    continue
+                p_ids = prev_links[ikey]
+                if not isinstance(p_ids, list) or len(p_ids) > 32:
+                    continue
+                if any(not isinstance(x, str) or x not in prev_known_fids for x in p_ids):
+                    continue
+                if len(set(p_ids)) != len(p_ids):
+                    continue
+                if prev_ic[ikey] is False and not p_ids:
+                    continue
+                if isinstance(final_links, dict) and ikey in final_links:
+                    if final_links[ikey] != p_ids:
+                        raise ValueError(f'DecisionChanged: valid integrity_finding_ids.{ikey} changed during structural repair')
+                elif p_ids:
+                    raise ValueError(f'DecisionChanged: valid integrity_finding_ids.{ikey} removed during structural repair')
 
 
 def build_manifest(layer0, audit, models):

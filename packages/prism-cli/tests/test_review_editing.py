@@ -100,7 +100,7 @@ class DecisionReadingTests(unittest.TestCase):
         self.assertNotIn('監査は完了しました', md)
 
     def test_reviewer_alone_cannot_be_described_as_a_mechanical_failure(self):
-        a = _audit(verdict='BLOCK', findings=[dict(id='F-P0', severity='P0', node='W_analog', category='Sanity',
+        a = _audit(verdict='BLOCK', findings=[dict(id='F-P0', severity='P0', basis='counterexample', node='W_analog', category='Sanity',
                    evidence_ref='visuals/layout_top.png', summary='Suspected false positive', waiver_id=None)], waivers=[])
         m = build_manifest(review_layer(), a, MODELS)
         s = evaluate_signoff_ssot(m, a)

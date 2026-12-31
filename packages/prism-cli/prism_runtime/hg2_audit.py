@@ -114,6 +114,8 @@ def _inspect(root, run, data, raw, *, chip_models=None):
     agent_keys: list[str] = []
     raw_attempts: list[dict] = []
     seen_sessions: list[dict] = []
+    repair_instructions_seen: list[str] = []
+    repair_payloads_seen: list[dict] = []
     expected_instruction = assurance.INSTRUCTION if chip_models is None else data['instruction']
     for idx, agent in enumerate(agents):
         expected_label = LABEL if idx == 0 else f'{LABEL}_repair_{idx}'
@@ -134,34 +136,13 @@ def _inspect(root, run, data, raw, *, chip_models=None):
             if instruction != expected_instruction or canonical(parsed_prompt_data) != canonical(data['facts']):
                 raise ValueError('different reviewer prompt or measurement')
         else:
-            assert actual_prior is not None
-            prev_errs = actual_prior[idx - 1]['errors']
-            allowed_instructions = {
-                '\n'.join([
-                    expected_instruction,
-                    f'SCHEMA REPAIR REQUIRED (attempt {idx}/{max_r}):',
-                    'Fix ONLY the schema/reference errors below. NEVER change verdict, recommendation, integrity_checks booleans, waivers, or finding id/severity/basis/node/category/summary.',
-                    'For unwaived findings set waiver_id to null (never "X" or "KEEP"). Every false integrity check needs >= 1 valid finding ID in integrity_finding_ids.',
-                    *(f'- {m}' for m in prev_errs[:8]),
-                ])
-                for max_r in (1, 2)
-                if idx <= max_r
-            }
-            if instruction not in allowed_instructions:
-                raise ValueError(f'different reviewer repair instruction on attempt {idx + 1}')
+            repair_instructions_seen.append(instruction)
             fields(
                 parsed_prompt_data,
                 {'facts', 'facts_sha256', 'repair_attempt', 'previous_response', 'validation_errors'},
                 'repair_prompt',
             )
-            if (
-                parsed_prompt_data['facts_sha256'] != data['facts_sha256']
-                or canonical(parsed_prompt_data['facts']) != canonical(data['facts'])
-                or parsed_prompt_data['repair_attempt'] != idx
-                or canonical(parsed_prompt_data['previous_response']) != canonical(raw_attempts[idx - 1])
-                or canonical(parsed_prompt_data['validation_errors']) != canonical(prev_errs)
-            ):
-                raise ValueError(f'unbound reviewer repair prompt on attempt {idx + 1}')
+            repair_payloads_seen.append(parsed_prompt_data)
         agent_keys.append(key)
         raw_attempts.append(entries[key]['value'])
 
@@ -176,8 +157,58 @@ def _inspect(root, run, data, raw, *, chip_models=None):
     if chip_models is None:
         validate_audit(audit)
     else:
-        from prism_core.hg2_dossier import validate_reviewer_audit, verify_hg2_audit_repair_invariance
+        from prism_core.hg2_dossier import (
+            REPAIRABLE_HG2_ERROR_CODES,
+            build_hg2_repair_banner,
+            format_hg2_validation_errors,
+            validate_reviewer_audit,
+            verify_hg2_audit_repair_invariance,
+        )
         from prism_core.schemas import validate_structured_output
+        # W1-P0-01 & W1-P1-01..03: Independently recompute validation diagnostics for EVERY prior attempt.
+        if launches > 1:
+            assert actual_prior is not None
+            inferred_max_r: int | None = None
+            for idx in range(launches - 1):
+                recomputed = validate_structured_output(
+                    'hg2_reviewer_audit', raw_attempts[idx], models=models, chip_review=data,
+                )
+                if recomputed['valid']:
+                    raise ValueError(f'unnecessary HG2 audit retry after valid attempt {idx + 1}')
+                recomp_errs = recomputed.get('errors') or []
+                if not recomp_errs or any(
+                    e.get('code') == 'audit_failure' or e.get('code') not in REPAIRABLE_HG2_ERROR_CODES
+                    for e in recomp_errs
+                ):
+                    raise ValueError(f'unrepairable HG2 audit failure on attempt {idx + 1}')
+                expected_err_strs = format_hg2_validation_errors(recomp_errs)
+                if actual_prior[idx]['errors'] != expected_err_strs:
+                    raise ValueError(
+                        f'different Work review output [prior_attempts]: diagnostics mismatch on attempt {idx + 1}'
+                    )
+                if canonical(actual_prior[idx]['response']) != canonical(raw_attempts[idx]):
+                    raise ValueError('different Work review output [prior_attempts]')
+                matched_max = None
+                for cand_max in (1, 2):
+                    if idx + 1 > cand_max:
+                        continue
+                    exp_instr = expected_instruction + '\n' + build_hg2_repair_banner(idx + 1, cand_max, recomp_errs)
+                    if repair_instructions_seen[idx] == exp_instr:
+                        matched_max = cand_max
+                        break
+                if matched_max is None or (inferred_max_r is not None and matched_max != inferred_max_r):
+                    raise ValueError(f'different reviewer repair instruction on attempt {idx + 2}')
+                inferred_max_r = matched_max
+                p_data = repair_payloads_seen[idx]
+                if (
+                    p_data['facts_sha256'] != data['facts_sha256']
+                    or canonical(p_data['facts']) != canonical(data['facts'])
+                    or p_data['repair_attempt'] != idx + 1
+                    or canonical(p_data['previous_response']) != canonical(raw_attempts[idx])
+                    or canonical(p_data['validation_errors']) != canonical(expected_err_strs)
+                ):
+                    raise ValueError(f'unbound reviewer repair prompt on attempt {idx + 2}')
+
         final_check = validate_structured_output(
             'hg2_reviewer_audit', audit, models=models, chip_review=data,
         )

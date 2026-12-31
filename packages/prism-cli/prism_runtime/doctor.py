@@ -449,6 +449,7 @@ def preflight_work_review_launch(
     """Validate all HG2 audit intake preconditions BEFORE launching Pi or calling AI (Proposal 2 / K-117)."""
     import hashlib
     import pwd
+    import stat
     from prism_core.canonical import canonical, digest
     from . import intake
     from .git_snapshot import require_external
@@ -479,13 +480,28 @@ def preflight_work_review_launch(
             f'actual {tool_vals or "unspecified (default read/bash/edit/write tools enabled)"}'
         )
 
-    # 2. Isolated HOME format required by handoff.py when running as prism-worker (or strict mode).
+    # 2. Isolated HOME format + real filesystem checks required by handoff.py when running as prism-worker (or strict mode).
     strict_paths = eff_user == intake.CONTROLLER or os.environ.get('PRISM_AUDIT_PREFLIGHT_STRICT') == '1'
     if strict_paths:
         if eff_home.parent != Path('/var/tmp') or not re.fullmatch(r'prism-pi\.[a-zA-Z0-9_]{8}', eff_home.name):
             raise ValueError(
                 f'HG2 audit preflight failed [isolated_home]: expected HOME=/var/tmp/prism-pi.<8-chars> '
                 f'(mktemp -d /var/tmp/prism-pi.XXXXXXXX), actual {eff_home}'
+            )
+        try:
+            st_home = eff_home.lstat()
+        except OSError as exc:
+            raise ValueError(f'HG2 audit preflight failed [isolated_home]: directory does not exist ({eff_home})') from exc
+        eff_uid = os.geteuid() if username is None else st_home.st_uid if eff_user != pwd.getpwuid(os.geteuid()).pw_name else os.geteuid()
+        if (
+            not stat.S_ISDIR(st_home.st_mode)
+            or eff_home.resolve(strict=True) != eff_home
+            or st_home.st_uid != eff_uid
+            or (st_home.st_mode & 0o027) != 0
+        ):
+            raise ValueError(
+                f'HG2 audit preflight failed [isolated_home]: expected real controller-owned dir '
+                f'with mode & 0o027 == 0 (actual mode={oct(st_home.st_mode & 0o777)}, path={eff_home})'
             )
         # 3. Matching chip checkout path under ~/prism-chips/<same-name>.
         resolved_root = root.resolve()
@@ -505,6 +521,12 @@ def preflight_work_review_launch(
                 f'HG2 audit preflight failed [controller_checkout]: matching Gatekeeper checkout missing at '
                 f'{eff_gate / resolved_root.name}'
             )
+
+    raw_max_repairs = os.environ.get('PRISM_HG2_MAX_REPAIRS')
+    if mode == 'chip' and raw_max_repairs is not None and not re.fullmatch(r'[012]', raw_max_repairs.strip()):
+        raise ValueError(
+            f'HG2 audit preflight failed [max_repairs]: PRISM_HG2_MAX_REPAIRS must be 0, 1, or 2, actual {raw_max_repairs!r}'
+        )
 
     summary: dict = {
         'status': 'preflight_ok',
@@ -540,10 +562,22 @@ def preflight_work_review_launch(
         facts = req.get('facts')
         if not isinstance(facts, dict) or facts.get('schema') != exp_facts or digest(facts) != req.get('facts_sha256'):
             raise ValueError('HG2 audit preflight failed [work_review_request]: facts_sha256 mismatch')
+        if not isinstance(req.get('instruction'), str) or not req['instruction'].strip():
+            raise ValueError('HG2 audit preflight failed [work_review_request]: missing instruction')
         if mode == 'chip':
             l0 = facts.get('layer0')
-            if not isinstance(l0, dict) or not l0.get('hg1_freeze_intact') or digest(l0) != facts.get('layer0_sha256'):
+            if (
+                not isinstance(l0, dict)
+                or not l0.get('hg1_freeze_intact')
+                or type(l0.get('all_can_tapeout')) is not bool
+                or digest(l0) != facts.get('layer0_sha256')
+            ):
                 raise ValueError('HG2 audit preflight failed [work_review_request]: unbound HG2 candidate')
+            if not isinstance(req.get('audit_schema'), dict):
+                raise ValueError('HG2 audit preflight failed [work_review_request]: missing audit_schema')
+            rev_model = facts.get('reviewer_model')
+            if not isinstance(rev_model, str) or not (1 <= len(rev_model.strip()) <= 120):
+                raise ValueError('HG2 audit preflight failed [work_review_request]: invalid or overlong reviewer_model')
         pin = hashlib.sha256(raw).hexdigest()
         env_pin = os.environ.get('PRISM_WORK_REVIEW_SHA256')
         if env_pin is not None and env_pin != pin:
@@ -561,10 +595,23 @@ def launch(root, engine, engine_sha, ci_sha, args, *, mode, work_review=None, dr
         raise ValueError('explicit PRISM mode required')
     if any(arg.startswith(('-e', '--extension')) for arg in args):
         raise ValueError('additional Pi extensions are not permitted')
+    # W1-P1-08: Always preflight inherited PRISM_WORK_REVIEW_* environment variables, never bypass via env.
+    env_wr = os.environ.get('PRISM_WORK_REVIEW_FILE')
+    env_pin = os.environ.get('PRISM_WORK_REVIEW_SHA256')
+    if work_review is not None and env_wr is not None:
+        if os.path.abspath(work_review) != os.path.abspath(env_wr):
+            raise ValueError(
+                'HG2 audit preflight failed [work_review_request]: --work-review and PRISM_WORK_REVIEW_FILE disagree'
+            )
+    if work_review is None and env_wr is None and env_pin is not None:
+        raise ValueError(
+            'HG2 audit preflight failed [work_review_request]: PRISM_WORK_REVIEW_SHA256 set without request file'
+        )
+    effective_wr = work_review if work_review is not None else (Path(env_wr) if env_wr is not None else None)
     wr_summary = None
-    if work_review is not None or dry_run:
+    if effective_wr is not None or dry_run:
         wr_summary = preflight_work_review_launch(
-            root, engine_sha, ci_sha, list(args), mode=mode, work_review_path=work_review,
+            root, engine_sha, ci_sha, list(args), mode=mode, work_review_path=effective_wr,
         )
         if dry_run:
             from prism_core.canonical import canonical
@@ -585,6 +632,9 @@ def launch(root, engine, engine_sha, ci_sha, args, *, mode, work_review=None, dr
         if wr_summary and 'work_review_sha256' in wr_summary:
             env['PRISM_WORK_REVIEW_FILE'] = wr_summary['work_review_file']
             env['PRISM_WORK_REVIEW_SHA256'] = wr_summary['work_review_sha256']
+        else:
+            for key in ('PRISM_WORK_REVIEW_FILE', 'PRISM_WORK_REVIEW_SHA256', 'PRISM_CHIP_REVIEW_PIN'):
+                env.pop(key, None)
         # Only the pinned, offline-tested extension may launch a Worker. Do not give
         # the probe model credentials or inherit project-specific Node options.
         if reason := _worker_check(paths):

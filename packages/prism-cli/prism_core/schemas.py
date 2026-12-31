@@ -92,6 +92,8 @@ def _pinned_model_schema(alias: str, role_label: str) -> dict[str, Any]:
             allowed.append(base)
     return {
         'type': 'string',
+        'minLength': 1,
+        'maxLength': 120,
         'enum': allowed,
         'description': f'Exact assigned {role_label} model alias from prism.json (use {cleaned!r})',
     }
@@ -104,6 +106,7 @@ def export_json_schema(
     models: dict[str, str] | None = None,
     work_id: str | None = None,
     eligible_donors: list[str] | None = None,
+    pinned_reviewer: str | None = None,
 ) -> dict[str, Any]:
     """Return a strict, canonical JSON Schema for `submit_result` / `--output-schema` subagent calls."""
     if schema_name not in SCHEMA_NAMES:
@@ -665,6 +668,8 @@ def export_json_schema(
             bld_v = _resolve_vendor(str(models.get('prism-builder') or ''))
             if rev_alias and rev_v and rev_v not in (arch_v, bld_v):
                 hg2_rev_field = _pinned_model_schema(rev_alias, 'reviewer')
+        elif isinstance(pinned_reviewer, str) and pinned_reviewer.strip():
+            hg2_rev_field = _pinned_model_schema(pinned_reviewer.strip(), 'reviewer')
         root = _obj(
             {
                 'schema': {'type': 'string', 'const': 'prism.hg2-reviewer-audit/v1'},
@@ -729,6 +734,13 @@ def validate_schema_instance(schema: dict[str, Any], instance: Any, path: str = 
         return errors
 
     if 'enum' in schema and instance not in schema['enum']:
+        if isinstance(instance, str):
+            if 'minLength' in schema and len(instance) < schema['minLength']:
+                errors.append({'path': path, 'code': 'min_length', 'message': f'string shorter than {schema["minLength"]}'})
+                return errors
+            if 'maxLength' in schema and len(instance) > schema['maxLength']:
+                errors.append({'path': path, 'code': 'max_length', 'message': f'string longer than {schema["maxLength"]}'})
+                return errors
         errors.append({'path': path, 'code': 'enum_mismatch', 'message': f'expected one of {schema["enum"]}'})
         return errors
 
@@ -824,12 +836,22 @@ def validate_structured_output(
     chip_review: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run two-stage (JSON Schema + prism_core semantic invariant) check on a `submit_result` payload."""
+    pinned_rev: str | None = None
+    if (
+        schema_name == 'hg2_reviewer_audit'
+        and models is None
+        and isinstance(chip_review, dict)
+        and isinstance(chip_review.get('facts'), dict)
+        and isinstance(chip_review['facts'].get('reviewer_model'), str)
+    ):
+        pinned_rev = chip_review['facts']['reviewer_model']
     schema = export_json_schema(
         schema_name,
         plan=plan,
         models=models if schema_name == 'hg2_reviewer_audit' else None,
         work_id=work_id,
         eligible_donors=eligible_donors,
+        pinned_reviewer=pinned_rev,
     )
     errors: list[dict[str, str]] = []
     payload_sha = ''
@@ -1120,6 +1142,23 @@ def validate_structured_output(
             validate_audit(payload)
         except ValueError as exc:
             errors.append({'path': '$', 'code': 'audit_error', 'message': str(exc)})
+
+    if schema_name == 'hg2_reviewer_audit' and errors:
+        from .hg2_dossier import is_hg2_audit_core_lockable, normalize_hg2_validation_errors
+        eff_layer0_ok = True
+        if isinstance(layer0, dict) and type(layer0.get('all_can_tapeout')) is bool:
+            eff_layer0_ok = layer0['all_can_tapeout']
+        elif (
+            isinstance(chip_review, dict)
+            and isinstance(chip_review.get('facts'), dict)
+            and isinstance(chip_review['facts'].get('layer0'), dict)
+            and type(chip_review['facts']['layer0'].get('all_can_tapeout')) is bool
+        ):
+            eff_layer0_ok = chip_review['facts']['layer0']['all_can_tapeout']
+        errors = normalize_hg2_validation_errors(errors)
+        ok_lock, lock_reason = is_hg2_audit_core_lockable(payload, layer0_ok=eff_layer0_ok)
+        if not ok_lock and not any(e['code'] == 'audit_failure' for e in errors):
+            errors.append({'path': '$', 'code': 'audit_failure', 'message': f'reviewer audit failure: {lock_reason}'})
 
     repair_lines: list[str] = []
     if errors:

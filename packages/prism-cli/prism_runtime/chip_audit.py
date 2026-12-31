@@ -1,7 +1,9 @@
 """Construct and recheck the assigned independent Reviewer input."""
 import ast
+from collections import Counter
 from hashlib import sha256
 import re
+import textwrap
 
 from prism_core.assurance import independent_reviewer
 from prism_core.canonical import canonical, commit_sha, digest
@@ -13,6 +15,7 @@ from .oracle_tree import oracle_tree_digest
 _MAX_REQUEST_BYTES = 262144
 _LINE_RANGE_RE = re.compile(r'^(.+?):L?(\d+)-L?(\d+)$')
 _SYMBOL_SEL_RE = re.compile(r'^(.+?)#([A-Za-z_][A-Za-z0-9_.]*)$')
+_PY_NEWLINE_RE = re.compile(r'\r\n|\r|\n')
 _VERIFY_EXTS = ('.py', '.sh', '.sp', '.spice', '.cir', '.sv', '.v', '.va', '.tcl', '.yaml', '.yml', '.json')
 _GOV_EXTS = ('.json', '.yaml', '.yml', '.md', '.txt')
 
@@ -37,6 +40,45 @@ def _is_disclosable_source(path: str) -> bool:
     return False
 
 
+def _split_python_physical_lines(text: str) -> list[str]:
+    """Split strictly on Python physical line terminators (CRLF, CR, LF), never form-feed or U+2028."""
+    if not text:
+        return []
+    parts = _PY_NEWLINE_RE.split(text)
+    if parts and parts[-1] == '':
+        parts.pop()
+    return parts
+
+
+def _collect_scope_defs(body: list[ast.stmt], name: str, *, only_class: bool = False) -> list[ast.stmt]:
+    """Collect matching definitions in a scope, recursing into compound control blocks (not inner defs)."""
+    found: list[ast.stmt] = []
+    for stmt in body:
+        if isinstance(stmt, ast.ClassDef) and stmt.name == name:
+            found.append(stmt)
+        elif not only_class and isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name:
+            found.append(stmt)
+        elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)):
+            for attr in ('body', 'orelse', 'finalbody'):
+                sub = getattr(stmt, attr, None)
+                if isinstance(sub, list):
+                    found.extend(_collect_scope_defs(sub, name, only_class=only_class))
+            handlers = getattr(stmt, 'handlers', None)
+            if isinstance(handlers, list):
+                for h in handlers:
+                    found.extend(_collect_scope_defs(h.body, name, only_class=only_class))
+        elif hasattr(ast, 'Match') and isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                found.extend(_collect_scope_defs(case.body, name, only_class=only_class))
+    return found
+
+
+def _node_span(node: ast.stmt) -> tuple[int, int]:
+    start = min([node.lineno, *(d.lineno for d in getattr(node, 'decorator_list', ()))])
+    end = int(getattr(node, 'end_lineno', node.lineno) or node.lineno)
+    return start, end
+
+
 def _find_python_symbol(text: str, path: str, symbol: str) -> tuple[int, int]:
     try:
         tree = ast.parse(text, filename=path)
@@ -44,20 +86,27 @@ def _find_python_symbol(text: str, path: str, symbol: str) -> tuple[int, int]:
         raise ValueError(f'invalid Python syntax in {path}: {exc.msg}') from exc
     parts = symbol.split('.')
     if len(parts) == 1:
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == parts[0]:
-                start = min([node.lineno, *(d.lineno for d in getattr(node, 'decorator_list', ()))])
-                end = int(getattr(node, 'end_lineno', node.lineno) or node.lineno)
-                return start, end
-    elif len(parts) == 2:
-        for cls in tree.body:
-            if isinstance(cls, ast.ClassDef) and cls.name == parts[0]:
-                for item in cls.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == parts[1]:
-                        start = min([item.lineno, *(d.lineno for d in getattr(item, 'decorator_list', ()))])
-                        end = int(getattr(item, 'end_lineno', item.lineno) or item.lineno)
-                        return start, end
-    raise ValueError(f'symbol {symbol!r} not found in {path}')
+        matches = _collect_scope_defs(tree.body, parts[0])
+        if not matches:
+            raise ValueError(f'symbol {symbol!r} not found in {path}')
+        if len(matches) > 1:
+            raise ValueError(f'ambiguous duplicate symbol {symbol!r} in {path} ({len(matches)} definitions)')
+        return _node_span(matches[0])
+    if len(parts) == 2:
+        cls_matches = _collect_scope_defs(tree.body, parts[0], only_class=True)
+        if not cls_matches:
+            raise ValueError(f'symbol {symbol!r} not found in {path}')
+        if len(cls_matches) > 1:
+            raise ValueError(f'ambiguous duplicate class {parts[0]!r} in {path} ({len(cls_matches)} definitions)')
+        cls_node = cls_matches[0]
+        assert isinstance(cls_node, ast.ClassDef)
+        m_matches = _collect_scope_defs(cls_node.body, parts[1])
+        if not m_matches:
+            raise ValueError(f'symbol {symbol!r} not found in {path}')
+        if len(m_matches) > 1:
+            raise ValueError(f'ambiguous duplicate symbol {symbol!r} in {path} ({len(m_matches)} definitions)')
+        return _node_span(m_matches[0])
+    raise ValueError(f'unsupported symbol selector {symbol!r} in {path}')
 
 
 def _resolve_source_selector(selector: str, files: dict[str, bytes]) -> tuple[str, str, str | dict, bool]:
@@ -73,10 +122,16 @@ def _resolve_source_selector(selector: str, files: dict[str, bytes]) -> tuple[st
             text = raw.decode('utf-8')
         except UnicodeDecodeError as exc:
             raise ValueError(f'selected --audit-source {selector!r} is not valid UTF-8 ({len(raw)} bytes)') from exc
-        lines = text.splitlines()
+        lines = _split_python_physical_lines(text)
         start, end = _find_python_symbol(text, base_path, symbol)
+        if not (1 <= start <= end <= len(lines)):
+            raise ValueError(f'symbol {symbol!r} span out of bounds in {base_path} ({start}-{end} / {len(lines)})')
         canon_key = f'{base_path}#{symbol}'
         excerpt = '\n'.join(lines[start - 1:end]) + '\n'
+        try:
+            ast.parse(textwrap.dedent(excerpt), filename=canon_key)
+        except SyntaxError as exc:
+            raise ValueError(f'symbol excerpt failed integrity parse for {selector!r}: {exc.msg}') from exc
         return canon_key, base_path, {
             'path': base_path,
             'file_sha256': sha256(raw).hexdigest(),
@@ -95,7 +150,7 @@ def _resolve_source_selector(selector: str, files: dict[str, bytes]) -> tuple[st
             text = raw.decode('utf-8')
         except UnicodeDecodeError as exc:
             raise ValueError(f'selected --audit-source {selector!r} is not valid UTF-8 ({len(raw)} bytes)') from exc
-        lines = text.splitlines()
+        lines = _split_python_physical_lines(text)
         if not (1 <= start <= end <= len(lines)):
             raise ValueError(f'invalid line range {selector!r} (file has {len(lines)} lines)')
         canon_key = f'{base_path}:L{start}-L{end}'
@@ -133,7 +188,27 @@ def _compact_control_summary(cal: dict, *, baseline_controls: list[dict] | None 
     obs = cal.get('observed_controls')
     extra_top = {k: cal[k] for k in ('metrics', 'blockers') if k in cal}
     if not isinstance(obs, list):
-        return {'sha256': digest(cal), 'control_count': 0, 'controls': [], **extra_top}
+        if baseline_controls is not None:
+            out_miss: dict = {
+                'sha256': digest(cal),
+                'observed_controls_present': False,
+                'comparison_unavailable': True,
+                'control_count': 0,
+                'unchanged_from_g1_count': 0,
+                'removed_from_g1_count': len(baseline_controls),
+                'changed_or_new_controls': [],
+                **extra_top,
+            }
+            if baseline_controls:
+                out_miss['removed_controls'] = list(baseline_controls)
+            return out_miss
+        return {
+            'sha256': digest(cal),
+            'observed_controls_present': False,
+            'control_count': 0,
+            'controls': [],
+            **extra_top,
+        }
     slim = []
     for r in obs:
         if not isinstance(r, dict):
@@ -150,14 +225,30 @@ def _compact_control_summary(cal: dict, *, baseline_controls: list[dict] | None 
                 row[opt_k] = r[opt_k]
         slim.append(row)
     if baseline_controls is not None:
-        base_set = {digest(r) for r in baseline_controls}
-        curr_set = {digest(r) for r in slim}
-        changed = [r for r in slim if digest(r) not in base_set]
-        removed = [r for r in baseline_controls if digest(r) not in curr_set]
+        base_counts = Counter(digest(r) for r in baseline_controls)
+        curr_counts = Counter(digest(r) for r in slim)
+        common_counts = base_counts & curr_counts
+        rem_curr = Counter(common_counts)
+        changed = []
+        for r in slim:
+            d = digest(r)
+            if rem_curr[d] > 0:
+                rem_curr[d] -= 1
+            else:
+                changed.append(r)
+        rem_base = Counter(common_counts)
+        removed = []
+        for r in baseline_controls:
+            d = digest(r)
+            if rem_base[d] > 0:
+                rem_base[d] -= 1
+            else:
+                removed.append(r)
+        unchanged_total = sum(common_counts.values())
         out = {
             'sha256': digest(cal),
             'control_count': len(slim),
-            'unchanged_from_g1_count': len(slim) - len(changed),
+            'unchanged_from_g1_count': unchanged_total,
             'removed_from_g1_count': len(removed),
             'changed_or_new_controls': changed,
             **extra_top,
@@ -258,21 +349,27 @@ def compact_facts(facts):
                 plot['omitted_traces'] = dict(reference=f'{node}/prism_review.json',
                     sha256=digest(traces), counts={k: len(v) for k, v in traces.items()})
     packet = dict(facts, original_layer0_sha256=facts['layer0_sha256'], layer0=summary, omitted_samples=omitted)
-    # Deduplicate repeated design_contract, signoff_plot_plan, and unchanged effective_plan.
+    # Deduplicate repeated design_contract, signoff_plot_plan, and unchanged effective_plan (type-preserving canonical JSON).
     plot_plan = review.get('signoff_plot_plan')
     frozen_plan_obj = packet.get('frozen_plan')
     eff_plan_obj = packet.get('effective_plan')
-    if eff_plan_obj is not None and frozen_plan_obj is not None and eff_plan_obj == frozen_plan_obj:
+    if (
+        eff_plan_obj is not None
+        and frozen_plan_obj is not None
+        and canonical(eff_plan_obj) == canonical(frozen_plan_obj)
+    ):
         packet['effective_plan'] = {'reference': 'frozen_plan', 'sha256': digest(frozen_plan_obj)}
+    contract_canon = canonical(contract)
+    plot_plan_canon = canonical(plot_plan) if plot_plan is not None else None
     for key in ('frozen_plan', 'effective_plan'):
         plan = packet.get(key)
         if not isinstance(plan, dict) or 'reference' in plan:
             continue
         updates: dict = {}
-        if plan.get('design_contract') == contract:
+        if 'design_contract' in plan and canonical(plan['design_contract']) == contract_canon:
             updates['design_contract'] = {'reference': 'layer0.review_evidence.design_contract',
                                           'sha256': digest(contract)}
-        if plot_plan is not None and plan.get('signoff_plot_plan') == plot_plan:
+        if plot_plan_canon is not None and 'signoff_plot_plan' in plan and canonical(plan['signoff_plot_plan']) == plot_plan_canon:
             updates['signoff_plot_plan'] = {'reference': 'layer0.review_evidence.signoff_plot_plan',
                                             'sha256': digest(plot_plan)}
         if updates:
@@ -284,6 +381,8 @@ def compact_facts(facts):
 def audit_request(facts, files, sources, models, engine, ci):
     """Only explicitly selected frozen text files or excerpts may leave the source tree (fail-closed on size)."""
     reviewer = independent_reviewer(models)
+    if not isinstance(reviewer, str) or not (1 <= len(reviewer.strip()) <= 120):
+        raise ValueError('assigned reviewer_model must be 1..120 characters')
     data = {
         'schema': 'prism.chip-review-request/v1', 'engine_sha': commit_sha(engine), 'ci_sha': commit_sha(ci),
         'instruction': 'Audit the final candidate against the frozen contract, scope, accepted idealizations, '

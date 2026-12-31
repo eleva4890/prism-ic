@@ -127,7 +127,7 @@ class HumanReviewTests(unittest.TestCase):
     def test_reviewer_objection_is_separate_from_machine_constraints(self):
         from prism_runtime.brief import hg2_dossier, hg2_reviewer_audit
         audit = _audit(verdict='BLOCK', findings=[
-            dict(id='F-P0', severity='P0', node='W_analog', category='Sanity', evidence_ref='layout',
+            dict(id='F-P0', severity='P0', basis='counterexample', node='W_analog', category='Sanity', evidence_ref='layout',
                  summary='Check clearance', waiver_id=None)], waivers=[])
         manifest = build_manifest(_layer0(), audit, MODELS)
         view = evaluate_signoff_ssot(manifest, audit)

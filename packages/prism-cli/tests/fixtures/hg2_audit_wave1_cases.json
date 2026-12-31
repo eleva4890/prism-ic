@@ -1,0 +1,221 @@
+{
+  "schema": "prism.hg2-audit-wave1-cases/v1",
+  "candidate_id": "C01",
+  "reviewer_model": "anthropic/claude-opus-4-6:high",
+  "layer0": {
+    "candidate_id": "C01",
+    "hg1_freeze_intact": true,
+    "all_can_tapeout": true
+  },
+  "valid_block": {
+    "schema": "prism.hg2-reviewer-audit/v1",
+    "candidate_id": "C01",
+    "reviewer_model": "anthropic/claude-opus-4-6:high",
+    "verdict": "BLOCK",
+    "integrity_checks": {
+      "hg1_oracle_intact": true,
+      "test_conditions_valid": true,
+      "physical_sanity_ok": false,
+      "no_margin_cliff": true
+    },
+    "integrity_finding_ids": {
+      "physical_sanity_ok": ["F-008"]
+    },
+    "findings": [
+      {
+        "id": "F-008",
+        "severity": "P1",
+        "basis": "counterexample",
+        "node": "I_top",
+        "category": "layout",
+        "evidence_ref": "PEX",
+        "summary": "Confirm extraction",
+        "waiver_id": null
+      }
+    ],
+    "waivers": [],
+    "recommendation": "ITERATE",
+    "rationale": "Blocked pending extraction confirmation."
+  },
+  "repairable_bad_waiver_id": {
+    "schema": "prism.hg2-reviewer-audit/v1",
+    "candidate_id": "C01",
+    "reviewer_model": "anthropic/claude-opus-4-6:high",
+    "verdict": "BLOCK",
+    "integrity_checks": {
+      "hg1_oracle_intact": true,
+      "test_conditions_valid": true,
+      "physical_sanity_ok": false,
+      "no_margin_cliff": true
+    },
+    "integrity_finding_ids": {
+      "physical_sanity_ok": ["F-008"]
+    },
+    "findings": [
+      {
+        "id": "F-008",
+        "severity": "P1",
+        "basis": "counterexample",
+        "node": "I_top",
+        "category": "layout",
+        "evidence_ref": "PEX",
+        "summary": "Confirm extraction",
+        "waiver_id": "X"
+      }
+    ],
+    "waivers": [],
+    "recommendation": "ITERATE",
+    "rationale": "Blocked pending extraction confirmation."
+  },
+  "unrepairable_cases": [
+    {
+      "name": "null_response",
+      "payload": null
+    },
+    {
+      "name": "empty_object",
+      "payload": {}
+    },
+    {
+      "name": "missing_waivers",
+      "payload": {
+        "schema": "prism.hg2-reviewer-audit/v1",
+        "candidate_id": "C01",
+        "reviewer_model": "anthropic/claude-opus-4-6:high",
+        "verdict": "PASS_TO_HUMAN",
+        "integrity_checks": {
+          "hg1_oracle_intact": true,
+          "test_conditions_valid": true,
+          "physical_sanity_ok": true,
+          "no_margin_cliff": true
+        },
+        "findings": [],
+        "recommendation": "APPROVE_TAPEOUT",
+        "rationale": "Looks fine."
+      }
+    },
+    {
+      "name": "non_dict_finding_row",
+      "payload": {
+        "schema": "prism.hg2-reviewer-audit/v1",
+        "candidate_id": "C01",
+        "reviewer_model": "anthropic/claude-opus-4-6:high",
+        "verdict": "BLOCK",
+        "integrity_checks": {
+          "hg1_oracle_intact": true,
+          "test_conditions_valid": true,
+          "physical_sanity_ok": true,
+          "no_margin_cliff": true
+        },
+        "findings": ["bad-row"],
+        "waivers": [],
+        "recommendation": "ITERATE",
+        "rationale": "Malformed finding row."
+      }
+    },
+    {
+      "name": "placeholder_rationale",
+      "payload": {
+        "schema": "prism.hg2-reviewer-audit/v1",
+        "candidate_id": "C01",
+        "reviewer_model": "anthropic/claude-opus-4-6:high",
+        "verdict": "PASS_TO_HUMAN",
+        "integrity_checks": {
+          "hg1_oracle_intact": true,
+          "test_conditions_valid": true,
+          "physical_sanity_ok": true,
+          "no_margin_cliff": true
+        },
+        "findings": [],
+        "waivers": [],
+        "recommendation": "APPROVE_TAPEOUT",
+        "rationale": "TBD"
+      }
+    },
+    {
+      "name": "placeholder_summary",
+      "payload": {
+        "schema": "prism.hg2-reviewer-audit/v1",
+        "candidate_id": "C01",
+        "reviewer_model": "anthropic/claude-opus-4-6:high",
+        "verdict": "BLOCK",
+        "integrity_checks": {
+          "hg1_oracle_intact": true,
+          "test_conditions_valid": true,
+          "physical_sanity_ok": false,
+          "no_margin_cliff": true
+        },
+        "integrity_finding_ids": {
+          "physical_sanity_ok": ["F-008"]
+        },
+        "findings": [
+          {
+            "id": "F-008",
+            "severity": "P1",
+            "basis": "counterexample",
+            "node": "I_top",
+            "category": "layout",
+            "evidence_ref": "PEX",
+            "summary": "TBD",
+            "waiver_id": null
+          }
+        ],
+        "waivers": [],
+        "recommendation": "ITERATE",
+        "rationale": "Blocked pending extraction confirmation."
+      }
+    },
+    {
+      "name": "placeholder_evidence_ref",
+      "payload": {
+        "schema": "prism.hg2-reviewer-audit/v1",
+        "candidate_id": "C01",
+        "reviewer_model": "anthropic/claude-opus-4-6:high",
+        "verdict": "BLOCK",
+        "integrity_checks": {
+          "hg1_oracle_intact": true,
+          "test_conditions_valid": true,
+          "physical_sanity_ok": false,
+          "no_margin_cliff": true
+        },
+        "integrity_finding_ids": {
+          "physical_sanity_ok": ["F-008"]
+        },
+        "findings": [
+          {
+            "id": "F-008",
+            "severity": "P1",
+            "basis": "counterexample",
+            "node": "I_top",
+            "category": "layout",
+            "evidence_ref": "N/A",
+            "summary": "Confirm extraction",
+            "waiver_id": null
+          }
+        ],
+        "waivers": [],
+        "recommendation": "ITERATE",
+        "rationale": "Blocked pending extraction confirmation."
+      }
+    },
+    {
+      "name": "empty_block",
+      "payload": {
+        "schema": "prism.hg2-reviewer-audit/v1",
+        "candidate_id": "C01",
+        "reviewer_model": "anthropic/claude-opus-4-6:high",
+        "verdict": "BLOCK",
+        "integrity_checks": {
+          "hg1_oracle_intact": true,
+          "test_conditions_valid": true,
+          "physical_sanity_ok": true,
+          "no_margin_cliff": true
+        },
+        "findings": [],
+        "waivers": [],
+        "recommendation": "ITERATE",
+        "rationale": "Placeholder block without findings."
+      }
+    }
+  ]
+}

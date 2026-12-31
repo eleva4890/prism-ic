@@ -428,12 +428,12 @@ class Rev6Bf4Tests(TestCase):
     def test_bf4_02_whitespace_waiver_renders_dash(self):
         layer, _ = sample()
         findings = [
-            {'id': 'F-01', 'severity': 'P1', 'node': 'W_analog', 'category': 'Margin / PVT',
+            {'id': 'F-01', 'severity': 'P1', 'basis': 'counterexample', 'node': 'W_analog', 'category': 'Margin / PVT',
              'evidence_ref': 'ci_signoff.json#C-01', 'summary': 'Thin margin', 'waiver_id': 'W-01'},
         ]
         waivers = [
             {'id': 'W-01', 'source': 'F-01', 'rule': 'Blank id',
-             'impact': 'None', 'reviewer_assessment': 'ACCEPTABLE_WITH_CAUTION'},
+             'impact': 'No functional impact observed', 'reviewer_assessment': 'ACCEPTABLE_WITH_CAUTION'},
         ]
         audit = _audit(verdict='ESCALATE_WITH_WAIVERS', findings=findings, waivers=waivers)
         manifest = build_manifest(layer, audit, MODELS)
@@ -451,9 +451,9 @@ class Rev6Bf4Tests(TestCase):
     def test_hg2_chapter7_waiver_column_and_manifest_immutability(self):
         layer, _ = sample()
         findings = [
-            {'id': 'F-01', 'severity': 'P1', 'node': 'W_analog', 'category': 'Margin / PVT',
+            {'id': 'F-01', 'severity': 'P1', 'basis': 'counterexample', 'node': 'W_analog', 'category': 'Margin / PVT',
              'evidence_ref': 'ci_signoff.json#C-01', 'summary': 'Thin headroom margin', 'waiver_id': 'W-01'},
-            {'id': 'F-02', 'severity': 'P2', 'node': 'W_analog', 'category': 'Docs',
+            {'id': 'F-02', 'severity': 'P2', 'basis': 'insufficient_evidence', 'node': 'W_analog', 'category': 'Docs',
              'evidence_ref': 'ci_signoff.json#C-02', 'summary': 'Advisory note', 'waiver_id': None},
         ]
         waivers = [
@@ -537,12 +537,12 @@ class Rev6Bf4Tests(TestCase):
     def test_p2_02_unassigned_waiver_id_never_backfilled_from_candidates(self):
         layer, _ = sample()
         findings = [
-            {'id': 'F-01', 'severity': 'P2', 'node': 'W_analog', 'category': 'Margin / PVT',
+            {'id': 'F-01', 'severity': 'P2', 'basis': 'counterexample', 'node': 'W_analog', 'category': 'Margin / PVT',
              'evidence_ref': 'ci_signoff.json#C-01', 'summary': 'Unassigned waiver finding', 'waiver_id': None},
         ]
         waivers = [
             {'id': 'W-01', 'source': 'F-01', 'rule': 'Candidate waiver citing F-01',
-             'impact': 'None', 'reviewer_assessment': 'ACCEPTABLE_WITH_CAUTION'},
+             'impact': 'No functional impact observed', 'reviewer_assessment': 'ACCEPTABLE_WITH_CAUTION'},
         ]
         audit = _audit(verdict='ESCALATE_WITH_WAIVERS', findings=findings, waivers=waivers)
         manifest = build_manifest(layer, audit, MODELS)

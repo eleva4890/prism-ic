@@ -619,8 +619,9 @@ def hg2_review_md(
         if ok:
             continue
         ids = links.get(key) if isinstance(links, dict) else None
+        valid_ids = {fid for fid in ids if isinstance(fid, str)} if isinstance(ids, list) else set()
         refs = ', '.join(_cell_safe(f'{r["id"]} ({r["evidence_ref"]})') for r in audit['findings']
-                         if isinstance(ids, list) and r['id'] in ids)
+                         if r['id'] in valid_ids)
         action = '人間が物理的影響を裁定'
         if key in ('hg1_oracle_intact', 'test_conditions_valid'):
             action = (f'凍結・測定証拠を再照合 — hg1_freeze_intact={l0["hg1_freeze_intact"]}, '

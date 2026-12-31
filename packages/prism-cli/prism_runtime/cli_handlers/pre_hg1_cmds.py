@@ -465,11 +465,13 @@ def _hg1_dossier(args: Any) -> int:
         for svg_file in sorted(args.visuals_dir.glob('*.svg')):
             extra_vis[svg_file.name] = svg_file.read_text(encoding='utf-8')
     rn_arg = getattr(args, 'review_notes', None)
+    pre_verified_notes = None
     if rn_arg is not None:
-        import os
-        abs_rn = Path(os.path.abspath(rn_arg))
-        if abs_rn.is_symlink() or not abs_rn.exists() or not abs_rn.is_file() or abs_rn.resolve(strict=True) != abs_rn:
-            raise ValueError(f'[--review-notes] review-notes file not found or symlink: {rn_arg}')
+        from ..review_links import read_canonical_review_notes_file
+        try:
+            pre_verified_notes = read_canonical_review_notes_file(Path(rn_arg))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f'[--review-notes] {exc}') from exc
     try:
         bundle = compile_hg1_pdr_bundle(
             root=args.root,
@@ -482,7 +484,8 @@ def _hg1_dossier(args: Any) -> int:
             epoch_handoff=epoch_handoff,
             bayesian_priors=priors,
             extra_visuals=extra_vis,
-            review_notes=rn_arg,
+            review_notes=None,
+            pre_verified_notes=pre_verified_notes,
             strict_review_notes=(rn_arg is not None),
             condition_diff=getattr(args, 'condition_diff', None),
             previous_dossier=getattr(args, 'previous_dossier', None),
