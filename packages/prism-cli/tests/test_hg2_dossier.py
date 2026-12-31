@@ -83,7 +83,7 @@ def _audit(*, verdict='ESCALATE_WITH_WAIVERS', findings=None, waivers=None):
         **({'integrity_finding_ids': {'no_margin_cliff': [(findings or [{'id': 'F-01'}])[0]['id']]}}
            if verdict != 'PASS_TO_HUMAN' and findings != [] else {}),
         'findings': findings if findings is not None else [
-            {'id': 'F-01', 'severity': 'P1', 'node': 'W_analog', 'category': 'Margin / PVT',
+            {'id': 'F-01', 'severity': 'P1', 'basis': 'counterexample', 'node': 'W_analog', 'category': 'Margin / PVT',
              'evidence_ref': 'ci_signoff.json#C-01',
              'summary': 'Cold corner headroom margin is thin at 1.08V <script>alert(1)</script>',
              'waiver_id': 'W-01'},
@@ -249,7 +249,7 @@ class HG2DossierTests(unittest.TestCase):
         l0 = _layer0(all_ok=False, hard_blockers=['must_C01_failed'])
         l0['must_checks'][0]['worst_measured'] = 'Fail'
         audit = _audit(verdict='BLOCK', findings=[
-            {'id': 'F-00', 'severity': 'P0', 'node': 'W_analog', 'category': 'Must Fail',
+            {'id': 'F-00', 'severity': 'P0', 'basis': 'counterexample', 'node': 'W_analog', 'category': 'Must Fail',
              'evidence_ref': 'ci_signoff.json#C-01', 'summary': 'C-01 failed', 'waiver_id': None},
         ], waivers=[])
         manifest = build_manifest(l0, audit, MODELS)
@@ -278,7 +278,7 @@ class HG2DossierTests(unittest.TestCase):
 
     def test_reviewer_block_override_allowed_only_when_layer0_passes(self):
         audit = _audit(verdict='BLOCK', findings=[
-            {'id': 'F-P0', 'severity': 'P0', 'node': 'W_analog', 'category': 'Sanity',
+            {'id': 'F-P0', 'severity': 'P0', 'basis': 'counterexample', 'node': 'W_analog', 'category': 'Sanity',
              'evidence_ref': 'visuals/layout_top.png', 'summary': 'Suspected false positive', 'waiver_id': None},
         ], waivers=[])
         manifest = build_manifest(_layer0(all_ok=True), audit, MODELS)

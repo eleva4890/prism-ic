@@ -724,6 +724,7 @@ class R16FindingsTests(unittest.TestCase):
                         {
                             'id': 'F-01',
                             'severity': 'P1',
+                            'basis': 'counterexample',
                             'node': 'I_top',
                             'category': 'package_model',
                             'evidence_ref': 'I_top#top_pex_sim',

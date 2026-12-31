@@ -5,6 +5,7 @@ from __future__ import annotations
 from .i18n import tr
 from .review_measurements import contract_results, execution_status as execution_status, manifest_layer, traced_results
 from collections import Counter
+import os
 from pathlib import Path
 import re
 
@@ -266,6 +267,73 @@ def _relaxations(file, m):
     return dict(base=d['base_revision'], head=d['head_revision'], rows=rows)
 
 
+def read_canonical_review_notes_file(path: Path) -> dict:
+    """Single-FD O_NOFOLLOW reader enforcing canonical JSON object bytes <= 4 MiB."""
+    import stat
+    from prism_core.canonical import canonical
+    abs_p = Path(os.path.abspath(path))
+    if any(p.is_symlink() for p in (abs_p, *abs_p.parents)):
+        raise ValueError(f'review-notes file not found or symlink: {path}')
+    if not abs_p.exists():
+        raise ValueError(f'review-notes file not found or symlink: {path}')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(abs_p, flags)
+    except OSError as exc:
+        raise ValueError(f'review-notes file cannot be opened safely: {path} ({exc})') from exc
+    with os.fdopen(fd, 'rb') as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'review-notes path is not a regular file: {path}')
+        if st.st_size > 4 * 1024**2:
+            raise ValueError(f'oversized editorial notes ({st.st_size} bytes > 4 MiB): {path}')
+        raw = fh.read(4 * 1024**2 + 1)
+    if len(raw) > 4 * 1024**2:
+        raise ValueError(f'oversized editorial notes ({len(raw)} bytes > 4 MiB): {path}')
+    try:
+        n = parse_json(raw)
+    except ValueError as exc:
+        raise ValueError(f'review-notes invalid JSON ({exc}): {path}') from exc
+    if not isinstance(n, dict):
+        raise ValueError(f'review-notes must be a JSON object: {path}')
+    if raw != canonical(n):
+        raise ValueError(f'review-notes must be canonical JSON: {path}')
+    digest(n)
+    return n
+
+
+def verify_review_notes_target(n: dict, manifest: dict) -> dict:
+    """Validate that a canonical review-notes object targets this exact manifest."""
+    gate = 'HG2' if 'parent_hg1' in manifest else 'HG1'
+    focus = 'commit_sha' if gate == 'HG1' else 'candidate_id'
+    if n.get('gate') != gate:
+        raise ValueError(f'review-notes target mismatch: expected gate={gate!r}, actual {n.get("gate")!r}')
+    if n.get('project') != manifest.get('project'):
+        raise ValueError(
+            f'review-notes target mismatch: expected project={manifest.get("project")!r}, actual {n.get("project")!r}'
+        )
+    if type(n.get('epoch')) is not int or n.get('epoch') != _epoch(manifest):
+        raise ValueError(
+            f'review-notes target mismatch: expected epoch={_epoch(manifest)!r}, actual {n.get("epoch")!r}'
+        )
+    if n.get(focus) != manifest.get(focus):
+        raise ValueError(
+            f'review-notes target mismatch: expected {focus}={manifest.get(focus)!r}, actual {n.get(focus)!r}'
+        )
+    if gate == 'HG2' and n.get('worktree_ref') != manifest.get('worktree_ref'):
+        raise ValueError(
+            f'review-notes target mismatch: expected worktree_ref={manifest.get("worktree_ref")!r}, '
+            f'actual {n.get("worktree_ref")!r}'
+        )
+    return n
+
+
+def verify_review_notes_cli(path: Path | dict, manifest: dict) -> dict:
+    """Fail-closed single-FD canonical-JSON CLI validator for explicit --review-notes (Proposal 7 / K-110)."""
+    n = path if isinstance(path, dict) else read_canonical_review_notes_file(path)
+    return verify_review_notes_target(n, manifest)
+
+
 def _read_notes(file, m, gate):
     if file.stat().st_size > 4 * 1024**2:
         raise ValueError('oversized editorial notes')
@@ -284,11 +352,23 @@ def _read_notes(file, m, gate):
     return n
 
 
-def context(manifest, graph, *, review_notes=None, previous_dossier=None, hg1_dossier=None, condition_diff=None):
-    """Bad optional references affect only their own display panel."""
+def context(
+    manifest,
+    graph,
+    *,
+    review_notes=None,
+    verified_review_notes=None,
+    previous_dossier=None,
+    hg1_dossier=None,
+    condition_diff=None,
+):
+    """Bad optional references affect only their own display panel; pre-verified notes never re-read disk."""
     m = manifest
     gate = 'HG2' if 'parent_hg1' in m else 'HG1'
     view: dict = dict(gate=gate, notes={}, warnings=[], changes=None, trace=[], diff=None)
+    if verified_review_notes is not None:
+        view['notes'] = verified_review_notes
+        review_notes = None
     if gate == 'HG1':
         view['trace'] = trace(graph)
     else:
@@ -302,6 +382,9 @@ def context(manifest, graph, *, review_notes=None, previous_dossier=None, hg1_do
         if path is None:
             continue
         try:
+            if title == '編集補足' and isinstance(path, dict):
+                view['notes'] = path
+                continue
             file = Path(path)
             if title == '編集補足':
                 view['notes'] = _read_notes(file, m, gate)

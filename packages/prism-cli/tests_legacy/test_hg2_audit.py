@@ -93,7 +93,7 @@ class AuditTests(TestCase):
         layer = _layer0()
         audit = dict(_audit(verdict='PASS_TO_HUMAN', findings=[], waivers=[]), reviewer_model=MODELS['prism-reviewer'])
         files = {'verify/eval.py': b'example', 'verify/other.tcl': b'not sent'}
-        req = audit_request(dict(layer0=layer), files, ['verify/eval.py'], MODELS, 'b'*40, 'c'*40)
+        req = audit_request(dict(layer0=layer, layer0_sha256=digest(layer)), files, ['verify/eval.py'], MODELS, 'b'*40, 'c'*40)
         self.assertEqual(req['facts']['omitted_sources'], ['verify/other.tcl'])
         docs = records(self.root, self.run, req, audit)
         docs['result.json']['report']['schema'] = 'prism.chip-review-result/v1'

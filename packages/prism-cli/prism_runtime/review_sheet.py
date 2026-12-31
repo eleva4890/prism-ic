@@ -619,8 +619,9 @@ def hg2_review_md(
         if ok:
             continue
         ids = links.get(key) if isinstance(links, dict) else None
+        valid_ids = {fid for fid in ids if isinstance(fid, str)} if isinstance(ids, list) else set()
         refs = ', '.join(_cell_safe(f'{r["id"]} ({r["evidence_ref"]})') for r in audit['findings']
-                         if isinstance(ids, list) and r['id'] in ids)
+                         if r['id'] in valid_ids)
         action = '人間が物理的影響を裁定'
         if key in ('hg1_oracle_intact', 'test_conditions_valid'):
             action = (f'凍結・測定証拠を再照合 — hg1_freeze_intact={l0["hg1_freeze_intact"]}, '
@@ -939,7 +940,8 @@ def hg2_review_md(
     if not audit.get('findings'):
         lines.append('監査票に個別の指摘はありません。必須検証の結果は第1章を参照してください。')
     for finding in audit.get('findings', []):
-        lines.extend([f"* **{_cell_safe(finding['id'])} ・ {finding['severity']}**　{_cell_safe(finding['node'])}　{_cell_safe(finding['summary'])}",
+        sev_tag = f"{finding['severity']} [{_cell_safe(finding['basis'])}]" if finding.get('basis') else finding['severity']
+        lines.extend([f"* **{_cell_safe(finding['id'])} ・ {sev_tag}**　{_cell_safe(finding['node'])}　{_cell_safe(finding['summary'])}",
                       f"* 根拠　{_cell_safe(finding['evidence_ref'])}　対応する例外　{_cell_safe(finding.get('waiver_id') or 'なし')}"])
     if manifest.get('escalation_state') == 'BLOCKED_REVIEWER':
         lines.append('監査側の P0 に対する異議は全対象 ID と理由を指定する正式手順に限ります。機械違反や必須検証不足は免除できません。')

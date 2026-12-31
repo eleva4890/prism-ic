@@ -10,14 +10,15 @@ import subprocess
 from adapters.undine import dac, sensor
 from prism_core.attestation import RUN_ID
 from prism_core.canonical import digest, hex_digest
-from .documents import file_hashes, load_json, read_file, safe_path
+from .documents import file_hashes, load_json, parse_json, parse_metadata, read_file, safe_path
 from .intake import RECORDS, require
 from .native_evidence import ARTIFACTS
 
 
 def selected(home, run, measurement, *, work_review=False):
-    require(home.parent == Path('/var/tmp') and re.fullmatch(r'prism-pi\.[a-zA-Z0-9_]{8}', home.name)
-            and run.is_relative_to(home/'.pi/workflows/projects') and run.parent.name == 'runs'
+    require(home.parent == Path('/var/tmp') and re.fullmatch(r'prism-pi\.[a-zA-Z0-9_]{8}', home.name),
+            f'isolated_home: expected /var/tmp/prism-pi.<8-chars> (mktemp -d /var/tmp/prism-pi.XXXXXXXX), actual {home}')
+    require(run.is_relative_to(home/'.pi/workflows/projects') and run.parent.name == 'runs'
             and run.parents[2].name == 'sessions' and RUN_ID.fullmatch(run.name)
             and RUN_ID.fullmatch(run.parents[1].name), 'expected isolated workflow home and run')
     dirs = [run] if work_review else [run/'evidence', run]
@@ -27,9 +28,13 @@ def selected(home, run, measurement, *, work_review=False):
     result = load_json(run/'result.json')
     refs = result['archive']
     if work_review:
-        require(measurement is None and refs == {} and result['report']['schema'] in (
-                    'prism.work-review-result/v1', 'prism.chip-review-result/v1'),
-                'expected a standalone Work or chip review')
+        from .hg2_audit import validate_work_review_structure
+        require(measurement is None and refs == {}, 'expected a standalone Work or chip review')
+        raw_wf = read_file(safe_path(run, 'workflow.js'))
+        snap = load_json(safe_path(run, 'snapshot.json'))
+        st = parse_metadata(read_file(safe_path(run, 'state.json')))
+        journal = parse_json(read_file(safe_path(run, 'journal.json')))
+        validate_work_review_structure(run, raw_wf, st, snap, journal, result)
     expected = set() if work_review else {'HG1Intent.json'} if measurement is None else {
         'ReviewManifest.json', 'MachineFacts.json', 'HG1Submission.json', 'Narrative.json',
         'AuditReport.json', 'review_manifest.md', 'WalkingSkeleton.html'}
@@ -53,7 +58,7 @@ def selected(home, run, measurement, *, work_review=False):
     for path in dirs + files:
         info = path.lstat()
         require(path.resolve(strict=True) == path and info.st_uid == os.geteuid()
-                and not info.st_mode & 0o007
+                and not info.st_mode & 0o027
                 and (path.is_dir() if path in dirs else path.is_file() and info.st_nlink == 1),
                 'expected direct controller-owned paths')
     return dirs, files
@@ -74,9 +79,16 @@ if __name__ == '__main__':
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--evidence', type=Path)
     group.add_argument('--work-review', action='store_true')
+    parser.add_argument('--dry-run', action='store_true', help='validate handoff preconditions without modifying ACLs')
     args = parser.parse_args()
-    require(pwd.getpwuid(os.geteuid()).pw_name == 'prism-worker', 'controller required')
-    share(Path.home(), args.pi_run, args.evidence, pwd.getpwnam('prism-gate').pw_uid, work_review=args.work_review)
-    if args.work_review:
-        print('Review records SHA-256', digest(file_hashes({k: read_file(safe_path(args.pi_run, k)) for k in RECORDS})))
-    print('Selected files shared read-only. Gatekeeper verification required.')
+    if args.dry_run:
+        _, files = selected(Path.home(), args.pi_run, args.evidence, work_review=args.work_review)
+        print('Handoff preflight OK (dry-run; ACLs unchanged).')
+        if args.work_review:
+            print('Review records SHA-256', digest(file_hashes({k: read_file(safe_path(args.pi_run, k)) for k in RECORDS})))
+    else:
+        require(pwd.getpwuid(os.geteuid()).pw_name == 'prism-worker', 'controller required')
+        share(Path.home(), args.pi_run, args.evidence, pwd.getpwnam('prism-gate').pw_uid, work_review=args.work_review)
+        if args.work_review:
+            print('Review records SHA-256', digest(file_hashes({k: read_file(safe_path(args.pi_run, k)) for k in RECORDS})))
+        print('Selected files shared read-only. Gatekeeper verification required.')

@@ -17,7 +17,7 @@ from typing import Any
 
 from .analysis import AUDIT, EDV, HASH, ID, TEXT, validate_audit
 from .canonical import canonical, digest
-from .hg2_dossier import RECOMMENDATIONS, SEVERITIES, VERDICTS as HG2_VERDICTS, WAIVER_ASSESSMENTS
+from .hg2_dossier import FINDING_BASES, RECOMMENDATIONS, SEVERITIES, VERDICTS as HG2_VERDICTS, WAIVER_ASSESSMENTS
 from .pre_hg1 import (
     DIMENSION_WEIGHTS,
     INTENT_SCHEMA,
@@ -92,6 +92,8 @@ def _pinned_model_schema(alias: str, role_label: str) -> dict[str, Any]:
             allowed.append(base)
     return {
         'type': 'string',
+        'minLength': 1,
+        'maxLength': 120,
         'enum': allowed,
         'description': f'Exact assigned {role_label} model alias from prism.json (use {cleaned!r})',
     }
@@ -104,6 +106,7 @@ def export_json_schema(
     models: dict[str, str] | None = None,
     work_id: str | None = None,
     eligible_donors: list[str] | None = None,
+    pinned_reviewer: str | None = None,
 ) -> dict[str, Any]:
     """Return a strict, canonical JSON Schema for `submit_result` / `--output-schema` subagent calls."""
     if schema_name not in SCHEMA_NAMES:
@@ -629,13 +632,24 @@ def export_json_schema(
             {
                 'id': _str(1, 32),
                 'severity': {'type': 'string', 'enum': list(SEVERITIES)},
+                'basis': {
+                    'type': 'string',
+                    'enum': list(FINDING_BASES),
+                    'description': 'Whether backed by a concrete violation ("counterexample") or omitted source/data ("insufficient_evidence").',
+                },
                 'node': _str(1, 64),
                 'category': _str(1, 64),
-                'evidence_ref': _str(1, 120),
+                'evidence_ref': {
+                    **_str(1, 120),
+                    'description': 'Concrete Layer-0 check, measurement file, or disclosed source supporting this finding.',
+                },
                 'summary': _str(1, 240),
-                'waiver_id': {'anyOf': [_str(1, 32), {'type': 'null'}]},
+                'waiver_id': {
+                    'anyOf': [_str(1, 32), {'type': 'null'}],
+                    'description': 'Null when unwaived; otherwise an exact ID declared in waivers[].id (never "X" or "KEEP").',
+                },
             },
-            required=['id', 'severity', 'node', 'category', 'evidence_ref', 'summary', 'waiver_id'],
+            required=['id', 'severity', 'basis', 'node', 'category', 'evidence_ref', 'summary', 'waiver_id'],
         )
         waiver_item = _obj(
             {
@@ -654,26 +668,40 @@ def export_json_schema(
             bld_v = _resolve_vendor(str(models.get('prism-builder') or ''))
             if rev_alias and rev_v and rev_v not in (arch_v, bld_v):
                 hg2_rev_field = _pinned_model_schema(rev_alias, 'reviewer')
+        elif isinstance(pinned_reviewer, str) and pinned_reviewer.strip():
+            hg2_rev_field = _pinned_model_schema(pinned_reviewer.strip(), 'reviewer')
         root = _obj(
             {
                 'schema': {'type': 'string', 'const': 'prism.hg2-reviewer-audit/v1'},
                 'candidate_id': _str(1, 64, pattern=r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$'),
                 'reviewer_model': hg2_rev_field,
                 'verdict': {'type': 'string', 'enum': list(HG2_VERDICTS)},
-                'integrity_checks': _obj({
-                    'hg1_oracle_intact': {'type': 'boolean'},
-                    'test_conditions_valid': {'type': 'boolean'},
-                    'physical_sanity_ok': {'type': 'boolean'},
-                    'no_margin_cliff': {'type': 'boolean'},
-                }),
-                'integrity_finding_ids': _obj({
-                    key: _arr(_str(1, 32), 1, 32, unique=True) for key in
-                    ('hg1_oracle_intact', 'test_conditions_valid', 'physical_sanity_ok', 'no_margin_cliff')
-                }, required=[]),
+                'integrity_checks': {
+                    **_obj({
+                        'hg1_oracle_intact': {'type': 'boolean'},
+                        'test_conditions_valid': {'type': 'boolean'},
+                        'physical_sanity_ok': {'type': 'boolean'},
+                        'no_margin_cliff': {'type': 'boolean'},
+                    }),
+                    'description': 'Boolean integrity checks; every false check requires at least one supporting finding ID in integrity_finding_ids.',
+                },
+                'integrity_finding_ids': {
+                    **_obj({
+                        key: _arr(_str(1, 32), 0, 32, unique=True) for key in
+                        ('hg1_oracle_intact', 'test_conditions_valid', 'physical_sanity_ok', 'no_margin_cliff')
+                    }, required=[]),
+                    'description': 'Map each false integrity check to one or more findings[].id with evidence_ref; true checks may omit the key, use [], or list valid finding IDs.',
+                },
                 'findings': _arr(finding_item, 0, 32),
-                'waivers': _arr(waiver_item, 0, 16),
+                'waivers': {
+                    **_arr(waiver_item, 0, 16),
+                    'description': 'Explicit waiver proposals referenced by findings[].waiver_id; empty array when no waiver is proposed.',
+                },
                 'recommendation': {'type': 'string', 'enum': list(RECOMMENDATIONS)},
-                'rationale': _str(1, 300),
+                'rationale': {
+                    **_str(1, 300),
+                    'description': 'Concrete engineering rationale for the verdict (never placeholder text).',
+                },
             },
             required=['schema', 'candidate_id', 'reviewer_model', 'verdict', 'integrity_checks', 'findings',
                       'waivers', 'recommendation', 'rationale'],
@@ -706,6 +734,13 @@ def validate_schema_instance(schema: dict[str, Any], instance: Any, path: str = 
         return errors
 
     if 'enum' in schema and instance not in schema['enum']:
+        if isinstance(instance, str):
+            if 'minLength' in schema and len(instance) < schema['minLength']:
+                errors.append({'path': path, 'code': 'min_length', 'message': f'string shorter than {schema["minLength"]}'})
+                return errors
+            if 'maxLength' in schema and len(instance) > schema['maxLength']:
+                errors.append({'path': path, 'code': 'max_length', 'message': f'string longer than {schema["maxLength"]}'})
+                return errors
         errors.append({'path': path, 'code': 'enum_mismatch', 'message': f'expected one of {schema["enum"]}'})
         return errors
 
@@ -779,7 +814,12 @@ def validate_schema_instance(schema: dict[str, Any], instance: Any, path: str = 
         if schema.get('additionalProperties') is False:
             for k in sorted(instance.keys()):
                 if k not in props:
-                    errors.append({'path': f'{path}.{k}', 'code': 'unexpected_property', 'message': f'unexpected property {k!r}'})
+                    errors.append({
+                        'path': f'{path}.{k}',
+                        'parent_path': path,
+                        'code': 'unexpected_property',
+                        'message': f'unexpected property {k!r}',
+                    })
         for k, sub_schema in props.items():
             if k in instance:
                 errors.extend(validate_schema_instance(sub_schema, instance[k], f'{path}.{k}'))
@@ -801,12 +841,22 @@ def validate_structured_output(
     chip_review: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run two-stage (JSON Schema + prism_core semantic invariant) check on a `submit_result` payload."""
+    pinned_rev: str | None = None
+    if (
+        schema_name == 'hg2_reviewer_audit'
+        and models is None
+        and isinstance(chip_review, dict)
+        and isinstance(chip_review.get('facts'), dict)
+        and isinstance(chip_review['facts'].get('reviewer_model'), str)
+    ):
+        pinned_rev = chip_review['facts']['reviewer_model']
     schema = export_json_schema(
         schema_name,
         plan=plan,
         models=models if schema_name == 'hg2_reviewer_audit' else None,
         work_id=work_id,
         eligible_donors=eligible_donors,
+        pinned_reviewer=pinned_rev,
     )
     errors: list[dict[str, str]] = []
     payload_sha = ''
@@ -1059,27 +1109,37 @@ def validate_structured_output(
             from .hg2_dossier import validate_audit_body, validate_layer0
             try:
                 from .assurance import independent_reviewer
-                reviewer = independent_reviewer(models) if models is not None else payload['reviewer_model']
                 if layer0 is not None and chip_review is not None:
                     raise ValueError('provide either the full Layer 0 or the pinned request')
-                if layer0 is not None:
-                    validate_layer0(layer0)
-                elif chip_review is not None:
+                if chip_review is not None:
                     # The pinned Reviewer packet contains a compact projection, not a full Layer 0.
                     facts = chip_review['facts']
                     layer0 = facts['layer0']
-                    if facts['reviewer_model'] != reviewer:
+                    expected_rev = independent_reviewer(models) if models is not None else facts['reviewer_model']
+                    if not isinstance(expected_rev, str) or not expected_rev.strip() or facts['reviewer_model'] != expected_rev:
                         raise ValueError('different assigned reviewer')
+                    reviewer = expected_rev
                     if (chip_review['schema'] != 'prism.chip-review-request/v1'
                             or digest(facts) != chip_review['facts_sha256']
                             or digest(layer0) != facts['layer0_sha256']
                             or type(layer0['all_can_tapeout']) is not bool):
                         raise ValueError('unbound chip review request')
                 else:
-                    layer0 = {'candidate_id': payload['candidate_id'], 'all_can_tapeout': True}
+                    reviewer = independent_reviewer(models) if models is not None else payload['reviewer_model']
+                    if layer0 is not None:
+                        validate_layer0(layer0)
+                    else:
+                        layer0 = {'candidate_id': payload['candidate_id'], 'all_can_tapeout': True}
                 validate_audit_body(payload, reviewer, layer0)
+                if 'integrity_finding_ids' in payload:
+                    known_fids = {item['id'] for item in payload['findings'] if str(item.get('evidence_ref') or '').strip()}
+                    for ikey, ids in payload['integrity_finding_ids'].items():
+                        if any(fid not in known_fids for fid in ids):
+                            raise ValueError(f'integrity_finding_ids.{ikey} references unknown finding ID')
             except (ValueError, KeyError, TypeError) as exc:
-                errors.append({'path': '$', 'code': 'invalid_hg2_audit', 'message': str(exc)})
+                msg = str(exc)
+                code = 'audit_failure' if msg.startswith('reviewer audit failure:') else 'invalid_hg2_audit'
+                errors.append({'path': '$', 'code': code, 'message': msg})
 
     # Legacy AUDIT helper compatibility when validating 5-axis Work/Gate AuditReport
     if schema_name == 'legacy_audit' and isinstance(payload, dict):
@@ -1087,6 +1147,52 @@ def validate_structured_output(
             validate_audit(payload)
         except ValueError as exc:
             errors.append({'path': '$', 'code': 'audit_error', 'message': str(exc)})
+
+    if schema_name == 'hg2_reviewer_audit':
+        from .assurance import independent_reviewer
+        from .hg2_dossier import is_hg2_audit_core_lockable, normalize_hg2_validation_errors
+        eff_layer0_ok = True
+        eff_expected_candidate: str | None = None
+        eff_expected_reviewer: str | None = None
+        if isinstance(chip_review, dict) and isinstance(chip_review.get('facts'), dict):
+            facts_obj = chip_review['facts']
+            l0_obj = facts_obj.get('layer0') if isinstance(facts_obj.get('layer0'), dict) else {}
+            if type(l0_obj.get('all_can_tapeout')) is bool:
+                eff_layer0_ok = l0_obj['all_can_tapeout']
+            if isinstance(l0_obj.get('candidate_id'), str):
+                eff_expected_candidate = l0_obj['candidate_id']
+            if models is not None:
+                try:
+                    eff_expected_reviewer = independent_reviewer(models)
+                except ValueError:
+                    eff_expected_reviewer = None
+            elif isinstance(facts_obj.get('reviewer_model'), str):
+                eff_expected_reviewer = facts_obj['reviewer_model']
+        else:
+            if isinstance(layer0, dict):
+                if type(layer0.get('all_can_tapeout')) is bool:
+                    eff_layer0_ok = layer0['all_can_tapeout']
+                if isinstance(layer0.get('candidate_id'), str):
+                    eff_expected_candidate = layer0['candidate_id']
+            if models is not None:
+                try:
+                    eff_expected_reviewer = independent_reviewer(models)
+                except ValueError:
+                    eff_expected_reviewer = None
+        errors = normalize_hg2_validation_errors(errors)
+        ok_lock, lock_reason = is_hg2_audit_core_lockable(
+            payload,
+            layer0_ok=eff_layer0_ok,
+            expected_candidate_id=eff_expected_candidate,
+            expected_reviewer=eff_expected_reviewer,
+        )
+        if not ok_lock and not any(e['code'] == 'audit_failure' for e in errors):
+            errors.append({'path': '$', 'code': 'audit_failure', 'message': f'reviewer audit failure: {lock_reason}'})
+    elif errors:
+        errors = [
+            {'path': str(e['path']), 'code': str(e['code']), 'message': str(e['message'])}
+            for e in errors
+        ]
 
     repair_lines: list[str] = []
     if errors:

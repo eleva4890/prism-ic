@@ -431,7 +431,8 @@ def hg2_reviewer_audit(manifest, audit, *, ssot=None):
     ]
     for row in audit['findings']:
         wid = f'`{row["waiver_id"]}`' if row['waiver_id'] else '—'
-        lines.append(f'| `{row["id"]}` | `{row["severity"]}` | `{row["node"]}` | `{row["category"]}` | '
+        basis_tag = f' [{row["basis"]}]' if row.get('basis') else ''
+        lines.append(f'| `{row["id"]}` | `{row["severity"]}`{basis_tag} | `{row["node"]}` | `{row["category"]}` | '
                      f'`{row["evidence_ref"]}` | {_quote(row["summary"])} | {wid} |')
     if not audit['findings']:
         lines.append('| — | — | — | — | — | 指摘なし | — |')

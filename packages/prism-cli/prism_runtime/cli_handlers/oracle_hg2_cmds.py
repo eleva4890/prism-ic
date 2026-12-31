@@ -300,6 +300,13 @@ def _hg2_dossier(args: Any) -> int:
     models = models_doc['models'] if isinstance(models_doc, dict) and 'models' in models_doc else models_doc
     priors = load_json(args.bayesian_priors) if getattr(args, 'bayesian_priors', None) is not None else None
     manifest = build_manifest(layer0, audit, models)
+    verified_notes = None
+    if getattr(args, 'review_notes', None) is not None:
+        from ..review_links import verify_review_notes_cli
+        try:
+            verified_notes = verify_review_notes_cli(Path(args.review_notes), manifest)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f'[--review-notes] {exc}') from exc
     trials = None
     if args.trial_ledger is not None:
         records = load_trial_ledger(args.trial_ledger)
@@ -332,7 +339,8 @@ def _hg2_dossier(args: Any) -> int:
     review_md = hg2_review_md(manifest, audit, trials=trials, ssot=ssot, **presentation)
     from ..review_layout import compose
     review_md = compose(ssot, manifest, review_md, svg_map, audit=audit,
-                        review_notes=getattr(args, 'review_notes', None),
+                        review_notes=None if verified_notes is not None else getattr(args, 'review_notes', None),
+                        verified_review_notes=verified_notes,
                         previous_dossier=getattr(args, 'previous_dossier', None),
                         hg1_dossier=getattr(args, 'hg1_dossier', None))
     ssot['visuals'] = svg_map
@@ -698,7 +706,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_l0.add_argument('--amendments-folder', type=Path, help='optional external folder with owner-signed oracle_amendments.json ledger')
     h2_l0.add_argument('--expected-signer-fingerprint', help='pinned SHA-256 fingerprint of owner amendment signer key (required with --amendments-folder)')
     h2_l0.add_argument('--audit-request-out', type=Path, help='create a private review request outside the repo, without sending it')
-    h2_l0.add_argument('--audit-source', action='append', help='exact verify/ source to disclose to Reviewer, repeatable')
+    h2_l0.add_argument('--audit-source', action='append', help='disclosable verify/ or governance/ source (optional #symbol or :Lstart-Lend excerpt), repeatable')
     h2_l0.add_argument('--audit-engine-sha', help='pinned running Engine for the review request')
     h2_l0.add_argument('--audit-oracle-revision', help='approved revision if the verifier was amended')
     h2_l0.add_argument('--inspection-out', type=Path, help='new external directory for read-only schematic and GDS copies')

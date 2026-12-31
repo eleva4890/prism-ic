@@ -79,7 +79,7 @@ Undine HG1 の Architect と Reviewer は各 600 秒、測定と回答照合の 
 
 Undine の隔離検証では、Controller は [Gatekeeper が固定した依頼](../../docs/hg2.ja.md#前景監査の取得) の正規 JSON をチップ外の専用ファイルに置く。リンクと第三者の書込み・閲覧を拒否する。起動元から絶対パスを `PRISM_WORK_REVIEW_FILE`、保護側で確認した SHA-256 を `PRISM_WORK_REVIEW_SHA256` に指定する。
 
-Pi の `workflow` は `name=tapeout-gate`、`scriptPath=workflows/tapeout-gate.js`、`foreground=true`、`budget={"agentLaunches":{"hard":1}}`。引数は `{"work_review_sha256":"<依頼の SHA-256>"}` だけを渡す。`epoch` との併用は不可。固定したモデルの `prism-reviewer` が 600 秒以内に一度だけ監査する。書込み・シェル・追加のモデル呼出し・本人裁定は行わない。出力は依頼と測定のハッシュ、監査本文。通常の Mock の `tapeout-gate` には流用できない。
+Pi の `workflow` は `name=tapeout-gate`、`scriptPath=workflows/tapeout-gate.js`、`foreground=true`、`budget={"agentLaunches":{"hard":1}}`（chip モードで最大 2 回の判定不変構造修復を許可する場合は `{"hard":3}`）。引数は `{"work_review_sha256":"<依頼の SHA-256>"}`（任意で `dry_run:true` を付けると推論 0 回で前提のみ検証。`epoch` との併用不可）。起動時は `--tools workflow`、`HOME="$(mktemp -d /var/tmp/prism-pi.XXXXXXXX)"`、`~/prism-chips/<同名>` を揃え、事前に `prism launch --mode chip --engine-root "$ENGINE_ROOT" --engine-sha "$ENGINE_SHA" --ci-sha "$CI_SHA" --work-review "$REQUEST" --dry-run -- --tools workflow` で確認する。固定モデルの `prism-reviewer` が 1 試行 600 秒以内で監査し、書込み・シェル・本人裁定は行わない。出力は依頼と測定のハッシュ、監査本文。通常の Mock の `tapeout-gate` には流用できない。
 
 ## 条件と候補の並列実行
 

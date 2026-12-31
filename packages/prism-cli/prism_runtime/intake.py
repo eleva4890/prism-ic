@@ -104,12 +104,17 @@ def measurement_snapshot(work, pin, uid):
 
 
 def foreground(state, snapshot, journal, chip, run):
-    require(state['id'] == run.name and state['sessionId'] == run.parent.parent.name
-            and state['cwd'] == str(controller_checkout(chip)) and state['state'] == 'completed'
-            and state['delivery']['mode'] == 'foreground' and state['delivery']['state'] == 'delivered'
-            and snapshot['identityVersion'] == 6 and snapshot['launchMode'] == 'foreground'
-            and 'parentRunId' not in state and 'retry' not in state
-            and journal['awaiting'] == journal['decisions'] == {}, 'incomplete or different session')
+    require(state['id'] == run.name, f'incomplete or different session [run_id]: expected {run.name}, actual {state.get("id")}')
+    require(state['sessionId'] == run.parent.parent.name, f'incomplete or different session [session_id]: expected {run.parent.parent.name}, actual {state.get("sessionId")}')
+    expected_cwd = str(controller_checkout(chip))
+    require(state['cwd'] == expected_cwd, f'incomplete or different session [controller_checkout]: expected {expected_cwd}, actual {state.get("cwd")}')
+    require(state['state'] == 'completed', f'incomplete or different session [run_state]: expected completed, actual {state.get("state")}')
+    require(state['delivery']['mode'] == 'foreground' and state['delivery']['state'] == 'delivered',
+            f'incomplete or different session [delivery_mode]: actual {state.get("delivery")!r}')
+    require(snapshot['identityVersion'] == 6, f'incomplete or different session [identity_version]: expected 6, actual {snapshot.get("identityVersion")}')
+    require(snapshot['launchMode'] == 'foreground', f'incomplete or different session [launch_mode]: expected foreground, actual {snapshot.get("launchMode")}')
+    require('parentRunId' not in state and 'retry' not in state, 'incomplete or different session [standalone_run]: parentRunId or retry present')
+    require(journal['awaiting'] == {} and journal['decisions'] == {}, 'incomplete or different session [journal_clean]: pending awaiting/decisions present')
 
 
 def _shell(call, entries, command):

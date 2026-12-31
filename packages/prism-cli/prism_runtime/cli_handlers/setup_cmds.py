@@ -86,6 +86,8 @@ def _launch(args: Any) -> int:
         args.ci_sha,
         rest[1:] if rest[:1] == ['--'] else rest,
         mode=args.mode,
+        work_review=args.work_review,
+        dry_run=bool(args.dry_run),
     )
 
 
@@ -194,6 +196,8 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     launch_p.add_argument('--engine-root', type=Path, required=True)
     launch_p.add_argument('--engine-sha', required=True)
     launch_p.add_argument('--ci-sha', required=True)
+    launch_p.add_argument('--work-review', type=Path, help='optional pinned review request JSON to preflight and bind')
+    launch_p.add_argument('--dry-run', action='store_true', help='validate launch and HG2 audit preconditions without starting Pi or calling AI')
     launch_p.add_argument('pi_args', nargs=argparse.REMAINDER)
     launch_p.set_defaults(handler=_launch, json=False)
 
