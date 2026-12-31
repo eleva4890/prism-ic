@@ -114,25 +114,32 @@ jobs:
       - name: Resolve protected verifier for Work changes
         id: verifier
         if: steps.scope.outputs.template != 'true'
+        working-directory: engine/packages/prism-cli
         env:
           GH_TOKEN: ${{ github.token }}
           PRISM_FROZEN: ${{ vars.PRISM_FROZEN }}
         run: |
-          branch="repositories/$GITHUB_REPOSITORY_ID/branches/prism%2Fverification%2Fepoch-1"
-          status=$(gh api -i "$branch" > "$RUNNER_TEMP/prism-branch" && echo ok || echo failed)
-          if [[ "$status" != ok ]]; then
-            # Only an explicit 404 on a pre-freeze, non-Work change permits L1.
-            head -1 "$RUNNER_TEMP/prism-branch" | grep -Eq '^HTTP/[^ ]+ 404( |$)'
-            git -C chip diff --quiet "$BASE_SHA" "$MERGE_SHA" -- workspace/cells
-            test "${PRISM_FROZEN:-}" = false
-            exit 0
-          fi
-          tip=$(gh api "$branch" --jq 'select(.protected == true) | .commit.sha')
-          git -C chip diff --quiet "$BASE_SHA" "$MERGE_SHA" -- . ':(exclude)workspace/cells/**'
-          git -C chip show "$BASE_SHA:governance/plan.json" | jq -e 'has("design_contract")' >/dev/null
-          [[ "$tip" =~ ^[0-9a-f]{40}$ ]]
-          git -C chip cat-file -e "$tip^{commit}"
-          echo "tip=$tip" >> "$GITHUB_OUTPUT"
+          unset PYTHONPATH PYTHONHOME
+          py="$RUNNER_TEMP/prism-env/bin/python"
+          verdict=$("$py" -m prism_runtime ci-verifier \
+            --root "$GITHUB_WORKSPACE/chip" \
+            --repo-id "$GITHUB_REPOSITORY_ID" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --merge-sha "$MERGE_SHA" \
+            --prism-frozen "${PRISM_FROZEN:-false}" \
+            --json)
+          printf '%s\n' "$verdict" | "$py" -I -c '
+          import json, os, sys
+          d = json.load(sys.stdin)
+          if not isinstance(d, dict) or d.get("pr_kind") not in ("pre_freeze_l1", "work_pr", "oracle_amendment_pr", "epoch_transition_pr"):
+              sys.exit("Invalid ci-verifier verdict")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+              stream.write(f"pr_kind={d[\"pr_kind\"]}\n")
+              stream.write(f"epoch={d[\"epoch\"]}\n")
+              stream.write(f"branch_encoded={d[\"branch_encoded\"]}\n")
+              stream.write(f"tip={d.get(\"tip\", \"\")}\n")
+          '
       - name: Run deterministic PRISM chip gate (Pre-HG1 L1 or Post-HG1 Work DAG)
         id: verify
         env:
@@ -170,5 +177,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INITIAL: ${{ steps.verifier.outputs.tip }}
+          BRANCH_ENCODED: ${{ steps.verifier.outputs.branch_encoded }}
         run: |
-          test "$INITIAL" = "$(gh api "repositories/$GITHUB_REPOSITORY_ID/branches/prism%2Fverification%2Fepoch-1" --jq 'select(.protected == true) | .commit.sha')"
+          test "$INITIAL" = "$(gh api "repositories/$GITHUB_REPOSITORY_ID/branches/$BRANCH_ENCODED" --jq 'select(.protected == true) | .commit.sha')"

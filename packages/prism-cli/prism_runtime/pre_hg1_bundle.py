@@ -428,6 +428,7 @@ def compile_hg1_pdr_bundle(
     revision: str | None = None,
     models: dict[str, str] | None = None,
     prior_guards: dict[str, Any] | None = None,
+    epoch_handoff: dict[str, Any] | None = None,
     bayesian_priors: dict[str, Any] | None = None,
     extra_visuals: dict[str, str] | None = None,
     max_ambiguity_permille: int | None = None,
@@ -486,6 +487,12 @@ def compile_hg1_pdr_bundle(
         else None
     )
 
+    prior_files = None
+    if isinstance(plan, dict) and plan.get('epoch') == 2 and isinstance(plan.get('epoch_lineage'), dict):
+        p_commit = plan['epoch_lineage'].get('prior_frozen_commit')
+        if isinstance(p_commit, str) and len(p_commit) == 40:
+            prior_files = Revision.at(root_path, p_commit).read_head()
+
     ssot = evaluate_hg1_ssot(
         intent_spec=intent_spec,
         ralplan=ralplan,
@@ -495,6 +502,9 @@ def compile_hg1_pdr_bundle(
         models=eff_models,
         expected_snapshot_sha256=snap_sha,
         prior_guards=prior_guards,
+        epoch_handoff=epoch_handoff,
+        prior_files=prior_files,
+        current_files=files if prior_files is not None else None,
         spec_traceability=spec_traceability,
         bayesian_priors=bayesian_priors,
         compiled_graph=compiled_graph,
@@ -581,6 +591,8 @@ def compile_hg1_pdr_bundle(
         'interview_skipped': bool(ssot.get('interview_skipped')),
         'interview_scored_by': ssot.get('interview_scored_by') or {'role': 'unspecified', 'agent': 'unspecified', 'independent': False},
         **({'hg2_closure_items': hg2_closure_items} if hg2_closure_items else {}),
+        **({'epoch_comparison': ssot['epoch_comparison']} if ssot.get('epoch_comparison') is not None else {}),
+        **({'epoch_lineage_result': ssot['epoch_lineage_result']} if ssot.get('epoch_lineage_result') is not None else {}),
         'approval_authority': 'external_hg1_hardware_or_trustful_ledger',
         'can_promote': False,
         'can_approve_from_file': False,

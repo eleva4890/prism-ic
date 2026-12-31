@@ -151,7 +151,7 @@ def inspect(path, frozen, repo, plan):
         _verify_bytes(pub, canonical(record), envelope['signature'], namespace=_NAMESPACE)
     else:
         record = read_attempt_checkpoint(auth)
-    state, _ = validate_accounting_document(parse_json(path.read_bytes()), epoch=1)
+    state, _ = validate_accounting_document(parse_json(path.read_bytes()), epoch=int(plan.get('epoch', 1)))
     if (record.get('timings') != _subject(path, frozen, repo)
             or record.get('attempts_used') != state['attempts_used']):
         raise ValueError('compute_budget_unverified: unauthenticated search ledger')

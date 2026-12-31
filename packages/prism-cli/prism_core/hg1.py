@@ -52,10 +52,15 @@ def ruling(owner, phase, last, row, *, sequence, seen, nonces):
     prior = last['response']['signed'] if last else None
     proof = row['checkpoint']
     action = vote['decision']
-    op = {'Approve': 'approve', 'Reject': 'reject', 'Revoke': 'revoke'}[action]
+    op = {'Approve': 'approve', 'Reject': 'reject', 'Revoke': 'revoke', 'EpochTransition': 'revoke'}[action]
+    cred_ok = (
+        owner['schema'] in MODES
+        and binding.get('schema') == 'prism.hg2-epoch-transition/v1'
+        and binding.get('owner_sha256') == digest(owner)
+    ) if action == 'EpochTransition' else credential(owner, binding)
     bound = binding['owner_sha256'] == digest(owner)
     fresh_base = False
-    if action == 'Revoke':
+    if action in ('Revoke', 'EpochTransition'):
         bound = (bound and prior is not None and prior['decision'] == 'Approve'
                  and vote['repository_id'] == owner['repo_id'] and proof is None)
     else:
@@ -64,7 +69,7 @@ def ruling(owner, phase, last, row, *, sequence, seen, nonces):
         bound = (bound and vote['subject_sha256'] == digest(subject) and subject['fingerprint'] == owner['fingerprint']
                  and subject['ci']['repository_id'] == owner['repo_id'] and subject['ci']['repository'] == owner['repo']
                  and subject['approver'] == owner['approver'] and valid_work_scope(subject.get('work')))
-    return require(phase, op, credential=credential(owner, binding),
+    return require(phase, op, credential=cred_ok,
                    bound=bound, foreground=proof is not None and binding['checkpoint_sha256'] == digest(proof),
                    timely=timely(vote['issued_at'], row['recorded_at']),
                    ordered=vote['sequence'] == sequence and vote['previous'] == (digest(prior) if prior else None),
@@ -81,7 +86,7 @@ def replay(owner, rows):
         phase = ruling(owner, phase, last, row, sequence=index, seen=seen, nonces=nonces)
         last = row
         nonces.add(row['response']['binding']['nonce'])
-        if vote['decision'] != 'Revoke':
+        if vote['decision'] not in ('Revoke', 'EpochTransition'):
             seen.add(vote['subject']['ci']['base_sha'])
     return phase
 

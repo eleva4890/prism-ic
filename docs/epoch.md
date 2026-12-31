@@ -41,3 +41,14 @@ Measured under [epoch-protocol.json](epoch-protocol.json) (same PDK, 6-parallel,
 | Knowledge On | 4 × 2, 2 × 2 | 2/2 | +41 ps | 108 | 0 USD | 21.12 s |
 
 Confirms exclusion of known violations on one paired trial; does not generalize to unseen circuits.
+
+## Generic Chip Epoch 1 → 2 Transition
+
+> **Design Assurance Principle**: Changing an Epoch never erases previously discovered facts or verification responsibilities. Conversely, prior design judgments or verification methods do not automatically apply to a new design. Machines guarantee evidence provenance, change visibility, and authority boundaries; humans approve the new design contract using prior experience.
+
+Generic `chip` mode supports a single formally bounded transition from Epoch 1 to Epoch 2 (`epoch >= 3` stays held):
+
+1. **EarlyPivot counterexample verification** ([chip_epoch.py](../packages/prism-cli/prism_core/chip_epoch.py)): requires intact Freeze and at least one concrete measured violation (`valid=True` contract failure, exact `'Fail'` check, integer budget exceedance, or measured assumption violation) — never tool crashes, non-convergence, missing measurements, or attempt exhaustion alone.
+2. **Consistent, crash-resumable transition** (`prism epoch-transition`): records `epoch-transition-00000002.json` and an explicit `EpochTransition` ledger event (distinct from `Revoke`), revokes exported Worker attestations, preserves all Epoch 1 originals, and exports read-only `epoch_handoff.json` plus optional owner-signed `epoch_transition.json`.
+3. **Six-category obligation & objection separation**: formal Epoch 1 obligations require 1-to-1 disposition in `plan.epoch_lineage.obligation_dispositions` (`carried`, `redefined`, `verified_unchanged`, `not_applicable`). Modified targets cannot claim `verified_unchanged`. Prior waivers are not inherited, major objections are re-presented verbatim without becoming automatic blockers, and AI advisories are never promoted to mandatory obligations.
+4. **Verifier, cache, receipt, and CI isolation**: `prism/verification/epoch-2` starts from an orphan Gen-0 commit; Pre-HG1 control caches, Work receipts, and attempt ledgers isolate strictly by `epoch`; `.github/workflows/prism-chip-gate.yml` runs `prism_runtime ci-verifier` to distinguish Work PRs, Oracle Amendments, and signed Epoch transition PRs.

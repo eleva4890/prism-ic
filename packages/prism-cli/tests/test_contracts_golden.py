@@ -38,7 +38,7 @@ ENGINE = PACKAGE.parents[1]
 GOLDEN_DIR = PACKAGE / 'tests' / 'fixtures' / 'golden'
 BASE_SHA = '7cdfa06d2e0953ff59b70226aa94153570207c67'
 GOLDEN_FILES = ('cli_surface.json', 'schemas_golden.json', 'digests_golden.json', 'scc_baseline.json')
-MAX_TOTAL_BYTES = 200 * 1024
+MAX_TOTAL_BYTES = 208 * 1024
 SCAN_ROOTS = ('packages/prism-cli', 'tools', 'ci', 'formal')
 TARGET_FUNCTION = 'validate_precheck_xml'
 CORE_XML_ALLOWLIST = ('tt_evidence',)
@@ -1330,7 +1330,7 @@ class CliSurfaceGoldenTests(unittest.TestCase):
     def test_cli_surface_is_unchanged(self):
         _, _, loaded = _load_golden('cli_surface.json')
         self.assertEqual(loaded, _rebuilt('cli_surface.json'))
-        self.assertEqual(loaded['command_count'], 53)
+        self.assertEqual(loaded['command_count'], 55)
 
 
 class SchemaGoldenTests(unittest.TestCase):

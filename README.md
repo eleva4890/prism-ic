@@ -212,9 +212,9 @@ The engineering view expands the vertical axis to show the worst point below the
 
 ## Current Scope
 
-### Generic chip projects (Epoch 1)
+### Generic chip projects (Epoch 1 → 2)
 
-Formal HG1 design-contract freeze and Work release in generic `chip` mode cover **Epoch 1** only (later Epochs support investigation, planning, and reference dossiers; interview and diagnostics remain available while preparing a contract). New freezes require a [design contract and signed verifier distribution settings](docs/rev51-design-contract.md). Keep existing frozen projects on their original pinned engine.
+Formal HG1 design-contract freeze and Work release in generic `chip` mode cover **Epoch 1** and a signed **Epoch 1 → 2** transition bound to an Epoch 1 HG2 `NextEpoch` / `EarlyPivot` ballot (`prism epoch-transition`, `epoch_lineage`, and `prism/verification/epoch-2`). Epoch 3 and beyond remain held pending dedicated transition verification. New freezes require a [design contract and signed verifier distribution settings](docs/rev51-design-contract.md). Keep existing frozen projects on their original pinned engine.
 
 | Review Gate | Condition to Enter Review | Handling of Uncertainties & Open Risks |
 |---|---|---|

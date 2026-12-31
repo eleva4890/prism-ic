@@ -481,6 +481,7 @@ def evaluate_human_decision(
     override_recorded = False
     override_sha256 = None
 
+    pivot_eval = None
     if lean_choice == 'Ship':
         # Layer-0 Hard Fail is never waivable or overridable (enforces HG2.lean `blocked`).
         if not layer0_ok or manifest.get('layer1_reviewer', {}).get('unwaived_p1_ids'):
@@ -503,12 +504,19 @@ def evaluate_human_decision(
                 ready = False
         else:
             ready = escalation in ('READY_FOR_HUMAN', 'READY_WITH_WAIVERS') and accepted == required_waivers
-    else:
-        # NextEpoch (SCRAP_AND_REBUILD) requires Layer-0 ready; EarlyPivot (ECO_ROLLBACK_TO_HG1) requires !ready && pivot.
+        eff_pivot = bool(pivot_counterexample)
+    elif lean_choice == 'EarlyPivot':
+        from .chip_epoch import extract_chip_pivot_witnesses
         ready = layer0_ok
+        pivot_eval = extract_chip_pivot_witnesses(manifest)
+        eff_pivot = bool(pivot_counterexample) and pivot_eval['eligible']
+    else:
+        # NextEpoch (SCRAP_AND_REBUILD) requires Layer-0 ready.
+        ready = layer0_ok
+        eff_pivot = bool(pivot_counterexample)
 
-    resolved = decision.effect(lean_choice, ready, bool(pivot_counterexample), verified_hardware_signature)
-    return {
+    resolved = decision.effect(lean_choice, ready, eff_pivot, verified_hardware_signature)
+    out = {
         'allowed': resolved is not None,
         'human_decision': human_decision,
         'lean_choice': lean_choice,
@@ -519,6 +527,12 @@ def evaluate_human_decision(
         'override_sha256': override_sha256,
         'manifest_sha256': digest(manifest),
     }
+    if pivot_eval is not None:
+        out['pivot_witnesses'] = pivot_eval['witnesses']
+        out['unassessed_checks'] = pivot_eval['unassessed_checks']
+        out['pivot_disqualifiers'] = pivot_eval['disqualifiers']
+        out['pivot_evidence_sha256'] = pivot_eval['evidence_sha256']
+    return out
 
 
 _STAGE_TOKEN_RE = re.compile(r'[^a-z0-9]+')

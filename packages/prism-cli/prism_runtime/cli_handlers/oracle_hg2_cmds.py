@@ -585,6 +585,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     trustful.add_argument('--ralplan', type=Path, help='chip mode: external REVIEW_COMPLETE ralplan.json')
     trustful.add_argument('--hg1-manifest', type=Path, help='chip mode: external hg1_manifest.json')
     trustful.add_argument('--intent', type=Path, help='chip mode: optional external IntentSpec JSON')
+    trustful.add_argument('--epoch-handoff', type=Path, help='chip mode: optional Epoch 1 -> 2 handoff JSON from prism epoch-transition')
     trustful.add_argument('--skip-interview', action='store_true', help='chip mode: verify without prism-interview')
 
     for command, handler in ((decision, _decision), (trustful, _trustful)):

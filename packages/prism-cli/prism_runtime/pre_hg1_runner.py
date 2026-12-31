@@ -423,7 +423,7 @@ def _probe_real_works(
     def run_probe(wid: str) -> tuple[bool, str]:
         ck = (controls.get('cache_keys') or {}).get(wid)
         if use_cache and cache_dir is not None and ck and wid in controls['cache_hits']:
-            cached = _cached_control(cache_dir, wid, ck, inputs)
+            cached = _cached_control(cache_dir, wid, ck, inputs, expected_epoch=int(plan.get('epoch', 1)))
             if cached and 'real_probe_passed' in cached and isinstance(cached.get('real_probe_detail'), str):
                 return bool(cached['real_probe_passed']), str(cached['real_probe_detail'])
         try:
@@ -448,6 +448,7 @@ def _probe_real_works(
             return False, f'oracle_error: {" ".join(str(exc).split())[:512]}'
         if cache_dir is not None and ck and wid in (controls.get('results') or {}):
             _write_work_cache(cache_dir, wid, ck, {
+                'epoch': int(plan.get('epoch', 1)),
                 'input_digest': inputs, 'control_passed': wid not in (controls.get('failures') or []),
                 'control_result': controls['results'][wid],
                 'real_probe_passed': passed,

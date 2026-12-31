@@ -77,6 +77,14 @@ def _build_parser() -> argparse.ArgumentParser:
         'review': commands.add_parser('review', help='inspect HG1 or HG2 without authorizing a checkpoint'),
         'distill': commands.add_parser('distill', help='extract measured Epoch knowledge; never advance the Epoch'),
         'epoch-init': commands.add_parser('epoch-init', help='compile the previous packet into an HG1 preview, no transition'),
+        'epoch-transition': commands.add_parser(
+            'epoch-transition',
+            help='retire Epoch 1 Freeze via signed Epoch 1 HG2 NextEpoch/EarlyPivot ballot and export Epoch 2 handoff',
+        ),
+        'ci-verifier': commands.add_parser(
+            'ci-verifier',
+            help='resolve protected verification branch and classify PR (Work / Oracle Amendment / signed Epoch transition)',
+        ),
         'oracle-l1': commands.add_parser('oracle-l1', help='run chip verify/ L1 oracle in an isolated read-only sandbox'),
         'oracle-work': commands.add_parser('oracle-work', help='run HG1-frozen verify/ Work oracle with write_scope guard'),
         'oracle-dag': commands.add_parser(

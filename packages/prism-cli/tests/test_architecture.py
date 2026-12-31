@@ -127,7 +127,7 @@ class ArchitectureTests(unittest.TestCase):
             '__init__', '_hg1_table', 'analysis', 'assumptions', 'assurance', 'atomic', 'bayesian_loop',
             'budget', 'canonical', 'chip_dag', 'compute_budget', 'connectivity', 'dag', 'decision', 'evidence_graph',
             'evidence_graph_hg1', 'evidence_graph_hg2', 'evidence_projection', 'evidence_types',
-            'floorplan', 'gates', 'design_contract', 'obligations', 'contract_changes', 'pex_netlist', 'review_comparison',
+            'floorplan', 'gates', 'design_contract', 'obligations', 'contract_changes', 'chip_epoch', 'pex_netlist', 'review_comparison',
             'graph_compiler', 'hg1', 'hg2_dossier', 'knowledge', 'merkle', 'meso', 'oracle_amendment', 'plan', 'plan_lint', 'pre_hg1',
             'pre_hg1_coverage', 'pre_hg1_diff', 'pre_hg1_feasibility', 'pre_hg1_interview', 'pre_hg1_ralplan', 'review_facts',
             'repo_identity', 'review', 'review_plots', 'review_references', 'schemas',
@@ -190,6 +190,7 @@ class ArchitectureTests(unittest.TestCase):
                         pdk_tokens.add(s.split('-', 1)[0] + '-')
         chip_mode_files = [
             PACKAGE / 'prism_core/toolchain.py',
+            PACKAGE / 'prism_core/chip_epoch.py',
             PACKAGE / 'prism_core/pex_netlist.py',
             PACKAGE / 'prism_core/pre_hg1.py',
             PACKAGE / 'prism_core/pre_hg1_interview.py',
@@ -204,6 +205,7 @@ class ArchitectureTests(unittest.TestCase):
             PACKAGE / 'prism_runtime/pre_hg1_runner.py',
             PACKAGE / 'prism_runtime/pre_hg1_controls.py',
             PACKAGE / 'prism_runtime/pre_hg1_bundle.py',
+            PACKAGE / 'prism_runtime/epoch_transition.py',
             PACKAGE / 'prism_runtime/interview_session.py',
             ENGINE / 'packages/pi-extension/functions/prismPreHg1.ts',
             ENGINE / 'packages/pi-extension/functions/preHg1Repair.ts',

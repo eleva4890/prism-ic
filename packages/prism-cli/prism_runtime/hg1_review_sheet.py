@@ -178,6 +178,9 @@ def evaluate_hg1_ssot(
     models: dict | None = None,
     expected_snapshot_sha256: str | None = None,
     prior_guards: dict | None = None,
+    epoch_handoff: dict | None = None,
+    prior_files: dict[str, bytes] | None = None,
+    current_files: dict[str, bytes] | None = None,
     spec_traceability: dict | None = None,
     bayesian_priors: dict | None = None,
     compiled_graph: dict | None = None,
@@ -197,6 +200,9 @@ def evaluate_hg1_ssot(
         models=models,
         expected_snapshot_sha256=expected_snapshot_sha256,
         prior_guards=prior_guards,
+        epoch_handoff=epoch_handoff,
+        prior_files=prior_files,
+        current_files=current_files,
         spec_traceability=spec_traceability,
         bayesian_priors=bayesian_priors,
         max_ambiguity_permille=max_ambiguity_permille,
@@ -473,6 +479,44 @@ def hg1_pdr_review_md(
         lines.append('* **事前試算で分かった制約**:')
         for bn in ssot['bottlenecks']:
             lines.append(f'  * {bn}')
+        lines.append('')
+
+    ep_cmp = ssot.get('epoch_comparison')
+    ep_lin = ssot.get('epoch_lineage_result')
+    if isinstance(ep_cmp, dict) or isinstance(ep_lin, dict):
+        lines.extend([
+            '### 前世代（Epoch 1）からの移行・変更サマリ',
+            '* 前世代の HG1/HG2 承認・Freeze・Work 受領証・Waiver は自動継承されません。',
+            '* 前世代の AI 参考提案は必須義務へ自動昇格しません。',
+        ])
+        if isinstance(ep_cmp, dict):
+            if ep_cmp.get('pdk_changed'):
+                lines.append('* ⚠️ **PDK 変更あり**: 旧測定結果は参考情報のみとし、単純な改善率比較は不可です。')
+            rel_rows = ep_cmp.get('relaxations') or []
+            if rel_rows:
+                lines.extend([
+                    '',
+                    '| 変更項目 | 分類 | Epoch 1 | Epoch 2 |',
+                    '|---|---|---|---|',
+                ])
+                for r in rel_rows[:24]:
+                    lines.append(
+                        f'| `{_cell_safe(r["path"])}` | `{_cell_safe(r["kind"])}` '
+                        f'| `{_cell_safe(r["before"])}` | `{_cell_safe(r["after"])}` |'
+                    )
+        if isinstance(ep_lin, dict):
+            na_rows = ep_lin.get('not_applicable_obligations') or []
+            if na_rows:
+                lines.append('')
+                lines.append('**設計変更により対象外とした旧正式検証義務（人間確認必須）:**')
+                for item in na_rows:
+                    lines.append(f'- `{_cell_safe(item["obligation_id"])}`: {_cell_safe(item["rationale"])}')
+            obj_rows = ep_lin.get('major_objections') or []
+            if obj_rows:
+                lines.append('')
+                lines.append('**前世代の重大技術的異議（原文再提示・自動停止非昇格）:**')
+                for obj in obj_rows:
+                    lines.append(f'- [{_cell_safe(obj.get("source"))}] {_cell_safe(obj.get("id"))}: {_cell_safe(obj.get("summary"))}')
         lines.append('')
 
     lines.extend([

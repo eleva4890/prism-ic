@@ -239,4 +239,69 @@ theorem old_receipt_denied (c o : Nat) (f a r b : Bool) (h : o < c) :
   intro accepted
   exact (Nat.ne_of_lt h) ((fresh_generation_iff ..).mp accepted).2.1
 
+-- Generic-chip Epoch 1 -> 2 transition admissibility (Epoch 3+ stays held).
+def chipEpochTransitionAdmissible (fromEpoch toEpoch : Nat)
+    (parentNextEpoch priorRetired obligationsAccounted duplicateTransition : Bool) : Bool :=
+  (fromEpoch == 1) && (toEpoch == 2) &&
+    parentNextEpoch && priorRetired && obligationsAccounted && !duplicateTransition
+
+theorem chip_epoch_transition_iff (fromEpoch toEpoch : Nat)
+    (parentNextEpoch priorRetired obligationsAccounted duplicateTransition : Bool) :
+    chipEpochTransitionAdmissible fromEpoch toEpoch
+      parentNextEpoch priorRetired obligationsAccounted duplicateTransition = true ↔
+      fromEpoch = 1 ∧ toEpoch = 2 ∧
+      parentNextEpoch = true ∧ priorRetired = true ∧
+      obligationsAccounted = true ∧ duplicateTransition = false := by
+  simp [chipEpochTransitionAdmissible, and_assoc]
+
+theorem epoch3_transition_denied (fromEpoch toEpoch : Nat)
+    (parentNextEpoch priorRetired obligationsAccounted duplicateTransition : Bool)
+    (h : toEpoch ≥ 3) :
+    chipEpochTransitionAdmissible fromEpoch toEpoch
+      parentNextEpoch priorRetired obligationsAccounted duplicateTransition = false := by
+  apply Bool.eq_false_iff.mpr
+  intro accepted
+  have eq2 := ((chip_epoch_transition_iff ..).mp accepted).2.1
+  omega
+
+theorem duplicate_transition_denied (fromEpoch toEpoch : Nat)
+    (parentNextEpoch priorRetired obligationsAccounted : Bool) :
+    chipEpochTransitionAdmissible fromEpoch toEpoch
+      parentNextEpoch priorRetired obligationsAccounted true = false := by
+  simp [chipEpochTransitionAdmissible]
+
+theorem unaccounted_obligations_denied (fromEpoch toEpoch : Nat)
+    (parentNextEpoch priorRetired duplicateTransition : Bool) :
+    chipEpochTransitionAdmissible fromEpoch toEpoch
+      parentNextEpoch priorRetired false duplicateTransition = false := by
+  simp [chipEpochTransitionAdmissible]
+
+-- Generic-chip Work release admissibility with strict Epoch isolation.
+def chipEpochWorkAdmissible (activeEpoch receiptEpoch verifierEpoch : Nat)
+    (priorRetired newHg1Approved newFreezeActive verifierSynced : Bool) : Bool :=
+  ((activeEpoch == 1) || (activeEpoch == 2 && priorRetired)) &&
+    (receiptEpoch == activeEpoch) && (verifierEpoch == activeEpoch) &&
+    newHg1Approved && newFreezeActive && verifierSynced
+
+theorem chip_epoch_work_iff (activeEpoch receiptEpoch verifierEpoch : Nat)
+    (priorRetired newHg1Approved newFreezeActive verifierSynced : Bool) :
+    chipEpochWorkAdmissible activeEpoch receiptEpoch verifierEpoch
+      priorRetired newHg1Approved newFreezeActive verifierSynced = true ↔
+      (activeEpoch = 1 ∨ (activeEpoch = 2 ∧ priorRetired = true)) ∧
+      receiptEpoch = activeEpoch ∧ verifierEpoch = activeEpoch ∧
+      newHg1Approved = true ∧ newFreezeActive = true ∧ verifierSynced = true := by
+  simp [chipEpochWorkAdmissible, and_assoc]
+
+theorem cross_epoch_receipt_or_verifier_denied (activeEpoch receiptEpoch verifierEpoch : Nat)
+    (priorRetired newHg1Approved newFreezeActive verifierSynced : Bool)
+    (h : receiptEpoch ≠ activeEpoch ∨ verifierEpoch ≠ activeEpoch) :
+    chipEpochWorkAdmissible activeEpoch receiptEpoch verifierEpoch
+      priorRetired newHg1Approved newFreezeActive verifierSynced = false := by
+  apply Bool.eq_false_iff.mpr
+  intro accepted
+  have parts := (chip_epoch_work_iff ..).mp accepted
+  rcases h with hr | hv
+  · exact hr parts.2.1
+  · exact hv parts.2.2.1
+
 end HG2

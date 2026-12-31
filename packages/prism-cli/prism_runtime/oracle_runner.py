@@ -59,7 +59,8 @@ def _verify_hg1_freeze(
     if repo_id is not None:
         if allow_unfrozen_dry_run:
             raise ValueError('cannot combine --repo-id with --dry-run-unfrozen')
-        require_chip_release_epoch(parse_json(frozen_files[PLAN_PATH])['epoch'])
+        frozen_plan = parse_json(frozen_files[PLAN_PATH])
+        require_chip_release_epoch(frozen_plan['epoch'], frozen_plan)
         root_dir = Path(root_path)
         for wid in work_ids:
             if eff_attestation is not None:
@@ -292,9 +293,15 @@ def run_chip_dag(
     tc_env = resolve_oracle_toolchain_env(frozen_files)
     if freeze_verified and 'design_contract' in plan:
         budget_ledger = epoch_usage.ledger(root_path, budget_ledger, plan)
+    active_epoch = int(plan['epoch'])
+    contract_sha_bound = digest(parse_json(frozen_files['governance/contract.json'])) if 'governance/contract.json' in frozen_files else ''
+    reuse_bound = (
+        (frozen_commit, int(repo_id or 0), active_epoch, contract_sha_bound, plan_sha)
+        if freeze_verified and 'design_contract' in plan else None
+    )
     with exclusive_work_ledgers(root_path, budget_ledger, trial_ledger, receipts_in, receipts_out, read_only=status_only or final_meter.get() is not None) as session:
         active_receipts, active_integration_receipts, receipt_archived_artifacts = load_receipt_bundle(
-            root_path, receipts_in, bound=(frozen_commit, int(repo_id or 0)) if freeze_verified and 'design_contract' in plan else None)
+            root_path, receipts_in, bound=reuse_bound, expected_epoch=active_epoch)
         (applied_amendments, amended_stale_nodes, acceptable_prior_oracles, release, frozen_files,
             oracle_sha, nodes, budget, plan, eff_timeout, compiled_graph) = _dag_verification(
             root_path, frozen_files, frozen_commit, plan, repo_id, ci_verification, amendments_folder,
@@ -413,7 +420,7 @@ def run_chip_dag(
         ) if meso_propose and ctx.failed_works else []
         check_current(release)
         write_receipt_bundle(
-            bound=(frozen_commit, int(repo_id or 0)) if release and freeze_verified else None,
+            bound=reuse_bound if release and freeze_verified else None,
             root_path=root_path, receipts_out=receipts_out, epoch=plan['epoch'], oracle_tree_sha256=oracle_sha,
             active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
             work_results=ctx.work_results, integration_results=integration_results, final_dag=final_dag,

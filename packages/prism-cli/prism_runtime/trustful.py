@@ -119,6 +119,7 @@ def run(args):
             root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha, l1_rep,
             ralplan_path=rp_path, hg1_manifest_path=hm_path,
             intent_path=getattr(args, 'intent', None),
+            epoch_handoff_path=getattr(args, 'epoch_handoff', None),
             skip_interview=bool(getattr(args, 'skip_interview', False)),
             method=personal.TRUSTFUL,
         )
@@ -181,6 +182,7 @@ def run(args):
             root, args.repo_id, args.engine_root, args.engine_sha, args.ci_sha, l1_rep, args.decision,
             ralplan_path=rp_path, hg1_manifest_path=hm_path,
             intent_path=getattr(args, 'intent', None),
+            epoch_handoff_path=getattr(args, 'epoch_handoff', None),
             skip_interview=bool(getattr(args, 'skip_interview', False)),
             prompt=v1_prompt, authenticate=sign,
         )

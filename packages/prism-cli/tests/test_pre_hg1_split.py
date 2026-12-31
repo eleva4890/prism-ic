@@ -1,6 +1,7 @@
 """W4-F1b: the Pre-HG1 split keeps every result, every public name and an acyclic module graph.
 
-The original e5db920f baseline was updated for the Rev.5.3 intent and attempt-only records.
+The original e5db920f baseline was updated for the Rev.5.3 intent and attempt-only records,
+and controls_* cache-key digests were updated in Rev.6 BF-2 to isolate caches by Epoch/repo/contract.
 """
 import ast
 import copy
@@ -29,9 +30,9 @@ PINNED = {
     'gate_blocked': 'b88e84dca7d822d0f80bc5e747e78c9914a5a26fecb65c773487e4f67bb1150f',
     'manifest': '186b39d4c42376544afe8d375e292c6f4b6d610eb74c1dce7367fa577d5df5f1',
     'visuals': 'ed56017256dddef989202ef24615a60800a585e9f340d0565b7711c44c25316c',
-    'controls_cold': '3d61f8f8a4e0ca1d7ba377711b30e8fbb9282c18d487d4fda50b57be514152ff',
-    'controls_cached': '2d7426dbb4d0ca840d41d886a40aa30f761395ed5be4bfdd5028c9d76e483a0f',
-    'controls_failed': 'ef8d8aafd7b5aece4dc1ad1690c7aa391e0e4ff576ec73f9cd5aaf9918f3e3d8',
+    'controls_cold': 'e0b4909cc6a642411f1596dbebefe3b0fae5b17cfbe7d0d9b83004607f0cdc2f',
+    'controls_cached': '0a2b4dc6da8779d3bda5ccc03ddfa9fd956a7315d48878fe6588c52e33ad4604',
+    'controls_failed': '5829ee1963667d6353743e79b8db4e9824a6d413f2927069c11066f54642bdfa',
     'contract_invalid': 'e3f08cf9a9dfed06530142dcf97bfbae4be940fcee27b53ae88c7e74bff359a3',
     'infeasible': '60f536533ced43f55c75f4f1065849b5cc1a8cbaa34e13481c3c56847130b287',
 }

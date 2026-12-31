@@ -676,6 +676,9 @@ def validate_ralplan_record(
     expected_intent_sha256: str | None = None,
     expected_snapshot_sha256: str | None = None,
     prior_guards: dict[str, Any] | None = None,
+    epoch_handoff: dict[str, Any] | None = None,
+    prior_files: dict[str, bytes] | None = None,
+    current_files: dict[str, bytes] | None = None,
     min_reserve_permille: int | None = None,
     expected_interview_policy_sha256: str | None = None,
 ) -> dict[str, Any]:
@@ -790,15 +793,43 @@ def validate_ralplan_record(
                          and 0 < len(row['id']) <= 64 and row['id'].strip() == row['id']
                          and isinstance(row.get('assertion'), str) and row['assertion'].strip() for row in promoted)
                  and len({row['id'] for row in promoted}) == len(promoted))
-        if not valid:
+        if not valid and epoch_handoff is None:
             prior_guards = None
             risks['pending_checks'].append({
                 'code': 'PND-MACRO-SOURCE', 'scope': 'PeerReview', 'category': 'Prior-Epoch Guard Set Unknown',
                 'summary': '前 Epoch の引継ぎ対象が未確認です。空集合とは判定できません。',
-                'resolution': '前 Epoch から取得した完全な macro_compiled_guards.json を --prior-guards に指定してください。',
+                'resolution': '前 Epoch から取得した完全な macro_compiled_guards.json を --prior-guards に指定するか、prism epoch-transition の --epoch-handoff を指定してください。',
             })
-    if hold := chip_epoch_hold(ep):
+    epoch_lineage_result = None
+    epoch_comparison = None
+    if hold := chip_epoch_hold(ep, plan):
         risks['pending_checks'].append(hold)
+    elif ep == 2:
+        from .chip_epoch import summarize_cross_epoch_contract_diff, validate_epoch_lineage
+        epoch_lineage_result = validate_epoch_lineage(
+            plan,
+            handoff=epoch_handoff,
+            current_files=current_files,
+            prior_files=prior_files,
+        )
+        risks['pending_checks'].extend(epoch_lineage_result['pending_checks'])
+        risks['advisories'].extend(epoch_lineage_result['advisories'])
+        if prior_files is not None and current_files is not None:
+            epoch_comparison = summarize_cross_epoch_contract_diff(prior_files, current_files)
+            if epoch_comparison['pdk_changed']:
+                risks['advisories'].append({
+                    'code': 'ADV-EPOCH-PDK-CHANGED',
+                    'scope': 'Verification',
+                    'category': 'PDK Changed Across Epochs (E2-16)',
+                    'summary': '前世代から PDK が変更されています。旧測定結果は参考情報のみとし、単純な改善比較はできません。',
+                })
+            elif epoch_comparison['has_relaxations']:
+                risks['advisories'].append({
+                    'code': 'ADV-EPOCH-CONTRACT-RELAXED',
+                    'scope': 'Verification',
+                    'category': 'Contract Relaxations Across Epochs (E2-08)',
+                    'summary': f'前世代から仕様緩和または要確認変更が {len(epoch_comparison["relaxations"])} 件検出されました。HG1 審査書で必ず確認してください。',
+                })
     pre_mortem_bindings = _classify_pre_mortem(risks, bp, ws, plan, prior_guards)
     if fe_eval['feasible']:
         for reviewed in iters:
@@ -851,6 +882,8 @@ def validate_ralplan_record(
         'interview_skipped': bool(ralplan.get('interview_skipped')),
         'feasibility': fe_eval,
         'pre_mortem_bindings': pre_mortem_bindings,
+        **({'epoch_lineage_result': epoch_lineage_result} if epoch_lineage_result is not None else {}),
+        **({'epoch_comparison': epoch_comparison} if epoch_comparison is not None else {}),
         **risks,
         'consensus_ready': not hard_blockers and not pending_checks,
     }

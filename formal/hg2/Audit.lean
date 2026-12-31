@@ -27,3 +27,9 @@ import HG2
 #print axioms HG2.scope_change_stops_release
 #print axioms HG2.fresh_generation_iff
 #print axioms HG2.old_receipt_denied
+#print axioms HG2.chip_epoch_transition_iff
+#print axioms HG2.epoch3_transition_denied
+#print axioms HG2.duplicate_transition_denied
+#print axioms HG2.unaccounted_obligations_denied
+#print axioms HG2.chip_epoch_work_iff
+#print axioms HG2.cross_epoch_receipt_or_verifier_denied

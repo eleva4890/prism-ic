@@ -183,7 +183,7 @@ class CliSplitArchitectureTests(unittest.TestCase):
         registered = list(subparsers_action.choices.keys())
         golden = json.loads((GOLDEN_DIR / 'cli_surface.json').read_text(encoding='utf-8'))
         golden_cmds = list(golden['commands'].keys())
-        self.assertEqual(len(registered), 53)
+        self.assertEqual(len(registered), 55)
         self.assertCountEqual(registered, golden_cmds)
 
         # Every subcommand must bind a callable handler default.
@@ -191,12 +191,13 @@ class CliSplitArchitectureTests(unittest.TestCase):
             handler = subparser.get_default('handler')
             self.assertTrue(callable(handler), f'subcommand {name!r} missing callable handler')
 
-        # Verify the 5 handler modules partition all 53 commands with 0 overlap.
+        # Verify the 5 handler modules partition all 55 commands with 0 overlap.
         expected_partitions = {
             setup_cmds: {'dashboard', 'init', 'sync', 'doctor', 'launch', 'toolchain'},
             pre_hg1_cmds: {
                 'interview-check', 'interview', 'ralplan', 'ralplan-evidence', 'ralplan-check',
                 'hg1-dossier', 'hg1-precheck', 'work-controls', 'compile-graph', 'pre-hg1-diff', 'spice-check', 'schema',
+                'epoch-transition', 'ci-verifier',
             },
             oracle_hg2_cmds: {
                 'oracle-l1', 'oracle-work', 'oracle-dag', 'oracle-amend',

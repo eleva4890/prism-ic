@@ -1121,6 +1121,9 @@ def prepare_strict_challenge(
             'accepted_waiver_ids': eval_res['accepted_waiver_ids'],
             'override_recorded': eval_res['override_recorded'],
             'override_sha256': eval_res['override_sha256'],
+            **({'pivot_evidence_sha256': eval_res['pivot_evidence_sha256'],
+                'pivot_witnesses': eval_res['pivot_witnesses']}
+               if eval_res['lean_choice'] == 'EarlyPivot' else {}),
             'subject_sha256': bound['subject_sha256'],
             'subject': bound['subject'],
         }
@@ -1300,6 +1303,9 @@ def record(
                     'accepted_waiver_ids': eval_res['accepted_waiver_ids'],
                     'override_recorded': eval_res['override_recorded'],
                     'override_sha256': eval_res['override_sha256'],
+                    **({'pivot_evidence_sha256': eval_res['pivot_evidence_sha256'],
+                        'pivot_witnesses': eval_res['pivot_witnesses']}
+                       if eval_res['lean_choice'] == 'EarlyPivot' else {}),
                     'subject_sha256': bound['subject_sha256'],
                     'subject': bound['subject'],
                 }
@@ -1383,13 +1389,18 @@ def verify_preship(
             raise ValueError('recorded HG2 decision subject disagrees with current manifest/freeze/artifacts')
 
         is_strict_hw = latest['auth_mode'] == 'strict' and owner['schema'] == personal.YUBIKEY
+        from prism_core.chip_epoch import extract_chip_pivot_witnesses
+        pivot_ok = (
+            ballot['decision'] == 'ECO_ROLLBACK_TO_HG1'
+            and extract_chip_pivot_witnesses(bound['hg2_manifest'])['eligible']
+        )
         eval_hw = evaluate_human_decision(
             bound['hg2_manifest'],
             ballot['decision'],
             accepted_waiver_ids=ballot['accepted_waiver_ids'],
             override_reviewer_block=bool(ballot.get('override_recorded')),
             override_reason='recorded-override' if ballot.get('override_recorded') else '',
-            pivot_counterexample=(ballot['decision'] == 'ECO_ROLLBACK_TO_HG1'),
+            pivot_counterexample=pivot_ok,
             verified_hardware_signature=is_strict_hw,
         )
         eval_rehearsal = evaluate_human_decision(
@@ -1398,7 +1409,7 @@ def verify_preship(
             accepted_waiver_ids=ballot['accepted_waiver_ids'],
             override_reviewer_block=bool(ballot.get('override_recorded')),
             override_reason='recorded-override' if ballot.get('override_recorded') else '',
-            pivot_counterexample=(ballot['decision'] == 'ECO_ROLLBACK_TO_HG1'),
+            pivot_counterexample=pivot_ok,
             verified_hardware_signature=True,
         )
         from .usage_snapshot import decision_window

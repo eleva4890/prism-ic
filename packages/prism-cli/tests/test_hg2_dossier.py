@@ -247,6 +247,7 @@ class HG2DossierTests(unittest.TestCase):
 
     def test_layer0_hard_fail_can_never_be_waived_or_overridden(self):
         l0 = _layer0(all_ok=False, hard_blockers=['must_C01_failed'])
+        l0['must_checks'][0]['worst_measured'] = 'Fail'
         audit = _audit(verdict='BLOCK', findings=[
             {'id': 'F-00', 'severity': 'P0', 'node': 'W_analog', 'category': 'Must Fail',
              'evidence_ref': 'ci_signoff.json#C-01', 'summary': 'C-01 failed', 'waiver_id': None},

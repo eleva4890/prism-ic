@@ -6,12 +6,12 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'packages/prism-cli'))
-from prism_core import dac_release, decision, epoch, gates, hg2
+from prism_core import chip_epoch, dac_release, decision, epoch, gates, hg2
 from prism_core.canonical import digest
 from prover import build, check
 
 HERE = Path(__file__).resolve().parent
-THEOREMS = 'ship_iff no_unsigned pivot_iff violation_iff measured_pivot_iff pivot_only blocked all_artifacts_iff release_iff stale_or_changed node_valid_iff valid_chain no_partial no_budget submission_iff ci_fresh_iff no_self_release no_unassigned_release production_iff no_reference_release clearance_iff release_requires_coverage veto_stops_release same_scope_iff release_requires_scope scope_change_stops_release fresh_generation_iff old_receipt_denied'.split()
+THEOREMS = 'ship_iff no_unsigned pivot_iff violation_iff measured_pivot_iff pivot_only blocked all_artifacts_iff release_iff stale_or_changed node_valid_iff valid_chain no_partial no_budget submission_iff ci_fresh_iff no_self_release no_unassigned_release production_iff no_reference_release clearance_iff release_requires_coverage veto_stops_release same_scope_iff release_requires_scope scope_change_stops_release fresh_generation_iff old_receipt_denied chip_epoch_transition_iff epoch3_transition_denied duplicate_transition_denied unaccounted_obligations_denied chip_epoch_work_iff cross_epoch_receipt_or_verifier_denied'.split()
 
 
 def compare(exe):
@@ -78,8 +78,16 @@ def compare(exe):
         for f, a, r, b in product((False, True), repeat=4):
             ok = epoch.fresh_generation(c, o, f, a, r, b)
             expected.append(f'epoch {c} {o} {f} {a} {r} {b} {ok}'.lower())
-    check(len(expected) == 144 + 252 + 48 + 768 + 32 + 2032 + 128 + 32 + 50 + 32768 and table == expected, 'HG2 policy or enumeration differs')
-    print('HG2 Lean/Core agreement on 252 dependency/artifact vectors, 48 decisions, 768 preflights, 32 DAC gate, 2032 coverage, 128 CI, 32 shuttle, 50 counterexample, 32768 scope and 144 generation combinations')
+    for fe, te in product((1, 2, 3), repeat=2):
+        for pn, pr, oa, dup in product((False, True), repeat=4):
+            ok = chip_epoch.chip_epoch_transition_admissible(fe, te, pn, pr, oa, dup)
+            expected.append(f'chip_tr {fe} {te} {pn} {pr} {oa} {dup} {ok}'.lower())
+    for ae, re_, ve in product((1, 2, 3), repeat=3):
+        for pr, nh, nf, vs in product((False, True), repeat=4):
+            ok = chip_epoch.chip_epoch_work_admissible(ae, re_, ve, pr, nh, nf, vs)
+            expected.append(f'chip_wk {ae} {re_} {ve} {pr} {nh} {nf} {vs} {ok}'.lower())
+    check(len(expected) == 144 + 432 + 144 + 252 + 48 + 768 + 32 + 2032 + 128 + 32 + 50 + 32768 and table == expected, 'HG2 policy or enumeration differs')
+    print('HG2 Lean/Core agreement on 252 dependency/artifact vectors, 48 decisions, 768 preflights, 32 DAC gate, 2032 coverage, 128 CI, 32 shuttle, 50 counterexample, 32768 scope, 144 reference generation, 144 chip transition and 432 chip work combinations')
 
 
 if __name__ == '__main__':

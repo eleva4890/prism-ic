@@ -74,7 +74,7 @@ class HG1PolicyTests(unittest.TestCase):
             ci-verify hg1-intake hg1-decision hg1-trustful undine-work tt-stage tt-origin tt-inspect tt-rebuild
             tt-repo-check tt-rename-check tt-chip-import tt-chip-stage tt-chip-verify
             budget-audit eco prepare try-design select-winner
-            work-pr review distill epoch-init oracle-l1 oracle-work oracle-dag oracle-amend hg2-layer0 hg2-decision hg2-dossier
+            work-pr review distill epoch-init epoch-transition ci-verifier oracle-l1 oracle-work oracle-dag oracle-amend hg2-layer0 hg2-decision hg2-dossier
             interview interview-check hg1-precheck work-controls ralplan ralplan-evidence ralplan-check hg1-dossier compile-graph pre-hg1-diff spice-check schema toolchain""".split())
 
     def test_aliases_and_dynamic_outputs_are_counted(self):
@@ -100,6 +100,7 @@ class HG1PolicyTests(unittest.TestCase):
                                 'confirmation._confirm_v1_impl', 'confirmation.revoke'],
             'personal.store': ['approval.enroll', 'approval.decide_locked', 'approval.decide_locked',
                                'approval.activate_v1_freeze',
+                               'epoch_transition.run_epoch_transition', 'epoch_transition.run_epoch_transition',
                                'undine_work.run', 'hg2_chip.prepare_strict_challenge',
                                'hg2_chip.record', 'hg2_chip.record'],
             'hg1.replay': ['personal.history'],
@@ -150,7 +151,7 @@ class HG1PolicyTests(unittest.TestCase):
             'hg2_review._save': [],
             '_save': ['hg2_review.ceremony'],
             'webauthn.verify_hg2': ['hg2_review.ceremony', 'hg2_review.preflight', 'hg2_review.next_epoch'],
-            'webauthn.verify_chip_hg2': ['hg2_chip._hg2_records', 'hg2_chip.record'],
+            'webauthn.verify_chip_hg2': ['hg2_chip._hg2_records', 'hg2_chip.record', 'personal._verify_epoch_transition_bundle'],
             'webauthn.verify_freeze_attestation': [
                 'approval.export_freeze_attestation_locked', 'approval.verify_freeze_attestation',
             ],

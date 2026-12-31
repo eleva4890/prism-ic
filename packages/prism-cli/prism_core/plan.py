@@ -1,31 +1,116 @@
 """Development Plan contract (DAG, Atomic Gates, and Subagent Tasks) required for HG1."""
+from typing import Any
+
 from .analysis import text
 from .bayesian_loop import normalize_regret_policy
-from .canonical import digest, fields
+from .canonical import commit_sha, digest, fields, hex_digest
 from .dag import G1
 from .work_contract import validate_oracle_path
 
 SCHEMA = 'prism.development-plan/v1'
 PLAN_PATH = 'governance/plan.json'
+EPOCH_LINEAGE_SCHEMA = 'prism.epoch-lineage/v1'
+VALID_OBLIGATION_DISPOSITIONS = ('carried', 'redefined', 'verified_unchanged', 'not_applicable')
 VALID_CHECK_STAGES = ('formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim', 'connectivity', 'shuttle_precheck')
 TOP_REQUIRED_STAGES = ('drc', 'lvs', 'pex_post_sim')
 VALID_CHECK_TIERS = ('T0', 'T1', 'T2')
 VALID_CALIBRATION_EVIDENCE = ('full_good', 't1_worst_corner', 'small_reference', 'predicate_unit', 'negative_only')
 
 
-def chip_epoch_hold(epoch: int) -> dict[str, str] | None:
-    """Formal generic-chip release requires authenticated provenance beyond Epoch 1."""
+def validate_epoch_lineage_shape(lineage: Any) -> dict[str, Any]:
+    """Validate structural integrity of `plan.epoch_lineage` (no I/O or handoff comparison)."""
+    if not isinstance(lineage, dict):
+        raise ValueError('epoch_lineage must be an object')
+    fields(
+        lineage,
+        {
+            'schema',
+            'from_epoch',
+            'to_epoch',
+            'parent_hg2_ballot_sha256',
+            'parent_hg2_manifest_sha256',
+            'prior_frozen_commit',
+            'prior_plan_sha256',
+            'prior_contract_sha256',
+            'obligation_dispositions',
+        },
+        'epoch_lineage',
+    )
+    if lineage['schema'] != EPOCH_LINEAGE_SCHEMA:
+        raise ValueError(f'unsupported epoch_lineage schema: {lineage["schema"]!r}')
+    if type(lineage['from_epoch']) is not int or type(lineage['to_epoch']) is not int:
+        raise ValueError('epoch_lineage from_epoch and to_epoch must be integers')
+    if lineage['from_epoch'] != 1 or lineage['to_epoch'] != 2:
+        raise ValueError(f'unsupported chip epoch lineage transition {lineage["from_epoch"]} -> {lineage["to_epoch"]}')
+    hex_digest(lineage['parent_hg2_ballot_sha256'], 'epoch_lineage.parent_hg2_ballot_sha256')
+    hex_digest(lineage['parent_hg2_manifest_sha256'], 'epoch_lineage.parent_hg2_manifest_sha256')
+    commit_sha(lineage['prior_frozen_commit'])
+    hex_digest(lineage['prior_plan_sha256'], 'epoch_lineage.prior_plan_sha256')
+    hex_digest(lineage['prior_contract_sha256'], 'epoch_lineage.prior_contract_sha256')
+    disps = lineage['obligation_dispositions']
+    if not isinstance(disps, list):
+        raise ValueError('epoch_lineage.obligation_dispositions must be a list')
+    seen_ids: set[str] = set()
+    for row in disps:
+        if not isinstance(row, dict):
+            raise ValueError('obligation_dispositions entry must be an object')
+        allowed_row = {'obligation_id', 'disposition', 'prior_status', 'target_obligation_id', 'rationale'}
+        if not set(row) <= allowed_row:
+            raise ValueError(f'unknown fields in obligation_dispositions entry: {sorted(set(row) - allowed_row)}')
+        oid = text(row.get('obligation_id'), 'obligation_dispositions.obligation_id')
+        if oid in seen_ids:
+            raise ValueError(f'duplicate obligation disposition for {oid!r}')
+        seen_ids.add(oid)
+        disp = row.get('disposition')
+        if disp not in VALID_OBLIGATION_DISPOSITIONS:
+            raise ValueError(f'invalid disposition {disp!r} for {oid!r}')
+        if row.get('prior_status') not in ('closed', 'unclosed'):
+            raise ValueError(f'invalid prior_status for {oid!r}')
+        if disp in ('carried', 'redefined'):
+            text(row.get('target_obligation_id'), f'obligation_dispositions.{oid}.target_obligation_id')
+        if disp == 'not_applicable':
+            text(row.get('rationale'), f'obligation_dispositions.{oid}.rationale')
+    return lineage
+
+
+def chip_epoch_hold(epoch: int, plan: dict | None = None) -> dict[str, str] | None:
+    """Formal generic-chip release allows Epoch 1, and Epoch 2 only with a valid lineage.
+
+    Epoch 3 and beyond stay held until transition guarantees are formally verified (E2-20).
+    """
     if type(epoch) is int and epoch == 1:
+        if isinstance(plan, dict) and 'epoch_lineage' in plan:
+            return {
+                'code': 'PND-MACRO-EPOCH', 'scope': 'PeerReview', 'category': 'Generic chip Epoch scope',
+                'summary': 'Epoch 1 計画に epoch_lineage を指定することはできません。',
+                'resolution': 'Epoch 1 から epoch_lineage を削除してください。',
+            }
         return None
+    if type(epoch) is int and epoch == 2:
+        if isinstance(plan, dict) and 'epoch_lineage' in plan:
+            try:
+                validate_epoch_lineage_shape(plan['epoch_lineage'])
+            except ValueError as exc:
+                return {
+                    'code': 'PND-MACRO-EPOCH', 'scope': 'PeerReview', 'category': 'Generic chip Epoch scope',
+                    'summary': f'Epoch 2 計画の epoch_lineage が不正です: {exc}',
+                    'resolution': '署名済み Epoch 1 HG2 移行判断に束縛された正しい epoch_lineage を設定してください。',
+                }
+            return None
+        return {
+            'code': 'PND-MACRO-EPOCH', 'scope': 'PeerReview', 'category': 'Generic chip Epoch scope',
+            'summary': 'Epoch 2 の正式凍結には署名済み Epoch 1 HG2 移行判断に束縛された epoch_lineage が必須です。',
+            'resolution': 'prism epoch-transition を実行し governance/plan.json に epoch_lineage を設定してください。',
+        }
     return {
         'code': 'PND-MACRO-EPOCH', 'scope': 'PeerReview', 'category': 'Generic chip Epoch scope',
-        'summary': '汎用 chip の正式な HG1 凍結・Work 解放は Epoch 1 に限ります。',
-        'resolution': 'Epoch 2 以降の計画と証拠は参考審査専用です。世代間の出所確認に対応するまで凍結は保留です。',
+        'summary': '汎用 chip の正式な HG1 凍結・Work 解放は Epoch 2 までです。Epoch 3 以降は保留を維持します。',
+        'resolution': 'Epoch 3 以降の計画と証拠は参考審査専用です。世代間の出所確認に対応するまで凍結は保留です。',
     }
 
 
-def require_chip_release_epoch(epoch: int) -> None:
-    hold = chip_epoch_hold(epoch)
+def require_chip_release_epoch(epoch: int, plan: dict | None = None) -> None:
+    hold = chip_epoch_hold(epoch, plan)
     if hold:
         raise ValueError(hold['code'] + ': ' + hold['summary'])
 
@@ -133,6 +218,11 @@ def validate_plan(plan, nodes, budget=None, *, epoch=1):
                 raise ValueError(f'measurement_tolerances.{mk} must be a nonnegative integer')
     if isinstance(plan, dict) and 'design_contract' in plan:
         allowed_top.add('design_contract')
+    if isinstance(plan, dict) and 'epoch_lineage' in plan:
+        if epoch != 2:
+            raise ValueError('epoch_lineage is only valid for epoch 2 plans')
+        allowed_top.add('epoch_lineage')
+        validate_epoch_lineage_shape(plan['epoch_lineage'])
     fields(plan, allowed_top, 'development plan')
     if plan['schema'] != SCHEMA or type(plan['epoch']) is not int or plan['epoch'] != epoch:
         raise ValueError('unsupported development plan schema or epoch')

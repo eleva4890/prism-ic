@@ -43,9 +43,13 @@ def _contract_and_design_digests(
 
 
 def load_receipt_bundle(
-    root_path: Path, receipts_in: Path | str | None, *, bound: tuple[str, int] | None = None,
+    root_path: Path,
+    receipts_in: Path | str | None,
+    *,
+    bound: tuple[Any, ...] | None = None,
+    expected_epoch: int | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Load an external Work/Integration receipt bundle if present and validate its schema."""
+    """Load an external Work/Integration receipt bundle if present and validate its schema and Epoch."""
     active_receipts: dict[str, dict[str, Any]] = {}
     active_integration_receipts: dict[str, dict[str, Any]] = {}
     receipt_archived_artifacts: dict[str, dict[str, Any]] = {}
@@ -57,6 +61,8 @@ def load_receipt_bundle(
         bundle = load_json(in_path)
         if not isinstance(bundle, dict) or bundle.get('schema') != RECEIPT_BUNDLE_SCHEMA:
             raise ValueError('unsupported Work receipts bundle schema')
+        if expected_epoch is not None and bundle.get('epoch') != int(expected_epoch):
+            return {}, {}, {}
         if bound:
             from .pre_hg1_ledger import compute_runtime_hmac
             auth = bundle.pop('verified_distribution', None)
@@ -73,7 +79,7 @@ def write_receipt_bundle(
     root_path: Path, receipts_out: Path | str | None, *, epoch: int, oracle_tree_sha256: str,
     active_receipts: dict[str, dict[str, Any]], active_integration_receipts: dict[str, dict[str, Any]],
     work_results: dict[str, dict[str, Any]], integration_results: dict[str, dict[str, Any]],
-    bound: tuple[str, int] | None = None,
+    bound: tuple[Any, ...] | None = None,
     final_dag: dict[str, Any] | None = None,
     receipt_archived_artifacts: dict[str, dict[str, Any]] | None = None,
 ) -> None:
@@ -156,6 +162,8 @@ def _try_restore_single_work(
     if not (isinstance(rec_env, dict) and isinstance(rec_env.get('receipt'), dict)):
         return None
     rec_body = rec_env['receipt']
+    if rec_body.get('epoch') != int(plan['epoch']):
+        return None
     meas = rec_body.get('measurement')
     if not isinstance(meas, dict):
         return None
@@ -226,6 +234,9 @@ def _try_restore_integration(
         return None
     ig_env = active_integration_receipts.get(ig_node)
     if isinstance(ig_env, dict) and isinstance(ig_env.get('receipt'), dict):
+        if ig_env['receipt'].get('epoch') != int(plan['epoch']):
+            active_integration_receipts.pop(ig_node, None)
+            return None
         ig_meas = ig_env['receipt'].get('measurement')
         if isinstance(ig_meas, dict):
             try:

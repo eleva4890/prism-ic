@@ -54,6 +54,8 @@
 | `review` | mock / undine | 任意 | HG1 / HG2 の機械検査・審査資料 | チップは読取のみ。[Undine HG1](adapters/undine/README.ja.md) はチップ外に測定を保存。DAC の `--dac-numerics` は審査外の固定 4 条件比較のみ。`blocked` / `vetoed` は 1 |
 | `distill` | mock | 任意 | `--extract` で有効な測定を抽出 | 読み取りのみ。測定ゼロは `blocked`、終了値 1 |
 | `epoch-init` | mock | 任意 | 既に宣言された次世代の HG1 をプレビュー | 読み取りのみ。状態や履歴を書き換えない。終了値は `review` と同じ |
+| `epoch-transition` | — | 任意 | 署名済み Epoch 1 HG2 `NextEpoch` / `EarlyPivot` 決定に基づき汎用チップ Epoch 1 → 2 移行を確定・再開 | 通常の `Revoke` と区別される `EpochTransition` で Epoch 1 Freeze を引退（原本保存）・Worker 証明書失効・`epoch_handoff.json` / 任意の公開移行証書を出力 |
+| `ci-verifier` | — | 必須 | 保護ブランチ `prism/verification/epoch-{N}` を解決し PR を 3 種別（Work / Oracle Amendment / 署名付き Epoch 移行）へ分類 | `gh api` で保護状態を確認。PR 側の自己申告による Epoch や署名鍵選択を拒否 |
 | `oracle-l1` | — | 任意 | チップ側 `verify/` の L1 オラクル（`prism.l1-measurement/v1`）を隔離実行 | チップは読取のみ。`blockers: []` は 0、阻害ありは 1、異常は 2。承認権限なし |
 | `oracle-work` | — | 任意 | HG1 凍結済みの `verify/` Work オラクル（`prism.work-measurement/v1`）を実行 | `write_scope`・凍結 `verify/` ハッシュ・HG1 Freeze（Personal 台帳または Gate 署名済み `--freeze-attestation` / `PRISM_FREEZE_ATTESTATION`）を強制。Pass は 0、Fail は 1、違反・異常は 2 |
 | `oracle-dag` | — | 任意 | 汎用チップ Merkle DAG 評価・Dependency-Frontier（既定）または Wave 並列実行・0ms Early Cutoff・任意の `integration_gate`（`I_top`）実行・Meso 移譲提案 | `--freeze-attestation`、`--receipts-in`/`--receipts-out`（`integration_results` 保持）、`--artifacts-out`（`artifact_manifest.json`）および `--pr-merge` CI 対応。全通過は 0、Fail は 1、違反は 2 |
