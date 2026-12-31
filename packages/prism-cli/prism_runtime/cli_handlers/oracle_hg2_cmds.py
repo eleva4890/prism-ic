@@ -305,8 +305,7 @@ def _hg2_dossier(args: Any) -> int:
         try:
             verify_review_notes_cli(Path(args.review_notes), manifest)
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            print(f'ERROR [--review-notes]: {exc}', file=sys.stderr)
-            return 2
+            raise ValueError(f'[--review-notes] {exc}') from exc
     trials = None
     if args.trial_ledger is not None:
         records = load_trial_ledger(args.trial_ledger)

@@ -451,6 +451,10 @@ def preflight_work_review_launch(
     import pwd
     from prism_core.canonical import canonical, digest
     from . import intake
+    from .git_snapshot import require_external
+
+    if mode not in ('chip', 'undine'):
+        raise ValueError(f'HG2 audit preflight failed [mode]: expected chip or undine, actual {mode!r}')
 
     eff_home = Path(home) if home is not None else Path(os.environ.get('HOME') or Path.home())
     eff_user = username if username is not None else pwd.getpwuid(os.geteuid()).pw_name
@@ -490,7 +494,13 @@ def preflight_work_review_launch(
                 f'HG2 audit preflight failed [controller_checkout]: expected {eff_worker}/<chip-name> '
                 f'matching {eff_gate}/<chip-name>, actual {resolved_root}'
             )
-        if eff_gate.is_dir() and not (eff_gate / resolved_root.name).is_dir():
+        try:
+            gate_readable = eff_gate.is_dir()
+            gate_chip_ok = (eff_gate / resolved_root.name).is_dir() if gate_readable else True
+        except PermissionError:
+            gate_readable = False
+            gate_chip_ok = True
+        if gate_readable and not gate_chip_ok:
             raise ValueError(
                 f'HG2 audit preflight failed [controller_checkout]: matching Gatekeeper checkout missing at '
                 f'{eff_gate / resolved_root.name}'
@@ -505,11 +515,10 @@ def preflight_work_review_launch(
         'can_tapeout': False,
     }
     if work_review_path is not None:
-        wr = Path(work_review_path)
-        if not wr.is_absolute():
-            wr = wr.resolve()
-        if wr.is_symlink() or not wr.is_file():
+        wr = Path(os.path.abspath(work_review_path))
+        if wr.is_symlink() or not wr.exists() or not wr.is_file() or wr.resolve(strict=True) != wr:
             raise ValueError(f'HG2 audit preflight failed [work_review_request]: missing or symlink {wr}')
+        require_external(root.resolve(), wr)
         st = wr.lstat()
         if st.st_nlink != 1 or st.st_size > 262144 or (st.st_mode & 0o027):
             raise ValueError(
@@ -536,6 +545,12 @@ def preflight_work_review_launch(
             if not isinstance(l0, dict) or not l0.get('hg1_freeze_intact') or digest(l0) != facts.get('layer0_sha256'):
                 raise ValueError('HG2 audit preflight failed [work_review_request]: unbound HG2 candidate')
         pin = hashlib.sha256(raw).hexdigest()
+        env_pin = os.environ.get('PRISM_WORK_REVIEW_SHA256')
+        if env_pin is not None and env_pin != pin:
+            raise ValueError(
+                f'HG2 audit preflight failed [work_review_request]: PRISM_WORK_REVIEW_SHA256 mismatch '
+                f'(env={env_pin}, file={pin})'
+            )
         summary.update(work_review_file=str(wr), work_review_sha256=pin, facts_sha256=req['facts_sha256'])
     return summary
 

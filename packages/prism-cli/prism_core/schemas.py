@@ -1082,25 +1082,33 @@ def validate_structured_output(
             from .hg2_dossier import validate_audit_body, validate_layer0
             try:
                 from .assurance import independent_reviewer
-                reviewer = independent_reviewer(models) if models is not None else payload['reviewer_model']
                 if layer0 is not None and chip_review is not None:
                     raise ValueError('provide either the full Layer 0 or the pinned request')
-                if layer0 is not None:
-                    validate_layer0(layer0)
-                elif chip_review is not None:
+                if chip_review is not None:
                     # The pinned Reviewer packet contains a compact projection, not a full Layer 0.
                     facts = chip_review['facts']
                     layer0 = facts['layer0']
-                    if facts['reviewer_model'] != reviewer:
+                    expected_rev = independent_reviewer(models) if models is not None else facts['reviewer_model']
+                    if not isinstance(expected_rev, str) or not expected_rev.strip() or facts['reviewer_model'] != expected_rev:
                         raise ValueError('different assigned reviewer')
+                    reviewer = expected_rev
                     if (chip_review['schema'] != 'prism.chip-review-request/v1'
                             or digest(facts) != chip_review['facts_sha256']
                             or digest(layer0) != facts['layer0_sha256']
                             or type(layer0['all_can_tapeout']) is not bool):
                         raise ValueError('unbound chip review request')
                 else:
-                    layer0 = {'candidate_id': payload['candidate_id'], 'all_can_tapeout': True}
+                    reviewer = independent_reviewer(models) if models is not None else payload['reviewer_model']
+                    if layer0 is not None:
+                        validate_layer0(layer0)
+                    else:
+                        layer0 = {'candidate_id': payload['candidate_id'], 'all_can_tapeout': True}
                 validate_audit_body(payload, reviewer, layer0)
+                if 'integrity_finding_ids' in payload:
+                    known_fids = {item['id'] for item in payload['findings'] if str(item.get('evidence_ref') or '').strip()}
+                    for ikey, ids in payload['integrity_finding_ids'].items():
+                        if any(fid not in known_fids for fid in ids):
+                            raise ValueError(f'integrity_finding_ids.{ikey} references unknown finding ID')
             except (ValueError, KeyError, TypeError) as exc:
                 msg = str(exc)
                 code = 'audit_failure' if msg.startswith('reviewer audit failure:') else 'invalid_hg2_audit'

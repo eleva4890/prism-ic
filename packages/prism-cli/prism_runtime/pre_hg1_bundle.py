@@ -437,6 +437,7 @@ def compile_hg1_pdr_bundle(
     skip_interview: bool = False,
     progress_out: Path | None = None,
     review_notes: Path | None = None,
+    strict_review_notes: bool = False,
     previous_dossier: Path | None = None,
     condition_diff: Path | None = None,
 ) -> dict[str, Any]:
@@ -610,6 +611,9 @@ def compile_hg1_pdr_bundle(
         'can_approve_from_file': False,
     }
     canonical(manifest)
+    if strict_review_notes and review_notes is not None:
+        from .review_links import verify_review_notes_cli
+        verify_review_notes_cli(Path(review_notes), manifest)
 
     kickoff_card_md = _build_kickoff_card(intent_spec, plan, last_iter, hg2_closure_items)
     comparison = kickoff_comparison(plan, compiled_graph, contract, intent_spec)

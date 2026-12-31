@@ -939,7 +939,8 @@ def hg2_review_md(
     if not audit.get('findings'):
         lines.append('監査票に個別の指摘はありません。必須検証の結果は第1章を参照してください。')
     for finding in audit.get('findings', []):
-        lines.extend([f"* **{_cell_safe(finding['id'])} ・ {finding['severity']}**　{_cell_safe(finding['node'])}　{_cell_safe(finding['summary'])}",
+        sev_tag = f"{finding['severity']} [{_cell_safe(finding['basis'])}]" if finding.get('basis') else finding['severity']
+        lines.extend([f"* **{_cell_safe(finding['id'])} ・ {sev_tag}**　{_cell_safe(finding['node'])}　{_cell_safe(finding['summary'])}",
                       f"* 根拠　{_cell_safe(finding['evidence_ref'])}　対応する例外　{_cell_safe(finding.get('waiver_id') or 'なし')}"])
     if manifest.get('escalation_state') == 'BLOCKED_REVIEWER':
         lines.append('監査側の P0 に対する異議は全対象 ID と理由を指定する正式手順に限ります。機械違反や必須検証不足は免除できません。')

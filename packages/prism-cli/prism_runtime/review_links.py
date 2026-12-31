@@ -5,6 +5,7 @@ from __future__ import annotations
 from .i18n import tr
 from .review_measurements import contract_results, execution_status as execution_status, manifest_layer, traced_results
 from collections import Counter
+import os
 from pathlib import Path
 import re
 
@@ -269,13 +270,14 @@ def _relaxations(file, m):
 def verify_review_notes_cli(path: Path, manifest: dict) -> dict:
     """Fail-closed CLI validator for explicit --review-notes (Proposal 7 / K-110)."""
     gate = 'HG2' if 'parent_hg1' in manifest else 'HG1'
-    if path.is_symlink() or not path.exists():
+    abs_p = Path(os.path.abspath(path))
+    if abs_p.is_symlink() or not abs_p.exists() or abs_p.resolve(strict=True) != abs_p:
         raise ValueError(f'review-notes file not found or symlink: {path}')
-    if not path.is_file():
+    if not abs_p.is_file():
         raise ValueError(f'review-notes path is not a regular file: {path}')
-    if path.stat().st_size > 4 * 1024**2:
-        raise ValueError(f'oversized editorial notes ({path.stat().st_size} bytes > 4 MiB): {path}')
-    n = parse_json(path.read_bytes())
+    if abs_p.stat().st_size > 4 * 1024**2:
+        raise ValueError(f'oversized editorial notes ({abs_p.stat().st_size} bytes > 4 MiB): {path}')
+    n = parse_json(abs_p.read_bytes())
     if not isinstance(n, dict):
         raise ValueError(f'review-notes must be a JSON object: {path}')
     digest(n)

@@ -18,6 +18,11 @@ const VALID_HG2_VERDICTS = new Set(['PASS_TO_HUMAN', 'ESCALATE_WITH_WAIVERS', 'B
 const VALID_HG2_RECS = new Set(['APPROVE_TAPEOUT', 'APPROVE_WITH_WAIVER', 'ITERATE', 'SCRAP_AND_REBUILD', 'ECO_ROLLBACK_TO_HG1']);
 const VALID_HG2_SEV = new Set(['P0', 'P1', 'P2', 'P3']);
 const VALID_HG2_BASES = new Set(['counterexample', 'insufficient_evidence']);
+const VALID_WAIVER_ASSESSMENTS = new Set(['ACCEPTABLE', 'ACCEPTABLE_WITH_CAUTION', 'REJECT_RECOMMENDED']);
+const INTERNAL_WORKFLOW_TOOLS = new Set([
+  'workflow', 'workflow_respond', 'workflow_stop', 'workflow_status', 'workflow_resume', 'workflow_retry', 'workflow_catalog',
+]);
+const PLACEHOLDER_RE = /^(?:placeholder|tbd|todo|n\/?a|none|unused|fill[ _-]*in|dummy|\.+|-+)$/i;
 
 class Hg2DecisionChanged extends Error {
   constructor(detail: string) {
@@ -43,7 +48,30 @@ function assertHg2RepairInvariance(prior: Record<string, JsonValue>[], next: Rec
         }
       }
     }
-    if (Object.hasOwn(prev, 'findings')) {
+    const prevWaiverIds = new Set<string>();
+    if (Array.isArray(prev.waivers)) {
+      if (!Array.isArray(next.waivers) || prev.waivers.length !== next.waivers.length) {
+        throw new Hg2DecisionChanged('waivers count changed');
+      }
+      for (let i = 0; i < prev.waivers.length; i++) {
+        const pw = prev.waivers[i];
+        const nw = next.waivers[i];
+        if (!record(pw) || !record(nw)) continue;
+        if (typeof pw.id === 'string' && pw.id.trim()) prevWaiverIds.add(pw.id.trim());
+        for (const wk of ['id', 'source', 'rule', 'impact']) {
+          const pv = pw[wk];
+          if (typeof pv === 'string' && pv.trim() && nw[wk] !== pv) {
+            throw new Hg2DecisionChanged(`waivers[${i}].${wk} changed`);
+          }
+        }
+        const pWa = typeof pw.reviewer_assessment === 'string' ? pw.reviewer_assessment.trim() : '';
+        if (VALID_WAIVER_ASSESSMENTS.has(pWa) && nw.reviewer_assessment !== pWa) {
+          throw new Hg2DecisionChanged(`waivers[${i}].reviewer_assessment ${pWa} -> ${String(nw.reviewer_assessment)}`);
+        }
+      }
+    }
+    const nextHasFindings = Array.isArray(next.findings) && next.findings.length > 0;
+    if (Object.hasOwn(prev, 'findings') || nextHasFindings) {
       if (!Array.isArray(prev.findings) || !Array.isArray(next.findings) || prev.findings.length !== next.findings.length) {
         throw new Hg2DecisionChanged('findings count changed');
       }
@@ -62,8 +90,16 @@ function assertHg2RepairInvariance(prior: Record<string, JsonValue>[], next: Rec
           throw new Hg2DecisionChanged(`findings[${i}].severity ${pSev} -> ${String(nf.severity)}`);
         }
         const pBasis = typeof pf.basis === 'string' ? pf.basis.trim() : '';
-        if (VALID_HG2_BASES.has(pBasis) && typeof nf.basis === 'string' && nf.basis !== pBasis) {
-          throw new Hg2DecisionChanged(`findings[${i}].basis ${pBasis} -> ${nf.basis}`);
+        if (VALID_HG2_BASES.has(pBasis) && nf.basis !== pBasis) {
+          throw new Hg2DecisionChanged(`findings[${i}].basis ${pBasis} -> ${String(nf.basis)}`);
+        }
+        if (Object.hasOwn(pf, 'waiver_id')) {
+          const pWid = pf.waiver_id;
+          const pWidWasValid = (typeof pWid === 'string' && prevWaiverIds.has(pWid)) ||
+            (pWid === null && !(pSev === 'P1' && VALID_HG2_VERDICTS.has(pVerdict) && pVerdict !== 'BLOCK'));
+          if (pWidWasValid && nf.waiver_id !== pWid) {
+            throw new Hg2DecisionChanged(`findings[${i}].waiver_id ${String(pWid)} -> ${String(nf.waiver_id)}`);
+          }
         }
       }
     }
@@ -161,12 +197,16 @@ export const prismTapeoutGate: WorkflowFunction = {
 
     // Proposal 2 (K-117): Verify all 3 intake preconditions BEFORE any AI call (0 cost on failure).
     if (readActiveHostTools) {
-      const extraTools = readActiveHostTools().filter(t => t !== 'workflow' && !t.startsWith('workflow_'));
+      const extraTools = readActiveHostTools().filter(t => !INTERNAL_WORKFLOW_TOOLS.has(t));
       if (extraTools.length > 0) {
         throw new Error(
           `HG2 audit preflight failed [foreground_tools]: expected no foreground tools (start Pi with --tools workflow), actual: [${extraTools.join(', ')}]`,
         );
       }
+    }
+    const wfName = (ctx as unknown as { run?: { workflow?: { name?: string } } })?.run?.workflow?.name;
+    if (typeof wfName === 'string' && wfName && wfName !== 'tapeout-gate') {
+      throw new Error(`HG2 audit preflight failed [workflow_name]: expected tapeout-gate, actual: ${wfName}`);
     }
     const strictPaths = userInfo().username === 'prism-worker' || process.env.PRISM_AUDIT_PREFLIGHT_STRICT === '1';
     if (strictPaths) {
@@ -229,12 +269,16 @@ export const prismTapeoutGate: WorkflowFunction = {
     }
     if (dryRun) {
       return {
-        status: 'dry_run_ok',
-        can_promote: false,
-        can_tapeout: false,
-        mode: env.PRISM_MODE,
-        request_sha256: pin,
-        facts_sha256: data.facts_sha256,
+        report: {
+          schema: 'prism.work-review-dry-run/v1',
+          status: 'dry_run_ok',
+          can_promote: false,
+          can_tapeout: false,
+          mode: env.PRISM_MODE,
+          request_sha256: pin,
+          facts_sha256: data.facts_sha256,
+        },
+        archive: {},
       };
     }
 
@@ -255,8 +299,10 @@ export const prismTapeoutGate: WorkflowFunction = {
 
     // Proposal 1 (K-115): Bounded in-place structural/reference repair (up to 2 retries) with ruling invariance.
     const rawMaxRepairs = process.env.PRISM_HG2_MAX_REPAIRS;
-    const maxRepairs = rawMaxRepairs === undefined ? 2 : Math.max(0, Math.min(2, Number(rawMaxRepairs)));
-    if (!Number.isInteger(maxRepairs)) throw new Error('PRISM_HG2_MAX_REPAIRS must be an integer in [0, 2]');
+    if (rawMaxRepairs !== undefined && !/^[012]$/.test(rawMaxRepairs.trim())) {
+      throw new Error('PRISM_HG2_MAX_REPAIRS must be an integer in [0, 2]');
+    }
+    const maxRepairs = rawMaxRepairs === undefined ? 2 : Number(rawMaxRepairs.trim());
     const priorAttempts: { attempt: number; response: JsonValue; errors: string[] }[] = [];
     const priorPayloads: Record<string, JsonValue>[] = [];
     let attemptData: JsonValue = data.facts;
@@ -269,10 +315,9 @@ export const prismTapeoutGate: WorkflowFunction = {
         retries: 0, timeoutMs: 600000,
       }));
 
-      if (!record(audit) || !record(data.facts.layer0) || audit.candidate_id !== data.facts.layer0.candidate_id ||
-          audit.reviewer_model !== data.facts.reviewer_model || audit.schema !== 'prism.hg2-reviewer-audit/v1') {
-        const savedPath = saveFailedAuditDiagnostic(pin, [...priorAttempts, { attempt: attempt + 1, response: audit, errors: ['Different HG2 audit target or reviewer'] }]);
-        throw new Error(`HG2 reviewer audit validation failed: Different HG2 audit target or reviewer (saved_response=${savedPath})`);
+      if (!record(audit) || !record(data.facts.layer0)) {
+        const savedPath = saveFailedAuditDiagnostic(pin, [...priorAttempts, { attempt: attempt + 1, response: audit, errors: ['Expected JSON object audit response'] }]);
+        throw new Error(`HG2 reviewer audit validation failed: Expected JSON object audit response (saved_response=${savedPath})`);
       }
 
       if (priorPayloads.length > 0) {
@@ -300,14 +345,17 @@ export const prismTapeoutGate: WorkflowFunction = {
         return { report: baseReport, archive: {} };
       }
 
-      const errMessages = check.errors.map(e => `${e.path} [${e.code}]: ${e.message}`);
+      const errMessages = check.errors.map(e => `${e.path} [${e.code}]: ${e.message}`.replace(/[\r\n]+/g, ' ').trim());
       const isAuditFailure = check.errors.some(e => e.code === 'audit_failure' || e.message.startsWith('reviewer audit failure:'));
       const findingsEmpty = !Array.isArray(audit.findings) || audit.findings.length === 0;
+      const hasPlaceholderSummary = Array.isArray(audit.findings) && audit.findings.some(
+        f => record(f) && typeof f.summary === 'string' && PLACEHOLDER_RE.test(f.summary.trim()),
+      );
       const attemptRecord = { attempt: attempt + 1, response: audit, errors: errMessages };
       priorAttempts.push(attemptRecord);
       priorPayloads.push(audit);
 
-      if (attempt >= maxRepairs || (isAuditFailure && findingsEmpty)) {
+      if (attempt >= maxRepairs || (isAuditFailure && ((audit.verdict === 'BLOCK' && findingsEmpty) || hasPlaceholderSummary))) {
         const prefix = isAuditFailure ? 'HG2 reviewer audit failure' : 'HG2 reviewer audit validation failed';
         const savedPath = saveFailedAuditDiagnostic(pin, priorAttempts);
         throw new Error(
@@ -317,7 +365,7 @@ export const prismTapeoutGate: WorkflowFunction = {
 
       const banner = [
         `SCHEMA REPAIR REQUIRED (attempt ${attempt + 1}/${maxRepairs}):`,
-        'Fix ONLY the schema/reference errors below. NEVER change verdict, recommendation, integrity_checks booleans, or finding id/severity/node/category/summary.',
+        'Fix ONLY the schema/reference errors below. NEVER change verdict, recommendation, integrity_checks booleans, waivers, or finding id/severity/basis/node/category/summary.',
         'For unwaived findings set waiver_id to null (never "X" or "KEEP"). Every false integrity check needs >= 1 valid finding ID in integrity_finding_ids.',
         ...errMessages.slice(0, 8).map(m => `- ${m}`),
       ].join('\n');

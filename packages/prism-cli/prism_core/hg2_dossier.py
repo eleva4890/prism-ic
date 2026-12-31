@@ -429,7 +429,31 @@ def verify_hg2_audit_repair_invariance(
             if isinstance(prev, dict):
                 try:
                     validate_audit_body(prev, expected_reviewer, layer0)
-                    prior_valid = True
+                    pf_list = prev.get('findings')
+                    pw_list = prev.get('waivers')
+                    prior_valid = (
+                        isinstance(pf_list, list) and len(pf_list) <= 32
+                        and isinstance(pw_list, list) and len(pw_list) <= 16
+                        and isinstance(prev.get('rationale'), str) and len(prev['rationale']) <= 300
+                        and all(
+                            isinstance(r, dict)
+                            and r.get('basis') in FINDING_BASES
+                            and len(str(r.get('id', ''))) <= 32
+                            and len(str(r.get('node', ''))) <= 64
+                            and len(str(r.get('category', ''))) <= 64
+                            and len(str(r.get('evidence_ref', ''))) <= 120
+                            and len(str(r.get('summary', ''))) <= 240
+                            for r in pf_list
+                        )
+                        and all(
+                            isinstance(w, dict)
+                            and len(str(w.get('id', ''))) <= 32
+                            and len(str(w.get('source', ''))) <= 64
+                            and len(str(w.get('rule', ''))) <= 240
+                            and len(str(w.get('impact', ''))) <= 240
+                            for w in pw_list
+                        )
+                    )
                 except (ValueError, KeyError, TypeError):
                     prior_valid = False
         if prior_valid:
@@ -449,8 +473,26 @@ def verify_hg2_audit_repair_invariance(
             for k, v in prev_ic.items():
                 if k in final_audit['integrity_checks'] and type(v) is bool and final_audit['integrity_checks'][k] is not v:
                     raise ValueError(f'DecisionChanged: integrity_checks.{k} changed during structural repair')
-        if 'findings' in prev:
-            prev_f = prev['findings']
+        prev_waivers = prev.get('waivers')
+        prev_waiver_ids: set[str] = set()
+        if isinstance(prev_waivers, list):
+            final_waivers = final_audit['waivers']
+            if len(prev_waivers) != len(final_waivers):
+                raise ValueError('DecisionChanged: waivers count changed during structural repair')
+            for pw, fw in zip(prev_waivers, final_waivers):
+                if not isinstance(pw, dict):
+                    continue
+                if isinstance(pw.get('id'), str) and pw['id'].strip():
+                    prev_waiver_ids.add(pw['id'].strip())
+                for wk in ('id', 'source', 'rule', 'impact'):
+                    pv = pw.get(wk)
+                    if isinstance(pv, str) and pv.strip() and fw[wk] != pv:
+                        raise ValueError(f'DecisionChanged: waiver {wk} changed during structural repair')
+                p_wa = pw.get('reviewer_assessment')
+                if isinstance(p_wa, str) and p_wa.strip() in WAIVER_ASSESSMENTS and fw['reviewer_assessment'] != p_wa.strip():
+                    raise ValueError('DecisionChanged: waiver reviewer_assessment changed during structural repair')
+        if 'findings' in prev or final_audit['findings']:
+            prev_f = prev.get('findings')
             final_f = final_audit['findings']
             if not isinstance(prev_f, list) or len(prev_f) != len(final_f):
                 raise ValueError('DecisionChanged: findings count changed during structural repair')
@@ -467,8 +509,18 @@ def verify_hg2_audit_repair_invariance(
                 if isinstance(p_sev, str) and p_sev.strip() in SEVERITIES and f_row['severity'] != p_sev.strip():
                     raise ValueError('DecisionChanged: finding id, severity, target, or summary changed during structural repair (severity)')
                 p_basis = p_row.get('basis')
-                if isinstance(p_basis, str) and p_basis.strip() in FINDING_BASES and 'basis' in f_row and f_row['basis'] != p_basis.strip():
+                if isinstance(p_basis, str) and p_basis.strip() in FINDING_BASES and f_row.get('basis') != p_basis.strip():
                     raise ValueError('DecisionChanged: finding basis changed during structural repair')
+                if 'waiver_id' in p_row:
+                    p_wid = p_row['waiver_id']
+                    p_sev_s = p_sev.strip() if isinstance(p_sev, str) else ''
+                    p_verd_s = prev_verdict.strip() if isinstance(prev_verdict, str) else ''
+                    p_wid_was_valid = (
+                        (isinstance(p_wid, str) and p_wid in prev_waiver_ids)
+                        or (p_wid is None and not (p_sev_s == 'P1' and p_verd_s in VERDICTS and p_verd_s != 'BLOCK'))
+                    )
+                    if p_wid_was_valid and f_row['waiver_id'] != p_wid:
+                        raise ValueError('DecisionChanged: valid finding waiver_id changed during structural repair')
 
 
 def build_manifest(layer0, audit, models):

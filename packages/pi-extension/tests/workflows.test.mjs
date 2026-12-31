@@ -137,13 +137,16 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
   assert.equal(toolBlockedCalls, 0);
   setActiveToolsReader(() => ['workflow']);
 
-  // Proposal 2 (K-117): dry_run returns ok with 0 agent calls.
+  // Proposal 2 (K-117): dry_run conforms to WorkflowFunction.output ({report, archive}) with 0 agent calls.
   let dryCalls = 0;
   const dryRes = await prismTapeoutGate.run(
     { ...assign(), dry_run: true },
     { ...bridge, agent: async () => { dryCalls++; return response; } },
   );
-  assert.equal(dryRes.status, 'dry_run_ok');
+  assert.deepEqual(Object.keys(dryRes).sort(), ['archive', 'report']);
+  assert.equal(dryRes.report.schema, 'prism.work-review-dry-run/v1');
+  assert.equal(dryRes.report.status, 'dry_run_ok');
+  assert.deepEqual(dryRes.archive, {});
   assert.equal(dryCalls, 0);
 
   // Proposal 1 (K-115): Repair invalid waiver_id 'X' -> null in 2 attempts while preserving prior_attempts.
@@ -183,8 +186,74 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
     /DecisionChanged/,
   );
 
-  // Proposal 1.5: Final validation failure surfaces concrete error and saved_response path.
+  // W1-P1-01 & P1-03: Fabricating a waiver or deleting basis during repair aborts with DecisionChanged.
+  let fabCall = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async () => {
+        fabCall++;
+        if (fabCall === 1) return badWaiverResp;
+        return {
+          ...response,
+          waivers: [{ id: 'W-01', source: 'F-008', rule: 'r', impact: 'i', reviewer_assessment: 'ACCEPTABLE' }],
+          findings: [{ ...response.findings[0], waiver_id: 'W-01' }],
+        };
+      },
+    }),
+    /DecisionChanged/,
+  );
+  let basisCall = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async () => {
+        basisCall++;
+        if (basisCall === 1) return badWaiverResp;
+        const fCopy = { ...response.findings[0] };
+        delete fCopy.basis;
+        return { ...response, findings: [fCopy] };
+      },
+    }),
+    /DecisionChanged/,
+  );
+
+  // W1-P2-01: reviewer_model typo missing thinking suffix enters bounded repair cleanly.
+  let modelCall = 0;
+  const modelRepaired = await prismTapeoutGate.run(assign(), {
+    ...bridge,
+    agent: async () => {
+      modelCall++;
+      return modelCall === 1 ? { ...response, reviewer_model: 'wrong-alias' } : response;
+    },
+  });
+  assert.equal(modelCall, 2);
+  assert.equal(modelRepaired.report.audit.reviewer_model, response.reviewer_model);
+
+  // W1-P2-03.1: Placeholder finding summary aborts immediately without wasting repair retries.
+  let phCalls = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async () => {
+        phCalls++;
+        return { ...response, findings: [{ ...response.findings[0], summary: 'TBD' }] };
+      },
+    }),
+    /HG2 reviewer audit failure/,
+  );
+  assert.equal(phCalls, 1);
+
+  // W1-P3-01: PRISM_HG2_MAX_REPAIRS rejects empty string and non-integers.
   const prevMaxRep = process.env.PRISM_HG2_MAX_REPAIRS;
+  for (const badVal of ['', '1.5', '3', '-1']) {
+    process.env.PRISM_HG2_MAX_REPAIRS = badVal;
+    await assert.rejects(
+      prismTapeoutGate.run(assign(), { ...bridge, agent: async () => response }),
+      /PRISM_HG2_MAX_REPAIRS must be an integer in \[0, 2\]/,
+    );
+  }
+  // Proposal 1.5: Final validation failure surfaces concrete error and saved_response path.
   process.env.PRISM_HG2_MAX_REPAIRS = '0';
   try {
     await assert.rejects(

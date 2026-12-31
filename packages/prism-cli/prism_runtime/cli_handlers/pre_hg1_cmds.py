@@ -466,56 +466,36 @@ def _hg1_dossier(args: Any) -> int:
             extra_vis[svg_file.name] = svg_file.read_text(encoding='utf-8')
     rn_arg = getattr(args, 'review_notes', None)
     if rn_arg is not None:
-        from ..review_links import verify_review_notes_cli
-        rn_path = Path(rn_arg)
-        if rn_path.is_symlink() or not rn_path.is_file():
-            print(f'ERROR [--review-notes]: review-notes file not found or unreadable: {rn_path}', file=sys.stderr)
-            return 2
-        preview_bundle = compile_hg1_pdr_bundle(
+        import os
+        abs_rn = Path(os.path.abspath(rn_arg))
+        if abs_rn.is_symlink() or not abs_rn.exists() or not abs_rn.is_file() or abs_rn.resolve(strict=True) != abs_rn:
+            raise ValueError(f'[--review-notes] review-notes file not found or symlink: {rn_arg}')
+    try:
+        bundle = compile_hg1_pdr_bundle(
             root=args.root,
             intent_spec=intent,
             ralplan=ralplan,
-            output_dir=None,
+            output_dir=args.output,
             revision=args.revision,
             models=models,
             prior_guards=prior_guards,
             epoch_handoff=epoch_handoff,
             bayesian_priors=priors,
             extra_visuals=extra_vis,
-            review_notes=None,
+            review_notes=rn_arg,
+            strict_review_notes=(rn_arg is not None),
             condition_diff=getattr(args, 'condition_diff', None),
             previous_dossier=getattr(args, 'previous_dossier', None),
             max_ambiguity_permille=args.max_ambiguity_permille,
             min_dimension_clarity_permille=args.min_dimension_clarity_permille,
             min_reserve_permille=args.min_reserve_permille,
             skip_interview=bool(args.skip_interview),
-            progress_out=None,
+            progress_out=args.progress_out,
         )
-        try:
-            verify_review_notes_cli(rn_path, preview_bundle['manifest'])
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            print(f'ERROR [--review-notes]: {exc}', file=sys.stderr)
-            return 2
-    bundle = compile_hg1_pdr_bundle(
-        root=args.root,
-        intent_spec=intent,
-        ralplan=ralplan,
-        output_dir=args.output,
-        revision=args.revision,
-        models=models,
-        prior_guards=prior_guards,
-        epoch_handoff=epoch_handoff,
-        bayesian_priors=priors,
-        extra_visuals=extra_vis,
-        review_notes=rn_arg,
-        condition_diff=getattr(args, 'condition_diff', None),
-        previous_dossier=getattr(args, 'previous_dossier', None),
-        max_ambiguity_permille=args.max_ambiguity_permille,
-        min_dimension_clarity_permille=args.min_dimension_clarity_permille,
-        min_reserve_permille=args.min_reserve_permille,
-        skip_interview=bool(args.skip_interview),
-        progress_out=args.progress_out,
-    )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if rn_arg is not None and 'review-notes' in str(exc):
+            raise ValueError(f'[--review-notes] {exc}') from exc
+        raise
     missing = [flag for flag, value in (('--review-notes', args.review_notes), ('--visuals-dir', args.visuals_dir)) if value is None]
     if missing:
         from ..i18n import tr as translate
@@ -704,7 +684,7 @@ def _schema_cmd(args: Any) -> int:
         args.validate,
         instance,
         plan=plan,
-        models=models,
+        models=None if chip_review is not None else models,
         work_id=args.work,
         eligible_donors=donors,
         review_context=load_json(args.review_context) if args.review_context is not None and args.validate in ('critic_review', 'challenger_review') else None,

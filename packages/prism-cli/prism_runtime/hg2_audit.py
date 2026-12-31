@@ -62,7 +62,7 @@ def _inspect(root, run, data, raw, *, chip_models=None):
     if canonical(raw_budget_snap) != canonical(raw_budget_state):
         raise ValueError('unexpected foreground Work review [agent_budget]: snapshot and state budgets differ')
     budget_hard = raw_budget_state.get('agentLaunches', {}).get('hard') if isinstance(raw_budget_state, dict) else None
-    allowed_budgets = (1,) if chip_models is None else (1, 3)
+    allowed_budgets = (1,) if chip_models is None else (1, 2, 3)
     if (
         type(budget_hard) is not int
         or budget_hard not in allowed_budgets
@@ -88,6 +88,28 @@ def _inspect(root, run, data, raw, *, chip_models=None):
             f'unexpected foreground Work review [agent_sessions]: expected {launches} sessions, actual {len(sessions_all) if isinstance(sessions_all, list) else type(sessions_all).__name__}'
         )
 
+    actual_prior = None
+    if launches > 1:
+        actual_prior = result['report'].get('prior_attempts')
+        if (
+            chip_models is None
+            or result['report'].get('attempts_used') != launches
+            or not isinstance(actual_prior, list)
+            or len(actual_prior) != launches - 1
+        ):
+            raise ValueError('different Work review output [prior_attempts]')
+        for p_idx, p_item in enumerate(actual_prior):
+            fields(p_item, {'attempt', 'response', 'errors'}, 'prior_attempt')
+            if type(p_item['attempt']) is not int or p_item['attempt'] != p_idx + 1:
+                raise ValueError('different Work review output [prior_attempts]')
+            p_errs = p_item['errors']
+            if (
+                not isinstance(p_errs, list)
+                or not (1 <= len(p_errs) <= 64)
+                or any(not isinstance(e, str) or not e or '\n' in e or '\r' in e for e in p_errs)
+            ):
+                raise ValueError('different Work review output [prior_attempts]')
+
     entries = journal['completed']
     agent_keys: list[str] = []
     raw_attempts: list[dict] = []
@@ -104,10 +126,7 @@ def _inspect(root, run, data, raw, *, chip_models=None):
                 or not isinstance(session['sessionId'], str) or not session['sessionId'].strip()):
             raise ValueError(f'unexpected Work reviewer [session]: invalid session on attempt {idx + 1}')
         seen_sessions.append(session)
-        if idx == 0:
-            instruction, separator, payload_txt = agent['prompt'].partition('\n')
-        else:
-            instruction, separator, payload_txt = agent['prompt'].rpartition('\n')
+        instruction, separator, payload_txt = agent['prompt'].rpartition('\n')
         if not separator or not payload_txt.startswith('{') or '\n' in payload_txt:
             raise ValueError(f'different reviewer prompt or measurement on attempt {idx + 1}')
         parsed_prompt_data = parse_json(payload_txt.encode())
@@ -115,14 +134,32 @@ def _inspect(root, run, data, raw, *, chip_models=None):
             if instruction != expected_instruction or canonical(parsed_prompt_data) != canonical(data['facts']):
                 raise ValueError('different reviewer prompt or measurement')
         else:
-            if not instruction.startswith(expected_instruction + '\n'):
+            assert actual_prior is not None
+            prev_errs = actual_prior[idx - 1]['errors']
+            allowed_instructions = {
+                '\n'.join([
+                    expected_instruction,
+                    f'SCHEMA REPAIR REQUIRED (attempt {idx}/{max_r}):',
+                    'Fix ONLY the schema/reference errors below. NEVER change verdict, recommendation, integrity_checks booleans, waivers, or finding id/severity/basis/node/category/summary.',
+                    'For unwaived findings set waiver_id to null (never "X" or "KEEP"). Every false integrity check needs >= 1 valid finding ID in integrity_finding_ids.',
+                    *(f'- {m}' for m in prev_errs[:8]),
+                ])
+                for max_r in (1, 2)
+                if idx <= max_r
+            }
+            if instruction not in allowed_instructions:
                 raise ValueError(f'different reviewer repair instruction on attempt {idx + 1}')
+            fields(
+                parsed_prompt_data,
+                {'facts', 'facts_sha256', 'repair_attempt', 'previous_response', 'validation_errors'},
+                'repair_prompt',
+            )
             if (
-                not isinstance(parsed_prompt_data, dict)
-                or parsed_prompt_data.get('facts_sha256') != data['facts_sha256']
-                or canonical(parsed_prompt_data.get('facts')) != canonical(data['facts'])
-                or parsed_prompt_data.get('repair_attempt') != idx
-                or canonical(parsed_prompt_data.get('previous_response')) != canonical(raw_attempts[idx - 1])
+                parsed_prompt_data['facts_sha256'] != data['facts_sha256']
+                or canonical(parsed_prompt_data['facts']) != canonical(data['facts'])
+                or parsed_prompt_data['repair_attempt'] != idx
+                or canonical(parsed_prompt_data['previous_response']) != canonical(raw_attempts[idx - 1])
+                or canonical(parsed_prompt_data['validation_errors']) != canonical(prev_errs)
             ):
                 raise ValueError(f'unbound reviewer repair prompt on attempt {idx + 1}')
         agent_keys.append(key)
@@ -132,6 +169,8 @@ def _inspect(root, run, data, raw, *, chip_models=None):
         raise ValueError('unexpected Work reviewer [agent_configs]: mismatch against executed agents')
     if canonical(sessions_all) != canonical(seen_sessions):
         raise ValueError('unexpected Work reviewer [sessions_mismatch]')
+    if len({s['sessionId'] for s in seen_sessions}) != launches:
+        raise ValueError('unexpected Work reviewer [session_reuse]: distinct sessionId required per attempt')
 
     audit = result['report']['audit']
     if chip_models is None:
@@ -139,6 +178,12 @@ def _inspect(root, run, data, raw, *, chip_models=None):
     else:
         from prism_core.hg2_dossier import validate_reviewer_audit, verify_hg2_audit_repair_invariance
         from prism_core.schemas import validate_structured_output
+        final_check = validate_structured_output(
+            'hg2_reviewer_audit', audit, models=models, chip_review=data,
+        )
+        if not final_check['valid']:
+            msgs = '; '.join(e.get('message', 'invalid') for e in final_check.get('errors', []))
+            raise ValueError(f'invalid HG2 reviewer audit: {msgs}')
         validate_reviewer_audit(audit, models, data['facts']['layer0'])
         verify_hg2_audit_repair_invariance(
             raw_attempts,
@@ -148,7 +193,7 @@ def _inspect(root, run, data, raw, *, chip_models=None):
             is_valid_attempt=lambda cand: (
                 isinstance(cand, dict)
                 and validate_structured_output(
-                    'hg2_reviewer_audit', cand, models=models, layer0=data['facts']['layer0'],
+                    'hg2_reviewer_audit', cand, models=models, chip_review=data,
                 )['valid']
             ),
         )
@@ -156,16 +201,8 @@ def _inspect(root, run, data, raw, *, chip_models=None):
     report: dict = {'schema': kind, 'request_sha256': request_sha,
                     'facts_sha256': data['facts_sha256'], 'audit': audit}
     if launches > 1:
-        actual_prior = result['report'].get('prior_attempts')
-        if (
-            result['report'].get('attempts_used') != launches
-            or not isinstance(actual_prior, list)
-            or len(actual_prior) != launches - 1
-            or any(
-                not isinstance(item, dict) or canonical(item.get('response')) != canonical(raw_attempts[i])
-                for i, item in enumerate(actual_prior)
-            )
-        ):
+        assert actual_prior is not None
+        if any(canonical(actual_prior[i]['response']) != canonical(raw_attempts[i]) for i in range(launches - 1)):
             raise ValueError('different Work review output [prior_attempts]')
         report['attempts_used'] = launches
         report['prior_attempts'] = actual_prior

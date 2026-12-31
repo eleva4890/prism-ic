@@ -33,6 +33,13 @@ def selected(home, run, measurement, *, work_review=False):
                 'expected a standalone Work or chip review')
         snap = load_json(run / 'snapshot.json')
         st = parse_metadata(read_file(run / 'state.json'))
+        require(st.get('workflowName') == 'tapeout-gate' and snap.get('metadata', {}).get('name') == 'tapeout-gate',
+                f'workflow_name: expected tapeout-gate, actual {st.get("workflowName")!r}')
+        require(snap.get('launchMode') == 'foreground' and st.get('delivery', {}).get('mode') == 'foreground',
+                'launch_mode: expected foreground')
+        b_hard = st.get('budget', {}).get('agentLaunches', {}).get('hard') if isinstance(st.get('budget'), dict) else None
+        require(type(b_hard) is int and b_hard in (1, 2, 3),
+                f'agent_budget: expected hard in (1, 2, 3), actual {st.get("budget")!r}')
         require(snap.get('tools') == [],
                 f'foreground_tools: expected [] (start Pi with --tools workflow), actual {snap.get("tools")!r}')
         require(st.get('scriptCalls', []) == [],
@@ -62,7 +69,7 @@ def selected(home, run, measurement, *, work_review=False):
     for path in dirs + files:
         info = path.lstat()
         require(path.resolve(strict=True) == path and info.st_uid == os.geteuid()
-                and not info.st_mode & 0o007
+                and not info.st_mode & 0o027
                 and (path.is_dir() if path in dirs else path.is_file() and info.st_nlink == 1),
                 'expected direct controller-owned paths')
     return dirs, files

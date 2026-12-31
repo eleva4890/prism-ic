@@ -55,7 +55,12 @@ export default function extension(pi: ExtensionAPI) {
     }
   }
   const functions = { prismPreHg1Ralplan, prismSkeletonGate, prismRefineBlock, prismDistillEpoch, prismTapeoutGate };
-  setActiveToolsReader(() => pi.getActiveTools());
+  setActiveToolsReader(() => {
+    const active = pi.getActiveTools();
+    const all = (pi as unknown as { getAllTools?: () => { name: string; exposure?: string }[] }).getAllTools?.() ?? [];
+    const extra = all.filter(t => t && (t.exposure === 'codemode' || t.exposure === 'deferred')).map(t => t.name);
+    return Array.from(new Set([...active, ...extra]));
+  });
   registerWorkflowExtension({ ...metadata, source: import.meta.url, functions, ...prismGuardHooks });
   registerDashboard(pi);
   let welcomed = false;

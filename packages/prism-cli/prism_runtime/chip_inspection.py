@@ -83,8 +83,10 @@ def package_review(args, report):
         oracle = Revision.at(root, commit_sha(revision)).read_head()
     if oracle_tree_digest(oracle) != dag.get('oracle_tree_sha256'):
         raise ValueError('requested audit source differs from measured oracle')
+    from .chip_audit import bound_audit_sources
+    bound_sources = bound_audit_sources(files, oracle, amended=bool(dag.get('applied_amendments')))
     facts = _facts(layer, files, oracle, manifest, root=root)
-    data = audit_request(facts, oracle, args.audit_source or [], cfg['models'], args.audit_engine_sha, cfg['ci_sha'])
+    data = audit_request(facts, bound_sources, args.audit_source or [], cfg['models'], args.audit_engine_sha, cfg['ci_sha'])
     raw = canonical(data)
     with os.fdopen(os.open(request_out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as stream:
         stream.write(raw)
