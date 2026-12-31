@@ -5,8 +5,8 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-22c55e"></a>
-  <a href="https://github.com/eleva4890/prism-ic/releases/tag/v5.3.3"><img alt="PRISM Rev.5.3.3 Alpha" src="https://img.shields.io/badge/release-Rev.5.3.3%20Alpha-b45309"></a>
-  <img alt="Generic chip flow: Epoch 1" src="https://img.shields.io/badge/chip-Epoch%201-306895">
+  <a href="https://github.com/eleva4890/prism-ic/releases/tag/v5.4.0"><img alt="PRISM Rev.5.4 Alpha" src="https://img.shields.io/badge/release-Rev.5.4%20Alpha-b45309"></a>
+  <img alt="Generic chip flow: Epoch 1–2" src="https://img.shields.io/badge/chip-Epoch%201%E2%80%932-306895">
   <img alt="Isolation: Rootless Docker" src="https://img.shields.io/badge/isolation-rootless%20docker-0ea5e9">
   <img alt="Formal Proofs: Lean 4" src="https://img.shields.io/badge/formal%20proofs-Lean%204%20(HG1%20%C2%B7%20HG2%20%C2%B7%20Budget%20%C2%B7%20DAG)-2dd4bf">
   <img alt="Strict signing: YubiKey WebAuthn" src="https://img.shields.io/badge/Strict-YubiKey%20WebAuthn-f59e0b">
@@ -27,7 +27,7 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-**Rev.5.3.3 is an alpha release for evaluation.** Use the synthetic examples to explore designs and try the HG1 and HG2 reviews. The full workflow from design kickoff to fabrication submission has yet to be demonstrated on a real chip. [What has been tested](#current-scope)
+**Rev.5.4 is an alpha release for evaluation.** Use the synthetic examples to explore designs and try the HG1 and HG2 reviews. The full workflow from design kickoff to fabrication submission has yet to be demonstrated on a real chip. [What has been tested](#current-scope)
 
 [![PRISM dashboard showing W_frontend passing, the physical budget check on hold and submission blocked](docs/images/dashboard-en.png)](docs/images/dashboard-en.png)
 
@@ -74,7 +74,7 @@ Bringing AI agents into mixed-signal IC design exposes teams to two opposite fai
 5. **Walking Skeleton (`G1`), Physical Reserves & Exploration Limits**:
    Every `Work` unlock path is dominated by `G1_walking_skeleton`—verifying a minimal executable functional model and its connections, the PDK/EDA toolchain path, positive/negative verifier defect controls, and physical feasibility before block exploration begins. Exact integer physical budgets (`Sum` / `RSS`) protect a 15% reserve by default (alternatives require a frozen rationale in `reserve_policy`), while authenticated out-of-repo ledgers enforce per-Work attempt limits and exit criteria (CPU time is recorded as advisory reference).
 6. **Explicit 3-Tier Loops on the DAG (Bayesian Uncertainty Reduction & Regret Minimization)**:
-   Three nested loops refine designs without introducing cycles into the outer DAG: **Micro Loop** (intra-Work sizing & schematic↔PEX iteration logged to an external hash-chained Trial Ledger), **Meso Loop** (bounded Level-1 inter-Work physical budget slack transfer accounting for downstream `Stale` rework cost), and **Macro Loop** (cross-Epoch topology pivot, EDV guard distillation, and killer-corner prior calibration). Loop continuation and escalation are governed by conjugate Bayesian uncertainty reduction and **Expected Regret Minimization** ($\Delta \mathfrak{R} = \text{EVI} - c$). *(In the current alpha, formal generic `chip` freezes target Epoch 1; cross-Epoch Macro transitions are exercised on reference and Mock designs.)*
+   Three nested loops refine designs without introducing cycles into the outer DAG: **Micro Loop** (intra-Work sizing & schematic↔PEX iteration logged to an external hash-chained Trial Ledger), **Meso Loop** (bounded Level-1 inter-Work physical budget slack transfer accounting for downstream `Stale` rework cost), and **Macro Loop** (cross-Epoch topology pivot, EDV guard distillation, and killer-corner prior calibration). Loop continuation and escalation are governed by conjugate Bayesian uncertainty reduction and **Expected Regret Minimization** ($\Delta \mathfrak{R} = \text{EVI} - c$). *(In the current alpha, formal generic `chip` freezes cover Epoch 1 and a signed Epoch 1 → 2 transition; Epoch 3 and beyond remain held.)*
 7. **Strict Subagent Privilege Separation**:
    Zero-trust boundaries separate every role: **Architect** (read-only strategy, `SearchCharter`, and donor proposals — no code edits or self-approval), **Builder** (unprivileged disposable worker strictly confined to its assigned `workspace/cells/<WorkID>/` `write_scope`), **Reviewer** (read-only **mandatory cross-vendor** auditor with `BLOCK` / `ESCALATE` and dissent authority only — never Approve authority), and **Verifier / CI** (deterministic non-LLM measurement and checking).
 
@@ -137,7 +137,7 @@ flowchart LR
 ## Basic Workflow
 
 1. **Try the zero-dependency [local demo](#quick-start)**: Experience Atomic Gate budget overflow detection across corners and post-fix remeasurement without a chip repository, Pi, EDA tools, or model credentials.
-2. **Create a dedicated chip repository**: Follow [Agent Onboarding](docs/agent-onboarding.md) to clone the [chip template](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.3.3), keeping chip-specific PDKs, verifiers (`verify/`), design contracts (`governance/`), and DUTs (`workspace/cells/<WorkID>/`) in the chip repo while PRISM Core stays chip-agnostic ([Bootstrap](BOOTSTRAP.md) is for `Mock` and fixed `undine` reference designs only).
+2. **Create a dedicated chip repository**: Follow [Agent Onboarding](docs/agent-onboarding.md) to clone the [chip template](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.4.0), keeping chip-specific PDKs, verifiers (`verify/`), design contracts (`governance/`), and DUTs (`workspace/cells/<WorkID>/`) in the chip repo while PRISM Core stays chip-agnostic ([Bootstrap](BOOTSTRAP.md) is for `Mock` and fixed `undine` reference designs only).
 3. **Review and freeze the design contract (HG1)**: Disambiguate requirements with `prism interview-check` and diagnose verifier controls and contract gaps with `prism hg1-precheck`. After `prism ralplan-evidence` and cross-vendor deliberation complete, generate the review dossier with `prism hg1-dossier`. Dissent may remain open for human review; kickoff requires explicit acceptance of serious objections and unresolved assumptions plus an out-of-repo signature.
 4. **Explore autonomously and review the final candidate (HG2)**: After activation and [signed verifier distribution](docs/rev51-design-contract.md), Builders edit strictly inside `write_scope` while isolated frozen verifiers enforce Atomic Gates and [physical budgets / Level 1 ECO](packages/prism-cli/examples/atomic/BUDGET.md). At [HG2](docs/hg2.md), primary candidate evidence and obligation closure feed independent audit and sovereign human sign-off.
 
@@ -221,17 +221,18 @@ Formal HG1 design-contract freeze and Work release in generic `chip` mode cover 
 | **HG1** · Design Contract Freeze | Mandatory automated checks pass and independent deliberation finishes—even when reviewer dissent remains open. | Kickoff requires explicit owner acceptance of serious objections and unresolved assumptions. Only proposals adopted into the contract become verification obligations. |
 | **HG2** · Tapeout Readiness | Cross-checks measurements across every frozen condition and primary evidence satisfying each obligation's closure criteria on the final candidate. | Missing mandatory evidence blocks submission. Passing a related check alone never closes an individual obligation. |
 
-### Rev.5.3.3 assurance scope
+### Rev.5.4 assurance scope
 
-**HG2 remeasurement verifies byte-identical final GDS, extracted netlists, and ordinary measurement source files.** Even an altered internal timestamp breaks parity. Numeric tolerances apply only to quantities frozen in the contract, and any flip in pass/fail outcome remains a mismatch even within tolerance.
+**HG2 remeasurement verifies byte-identical final GDS and ordinary measurement source files, while SPICE PEX netlists re-extracted from an identical GDS with passing independent LVS are reconciled only under strict zero-drift electrical equivalence (`pex_policy`).** Numeric tolerances apply only to quantities frozen in the contract, and any flip in pass/fail outcome remains a mismatch even within tolerance.
 
 - **Verdicts and physical margins**: The decision view prioritizes confirmed violations and zero-margin passes (measurements sitting right on the specification limit). Paired upper/lower limits sharing a unit, window, and calculation are compared on a common scale.
 - **Incomplete coverage**: Violations observed in a partial sweep are displayed alongside the remaining untested conditions. Stale results and measurements without confirmed verifier qualification remain reference-only.
 - **Four distinct coverage ratios**: Check execution, measurement validity, mandatory requirement pass rate, and HG1 traceability use separate denominators (planned condition checks, planned condition measurements, mandatory contract requirements, and traceable HG1 requirements, respectively). Unmatched source records render a ratio uncomputable (`算出不能` / unavailable), and Evidence Graph claims are counted separately from contract requirements.
+- **Audit pipeline and review hardening**: Multi-axis / 2D sweep deduplication avoids duplicate scorecard rows while HG2 Chapter 7 displays assigned `Waiver` IDs. Pre-launch `prism launch --work-review --dry-run` and `handoff --dry-run` verify isolation and intake prerequisites before inference; HG2 audit findings require `basis` (`counterexample` / `insufficient_evidence`) and subset integrity links; bounded structural/reference repair recomputes diagnostics independently at the Gatekeeper; and audit context packing fails closed above 256 KiB with hash-bound excerpts (`governance/`, `:Lstart-Lend`, `#symbol`) and canonical `--review-notes` verification.
 
 Fresh installation and upgrade checks in isolated WSL environments verified synchronization and offline Pi startup with one-time approval (`--approve`) without altering persistent trust settings. Framework regression tests and template integrity checks do not substitute for physical EDA measurements or hardware signing on a derived chip.
 
-[Rev.5.3.3 distribution pins](https://github.com/eleva4890/prism-ic/releases/tag/v5.3.3) · [Chip template](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.3.3) · [Resume baselines and migration](docs/rev53-release.md)
+[Rev.5.4 distribution pins](https://github.com/eleva4890/prism-ic/releases/tag/v5.4.0) · [Chip template](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.4.0) · [Resume baselines and migration](docs/rev53-release.md)
 
 ### Checks performed on Rev.5.3.2
 
