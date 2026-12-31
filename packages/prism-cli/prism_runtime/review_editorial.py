@@ -54,6 +54,16 @@ def mapped(view, key, sources):
 def tasks(view, ssot, manifest, audit):
     src = list(records(manifest, ssot, audit))
     notes = mapped(view, 'items', [r[0] for r in src])
+    waivers = (audit or {}).get('waivers') or []
+    source_counts = Counter(
+        w['source'] for w in waivers
+        if isinstance(w, dict) and isinstance(w.get('source'), str) and isinstance(w.get('id'), str)
+    )
+    waiver_by_source = {
+        w['source']: w['id'] for w in waivers
+        if isinstance(w, dict) and isinstance(w.get('source'), str) and isinstance(w.get('id'), str)
+        and source_counts[w['source']] == 1
+    }
     counts = dict.fromkeys(categories(), 0)
     items = []
     for ref, role, r, active in src:
@@ -68,7 +78,9 @@ def tasks(view, ssot, manifest, audit):
             kind = 'unknown'
         if active:
             counts[kind] += 1
-        items.append(dict(ref=ref, role=role, active=active, kind=kind, record=r, note=n))
+        raw_wid = r.get('waiver_id') if isinstance(r, dict) else None
+        wid = raw_wid.strip() if isinstance(raw_wid, str) and raw_wid.strip() else waiver_by_source.get(ref)
+        items.append(dict(ref=ref, role=role, active=active, kind=kind, record=r, note=n, waiver_id=wid))
     return items, counts
 
 
