@@ -6,9 +6,10 @@ import json
 import re
 from typing import Any
 
-from .canonical import commit_sha, digest, fields, hex_digest
+from .canonical import canonical, commit_sha, digest, fields, hex_digest
 from .contract_changes import classify as classify_contract_changes
-from .design_contract import _margin, statistics
+from .dag import Node, compile_dag
+from .design_contract import _margin, condition_values, statistics
 from .obligations import archive_matches, document_matches
 from .plan import (
     EPOCH_LINEAGE_SCHEMA as EPOCH_LINEAGE_SCHEMA,
@@ -36,7 +37,12 @@ _INFRA_BLOCKER_PREFIXES = (
     'HG1 Freeze was not cryptographically verified',
     'check_binding',
 )
-_TOOL_ERROR_MARKERS = ('error', 'timeout', 'crash', 'aborted', 'nonconverged', 'non-converged', 'unconverged', 'parse_error', 'exception')
+_TOOL_ERROR_RE = re.compile(
+    r'\b(error|timeout|timed out|crash|crashed|aborted|nonconverged|non-converged|'
+    r'non-convergence|nonconvergence|unconverged|parse_error|exception|segfault|oom)\b',
+    re.IGNORECASE,
+)
+_FAIL_STAGE_RE = re.compile(r'^FAIL\s*\(([^)]+)\)$')
 _UNMEASURED_MARKERS = ('missing', 'pending', 'n/a', 'unverified', 'unknown', 'skipped', 'not_run')
 _INT_RE = re.compile(r'^[+-]?\d+$')
 _LIMIT_RE = re.compile(r'^(<=|>=|<|>|==)\s*([+-]?\d+)$')
@@ -102,12 +108,32 @@ def _is_int_limit_violated(limit_str: str, measured_str: str) -> bool:
     return val != bound
 
 
+def _is_tool_error_text(val: str) -> bool:
+    return bool(_TOOL_ERROR_RE.search(val))
+
+
+def _blocker_node_id(btxt: str) -> str | None:
+    if ' failed Atomic Gate:' in btxt:
+        return btxt.split(' failed Atomic Gate:', 1)[0].strip() or None
+    if ' integration gate failed:' in btxt:
+        return btxt.split(' integration gate failed:', 1)[0].strip() or None
+    if ':' in btxt:
+        head = btxt.split(':', 1)[0].strip()
+        if ' ' not in head:
+            return head or None
+    return None
+
+
 def _has_infra_disqualifier(layer0_ci: dict[str, Any]) -> list[str]:
     reasons: list[str] = []
     if layer0_ci.get('hg1_freeze_intact') is not True:
         reasons.append('hg1_freeze_not_intact')
     if layer0_ci.get('diagnostic_reused_receipts'):
         reasons.append('diagnostic_reused_receipts')
+    known_checks: dict[str, set[str]] = {}
+    for chk in layer0_ci.get('must_checks') or []:
+        if isinstance(chk, dict) and chk.get('contract_id') and chk.get('metric'):
+            known_checks.setdefault(str(chk['contract_id']), set()).add(str(chk['metric']))
     for blk in layer0_ci.get('hard_blockers') or []:
         btxt = str(blk)
         blow = btxt.lower()
@@ -117,6 +143,9 @@ def _has_infra_disqualifier(layer0_ci: dict[str, Any]) -> list[str]:
             reasons.append(btxt[:160])
         elif 'pex_policy: parse_error' in blow or 'pex_policy: duplicate .subckt' in blow:
             reasons.append(btxt[:160])
+        elif ((' failed Atomic Gate:' in btxt or ' integration gate failed:' in btxt)
+              and _is_tool_error_text(btxt.split(':', 1)[1])):
+            reasons.append(btxt[:160])
     re_ev = layer0_ci.get('review_evidence') or {}
     pex_diag = re_ev.get('pex_diagnostics') or {}
     if isinstance(pex_diag, dict) and pex_diag.get('parse_errors'):
@@ -124,16 +153,46 @@ def _has_infra_disqualifier(layer0_ci: dict[str, Any]) -> list[str]:
     for node in layer0_ci.get('nodes') or []:
         if not isinstance(node, dict):
             continue
+        nid = str(node.get('id') or '')
+        exec_out = node.get('execution_outcomes')
+        if isinstance(exec_out, dict):
+            if exec_out.get('oracle_status') == 'infra_error':
+                reasons.append(f'infra_error:{nid}')
+            for ck, cv in sorted((exec_out.get('checks') or {}).items()):
+                if cv == 'infra_error':
+                    reasons.append(f'infra_error:{nid}.{ck}')
         for stage in ('formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim'):
-            val = str(node.get(stage) or '').lower()
-            if any(tok in val for tok in _TOOL_ERROR_MARKERS):
-                reasons.append(f'tool_error:{node.get("id")}.{stage}')
+            raw_val = str(node.get(stage) or '').strip()
+            fm = _FAIL_STAGE_RE.fullmatch(raw_val)
+            if fm:
+                items = [x.strip() for x in fm.group(1).split(',') if x.strip()]
+                if items and all(x in known_checks.get(nid, set()) for x in items):
+                    # Structured `FAIL (check_name)` referencing declared checks (e.g. `gain_error`) is a design failure (P1-11).
+                    continue
+                if any(_is_tool_error_text(x) for x in items):
+                    reasons.append(f'tool_error:{nid}.{stage}')
+                continue
+            if _is_tool_error_text(raw_val):
+                reasons.append(f'tool_error:{nid}.{stage}')
     return reasons
+
+
+def _effective_amendment_pins(layer0_ci: dict[str, Any], base_plan_sha: str) -> tuple[str, str]:
+    eff_plan_sha = base_plan_sha
+    eff_oracle_sha = ''
+    for ch in layer0_ci.get('oracle_amendments') or []:
+        if isinstance(ch, dict):
+            if isinstance(ch.get('new_plan_sha256'), str) and ch['new_plan_sha256']:
+                eff_plan_sha = ch['new_plan_sha256']
+            if isinstance(ch.get('new_oracle_tree_sha256'), str) and ch['new_oracle_tree_sha256']:
+                eff_oracle_sha = ch['new_oracle_tree_sha256']
+    return eff_plan_sha, eff_oracle_sha
 
 
 def _extract_contract_requirement_witnesses(
     layer0_ci: dict[str, Any],
     *,
+    manifest: dict[str, Any] | None = None,
     witnesses: list[dict[str, Any]],
     unassessed: list[str],
     disqualifiers: list[str],
@@ -150,32 +209,72 @@ def _extract_contract_requirement_witnesses(
     reqs = contract.get('requirements')
     if not isinstance(reqs, dict):
         return
+    if 'design_contract_sha256' in re_ev and digest(contract) != re_ev.get('design_contract_sha256'):
+        disqualifiers.append('design_contract_sha256_mismatch')
+        return
+    parent_hg1 = layer0_ci.get('parent_hg1') or (manifest or {}).get('parent_hg1') or {}
+    base_plan_sha = str(parent_hg1.get('plan_sha256') or '')
+    expected_cand = str(layer0_ci.get('worktree_ref') or (manifest or {}).get('worktree_ref') or '')
+    expected_frozen = str(re_ev.get('frozen_commit') or '')
+    eff_plan_sha, eff_oracle_sha = _effective_amendment_pins(layer0_ci, base_plan_sha)
+    if not isinstance(archive, dict):
+        unassessed.append('measurement_archive_missing')
+        return
+    if (
+        not archive_sha
+        or digest(archive) != archive_sha
+        or (expected_cand and archive.get('candidate_commit') != expected_cand)
+        or (expected_frozen and archive.get('frozen_commit') != expected_frozen)
+        or (base_plan_sha and archive.get('plan_sha256') != base_plan_sha)
+        or (eff_oracle_sha and archive.get('oracle_tree_sha256') != eff_oracle_sha)
+    ):
+        disqualifiers.append('unbound_measurement_archive')
+        return
     pseudo_report = {
-        'frozen_commit': re_ev.get('frozen_commit'),
-        'candidate_commit': '',
-        'plan_sha256': '',
-        'oracle_tree_sha256': '',
+        'frozen_commit': archive.get('frozen_commit'),
+        'candidate_commit': archive.get('candidate_commit'),
+        'plan_sha256': archive.get('plan_sha256'),
+        'effective_plan_sha256': eff_plan_sha or archive.get('plan_sha256'),
+        'oracle_tree_sha256': archive.get('oracle_tree_sha256'),
         'artifact_manifest_sha256': archive_sha,
     }
-    if isinstance(archive, dict):
-        for k in ('frozen_commit', 'candidate_commit', 'plan_sha256', 'oracle_tree_sha256'):
-            if isinstance(archive.get(k), str):
-                pseudo_report[k] = archive[k]
-    archive_ok = isinstance(archive, dict) and archive_matches(archive, pseudo_report, archive_sha)
+    if not archive_matches(archive, pseudo_report, archive_sha):
+        disqualifiers.append('invalid_measurement_archive')
+        return
+    tols_raw = re_ev.get('measurement_tolerances')
+    tols: dict[str, Any] = tols_raw if isinstance(tols_raw, dict) else {}
     for rid, rule in sorted(reqs.items()):
         if not isinstance(rule, dict):
             continue
         node = str(rule.get('node') or '')
         doc = docs.get(node)
-        if not isinstance(doc, dict) or not document_matches(doc, node, pseudo_report):
+        if not isinstance(doc, dict):
             unassessed.append(f'requirement:{rid}')
+            continue
+        if not document_matches(doc, node, pseudo_report):
+            disqualifiers.append(f'unbound_review_document:{node}')
             continue
         rows = (doc.get('requirements') or {}).get(rid)
         if not isinstance(rows, dict):
             unassessed.append(f'requirement:{rid}')
             continue
+        rule_conds = rule.get('conditions') or {}
+        if set(rows) - set(rule_conds):
+            disqualifiers.append(f'requirement_unexpected_conditions:{rid}')
+            continue
+        vec_sha = None
+        if rule.get('evidence_format') == 'condition-values/v1':
+            if set(rows) != set(rule_conds):
+                unassessed.append(f'requirement:{rid}:incomplete_vector')
+                continue
+            try:
+                vec_sha = digest(condition_values(rule, rows))
+            except (ValueError, KeyError, TypeError):
+                disqualifiers.append(f'requirement_vector_invalid:{rid}')
+                continue
         rule_sha = digest(rule)
-        for cid, point in sorted((rule.get('conditions') or {}).items()):
+        arch_files = ((archive.get('nodes') or {}).get(node) or {}).get('files') or {}
+        for cid, point in sorted(rule_conds.items()):
             row = rows.get(cid)
             if not isinstance(row, dict):
                 unassessed.append(f'requirement:{rid}.{cid}')
@@ -191,17 +290,19 @@ def _extract_contract_requirement_witnesses(
             if not isinstance(used_id, list) or any(i not in (rule.get('idealizations') or []) for i in used_id):
                 disqualifiers.append(f'requirement_idealization:{rid}.{cid}')
                 continue
-            if not archive_ok:
-                unassessed.append(f'requirement:{rid}.{cid}:archive_unverified')
-                continue
-            # Verify raw evidence file exists and matches the archived SHA.
-            arch_files = ((archive.get('nodes') or {}).get(node) or {}).get('files') or {} if isinstance(archive, dict) else {}
+            req_ev_name = rule.get('evidence')
             fname = str(row.get('file') or '')
+            if not isinstance(req_ev_name, str) or not req_ev_name or fname != req_ev_name:
+                disqualifiers.append(f'wrong_evidence_file:{rid}.{cid}')
+                continue
             fsha = str(row.get('sha256') or '')
             meta = arch_files.get(fname) if isinstance(arch_files, dict) else None
-            if not (isinstance(meta, dict) and meta.get('sha256') == fsha and meta.get('bytes', 0) > 0):
-                # Fallback check via measured_file shape if present in review_doc
-                unassessed.append(f'requirement:{rid}.{cid}:unarchived')
+            if (not isinstance(meta, dict) or meta.get('relpath') != f'{node}/{fname}'
+                    or meta.get('sha256') != fsha or meta.get('bytes', 0) <= 0):
+                disqualifiers.append(f'unarchived_or_mismatched_evidence:{rid}.{cid}')
+                continue
+            if vec_sha is not None and fsha != vec_sha:
+                disqualifiers.append(f'vector_sha_mismatch:{rid}.{cid}')
                 continue
             try:
                 margin = statistics(rule, row.get('samples')) if 'mc' in rule else _margin(rule, row.get('value'))
@@ -209,6 +310,42 @@ def _extract_contract_requirement_witnesses(
                 unassessed.append(f'requirement:{rid}.{cid}:invalid_sample')
                 continue
             if margin < 0:
+                if 'independent_method' in rule:
+                    second = row.get('independent')
+                    in_name = rule.get('independent_input', req_ev_name)
+                    in_meta = arch_files.get(in_name) if isinstance(arch_files, dict) else None
+                    if (not isinstance(second, dict) or second.get('valid') is not True
+                            or second.get('method') != rule.get('independent_method')
+                            or second.get('command') != rule.get('independent_cmd')
+                            or second.get('contract_sha256') != rule_sha
+                            or digest(second.get('point')) != digest(point)
+                            or not isinstance(second.get('idealizations'), list)
+                            or any(i not in (rule.get('idealizations') or []) for i in second['idealizations'])
+                            or not isinstance(in_meta, dict)
+                            or second.get('input_sha256') != in_meta.get('sha256')
+                            or ('independent_input' in rule and in_meta.get('sha256') == fsha)):
+                        disqualifiers.append(f'invalid_independent_counterexample:{rid}.{cid}')
+                        continue
+                    sec_file = str(second.get('file') or '')
+                    sec_meta = arch_files.get(sec_file) if isinstance(arch_files, dict) else None
+                    if (not isinstance(sec_meta, dict) or sec_meta.get('relpath') != f'{node}/{sec_file}'
+                            or sec_meta.get('sha256') != second.get('sha256') or sec_meta.get('bytes', 0) <= 0):
+                        disqualifiers.append(f'unarchived_independent_counterexample:{rid}.{cid}')
+                        continue
+                    try:
+                        other_m = statistics(rule, second.get('samples')) if 'mc' in rule else _margin(rule, second.get('value'))
+                        if 'mc' in rule:
+                            diff_ok = abs(other_m - margin) == 0
+                        elif rule.get('direction') == 'enum':
+                            diff_ok = second.get('value') == row.get('value')
+                        else:
+                            tol = tols.get(f'{node}.{rule.get("metric")}', 0)
+                            diff_ok = type(tol) is int and abs(second['value'] - row['value']) <= tol
+                    except (ValueError, KeyError, TypeError):
+                        diff_ok = False
+                    if other_m >= 0 or not diff_ok:
+                        disqualifiers.append(f'independent_disagrees:{rid}.{cid}')
+                        continue
                 witnesses.append({
                     'kind': 'contract_requirement_violation',
                     'node': node,
@@ -247,18 +384,23 @@ def extract_chip_pivot_witnesses(manifest: dict[str, Any]) -> dict[str, Any]:
     if layer0_ci.get('all_can_tapeout') is True:
         disqualifiers.append('candidate_already_tapeout_ready')
 
-    # 1. Validated design_contract requirement violations (strict valid=True + archive SHA check)
+    # 1. Validated design_contract requirement violations (strict valid=True + archive SHA + independent check)
     _extract_contract_requirement_witnesses(
-        layer0_ci, witnesses=witnesses, unassessed=unassessed, disqualifiers=disqualifiers,
+        layer0_ci, manifest=manifest, witnesses=witnesses, unassessed=unassessed, disqualifiers=disqualifiers,
     )
 
-    # 2. Must checks (exact measured 'Fail' or integer physical-budget violation; excludes errors/timeouts/missing)
+    # 2. Must checks (structured execution_outcomes preferred; exact 'Fail' or budget violation; excludes errors/timeouts/missing)
     node_error_set: set[str] = set()
+    node_outcomes: dict[str, dict[str, Any]] = {}
+    for nd in layer0_ci.get('nodes') or []:
+        if isinstance(nd, dict) and nd.get('id') and isinstance(nd.get('execution_outcomes'), dict):
+            node_outcomes[str(nd['id'])] = nd['execution_outcomes']
     for blk in layer0_ci.get('hard_blockers') or []:
         btxt = str(blk)
-        blow = btxt.lower()
-        if any(tok in blow for tok in _TOOL_ERROR_MARKERS) and ':' in btxt:
-            node_error_set.add(btxt.split(':', 1)[0].strip())
+        if _is_tool_error_text(btxt):
+            bnid = _blocker_node_id(btxt)
+            if bnid:
+                node_error_set.add(bnid)
 
     for chk in layer0_ci.get('must_checks') or []:
         if not isinstance(chk, dict):
@@ -270,10 +412,30 @@ def extract_chip_pivot_witnesses(manifest: dict[str, Any]) -> dict[str, Any]:
         meas_low = meas_s.strip().lower()
         if chk.get('passed') is True:
             continue
+        exec_out = node_outcomes.get(cid)
+        if exec_out is not None and not metric.startswith('budget.') and metric != 'chip_budget_conservation':
+            o_status = exec_out.get('oracle_status')
+            c_status = (exec_out.get('checks') or {}).get(metric)
+            if o_status == 'infra_error' or c_status == 'infra_error':
+                disqualifiers.append(f'infra_error_in_check:{cid}.{metric}')
+                continue
+            if o_status == 'completed' and c_status == 'design_fail':
+                witnesses.append({
+                    'kind': 'measured_check_fail',
+                    'node': cid,
+                    'check': metric,
+                    'limit': limit_s,
+                    'measured': meas_s,
+                    'corner': str(chk.get('worst_corner') or ''),
+                    'ci_ref': str(chk.get('ci_ref') or ''),
+                })
+                continue
+            unassessed.append(f'{cid}.{metric}')
+            continue
         if meas_low in _UNMEASURED_MARKERS or any(tok in meas_low for tok in _UNMEASURED_MARKERS):
             unassessed.append(f'{cid}.{metric}')
             continue
-        if any(tok in meas_low for tok in _TOOL_ERROR_MARKERS):
+        if _is_tool_error_text(meas_s):
             disqualifiers.append(f'tool_error_in_check:{cid}.{metric}:{meas_s}')
             continue
         if cid in node_error_set:
@@ -343,22 +505,189 @@ def extract_chip_pivot_witnesses(manifest: dict[str, Any]) -> dict[str, Any]:
     return {**payload, 'evidence_sha256': digest(payload)}
 
 
-def _json_from_bytes(raw: bytes | None) -> dict[str, Any]:
-    if not raw:
-        return {}
+def _reject_float(tok: str) -> Any:
+    raise ValueError(f'floating-point numbers are forbidden in strict JSON: {tok}')
+
+
+def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f'duplicate JSON key: {k}')
+        out[k] = v
+    return out
+
+
+def _strict_json_object(raw: bytes | None, label: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Decode strict float-free canonical JSON object without silent `{}` fallback (P2-05)."""
+    if raw is None:
+        return None, f'missing_json:{label}'
     try:
-        doc = json.loads(raw.decode('utf-8'))
-        return doc if isinstance(doc, dict) else {}
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return {}
+        text = raw.decode('utf-8')
+        doc = json.loads(
+            text,
+            parse_float=_reject_float,
+            parse_constant=_reject_float,
+            object_pairs_hook=_reject_dup_keys,
+        )
+        if not isinstance(doc, dict):
+            return None, f'non_object_json:{label}'
+        canonical(doc)
+        return doc, None
+    except (UnicodeDecodeError, ValueError, TypeError) as exc:
+        return None, f'invalid_json:{label}:{exc}'
+
+
+def _parse_yaml_scalar(val: str) -> Any:
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1]
+    if s.startswith('[') and s.endswith(']'):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_yaml_scalar(part) for part in inner.split(',')]
+    if s.startswith('{') and s.endswith('}'):
+        inner = s[1:-1].strip()
+        if not inner:
+            return {}
+        out: dict[str, Any] = {}
+        # Split top-level commas outside brackets/quotes.
+        parts: list[str] = []
+        buf: list[str] = []
+        depth = 0
+        quote: str | None = None
+        for ch in inner:
+            if quote:
+                buf.append(ch)
+                if ch == quote:
+                    quote = None
+            elif ch in ("'", '"'):
+                quote = ch
+                buf.append(ch)
+            elif ch == '[':
+                depth += 1
+                buf.append(ch)
+            elif ch == ']' and depth > 0:
+                depth -= 1
+                buf.append(ch)
+            elif ch == ',' and depth == 0:
+                parts.append(''.join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            parts.append(''.join(buf))
+        for item in parts:
+            if ':' not in item:
+                raise ValueError(f'malformed flow mapping item: {item!r}')
+            k, v = item.split(':', 1)
+            out[k.strip()] = _parse_yaml_scalar(v)
+        return out
+    return s
+
+
+def _strip_yaml_comment(line: str) -> str:
+    quote: str | None = None
+    for idx, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == '#' and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx]
+    return line
+
+
+def _parse_dag_subset_pure(raw: bytes | None) -> tuple[Node, ...] | None:
+    """Pure-stdlib parser for `prism.dag/v1` YAML (inline flow and multiline block mappings) compiled via `compile_dag` (P1-15)."""
+    if not raw:
+        return None
+    try:
+        lines = raw.decode('utf-8').splitlines()
+        doc: dict[str, Any] = {}
+        cur_section: str | None = None
+        cur_item: dict[str, Any] | None = None
+        for raw_line in lines:
+            cleaned = _strip_yaml_comment(raw_line).rstrip()
+            if not cleaned.strip():
+                continue
+            indent = len(cleaned) - len(cleaned.lstrip(' '))
+            s = cleaned.strip()
+            if indent == 0:
+                if ':' not in s:
+                    return None
+                k, v = s.split(':', 1)
+                key = k.strip()
+                val = v.strip()
+                if key == 'schema':
+                    doc['schema'] = _parse_yaml_scalar(val)
+                    cur_section = None
+                    cur_item = None
+                elif key in ('nodes', 'edges'):
+                    cur_section = key
+                    cur_item = None
+                    doc[key] = _parse_yaml_scalar(val) if val else []
+                else:
+                    return None
+            elif cur_section in ('nodes', 'edges') and s.startswith('- '):
+                body = s[2:].strip()
+                if body.startswith('{') and body.endswith('}'):
+                    item = _parse_yaml_scalar(body)
+                    if not isinstance(item, dict):
+                        return None
+                    doc[cur_section].append(item)
+                    cur_item = None
+                elif ':' in body:
+                    k, v = body.split(':', 1)
+                    cur_item = {k.strip(): _parse_yaml_scalar(v)}
+                    doc[cur_section].append(cur_item)
+                else:
+                    return None
+            elif cur_section in ('nodes', 'edges') and cur_item is not None and ':' in s:
+                k, v = s.split(':', 1)
+                cur_item[k.strip()] = _parse_yaml_scalar(v)
+            else:
+                return None
+        return compile_dag(doc)
+    except (UnicodeDecodeError, ValueError, TypeError, KeyError):
+        return None
+
+
+def _transitive_ancestors(dag_nodes: tuple[Node, ...], target: str) -> set[str]:
+    by_id = {n.id: n for n in dag_nodes}
+    if target not in by_id:
+        return set()
+    seen: set[str] = set()
+    stack = [target]
+    while stack:
+        cur = stack.pop()
+        nd = by_id.get(cur)
+        if nd is None:
+            continue
+        for src, _port in nd.binds:
+            if src not in seen and src != target:
+                seen.add(src)
+                stack.append(src)
+        for src, _req in nd.unlocks:
+            if src == 'G1_walking_skeleton':
+                continue
+            if src not in seen and src != target:
+                seen.add(src)
+                stack.append(src)
+    return seen
 
 
 def _obligation_context_changed(
     ob: dict[str, Any],
     prior_files: dict[str, bytes] | None,
     current_files: dict[str, bytes] | None,
+    *,
+    prior_dag_nodes: tuple[Node, ...] | None = None,
+    current_dag_nodes: tuple[Node, ...] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Return (changed, reasons) checking whether an Epoch 1 closed obligation's target changed in Epoch 2 (E2-24)."""
+    """Return (changed, reasons) checking whether an Epoch 1 closed obligation's target changed in Epoch 2 (E2-24/P1-15/P2-05)."""
     if not prior_files or not current_files:
         return True, ['files_unavailable_for_unchanged_proof']
     reasons: list[str] = []
@@ -367,30 +696,30 @@ def _obligation_context_changed(
     if not node:
         return True, ['missing_obligation_node']
 
-    prior_contract = _json_from_bytes(prior_files.get('governance/contract.json'))
-    cur_contract = _json_from_bytes(current_files.get('governance/contract.json'))
+    prior_contract, pc_err = _strict_json_object(prior_files.get('governance/contract.json'), 'prior.contract')
+    cur_contract, cc_err = _strict_json_object(current_files.get('governance/contract.json'), 'current.contract')
+    prior_plan, pp_err = _strict_json_object(prior_files.get('governance/plan.json'), 'prior.plan')
+    cur_plan, cp_err = _strict_json_object(current_files.get('governance/plan.json'), 'current.plan')
+    for err in (pc_err, cc_err, pp_err, cp_err):
+        if err is not None:
+            reasons.append(err)
+    if prior_contract is None or cur_contract is None or prior_plan is None or cur_plan is None:
+        return True, reasons
+
     if digest(prior_contract.get('pdk')) != digest(cur_contract.get('pdk')):
         reasons.append('pdk_changed')
     if prior_files.get('governance/toolchain.json') != current_files.get('governance/toolchain.json'):
         reasons.append('toolchain_changed')
-    if prior_files.get('governance/dag.yaml') != current_files.get('governance/dag.yaml'):
+
+    p_dag = prior_dag_nodes if prior_dag_nodes is not None else _parse_dag_subset_pure(prior_files.get('governance/dag.yaml'))
+    c_dag = current_dag_nodes if current_dag_nodes is not None else _parse_dag_subset_pure(current_files.get('governance/dag.yaml'))
+    if p_dag is None or c_dag is None:
+        reasons.append('dag_unparseable_or_missing')
+    elif prior_files.get('governance/dag.yaml') != current_files.get('governance/dag.yaml'):
         reasons.append('dag_changed')
 
-    prior_plan = _json_from_bytes(prior_files.get('governance/plan.json'))
-    cur_plan = _json_from_bytes(current_files.get('governance/plan.json'))
     if digest(prior_plan.get('measurement_tolerances')) != digest(cur_plan.get('measurement_tolerances')):
         reasons.append('measurement_tolerances_changed')
-
-    prior_verify = {
-        k: prior_files.get(k) for k in sorted(set(prior_files) | set(current_files))
-        if k.startswith('verify/') and not k.startswith('verify/fixtures/')
-    }
-    cur_verify = {
-        k: current_files.get(k) for k in sorted(set(prior_files) | set(current_files))
-        if k.startswith('verify/') and not k.startswith('verify/fixtures/')
-    }
-    if prior_verify != cur_verify:
-        reasons.append('verify_runtime_changed')
 
     prior_integ_nodes = set(((prior_plan.get('dag') or {}).get('integration_nodes') or []))
     cur_integ_nodes = set(((cur_plan.get('dag') or {}).get('integration_nodes') or []))
@@ -407,23 +736,39 @@ def _obligation_context_changed(
     c_scope = list(c_task.get('write_scope') or [])
     if p_scope != c_scope:
         reasons.append(f'write_scope_changed:{node}')
-    watched_files = set(p_scope) | set(c_scope)
+
+    # Full transitive upstream dependency closure from compiled DAGs (P1-15).
+    relevant_nodes: set[str] = {node}
+    if p_dag is not None:
+        relevant_nodes |= _transitive_ancestors(p_dag, node)
+    if c_dag is not None:
+        relevant_nodes |= _transitive_ancestors(c_dag, node)
     if node in prior_integ_nodes or node in cur_integ_nodes:
-        for task_map in (p_tasks, c_tasks):
-            for t in task_map.values():
-                if isinstance(t, dict):
-                    watched_files.update(t.get('write_scope') or [])
-    else:
-        dag_text = (prior_files.get('governance/dag.yaml') or b'').decode('utf-8', errors='replace')
-        for other_id in sorted((set(p_tasks) | set(c_tasks)) - {node}):
-            if other_id in dag_text and f'to: {node}' in dag_text:
-                for line in dag_text.splitlines():
-                    if f'from: {other_id}' in line and f'to: {node}' in line:
-                        watched_files.update((p_tasks.get(other_id) or {}).get('write_scope') or [])
-                        watched_files.update((c_tasks.get(other_id) or {}).get('write_scope') or [])
+        relevant_nodes |= set(p_tasks) | set(c_tasks)
+
+    watched_files: set[str] = set()
+    for rel_nid in sorted(relevant_nodes):
+        ps_list = list((p_tasks.get(rel_nid) or {}).get('write_scope') or [])
+        cs_list = list((c_tasks.get(rel_nid) or {}).get('write_scope') or [])
+        if ps_list != cs_list:
+            reasons.append(f'upstream_write_scope_changed:{rel_nid}')
+        watched_files.update(ps_list)
+        watched_files.update(cs_list)
     for rel in sorted(watched_files):
         if prior_files.get(rel) != current_files.get(rel):
             reasons.append(f'design_file_changed:{rel}')
+
+    # Monitor ALL verify/** files including verify/fixtures/** (only skip unrelated Work control fixtures) (P1-15).
+    all_known_works = set(p_tasks) | set(c_tasks)
+    for k in sorted(set(prior_files) | set(current_files)):
+        if not k.startswith('verify/'):
+            continue
+        if k.startswith('verify/controls/'):
+            parts = k.split('/', 3)
+            if len(parts) >= 3 and parts[2] in all_known_works and parts[2] not in relevant_nodes:
+                continue
+        if prior_files.get(k) != current_files.get(k):
+            reasons.append(f'verify_input_changed:{k}')
 
     p_gate = (prior_plan.get('atomic_gates') or {}).get(node) or (
         prior_plan.get('integration_gate') if node in prior_integ_nodes else {}
@@ -458,6 +803,8 @@ def validate_epoch_lineage(
     handoff: dict[str, Any] | None = None,
     current_files: dict[str, bytes] | None = None,
     prior_files: dict[str, bytes] | None = None,
+    prior_dag_nodes: tuple[Node, ...] | None = None,
+    current_dag_nodes: tuple[Node, ...] | None = None,
 ) -> dict[str, Any]:
     """Validate Epoch 2 lineage, 1-to-1 formal obligation dispositions, and non-promotion rules (Fix 3.3)."""
     pending_checks: list[dict[str, str]] = []
@@ -610,7 +957,10 @@ def validate_epoch_lineage(
                     'resolution': 'carried または redefined として再検証するか、設計変更により対象外であれば理由付きで not_applicable にしてください。',
                 })
             else:
-                changed, reasons = _obligation_context_changed(ob, prior_files, current_files)
+                changed, reasons = _obligation_context_changed(
+                    ob, prior_files, current_files,
+                    prior_dag_nodes=prior_dag_nodes, current_dag_nodes=current_dag_nodes,
+                )
                 if changed:
                     pending_checks.append({
                         'code': 'PND-EPOCH-OBLIGATION-STALE',
@@ -664,11 +1014,16 @@ def summarize_cross_epoch_contract_diff(
     prior_files: dict[str, bytes],
     current_files: dict[str, bytes],
 ) -> dict[str, Any]:
-    """Compare Epoch 1 frozen files vs Epoch 2 candidate files (EP-05, E2-08, E2-16)."""
-    prior_contract = _json_from_bytes(prior_files.get('governance/contract.json'))
-    cur_contract = _json_from_bytes(current_files.get('governance/contract.json'))
-    prior_plan = _json_from_bytes(prior_files.get('governance/plan.json'))
-    cur_plan = _json_from_bytes(current_files.get('governance/plan.json'))
+    """Compare Epoch 1 frozen files vs Epoch 2 candidate files (EP-05, E2-08, E2-16, P2-05)."""
+    prior_contract, pc_err = _strict_json_object(prior_files.get('governance/contract.json'), 'prior.contract')
+    cur_contract, cc_err = _strict_json_object(current_files.get('governance/contract.json'), 'current.contract')
+    prior_plan, pp_err = _strict_json_object(prior_files.get('governance/plan.json'), 'prior.plan')
+    cur_plan, cp_err = _strict_json_object(current_files.get('governance/plan.json'), 'current.plan')
+    for err in (pc_err, cc_err, pp_err, cp_err):
+        if err is not None:
+            raise ValueError(f'cross-epoch diff requires valid float-free JSON inputs: {err}')
+    assert prior_contract is not None and cur_contract is not None
+    assert prior_plan is not None and cur_plan is not None
 
     prior_pdk = prior_contract.get('pdk')
     cur_pdk = cur_contract.get('pdk')
@@ -725,6 +1080,29 @@ def summarize_cross_epoch_contract_diff(
     }
 
 
+def verify_epoch_lineage_bindings(
+    lineage: dict[str, Any],
+    *,
+    parent_hg2_ballot_sha256: str,
+    parent_hg2_manifest_sha256: str,
+    prior_frozen_commit: str,
+    prior_plan_sha256: str,
+    prior_contract_sha256: str,
+) -> None:
+    """Verify all 5 cryptographic Epoch 1 -> 2 lineage bindings (P1-20)."""
+    for lkey, expected in (
+        ('parent_hg2_ballot_sha256', parent_hg2_ballot_sha256),
+        ('parent_hg2_manifest_sha256', parent_hg2_manifest_sha256),
+        ('prior_frozen_commit', prior_frozen_commit),
+        ('prior_plan_sha256', prior_plan_sha256),
+        ('prior_contract_sha256', prior_contract_sha256),
+    ):
+        if lineage.get(lkey) != expected:
+            raise ValueError(
+                f'Epoch lineage disagrees with signed transition certificate and retired Epoch 1 state ({lkey})'
+            )
+
+
 def validate_epoch_transition_cert(
     cert: dict[str, Any],
     *,
@@ -733,25 +1111,25 @@ def validate_epoch_transition_cert(
     expected_to_epoch: int,
     expected_frozen_commit: str,
     expected_plan_sha256: str,
+    expected_contract_sha256: str | None = None,
 ) -> None:
     """Validate public owner-signed Epoch transition certificate used by CI PR classification."""
     if not isinstance(cert, dict):
         raise ValueError('epoch transition certificate must be an object')
-    fields(
-        cert,
-        {
-            'schema',
-            'repository_id',
-            'from_epoch',
-            'to_epoch',
-            'retired_frozen_commit',
-            'retired_plan_sha256',
-            'parent_hg2_ballot_sha256',
-            'parent_hg2_manifest_sha256',
-            'issued_at',
-        },
-        'epoch transition certificate',
-    )
+    allowed = {
+        'schema',
+        'repository_id',
+        'from_epoch',
+        'to_epoch',
+        'retired_frozen_commit',
+        'retired_plan_sha256',
+        'parent_hg2_ballot_sha256',
+        'parent_hg2_manifest_sha256',
+        'issued_at',
+    }
+    if 'retired_contract_sha256' in cert:
+        allowed.add('retired_contract_sha256')
+    fields(cert, allowed, 'epoch transition certificate')
     if cert['schema'] != EPOCH_TRANSITION_CERT_SCHEMA:
         raise ValueError('unsupported epoch transition certificate schema')
     if (
@@ -762,6 +1140,9 @@ def validate_epoch_transition_cert(
         or hex_digest(cert['retired_plan_sha256'], 'retired_plan_sha256') != expected_plan_sha256
     ):
         raise ValueError('epoch transition certificate does not match retired Epoch state')
+    if expected_contract_sha256 is not None and 'retired_contract_sha256' in cert:
+        if hex_digest(cert['retired_contract_sha256'], 'retired_contract_sha256') != expected_contract_sha256:
+            raise ValueError('epoch transition certificate retired_contract_sha256 mismatch')
     hex_digest(cert['parent_hg2_ballot_sha256'], 'parent_hg2_ballot_sha256')
     hex_digest(cert['parent_hg2_manifest_sha256'], 'parent_hg2_manifest_sha256')
     if type(cert['issued_at']) is not int or cert['issued_at'] <= 0:

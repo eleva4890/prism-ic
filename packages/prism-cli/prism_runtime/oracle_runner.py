@@ -14,7 +14,7 @@ from prism_core.dag import Node, compile_dag
 from prism_core.graph_compiler import (
     compile_execution_graph,
 )
-from prism_core.plan import PLAN_PATH, require_chip_release_epoch, validate_plan
+from prism_core.plan import PLAN_PATH, validate_plan
 from prism_core.work_contract import evaluate_work_gate, validate_oracle_path
 from . import approval
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities
@@ -51,43 +51,17 @@ def _verify_hg1_freeze(
     root_path: Path | str, *, repo_id: int | None, freeze_attestation: Path | str | None, allow_unfrozen_dry_run: bool,
     frozen_commit: str, work_ids: list[str], frozen_files: dict[str, bytes],
     status_only: bool = False, context_label: str = 'Work',
+    release: dict[str, Any] | None = None, loaded_receipts: list[dict[str, Any]] | None = None,
+    check_verifier_sync: bool = False,
 ) -> bool:
-    """Enforce HG1 freeze attestation or oracle freeze verification unless dry-run / status-only."""
-    eff_attestation: Path | str | None = freeze_attestation or (
-        os.environ.get('PRISM_FREEZE_ATTESTATION', '').strip() or None if repo_id is not None else None
+    """Delegate independent authority checks to `approval.verify_epoch_work_authority` (P1-17/P1-18)."""
+    return approval.verify_epoch_work_authority(
+        root_path, repo_id=repo_id, freeze_attestation=freeze_attestation,
+        allow_unfrozen_dry_run=allow_unfrozen_dry_run, status_only=status_only,
+        frozen_commit=frozen_commit, work_ids=work_ids, frozen_files=frozen_files,
+        release=release, loaded_receipts=loaded_receipts, check_verifier_sync=check_verifier_sync,
+        context_label=context_label,
     )
-    if repo_id is not None:
-        if allow_unfrozen_dry_run:
-            raise ValueError('cannot combine --repo-id with --dry-run-unfrozen')
-        frozen_plan = parse_json(frozen_files[PLAN_PATH])
-        active_epoch = int(frozen_plan['epoch'])
-        require_chip_release_epoch(active_epoch, frozen_plan)
-        from prism_core.chip_epoch import chip_epoch_work_admissible
-        if not chip_epoch_work_admissible(
-            active_epoch=active_epoch,
-            receipt_epoch=active_epoch,
-            verifier_epoch=active_epoch,
-            prior_retired=(active_epoch == 1 or 'epoch_lineage' in frozen_plan),
-            new_hg1_approved=True,
-            new_freeze_active=True,
-            verifier_synced=True,
-        ):
-            raise ValueError('PND-MACRO-EPOCH: Work denied by formal Epoch work-admissibility kernel')
-        root_dir = Path(root_path)
-        for wid in work_ids:
-            if eff_attestation is not None:
-                approval.verify_freeze_attestation(
-                    root_dir, eff_attestation, repo_id=repo_id, merged=frozen_commit, work_id=wid, frozen_files=frozen_files,
-                )
-            else:
-                approval.verify_oracle_freeze(root_dir, repo_id, frozen_commit, wid)
-        return True
-    if not allow_unfrozen_dry_run and not status_only:
-        raise ValueError(
-            f'HG1 Freeze required before {context_label} execution: pass --repo-id '
-            '(and --freeze-attestation when running as prism-worker) or --dry-run-unfrozen for non-authoritative local diagnostics'
-        )
-    return False
 
 def _load_frozen_governance(
     frozen_files: dict[str, bytes], *, timeout: int | None, include_models: bool = False,
@@ -225,6 +199,16 @@ def run_work_oracle(
         if release:
             check_current(release)
             out.update(verification_release=release['head'], effective_plan_sha256=digest(plan))
+        if freeze_verified:
+            try:
+                _verify_hg1_freeze(root_path, repo_id=repo_id, freeze_attestation=freeze_attestation,
+                                   allow_unfrozen_dry_run=False, frozen_commit=frozen_commit, work_ids=[work_id],
+                                   frozen_files=original_files, release=release, check_verifier_sync=bool(release))
+            except ValueError as auth_err:
+                out['freeze_verified'] = False
+                out['work_released'] = False
+                out['authority_revoked_during_run'] = True
+                out['authority_revoked_reason'] = str(auth_err)
         return out
 
 
@@ -431,13 +415,26 @@ def run_chip_dag(
             work_ids=work_ids, failed_works=ctx.failed_works, active_receipts=active_receipts,
         ) if meso_propose and ctx.failed_works else []
         check_current(release)
-        write_receipt_bundle(
-            bound=reuse_bound if release and freeze_verified else None,
-            root_path=root_path, receipts_out=receipts_out, epoch=plan['epoch'], oracle_tree_sha256=oracle_sha,
-            active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
-            work_results=ctx.work_results, integration_results=integration_results, final_dag=final_dag,
-            receipt_archived_artifacts=receipt_archived_artifacts,
-        )
+        revoked_err: str | None = None
+        if freeze_verified and not status_only:
+            try:
+                _verify_hg1_freeze(
+                    root_path, repo_id=repo_id, freeze_attestation=freeze_attestation, allow_unfrozen_dry_run=False,
+                    frozen_commit=frozen_commit, work_ids=work_ids, frozen_files=frozen_files, release=release,
+                    loaded_receipts=[*active_receipts.values(), *active_integration_receipts.values()],
+                    check_verifier_sync=bool(release), context_label='DAG Work',
+                )
+            except ValueError as auth_err:
+                freeze_verified = False
+                revoked_err = str(auth_err)
+        if revoked_err is None:
+            write_receipt_bundle(
+                bound=reuse_bound if release and freeze_verified else None,
+                root_path=root_path, receipts_out=receipts_out, epoch=plan['epoch'], oracle_tree_sha256=oracle_sha,
+                active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
+                work_results=ctx.work_results, integration_results=integration_results, final_dag=final_dag,
+                receipt_archived_artifacts=receipt_archived_artifacts,
+            )
         final_budget_status = accountant.finalize_dag(has_stopped_works=bool(ctx.budget_stopped_works))
         if emitter is not None:
             emitter.finish_dag(final_dag=final_dag, meso_count=len(meso_proposals),
@@ -470,6 +467,8 @@ def run_chip_dag(
         if release:
             check_current(release)
             out_report.update(verification_release=release['head'], repository_id=release['record']['repository_id'])
+        if revoked_err is not None:
+            out_report.update(authority_revoked_during_run=True, authority_revoked_reason=revoked_err)
         return out_report
 
 def run_chip_pr_ci(
@@ -502,12 +501,9 @@ def run_chip_pr_ci(
     is_amd_sync, dag_target = False, merge_sha
     if os.environ.get('PRISM_VERIFICATION_HEAD') and (touches_protected or
             'design_contract' not in parse_json(base_files[PLAN_PATH])):
-        if touches_protected and not touches_workspace and 'design_contract' in parse_json(base_files[PLAN_PATH]):
-            rel_check = current_release(root_path, base_files, base_sha, None, ci=True)
-            latest_amd = rel_check['record']['amendments'][-1] if rel_check['record']['generation'] >= 1 else None
-            if (latest_amd is not None and set(changed) == set(latest_amd.get('changed_files') or [])
-                    and all(merge_files.get(k) == rel_check['files'].get(k) for k in changed)):
-                is_amd_sync, dag_target = True, base_sha
+        from .verification_release import is_authenticated_amendment_sync_pr
+        if is_authenticated_amendment_sync_pr(root_path, base_files, merge_files, base_sha, changed):
+            is_amd_sync, dag_target = True, base_sha
         if not is_amd_sync:
             raise ValueError('frozen chip PR requires Work-only changes and the protected verification release')
     if touches_protected and not is_amd_sync:

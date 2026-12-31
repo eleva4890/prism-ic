@@ -491,8 +491,18 @@ def compile_hg1_pdr_bundle(
     if isinstance(plan, dict) and plan.get('epoch') == 2 and isinstance(plan.get('epoch_lineage'), dict):
         p_commit = plan['epoch_lineage'].get('prior_frozen_commit')
         if isinstance(p_commit, str) and len(p_commit) == 40:
-            prior_files = Revision.at(root_path, p_commit).read_head()
+            prior_frozen_files = Revision.at(root_path, p_commit).read_head()
+            from .epoch_transition import resolve_prior_closure_files
+            prior_files = resolve_prior_closure_files(root_path, epoch_handoff, prior_frozen_files)
 
+    prior_dag_nodes = (
+        compile_dag(parse_dag(prior_files['governance/dag.yaml']))
+        if prior_files is not None and 'governance/dag.yaml' in prior_files else None
+    )
+    current_dag_nodes = (
+        compile_dag(parse_dag(files['governance/dag.yaml']))
+        if prior_files is not None and 'governance/dag.yaml' in files else None
+    )
     ssot = evaluate_hg1_ssot(
         intent_spec=intent_spec,
         ralplan=ralplan,
@@ -505,6 +515,8 @@ def compile_hg1_pdr_bundle(
         epoch_handoff=epoch_handoff,
         prior_files=prior_files,
         current_files=files if prior_files is not None else None,
+        prior_dag_nodes=prior_dag_nodes,
+        current_dag_nodes=current_dag_nodes,
         spec_traceability=spec_traceability,
         bayesian_priors=bayesian_priors,
         compiled_graph=compiled_graph,

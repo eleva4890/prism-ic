@@ -73,6 +73,9 @@ jobs:
             wheels=(--no-index --find-links /opt/prism-tools/wheels)
           elif [[ "${{ runner.environment }}" = self-hosted && -d /opt/prism/wheels ]]; then
             wheels=(--no-index --find-links /opt/prism/wheels)
+          elif [[ "${{ runner.environment }}" = self-hosted ]]; then
+            echo "::error::Missing offline wheel directory on self-hosted runner." >&2
+            exit 1
           fi
           "$RUNNER_TEMP/prism-env/bin/python" -I -m pip --isolated install "${wheels[@]}" --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/prism-wheel.txt"
       - name: Check out chip test merge as untrusted data only

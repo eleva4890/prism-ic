@@ -4,12 +4,12 @@ Contains zero I/O, zero floating-point arithmetic, and zero process-specific ide
 All parasitic values are parsed as exact reduced integer rationals (numerator, denominator)
 and aggregated into exact integers (micro-ohms for resistance, zepto-farads for capacitance).
 """
-from collections import defaultdict
+from collections import Counter, defaultdict
 from math import gcd
 import re
 from typing import Any
 
-from .canonical import digest
+from .canonical import canonical, digest
 
 PEX_DIAGNOSTICS_SCHEMA = 'prism.pex-diagnostics/v1'
 SPICE_PEX_SUFFIXES = ('.spice', '.sp', '.pex', '.cdl', '.cir')
@@ -17,6 +17,9 @@ _NON_SPICE_NETLIST_SUFFIXES = ('.nl.v', '.pnl.v', '.v', '.sv')
 
 _MAX_DIAG_LIST = 32
 _MAX_EXPONENT = 100
+_MAX_HIERARCHY_DEPTH = 64
+_MAX_HIERARCHY_INSTANCES = 10**9
+_DEFAULT_ISO_BUDGET = 4096
 _MAX_SAFE_INT = 2**53
 _UOHM_SCALE = 10**6
 _ZF_SCALE = 10**21
@@ -275,7 +278,8 @@ def _logical_lines(text: str) -> list[str]:
         if cleaned.startswith('+'):
             cont = cleaned[1:].strip()
             if cont:
-                if out:
+                # Never fold continuation lines onto `.end` so post-`.end` content stays visible (P1-02).
+                if out and out[-1].lower() != '.end' and not out[-1].lower().startswith('.end '):
                     out[-1] = out[-1] + ' ' + cont
                 else:
                     out.append(cont)
@@ -317,14 +321,37 @@ class _UnionFind:
             self.parent[ra] = rb
 
 
+_R_VALUE_PARAM_KEYS = {'r', 'res', 'resistance'}
+_C_VALUE_PARAM_KEYS = {'c', 'cap', 'capacitance'}
+_BRACE_NUM_RE = re.compile(r'^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[a-zA-Z]*$')
+
+
+def _validate_rc_value_token(kind: str, raw_tok: str) -> tuple[bool, str | None]:
+    """Validate numeric R/C tokens regardless of card length or named-parameter form (P1-06)."""
+    tok = raw_tok.strip()
+    if len(tok) >= 2 and tok[0] == '{' and tok[-1] == '}':
+        inner = tok[1:-1].strip()
+        if _BRACE_NUM_RE.fullmatch(inner):
+            tok = inner
+        else:
+            return True, None
+    if not _NUMERIC_START_RE.match(tok):
+        return True, None
+    rat = _parse_ohm(tok) if kind == 'r' else _parse_farad_zf(tok)
+    if rat is None:
+        return False, raw_tok
+    return True, None
+
+
 def _split_device_tokens(
     tokens: list[str],
     *,
     is_subckt_inst: bool = False,
-) -> tuple[list[str], list[tuple[str, Any]], str | None, dict[str, str]]:
-    """Split device card arguments into positional, params, bracket_model, and pin_map."""
+) -> tuple[list[str], list[tuple[str, Any]], str | None, dict[str, str], list[tuple[str, str]]]:
+    """Split device card arguments into positional, params, bracket_model, pin_map, and raw_params."""
     positional: list[str] = []
     params: list[tuple[str, Any]] = []
+    raw_params: list[tuple[str, str]] = []
     bracket_model: str | None = None
     pin_map: dict[str, str] = {}
     in_pins = False
@@ -347,12 +374,13 @@ def _split_device_tokens(
             if in_pins:
                 pin_map[key] = v.strip()
             else:
+                raw_params.append((key, v.strip()))
                 params.append((key, _canon_param_value(v)))
             continue
         if in_pins:
             in_pins = False
         positional.append(tok)
-    return positional, params, bracket_model, pin_map
+    return positional, params, bracket_model, pin_map, raw_params
 
 
 def _parse_device_card(
@@ -364,7 +392,7 @@ def _parse_device_card(
     name = tokens[0]
     kind = name[0].lower()
     args = tokens[1:]
-    positional, params, bracket_model, pin_map = _split_device_tokens(
+    positional, params, bracket_model, pin_map, raw_params = _split_device_tokens(
         args, is_subckt_inst=(kind == 'x'),
     )
     if kind == 'm':
@@ -425,6 +453,17 @@ def _parse_device_card(
     elif kind in ('r', 'c', 'l'):
         if len(positional) < 2:
             return None, f'malformed {kind.upper()} card: {name}'
+        if kind in ('r', 'c'):
+            val_keys = _R_VALUE_PARAM_KEYS if kind == 'r' else _C_VALUE_PARAM_KEYS
+            for p_idx, p_tok in enumerate(positional[2:], start=2):
+                ok_val, bad_tok = _validate_rc_value_token(kind, p_tok)
+                if not ok_val:
+                    return None, f'invalid {kind.upper()} value on {name} (arg {p_idx}): {bad_tok}'
+            for p_key, raw_v in raw_params:
+                if p_key in val_keys:
+                    ok_val, bad_tok = _validate_rc_value_token(kind, raw_v)
+                    if not ok_val:
+                        return None, f'invalid {kind.upper()} parameter {p_key}={bad_tok} on {name}'
         if bracket_model is not None:
             pins = positional[:2]
             model = bracket_model
@@ -492,64 +531,280 @@ def _classify_4tok_rc(
     return ('device', None)
 
 
-def _canon_directive_tokens(tokens: list[str]) -> list[Any]:
-    head = tokens[0].lower()
-    out: list[Any] = [head]
-    for tok in tokens[1:]:
-        if '=' in tok and not (tok.startswith("'") or tok.startswith('"')):
-            k, v = tok.split('=', 1)
-            out.append(['kv', k.strip().lower(), _canon_param_value(v)])
+def _canonicalize_directives_scope(
+    raw_dirs: list[list[str]],
+    scope_label: str,
+) -> tuple[list[Any], list[str]]:
+    """Reject ambiguous same-scope directive redefinitions so order-independence is sound (P1-03)."""
+    out: list[Any] = []
+    errors: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for tokens in raw_dirs:
+        if not tokens:
+            continue
+        head = tokens[0].lower()
+        if head in ('.param', '.params'):
+            for tok in tokens[1:]:
+                if '=' not in tok or tok.startswith(("'", '"')):
+                    errors.append(f'malformed {head} token in {scope_label}: {tok}')
+                    continue
+                k, v = tok.split('=', 1)
+                key = k.strip().lower()
+                val = v.strip()
+                if not key or not val:
+                    errors.append(f'malformed {head} assignment in {scope_label}: {tok}')
+                    continue
+                if ('param', key) in seen_keys:
+                    errors.append(f'duplicate .param {key} in {scope_label}')
+                    continue
+                seen_keys.add(('param', key))
+                out.append(['param', key, _canon_param_value(val)])
+        elif head in ('.option', '.options', '.global_opt'):
+            norm_head = 'option' if head in ('.option', '.options') else 'global_opt'
+            for tok in tokens[1:]:
+                if '=' in tok and not tok.startswith(("'", '"')):
+                    k, v = tok.split('=', 1)
+                    key = k.strip().lower()
+                    val = v.strip()
+                    if not key or not val:
+                        errors.append(f'malformed {head} assignment in {scope_label}: {tok}')
+                        continue
+                    if (norm_head, key) in seen_keys:
+                        errors.append(f'duplicate .{norm_head} {key} in {scope_label}')
+                        continue
+                    seen_keys.add((norm_head, key))
+                    out.append([norm_head, key, _canon_param_value(val)])
+                else:
+                    flag = tok.lower()
+                    if (norm_head, flag) in seen_keys:
+                        errors.append(f'duplicate .{norm_head} flag {flag} in {scope_label}')
+                        continue
+                    seen_keys.add((norm_head, flag))
+                    out.append([norm_head, flag, True])
+        elif head in ('.temp', '.scale'):
+            dname = head[1:]
+            if len(tokens) != 2:
+                errors.append(f'malformed {head} directive in {scope_label}')
+                continue
+            if (dname, '') in seen_keys:
+                errors.append(f'duplicate {head} in {scope_label}')
+                continue
+            seen_keys.add((dname, ''))
+            out.append([dname, _canon_param_value(tokens[1])])
+        elif head in ('.ic', '.nodeset'):
+            dname = head[1:]
+            for tok in tokens[1:]:
+                if '=' not in tok or tok.startswith(("'", '"')):
+                    errors.append(f'malformed {head} token in {scope_label}: {tok}')
+                    continue
+                k, v = tok.split('=', 1)
+                key = k.strip().lower()
+                val = v.strip()
+                if not key or not val:
+                    errors.append(f'malformed {head} assignment in {scope_label}: {tok}')
+                    continue
+                if (dname, key) in seen_keys:
+                    errors.append(f'duplicate {head} {key} in {scope_label}')
+                    continue
+                seen_keys.add((dname, key))
+                out.append([dname, key, _canon_param_value(val)])
+        elif head == '.model':
+            if len(tokens) < 3:
+                errors.append(f'malformed .model directive in {scope_label}')
+                continue
+            mname = tokens[1].lower()
+            mtype = tokens[2].strip('()').lower()
+            if ('model', mname) in seen_keys:
+                errors.append(f'duplicate .model {mname} in {scope_label}')
+                continue
+            seen_keys.add(('model', mname))
+            m_seen: set[str] = set()
+            m_kvs: list[Any] = []
+            for tok in tokens[3:]:
+                clean_tok = tok.strip('()')
+                if not clean_tok:
+                    continue
+                if '=' not in clean_tok or clean_tok.startswith(("'", '"')):
+                    errors.append(f'malformed .model param {tok} in {scope_label}')
+                    continue
+                k, v = clean_tok.split('=', 1)
+                key = k.strip().lower()
+                val = v.strip()
+                if not key or not val or key in m_seen:
+                    errors.append(f'duplicate or malformed .model param {tok} in {scope_label}')
+                    continue
+                m_seen.add(key)
+                m_kvs.append([key, _canon_param_value(val)])
+            m_kvs.sort(key=lambda kv: kv[0])
+            out.append(['model', mname, mtype, m_kvs])
         else:
-            out.append(['tok', tok.lower()])
-    return out
+            errors.append(f'unsupported dot directive: {head}')
+    out.sort(key=lambda item: canonical(item))
+    return out, errors
 
 
-def _refine_colors(
+def _wl_refine_budget(
     nodes: list[str],
-    initial: dict[str, str],
+    colors: dict[str, str],
     adj_fn,
+    budget_box: list[int],
     *,
-    max_rounds: int = 32,
-) -> dict[str, str]:
-    """Iteratively refine node colors via 1-WL until partition convergence."""
-    colors = dict(initial)
-    prev_classes = len(set(colors.values()))
+    max_rounds: int,
+) -> dict[str, str] | None:
+    """Iteratively refine colors via 1-WL until partition convergence, charging `budget_box`."""
+    cur = dict(colors)
+    prev_classes = len(set(cur.values()))
+    n_nodes = len(nodes)
     for _ in range(max_rounds):
+        budget_box[0] -= 1
+        if budget_box[0] < 0:
+            return None
         nxt: dict[str, str] = {}
         for u in nodes:
-            nxt[u] = digest({'c': colors[u], 'n': adj_fn(u, colors)})
+            nxt[u] = digest({'c': cur[u], 'n': adj_fn(u, cur)})
         n_classes = len(set(nxt.values()))
-        colors = nxt
-        if n_classes == prev_classes or n_classes == len(nodes):
+        cur = nxt
+        if n_classes == prev_classes or n_classes == n_nodes:
             break
         prev_classes = n_classes
-    return colors
+    return cur
 
 
-def _refine_colors_with_ir(
+def _canonicalize_bipartite_graph(
     nodes: list[str],
-    initial: dict[str, str],
-    adj_fn,
-    *,
-    max_rounds: int = 32,
-    ir_limit: int = 64,
-) -> dict[str, str]:
-    """Convergent 1-WL plus 1-node Individualize-and-Refine for symmetric regular graphs (e.g. C6 vs K3+K3)."""
-    colors = _refine_colors(nodes, initial, adj_fn, max_rounds=max_rounds)
-    groups: dict[str, list[str]] = defaultdict(list)
+    init_colors: dict[str, str],
+    undirected_adj: dict[str, list[str]],
+    wl_adj_fn,
+    leaf_struct_fn,
+    budget_box: list[int],
+) -> tuple[str, bool]:
+    """Component-factored McKay canonical bijection certificate over a colored circuit graph (P1-04/P1-05).
+
+    Returns (canonical_sha256, True) iff exact isomorphism invariance is certified within `budget_box`.
+    Never treats an exhausted search budget or unverified symmetry as equivalent.
+    """
+    if not nodes:
+        return digest({'backbone': [], 'components': []}), True
+    max_r = max(2, len(nodes) + 2)
+    base_colors = _wl_refine_budget(nodes, init_colors, wl_adj_fn, budget_box, max_rounds=max_r)
+    if base_colors is None:
+        return '', False
+
+    cls_members: dict[str, list[str]] = defaultdict(list)
     for u in nodes:
-        groups[colors[u]].append(u)
-    sym_nodes = [u for cls in groups.values() if 2 <= len(cls) <= ir_limit for u in cls]
-    if not sym_nodes:
-        return colors
-    # Individualizing each vertex in a symmetric class gives a permutation-invariant structural profile.
-    updated = dict(colors)
-    for u in sym_nodes:
-        seeded = {v: (digest({'ind': colors[v]}) if v == u else colors[v]) for v in nodes}
-        refined = _refine_colors(nodes, seeded, adj_fn, max_rounds=6)
-        profile = sorted(refined.values())
-        updated[u] = digest({'base': colors[u], 'ir': profile})
-    return _refine_colors(nodes, updated, adj_fn, max_rounds=max_rounds)
+        cls_members[base_colors[u]].append(u)
+    singleton_set = {u for grp in cls_members.values() if len(grp) == 1 for u in grp}
+    unresolved = sorted(u for u in nodes if u not in singleton_set)
+
+    singleton_ordered = sorted(singleton_set, key=lambda u: base_colors[u])
+    s_idx = {u: i for i, u in enumerate(singleton_ordered)}
+    backbone_cert = leaf_struct_fn(singleton_ordered, s_idx, base_colors, {})
+
+    if not unresolved:
+        return digest({'backbone': backbone_cert, 'components': []}), True
+
+    # Factor unresolved vertices into connected components over all edges induced on U.
+    u_set = set(unresolved)
+    seen: set[str] = set()
+    components: list[list[str]] = []
+    for start in unresolved:
+        if start in seen:
+            continue
+        comp: list[str] = []
+        q = [start]
+        seen.add(start)
+        while q:
+            cur = q.pop()
+            comp.append(cur)
+            for nb in undirected_adj.get(cur, ()):
+                if nb in u_set and nb not in seen:
+                    seen.add(nb)
+                    q.append(nb)
+        components.append(sorted(comp))
+
+    comp_certs: list[str] = []
+    for comp in components:
+        comp_set = set(comp)
+        if len(comp) == 1:
+            u = comp[0]
+            comp_certs.append(digest(leaf_struct_fn([u], {u: 0}, base_colors, s_idx)))
+            continue
+
+        def _comp_wl_adj(v: str, cur_c: dict[str, str], _cset: set[str] = comp_set, _bc: dict[str, str] | None = base_colors):
+            merged = {**(_bc or {}), **cur_c}
+            return wl_adj_fn(v, merged)
+
+        comp_init = {v: base_colors[v] for v in comp}
+        best_trace: tuple[str, ...] | None = None
+        best_leaf: str | None = None
+        first_order: list[str] | None = None
+        first_leaf: str | None = None
+        first_trace: tuple[str, ...] | None = None
+        orbits = _UnionFind()
+        for v in comp:
+            orbits.ensure(v)
+        exhausted = False
+
+        def _search(colors: dict[str, str], trace: tuple[str, ...], depth: int) -> None:
+            nonlocal best_trace, best_leaf, first_order, first_leaf, first_trace, exhausted
+            if exhausted:
+                return
+            groups: dict[str, list[str]] = defaultdict(list)
+            for v in comp:
+                groups[colors[v]].append(v)
+            if len(groups) == len(comp):
+                order = sorted(comp, key=lambda v: colors[v])
+                idx = {v: i for i, v in enumerate(order)}
+                l_cert = digest(leaf_struct_fn(order, idx, base_colors, s_idx))
+                if first_order is None:
+                    first_order = order
+                    first_leaf = l_cert
+                    first_trace = trace
+                elif l_cert == first_leaf and trace == first_trace:
+                    for a_v, b_v in zip(first_order, order):
+                        orbits.union(a_v, b_v)
+                if best_trace is None or (trace, l_cert) < (best_trace, best_leaf or ''):
+                    best_trace = trace
+                    best_leaf = l_cert
+                elif l_cert == best_leaf and trace == best_trace:
+                    # Equal optimal leaf proves an automorphism; orbit pruning already tracks symmetries.
+                    pass
+                return
+
+            # Pick smallest non-singleton class (deterministic tie-break by color string).
+            target_color = min(
+                (ck for ck, grp in groups.items() if len(grp) >= 2),
+                key=lambda ck: (len(groups[ck]), ck),
+            )
+            candidates = sorted(groups[target_color])
+            tried_roots: set[str] = set()
+            for u in candidates:
+                if exhausted:
+                    return
+                if depth == 0:
+                    rep = orbits.find(u)
+                    if rep in tried_roots:
+                        continue
+                    tried_roots.add(rep)
+                seeded = dict(colors)
+                seeded[u] = digest({'ind': colors[u], 'depth': depth})
+                refined = _wl_refine_budget(comp, seeded, _comp_wl_adj, budget_box, max_rounds=len(comp) + 2)
+                if refined is None:
+                    exhausted = True
+                    return
+                step_inv = digest([[k, v] for k, v in sorted(Counter(refined.values()).items())])
+                next_trace = (*trace, step_inv)
+                if best_trace is not None and next_trace > best_trace[:len(next_trace)]:
+                    continue
+                _search(refined, next_trace, depth + 1)
+
+        _search(comp_init, (), 0)
+        if exhausted or best_leaf is None:
+            return '', False
+        comp_certs.append(best_leaf)
+
+    comp_certs.sort()
+    return digest({'backbone': backbone_cert, 'components': comp_certs}), True
 
 
 def _analyze_block(
@@ -557,7 +812,10 @@ def _analyze_block(
     ports: list[str],
     cards: list[list[str]],
     globals_set: set[str],
-    block_directives: list[list[Any]] | None = None,
+    block_directives: list[list[str]] | None = None,
+    default_params: list[list[Any]] | None = None,
+    *,
+    budget_box: list[int] | None = None,
 ) -> dict[str, Any]:
     uf = _UnionFind()
     display_name: dict[str, str] = {}
@@ -575,7 +833,9 @@ def _analyze_block(
     devices: list[dict[str, Any]] = []
     parasitic_r: list[tuple[str, str, tuple[int, int]]] = []
     parasitic_c: list[tuple[str, str, tuple[int, int]]] = []
-    parse_errors: list[str] = []
+    canon_dirs, dir_errors = _canonicalize_directives_scope(block_directives or [], f'.subckt {name}')
+    parse_errors: list[str] = list(dir_errors)
+    eff_budget = budget_box if budget_box is not None else [_DEFAULT_ISO_BUDGET]
 
     for tokens in cards:
         if not tokens:
@@ -730,8 +990,10 @@ def _analyze_block(
             if not sn_pins.get(sn):
                 severed_ports.append(p)
 
-    # 1. Pure active R-collapsed topology signature (excludes parasitic R/C so c_only == rc).
+    # 1. Pure active R-collapsed bipartite graph (excludes parasitic R/C so c_only == rc) (P1-04/P1-05).
     sn_nodes = sorted(members)
+    dev_vnames = [f'$dev:{di}' for di in range(len(devices))]
+    dev_vset = set(dev_vnames)
     sn_ports_map: dict[str, list[list[Any]]] = {}
     for sn in sn_nodes:
         sn_ports: list[list[Any]] = []
@@ -742,128 +1004,150 @@ def _analyze_block(
                 sn_ports.append(['PORT', m, port_index[m]])
         sn_ports_map[sn] = sn_ports
 
-    def _active_adj(sn: str, cur_colors: dict[str, str]) -> list[Any]:
-        d_sigs = []
-        for di, pi in sn_pins.get(sn, []):
-            d_sigs.append([
-                dev_base_sigs[di],
-                pi,
-                [cur_colors[uf.find(p)] for p in devices[di]['pins']],
-            ])
-        return sorted(d_sigs)
+    act_nodes = [*sn_nodes, *dev_vnames]
+    act_init: dict[str, str] = {}
+    act_undir: dict[str, list[str]] = defaultdict(list)
+    for sn in sn_nodes:
+        act_init[sn] = digest({'t': 'sn', 'ports': sn_ports_map[sn]})
+    for di, d in enumerate(devices):
+        dv = dev_vnames[di]
+        act_init[dv] = digest({'t': 'dev', 'base': dev_base_sigs[di]})
+        for p in d['pins']:
+            rsn = uf.find(p)
+            act_undir[dv].append(rsn)
+            act_undir[rsn].append(dv)
 
-    active_init = {
-        sn: digest({
-            'ports': sn_ports_map[sn],
-            'pins': sorted([dev_base_sigs[di], pi] for di, pi in sn_pins.get(sn, [])),
-        })
-        for sn in sn_nodes
-    }
-    active_sn_sig = _refine_colors_with_ir(sn_nodes, active_init, _active_adj)
+    def _act_wl_adj(v: str, cur_colors: dict[str, str]) -> Any:
+        if v in dev_vset:
+            di = int(v[5:])
+            return [cur_colors[uf.find(p)] for p in devices[di]['pins']]
+        return sorted([cur_colors[dev_vnames[di]], pi] for di, pi in sn_pins.get(v, []))
 
-    # 2. Electrical supernode signature (active + intra/inter parasitic R/C, WL-convergent + IR).
-    elec_init = {
-        sn: digest({
-            'act': active_sn_sig[sn],
+    def _act_leaf(order: list[str], idx: dict[str, int], base_c: dict[str, str], s_idx: dict[str, int]) -> Any:
+        rows = []
+        for v in order:
+            if v in dev_vset:
+                di = int(v[5:])
+                refs = [
+                    ['L', idx[uf.find(p)]] if uf.find(p) in idx else ['S', s_idx.get(uf.find(p), -1), base_c[uf.find(p)]]
+                    for p in devices[di]['pins']
+                ]
+                rows.append(['dev', dev_base_sigs[di], refs])
+            else:
+                refs = sorted(
+                    ['L', idx[dev_vnames[di]], pi] if dev_vnames[di] in idx
+                    else ['S', s_idx.get(dev_vnames[di], -1), base_c[dev_vnames[di]], pi]
+                    for di, pi in sn_pins.get(v, [])
+                )
+                rows.append(['sn', sn_ports_map[v], refs])
+        return rows
+
+    act_canon_sha, act_cert = _canonicalize_bipartite_graph(
+        act_nodes, act_init, act_undir, _act_wl_adj, _act_leaf, eff_budget,
+    )
+
+    # 2. Full raw bipartite electrical graph preserving exact device-pin ownership and intra-net RC placement (P1-04/P1-05).
+    raw_net_nodes = sorted(uf.parent)
+    raw_ports_map: dict[str, list[list[Any]]] = {}
+    for node in raw_net_nodes:
+        dp: list[list[Any]] = []
+        if _is_global(node):
+            dp.append(['GLOBAL', node])
+        if node in port_index:
+            dp.append(['PORT', node, port_index[node]])
+        raw_ports_map[node] = dp
+
+    raw_nodes = [*raw_net_nodes, *dev_vnames]
+    raw_init: dict[str, str] = {}
+    raw_undir: dict[str, list[str]] = defaultdict(list)
+    for node in raw_net_nodes:
+        sn = uf.find(node)
+        raw_init[node] = digest({
+            't': 'net',
+            'port': raw_ports_map[node],
+            'sn_ports': sn_ports_map[sn],
             'intra_r': [intra_r_cnt[sn], *_rat_key(intra_r_sum[sn])],
             'intra_c': [intra_c_cnt[sn], *_rat_key(intra_c_sum[sn])],
         })
-        for sn in sn_nodes
-    }
+    for n1, n2, _rat in parasitic_r:
+        raw_undir[n1].append(n2)
+        raw_undir[n2].append(n1)
+    for n1, n2, _rat in parasitic_c:
+        raw_undir[n1].append(n2)
+        raw_undir[n2].append(n1)
+    for di, d in enumerate(devices):
+        dv = dev_vnames[di]
+        raw_init[dv] = digest({'t': 'dev', 'base': dev_base_sigs[di]})
+        for p in d['pins']:
+            raw_undir[dv].append(p)
+            raw_undir[p].append(dv)
 
-    def _elec_adj(sn: str, cur_colors: dict[str, str]) -> dict[str, Any]:
-        pin_adj = sorted(
-            [dev_base_sigs[di], pi, [cur_colors[uf.find(p)] for p in devices[di]['pins']]]
-            for di, pi in sn_pins.get(sn, [])
-        )
-        c_adj = sorted(
-            [cur_colors[other], *_rat_key((num, den))]
-            for num, den, other in inter_c_edges.get(sn, [])
-        )
-        return {'pins': pin_adj, 'inter_c': c_adj}
-
-    supernode_sig = _refine_colors_with_ir(sn_nodes, elec_init, _elec_adj)
-
-    dev_color1: list[str] = [
-        digest({
-            'base': dev_base_sigs[di],
-            'pins': [supernode_sig[uf.find(p)] for p in d['pins']],
-        })
-        for di, d in enumerate(devices)
-    ]
-
-    # 3. Name-invariant raw endpoint anchor preserving exact intra-net Elmore RC placement.
-    raw_nodes = sorted(uf.parent)
-    raw_init: dict[str, str] = {}
-    for node in raw_nodes:
-        direct_port: list[Any] = []
-        if _is_global(node):
-            direct_port.append(['GLOBAL', node])
-        if node in port_index:
-            direct_port.append(['PORT', node, port_index[node]])
-        d_pins = sorted([dev_color1[di], pi] for di, pi in direct_pins.get(node, []))
-        raw_init[node] = digest({
-            'sn': supernode_sig[uf.find(node)],
-            'port': direct_port,
-            'pins': d_pins,
-        })
-
-    def _raw_adj(node: str, cur_colors: dict[str, str]) -> dict[str, Any]:
+    def _raw_wl_adj(v: str, cur_colors: dict[str, str]) -> Any:
+        if v in dev_vset:
+            di = int(v[5:])
+            return [cur_colors[p] for p in devices[di]['pins']]
         return {
-            'r': sorted([cur_colors[nb], *_rat_key(rt)] for nb, rt in raw_r_adj.get(node, [])),
-            'c': sorted([cur_colors[nb], *_rat_key(rt)] for nb, rt in raw_c_adj.get(node, [])),
+            'pins': sorted([cur_colors[dev_vnames[di]], pi] for di, pi in direct_pins.get(v, [])),
+            'r': sorted([cur_colors[nb], *_rat_key(rt)] for nb, rt in raw_r_adj.get(v, [])),
+            'c': sorted([cur_colors[nb], *_rat_key(rt)] for nb, rt in raw_c_adj.get(v, [])),
         }
 
-    raw_anchor = _refine_colors_with_ir(
-        raw_nodes, raw_init, _raw_adj, max_rounds=min(len(raw_nodes) + 2, 32),
-    )
+    def _raw_leaf(order: list[str], idx: dict[str, int], base_c: dict[str, str], s_idx: dict[str, int]) -> Any:
+        v_rows = []
+        r_edges = []
+        c_edges = []
+        local_set = set(order)
+        for v in order:
+            if v in dev_vset:
+                di = int(v[5:])
+                refs = [
+                    ['L', idx[p]] if p in idx else ['S', s_idx.get(p, -1), base_c[p]]
+                    for p in devices[di]['pins']
+                ]
+                v_rows.append(['dev', dev_base_sigs[di], refs])
+            else:
+                refs = sorted(
+                    ['L', idx[dev_vnames[di]], pi] if dev_vnames[di] in idx
+                    else ['S', s_idx.get(dev_vnames[di], -1), base_c[dev_vnames[di]], pi]
+                    for di, pi in direct_pins.get(v, [])
+                )
+                sn = uf.find(v)
+                ext_r = sorted(
+                    [s_idx.get(nb, -1), base_c[nb], *_rat_key(rt)]
+                    for nb, rt in raw_r_adj.get(v, []) if nb not in local_set
+                )
+                ext_c = sorted(
+                    [s_idx.get(nb, -1), base_c[nb], *_rat_key(rt)]
+                    for nb, rt in raw_c_adj.get(v, []) if nb not in local_set
+                )
+                v_rows.append(['net', raw_ports_map[v], sn_ports_map[sn], refs, ext_r, ext_c])
+        for n1, n2, rt in parasitic_r:
+            if n1 in local_set and n2 in local_set:
+                a, b = idx[n1], idx[n2]
+                r_edges.append([min(a, b), max(a, b), *_rat_key(rt)])
+        for n1, n2, rt in parasitic_c:
+            if n1 in local_set and n2 in local_set:
+                a, b = idx[n1], idx[n2]
+                c_edges.append([min(a, b), max(a, b), *_rat_key(rt)])
+        r_edges.sort()
+        c_edges.sort()
+        return {'v': v_rows, 'r': r_edges, 'c': c_edges}
 
-    r_multiset = sorted(
-        [
-            supernode_sig[uf.find(n1)],
-            sorted([raw_anchor[n1], raw_anchor[n2]]),
-            *_rat_key(rat),
-        ]
-        for n1, n2, rat in parasitic_r
+    elec_canon_sha, elec_cert = _canonicalize_bipartite_graph(
+        raw_nodes, raw_init, raw_undir, _raw_wl_adj, _raw_leaf, eff_budget,
     )
-    c_intra_multiset = []
-    c_inter_multiset = []
-    for n1, n2, rat in parasitic_c:
-        r1, r2 = uf.find(n1), uf.find(n2)
-        if r1 == r2:
-            c_intra_multiset.append([
-                supernode_sig[r1],
-                sorted([raw_anchor[n1], raw_anchor[n2]]),
-                *_rat_key(rat),
-            ])
-        else:
-            c_inter_multiset.append([
-                sorted([supernode_sig[r1], supernode_sig[r2]]),
-                sorted([raw_anchor[n1], raw_anchor[n2]]),
-                *_rat_key(rat),
-            ])
-    c_intra_multiset.sort()
-    c_inter_multiset.sort()
+    iso_certified = bool(act_cert and elec_cert)
 
+    r_multiset = sorted(_rat_key(rat) for _n1, _n2, rat in parasitic_r)
+    c_intra_multiset = sorted(
+        _rat_key(rat) for n1, n2, rat in parasitic_c if uf.find(n1) == uf.find(n2)
+    )
+    c_inter_multiset = sorted(
+        _rat_key(rat) for n1, n2, rat in parasitic_c if uf.find(n1) != uf.find(n2)
+    )
     dev_multiset = sorted(
         [d['kind'], d['model'], len(d['pins']), d['params']]
         for d in devices
-    )
-    topo_devs = sorted(
-        [dev_base_sigs[di], [active_sn_sig[uf.find(p)] for p in d['pins']]]
-        for di, d in enumerate(devices)
-    )
-    topo_ports = sorted(
-        [
-            active_sn_sig[sn],
-            sorted(
-                (['GLOBAL', m] if _is_global(m) else ['PORT', m, str(port_index[m])])
-                for m in members[sn]
-                if _is_global(m) or m in port_index
-            ),
-        ]
-        for sn in members
-        if any(_is_global(m) or m in port_index for m in members[sn])
     )
 
     if parasitic_r:
@@ -878,10 +1162,11 @@ def _analyze_block(
         if d['kind'] == 'x':
             inst_counts[d['model']] += 1
 
-    canon_dirs = sorted(block_directives or [])
+    eff_defaults = list(default_params or [])
     return {
         'name': name,
         'ports': list(ports),
+        'default_params': eff_defaults,
         'observed_mode': observed_mode,
         'device_count': len(devices),
         'parasitic_r_count': len(parasitic_r),
@@ -893,15 +1178,30 @@ def _analyze_block(
         'c_total_zf': _rat_to_scaled_int(c_total_rat, _ZF_SCALE),
         'c_intra_net_zf': _rat_to_scaled_int(c_intra_rat, _ZF_SCALE),
         'c_inter_net_zf': _rat_to_scaled_int(c_inter_rat, _ZF_SCALE),
-        'dangling_active_stubs': sorted(set(dangling_stubs))[:_MAX_DIAG_LIST],
-        'severed_ports': sorted(set(severed_ports))[:_MAX_DIAG_LIST],
-        'unported_substrate_islands': sorted(set(unported_substrate))[:_MAX_DIAG_LIST],
-        'parse_errors': parse_errors[:_MAX_DIAG_LIST],
-        'interface_sha256': digest({'name': name.lower(), 'ports': [p.lower() for p in ports]}),
-        'devices_sha256': digest({'devices': dev_multiset, 'directives': canon_dirs}),
-        'r_collapsed_topology_sha256': digest({'ports': topo_ports, 'devices': topo_devs}),
-        'r_values_sha256': digest(r_multiset),
-        'c_values_sha256': digest({'intra': c_intra_multiset, 'inter': c_inter_multiset}),
+        'dangling_active_stubs': sorted(set(dangling_stubs)),
+        'severed_ports': sorted(set(severed_ports)),
+        'unported_substrate_islands': sorted(set(unported_substrate)),
+        'parse_errors': parse_errors,
+        'isomorphism_certified': iso_certified,
+        'interface_sha256': digest({
+            'name': name.lower(),
+            'ports': [p.lower() for p in ports],
+            'default_params': eff_defaults,
+        }),
+        'devices_sha256': digest({
+            'devices': dev_multiset,
+            'directives': canon_dirs,
+            'default_params': eff_defaults,
+        }),
+        'r_collapsed_topology_sha256': digest({'canon': act_canon_sha, 'certified': act_cert}),
+        'r_values_sha256': digest({'values': r_multiset, 'canon': elec_canon_sha, 'certified': elec_cert}),
+        'c_values_sha256': digest({
+            'intra': c_intra_multiset,
+            'inter': c_inter_multiset,
+            'canon': elec_canon_sha,
+            'certified': elec_cert,
+        }),
+        'electrical_canon_sha256': elec_canon_sha,
         'instantiated_subckts': sorted(inst_counts.keys()),
         'instantiated_counts': dict(inst_counts),
         'directives': canon_dirs,
@@ -926,6 +1226,7 @@ def _failed_inspection(reason: str) -> dict[str, Any]:
         'severed_ports': [],
         'unported_substrate_islands': [],
         'parse_errors': [reason[:200]],
+        'isomorphism_certified': False,
         'interface_sha256': empty_sha,
         'devices_sha256': empty_sha,
         'r_collapsed_topology_sha256': empty_sha,
@@ -935,29 +1236,43 @@ def _failed_inspection(reason: str) -> dict[str, Any]:
     }
 
 
-def inspect_pex_netlist(text: str, *, expected_top: str | None = None) -> dict[str, Any]:
+def inspect_pex_netlist(
+    text: str,
+    *,
+    expected_top: str | None = None,
+    max_search_steps: int = _DEFAULT_ISO_BUDGET,
+) -> dict[str, Any]:
     """Parse a SPICE PEX netlist and return compact, order-invariant diagnostics."""
     if not isinstance(text, str):
         return _failed_inspection('netlist must be text')
+    if type(max_search_steps) is not int or max_search_steps < 1:
+        return _failed_inspection('invalid max_search_steps')
     lines = _logical_lines(text)
     if not lines:
         return _failed_inspection('empty netlist')
 
     globals_set: set[str] = set()
-    subckts: dict[str, tuple[str, list[str], list[list[str]], list[list[Any]]]] = {}
+    subckts: dict[str, tuple[str, list[str], list[list[Any]], list[list[str]], list[list[str]]]] = {}
     subckt_order: list[str] = []
     flat_cards: list[list[str]] = []
-    file_directives: list[list[Any]] = []
-    stack: list[tuple[str, str, list[str], list[list[str]], list[list[Any]]]] = []
+    file_directives: list[list[str]] = []
+    stack: list[tuple[str, str, list[str], list[list[Any]], list[list[str]], list[list[str]]]] = []
     parse_errors: list[str] = []
+    seen_end = False
 
     for line in lines:
         tokens = _tokenize_line(line)
         if not tokens:
             continue
+        if seen_end:
+            parse_errors.append(f'unexpected content after .end: {tokens[0]}')
+            continue
         head = tokens[0].lower()
         if head == '.end':
-            break
+            if len(tokens) > 1:
+                parse_errors.append(f'unexpected tokens on .end card: {tokens[1]}')
+            seen_end = True
+            continue
         if head == '.global':
             for g in tokens[1:]:
                 globals_set.add(g.lower())
@@ -968,52 +1283,83 @@ def inspect_pex_netlist(text: str, *, expected_top: str | None = None) -> dict[s
                 continue
             sc_name = tokens[1]
             sc_ports: list[str] = []
+            sc_defaults: list[list[Any]] = []
+            seen_param_keys: set[str] = set()
+            in_defaults = False
             for tok in tokens[2:]:
-                if tok.lower() == 'params:' or '=' in tok:
-                    break
-                sc_ports.append(tok)
-            stack.append((sc_name.lower(), sc_name, sc_ports, [], []))
+                if not in_defaults and tok.lower() == 'params:':
+                    in_defaults = True
+                    continue
+                if not in_defaults and '=' not in tok:
+                    sc_ports.append(tok)
+                    continue
+                in_defaults = True
+                if '=' not in tok or tok.startswith(("'", '"')):
+                    parse_errors.append(f'malformed .subckt parameter on {sc_name}: {tok}')
+                    continue
+                pk, pv = tok.split('=', 1)
+                pkey = pk.strip().lower()
+                pval = pv.strip()
+                if not pkey or not pval:
+                    parse_errors.append(f'malformed .subckt parameter on {sc_name}: {tok}')
+                    continue
+                if pkey in seen_param_keys:
+                    parse_errors.append(f'duplicate .subckt default param {pkey} on {sc_name}')
+                    continue
+                seen_param_keys.add(pkey)
+                sc_defaults.append([pkey, _canon_param_value(pval)])
+            sc_defaults.sort(key=lambda kv: kv[0])
+            stack.append((sc_name.lower(), sc_name, sc_ports, sc_defaults, [], []))
             continue
         if head == '.ends':
             if not stack:
                 parse_errors.append('unmatched .ends')
                 continue
-            key, sc_name, sc_ports, sc_cards, sc_dirs = stack.pop()
+            key, sc_name, sc_ports, sc_defaults, sc_cards, sc_dirs = stack.pop()
             if key in subckts:
                 parse_errors.append(f'duplicate .subckt: {sc_name}')
                 continue
-            subckts[key] = (sc_name, sc_ports, sc_cards, sc_dirs)
+            subckts[key] = (sc_name, sc_ports, sc_defaults, sc_cards, sc_dirs)
             subckt_order.append(key)
             continue
         if head in _FORBIDDEN_DOT_CMDS:
             parse_errors.append(f'forbidden directive in standalone PEX netlist: {head}')
             continue
         if head in _ELECTRICAL_DOT_CMDS:
-            cdir = _canon_directive_tokens(tokens)
             if stack:
-                stack[-1][4].append(cdir)
+                stack[-1][5].append(tokens)
             else:
-                file_directives.append(cdir)
+                file_directives.append(tokens)
             continue
         if head.startswith('.'):
             parse_errors.append(f'unsupported dot directive: {head}')
             continue
         if stack:
-            stack[-1][3].append(tokens)
+            stack[-1][4].append(tokens)
         else:
             flat_cards.append(tokens)
 
     if stack:
         parse_errors.append(f'unclosed .subckt: {stack[-1][1]}')
+    if subckt_order and flat_cards:
+        parse_errors.append('mixed .subckt hierarchy and top-level cards are not supported')
+
+    budget_box = [max_search_steps]
+    file_dirs_sorted, file_dir_errors = _canonicalize_directives_scope(file_directives, 'top-level')
+    parse_errors.extend(file_dir_errors)
 
     analyzed: dict[str, dict[str, Any]] = {}
     for key in subckt_order:
-        sc_name, sc_ports, sc_cards, sc_dirs = subckts[key]
-        analyzed[key] = _analyze_block(sc_name, sc_ports, sc_cards, globals_set, sc_dirs)
+        sc_name, sc_ports, sc_defaults, sc_cards, sc_dirs = subckts[key]
+        analyzed[key] = _analyze_block(
+            sc_name, sc_ports, sc_cards, globals_set, sc_dirs, sc_defaults, budget_box=budget_box,
+        )
 
     if not subckt_order:
         top_key = '$flat'
-        analyzed[top_key] = _analyze_block('$flat', [], flat_cards, globals_set, file_directives)
+        analyzed[top_key] = _analyze_block(
+            '$flat', [], flat_cards, globals_set, [], [], budget_box=budget_box,
+        )
     elif expected_top is not None:
         exp_key = expected_top.lower()
         if exp_key not in analyzed:
@@ -1032,53 +1378,82 @@ def inspect_pex_netlist(text: str, *, expected_top: str | None = None) -> dict[s
     top = analyzed[top_key]
     child_keys = sorted(k for k in analyzed if k != top_key)
 
-    # Hierarchical aggregation over reachable in-file subcircuits (cycle-checked).
-    agg_dev = 0
-    agg_r_cnt = 0
-    agg_c_cnt = 0
-    agg_r_rat = (0, 1)
-    agg_c_intra = (0, 1)
-    agg_c_inter = (0, 1)
-    agg_stubs: list[str] = []
-    agg_severed: list[str] = []
-    agg_sub: list[str] = []
-    visited_children: set[str] = set()
-    active_stack: set[str] = set()
+    # Memoized topological DAG hierarchy aggregation (P2-04): O(|V| + |E|), cycle/depth/overflow guarded.
+    memo: dict[str, dict[str, Any]] = {}
+    color: dict[str, int] = {}  # 0/absent=unvisited, 1=visiting, 2=done
+    reachable_children: set[str] = set()
 
-    def _agg_block(bk: str, mult: int, is_top: bool) -> None:
-        nonlocal agg_dev, agg_r_cnt, agg_c_cnt, agg_r_rat, agg_c_intra, agg_c_inter
-        if bk in active_stack:
+    def _agg_summary(bk: str, depth: int) -> dict[str, Any]:
+        if depth > _MAX_HIERARCHY_DEPTH:
+            parse_errors.append(f'subcircuit hierarchy depth exceeds {_MAX_HIERARCHY_DEPTH}: {bk}')
+            return {
+                'dev': 0, 'r_cnt': 0, 'c_cnt': 0,
+                'r_rat': (0, 1), 'c_intra': (0, 1), 'c_inter': (0, 1), 'inst': 1,
+            }
+        st = color.get(bk, 0)
+        if st == 1:
             parse_errors.append(f'recursive .subckt instantiation cycle involving: {bk}')
-            return
-        active_stack.add(bk)
+            return {
+                'dev': 0, 'r_cnt': 0, 'c_cnt': 0,
+                'r_rat': (0, 1), 'c_intra': (0, 1), 'c_inter': (0, 1), 'inst': 1,
+            }
+        if st == 2:
+            return memo[bk]
+        color[bk] = 1
         info = analyzed[bk]
         internal_refs = sum(cnt for sub_k, cnt in info['instantiated_counts'].items() if sub_k in analyzed)
-        agg_dev += max(0, info['device_count'] - internal_refs) * mult
-        agg_r_cnt += info['parasitic_r_count'] * mult
-        agg_c_cnt += info['parasitic_c_count'] * mult
-        if info['r_total_rat'][0] > 0:
-            agg_r_rat = _add_rat(agg_r_rat, _reduce_rat(info['r_total_rat'][0] * mult, info['r_total_rat'][1]))
-        if info['c_intra_rat'][0] > 0:
-            agg_c_intra = _add_rat(agg_c_intra, _reduce_rat(info['c_intra_rat'][0] * mult, info['c_intra_rat'][1]))
-        if info['c_inter_rat'][0] > 0:
-            agg_c_inter = _add_rat(agg_c_inter, _reduce_rat(info['c_inter_rat'][0] * mult, info['c_inter_rat'][1]))
-        if is_top:
-            agg_stubs.extend(info['dangling_active_stubs'])
-            agg_severed.extend(info['severed_ports'])
-            agg_sub.extend(info['unported_substrate_islands'])
-        elif bk not in visited_children:
-            visited_children.add(bk)
-            pfx = f"{info['name']}:"
-            agg_stubs.extend(pfx + x for x in info['dangling_active_stubs'])
-            agg_severed.extend(pfx + x for x in info['severed_ports'])
-            agg_sub.extend(pfx + x for x in info['unported_substrate_islands'])
+        t_dev = max(0, info['device_count'] - internal_refs)
+        t_r_cnt = info['parasitic_r_count']
+        t_c_cnt = info['parasitic_c_count']
+        t_r_rat = info['r_total_rat']
+        t_c_intra = info['c_intra_rat']
+        t_c_inter = info['c_inter_rat']
+        t_inst = 1
         for sub_k, cnt in sorted(info['instantiated_counts'].items()):
             if sub_k in analyzed:
-                _agg_block(sub_k, mult * cnt, False)
-        active_stack.discard(bk)
+                reachable_children.add(sub_k)
+                sub = _agg_summary(sub_k, depth + 1)
+                t_inst += cnt * sub['inst']
+                if t_inst > _MAX_HIERARCHY_INSTANCES:
+                    parse_errors.append(f'hierarchy instance count exceeds {_MAX_HIERARCHY_INSTANCES}')
+                    t_inst = _MAX_HIERARCHY_INSTANCES
+                    break
+                t_dev += cnt * sub['dev']
+                t_r_cnt += cnt * sub['r_cnt']
+                t_c_cnt += cnt * sub['c_cnt']
+                if sub['r_rat'][0] > 0:
+                    t_r_rat = _add_rat(t_r_rat, _reduce_rat(sub['r_rat'][0] * cnt, sub['r_rat'][1]))
+                if sub['c_intra'][0] > 0:
+                    t_c_intra = _add_rat(t_c_intra, _reduce_rat(sub['c_intra'][0] * cnt, sub['c_intra'][1]))
+                if sub['c_inter'][0] > 0:
+                    t_c_inter = _add_rat(t_c_inter, _reduce_rat(sub['c_inter'][0] * cnt, sub['c_inter'][1]))
+        res = {
+            'dev': t_dev, 'r_cnt': t_r_cnt, 'c_cnt': t_c_cnt,
+            'r_rat': t_r_rat, 'c_intra': t_c_intra, 'c_inter': t_c_inter, 'inst': t_inst,
+        }
+        memo[bk] = res
+        color[bk] = 2
+        return res
 
-    _agg_block(top_key, 1, True)
+    agg = _agg_summary(top_key, 0)
+    agg_dev = agg['dev']
+    agg_r_cnt = agg['r_cnt']
+    agg_c_cnt = agg['c_cnt']
+    agg_r_rat = agg['r_rat']
+    agg_c_intra = agg['c_intra']
+    agg_c_inter = agg['c_inter']
     agg_c_total = _add_rat(agg_c_intra, agg_c_inter)
+
+    agg_stubs = list(top['dangling_active_stubs'])
+    agg_severed = list(top['severed_ports'])
+    agg_sub = list(top['unported_substrate_islands'])
+    for ck in sorted(reachable_children - {top_key}):
+        cinfo = analyzed[ck]
+        pfx = f"{cinfo['name']}:"
+        agg_stubs.extend(pfx + x for x in cinfo['dangling_active_stubs'])
+        agg_severed.extend(pfx + x for x in cinfo['severed_ports'])
+        agg_sub.extend(pfx + x for x in cinfo['unported_substrate_islands'])
+
     if agg_r_cnt > 0:
         agg_mode = 'rc'
     elif agg_c_cnt > 0:
@@ -1087,12 +1462,16 @@ def inspect_pex_netlist(text: str, *, expected_top: str | None = None) -> dict[s
         agg_mode = 'no_parasitics'
 
     all_errors = list(parse_errors)
+    all_certified = True
     for k in [top_key, *child_keys]:
         all_errors.extend(analyzed[k]['parse_errors'])
+        if analyzed[k].get('isomorphism_certified') is not True:
+            all_certified = False
+    if not all_certified:
+        all_errors.append('graph isomorphism unproved within search budget')
 
     # Combine top, child subcircuit digests, and file-level electrical directives.
     globals_sorted = sorted(globals_set)
-    file_dirs_sorted = sorted(file_directives)
     interface_sha = digest({
         'globals': globals_sorted,
         'top': top['interface_sha256'],
@@ -1150,13 +1529,15 @@ def inspect_pex_netlist(text: str, *, expected_top: str | None = None) -> dict[s
     })
     return {
         'schema': PEX_DIAGNOSTICS_SCHEMA,
-        'ok': len(all_errors) == 0,
+        'ok': len(all_errors) == 0 and all_certified,
         'top_subckt': top['name'],
         **totals,
-        'dangling_active_stubs': sorted(set(agg_stubs))[:_MAX_DIAG_LIST],
-        'severed_ports': sorted(set(agg_severed))[:_MAX_DIAG_LIST],
-        'unported_substrate_islands': sorted(set(agg_sub))[:_MAX_DIAG_LIST],
+        # Keep full severed_ports / stubs / substrate lists for policy checks (P1-07); display layers truncate.
+        'dangling_active_stubs': sorted(set(agg_stubs)),
+        'severed_ports': sorted(set(agg_severed)),
+        'unported_substrate_islands': sorted(set(agg_sub)),
         'parse_errors': all_errors[:_MAX_DIAG_LIST],
+        'isomorphism_certified': all_certified,
         'interface_sha256': interface_sha,
         'devices_sha256': devices_sha,
         'r_collapsed_topology_sha256': topo_sha,
@@ -1266,6 +1647,8 @@ def compare_pex_inspections(
             reasons.append(f'{label}: unsupported PEX diagnostics schema')
         if diag.get('ok') is not True or diag.get('parse_errors'):
             reasons.append(f'{label}: PEX parse failed')
+        if diag.get('isomorphism_certified', True) is not True:
+            reasons.append(f'{label}: isomorphism unproved within search budget')
         if int(diag.get('device_count') or 0) <= 0:
             reasons.append(f'{label}: zero intentional devices')
         if diag.get('dangling_active_stubs'):
@@ -1282,13 +1665,81 @@ def compare_pex_inspections(
     return {'ok': len(reasons) == 0, 'reasons': reasons}
 
 
+def verify_bound_pex_diagnostics(
+    layer0: dict[str, Any],
+    pex_inspections: dict[str, dict[str, dict[str, Any]]],
+    *,
+    effective_plan: dict[str, Any] | None = None,
+) -> None:
+    """Independently bind archived SPICE files to declared review_evidence.pex_diagnostics (P0-01/P1-08)."""
+    re_ev = layer0.get('review_evidence')
+    if not isinstance(re_ev, dict):
+        return
+    archive = re_ev.get('archive') or {}
+    nodes_map = archive.get('nodes') or {}
+    l0_arts = layer0.get('tapeout_artifacts') or {}
+    net_sha = l0_arts.get('extracted_netlist_sha256')
+    declared = re_ev.get('pex_diagnostics')
+
+    # Find every archived SPICE file matching extracted_netlist_sha256 (adopted netlist).
+    adopted_hits: list[tuple[str, str]] = []
+    if isinstance(net_sha, str) and len(net_sha) == 64:
+        for nid in sorted(nodes_map):
+            fmap = (nodes_map.get(nid) or {}).get('files') or {}
+            for rel, meta in sorted(fmap.items()):
+                if (isinstance(meta, dict) and meta.get('sha256') == net_sha
+                        and is_spice_pex_filename(rel)):
+                    adopted_hits.append((nid, rel))
+
+    def _assert_safe(diag: Any, label: str) -> None:
+        if (not isinstance(diag, dict) or diag.get('schema') != PEX_DIAGNOSTICS_SCHEMA
+                or diag.get('ok') is not True or diag.get('parse_errors')
+                or diag.get('isomorphism_certified', True) is not True):
+            raise ValueError(f'PEX syntax/safety check failed for {label}')
+
+    if declared is not None:
+        if not isinstance(declared, dict):
+            raise ValueError('review_evidence.pex_diagnostics must be an object')
+        pex_node = str(declared.get('node') or '')
+        relpath = str(declared.get('relpath') or '')
+        prefix = f'{pex_node}/'
+        if not pex_node or not relpath.startswith(prefix):
+            raise ValueError('invalid review_evidence.pex_diagnostics node/relpath')
+        pex_rel = relpath[len(prefix):]
+        meta = ((nodes_map.get(pex_node) or {}).get('files') or {}).get(pex_rel)
+        if not isinstance(meta, dict) or meta.get('relpath') != relpath or meta.get('sha256') != net_sha:
+            raise ValueError('review_evidence.pex_diagnostics does not match archived extracted_netlist_sha256')
+        recomputed = (pex_inspections.get(pex_node) or {}).get(pex_rel)
+        _assert_safe(recomputed, relpath)
+        assert isinstance(recomputed, dict)
+        expected_entry: dict[str, Any] = {'node': pex_node, 'relpath': relpath, **recomputed}
+        plan_obj = effective_plan if isinstance(effective_plan, dict) else (
+            {'design_contract': re_ev['design_contract']} if isinstance(re_ev.get('design_contract'), dict) else {}
+        )
+        ref_name = ((plan_obj.get('design_contract') or {}).get('pex_policy') or {}).get('reference_netlist')
+        if ref_name or 'reference_diagnostics' in declared:
+            if not ref_name or not isinstance(declared.get('reference_diagnostics'), dict):
+                raise ValueError('reference_diagnostics does not match configured reference_netlist')
+            ref_recomp = (pex_inspections.get(pex_node) or {}).get(ref_name)
+            _assert_safe(ref_recomp, f'{pex_node}/{ref_name}')
+            assert isinstance(ref_recomp, dict)
+            expected_entry['reference_diagnostics'] = {'relpath': f'{pex_node}/{ref_name}', **ref_recomp}
+        if canonical(declared) != canonical(expected_entry):
+            raise ValueError('review_evidence.pex_diagnostics does not match recomputed archive inspection')
+    elif adopted_hits:
+        for nid, rel in adopted_hits:
+            _assert_safe((pex_inspections.get(nid) or {}).get(rel), f'{nid}/{rel}')
+        raise ValueError('adopted SPICE netlist missing bound review_evidence.pex_diagnostics')
+
+
 def compare_pex_netlists(
     left_text: str,
     right_text: str,
     *,
     expected_top: str | None = None,
+    max_search_steps: int = _DEFAULT_ISO_BUDGET,
 ) -> dict[str, Any]:
     """Parse and strictly compare two SPICE PEX netlist texts for order-invariant equivalence."""
-    left_diag = inspect_pex_netlist(left_text, expected_top=expected_top)
-    right_diag = inspect_pex_netlist(right_text, expected_top=expected_top)
+    left_diag = inspect_pex_netlist(left_text, expected_top=expected_top, max_search_steps=max_search_steps)
+    right_diag = inspect_pex_netlist(right_text, expected_top=expected_top, max_search_steps=max_search_steps)
     return compare_pex_inspections(left_diag, right_diag)

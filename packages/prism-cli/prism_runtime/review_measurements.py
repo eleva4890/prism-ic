@@ -261,21 +261,18 @@ def _typed_eq(a, b):
 
 
 def _same_sweep(points, worst, axis, plot):
-    # Match full frozen IDs, a full 2D (trace_axis, x_axis) grid, or a constant-other-axes 1D alias.
+    # Check 2D (trace_axis, x_axis) grids BEFORE 1D ID/alias shortcuts so exact IDs cannot bypass x_axis mismatch (P2-01).
     # Never collapse repeated temperatures, subset sweeps, mismatched x_axis grids, or case-colliding IDs.
     if not points:
         return False
     ids = [p['id'] for p in points]
     spec = plot['spec']
     labels = spec['conditions']
-    mapping = _match_1d(ids, labels)
-    if mapping is not None:
-        idx = mapping.get(plot['condition'])
-        return idx is not None and points[idx]['scaled'] == worst['scaled']
 
     x_axis = spec.get('x_axis')
     x_points = spec.get('x_points')
     has_2d_spec = isinstance(x_axis, str) and bool(x_axis) and isinstance(x_points, list) and bool(x_points)
+    x_in_contract = has_2d_spec and any(isinstance(p.get('point'), dict) and x_axis in p['point'] for p in points)
     if (has_2d_spec
             and 'x' in plot and len(points) == len(labels) * len(x_points)
             and all(isinstance(p.get('point'), dict) and x_axis in p['point'] for p in points)
@@ -314,8 +311,13 @@ def _same_sweep(points, worst, axis, plot):
                         matched = by_coord.get(target_coord)
                         return matched is not None and matched['scaled'] == worst['scaled']
 
-    if has_2d_spec and any(isinstance(p.get('point'), dict) and x_axis in p['point'] for p in points):
+    if x_in_contract:
         return False
+
+    mapping = _match_1d(ids, labels)
+    if mapping is not None:
+        idx = mapping.get(plot['condition'])
+        return idx is not None and points[idx]['scaled'] == worst['scaled']
 
     alias_axis = None
     if all(isinstance(p.get('point'), dict) and axis in p['point'] for p in points):

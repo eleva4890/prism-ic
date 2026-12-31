@@ -493,3 +493,72 @@ class Rev6Bf4Tests(TestCase):
             md = compose(ssot, bundle['manifest'], '', {})
             dissent_md = md.split('<a id="sec-dissent"></a>')[1].split('<a id="sec-decision"></a>')[0]
             self.assertNotIn('| Waiver |', dissent_md)
+
+    def test_p2_01_exact_id_still_verifies_contract_2d_sweep_grid(self):
+        conds = {
+            'NOM_25C': {'corner': 'TT', 'temp_c': 25},
+            'SS_HOT': {'corner': 'SS', 'temp_c': 125},
+        }
+        base_layer = self._multi_axis_layer(conds, {'NOM_25C': 10, 'SS_HOT': 20})
+        spec_2d = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['NOM_25C', 'SS_HOT'], x_axis='temp_c', x_points=['-40', '25', '125'],
+        )
+        # Exact same condition ID (`NOM_25C`) with mismatched x-axis value (`99` not in `['-40','25','125']`)
+        # MUST NOT collapse into the contract row!
+        layer_mismatch = {**base_layer, 'review_evidence': {**base_layer['review_evidence'], 'plots': [
+            dict(spec=spec_2d, condition='NOM_25C', x='99', worst='2', status='pass'),
+        ]}}
+        self.assertEqual(len(display_scorecard(layer_mismatch, [{}])), 2)
+
+        # Case-folded exact ID with mismatched 2D x-axis value also stays 2 rows.
+        layer_cf_mismatch = {**base_layer, 'review_evidence': {**base_layer['review_evidence'], 'plots': [
+            dict(spec=spec_2d, condition='nom_25c', x='99', worst='2', status='pass'),
+        ]}}
+        self.assertEqual(len(display_scorecard(layer_cf_mismatch, [{}])), 2)
+
+        # Valid 2D point matching contract grid collapses cleanly to 1 row.
+        layer_match = {**base_layer, 'review_evidence': {**base_layer['review_evidence'], 'plots': [
+            dict(spec=spec_2d, condition='NOM_25C', x='25', worst='2', status='pass'),
+        ]}}
+        self.assertEqual(len(display_scorecard(layer_match, [{}])), 2)
+        # 1D PVT spec with matching condition ID collapses cleanly to 1 row.
+        conds_1d = {'tt': {'corner': 'TT'}, 'ss': {'corner': 'SS'}}
+        layer_1d_base = self._multi_axis_layer(conds_1d, {'tt': 10, 'ss': 20})
+        spec_1d = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['tt', 'ss'],
+        )
+        layer_1d = {**layer_1d_base, 'review_evidence': {**layer_1d_base['review_evidence'], 'plots': [
+            dict(spec=spec_1d, condition='ss', worst='2', status='pass'),
+        ]}}
+        self.assertEqual(len(display_scorecard(layer_1d, [{}])), 1)
+
+    def test_p2_02_unassigned_waiver_id_never_backfilled_from_candidates(self):
+        layer, _ = sample()
+        findings = [
+            {'id': 'F-01', 'severity': 'P2', 'node': 'W_analog', 'category': 'Margin / PVT',
+             'evidence_ref': 'ci_signoff.json#C-01', 'summary': 'Unassigned waiver finding', 'waiver_id': None},
+        ]
+        waivers = [
+            {'id': 'W-01', 'source': 'F-01', 'rule': 'Candidate waiver citing F-01',
+             'impact': 'None', 'reviewer_assessment': 'ACCEPTABLE_WITH_CAUTION'},
+        ]
+        audit = _audit(verdict='ESCALATE_WITH_WAIVERS', findings=findings, waivers=waivers)
+        manifest = build_manifest(layer, audit, MODELS)
+        before_manifest = digest(manifest)
+        before_audit = digest(audit)
+
+        for lang, src_header in [('ja', '原記録'), ('en', 'Source record')]:
+            with self.subTest(lang=lang), display_language(lang):
+                ssot = evaluate_signoff_ssot(manifest, audit)
+                md = compose(ssot, manifest, '', {}, audit=audit)
+                html = compile_review_html('Review', md, {}, manifest, ssot=ssot)
+                dissent_md = md.split('<a id="sec-dissent"></a>')[1].split('<a id="sec-decision"></a>')[0]
+                self.assertIn(f'| {src_header} | Waiver |', dissent_md)
+                self.assertIn('| Reviewer · F-01 | — |', dissent_md)
+                self.assertNotIn('| Reviewer · F-01 | W-01 |', dissent_md)
+                self.assertIn('<td>—</td>', html)
+
+        self.assertEqual(digest(manifest), before_manifest)
+        self.assertEqual(digest(audit), before_audit)

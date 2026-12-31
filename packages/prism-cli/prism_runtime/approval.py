@@ -129,18 +129,304 @@ def active_freeze(folder, owner, revision, ci, merged, request, head):
 
 def _check_epoch_release_binding(folder, hg1_part, plan=None):
     epoch = int(hg1_part.get('epoch', 1))
+    min_ep = personal.minimum_permitted_epoch(folder)
+    if epoch < min_ep:
+        raise ValueError(f'PND-MACRO-EPOCH: Epoch {epoch} authority is retired (minimum permitted Epoch is {min_ep})')
     if epoch == 1:
         require_chip_release_epoch(epoch, plan)
         return
     if epoch == 2:
-        tr = personal.load_active_epoch_transition(folder, to_epoch=2)
+        tr = personal.load_active_epoch_transition(folder, to_epoch=2, require_completed=True)
         ballot_sha = hg1_part.get('parent_hg2_ballot_sha256')
         if not ballot_sha or ballot_sha != tr.get('hg2_ballot_sha256'):
             raise ValueError('PND-MACRO-EPOCH: Epoch 2 HG1 is not bound to committed Epoch 1 HG2 transition')
+        verify_prior_attestations_revoked(
+            folder,
+            retired_decision_sha256=tr.get('retired_decision_sha256'),
+            retired_subject_sha256=tr.get('retired_subject_sha256'),
+        )
         if plan is not None:
             require_chip_release_epoch(epoch, plan)
         return
     require_chip_release_epoch(epoch, plan)
+
+
+def _rev_list_contains(rev_path: Path, *, decision_sha: str | None, subject_sha: str | None, payload_sha: str | None,
+                       folder: Path | None, owner: dict | None) -> bool:
+    if rev_path.is_symlink() or not rev_path.is_file():
+        return False
+    try:
+        doc = load_json(rev_path)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict) or doc.get('schema') != FREEZE_REVOCATION_LIST_SCHEMA:
+        return False
+    top_d = set(str(x) for x in (doc.get('revoked_decision_sha256s') or ()) if isinstance(x, str))
+    top_s = set(str(x) for x in (doc.get('revoked_subject_sha256s') or ()) if isinstance(x, str))
+    top_p = set(str(x) for x in (doc.get('revoked_payload_sha256s') or ()) if isinstance(x, str))
+    if decision_sha and decision_sha not in top_d:
+        return False
+    if subject_sha and subject_sha not in top_s:
+        return False
+    if payload_sha and payload_sha not in top_p:
+        return False
+    if owner is not None:
+        fp = str(owner.get('fingerprint') or '')
+        if owner.get('schema') == personal.TRUSTFUL:
+            rev_key = str(owner.get('public_key') or '').strip()
+        elif folder is not None:
+            rp_file = safe_path(folder, 'revocation-signer.pub')
+            rev_key = rp_file.read_text(encoding='ascii').strip() if rp_file.is_file() and not rp_file.is_symlink() else ''
+        else:
+            rev_key = ''
+        if rev_key and fp:
+            signed_entries = doc.get('signed_entries')
+            if not isinstance(signed_entries, dict) or fp not in signed_entries:
+                return False
+            ent = signed_entries[fp]
+            if not isinstance(ent, dict) or not isinstance(ent.get('payload'), dict):
+                return False
+            ent_pl = ent['payload']
+            try:
+                fields(ent, {'payload', 'signature'}, 'freeze revocation entry')
+                fields(
+                    ent_pl,
+                    {
+                        'schema', 'owner_fingerprint', 'repository_id', 'list_path',
+                        'revoked_payload_sha256s', 'revoked_decision_sha256s', 'revoked_subject_sha256s', 'updated_at',
+                    },
+                    'freeze revocation entry payload',
+                )
+                if ent_pl['schema'] != FREEZE_REVOCATION_ENTRY_SCHEMA:
+                    return False
+                if ent_pl['owner_fingerprint'] != fp:
+                    return False
+                if positive_id(ent_pl['repository_id']) != positive_id(owner['repo_id']):
+                    return False
+                if ent_pl['list_path'] != str(rev_path.resolve()):
+                    return False
+                _verify_revocation_entry_sig(str(owner['approver']), rev_key, digest(ent_pl), str(ent['signature']))
+            except (ValueError, KeyError, TypeError):
+                return False
+            ent_d = set(str(x) for x in (ent_pl.get('revoked_decision_sha256s') or ()) if isinstance(x, str))
+            ent_s = set(str(x) for x in (ent_pl.get('revoked_subject_sha256s') or ()) if isinstance(x, str))
+            ent_p = set(str(x) for x in (ent_pl.get('revoked_payload_sha256s') or ()) if isinstance(x, str))
+            if decision_sha and decision_sha not in ent_d:
+                return False
+            if subject_sha and subject_sha not in ent_s:
+                return False
+            if payload_sha and payload_sha not in ent_p:
+                return False
+    return True
+
+
+def verify_prior_attestations_revoked(
+    folder: Path,
+    *,
+    retired_decision_sha256: str | None = None,
+    retired_subject_sha256: str | None = None,
+) -> bool:
+    """Confirm every tracked prior Worker attestation and signed revocation list blocks retired authority (P0-02)."""
+    owner = None
+    owner_path = safe_path(folder, 'owner.json')
+    if owner_path.is_file() and not owner_path.is_symlink():
+        try:
+            loaded = load_json(owner_path)
+            if isinstance(loaded, dict) and loaded.get('fingerprint'):
+                owner = loaded
+        except (OSError, ValueError):
+            return False
+
+    # Collect retired decision/subject hashes from stored freeze records when not explicitly passed.
+    need_decisions: set[str] = {retired_decision_sha256} if retired_decision_sha256 else set()
+    need_subjects: set[str] = {retired_subject_sha256} if retired_subject_sha256 else set()
+    if not need_decisions and not need_subjects:
+        for ff in sorted(folder.glob('freeze-*.json')):
+            if ff.is_symlink() or not ff.is_file():
+                continue
+            anc = load_json(ff)
+            if isinstance(anc, dict) and int(anc.get('epoch', 1)) == 1:
+                if isinstance(anc.get('decision_sha256'), str):
+                    need_decisions.add(anc['decision_sha256'])
+                if isinstance(anc.get('subject_sha256'), str):
+                    need_subjects.add(anc['subject_sha256'])
+
+    tracker = folder / 'freeze-attestations.json'
+    raw_paths: list[str] = []
+    if tracker.is_file() and not tracker.is_symlink():
+        raw = load_json(tracker)
+        if isinstance(raw, dict) and isinstance(raw.get('paths'), list):
+            raw_paths = [str(x) for x in raw['paths'] if isinstance(x, str)]
+
+    if need_decisions or need_subjects:
+        central = safe_path(folder, 'revoked-attestations.json')
+        for d_sha in need_decisions:
+            if not _rev_list_contains(central, decision_sha=d_sha, subject_sha=None, payload_sha=None, folder=folder, owner=owner):
+                raise ValueError('central revoked-attestations.json missing retired Epoch 1 decision revocation')
+        for s_sha in need_subjects:
+            if not _rev_list_contains(central, decision_sha=None, subject_sha=s_sha, payload_sha=None, folder=folder, owner=owner):
+                raise ValueError('central revoked-attestations.json missing retired Epoch 1 subject revocation')
+        env_rev = os.environ.get('PRISM_FREEZE_REVOCATIONS', '').strip()
+        if env_rev:
+            env_path = Path(env_rev)
+            for d_sha in need_decisions:
+                if not _rev_list_contains(env_path, decision_sha=d_sha, subject_sha=None, payload_sha=None, folder=folder, owner=owner):
+                    raise ValueError('PRISM_FREEZE_REVOCATIONS missing retired Epoch 1 decision revocation')
+            for s_sha in need_subjects:
+                if not _rev_list_contains(env_path, decision_sha=None, subject_sha=s_sha, payload_sha=None, folder=folder, owner=owner):
+                    raise ValueError('PRISM_FREEZE_REVOCATIONS missing retired Epoch 1 subject revocation')
+
+    for p_str in raw_paths:
+        p = Path(p_str)
+        if p.is_symlink():
+            raise ValueError(f'untrusted tracked freeze attestation symlink: {p}')
+        p_sha = None
+        if p.is_file():
+            doc = load_json(p)
+            if isinstance(doc, dict) and doc.get('schema') == FREEZE_ATTESTATION_SCHEMA:
+                if doc.get('revoked') is not True:
+                    raise ValueError(f'prior Worker freeze attestation not yet revoked: {p}')
+                p_sha = doc.get('payload_sha256') if isinstance(doc.get('payload_sha256'), str) else None
+        sib = p.parent / FREEZE_REVOCATION_FILENAME
+        if p.is_file() or sib.exists():
+            if not _rev_list_contains(
+                sib,
+                decision_sha=next(iter(need_decisions), None),
+                subject_sha=next(iter(need_subjects), None),
+                payload_sha=p_sha,
+                folder=folder,
+                owner=owner,
+            ):
+                raise ValueError(f'sibling revocation list missing retired Epoch 1 entry: {sib}')
+    return True
+
+
+def verify_epoch_work_authority(
+    root_path: Path | str,
+    *,
+    repo_id: int | None,
+    freeze_attestation: Path | str | None,
+    allow_unfrozen_dry_run: bool,
+    status_only: bool,
+    frozen_commit: str,
+    work_ids: list[str],
+    frozen_files: dict[str, bytes],
+    release: dict | None = None,
+    loaded_receipts: list[dict] | None = None,
+    check_verifier_sync: bool = False,
+    context_label: str = 'Work',
+) -> bool:
+    """Verify independent live authority facts and evaluate Lean-mirrored chip_epoch_work_admissible (P1-17/P1-18)."""
+    from prism_core.chip_epoch import chip_epoch_work_admissible
+
+    eff_attestation: Path | str | None = freeze_attestation or (
+        os.environ.get('PRISM_FREEZE_ATTESTATION', '').strip() or None if repo_id is not None else None
+    )
+    if repo_id is None:
+        if not allow_unfrozen_dry_run and not status_only:
+            raise ValueError(
+                f'HG1 Freeze required before {context_label} execution: pass --repo-id '
+                '(and --freeze-attestation when running as prism-worker) or --dry-run-unfrozen for non-authoritative local diagnostics'
+            )
+        return False
+    if allow_unfrozen_dry_run:
+        raise ValueError('cannot combine --repo-id with --dry-run-unfrozen')
+
+    root_dir = Path(root_path).resolve(strict=True)
+    frozen_plan = parse_json(frozen_files[PLAN_PATH])
+    plan_epoch = int(frozen_plan['epoch'])
+    require_chip_release_epoch(plan_epoch, frozen_plan)
+    has_dc = 'design_contract' in frozen_plan
+
+    active_epoch = plan_epoch
+    new_hg1_approved = False
+    new_freeze_active = False
+    prior_retired = False
+
+    if eff_attestation is not None:
+        for wid in work_ids:
+            att = verify_freeze_attestation(
+                root_dir, eff_attestation, repo_id=repo_id, merged=frozen_commit, work_id=wid, frozen_files=frozen_files,
+            )
+            active_epoch = int(att['epoch'])
+            new_hg1_approved = att.get('approval_mode') in ('trustful', 'strict')
+            new_freeze_active = (commit_sha(att['merged_sha']) == commit_sha(frozen_commit) and active_epoch == plan_epoch)
+            prior_retired = (active_epoch == 1) or (
+                active_epoch == 2 and 'epoch_lineage' in frozen_plan and int(att.get('sequence', 0)) >= 3
+            )
+        if not work_ids:
+            att = verify_freeze_attestation(
+                root_dir, eff_attestation, repo_id=repo_id, merged=frozen_commit, work_id=None, frozen_files=frozen_files,
+            )
+            active_epoch = int(att['epoch'])
+            new_hg1_approved = att.get('approval_mode') in ('trustful', 'strict')
+            new_freeze_active = (commit_sha(att['merged_sha']) == commit_sha(frozen_commit) and active_epoch == plan_epoch)
+            prior_retired = (active_epoch == 1) or (
+                active_epoch == 2 and 'epoch_lineage' in frozen_plan and int(att.get('sequence', 0)) >= 3
+            )
+    else:
+        with personal.locked(root_dir, repo_id, mode='chip') as (folder, owner):
+            _live(owner)
+            last, _, phase = personal.history(folder, owner)
+            if not last or not last['checkpoint'] or last['response']['signed']['decision'] != 'Approve':
+                raise ValueError('no active Personal HG1 approval')
+            vote = last['response']['signed']
+            hg1_part = (vote.get('subject') or {}).get('hg1') or {}
+            vote_epoch = int(hg1_part.get('epoch', 1))
+            min_ep = personal.minimum_permitted_epoch(folder)
+            if vote_epoch < min_ep or plan_epoch < min_ep:
+                raise ValueError(f'PND-MACRO-EPOCH: Epoch {min(vote_epoch, plan_epoch)} authority is retired (minimum permitted Epoch is {min_ep})')
+            w_list: list[str | None] = list(work_ids) if work_ids else [None]
+            for target_wid in w_list:
+                anchor = verify_oracle_freeze_locked(folder, owner, frozen_commit, work_id=target_wid)
+                active_epoch = max(min_ep, int(anchor['epoch']))
+                new_hg1_approved = (phase in ('pending', 'frozen') and vote.get('decision') == 'Approve' and vote_epoch == plan_epoch)
+                new_freeze_active = (commit_sha(anchor['merged_sha']) == commit_sha(frozen_commit) and int(anchor['epoch']) == plan_epoch)
+            if active_epoch == 1:
+                prior_retired = True
+            elif active_epoch == 2:
+                tr = personal.load_active_epoch_transition(folder, to_epoch=2, require_completed=True)
+                prior_retired = verify_prior_attestations_revoked(
+                    folder,
+                    retired_decision_sha256=tr.get('retired_decision_sha256'),
+                    retired_subject_sha256=tr.get('retired_subject_sha256'),
+                )
+            else:
+                prior_retired = False
+
+    if release is not None:
+        rec = release['record']
+        verifier_epoch = int(rec['epoch'])
+        verifier_synced = (rec.get('qualified') is True and commit_sha(rec['frozen_commit']) == commit_sha(frozen_commit))
+    else:
+        verifier_epoch = active_epoch
+        verifier_synced = (not has_dc) or (not check_verifier_sync)
+
+    receipt_epochs = [plan_epoch]
+    for item in loaded_receipts or ():
+        r_obj = item.get('receipt', item) if isinstance(item, dict) else {}
+        ep_val = r_obj.get('epoch')
+        if type(ep_val) is not int:
+            raise ValueError('loaded receipt missing integer epoch')
+        receipt_epochs.append(ep_val)
+
+    for r_ep in receipt_epochs:
+        if not chip_epoch_work_admissible(
+            active_epoch=active_epoch,
+            receipt_epoch=r_ep,
+            verifier_epoch=verifier_epoch,
+            prior_retired=prior_retired,
+            new_hg1_approved=new_hg1_approved,
+            new_freeze_active=new_freeze_active,
+            verifier_synced=verifier_synced,
+        ):
+            raise ValueError(
+                f'PND-MACRO-EPOCH: Work denied by formal Epoch admissibility kernel '
+                f'(active={active_epoch}, receipt={r_ep}, verifier={verifier_epoch}, '
+                f'prior_retired={prior_retired}, approved={new_hg1_approved}, '
+                f'freeze={new_freeze_active}, synced={verifier_synced})'
+            )
+    return True
 
 
 def verify_oracle_freeze_locked(folder, owner, merged, work_id=None):
@@ -487,7 +773,7 @@ def _check_revocation_file(
             raise ValueError('HG1 freeze attestation has been revoked')
 
 
-def invalidate_freeze_attestations(folder: Path) -> list[str]:
+def invalidate_freeze_attestations(folder: Path, *, signer_owner: dict | None = None) -> list[str]:
     """Mark Gate-exported HG1 freeze attestations and signed revocation lists revoked atomically (P1-01/RC-08/RB2-03/RB3-02)."""
     revoked_paths: list[str] = []
     all_payloads: set[str] = set()
@@ -497,15 +783,15 @@ def invalidate_freeze_attestations(folder: Path) -> list[str]:
     to_mark_revoked: list[tuple[Path, dict]] = []
     errors: list[Exception] = []
 
-    signer_owner: dict | None = None
-    owner_path = safe_path(folder, 'owner.json')
-    if owner_path.is_file() and not owner_path.is_symlink():
-        try:
-            loaded_owner = load_json(owner_path)
-            if isinstance(loaded_owner, dict) and loaded_owner.get('fingerprint'):
-                signer_owner = loaded_owner
-        except (OSError, ValueError) as exc:
-            errors.append(exc)
+    if signer_owner is None:
+        owner_path = safe_path(folder, 'owner.json')
+        if owner_path.is_file() and not owner_path.is_symlink():
+            try:
+                loaded_owner = load_json(owner_path)
+                if isinstance(loaded_owner, dict) and loaded_owner.get('fingerprint'):
+                    signer_owner = loaded_owner
+            except (OSError, ValueError) as exc:
+                errors.append(exc)
 
     # Phase 1 (Read-only collection): gather all revocation identifiers before mutating any file.
     for freeze_file in sorted(folder.glob('freeze-*.json')):
@@ -784,7 +1070,7 @@ def prepare_strict_freeze_attestation(
         budget = parse_quantities(files['governance/budget.yaml'])
         plan = parse_json(files[PLAN_PATH])
         plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
-        require_chip_release_epoch(plan['epoch'])
+        require_chip_release_epoch(plan['epoch'], plan)
         contract_sha = digest(parse_json(files['governance/contract.json']))
         oracle_sha = oracle_tree_digest(files)
         work_scopes = {

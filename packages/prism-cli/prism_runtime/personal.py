@@ -32,6 +32,8 @@ TRUSTFUL_NAMESPACE = 'prism-trustful-hg1-v1'
 TRUSTFUL_HG2_NAMESPACE = 'prism-trustful-hg2-v1'
 EPOCH_TRANSITION_RECORD_SCHEMA = 'prism.epoch-transition-record/v1'
 EPOCH_TRANSITION_FILENAME = 'epoch-transition-00000002.json'
+EPOCH_TRANSITION_COMPLETED_SCHEMA = 'prism.epoch-transition-completed/v1'
+EPOCH_TRANSITION_COMPLETED_FILENAME = 'epoch-transition-00000002.completed.json'
 YUBIKEY = hg1.YUBIKEY
 TRUSTFUL = hg1.TRUSTFUL
 LEGACY = 'prism.personal-owner/v1'
@@ -356,8 +358,28 @@ def _verify_trustful_hg2_sig(owner, payload, signature):
         raise ValueError('invalid trustful HG2 signature')
 
 
-def load_active_epoch_transition(folder: Path, *, to_epoch: int = 2) -> dict:
-    """Load the committed Epoch transition record from the Personal store."""
+def minimum_permitted_epoch(folder: Path) -> int:
+    """Return the minimum HG1 Epoch still permitted for this repository (P0-02/P1-13)."""
+    min_ep = 1
+    for fname in (EPOCH_TRANSITION_FILENAME, EPOCH_TRANSITION_COMPLETED_FILENAME):
+        if safe_path(folder, fname).exists():
+            min_ep = max(min_ep, 2)
+    for i, path in enumerate(sorted(folder.glob('event-*.json')), start=1):
+        if path != safe_path(folder, f'event-{i:08d}.json'):
+            raise ValueError('Personal sequence gap')
+        rec = load_json(path)
+        vote = rec['response']['signed']
+        if vote.get('decision') == 'EpochTransition':
+            min_ep = max(min_ep, int(vote.get('to_epoch', 2)))
+        elif vote.get('decision') in ('Approve', 'Reject'):
+            subj = vote.get('subject') or {}
+            if subj.get('ci', {}).get('gate') == 'prism.v1-hg1/v1':
+                min_ep = max(min_ep, int((subj.get('hg1') or {}).get('epoch', 1)))
+    return min_ep
+
+
+def load_active_epoch_transition(folder: Path, *, to_epoch: int = 2, require_completed: bool = True) -> dict:
+    """Load the committed Epoch transition record; by default require durable completion (P0-02)."""
     if to_epoch != 2:
         raise ValueError(f'PND-MACRO-EPOCH: no released transition record for Epoch {to_epoch}')
     path = safe_path(folder, EPOCH_TRANSITION_FILENAME)
@@ -366,13 +388,34 @@ def load_active_epoch_transition(folder: Path, *, to_epoch: int = 2) -> dict:
     rec = load_json(path)
     if not isinstance(rec, dict) or rec.get('schema') != EPOCH_TRANSITION_RECORD_SCHEMA:
         raise ValueError('corrupted Epoch transition record schema')
+    if require_completed:
+        comp_path = safe_path(folder, EPOCH_TRANSITION_COMPLETED_FILENAME)
+        if not comp_path.is_file() or comp_path.is_symlink():
+            raise ValueError(
+                'Epoch 1 -> 2 transition is incomplete (prior Worker revocations not yet finalized); '
+                'resume prism epoch-transition before approving Epoch 2'
+            )
+        comp = load_json(comp_path)
+        if (not isinstance(comp, dict)
+                or comp.get('schema') != EPOCH_TRANSITION_COMPLETED_SCHEMA
+                or comp.get('hg2_ballot_sha256') != rec.get('hg2_ballot_sha256')
+                or comp.get('retired_freeze_sha256') != rec.get('retired_freeze_sha256')):
+            raise ValueError('corrupted or mismatched Epoch 1 -> 2 transition completion record')
     return rec
 
 
 def has_active_epoch_transition_vote(folder: Path, owner: dict, *, hg2_ballot_sha256: str) -> bool:
-    """Return True iff the latest non-Reject verified ledger decision is the matching EpochTransition."""
+    """Return True iff the transition is durably completed and latest non-Reject decision matches."""
     last, _, phase = history(folder, owner)
     if last is None or phase != 'clear':
+        return False
+    comp_path = safe_path(folder, EPOCH_TRANSITION_COMPLETED_FILENAME)
+    if not comp_path.is_file() or comp_path.is_symlink():
+        return False
+    comp = load_json(comp_path)
+    if (not isinstance(comp, dict)
+            or comp.get('schema') != EPOCH_TRANSITION_COMPLETED_SCHEMA
+            or comp.get('hg2_ballot_sha256') != hg2_ballot_sha256):
         return False
     last_non_reject = None
     for i, path in enumerate(sorted(folder.glob('event-*.json')), start=1):

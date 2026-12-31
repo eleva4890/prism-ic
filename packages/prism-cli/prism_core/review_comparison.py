@@ -1,27 +1,13 @@
 """Separate immutable per-run evidence from cross-run numerical repeatability."""
-import re
-
 from .canonical import canonical, digest, hex_digest
 from .design_contract import _margin, condition_values
-from .pex_netlist import compare_pex_inspections, is_spice_pex_filename
+from .pex_netlist import PEX_DIAGNOSTICS_SCHEMA, compare_pex_inspections, is_spice_pex_filename
 from .review_plots import _SCALE, _evaluate, assess_plots, number
-
-_LVS_PASS_HEADS = {'PASS', 'PASSED', 'CLEAN', 'MATCH', 'MATCHED'}
-_LVS_DISQUALIFY_RE = re.compile(
-    r'\b(FAIL|FAILED|ERROR|ERRORS|WARN|WARNING|SKIP|SKIPPED|WAIVE|WAIVED|PENDING|UNVERIFIED|MISSING|BLOCK|BLOCKED|VIOLATION|PROPERTY)\b',
-)
 
 
 def _strict_lvs_passed(value) -> bool:
-    """Require an explicit passing LVS verdict (rejects N/A, NA, 0, WAIVED, PASS_WITH_ERRORS, OK_SKIPPED)."""
-    s = str(value or '').strip().upper()
-    if not s or s in ('N/A', 'NA', '0', 'NONE'):
-        return False
-    norm = s.replace('_', ' ').replace('-', ' ')
-    if _LVS_DISQUALIFY_RE.search(norm):
-        return False
-    head = norm.split()[0]
-    return head in _LVS_PASS_HEADS
+    """Require the exact canonical passing LVS verdict `PASS` (P2-03)."""
+    return isinstance(value, str) and value.strip() == 'PASS'
 
 
 def _is_safe_rel_spice(pex_rel: str) -> bool:
@@ -274,23 +260,77 @@ def is_equivalent_layer0_pex(left, right):
     return _pex_target(left, right) is not None
 
 
+def _assert_independent_input_distinct(a, b, rule, old, new, orig_shas):
+    """Reject independent_input aliasing primary evidence regardless of measurement_tolerances (P1-09)."""
+    if 'independent_method' not in rule or 'independent_input' not in rule:
+        return
+    node = rule['node']
+    in_name = rule['independent_input']
+    prim_name = rule['evidence']
+    if in_name == 'prism_review.json' or in_name == prim_name:
+        raise ValueError('independent_input cannot alias primary evidence or prism_review.json')
+    for label, doc, rows, use_orig in (('left', a, old, False), ('right', b, new, True)):
+        files = ((doc.get('archive') or {}).get('nodes') or {}).get(node, {}).get('files') or {}
+        if in_name not in files or prim_name not in files:
+            raise ValueError(f'{label}: missing independent_input or primary evidence archive entry')
+        in_sha = orig_shas.get((node, in_name), files[in_name]['sha256']) if use_orig else files[in_name]['sha256']
+        prim_sha = orig_shas.get((node, prim_name), files[prim_name]['sha256']) if use_orig else files[prim_name]['sha256']
+        if in_sha == prim_sha:
+            raise ValueError(f'{label}: independent_input cannot be a copy of primary evidence')
+        if rule.get('evidence_format') == 'condition-values/v1':
+            vec_sha = digest(condition_values(rule, rows))
+            if in_sha == vec_sha:
+                raise ValueError(f'{label}: independent_input cannot be a copy of computed values')
+        for cid, row in rows.items():
+            if not isinstance(row, dict) or 'independent' not in row:
+                continue
+            ind = row['independent']
+            if not isinstance(ind, dict) or ind.get('input_sha256') != in_sha:
+                raise ValueError(f'{label}: {cid} independent_input hash mismatch')
+
+
+def _assert_pex_diag_safe(diag, label: str) -> None:
+    if (not isinstance(diag, dict) or diag.get('schema') != PEX_DIAGNOSTICS_SCHEMA
+            or diag.get('ok') is not True or diag.get('parse_errors')
+            or diag.get('isomorphism_certified', True) is not True):
+        raise ValueError(f'PEX syntax/safety check failed for {label}')
+
+
 def _reconcile_equivalent_pex(left, right, a, b, orig_shas):
     left_arts = left.get('tapeout_artifacts') or {}
     right_arts = right.get('tapeout_artifacts') or {}
+    left_diag = a.get('pex_diagnostics')
+    right_diag = b.get('pex_diagnostics')
+    # P1-08: Adopted SPICE syntax safety is mandatory regardless of SHA equality or optional pex_policy.
+    for label, layer, doc, diag in (('left', left, a, left_diag), ('right', right, b, right_diag)):
+        net_sha = (layer.get('tapeout_artifacts') or {}).get('extracted_netlist_sha256')
+        has_spice = False
+        if _is_hex64(net_sha):
+            for _nid, nentry in ((doc.get('archive') or {}).get('nodes') or {}).items():
+                for rel, meta in ((nentry or {}).get('files') or {}).items():
+                    if isinstance(meta, dict) and meta.get('sha256') == net_sha and is_spice_pex_filename(rel):
+                        has_spice = True
+                        break
+                if has_spice:
+                    break
+        if has_spice or diag is not None:
+            _assert_pex_diag_safe(diag, f'{label} adopted SPICE netlist')
+
     if left_arts.get('extracted_netlist_sha256') != right_arts.get('extracted_netlist_sha256'):
         target = _pex_target(left, right)
         if target is None:
             raise ValueError('extracted netlist differs electrically or lacks verified GDS/LVS provenance')
         pex_node, pex_rel = target
         _reconcile_archive_file(a, b, pex_node, pex_rel, orig_shas)
-    # If pex_policy specifies a SPICE reference_netlist that also experienced card-order shuffle,
-    # reconcile it only when GDS matches, LVS passes, and both sides prove exact electrical equivalence.
+    # If pex_policy specifies a SPICE reference_netlist, validate syntax unconditionally and reconcile only on exact equivalence.
     ref_name = ((a.get('design_contract') or {}).get('pex_policy') or {}).get('reference_netlist')
-    left_diag = a.get('pex_diagnostics')
-    right_diag = b.get('pex_diagnostics')
     if ref_name and isinstance(left_diag, dict) and isinstance(right_diag, dict):
         pex_node = left_diag.get('node')
         if pex_node and right_diag.get('node') == pex_node:
+            l_ref = left_diag.get('reference_diagnostics')
+            r_ref = right_diag.get('reference_diagnostics')
+            _assert_pex_diag_safe(l_ref, f'left reference_netlist {ref_name}')
+            _assert_pex_diag_safe(r_ref, f'right reference_netlist {ref_name}')
             l_files = ((a.get('archive') or {}).get('nodes') or {}).get(pex_node, {}).get('files', {})
             r_files = ((b.get('archive') or {}).get('nodes') or {}).get(pex_node, {}).get('files', {})
             orig_ref_sha_r = orig_shas.get((pex_node, ref_name), r_files[ref_name]['sha256']) if ref_name in r_files else None
@@ -303,8 +343,6 @@ def _reconcile_equivalent_pex(left, right, a, b, orig_shas):
                         for layer in (left, right)
                     )
                 )
-                l_ref = left_diag.get('reference_diagnostics')
-                r_ref = right_diag.get('reference_diagnostics')
                 if (not _is_safe_rel_spice(ref_name)
                         or not (_is_hex64(gds_l) and _is_hex64(gds_r) and gds_l == gds_r)
                         or not lvs_ok
@@ -334,10 +372,12 @@ def compare_review(left, right, tolerances):
     orig_shas: dict[tuple[str, str], str] = {}
     for rid, rule in a['design_contract']['requirements'].items():
         node = rule['node']
+        old, new = (x['documents'][node]['requirements'][rid] for x in (a, b))
+        # P1-09: Independent input separation applies even when measurement_tolerances is absent or 0.
+        _assert_independent_input_distinct(a, b, rule, old, new, orig_shas)
         tol = tolerances.get(node + '.' + rule['metric'], 0)
         if not tol:
             continue
-        old, new = (x['documents'][node]['requirements'][rid] for x in (a, b))
         if rule.get('evidence_format') == 'condition-values/v1':
             _compare_vector(a, b, rule, old, new, orig_shas)
         _compare_independent_files(a, b, rule, old, new, tol, orig_shas)

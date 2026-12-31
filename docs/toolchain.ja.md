@@ -77,7 +77,7 @@ prism toolchain check --root "$CHIP"
 
 ## 派生チップの CI
 
-管理者は保護された設定に `PRISM_CI_SHA`（信頼する共通ワークフローのコミット）、`PRISM_EDA_RUNNER`（チップ専用の一時ランナー）、`PRISM_CI_TIMEOUT_MINUTES` を登録する。凍結前で検証器配布ブランチが存在しない期間に限り `PRISM_FROZEN=false` を使える。凍結時に解除する。呼出元ワークフローと必須チェックを管理側で保護し、PR の変更で別のチェックに置き換えられないようにする。
+管理者は保護された設定に `PRISM_CI_SHA`（信頼する共通ワークフローのコミット）、`PRISM_EDA_RUNNER`（チップ専用の一時ランナー）、`PRISM_CI_TIMEOUT_MINUTES` を登録する。管理者が `PRISM_FROZEN=false` を設定できるのは次の 2 期間に限られる。(1) 初回凍結前で検証器配布ブランチ `prism/verification/epoch-1` が未作成の期間、(2) `prism epoch-transition` が完了（Epoch 1 の引退と全 Worker 証明書の失効確認済み）した後の Epoch 1 → 2 移行期間（`prism/verification/epoch-1` は保護維持、`prism/verification/epoch-2` は未作成）。`PRISM_FROZEN=false` への変更自体に権限解除・付与の効果はない。Epoch 1 凍結時および Epoch 2 凍結・ブランチ公開時に直ちに `PRISM_FROZEN=true` へ復帰（または上書き削除）する。移行が途中で中断した場合は変数を切り替えず、`prism epoch-transition` の再開で完了を確認する。呼出元ワークフローと必須チェックを管理側で保護し、PR の変更で別のチェックに置き換えられないようにする。
 
 PDK、ツール、共有ライブラリをチップ管理側で用意し、専用の版別ディレクトリに固定する。ホストの資格情報、管理者鍵、台帳を公開しない。使い捨ての Linux 環境で `bwrap` が動くことを確認する。動作確認と実行で異なる版が選ばれる場合は PATH、導入先、依存ライブラリを揃えて再確認する。
 

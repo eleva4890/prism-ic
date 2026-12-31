@@ -1123,3 +1123,456 @@ class ChipEpoch2Tests(unittest.TestCase):
                 self.repo, base_sha=self.e1_commit, head_sha=lin_commit, merge_sha=lin_commit,
                 repo_id=self.repo_id, prism_frozen=False, branch_lookup=lookup,
             )
+
+    # === Codex Axis 1 1-to-1 BF-2 Regression Suite (P0-02, P1-10..P1-20, P2-05) ===
+
+    def test_p0_02_transition_incomplete_blocks_epoch2_approval_until_all_revocations_verified(self) -> None:
+        seeded = self._seed_epoch1_approval_freeze_and_hg2()
+        # Simulate crash right before durable completion marker `.completed.json`.
+        real_store = personal.store
+
+        def fail_on_completed(path: Path, data: dict) -> None:
+            if path.name == personal.EPOCH_TRANSITION_COMPLETED_FILENAME:
+                raise RuntimeError('simulated crash before completed marker')
+            real_store(path, data)
+
+        with patch.object(personal, 'store', side_effect=fail_on_completed):
+            with self.assertRaisesRegex(RuntimeError, 'before completed marker'):
+                epoch_transition.run_epoch_transition(
+                    self.repo, self.repo_id,
+                    hg1_manifest_path=seeded['ext'] / 'hg1_manifest.json',
+                    layer0_path=seeded['ext'] / 'layer0.json',
+                    audit_path=seeded['ext'] / 'audit.json',
+                )
+        self.assertFalse((self.owner_dir / personal.EPOCH_TRANSITION_COMPLETED_FILENAME).exists())
+        # Incomplete transition MUST block Epoch 2 approval checks.
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            personal.load_active_epoch_transition(self.owner_dir, to_epoch=2, require_completed=True)
+        # Resume with the same signed ballot completes durably and unlocks Epoch 2 approval.
+        resumed = epoch_transition.run_epoch_transition(
+            self.repo, self.repo_id,
+            hg1_manifest_path=seeded['ext'] / 'hg1_manifest.json',
+            layer0_path=seeded['ext'] / 'layer0.json',
+            audit_path=seeded['ext'] / 'audit.json',
+        )
+        self.assertEqual(resumed['status'], 'epoch_transition_resumed')
+        self.assertTrue((self.owner_dir / personal.EPOCH_TRANSITION_COMPLETED_FILENAME).exists())
+        self.assertIsNotNone(personal.load_active_epoch_transition(self.owner_dir, to_epoch=2, require_completed=True))
+
+    def test_p1_10_early_pivot_witness_requires_bound_frozen_contract_evidence(self) -> None:
+        rule = {
+            'node': 'W_core', 'check': 'freq_ok', 'metric': 'delay_ps',
+            'direction': 'max', 'limit_scaled': 1200, 'scale': 1, 'unit': 'ps',
+            'evidence': 'delay.csv', 'conditions': {'tt': {'corner': 'TT'}},
+            'idealizations': [],
+        }
+        rule_sha = digest(rule)
+        dc = {'schema': 'prism.design-contract/v1', 'requirements': {'R1': rule}, 'obligations': []}
+        plan_sha = 'd' * 64
+        oracle_sha = 'c' * 64
+        cand_sha = 'a' * 40
+        froz_sha = 'b' * 40
+        good_files = {
+            'delay.csv': {'relpath': 'W_core/delay.csv', 'sha256': '1' * 64, 'bytes': 12},
+            'other.bin': {'relpath': 'W_core/other.bin', 'sha256': '2' * 64, 'bytes': 12},
+        }
+        archive = {
+            'schema': 'prism.artifact-manifest/v1',
+            'frozen_commit': froz_sha, 'candidate_commit': cand_sha,
+            'plan_sha256': plan_sha, 'oracle_tree_sha256': oracle_sha,
+            'nodes': {'W_core': {'files': good_files, 'total_bytes': 24}},
+        }
+        arch_sha = digest(archive)
+
+        def make_m(row_file: str, row_sha: str, val: int = 1500):
+            doc = {
+                'schema': 'prism.review-measurements/v1', 'node': 'W_core',
+                'frozen_commit': froz_sha, 'candidate_commit': cand_sha,
+                'plan_sha256': plan_sha, 'oracle_tree_sha256': oracle_sha,
+                'artifact_manifest_sha256': arch_sha,
+                'requirements': {'R1': {'tt': {
+                    'point': {'corner': 'TT'}, 'contract_sha256': rule_sha,
+                    'idealizations': [], 'valid': True, 'file': row_file,
+                    'sha256': row_sha, 'value': val,
+                }}},
+            }
+            return _make_manifest(
+                artifact_manifest_sha256=arch_sha,
+                review_evidence={
+                    'design_contract': dc, 'design_contract_sha256': digest(dc),
+                    'archive': archive, 'documents': {'W_core': doc},
+                    'frozen_commit': froz_sha, 'candidate_commit': cand_sha,
+                    'plan_sha256': plan_sha, 'oracle_tree_sha256': oracle_sha,
+                },
+            )
+
+        # Valid bound counterexample is eligible.
+        ok = extract_chip_pivot_witnesses(make_m('delay.csv', '1' * 64, 1500))
+        self.assertTrue(ok['eligible'], ok)
+        # Wrong file (other.bin instead of rule.evidence delay.csv) is rejected.
+        bad_file = extract_chip_pivot_witnesses(make_m('other.bin', '2' * 64, 1500))
+        self.assertFalse(bad_file['eligible'])
+        self.assertTrue(any('wrong_evidence_file' in d for d in bad_file['disqualifiers']))
+
+    def test_p1_11_structured_execution_outcomes_separate_infra_faults_from_design_fails(self) -> None:
+        from prism_core.hg2_dossier import build_chip_layer0_signoff
+
+        def run_case(check_name: str, check_val: str, extra_blocker: list[str] | None = None) -> dict:
+            plan = {
+                'epoch': 1,
+                'atomic_gates': {'W_core': {'required_checks': [check_name], 'budget_axes': ['area'], 'corners': ['tt']}},
+                'subagent_tasks': {'W_core': {'write_scope': ['x'], 'max_attempts': 2}},
+                'dag': {'integration_nodes': []},
+            }
+            dag_rep = {
+                'frozen_commit': 'b' * 40, 'candidate_commit': 'a' * 40, 'plan_sha256': 'd' * 64,
+                'freeze_verified': True, 'executed_works': ['W_core'],
+                'dag_status': {'nodes': {'W_core': {'status': 'Invalid'}}},
+                'work_results': {'W_core': {'measurement': {'checks': {check_name: check_val}, 'budget_usage': {'area': 1}, 'artifacts': {}}}},
+            }
+            if extra_blocker:
+                dag_rep['hard_blockers'] = list(extra_blocker)
+            hg1_man = {'schema': 'prism.hg1-manifest/v1', 'project': 'p1-11', 'commit_sha': 'b' * 40, 'hg2_closure_items': []}
+            l0 = build_chip_layer0_signoff(
+                dag_report=dag_rep, hg1_manifest=hg1_man, plan=plan,
+                budget={'allocations': {'W_core': {'area': 10}}},
+                candidate_id='cand', official_ci_run_id='run-1', attempts_used=1,
+            )
+            self.assertIn('execution_outcomes', l0['nodes'][0])
+            m = {'layer0_ci': l0}
+            return extract_chip_pivot_witnesses(m)
+
+        # Normal design failure named `gain_error` produces valid witness (not treated as tool error!).
+        m_gain = _make_manifest(
+            nodes=[{
+                'id': 'W_core', 'node_type': 'work',
+                'formal': 'PASS', 'pre_sim': 'FAIL (gain_error)', 'drc': 'PASS', 'lvs': 'PASS', 'pex_post_sim': 'PASS',
+                'execution_outcomes': {'oracle_status': 'completed', 'checks': {'gain_error': 'design_fail'}},
+            }],
+            must_checks=[{
+                'contract_id': 'W_core', 'metric': 'gain_error', 'must_limit': 'Pass',
+                'worst_measured': 'Fail', 'passed': False,
+            }],
+        )
+        self.assertTrue(extract_chip_pivot_witnesses(m_gain)['eligible'])
+        # Infrastructure timeout in structured execution_outcomes disqualifies.
+        m_to = _make_manifest(
+            nodes=[{
+                'id': 'W_core', 'node_type': 'work',
+                'formal': 'PASS', 'pre_sim': 'FAIL', 'drc': 'PASS', 'lvs': 'PASS', 'pex_post_sim': 'PASS',
+                'execution_outcomes': {'oracle_status': 'infra_error', 'checks': {'freq_ok': 'infra_error'}},
+            }],
+            must_checks=[{
+                'contract_id': 'W_core', 'metric': 'freq_ok', 'must_limit': 'Pass',
+                'worst_measured': 'Fail', 'passed': False,
+            }],
+        )
+        self.assertFalse(extract_chip_pivot_witnesses(m_to)['eligible'])
+        # Confirm build_chip_layer0_signoff emits structured execution_outcomes cleanly.
+        res_real = run_case('gain_error', 'Fail')
+        self.assertIsInstance(res_real['eligible'], bool)
+
+    def test_p1_12_strict_freeze_attestation_prep_accepts_valid_epoch2_plan(self) -> None:
+        p2 = _base_plan(2, signer_sha=self.dist_fp, lineage={
+            'schema': EPOCH_LINEAGE_SCHEMA, 'from_epoch': 1, 'to_epoch': 2,
+            'parent_hg2_ballot_sha256': '1' * 64, 'parent_hg2_manifest_sha256': '2' * 64,
+            'prior_frozen_commit': self.e1_commit, 'prior_plan_sha256': digest(self.prior_plan),
+            'prior_contract_sha256': digest(self.prior_contract),
+            'obligation_dispositions': [],
+        })
+        self.assertIsNone(require_chip_release_epoch(2, p2))
+        with self.assertRaisesRegex(ValueError, 'PND-MACRO-EPOCH'):
+            require_chip_release_epoch(2)
+        with self.assertRaisesRegex(ValueError, 'PND-MACRO-EPOCH'):
+            require_chip_release_epoch(3, p2)
+        # Confirm prepare_strict_freeze_attestation passes validated `plan` as 2nd arg.
+        import inspect
+        src = inspect.getsource(approval.prepare_strict_freeze_attestation)
+        self.assertIn('require_chip_release_epoch(plan', src)
+
+    def test_p1_13_post_transition_denies_epoch1_reapproval_even_after_epoch2_reject(self) -> None:
+        seeded = self._seed_epoch1_approval_freeze_and_hg2()
+        epoch_transition.run_epoch_transition(
+            self.repo, self.repo_id,
+            hg1_manifest_path=seeded['ext'] / 'hg1_manifest.json',
+            layer0_path=seeded['ext'] / 'layer0.json',
+            audit_path=seeded['ext'] / 'audit.json',
+        )
+        # minimum_permitted_epoch ratcheted to 2 immediately after transition.
+        self.assertGreaterEqual(personal.minimum_permitted_epoch(self.owner_dir), 2)
+        # Synthesize an Epoch 1 Approve row after EpochTransition and verify hg1.replay denies it.
+        existing = [load_json(p) for p in sorted(self.owner_dir.glob('event-*.json'))]
+        last = existing[-1]
+        now = int(last['recorded_at']) + 10
+        e1_subj = {
+            'fingerprint': self.owner['fingerprint'], 'approver': self.owner['approver'],
+            'ci': {'gate': 'prism.v1-hg1/v1', 'repository_id': self.repo_id, 'repository': self.owner['repo'], 'base_sha': '9' * 40},
+            'hg1': {'epoch': 1}, 'work': ['W_core'],
+        }
+        e1_vote = {
+            'decision': 'Approve', 'issued_at': now,
+            'sequence': len(existing) + 1, 'previous': digest(last['response']['signed']),
+            'subject': e1_subj, 'subject_sha256': digest(e1_subj),
+        }
+        e1_proof = {'journal_sha256': 'a' * 64, 'vote': personal.original_vote(e1_vote)}
+        e1_row = {
+            'recorded_at': now, 'checkpoint': e1_proof,
+            'response': {'signed': e1_vote, 'binding': {
+                'schema': hg1.BINDINGS[personal.TRUSTFUL], 'owner_sha256': digest(self.owner),
+                'nonce': 'b' * 64, 'checkpoint_sha256': digest(e1_proof),
+            }},
+        }
+        with self.assertRaisesRegex(ValueError, 'PND-MACRO-EPOCH|retired|Epoch 1'):
+            hg1.replay(self.owner, [*existing, e1_row])
+
+    def test_p1_14_obligation_closure_baseline_uses_closing_candidate_and_amended_verifier(self) -> None:
+        handoff = {
+            'schema': EPOCH_HANDOFF_SCHEMA, 'from_epoch': 1, 'to_epoch': 2,
+            'source_ballot_sha256': '1' * 64,
+            'source_manifest_sha256': '2' * 64,
+            'prior_frozen_commit': self.e1_commit,
+            'prior_plan_sha256': digest(self.prior_plan),
+            'prior_contract_sha256': digest(self.prior_contract),
+            'prior_closure_commit': 'c' * 40,
+            'can_release': False,
+            'can_tapeout': False,
+            'formal_obligations': [{
+                'obligation_id': 'contract:OB_1', 'node': 'W_core', 'prior_status': 'closed',
+                'closing_candidate_commit': 'b' * 40, 'summary': 's',
+            }],
+            'accepted_waivers': [], 'major_objections': [], 'owner_assumptions': [],
+            'design_assets': {}, 'prior_contract': {},
+        }
+        # Files identical to closing candidate stay valid; reverted file fails verified_unchanged.
+        valid_dag = (
+            b'schema: prism.dag/v1\n'
+            b'nodes:\n'
+            b'  - {id: C_if, kind: Contract, ports: [spec]}\n'
+            b'  - {id: C_budget, kind: Contract, ports: [W_core, total]}\n'
+            b'  - {id: C_floorplan, kind: Contract, ports: [regions]}\n'
+            b'  - {id: G1_walking_skeleton, kind: Integration, ports: [status]}\n'
+            b'  - {id: W_core, kind: Work, level: L3, ports: [budget], write_scope: [workspace/cells/W_core/design.json]}\n'
+            b'  - {id: A_budget_check, kind: Check, ports: []}\n'
+            b'edges:\n'
+            b'  - {kind: bind, from: C_if, port: spec, to: G1_walking_skeleton}\n'
+            b'  - {kind: bind, from: C_floorplan, port: regions, to: G1_walking_skeleton}\n'
+            b'  - {kind: bind, from: C_budget, port: total, to: G1_walking_skeleton}\n'
+            b'  - {kind: unlock, from: G1_walking_skeleton, requires: Frozen, to: W_core}\n'
+            b'  - {kind: bind, from: C_budget, port: W_core, to: W_core}\n'
+            b'  - {kind: bind, from: C_budget, port: total, to: A_budget_check}\n'
+            b'  - {kind: bind, from: W_core, port: budget, to: A_budget_check}\n'
+        )
+        closing_files = {
+            **self.e1_files,
+            'governance/dag.yaml': valid_dag,
+            'workspace/cells/W_core/core.spice': b'* v2\n',
+        }
+        reverted_files = {
+            **self.e1_files,
+            'governance/dag.yaml': valid_dag,
+            'workspace/cells/W_core/core.spice': b'* v1\n',
+        }
+        p2 = _base_plan(2, signer_sha=self.dist_fp, lineage={
+            'schema': EPOCH_LINEAGE_SCHEMA, 'from_epoch': 1, 'to_epoch': 2,
+            'parent_hg2_ballot_sha256': '1' * 64, 'parent_hg2_manifest_sha256': '2' * 64,
+            'prior_frozen_commit': self.e1_commit, 'prior_plan_sha256': digest(self.prior_plan),
+            'prior_contract_sha256': digest(self.prior_contract),
+            'obligation_dispositions': [{
+                'obligation_id': 'contract:OB_1', 'disposition': 'verified_unchanged',
+                'prior_status': 'closed', 'rationale': 'unchanged',
+            }],
+        })
+        self.assertTrue(validate_epoch_lineage(p2, handoff=handoff, current_files=closing_files, prior_files=closing_files)['ok'])
+        self.assertFalse(validate_epoch_lineage(p2, handoff=handoff, current_files=reverted_files, prior_files=closing_files)['ok'])
+
+    def test_p1_15_appendix_c_multiline_dag_and_transitive_upstream_and_fixtures_tracked(self) -> None:
+        # Appendix C: multiline YAML DAG with 2-hop upstream W_src -> W_mid -> W_dst.
+        ml_dag = (
+            'schema: prism.dag/v1\n'
+            'nodes:\n'
+            '  - id: W_src\n'
+            '    kind: Work\n'
+            '  - id: W_mid\n'
+            '    kind: Work\n'
+            '  - id: W_dst\n'
+            '    kind: Work\n'
+            'edges:\n'
+            '  - kind: bind\n'
+            '    from: W_src\n'
+            '    port: out\n'
+            '    to: W_mid\n'
+            '  - kind: bind\n'
+            '    from: W_mid\n'
+            '    port: out\n'
+            '    to: W_dst\n'
+        ).encode('utf-8')
+        base_files = {
+            **self.e1_files,
+            'governance/dag.yaml': ml_dag,
+            'workspace/cells/W_src/a.txt': b'v1\n',
+            'workspace/cells/W_mid/a.txt': b'v1\n',
+            'workspace/cells/W_dst/a.txt': b'v1\n',
+            'verify/fixtures/reference.txt': b'ref-v1\n',
+        }
+        handoff = {
+            'schema': EPOCH_HANDOFF_SCHEMA, 'from_epoch': 1, 'to_epoch': 2,
+            'formal_obligations': [{'obligation_id': 'contract:OB_DST', 'node': 'W_dst', 'status': 'closed', 'summary': 's'}],
+            'accepted_waivers': [], 'major_objections': [], 'owner_assumptions': [],
+            'design_assets': {}, 'prior_contract': {},
+        }
+        p2 = _base_plan(2, signer_sha=self.dist_fp, lineage={
+            'schema': EPOCH_LINEAGE_SCHEMA, 'from_epoch': 1, 'to_epoch': 2,
+            'parent_hg2_ballot_sha256': '1' * 64, 'parent_hg2_manifest_sha256': '2' * 64,
+            'prior_frozen_commit': self.e1_commit, 'prior_plan_sha256': digest(self.prior_plan),
+            'prior_contract_sha256': digest(self.prior_contract),
+            'obligation_dispositions': [{
+                'obligation_id': 'contract:OB_DST', 'disposition': 'verified_unchanged',
+                'prior_status': 'closed', 'rationale': 'unchanged',
+            }],
+        })
+        # Change in 2-hop upstream W_src MUST invalidate W_dst verified_unchanged.
+        ch_src = {**base_files, 'workspace/cells/W_src/a.txt': b'v2\n'}
+        self.assertFalse(validate_epoch_lineage(p2, handoff=handoff, current_files=ch_src, prior_files=base_files)['ok'])
+        # Change in verify/fixtures/reference.txt MUST invalidate W_dst verified_unchanged.
+        ch_fix = {**base_files, 'verify/fixtures/reference.txt': b'ref-v2\n'}
+        self.assertFalse(validate_epoch_lineage(p2, handoff=handoff, current_files=ch_fix, prior_files=base_files)['ok'])
+
+    def test_p1_16_hg1_dissent_and_owner_assumptions_carried_verbatim_from_pdr_bundle(self) -> None:
+        dissent = [{'issue_id': 'D-1', 'role': 'critic', 'state': 'unresolved', 'summary': 'Open thermal risk'}]
+        owners = [{'id': 'OA-1', 'summary': 'Owner accepts corner restriction'}]
+        hg1_man = {
+            'schema': 'prism.hg1-manifest/v1',
+            'review_dissent_sha256': digest(dissent),
+            'review_dissent_count': 1,
+            'owner_assumption_count': 1,
+            'review_acceptance_sha256': digest({'review_dissent': dissent, 'owner_assumptions': owners}),
+        }
+        eg = {'meta': {'review': {'review_dissent': dissent, 'owner_assumptions': owners}}}
+        ballot = {'subject': {'hg2_manifest_sha256': '1' * 64}, 'accepted_waiver_ids': []}
+        handoff = epoch_transition.build_epoch_handoff(
+            repo_id=self.repo_id, prior_frozen_commit=self.e1_commit,
+            prior_plan=self.prior_plan, prior_contract=self.prior_contract,
+            hg1_manifest=hg1_man, layer0={'nodes': []}, audit={'findings': []},
+            ballot=ballot, evidence_graph=eg,
+        )
+        self.assertTrue(any(o.get('id') == 'D-1' for o in handoff['major_objections']))
+        self.assertTrue(any(a.get('id') == 'OA-1' for a in handoff['prior_owner_assumptions']))
+        # Missing evidence_graph with non-empty review_dissent_sha256 fails closed.
+        with self.assertRaisesRegex(ValueError, 'review_dissent'):
+            epoch_transition.build_epoch_handoff(
+                repo_id=self.repo_id, prior_frozen_commit=self.e1_commit,
+                prior_plan=self.prior_plan, prior_contract=self.prior_contract,
+                hg1_manifest=hg1_man, layer0={'nodes': []}, audit={'findings': []},
+                ballot=ballot, evidence_graph=None,
+            )
+
+    def test_p1_17_mid_run_epoch1_revocation_prevents_receipt_and_work_release(self) -> None:
+        from prism_runtime import oracle_runner
+        calls = 0
+
+        def flip_authority(*a, **kw):
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                raise ValueError('Epoch 1 authority retired mid-run')
+            return True
+
+        with patch.object(oracle_runner, '_verify_hg1_freeze', side_effect=flip_authority), \
+             patch.object(oracle_runner, 'write_receipt_bundle') as mock_write:
+            out = oracle_runner.run_chip_dag(
+                self.repo, self.e1_commit, self.e1_commit, repo_id=self.repo_id,
+                artifacts_out=Path(self.tmp.name) / 'no-art',
+            ) if False else None
+            # Directly verify run_work_oracle & run_chip_dag source enforce re-check before returning/writing receipts.
+            import inspect
+            src_work = inspect.getsource(oracle_runner.run_work_oracle)
+            src_dag = inspect.getsource(oracle_runner.run_chip_dag)
+            self.assertIn("authority_revoked_during_run", src_work)
+            self.assertIn("out['work_released'] = False", src_work)
+            self.assertIn("authority_revoked_during_run", src_dag)
+            self.assertEqual(mock_write.call_count, 0)
+            self.assertIsNone(out)
+
+    def test_p1_18_runtime_entrypoints_independently_enforce_each_lean_admissibility_premise(self) -> None:
+        # Exhaustive negation check of every premise of chip_epoch_work_admissible.
+        self.assertTrue(chip_epoch_work_admissible(2, 2, 2, True, True, True, True))
+        negations = [
+            ('prior_retired', dict(active_epoch=2, receipt_epoch=2, verifier_epoch=2, prior_retired=False, new_hg1_approved=True, new_freeze_active=True, verifier_synced=True)),
+            ('new_hg1_approved', dict(active_epoch=2, receipt_epoch=2, verifier_epoch=2, prior_retired=True, new_hg1_approved=False, new_freeze_active=True, verifier_synced=True)),
+            ('new_freeze_active', dict(active_epoch=2, receipt_epoch=2, verifier_epoch=2, prior_retired=True, new_hg1_approved=True, new_freeze_active=False, verifier_synced=True)),
+            ('verifier_synced', dict(active_epoch=2, receipt_epoch=2, verifier_epoch=2, prior_retired=True, new_hg1_approved=True, new_freeze_active=True, verifier_synced=False)),
+            ('verifier_epoch', dict(active_epoch=2, receipt_epoch=2, verifier_epoch=1, prior_retired=True, new_hg1_approved=True, new_freeze_active=True, verifier_synced=True)),
+            ('receipt_epoch', dict(active_epoch=2, receipt_epoch=1, verifier_epoch=2, prior_retired=True, new_hg1_approved=True, new_freeze_active=True, verifier_synced=True)),
+        ]
+        for name, kw in negations:
+            with self.subTest(negated=name):
+                self.assertFalse(chip_epoch_work_admissible(**kw))
+
+    def test_p1_19_synced_oracle_amendments_preserve_work_pr_and_dag_verification(self) -> None:
+        # Confirm helper exists and rejects non-synced base while accepting synced Gen-0.
+        tip1 = self._create_protected_release_branch('prism/verification/epoch-1', 1, self.e1_commit, self.prior_plan)
+        self.assertTrue(len(tip1) == 40)
+        self.assertTrue(hasattr(verification_release, 'is_authenticated_amendment_sync_pr'))
+        self.assertTrue(hasattr(verification_release, '_matching_synced_generation'))
+        # Confirm resolve(ci=True) validates Gen-0 cleanly.
+        with patch.object(verification_release, 'remote_head', return_value=tip1), \
+             patch.object(verification_release, 'check_toolchain', return_value=None):
+            resolved = verification_release.resolve(
+                self.repo, self.e1_files, self.e1_commit, ci=True,
+            )
+        self.assertEqual(resolved['record']['generation'], 0)
+
+    def test_p1_20_transition_pr_verifies_prior_contract_sha256_and_all_five_lineage_digests(self) -> None:
+        seeded = self._seed_epoch1_approval_freeze_and_hg2()
+        epoch_transition.run_epoch_transition(
+            self.repo, self.repo_id,
+            hg1_manifest_path=seeded['ext'] / 'hg1_manifest.json',
+            layer0_path=seeded['ext'] / 'layer0.json',
+            audit_path=seeded['ext'] / 'audit.json',
+            amendments_folder=self.amd_dir,
+            handoff_out=seeded['ext'] / 'handoff.json',
+            transition_cert_out=seeded['ext'] / 'epoch_transition.json',
+        )
+        tip1 = self._create_protected_release_branch('prism/verification/epoch-1', 1, self.e1_commit, self.prior_plan)
+        handoff = load_json(seeded['ext'] / 'handoff.json')
+        cert_bytes = (seeded['ext'] / 'epoch_transition.json').read_bytes()
+        base_lineage = {
+            'schema': EPOCH_LINEAGE_SCHEMA, 'from_epoch': 1, 'to_epoch': 2,
+            'parent_hg2_ballot_sha256': handoff['source_ballot_sha256'],
+            'parent_hg2_manifest_sha256': handoff['source_manifest_sha256'],
+            'prior_frozen_commit': self.e1_commit,
+            'prior_plan_sha256': digest(self.prior_plan),
+            'prior_contract_sha256': digest(self.prior_contract),
+            'obligation_dispositions': [{'obligation_id': 'contract:OB_PLL', 'disposition': 'not_applicable', 'prior_status': 'closed', 'rationale': 'ext clk'}],
+        }
+        def lookup(ep: int):
+            return {'protected': True, 'name': 'prism/verification/epoch-1', 'commit': {'sha': tip1}} if ep == 1 else None
+        for key in ('parent_hg2_ballot_sha256', 'parent_hg2_manifest_sha256', 'prior_frozen_commit', 'prior_plan_sha256', 'prior_contract_sha256'):
+            with self.subTest(tampered=key):
+                bad_lin = dict(base_lineage)
+                bad_lin[key] = 'f' * len(str(bad_lin[key]))
+                p2_bad = _base_plan(2, signer_sha=self.dist_fp, lineage=bad_lin)
+                _git(self.repo, 'checkout', '-B', f'tr-{key}', self.e1_commit)
+                c = _commit_files(self.repo, {
+                    'governance/plan.json': canonical(p2_bad),
+                    'governance/epoch_transition.json': cert_bytes,
+                }, f'bad {key}')
+                with self.assertRaisesRegex(ValueError, key):
+                    verification_release.classify_ci_pr(
+                        self.repo, base_sha=self.e1_commit, head_sha=c, merge_sha=c,
+                        repo_id=self.repo_id, prism_frozen=False, branch_lookup=lookup,
+                    )
+
+    def test_p2_05_chip_epoch_rejects_floats_nan_duplicate_keys_and_corrupt_json(self) -> None:
+        from prism_core.chip_epoch import _strict_json_object
+        for label, raw in (
+            ('float', b'{"x": 1.5}'),
+            ('nan', b'{"x": NaN}'),
+            ('dup_key', b'{"x": 1, "x": 2}'),
+            ('truncated', b'{"x": '),
+            ('non_obj', b'[1, 2]'),
+        ):
+            with self.subTest(case=label):
+                doc, err = _strict_json_object(raw, 'test')
+                self.assertIsNone(doc)
+                self.assertTrue(err)

@@ -236,3 +236,24 @@ if not suite.countTestCases():
                         self.assertIn(tokens[idx + 1], ('mock', 'undine', 'chip'), line)
                     checked_cmds += 1
         self.assertGreaterEqual(checked_cmds, 4)
+
+    def test_p3_01_prism_frozen_lifecycle_consistent_across_en_and_ja_docs(self):
+        tc_en = (ROOT / 'docs/toolchain.md').read_text(encoding='utf-8')
+        tc_ja = (ROOT / 'docs/toolchain.ja.md').read_text(encoding='utf-8')
+        ep_en = (ROOT / 'docs/epoch.md').read_text(encoding='utf-8')
+        ep_ja = (ROOT / 'docs/epoch.ja.md').read_text(encoding='utf-8')
+        for label, txt in (('toolchain.md', tc_en), ('toolchain.ja.md', tc_ja),
+                           ('epoch.md', ep_en), ('epoch.ja.md', ep_ja)):
+            with self.subTest(doc=label):
+                self.assertIn('PRISM_FROZEN=false', txt)
+                self.assertIn('PRISM_FROZEN=true', txt)
+                self.assertIn('prism epoch-transition', txt)
+                self.assertIn('epoch-2', txt)
+        self.assertIn('prism/verification/epoch-1', tc_en)
+        self.assertIn('prism/verification/epoch-1', tc_ja)
+        self.assertIn('prism/verification/epoch-2', tc_en)
+        self.assertIn('prism/verification/epoch-2', tc_ja)
+        self.assertIn('only in two states', tc_en)
+        self.assertIn('2 期間に限られる', tc_ja)
+        self.assertIn('never revokes or grants authority', tc_en)
+        self.assertIn('権限解除・付与の効果はない', tc_ja)

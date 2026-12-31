@@ -479,9 +479,12 @@ def verify_results(rule, rows, node, measurement, archive, tolerances, *, groupe
     if 'independent_method' in rule:
         cid = min(margins, key=lambda k: (margins[k], k))
         row = rows[cid]
-        if rule.get('evidence_format') == 'condition-values/v1':
-            source = archive['nodes'][node]['files'].get(rule.get('independent_input'), {})
-            _require(bool(source.get('sha256')) and source['sha256'] != vector_sha,
+        if 'independent_input' in rule:
+            in_meta = archive['nodes'][node]['files'].get(rule['independent_input'], {})
+            prim_meta = archive['nodes'][node]['files'].get(rule['evidence'], {})
+            _require(bool(in_meta.get('sha256')) and in_meta['sha256'] != prim_meta.get('sha256')
+                     and in_meta['sha256'] != row.get('sha256')
+                     and (vector_sha is None or in_meta['sha256'] != vector_sha),
                      f'{cid}: independent input is missing or a copy of the computed result')
         second = row.get('independent')
         _require(isinstance(second, dict) and second.get('method') == rule['independent_method']
@@ -576,6 +579,13 @@ def signoff_blockers(plan, report, documents, archive, archive_sha, gds, *, pex_
                 _require(sha == gds, 'wrong tapeout GDS')
     except (KeyError, TypeError, ValueError) as exc:
         blockers.append(f'inspection: {exc}')
+    if adopted_pex is not None:
+        adopted_diag = adopted_pex[2] if len(adopted_pex) >= 3 else None
+        if (not isinstance(adopted_diag, dict) or adopted_diag.get('ok') is not True
+                or adopted_diag.get('parse_errors')
+                or adopted_diag.get('isomorphism_certified', True) is not True):
+            detail = ', '.join(str(x) for x in ((adopted_diag or {}).get('parse_errors') or [])[:3]) or 'invalid netlist'
+            blockers.append(f'pex_netlist: adopted SPICE netlist failed syntax or safety inspection: {detail}')
     if 'pex_policy' in contract:
         from .pex_netlist import evaluate_pex_policy
         policy = contract['pex_policy']

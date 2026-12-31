@@ -81,9 +81,18 @@ def replay(owner, rows):
     seen: set[str] = set()
     nonces: set[str] = set()
     phase, last = 'clear', None
+    min_epoch = 1
     for index, row in enumerate(rows, 1):
         vote = row['response']['signed']
         phase = ruling(owner, phase, last, row, sequence=index, seen=seen, nonces=nonces)
+        if vote['decision'] == 'EpochTransition':
+            min_epoch = max(min_epoch, int(vote.get('to_epoch', 2)))
+        elif vote['decision'] in ('Approve', 'Reject'):
+            hg1_part = (vote.get('subject') or {}).get('hg1') or {}
+            if (vote.get('subject') or {}).get('ci', {}).get('gate') == 'prism.v1-hg1/v1':
+                ep = int(hg1_part.get('epoch', 1))
+                if ep < min_epoch:
+                    raise ValueError(f'cannot submit Epoch {ep} HG1 decision after EpochTransition to Epoch {min_epoch}')
         last = row
         nonces.add(row['response']['binding']['nonce'])
         if vote['decision'] not in ('Revoke', 'EpochTransition'):

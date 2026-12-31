@@ -846,19 +846,68 @@ def read_runner_lock_stamp(
     *,
     tools_base: Path | str | None = None,
 ) -> dict[str, Any] | None:
-    """Read and validate an administrator-installed runner lock stamp if present."""
+    """Read and validate an administrator-installed runner lock stamp pinned via dirfd + O_NOFOLLOW (P2-06)."""
+    import errno
+    import stat
+
     t_base = _effective_tools_base(tools_base)
-    if t_base.is_symlink():
-        raise ValueError(f'tools base must not be a symlink: {t_base}')
-    stamps_dir = t_base / '.prism-toolchain-locks'
-    if stamps_dir.is_symlink():
-        raise ValueError(f'runner lock stamp directory must not be a symlink: {stamps_dir}')
-    stamp_path = stamps_dir / f'{lock_sha256}.json'
-    if not stamp_path.is_file():
-        return None
-    if stamp_path.is_symlink():
-        raise ValueError(f'runner lock stamp must not be a symlink: {stamp_path}')
-    doc = load_json(stamp_path)
+    abs_base = Path(os.path.abspath(str(t_base)))
+    parts = [p for p in abs_base.parts if p and p != os.sep] + ['.prism-toolchain-locks']
+    dir_fds: list[int] = []
+    leaf_fd: int | None = None
+    try:
+        cur_fd = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY)
+        dir_fds.append(cur_fd)
+        for idx, part in enumerate(parts):
+            try:
+                nxt_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f'runner lock stamp path component must be a real directory (no symlink): {part}') from exc
+                raise
+            dir_fds.append(nxt_fd)
+            cur_fd = nxt_fd
+            if idx == len(parts) - 1:
+                st_dir = os.fstat(cur_fd)
+                if st_dir.st_mode & 0o022:
+                    raise ValueError('runner lock stamp directory must not be group- or world-writable')
+        leaf_name = f'{lock_sha256}.json'
+        try:
+            leaf_fd = os.open(leaf_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=cur_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f'runner lock stamp must not be a symlink: {leaf_name}') from exc
+            raise
+        st_leaf = os.fstat(leaf_fd)
+        if not stat.S_ISREG(st_leaf.st_mode) or st_leaf.st_nlink != 1:
+            raise ValueError('runner lock stamp must be a regular single-link file')
+        if st_leaf.st_mode & 0o022:
+            raise ValueError('runner lock stamp must not be group- or world-writable')
+        if st_leaf.st_uid not in (0, os.geteuid()):
+            raise ValueError(f'untrusted runner lock stamp owner uid: {st_leaf.st_uid}')
+        if not (0 < st_leaf.st_size <= 65_536):
+            raise ValueError('runner lock stamp missing content or exceeds size limit')
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(leaf_fd, 65_537 - total)
+            if not buf:
+                break
+            total += len(buf)
+            if total > 65_536:
+                raise ValueError('runner lock stamp exceeds size limit')
+            chunks.append(buf)
+        raw = b''.join(chunks)
+    finally:
+        if leaf_fd is not None:
+            os.close(leaf_fd)
+        for fd in reversed(dir_fds):
+            os.close(fd)
+    doc = parse_json(raw)
     return validate_toolchain_lock_stamp(doc, expected_lock_sha256=lock_sha256)
 
 

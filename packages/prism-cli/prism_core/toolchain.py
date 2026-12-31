@@ -720,6 +720,24 @@ def validate_toolchain_lock_stamp(doc: Any, *, expected_lock_sha256: str | None 
     }
 
 
+def validate_lock_for_eda_runner(lock: Any) -> dict[str, Any]:
+    """Reject container-dependent or invalid toolchain locks before building a sealed JIT runner (P1-23)."""
+    _require(isinstance(lock, dict) and lock.get('schema') == TOOLCHAIN_LOCK_SCHEMA,
+             f'expected lock schema {TOOLCHAIN_LOCK_SCHEMA}')
+    lock_sha = _check_hex64(lock.get('lock_sha256'), 'lock.lock_sha256')
+    recomputed = digest({k: v for k, v in lock.items() if k != 'lock_sha256'})
+    _require(lock_sha == recomputed, f'toolchain lock digest mismatch: {lock_sha} != {recomputed}')
+    containers = lock.get('containers')
+    if containers is None:
+        containers = []
+    _require(isinstance(containers, list), 'lock.containers must be a list')
+    _require(
+        len(containers) == 0,
+        'EDA JIT runner image does not support container dependencies in toolchain.lock.json; containers must be empty',
+    )
+    return lock
+
+
 def validate_eda_runner_profile(doc: Any) -> dict[str, Any]:
     """Validate an external disposable self-hosted EDA runner profile (`prism.eda-runner-profile/v1`)."""
     _require(isinstance(doc, dict), 'EDA runner profile must be a JSON object')

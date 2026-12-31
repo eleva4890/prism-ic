@@ -126,6 +126,8 @@ def evaluate_pre_hg1_gate(
     epoch_handoff: dict[str, Any] | None = None,
     prior_files: dict[str, bytes] | None = None,
     current_files: dict[str, bytes] | None = None,
+    prior_dag_nodes: tuple[Any, ...] | None = None,
+    current_dag_nodes: tuple[Any, ...] | None = None,
     spec_traceability: dict[str, Any] | None = None,
     max_ambiguity_permille: int | None = None,
     min_dimension_clarity_permille: int | None = None,
@@ -153,6 +155,8 @@ def evaluate_pre_hg1_gate(
         epoch_handoff=epoch_handoff,
         prior_files=prior_files,
         current_files=current_files,
+        prior_dag_nodes=prior_dag_nodes,
+        current_dag_nodes=current_dag_nodes,
         min_reserve_permille=min_reserve_permille,
         expected_interview_policy_sha256=iv['interview_policy_sha256'],
     )

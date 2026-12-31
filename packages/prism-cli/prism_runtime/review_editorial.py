@@ -54,19 +54,6 @@ def mapped(view, key, sources):
 def tasks(view, ssot, manifest, audit):
     src = list(records(manifest, ssot, audit))
     notes = mapped(view, 'items', [r[0] for r in src])
-    waivers = (audit or {}).get('waivers') or []
-    clean_waivers = [
-        (w['source'].strip(), w['id'].strip())
-        for w in waivers
-        if isinstance(w, dict)
-        and isinstance(w.get('source'), str) and w['source'].strip()
-        and isinstance(w.get('id'), str) and w['id'].strip()
-    ]
-    source_counts = Counter(src_id for src_id, _wid in clean_waivers)
-    waiver_by_source = {
-        src_id: wid for src_id, wid in clean_waivers
-        if source_counts[src_id] == 1
-    }
     counts = dict.fromkeys(categories(), 0)
     items = []
     for ref, role, r, active in src:
@@ -81,8 +68,9 @@ def tasks(view, ssot, manifest, audit):
             kind = 'unknown'
         if active:
             counts[kind] += 1
+        # P2-02: Never backfill an unassigned finding from unlinked candidate waivers.
         raw_wid = r.get('waiver_id') if isinstance(r, dict) else None
-        wid = raw_wid.strip() if isinstance(raw_wid, str) and raw_wid.strip() else waiver_by_source.get(ref)
+        wid = raw_wid.strip() if isinstance(raw_wid, str) and raw_wid.strip() else None
         items.append(dict(ref=ref, role=role, active=active, kind=kind, record=r, note=n, waiver_id=wid))
     return items, counts
 

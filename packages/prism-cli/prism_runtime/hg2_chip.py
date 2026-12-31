@@ -28,7 +28,7 @@ from prism_core.hg2_dossier import (
     compare_must_checks_with_tolerance,
     evaluate_human_decision,
 )
-from prism_core.pex_netlist import inspect_pex_netlist, is_spice_pex_filename
+from prism_core.pex_netlist import inspect_pex_netlist, is_spice_pex_filename, verify_bound_pex_diagnostics
 from prism_core.plan import PLAN_PATH, validate_plan
 from prism_core.review_comparison import is_equivalent_layer0_pex
 
@@ -779,6 +779,44 @@ def _rebuild_and_bind(
     eff_cand_commit = commit_sha(str(layer0['worktree_ref']))
     eff_eng_sha = commit_sha(engine_sha)
 
+    # P0-01 / P1-08: Independently re-hash archived artifacts and bind adopted/reference SPICE
+    # diagnostics BEFORE any fresh verification, comparison, or fresh-receipt issuance!
+    art_manifest_sha: str | None = None
+    verified_artifacts = 0
+    expected_art_sha = layer0.get('artifact_manifest_sha256')
+    if artifacts_dir is not None:
+        eff_plan_obj = parse_json(published['files'][PLAN_PATH]) if published is not None and PLAN_PATH in published['files'] else frozen_plan
+        pex_pol = ((eff_plan_obj.get('design_contract') or {}).get('pex_policy') or {})
+        exp_pex_top = pex_pol.get('top_subckt') if isinstance(pex_pol, dict) else None
+        l0_arts = layer0.get('tapeout_artifacts') or {}
+        art_info = verify_archived_artifacts(
+            artifacts_dir,
+            chip_root=root,
+            expected_frozen_commit=eff_hg1_commit,
+            expected_candidate_commit=str(layer0['worktree_ref']),
+            expected_plan_sha256=str(layer0['parent_hg1']['plan_sha256']),
+            expected_manifest_sha256=str(expected_art_sha) if expected_art_sha else None,
+            expected_required_shas={
+                key: str(l0_arts.get(key + '_sha256') or '')
+                for key in ('final_gds', 'extracted_netlist')
+                if layer0['all_can_tapeout'] or l0_arts.get(key + '_sha256') != 'MISSING'
+            },
+            expected_pex_top=exp_pex_top if isinstance(exp_pex_top, str) and exp_pex_top else None,
+        )
+        art_manifest_sha = art_info['manifest_sha256']
+        verified_artifacts = art_info['verified_files']
+        verify_bound_pex_diagnostics(layer0, art_info['pex_inspections'], effective_plan=eff_plan_obj)
+        if 'design_contract' in frozen_plan:
+            if digest(art_info['review_documents']) != digest(layer0['review_evidence']['documents']):
+                raise ValueError('signed review does not reproduce archived measurements')
+            from .inspection_format import verify_view
+            if layer0['all_can_tapeout']:
+                verify_view(artifacts_dir, frozen_plan, art_info['manifest'])
+    elif expected_art_sha or ((layer0.get('review_evidence') or {}).get('pex_diagnostics') is not None):
+        raise ValueError(
+            'layer0 binds artifact_manifest_sha256; pass --artifacts-dir so archived files are independently re-hashed'
+        )
+
     if fresh_receipt_path is not None:
         # RA2-02 / RB2-06: Require explicit external signer fingerprint pin when consuming --fresh-receipt
         if not expected_signer_fingerprint or not expected_signer_fingerprint.strip():
@@ -846,37 +884,6 @@ def _rebuild_and_bind(
             )
             write_fresh_receipt_path.parent.mkdir(parents=True, exist_ok=True)
             write_fresh_receipt_path.write_bytes(canonical(issued_rec) + b'\n')
-
-    art_manifest_sha: str | None = None
-    verified_artifacts = 0
-    expected_art_sha = layer0.get('artifact_manifest_sha256')
-    if artifacts_dir is not None:
-        l0_arts = layer0.get('tapeout_artifacts') or {}
-        art_info = verify_archived_artifacts(
-            artifacts_dir,
-            chip_root=root,
-            expected_frozen_commit=eff_hg1_commit,
-            expected_candidate_commit=str(layer0['worktree_ref']),
-            expected_plan_sha256=str(layer0['parent_hg1']['plan_sha256']),
-            expected_manifest_sha256=str(expected_art_sha) if expected_art_sha else None,
-            expected_required_shas={
-                key: str(l0_arts.get(key + '_sha256') or '')
-                for key in ('final_gds', 'extracted_netlist')
-                if layer0['all_can_tapeout'] or l0_arts.get(key + '_sha256') != 'MISSING'
-            },
-        )
-        art_manifest_sha = art_info['manifest_sha256']
-        verified_artifacts = art_info['verified_files']
-        if 'design_contract' in frozen_plan:
-            if digest(art_info['review_documents']) != digest(layer0['review_evidence']['documents']):
-                raise ValueError('signed review does not reproduce archived measurements')
-            from .inspection_format import verify_view
-            if layer0['all_can_tapeout']:
-                verify_view(artifacts_dir, frozen_plan, art_info['manifest'])
-    elif expected_art_sha:
-        raise ValueError(
-            'layer0 binds artifact_manifest_sha256; pass --artifacts-dir so archived files are independently re-hashed'
-        )
 
     subject = {
         'schema': CHIP_HG2_SUBJECT_SCHEMA,

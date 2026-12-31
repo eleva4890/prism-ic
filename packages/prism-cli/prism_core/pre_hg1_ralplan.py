@@ -679,6 +679,8 @@ def validate_ralplan_record(
     epoch_handoff: dict[str, Any] | None = None,
     prior_files: dict[str, bytes] | None = None,
     current_files: dict[str, bytes] | None = None,
+    prior_dag_nodes: tuple[Any, ...] | None = None,
+    current_dag_nodes: tuple[Any, ...] | None = None,
     min_reserve_permille: int | None = None,
     expected_interview_policy_sha256: str | None = None,
 ) -> dict[str, Any]:
@@ -811,6 +813,8 @@ def validate_ralplan_record(
             handoff=epoch_handoff,
             current_files=current_files,
             prior_files=prior_files,
+            prior_dag_nodes=prior_dag_nodes,
+            current_dag_nodes=current_dag_nodes,
         )
         risks['pending_checks'].extend(epoch_lineage_result['pending_checks'])
         risks['advisories'].extend(epoch_lineage_result['advisories'])

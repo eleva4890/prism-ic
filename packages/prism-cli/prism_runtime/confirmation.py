@@ -168,12 +168,20 @@ def _v1_subject(
     plan_epoch = int(raw_plan.get('epoch', 1))
     plan_sha = validate_plan(raw_plan, nodes, budget, epoch=plan_epoch)
     prior_files = None
+    prior_dag_nodes = None
+    current_dag_nodes = None
     parent_hg2_ballot_sha = None
+    if ledger_folder is not None:
+        min_ep = personal.minimum_permitted_epoch(ledger_folder)
+        if plan_epoch < min_ep:
+            raise ValueError(
+                f'PND-MACRO-EPOCH: Epoch {plan_epoch} authority is retired (minimum permitted Epoch is {min_ep})'
+            )
     if plan_epoch == 2:
         from prism_core.plan import require_chip_release_epoch
         require_chip_release_epoch(2, raw_plan)
         if ledger_folder is not None:
-            tr = personal.load_active_epoch_transition(ledger_folder, to_epoch=2)
+            tr = personal.load_active_epoch_transition(ledger_folder, to_epoch=2, require_completed=True)
             parent_hg2_ballot_sha = str(tr['hg2_ballot_sha256'])
             if raw_plan['epoch_lineage']['parent_hg2_ballot_sha256'] != parent_hg2_ballot_sha:
                 raise ValueError('Epoch 2 plan.epoch_lineage disagrees with committed Epoch transition record')
@@ -181,12 +189,22 @@ def _v1_subject(
                 ledger_folder, owner, hg2_ballot_sha256=parent_hg2_ballot_sha,
             ):
                 raise ValueError('Epoch 2 HG1 requires prior EpochTransition event in Personal ledger')
+            approval.verify_prior_attestations_revoked(
+                ledger_folder,
+                retired_decision_sha256=tr.get('retired_decision_sha256'),
+                retired_subject_sha256=tr.get('retired_subject_sha256'),
+            )
             if epoch_handoff is None:
                 epoch_handoff = dict(tr['handoff'])
             elif digest(epoch_handoff) != digest(tr['handoff']):
                 raise ValueError('provided epoch_handoff.json disagrees with committed Epoch transition record')
         prior_commit = raw_plan['epoch_lineage']['prior_frozen_commit']
-        prior_files = Revision.at(root, prior_commit).read_head()
+        prior_frozen_files = Revision.at(root, prior_commit).read_head()
+        from .epoch_transition import resolve_prior_closure_files
+        prior_files = resolve_prior_closure_files(root, epoch_handoff, prior_frozen_files)
+        if prior_files is not None and 'governance/dag.yaml' in prior_files:
+            prior_dag_nodes = compile_dag(parse_dag(prior_files['governance/dag.yaml']))
+        current_dag_nodes = nodes
     elif plan_epoch > 2:
         from prism_core.plan import require_chip_release_epoch
         require_chip_release_epoch(plan_epoch, raw_plan)
@@ -271,6 +289,8 @@ def _v1_subject(
         epoch_handoff=epoch_handoff,
         prior_files=prior_files,
         current_files=files if prior_files is not None else None,
+        prior_dag_nodes=prior_dag_nodes,
+        current_dag_nodes=current_dag_nodes,
         spec_traceability=spec_traceability,
         interview_skipped=eff_skip,
     )

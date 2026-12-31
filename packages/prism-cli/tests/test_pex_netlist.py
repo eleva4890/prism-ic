@@ -984,6 +984,270 @@ class PexSignoffIntegrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _reconcile_equivalent_pex(layer_l, layer_r, doc_a, doc_b, {('n', 'ref.spice'): '2' * 64})
 
+    # === Codex Axis 1 1-to-1 BF-1 Regression Suite (P0-01, P1-01..P1-09, P2-03, P2-04) ===
+
+    def test_p0_01_and_p1_08_fresh_rebinds_original_pex_before_receipt_and_enforces_syntax_safety(self):
+        from unittest.mock import patch
+        from prism_core.pex_netlist import verify_bound_pex_diagnostics
+        from prism_runtime import hg2_chip
+
+        # P0-01: Tampered original PEX bytes with forged matching pex_diagnostics MUST fail!
+        sky_tampered = SKY_RUN_A.replace('0.25000f', '0.35000f')
+        left, right, tols = _make_signed_pair(left_pex=sky_tampered, right_pex=SKY_RUN_B)
+        # Recompute forge attempt: swap left diagnostics to match SKY_RUN_B while keeping tampered file SHA.
+        left['review_evidence']['pex_diagnostics'] = dict(right['review_evidence']['pex_diagnostics'])
+        with TemporaryDirectory() as td:
+            art = Path(td) / 'art'
+            nd = art / 'I_top'
+            nd.mkdir(parents=True)
+            (nd / 'extracted_netlist.spice').write_bytes(sky_tampered.encode('utf-8'))
+            (nd / 'final_gds.gds').write_bytes(b'GDS-BYTES-V1')
+            arch_files = left['review_evidence']['archive']['nodes']['I_top']['files']
+            pex_insp = {'I_top': {'extracted_netlist.spice': inspect_pex_netlist(sky_tampered, expected_top='inv_top')}}
+            with self.assertRaisesRegex(ValueError, 'pex_diagnostics|disagrees|mismatch|electrical'):
+                verify_bound_pex_diagnostics(left, pex_insp, effective_plan={'design_contract': {'pex_policy': {'top_subckt': 'inv_top'}}})
+            # Positive control: authentic SKY_RUN_A passes verify_bound_pex_diagnostics.
+            ok_left, ok_right, ok_tols = _make_signed_pair(left_pex=SKY_RUN_A, right_pex=SKY_RUN_B)
+            ok_insp = {'I_top': {'extracted_netlist.spice': inspect_pex_netlist(SKY_RUN_A, expected_top='inv_top')}}
+            verify_bound_pex_diagnostics(ok_left, ok_insp, effective_plan={'design_contract': {'pex_policy': {'top_subckt': 'inv_top'}}})
+            _assert_fresh_layer0_matches(ok_left, ok_right, strict_budget_exact=True, tolerances=ok_tols)
+            self.assertIn('extracted_netlist.spice', arch_files)
+
+        # P0-01 Appendix D: In _rebuild_and_bind, missing --artifacts-dir when pex_diagnostics present
+        # rejects BEFORE issuing a fresh receipt (issue_fresh_verification_receipt called 0 times).
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            l0_p, a_p, m_p, man_p = base / 'l0.json', base / 'a.json', base / 'm.json', base / 'man.json'
+            rec_out = base / 'receipt.json'
+            l0_p.write_bytes(canonical(left))
+            a_p.write_bytes(canonical({'verdict': 'PASS_TO_HUMAN'}))
+            m_p.write_bytes(canonical({'models': {}}))
+            man_p.write_bytes(canonical({'schema': 'prism.hg2-manifest/v1'}))
+            with patch.object(hg2_chip, 'issue_fresh_verification_receipt') as mock_issue, \
+                 patch.object(hg2_chip, '_execute_fresh_verification') as mock_exec, \
+                 patch.object(hg2_chip, 'verify_hg2_view', create=True):
+                with self.assertRaises(ValueError):
+                    hg2_chip._rebuild_and_bind(
+                        root=base, folder=base, owner={'fingerprint': 'fp', 'repo_id': 1, 'schema': 'prism.personal-trustful-owner/v2'},
+                        repo_id=1, engine_root=base, engine_sha='9' * 40, ci_sha='8' * 40,
+                        layer0_path=l0_p, audit_path=a_p, models_path=m_p, hg2_manifest_path=man_p,
+                        artifacts_dir=None, verify_fresh=True, write_fresh_receipt_path=rec_out,
+                    )
+                self.assertEqual(mock_issue.call_count, 0)
+                self.assertEqual(mock_exec.call_count, 0)
+                self.assertFalse(rec_out.exists())
+
+        # P1-08: Adopted SPICE syntax/forbidden directives fail unconditionally even with
+        # include_pex_policy=False and identical SHAs across runs.
+        for label, bad_text in (
+            ('forbidden_include', '.subckt inv_top IN OUT VDD VSS\n.include library.sp\nM0 OUT IN VSS VSS nmos\n.ends inv_top\n'),
+            ('unknown_directive', '.subckt inv_top IN OUT VDD VSS\n.control\nrun\n.endc\nM0 OUT IN VSS VSS nmos\n.ends inv_top\n'),
+        ):
+            with self.subTest(case=label):
+                l_bad, r_bad, t_bad = _make_signed_pair(
+                    left_pex=bad_text, right_pex=bad_text, include_pex_policy=False,
+                )
+                with self.assertRaisesRegex(ValueError, 'syntax|parse_error|safety|invalid|forbidden|SPICE'):
+                    compare_review(l_bad, r_bad, t_bad)
+        # Valid SPICE with pex_policy absent passes.
+        l_ok, r_ok, t_ok = _make_signed_pair(left_pex=SKY_RUN_A, right_pex=SKY_RUN_B, include_pex_policy=False)
+        compare_review(l_ok, r_ok, t_ok)
+
+    def test_p1_01_subckt_default_params_in_electrical_signature(self):
+        base_a = '.subckt T d g s params: size=1u\nM1 d g s s n w={size} l=1u\nC1 d s 1f\n.ends T\n'
+        base_b = '.subckt T d g s params: size=2u\nM1 d g s s n w={size} l=1u\nC1 d s 1f\n.ends T\n'
+        equiv_a = '.subckt T d g s params: size = 1000n\nM1 d g s s n w={size} l=1u\nC1 d s 1f\n.ends T\n'
+        bad_hdr = '.subckt T d g s params: broken_token\nM1 d g s s n w=1u l=1u\n.ends T\n'
+        self.assertFalse(compare_pex_netlists(base_a, base_b)['ok'])
+        self.assertTrue(compare_pex_netlists(base_a, equiv_a)['ok'])
+        self.assertTrue(inspect_pex_netlist(bad_hdr)['parse_errors'])
+
+    def test_p1_02_mixed_hierarchy_and_trailing_tokens_after_end_rejected(self):
+        hier = '.subckt leaf a b\nM0 a b b b nmos w=1u l=1u\n.ends leaf\n.subckt top a b\nX0 a b leaf\n.ends top\n'
+        flat = '* flat\nM0 d g s s nmos w=1u l=1u\nC0 d s 1f\n.end\n'
+        mixed = hier + '\nRext 1 0 10\n'
+        after_end_inc = flat + '.include library.sp\n'
+        after_end_el = flat + 'R1 d s 5\n'
+        two_ends = flat + '.end\n'
+        ok_comment_tail = flat + '* trailing comment\n   \n'
+        self.assertTrue(inspect_pex_netlist(hier)['ok'])
+        self.assertTrue(inspect_pex_netlist(flat)['ok'])
+        self.assertTrue(inspect_pex_netlist(ok_comment_tail)['ok'])
+        for label, bad in (
+            ('mixed', mixed), ('after_end_inc', after_end_inc),
+            ('after_end_el', after_end_el), ('two_ends', two_ends),
+        ):
+            with self.subTest(case=label):
+                d = inspect_pex_netlist(bad)
+                self.assertFalse(d['ok'], f'{label}: expected failure')
+                self.assertTrue(d['parse_errors'], f'{label}: expected parse_errors')
+
+    def test_p1_03_order_sensitive_directive_redefinitions_rejected(self):
+        body = '.subckt t d g s\nM0 d g s s nmos w=1u l=1u\nC0 d s 1f\n.ends t\n'
+        for label, deck in (
+            ('dup_param', '.param size=1u\n.param size=2u\n' + body),
+            ('dup_param_rev', '.param size=2u\n.param size=1u\n' + body),
+            ('dup_option', '.option scale=1\n.option scale=2\n' + body),
+            ('dup_temp', '.temp 25\n.temp 125\n' + body),
+            ('dup_ic', '.ic v(d)=0\n.ic v(d)=1\n' + body),
+            ('dup_model', '.model nmos nmos level=1\n.model nmos nmos level=2\n' + body),
+        ):
+            with self.subTest(case=label):
+                self.assertFalse(inspect_pex_netlist(deck)['ok'], label)
+        # Distinct keys in opposite order stay equivalent.
+        d1 = inspect_pex_netlist('.param a=1u\n.param b=2u\n' + body)
+        d2 = inspect_pex_netlist('.param b=2u\n.param a=1u\n' + body)
+        self.assertTrue(d1['ok'] and d2['ok'])
+        self.assertEqual(d1['electrical_sha256'], d2['electrical_sha256'])
+        # Same parameter name in distinct subckt scopes stays valid.
+        scoped = (
+            '.param size=1u\n'
+            '.subckt c1 a b\n.param size=2u\nM0 a b b b nmos w={size} l=1u\n.ends c1\n'
+            '.subckt top a b\nX0 a b c1\n.ends top\n'
+        )
+        self.assertTrue(inspect_pex_netlist(scoped)['ok'])
+
+    def test_p1_04_appendix_a_mos_gate_swap_and_series_cap_shift_detected(self):
+        # Appendix A: two identical MOSFETs whose gates are swapped across distinct RC branches.
+        app_a_1 = (
+            '.subckt t IN1 IN2 OUT1 OUT2 VSS\n'
+            'R1 IN1 g1 10\nR2 IN2 g2 10\n'
+            'C1 g1 VSS 1f\nC2 g2 VSS 2f\n'
+            'M1 OUT1 g1 VSS VSS nmos w=1u l=0.15u\n'
+            'M2 OUT2 g2 VSS VSS nmos w=1u l=0.15u\n'
+            '.ends t\n'
+        )
+        app_a_swapped = app_a_1.replace('M1 OUT1 g1', 'M1 OUT1 g2').replace('M2 OUT2 g2', 'M2 OUT2 g1')
+        self.assertFalse(compare_pex_netlists(app_a_1, app_a_swapped)['ok'])
+        # Node rename + card reorder + symmetric R/C pin swap stay equivalent.
+        app_a_renamed = (
+            '.subckt t IN1 IN2 OUT1 OUT2 VSS\n'
+            'M2 OUT2 net_b VSS VSS nmos w=1u l=0.15u\n'
+            'C2 VSS net_b 2f\nR2 net_b IN2 10\n'
+            'M1 OUT1 net_a VSS VSS nmos w=1u l=0.15u\n'
+            'C1 VSS net_a 1f\nR1 net_a IN1 10\n'
+            '.ends t\n'
+        )
+        self.assertTrue(compare_pex_netlists(app_a_1, app_a_renamed)['ok'])
+
+    def test_p1_05_appendix_b_cfi_ring_pairs_and_search_budget_fail_closed(self):
+        def make_ring_deck(cycles: list[int]) -> str:
+            lines = ['.subckt g V0', 'M0 V0 V0 V0 V0 nmos w=1u l=1u']
+            idx = 0
+            cidx = 0
+            for sz in cycles:
+                nodes = [f'n{idx + k}' for k in range(sz)]
+                idx += sz
+                for u in nodes:
+                    lines.append(f'R{u} V0 {u} 1')
+                for k in range(sz):
+                    lines.append(f'C{cidx} {nodes[k]} {nodes[(k + 1) % sz]} 1f')
+                    cidx += 1
+            lines.append('.ends g')
+            return '\n'.join(lines) + '\n'
+
+        for n in (6, 32, 66):
+            with self.subTest(ring_n=n):
+                single = make_ring_deck([n])
+                split = make_ring_deck([n // 2, n // 2])
+                res = compare_pex_netlists(single, split)
+                self.assertFalse(res['ok'], f'C_{n} vs C_{n//2}+C_{n//2} must not match')
+        # Isomorphic renamed C_32 passes.
+        import re as _re
+        c32_a = make_ring_deck([32])
+        c32_b = _re.sub(r'\bn(\d+)\b', r'm\1', c32_a)
+        self.assertTrue(compare_pex_netlists(c32_a, c32_b)['ok'])
+        # Artificially tiny search budget fails closed as uncertified.
+        res_small_insp = inspect_pex_netlist(c32_a, max_search_steps=2)
+        self.assertFalse(res_small_insp['ok'])
+        self.assertFalse(res_small_insp.get('isomorphism_certified', True))
+
+    def test_p1_06_negative_and_overflow_rc_values_rejected_across_card_lengths(self):
+        hdr = '.subckt t d g s\nM0 d g s s nmos w=1u l=1u\n'
+        tail = '.ends t\n'
+        for label, card in (
+            ('neg_r_4tok', 'R0 d g -10\n'),
+            ('neg_r_5tok', 'R0 d g -10 tc=0\n'),
+            ('neg_r_named', 'R0 d g r=-1\n'),
+            ('ovf_c_5tok', 'C0 d g 1e500 m=1\n'),
+        ):
+            with self.subTest(case=label):
+                d = inspect_pex_netlist(hdr + card + tail)
+                self.assertFalse(d['ok'], label)
+                self.assertTrue(d['parse_errors'], label)
+        # Valid model-backed R/C and 0F cap stay valid.
+        ok = inspect_pex_netlist(hdr + 'R0 d g rpoly l=1u w=1u\nC0 d g 0f\n' + tail)
+        self.assertTrue(ok['ok'], ok['parse_errors'])
+
+    def test_p1_07_severed_ports_checked_beyond_32_item_cap(self):
+        ports = [f'p{i:02d}' for i in range(33)]
+        deck = f'.subckt t {" ".join(ports)}\nM0 p00 p00 p00 p00 nmos w=1u l=1u\n.ends t\n'
+        d = inspect_pex_netlist(deck)
+        # p01..p32 are disconnected (32 ports); add p33 so 33 ports disconnected.
+        ports34 = [f'p{i:02d}' for i in range(34)]
+        deck34 = f'.subckt t {" ".join(ports34)}\nM0 p00 p00 p00 p00 nmos w=1u l=1u\n.ends t\n'
+        d34 = inspect_pex_netlist(deck34)
+        errs_tail = evaluate_pex_policy(d34, {'mode': 'no_parasitics', 'allowed_disconnected_ports': ports34[1:33]})
+        self.assertTrue(any('p33' in e for e in errs_tail), errs_tail)
+        errs_head = evaluate_pex_policy(d34, {'mode': 'no_parasitics', 'allowed_disconnected_ports': ports34[2:]})
+        self.assertTrue(any('p01' in e for e in errs_head), errs_head)
+        errs_all = evaluate_pex_policy(d34, {'mode': 'no_parasitics', 'allowed_disconnected_ports': ports34[1:]})
+        self.assertEqual(errs_all, [])
+        self.assertTrue(len(d['severed_ports']) >= 32)
+
+    def test_p1_09_independent_input_alias_rejected_regardless_of_tolerance(self):
+        for tol in (0, 5):
+            with self.subTest(tol=tol):
+                same = b'identical-evidence-bytes'
+                l_doc, r_doc, tols = _make_signed_pair(
+                    left_pex=SKY_RUN_A, right_pex=SKY_RUN_A, in_left=same, in_right=same, tol=tol,
+                )
+                # Point independent_input SHA to equal primary evidence SHA in left run.
+                l_files = l_doc['review_evidence']['archive']['nodes']['I_top']['files']
+                prim_sha = l_files['gain.values.json']['sha256']
+                l_files['raw.txt']['sha256'] = prim_sha
+                new_arch_sha = digest(l_doc['review_evidence']['archive'])
+                l_doc['artifact_manifest_sha256'] = new_arch_sha
+                l_doc['review_evidence']['documents']['I_top']['requirements']['R1']['tt']['independent']['input_sha256'] = prim_sha
+                l_doc['review_evidence']['documents']['I_top']['artifact_manifest_sha256'] = new_arch_sha
+                with self.assertRaisesRegex(ValueError, 'independent|copy'):
+                    compare_review(l_doc, r_doc, {} if tol == 0 else tols)
+
+    def test_p2_03_strict_lvs_pass_token_required(self):
+        from prism_core.review_comparison import _strict_lvs_passed
+        self.assertTrue(_strict_lvs_passed('PASS'))
+        self.assertTrue(_strict_lvs_passed('  PASS  '))
+        for bad in ('PASS_WITH_WARNINGS', 'BYPASS', 'NOT_PASS', True, 1, None, ''):
+            with self.subTest(val=bad):
+                self.assertFalse(_strict_lvs_passed(bad))
+
+    def test_p2_04_shared_hierarchy_dag_memoization_and_depth_guard(self):
+        import time
+        # 17-level shared binary DAG (2^17 = 131,072 virtual leaf instances).
+        lines = ['.subckt lv0 a b', 'M0 a b b b nmos w=1u l=1u', 'C0 a b 1f', '.ends lv0']
+        for i in range(1, 18):
+            lines.extend([
+                f'.subckt lv{i} a b',
+                f'X1 a b lv{i - 1}',
+                f'X2 a b lv{i - 1}',
+                f'.ends lv{i}',
+            ])
+        t0 = time.monotonic()
+        d = inspect_pex_netlist('\n'.join(lines) + '\n', expected_top='lv17')
+        elapsed = time.monotonic() - t0
+        self.assertTrue(d['ok'], d['parse_errors'])
+        self.assertLess(elapsed, 0.5, f'DAG aggregation too slow: {elapsed:.3f}s')
+        self.assertEqual(d['device_count'], 2**17)
+        self.assertEqual(d['c_total_zf'], 2**17 * 1_000_000)
+
+        # Depth > 64 fails closed cleanly.
+        deep = ['.subckt d0 a b', 'M0 a b b b nmos w=1u l=1u', '.ends d0']
+        for i in range(1, 70):
+            deep.extend([f'.subckt d{i} a b', f'X1 a b d{i - 1}', f'.ends d{i}'])
+        d_deep = inspect_pex_netlist('\n'.join(deep) + '\n', expected_top='d69')
+        self.assertFalse(d_deep['ok'])
+        self.assertTrue(d_deep['parse_errors'])
+
 
 if __name__ == '__main__':
     unittest.main()

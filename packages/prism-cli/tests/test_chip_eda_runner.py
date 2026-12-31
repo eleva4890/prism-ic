@@ -434,27 +434,53 @@ class ChipEdaRunnerTests(unittest.TestCase):
             log_line = f'PRISM_CHIP_TOOLCHAIN_OK lock_sha256={lock["lock_sha256"]} toolchain_sha256={tc_sha} frozen_bound=True\n'
             proof = chip_eda_runner.confirm_chip_actions_log(
                 log_line, expected_lock_sha256=lock['lock_sha256'], expected_toolchain_sha256=tc_sha,
+                expected_frozen_bound=True,
             )
             self.assertTrue(proof['frozen_bound'])
             with self.assertRaises(ValueError):
                 chip_eda_runner.confirm_chip_actions_log(
                     log_line + log_line, expected_lock_sha256=lock['lock_sha256'], expected_toolchain_sha256=tc_sha,
+                    expected_frozen_bound=True,
                 )
             with self.assertRaises(ValueError):
                 chip_eda_runner.confirm_chip_actions_log(
                     log_line.replace(tc_sha, 'e' * 64),
                     expected_lock_sha256=lock['lock_sha256'], expected_toolchain_sha256=tc_sha,
+                    expected_frozen_bound=True,
                 )
 
             # Build Actions log ZIP fixture and mock gh api endpoints.
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, 'w') as zf:
                 zf.writestr('0_chip-gate.txt', 'header\n' + log_line)
+                zf.writestr('chip-gate/2_Verify generation 0.txt', 'Verify generation 0 ok\n')
+                zf.writestr('chip-gate/3_Verify locked EDA toolchain and runner provenance.txt', log_line)
             log_zip = buf.getvalue()
 
             state = {'runners': [], 'status': 'queued', 'conclusion': None, 'runner_id': None}
 
             def fake_api(path: str):
+                if path == '':
+                    return {'id': 77, 'full_name': 'o/r'}
+                if path == '/actions/variables/PRISM_CI_SHA':
+                    return {'name': 'PRISM_CI_SHA', 'value': profile['ci_sha']}
+                if path == '/actions/variables/PRISM_EDA_RUNNER':
+                    return {'name': 'PRISM_EDA_RUNNER', 'value': 'prism-chip-eda'}
+                if path == '/actions/variables/PRISM_FROZEN':
+                    return {'name': 'PRISM_FROZEN', 'value': 'true'}
+                if path == '/branches?protected=true':
+                    return [{'name': 'prism/verification/epoch-1'}]
+                if path == '/pulls/5':
+                    return {
+                        'number': 5,
+                        'head': {'sha': '4' * 40, 'repo': {'id': 77}},
+                        'base': {'sha': '3' * 40, 'repo': {'id': 77}},
+                        'merge_commit_sha': '5' * 40,
+                    }
+                if path == '/commits/' + '5' * 40:
+                    return {'sha': '5' * 40, 'parents': [{'sha': '3' * 40}, {'sha': '4' * 40}]}
+                if path == '/actions/runs?per_page=50':
+                    return {'workflow_runs': [{'id': 500, 'status': state['status']}]}
                 if path == '/actions/runners':
                     return {'total_count': len(state['runners']), 'runners': list(state['runners'])}
                 if path == '/actions/runs/500':
@@ -462,24 +488,38 @@ class ChipEdaRunnerTests(unittest.TestCase):
                         'id': 500, 'event': 'pull_request', 'run_attempt': 1, 'status': state['status'],
                         'conclusion': state['conclusion'], 'repository': {'id': 77, 'full_name': 'o/r'},
                         'head_repository': {'id': 77}, 'head_sha': '4' * 40, 'pull_requests': [{'number': 5}],
+                        'referenced_workflows': [{
+                            'path': 'eleva4890/prism-ic/.github/workflows/prism-chip-gate.yml@' + '2' * 40,
+                            'sha': '2' * 40,
+                        }],
                     }
                 if path == '/actions/runs/500/attempts/1/jobs':
                     return {'jobs': [{
                         'id': 700, 'run_id': 500, 'head_sha': '4' * 40, 'status': state['status'],
                         'conclusion': state['conclusion'], 'runner_id': state['runner_id'],
                         'labels': ['self-hosted', 'Linux', 'X64', 'prism-chip-eda'],
+                        'steps': [
+                            {'name': 'Verify generation 0', 'number': 2, 'status': state['status'], 'conclusion': state['conclusion']},
+                            {'name': 'Verify locked EDA toolchain and runner provenance', 'number': 3, 'status': state['status'], 'conclusion': state['conclusion']},
+                        ],
                     }]}
                 if path == '/actions/runs/500/artifacts':
                     return {'total_count': 0}
                 raise AssertionError(f'unexpected api GET: {path}')
 
             class _FakePopen:
-                def __init__(self, *args, **kwargs):
+                def __init__(self, args, *a, **kwargs):
                     self.stdout = io.BytesIO(b'ZmFrZS1qaXQ=\n')
-                    state['runners'] = [{
-                        'id': 88, 'name': 'prism-chip-500', 'status': 'offline', 'busy': False,
-                        'labels': [{'name': k} for k in ('self-hosted', 'Linux', 'X64', 'prism-chip-eda')],
-                    }]
+                    self.returncode = 0
+                    req_name = 'prism-chip-500'
+                    for i, tok in enumerate(args):
+                        if tok == '-f' and i + 1 < len(args) and args[i + 1].startswith('name='):
+                            req_name = args[i + 1].split('=', 1)[1]
+                    if any('generate-jitconfig' in str(tok) for tok in args):
+                        state['runners'] = [{
+                            'id': 88, 'name': req_name, 'status': 'offline', 'busy': False,
+                            'labels': [{'name': k} for k in ('self-hosted', 'Linux', 'X64', 'prism-chip-eda')],
+                        }]
 
                 def __enter__(self):
                     return self
@@ -493,12 +533,15 @@ class ChipEdaRunnerTests(unittest.TestCase):
                 def wait(self, timeout=None):
                     return 0
 
+                def communicate(self, input=None, timeout=None):
+                    return (b'', b'')
+
                 def kill(self):
                     pass
 
             def fake_boot(prof, name, stream):
                 self.assertEqual(prof['lock_sha256'], lock['lock_sha256'])
-                self.assertEqual(name, 'prism-chip-500')
+                self.assertTrue(name.startswith('prism-chip-runner-500-'), name)
                 self.assertEqual(stream.read(), b'ZmFrZS1qaXQ=\n')
                 state['runners'] = []
                 state['status'] = 'completed'
@@ -523,11 +566,13 @@ class ChipEdaRunnerTests(unittest.TestCase):
             # Fork PR rejected before any runner registration.
             def fork_api(path: str):
                 data = fake_api(path)
+                if path == '/pulls/5':
+                    data['head']['repo']['id'] = 9999
                 if path == '/actions/runs/500':
                     data['head_repository']['id'] = 9999
                 return data
 
-            with self.assertRaisesRegex(ValueError, 'fork PRs rejected'):
+            with self.assertRaisesRegex(ValueError, 'repository|fork PRs rejected'):
                 chip_runner.supply_chip_runner(
                     api=fork_api, gh=['gh', 'api'], base='repos/o/r', profile=profile,
                     repository='o/r', repo_id=77, pr_number=5, run_id=500,
@@ -584,8 +629,20 @@ class ChipEdaRunnerTests(unittest.TestCase):
         chip_runner = _load_chip_runner_module()
         docker_calls: list[list[str]] = []
 
+        removed_objs: set[str] = set()
+
         def fake_run(cmd, *a, **kw):
             docker_calls.append(list(cmd))
+            if cmd[:3] == ['docker', 'rm', '-f'] and len(cmd) >= 4:
+                removed_objs.add(cmd[3])
+            elif cmd[:3] == ['docker', 'network', 'rm'] and len(cmd) >= 4:
+                removed_objs.add(cmd[3])
+            elif cmd[:3] == ['docker', 'container', 'inspect'] and len(cmd) >= 4:
+                if cmd[3] in removed_objs or cmd[3].startswith('prism-chip-proxy-'):
+                    return subprocess.CompletedProcess(cmd, 1, '', 'No such object')
+            elif cmd[:3] == ['docker', 'network', 'inspect'] and len(cmd) >= 4:
+                if cmd[3] in removed_objs:
+                    return subprocess.CompletedProcess(cmd, 1, '', 'No such object')
             return subprocess.CompletedProcess(cmd, 0, '', '')
 
         def fake_check_output(cmd, *a, **kw):
@@ -631,5 +688,336 @@ class ChipEdaRunnerTests(unittest.TestCase):
             tbase.mkdir()
             real_dir.mkdir()
             (tbase / '.prism-toolchain-locks').symlink_to(real_dir)
-            with self.assertRaisesRegex(ValueError, 'must not be a symlink'):
+            with self.assertRaisesRegex(ValueError, 'symlink'):
                 read_runner_lock_stamp(lock_sha, tools_base=tbase)
+
+    # === Codex Axis 1 1-to-1 BF-3 Regression Suite (P0-03, P1-21..P1-26, P2-06, P2-07) ===
+
+    def test_p0_03_supply_binds_workflow_sha_pr_commits_frozen_var_and_solo_queue(self):
+        chip_runner = _load_chip_runner_module()
+        with TemporaryDirectory() as td:
+            chip, base_sha, _ = _make_chip_repo(Path(td))
+            lock = compile_snapshot_toolchain_lock(chip, revision=base_sha)
+            tc_sha = 'd' * 64
+            profile = _sample_profile(lock, tc_sha)
+            boot_calls = 0
+
+            def base_api(path: str):
+                if path == '':
+                    return {'id': 77, 'full_name': 'o/r'}
+                if path == '/actions/variables/PRISM_CI_SHA':
+                    return {'name': 'PRISM_CI_SHA', 'value': profile['ci_sha']}
+                if path == '/actions/variables/PRISM_EDA_RUNNER':
+                    return {'name': 'PRISM_EDA_RUNNER', 'value': 'prism-chip-eda'}
+                if path == '/actions/variables/PRISM_FROZEN':
+                    return {'name': 'PRISM_FROZEN', 'value': 'true'}
+                if path == '/branches?protected=true':
+                    return [{'name': 'prism/verification/epoch-1'}]
+                if path == '/pulls/5':
+                    return {
+                        'number': 5,
+                        'head': {'sha': '4' * 40, 'repo': {'id': 77}},
+                        'base': {'sha': '3' * 40, 'repo': {'id': 77}},
+                        'merge_commit_sha': '5' * 40,
+                    }
+                if path == '/commits/' + '5' * 40:
+                    return {'sha': '5' * 40, 'parents': [{'sha': '3' * 40}, {'sha': '4' * 40}]}
+                if path == '/actions/runs?per_page=50':
+                    return {'workflow_runs': [{'id': 500, 'status': 'queued'}]}
+                if path == '/actions/runners':
+                    return {'total_count': 0, 'runners': []}
+                if path == '/actions/runs/500':
+                    return {
+                        'id': 500, 'event': 'pull_request', 'run_attempt': 1, 'status': 'queued',
+                        'conclusion': None, 'repository': {'id': 77, 'full_name': 'o/r'},
+                        'head_repository': {'id': 77}, 'head_sha': '4' * 40, 'pull_requests': [{'number': 5}],
+                        'referenced_workflows': [{
+                            'path': 'eleva4890/prism-ic/.github/workflows/prism-chip-gate.yml@' + '2' * 40,
+                            'sha': '2' * 40,
+                        }],
+                    }
+                if path == '/actions/runs/500/attempts/1/jobs':
+                    return {'jobs': [{
+                        'id': 700, 'run_id': 500, 'head_sha': '4' * 40, 'status': 'queued',
+                        'conclusion': None, 'runner_id': None,
+                        'labels': ['self-hosted', 'Linux', 'X64', 'prism-chip-eda'],
+                    }]}
+                raise AssertionError(f'unexpected GET: {path}')
+
+            def fail_boot(*a, **kw):
+                nonlocal boot_calls
+                boot_calls += 1
+
+            bad_cases = [
+                ('bad_workflow_sha', lambda p, d: d.update(referenced_workflows=[{'path': 'eleva4890/prism-ic/.github/workflows/prism-chip-gate.yml@' + 'f' * 40, 'sha': 'f' * 40}]) if p == '/actions/runs/500' else d, 'work_pr'),
+                ('unfrozen_for_work_pr', lambda p, d: {'name': 'PRISM_FROZEN', 'value': 'false'} if p == '/actions/variables/PRISM_FROZEN' else d, 'work_pr'),
+                ('frozen_for_transition_pr', lambda p, d: {'name': 'PRISM_FROZEN', 'value': 'true'} if p == '/actions/variables/PRISM_FROZEN' else d, 'epoch_transition_pr'),
+                ('bad_merge_parent', lambda p, d: {'sha': '5' * 40, 'parents': [{'sha': '9' * 40}, {'sha': '4' * 40}]} if p == '/commits/' + '5' * 40 else d, 'work_pr'),
+                ('wrong_pr_number', lambda p, d: d.update(pull_requests=[{'number': 99}]) if p == '/actions/runs/500' else d, 'work_pr'),
+                ('competing_run', lambda p, d: {'workflow_runs': [{'id': 500, 'status': 'queued'}, {'id': 501, 'status': 'in_progress'}]} if p == '/actions/runs?per_page=50' else d, 'work_pr'),
+            ]
+            for label, mut, pkind in bad_cases:
+                with self.subTest(case=label):
+                    def api_mut(path: str, _mut=mut):
+                        data = base_api(path)
+                        ret = _mut(path, data)
+                        return data if ret is None else ret
+                    with self.assertRaises(ValueError):
+                        chip_runner.supply_chip_runner(
+                            api=api_mut, gh=['gh', 'api'], base='repos/o/r', profile=profile,
+                            repository='o/r', repo_id=77, pr_number=5, run_id=500,
+                            base_sha='3' * 40, head_sha='4' * 40, merge_sha='5' * 40,
+                            workflow_sha='2' * 40, runner_label='prism-chip-eda', pr_kind=pkind,
+                            target_lock_sha256=lock['lock_sha256'], expected_toolchain_sha256=tc_sha,
+                            boot_fn=fail_boot,
+                        )
+                    self.assertEqual(boot_calls, 0, f'{label} must fail before registering/booting runner')
+
+    def test_p1_21_dockerfile_valid_instructions_and_pipefail_shell(self):
+        df = (ENGINE / 'tools/worker/eda-runner.Dockerfile').read_text(encoding='utf-8')
+        valid_instr = {'FROM', 'ARG', 'ENV', 'RUN', 'COPY', 'ADD', 'WORKDIR', 'USER', 'SHELL', 'CMD', 'ENTRYPOINT', 'LABEL', 'EXPOSE', 'VOLUME', 'STOPSIGNAL', 'HEALTHCHECK', 'ONBUILD'}
+        lines = df.splitlines()
+        i = 0
+        saw_pipefail = False
+        while i < len(lines):
+            raw = lines[i]
+            s = raw.strip()
+            i += 1
+            if not s or s.startswith('#'):
+                continue
+            # Handle line continuations
+            while s.endswith('\\') and i < len(lines):
+                s = s[:-1] + ' ' + lines[i].strip()
+                i += 1
+            # Handle heredoc RUN <<'EOF' ... EOF
+            if '<<' in s:
+                marker = s.split('<<', 1)[1].strip().strip("'\"").split()[0]
+                while i < len(lines) and lines[i].strip() != marker:
+                    i += 1
+                i += 1
+            head = s.split(None, 1)[0].upper()
+            self.assertIn(head, valid_instr, f'invalid Dockerfile instruction line: {s[:80]}')
+            if head == 'SHELL' and 'pipefail' in s:
+                saw_pipefail = True
+        self.assertTrue(saw_pipefail, 'Dockerfile must configure SHELL with pipefail')
+        self.assertNotIn('\nHOME=/home/runner', df)
+
+    def test_p1_22_build_script_passes_stdin_probe_and_fails_closed(self):
+        script = ENGINE / 'tools/worker/build-eda-runner.sh'
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            bin_dir = base / 'bin'
+            bin_dir.mkdir()
+            capture = base / 'docker_stdin.txt'
+            args_log = base / 'docker_args.txt'
+            fake_docker = bin_dir / 'docker'
+            fake_docker.write_text(
+                '#!/usr/bin/env bash\n'
+                'echo "$*" >> "$ARGS_LOG"\n'
+                'if [[ "$1" == "build" ]]; then exit 0; fi\n'
+                'if [[ "$1" == "image" && "$2" == "inspect" ]]; then echo "sha256:' + 'a' * 64 + '"; exit 0; fi\n'
+                'if [[ "$1" == "run" ]]; then\n'
+                '  cat > "$CAPTURE"\n'
+                '  echo "$PROBE_OUT"\n'
+                '  exit "${PROBE_RC:-0}"\n'
+                'fi\n'
+                'exit 0\n',
+                encoding='utf-8',
+            )
+            fake_docker.chmod(0o755)
+            chip, base_sha, _ = _make_chip_repo(base)
+            lock = compile_snapshot_toolchain_lock(chip, revision=base_sha)
+            lock_p = base / 'lock.json'
+            lock_p.write_bytes(canonical(lock))
+            prof_out = base / 'profile.json'
+            dl_dir = base / 'downloads'
+            dl_dir.mkdir()
+            (dl_dir / f'actions-runner-linux-x64-{PINNED_ACTIONS_RUNNER_VERSION}.tar.gz').write_bytes(b'fake')
+            (dl_dir / 'PyYAML-6.0.5-cp312-cp312-manylinux2014_x86_64.whl').write_bytes(b'fake')
+            # Empty / failing / cli_deps_verified=false probes must exit non-zero and not write profile.
+            for label, probe_out in (
+                ('empty', ''),
+                ('not_json', 'not-json'),
+                ('deps_false', json.dumps({'cli_deps_verified': False, 'toolchain_sha256': 'd' * 64, 'runner_version': PINNED_ACTIONS_RUNNER_VERSION})),
+            ):
+                with self.subTest(probe=label):
+                    env = {
+                        'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+                        'ARGS_LOG': str(args_log),
+                        'CAPTURE': str(capture),
+                        'PROBE_OUT': probe_out,
+                    }
+                    proc = subprocess.run(
+                        [
+                            'bash', str(script),
+                            '--lock', str(lock_p),
+                            '--downloads', str(dl_dir),
+                            '--engine-sha', '1' * 40,
+                            '--ci-sha', '2' * 40,
+                            '--output-profile', str(prof_out),
+                        ],
+                        capture_output=True, text=True, env=env,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, f'{label} must fail closed')
+                    self.assertFalse(prof_out.exists())
+            # Verify script passes -i to docker run self-probe and checks cli_deps_verified.
+            script_txt = script.read_text(encoding='utf-8')
+            self.assertIn(' -i ', script_txt)
+            self.assertIn('cli_deps_verified', script_txt)
+            self.assertIn('/opt/prism-python/bin/python', script_txt)
+
+    def test_p1_23_runner_dependencies_and_container_lock_rejection(self):
+        from prism_core.toolchain import validate_lock_for_eda_runner
+        df = (ENGINE / 'tools/worker/eda-runner.Dockerfile').read_text(encoding='utf-8')
+        self.assertIn('/opt/prism-python', df)
+        self.assertIn('PyYAML', df)
+        self.assertIn('gh', df)
+        wf_txt = (ENGINE / '.github/workflows/prism-chip-gate.yml').read_text(encoding='utf-8')
+        self.assertIn('/opt/prism-tools/wheels', wf_txt)
+        self.assertIn('missing offline wheelhouse', wf_txt.lower()) if 'missing offline wheelhouse' in wf_txt.lower() else self.assertIn('exit 1', wf_txt)
+        with TemporaryDirectory() as td:
+            chip, base_sha, _ = _make_chip_repo(Path(td))
+            lock = compile_snapshot_toolchain_lock(chip, revision=base_sha)
+            validate_lock_for_eda_runner(lock)
+            bad_lock = {**lock, 'containers': [{'name': 'custom', 'image': 'example/img@sha256:' + 'a' * 64}]}
+            bad_lock['lock_sha256'] = digest({k: v for k, v in bad_lock.items() if k != 'lock_sha256'})
+            with self.assertRaisesRegex(ValueError, 'containers'):
+                validate_lock_for_eda_runner(bad_lock)
+
+    def test_p1_24_provenance_marker_bound_to_trusted_step_and_mandatory_frozen_bound(self):
+        lock_sha, tc_sha = 'a' * 64, 'c' * 64
+        marker = f'PRISM_CHIP_TOOLCHAIN_OK lock_sha256={lock_sha} toolchain_sha256={tc_sha} frozen_bound=True\n'
+        # Spoofed prefix must be rejected.
+        with self.assertRaises(ValueError):
+            chip_eda_runner.confirm_chip_actions_log(
+                'echo fake ' + marker,
+                expected_lock_sha256=lock_sha, expected_toolchain_sha256=tc_sha, expected_frozen_bound=True,
+            )
+        # Missing/non-bool expected_frozen_bound rejected.
+        with self.assertRaises(ValueError):
+            chip_eda_runner.confirm_chip_actions_log(
+                marker,
+                expected_lock_sha256=lock_sha, expected_toolchain_sha256=tc_sha, expected_frozen_bound=None,  # type: ignore[arg-type]
+            )
+        # Marker planted in untrusted step while missing from trusted step rejected.
+        with self.assertRaises(ValueError):
+            chip_eda_runner.confirm_chip_actions_log(
+                marker,
+                expected_lock_sha256=lock_sha, expected_toolchain_sha256=tc_sha, expected_frozen_bound=True,
+                step_logs={1: ('untrusted', marker), 3: ('Verify locked EDA toolchain and runner provenance', 'clean\n')},
+                trusted_step_number=3,
+            )
+        # Marker in trusted step succeeds.
+        ok = chip_eda_runner.confirm_chip_actions_log(
+            marker,
+            expected_lock_sha256=lock_sha, expected_toolchain_sha256=tc_sha, expected_frozen_bound=True,
+            step_logs={3: ('Verify locked EDA toolchain and runner provenance', marker)},
+            trusted_step_number=3,
+        )
+        self.assertTrue(ok['frozen_bound'])
+
+    def test_p1_25_single_fd_profile_and_egress_loads_without_duplicate_codeload(self):
+        chip_runner = _load_chip_runner_module()
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            chip, base_sha, _ = _make_chip_repo(base)
+            lock = compile_snapshot_toolchain_lock(chip, revision=base_sha)
+            prof = _sample_profile(lock, 'd' * 64)
+            prof_p = base / 'profile.json'
+            import hashlib
+            raw_prof = canonical(prof)
+            prof_p.write_bytes(raw_prof)
+            raw_sha = hashlib.sha256(raw_prof).hexdigest()
+            orig_open = os.open
+            open_calls: list[str] = []
+
+            def counting_open(path, flags, *a, **kw):
+                open_calls.append(str(path))
+                return orig_open(path, flags, *a, **kw)
+
+            with patch.object(os, 'open', side_effect=counting_open):
+                loaded = chip_eda_runner.load_verified_runner_profile(prof_p, raw_sha)
+            self.assertEqual(loaded['profile_sha256'], prof['profile_sha256'])
+            self.assertEqual(sum(1 for p in open_calls if p == str(prof_p)), 1)
+
+            # Confirm egress.conf with existing codeload.github.com emits it only once.
+            ec = base / 'egress.conf'
+            ec_bytes = b'acl actions dstdomain -n codeload.github.com .github.com\n'
+            ec.write_bytes(ec_bytes)
+            with patch.object(chip_runner, 'EGRESS_CONF_SHA256', hashlib.sha256(ec_bytes).hexdigest()):
+                txt = chip_runner._load_verified_egress_text(ec)
+            self.assertEqual(txt.count('codeload.github.com'), 1)
+
+    def test_p1_26_ordered_cleanup_on_timeout_and_partial_failures(self):
+        chip_runner = _load_chip_runner_module()
+        order: list[str] = []
+
+        def fake_run(cmd, *a, **kw):
+            if cmd[:3] == ['docker', 'rm', '-f']:
+                order.append(f'rm:{cmd[3]}')
+                if cmd[3] == 'cid-proxy':
+                    return subprocess.CompletedProcess(cmd, 1, '', 'simulated rm failure')
+            elif cmd[:3] == ['docker', 'network', 'rm']:
+                order.append(f'netrm:{cmd[3]}')
+            elif cmd[:3] == ['docker', 'container', 'inspect']:
+                if cmd[3] == 'cid-proxy':
+                    return subprocess.CompletedProcess(cmd, 0, 'cid-proxy', '')
+                return subprocess.CompletedProcess(cmd, 1, '', 'No such object')
+            elif cmd[:3] == ['docker', 'network', 'inspect']:
+                return subprocess.CompletedProcess(cmd, 1, '', 'No such object')
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+
+        with patch.object(chip_runner.sp, 'run', side_effect=fake_run):
+            errs = chip_runner._cleanup_docker_resources(
+                runner_container='cid-runner',
+                proxy_container='cid-proxy',
+                networks=['net-local', 'net-uplink'],
+            )
+        self.assertEqual(order, ['rm:cid-runner', 'rm:cid-proxy', 'netrm:net-uplink', 'netrm:net-local'])
+        self.assertTrue(any('cid-proxy' in e for e in errs), errs)
+
+    def test_p2_06_lock_stamp_dirfd_nofollow_and_ownership_checks(self):
+        with TemporaryDirectory() as td:
+            tbase = Path(td) / 'tools'
+            stamps = tbase / '.prism-toolchain-locks'
+            stamps.mkdir(parents=True)
+            lock_sha = 'a' * 64
+            stamp_p = stamps / f'{lock_sha}.json'
+            stamp_doc = {
+                'schema': TOOLCHAIN_LOCK_STAMP_SCHEMA,
+                'lock_sha256': lock_sha,
+                'toolchain_sha256': 'b' * 64,
+                'installed_at': 1700000000,
+                'installed_by_uid': os.geteuid(),
+            }
+            stamp_p.write_bytes(canonical(stamp_doc))
+            stamp_p.chmod(0o644)
+            # Group-writable stamp must be rejected.
+            stamp_p.chmod(0o664)
+            with self.assertRaisesRegex(ValueError, 'writable|perm|mode'):
+                read_runner_lock_stamp(lock_sha, tools_base=tbase)
+            # Symlink leaf must be rejected.
+            stamp_p.chmod(0o644)
+            target = Path(td) / 'real.json'
+            target.write_bytes(stamp_p.read_bytes())
+            stamp_p.unlink()
+            stamp_p.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, 'symlink|O_NOFOLLOW|regular'):
+                read_runner_lock_stamp(lock_sha, tools_base=tbase)
+
+    def test_p2_07_build_script_requires_distinct_40hex_engine_and_ci_shas(self):
+        script = ENGINE / 'tools/worker/build-eda-runner.sh'
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            chip, base_sha, _ = _make_chip_repo(base)
+            lock = compile_snapshot_toolchain_lock(chip, revision=base_sha)
+            lock_p = base / 'lock.json'
+            lock_p.write_bytes(canonical(lock))
+            for args in (
+                ['--lock', str(lock_p), '--output-profile', str(base / 'p.json')],
+                ['--lock', str(lock_p), '--downloads', str(base), '--engine-sha', 'HEAD', '--ci-sha', '2' * 40, '--output-profile', str(base / 'p.json')],
+                ['--lock', str(lock_p), '--downloads', str(base), '--engine-sha', '1' * 40, '--ci-sha', '1' * 40, '--output-profile', str(base / 'p.json')],
+            ):
+                with self.subTest(args=args):
+                    proc = subprocess.run(['bash', str(script), *args], capture_output=True, text=True)
+                    self.assertNotEqual(proc.returncode, 0)

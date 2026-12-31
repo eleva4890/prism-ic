@@ -42,30 +42,70 @@ def _check(cond: bool, msg: str) -> None:
         raise ValueError(msg)
 
 
-def _sha256_file(path: Path) -> str:
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+def _load_verified_egress_text(path: Path = EGRESS_CONF) -> str:
+    """Read egress.conf once via O_NOFOLLOW, verify pinned SHA-256, and return decoded UTF-8 (P1-25)."""
+    import stat
+
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        _check(stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 65_536, 'invalid egress.conf file or size')
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(fd, 65_537 - total)
+            if not buf:
+                break
+            total += len(buf)
+            _check(total <= 65_536, 'egress.conf exceeds size limit')
+            chunks.append(buf)
+        raw = b''.join(chunks)
+    finally:
+        os.close(fd)
+    _check(hashlib.sha256(raw).hexdigest() == EGRESS_CONF_SHA256, 'unreviewed egress.conf policy')
+    return raw.decode('utf-8')
 
 
-def verify_egress_policy(domains: list[str] | set[str]) -> None:
+def verify_egress_policy(domains: list[str] | set[str]) -> str:
     """Confirm Squid egress allowlist hash and coverage of GitHub Actions results endpoints."""
-    _check(_sha256_file(EGRESS_CONF) == EGRESS_CONF_SHA256, 'unreviewed egress.conf policy')
-    match = re.search(r'(?m)^acl logs dstdom_regex -n (.+)$', EGRESS_CONF.read_text(encoding='utf-8'))
+    text = _load_verified_egress_text(EGRESS_CONF)
+    match = re.search(r'(?m)^acl logs dstdom_regex -n (.+)$', text)
     _check(match is not None, 'missing results domain allowlist in egress.conf')
     assert match is not None
     pattern = match.group(1)
     expected = {f'productionresultssa{i}.blob.core.windows.net' for i in (*range(20), *range(30, 50), *range(100, 200))}
     _check(expected <= set(domains) and all(re.fullmatch(pattern, host) for host in expected),
            'unconfirmed GitHub Actions results endpoints')
+    return text
 
 
-def _extract_job_log(archive: bytes) -> str:
+def _extract_job_logs(archive: bytes) -> tuple[str, dict[int, tuple[str, str]]]:
+    """Extract bounded merged job log and per-step logs from the Actions attempt ZIP (P1-24)."""
     _check(0 < len(archive) < 2 * 1024**2, 'missing or oversized Actions log archive')
+    total_uncompressed = 0
     with zipfile.ZipFile(io.BytesIO(archive)) as zf:
         candidates = [info for info in zf.infolist() if re.fullmatch(r'0_[^/]+\.txt', info.filename)]
         _check(len(candidates) == 1 and 0 < candidates[0].file_size < 2 * 1024**2,
                'expected one bounded Actions job log entry')
-        return zf.read(candidates[0]).decode('utf-8', errors='replace')
+        merged = zf.read(candidates[0]).decode('utf-8', errors='replace')
+        total_uncompressed += candidates[0].file_size
+        step_logs: dict[int, tuple[str, str]] = {}
+        for info in zf.infolist():
+            m = re.fullmatch(r'[^/]+/(\d+)_([^/]+)\.txt', info.filename)
+            if not m:
+                continue
+            s_num = int(m.group(1))
+            s_name = m.group(2)
+            total_uncompressed += info.file_size
+            _check(total_uncompressed < 8 * 1024**2 and info.file_size < 2 * 1024**2,
+                   'oversized extracted Actions step logs')
+            _check(s_num not in step_logs, f'duplicate step log number {s_num}')
+            step_logs[s_num] = (s_name, zf.read(info).decode('utf-8', errors='replace'))
+    return merged, step_logs
+
+
+def _extract_job_log(archive: bytes) -> str:
+    return _extract_job_logs(archive)[0]
 
 
 def operator_api(gh_bin: str, repository: str):
@@ -84,6 +124,47 @@ def operator_api(gh_bin: str, repository: str):
     return api, gh, base
 
 
+_ACTIVE_RUN_STATES = {'queued', 'in_progress', 'waiting', 'requested', 'pending'}
+_TRUSTED_GATE_WORKFLOW = 'eleva4890/prism-ic/.github/workflows/prism-chip-gate.yml'
+_TRUSTED_TOOLCHAIN_STEP = 'Verify locked EDA toolchain and runner provenance'
+
+
+def _verify_referenced_workflows(run_data: dict, expected_workflow_sha: str) -> None:
+    refs = run_data.get('referenced_workflows')
+    _check(isinstance(refs, list) and bool(refs), 'run missing referenced_workflows pin')
+    assert isinstance(refs, list)
+    matched = False
+    for ref in refs:
+        _check(isinstance(ref, dict), 'malformed referenced_workflows entry')
+        path = str(ref.get('path') or '')
+        sha = str(ref.get('sha') or '')
+        if path.startswith(_TRUSTED_GATE_WORKFLOW):
+            _check(sha == expected_workflow_sha,
+                   f'referenced reusable workflow SHA mismatch: {sha} != {expected_workflow_sha}')
+            matched = True
+        else:
+            raise ValueError(f'unexpected referenced workflow in chip gate run: {path}')
+    _check(matched, 'missing trusted prism-chip-gate.yml in referenced_workflows')
+
+
+def _verify_admin_frozen_state(api, pr_kind: str) -> bool:
+    if pr_kind in ('work_pr', 'oracle_amendment_pr'):
+        try:
+            fv = api('/actions/variables/PRISM_FROZEN').get('value', '')
+        except (sp.CalledProcessError, KeyError, TypeError, ValueError):
+            fv = 'true'
+        _check(str(fv).lower() != 'false', f'PRISM_FROZEN=false conflicts with frozen {pr_kind}')
+        branches = api('/branches?protected=true')
+        _check(any(str(b.get('name', '')).startswith('prism/verification/epoch-') for b in branches),
+               f'no protected verification branch found for {pr_kind}')
+        return True
+    if pr_kind in ('pre_freeze_l1', 'epoch_transition_pr'):
+        fv = api('/actions/variables/PRISM_FROZEN').get('value', '')
+        _check(str(fv).lower() == 'false', f'{pr_kind} requires administrator PRISM_FROZEN=false')
+        return False
+    raise ValueError(f'unknown pr_kind: {pr_kind!r}')
+
+
 @contextmanager
 def one_chip_jit_runner(api, gh: list[str], base: str, name: str, labels: tuple[str, ...]):
     """Register one ephemeral JIT runner and pipe its single-use config directly without persisting."""
@@ -99,6 +180,8 @@ def one_chip_jit_runner(api, gh: list[str], base: str, name: str, labels: tuple[
         '--jq', '.encoded_jit_config',
     ]
     runner_id = None
+    reg_errors: list[str] = []
+    primary_exc: BaseException | None = None
     try:
         with sp.Popen(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE) as reg:
             try:
@@ -115,26 +198,70 @@ def one_chip_jit_runner(api, gh: list[str], base: str, name: str, labels: tuple[
                        'registered runner labels differ from requested job labels')
                 yield runner_id, reg.stdout
                 _check(reg.wait(timeout=10) == 0, 'JIT config generator exited non-zero')
+            except BaseException as exc:
+                primary_exc = exc
+                raise
             finally:
                 if reg.poll() is None:
                     reg.kill()
     finally:
-        remaining: list[dict] = []
-        for _ in range(10):
-            remaining = api('/actions/runners')['runners']
-            if not remaining:
-                break
-            time.sleep(2)
-        if remaining:
-            item, = remaining
-            _check(item['id'] == runner_id and item['name'] == name and item['status'] == 'offline'
-                   and not item['busy'], 'manual runner registration cleanup required')
-            sp.run([*gh, '--method', 'DELETE', base + f'/actions/runners/{runner_id}'], timeout=20, check=True)
-        _check(not api('/actions/runners')['total_count'], 'runner still registered after cleanup')
+        # P1-26: Always attempt runner deregistration & verify zero remaining registrations.
+        try:
+            remaining: list[dict] = []
+            for _ in range(10):
+                remaining = api('/actions/runners')['runners']
+                if not remaining:
+                    break
+                time.sleep(2)
+            if remaining:
+                item, = remaining
+                _check(item['id'] == runner_id and item['name'] == name and item['status'] == 'offline'
+                       and not item['busy'], 'manual runner registration cleanup required')
+                sp.run([*gh, '--method', 'DELETE', base + f'/actions/runners/{runner_id}'], timeout=20, check=True)
+            _check(not api('/actions/runners')['total_count'], 'runner still registered after cleanup')
+        except BaseException as cleanup_exc:
+            reg_errors.append(f'runner registration cleanup failed: {cleanup_exc}')
+        if reg_errors:
+            msg = '; '.join(reg_errors)
+            if primary_exc is not None:
+                raise RuntimeError(f'{primary_exc}; {msg}') from primary_exc
+            raise RuntimeError(msg)
 
 
-def _verify_queued_pr_job(api, *, repository: str, repo_id: int, run_id: int, pr_number: int,
-                          head_sha: str, runner_label: str) -> tuple[int, tuple[str, ...]]:
+def _verify_queued_pr_job(
+    api,
+    *,
+    repository: str,
+    repo_id: int,
+    run_id: int,
+    pr_number: int,
+    base_sha: str,
+    head_sha: str,
+    merge_sha: str,
+    workflow_sha: str,
+    runner_label: str,
+) -> tuple[int, tuple[str, ...]]:
+    """Bind queued PR run/job strictly to repo, PR commits, merge parents, pinned workflow, and solo queue (P0-03)."""
+    pr_data = api(f'/pulls/{pr_number}')
+    _check(pr_data['number'] == pr_number
+           and pr_data['head']['sha'] == head_sha
+           and pr_data['head']['repo']['id'] == repo_id
+           and pr_data['base']['sha'] == base_sha
+           and pr_data['base']['repo']['id'] == repo_id,
+           'PR metadata does not match requested base/head commits or repository')
+    if pr_data.get('merge_commit_sha'):
+        _check(pr_data['merge_commit_sha'] == merge_sha, 'PR merge_commit_sha disagrees with requested merge_sha')
+    merge_commit = api(f'/commits/{merge_sha}')
+    parents = [p['sha'] for p in (merge_commit.get('parents') or [])]
+    _check(parents == [base_sha, head_sha], f'merge commit parents mismatch: {parents} != [{base_sha}, {head_sha}]')
+
+    runs_list = api('/actions/runs?per_page=50').get('workflow_runs') or []
+    competing = [
+        r['id'] for r in runs_list
+        if r.get('id') != run_id and r.get('status') in _ACTIVE_RUN_STATES
+    ]
+    _check(not competing, f'competing active or queued runs exist: {competing}')
+
     run_data = api(f'/actions/runs/{run_id}')
     _check(run_data['id'] == run_id and run_data['event'] == 'pull_request'
            and run_data['run_attempt'] == 1 and run_data['status'] == 'queued'
@@ -143,6 +270,7 @@ def _verify_queued_pr_job(api, *, repository: str, repo_id: int, run_id: int, pr
            and run_data['head_repository']['id'] == repo_id
            and run_data['head_sha'] == head_sha,
            'unexpected or non-queued pull_request run (fork PRs rejected)')
+    _verify_referenced_workflows(run_data, workflow_sha)
     linked = run_data.get('pull_requests') or []
     _check(any(p.get('number') == pr_number for p in linked),
            'run does not reference requested PR number')
@@ -208,24 +336,56 @@ def _preflight_repo(api, *, profile: dict, repository: str, repo_id: int, runner
     }
 
 
+def _cleanup_docker_resources(*, runner_container: str | None, proxy_container: str | None,
+                              networks: list[str]) -> list[str]:
+    """Remove owned resources strictly in order: runner -> proxy -> networks, aggregating errors (P1-26)."""
+    errors: list[str] = []
+    if runner_container:
+        proc = sp.run(['docker', 'rm', '-f', runner_container], capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0 and 'no such container' not in (proc.stderr or '').lower():
+            errors.append(f'runner rm failed ({runner_container}): {(proc.stderr or "").strip()[:120]}')
+        chk = sp.run(['docker', 'container', 'inspect', runner_container], capture_output=True, text=True, timeout=15)
+        if chk.returncode == 0:
+            errors.append(f'runner container still present after cleanup: {runner_container}')
+    if proxy_container:
+        proc = sp.run(['docker', 'rm', '-f', proxy_container], capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0 and 'no such container' not in (proc.stderr or '').lower():
+            errors.append(f'proxy rm failed ({proxy_container}): {(proc.stderr or "").strip()[:120]}')
+        chk = sp.run(['docker', 'container', 'inspect', proxy_container], capture_output=True, text=True, timeout=15)
+        if chk.returncode == 0:
+            errors.append(f'proxy container still present after cleanup: {proxy_container}')
+    for net_name in reversed(networks):
+        proc = sp.run(['docker', 'network', 'rm', net_name], capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0 and 'not found' not in (proc.stderr or '').lower():
+            errors.append(f'network rm failed ({net_name}): {(proc.stderr or "").strip()[:120]}')
+        chk = sp.run(['docker', 'network', 'inspect', net_name], capture_output=True, text=True, timeout=15)
+        if chk.returncode == 0:
+            errors.append(f'network still present after cleanup: {net_name}')
+    return errors
+
+
 @contextmanager
-def chip_egress_sidecar(proxy_image: str, run_id: int):
+def chip_egress_sidecar(proxy_image: str, run_id: int, *, runner_container_name: str | None = None):
     """Launch a hardened Squid CONNECT-only sidecar bridging an internal runner network to GitHub."""
     _check(bool(re.fullmatch(r'sha256:[0-9a-f]{64}', proxy_image)), 'immutable local proxy image ID required')
-    _check(_sha256_file(EGRESS_CONF) == EGRESS_CONF_SHA256, 'unreviewed egress.conf policy')
+    verified_text = _load_verified_egress_text(EGRESS_CONF)
     uid = uuid.uuid4().hex[:12]
     private = f'prism-chip-{run_id}-{uid}-local'
     public = f'prism-chip-{run_id}-{uid}-uplink'
     proxy_name = f'prism-chip-proxy-{run_id}-{uid}'
     made: list[str] = []
     container: str | None = None
+    primary_exc: BaseException | None = None
     with TemporaryDirectory(prefix='prism-chip-egress-') as temp:
         cfg_path = Path(temp) / 'squid.conf'
-        text = EGRESS_CONF.read_text(encoding='utf-8')
         marker = 'acl actions dstdomain -n '
-        _check(text.count(marker) == 1, 'expected exact CONNECT policy marker in egress.conf')
-        text = text.replace(marker, marker + 'codeload.github.com ')
-        cfg_path.write_text(text, encoding='utf-8')
+        _check(verified_text.count(marker) == 1, 'expected exact CONNECT policy marker in egress.conf')
+        line_match = re.search(r'(?m)^acl actions dstdomain -n (.+)$', verified_text)
+        _check(line_match is not None, 'expected CONNECT policy line in egress.conf')
+        assert line_match is not None
+        if 'codeload.github.com' not in line_match.group(1).split():
+            verified_text = verified_text.replace(marker, marker + 'codeload.github.com ', 1)
+        cfg_path.write_text(verified_text, encoding='utf-8')
         cfg_path.chmod(0o644)
         _check(',' not in str(cfg_path), 'invalid proxy config mount path')
         try:
@@ -255,28 +415,60 @@ def chip_egress_sidecar(proxy_image: str, run_id: int):
             _check(address.is_private and not address.is_loopback and internal_flag == 'true',
                    'expected isolated internal proxy network')
             yield private, str(address)
+        except BaseException as exc:
+            primary_exc = exc
+            raise
         finally:
-            if container:
-                sp.run(['docker', 'rm', '-f', container], check=False, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
-            for net_name in reversed(made):
-                sp.run(['docker', 'network', 'rm', net_name], check=False, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
+            cleanup_errors = _cleanup_docker_resources(
+                runner_container=runner_container_name,
+                proxy_container=container or proxy_name,
+                networks=made,
+            )
+            if cleanup_errors:
+                detail = 'cleanup failed for owned CI resources: ' + '; '.join(cleanup_errors)
+                if primary_exc is not None:
+                    raise RuntimeError(f'{primary_exc}; {detail}') from primary_exc
+                raise RuntimeError(detail)
 
 
 def _verify_completed_run(api, gh: list[str], base: str, *, profile: dict, run_id: int,
                           job_id: int, runner_id: int,
-                          expected_frozen_bound: bool | None = None) -> dict:
+                          expected_frozen_bound: bool,
+                          expected_head_sha: str | None = None) -> dict:
+    _check(type(expected_frozen_bound) is bool, 'expected_frozen_bound must be an explicit bool')
     run_data = api(f'/actions/runs/{run_id}')
     _check(run_data['status'] == 'completed' and run_data['conclusion'] == 'success'
            and run_data['run_attempt'] == 1, 'run did not complete successfully')
+    _verify_referenced_workflows(run_data, profile['ci_sha'])
+    if expected_head_sha is not None:
+        _check(run_data.get('head_sha') == expected_head_sha, 'completed run head_sha mismatch')
     jobs = api(f'/actions/runs/{run_id}/attempts/1/jobs')['jobs']
     _check(len(jobs) == 1 and jobs[0]['id'] == job_id and jobs[0]['runner_id'] == runner_id
            and jobs[0]['conclusion'] == 'success', 'unexpected completed job or runner ID')
+    job = jobs[0]
+    if expected_head_sha is not None:
+        _check(job.get('head_sha') == expected_head_sha, 'completed job head_sha mismatch')
+    steps = job.get('steps') or []
+    tc_steps = [s for s in steps if s.get('name') == _TRUSTED_TOOLCHAIN_STEP and s.get('conclusion') == 'success']
+    _check(len(tc_steps) == 1 and type(tc_steps[0].get('number')) is int,
+           'missing or failed trusted toolchain provenance step')
+    trusted_step_num = int(tc_steps[0]['number'])
+    gen_steps = [s for s in steps if str(s.get('name') or '').startswith('Verify generation ')]
+    if expected_frozen_bound:
+        _check(len(gen_steps) == 1 and gen_steps[0].get('conclusion') == 'success',
+               'frozen PR missing successful protected generation re-check step')
+    else:
+        _check(all(s.get('conclusion') == 'skipped' for s in gen_steps),
+               'unfrozen PR unexpectedly ran protected generation re-check step')
     raw_log = sp.check_output([*gh, '--method', 'GET', base + f'/actions/runs/{run_id}/attempts/1/logs'], timeout=30)
+    merged_log, step_logs = _extract_job_logs(raw_log)
     proof = confirm_chip_actions_log(
-        _extract_job_log(raw_log),
+        merged_log,
         expected_lock_sha256=profile['lock_sha256'],
         expected_toolchain_sha256=profile['toolchain_sha256'],
         expected_frozen_bound=expected_frozen_bound,
+        step_logs=step_logs,
+        trusted_step_number=trusted_step_num,
     )
     _check(not api(f'/actions/runs/{run_id}/artifacts')['total_count'], 'unexpected uploaded artifacts')
     _check(not api('/actions/runners')['total_count'], 'runner still registered')
@@ -285,6 +477,7 @@ def _verify_completed_run(api, gh: list[str], base: str, *, profile: dict, run_i
         'run_id': run_id,
         'job_id': job_id,
         'runner_id': runner_id,
+        'trusted_step_number': trusted_step_num,
         **proof,
         'registered_after': 0,
         'can_promote': False,
@@ -312,9 +505,12 @@ def supply_chip_runner(
     pr_kind: str,
     target_lock_sha256: str,
     expected_toolchain_sha256: str | None = None,
+    runner_timeout_sec: int = 3900,
     boot_fn=None,
 ) -> dict:
     """Admit and supply exactly one disposable hardened JIT runner for a queued generic chip PR job."""
+    _preflight_repo(api, profile=profile, repository=repository, repo_id=repo_id, runner_label=runner_label)
+    admin_frozen = _verify_admin_frozen_state(api, pr_kind)
     admission = validate_chip_jit_admission(
         profile=profile,
         repo_id=repo_id,
@@ -331,28 +527,50 @@ def supply_chip_runner(
         target_lock_sha256=target_lock_sha256,
         expected_toolchain_sha256=expected_toolchain_sha256,
     )
+    _check(bool(admission['requires_frozen_provenance']) == admin_frozen,
+           'PR kind frozen provenance requirement conflicts with repository state')
     job_id, job_labels = _verify_queued_pr_job(
         api,
         repository=repository,
         repo_id=repo_id,
         run_id=run_id,
         pr_number=pr_number,
+        base_sha=base_sha,
         head_sha=head_sha,
+        merge_sha=merge_sha,
+        workflow_sha=workflow_sha,
         runner_label=runner_label,
     )
-    name = f'prism-chip-{run_id}'
-    with one_chip_jit_runner(api, gh, base, name, job_labels) as (runner_id, config_stream):
+    reg_name = f'prism-chip-{run_id}'
+    runner_container_name = f'prism-chip-runner-{run_id}-{uuid.uuid4().hex[:12]}'
+    with one_chip_jit_runner(api, gh, base, reg_name, job_labels) as (runner_id, config_stream):
+        # P0-03: Re-confirm queued job did not change while registering the JIT runner.
+        job_id_now, job_labels_now = _verify_queued_pr_job(
+            api,
+            repository=repository,
+            repo_id=repo_id,
+            run_id=run_id,
+            pr_number=pr_number,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            merge_sha=merge_sha,
+            workflow_sha=workflow_sha,
+            runner_label=runner_label,
+        )
+        _check((job_id_now, job_labels_now) == (job_id, job_labels), 'queued job changed during runner registration')
         if boot_fn is not None:
-            boot_fn(profile, name, config_stream)
+            boot_fn(profile, runner_container_name, config_stream)
         else:
-            with chip_egress_sidecar(profile['proxy_image'], run_id) as (net_name, proxy_ip):
+            with chip_egress_sidecar(
+                profile['proxy_image'], run_id, runner_container_name=runner_container_name,
+            ) as (net_name, proxy_ip):
                 cmd = build_disposable_runner_command(
                     runner_image=profile['runner_image'],
-                    container_name=name,
+                    container_name=runner_container_name,
                     network_name=net_name,
                     proxy_ip=proxy_ip,
                 )
-                sp.run(cmd, stdin=config_stream, timeout=3600, check=True)
+                sp.run(cmd, stdin=config_stream, timeout=runner_timeout_sec, check=True)
     for _ in range(30):
         if api(f'/actions/runs/{run_id}')['status'] == 'completed':
             break
@@ -360,6 +578,7 @@ def supply_chip_runner(
     verified = _verify_completed_run(
         api, gh, base, profile=profile, run_id=run_id, job_id=job_id, runner_id=runner_id,
         expected_frozen_bound=bool(admission['requires_frozen_provenance']),
+        expected_head_sha=head_sha,
     )
     return {
         **verified,
@@ -387,6 +606,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--pr-kind', choices=('pre_freeze_l1', 'work_pr', 'oracle_amendment_pr', 'epoch_transition_pr'))
     parser.add_argument('--target-lock-sha256')
     parser.add_argument('--expected-toolchain-sha256')
+    parser.add_argument('--timeout-sec', type=int, default=3900)
     parser.add_argument('--gh', default='gh')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--qualify', action='store_true')
@@ -409,12 +629,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.verify:
         run_id, job_id, runner_id = args.verify
-        exp_frozen = None
-        if args.pr_kind is not None:
-            exp_frozen = args.pr_kind in ('work_pr', 'oracle_amendment_pr')
+        _check(bool(args.pr_kind), '--pr-kind required for --verify (derived frozen state must be verified)')
+        exp_frozen = _verify_admin_frozen_state(api, args.pr_kind)
         print(json.dumps(_verify_completed_run(api, gh, base, profile=profile, run_id=run_id,
                                                job_id=job_id, runner_id=runner_id,
-                                               expected_frozen_bound=exp_frozen), indent=2, sort_keys=True))
+                                               expected_frozen_bound=exp_frozen,
+                                               expected_head_sha=args.head_sha), indent=2, sort_keys=True))
         return 0
     res = supply_chip_runner(
         api=api, gh=gh, base=base, profile=profile, repository=args.repository, repo_id=args.repo_id,
@@ -422,6 +642,7 @@ def main(argv: list[str] | None = None) -> int:
         merge_sha=args.merge_sha, workflow_sha=args.workflow_sha, runner_label=args.runner_label,
         pr_kind=args.pr_kind, target_lock_sha256=args.target_lock_sha256,
         expected_toolchain_sha256=args.expected_toolchain_sha256,
+        runner_timeout_sec=args.timeout_sec,
     )
     print(json.dumps(res, indent=2, sort_keys=True))
     return 0

@@ -23,7 +23,7 @@ from prism_core.toolchain import (
     validate_ci_toolchain_provenance,
     validate_eda_runner_profile,
 )
-from .documents import load_json, parse_json
+from .documents import parse_json
 from .git_snapshot import Revision, git
 from .toolchain_runner import (
     check_toolchain,
@@ -34,7 +34,8 @@ from .toolchain_runner import (
 from . import verification_release
 
 _LOG_MARKER_RE = re.compile(
-    r'(?m)(?:^| )PRISM_CHIP_TOOLCHAIN_OK '
+    r'(?m)^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z )?'
+    r'PRISM_CHIP_TOOLCHAIN_OK '
     r'lock_sha256=([0-9a-f]{64}) '
     r'toolchain_sha256=([0-9a-f]{64}) '
     r'frozen_bound=(True|False)\r?$'
@@ -246,17 +247,34 @@ def verify_ci_toolchain(
 
 
 def load_verified_runner_profile(profile_path: Path | str, expected_sha256: str) -> dict[str, Any]:
-    """Load an external runner profile JSON only if its raw bytes match the pinned SHA-256."""
+    """Load an external runner profile JSON once (no symlink, single fd) and verify SHA-256 (P1-25)."""
+    from hashlib import sha256
+    import stat
+
     exp = hex_digest(expected_sha256, 'profile_sha256')
     path = Path(profile_path)
-    if path.is_symlink() or not path.is_file():
-        raise ValueError(f'EDA runner profile must be a regular file: {path}')
-    from hashlib import sha256
-    raw = path.read_bytes()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or not (0 < st.st_size <= 262_144):
+            raise ValueError(f'EDA runner profile must be a bounded regular file: {path}')
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(fd, 262_145 - total)
+            if not buf:
+                break
+            total += len(buf)
+            if total > 262_144:
+                raise ValueError(f'EDA runner profile exceeds size limit: {path}')
+            chunks.append(buf)
+        raw = b''.join(chunks)
+    finally:
+        os.close(fd)
     actual = sha256(raw).hexdigest()
     if actual != exp:
         raise ValueError(f'EDA runner profile SHA-256 mismatch: {actual} != {exp}')
-    doc = load_json(path)
+    doc = parse_json(raw)
     return validate_eda_runner_profile(doc)
 
 
@@ -312,9 +330,13 @@ def confirm_chip_actions_log(
     *,
     expected_lock_sha256: str,
     expected_toolchain_sha256: str,
-    expected_frozen_bound: bool | None = None,
+    expected_frozen_bound: bool,
+    step_logs: dict[int, tuple[str, str]] | None = None,
+    trusted_step_number: int | None = None,
 ) -> dict[str, Any]:
-    """Verify exactly one matching PRISM_CHIP_TOOLCHAIN_OK marker in the Actions job log."""
+    """Verify exactly one matching PRISM_CHIP_TOOLCHAIN_OK marker bound to the trusted step and frozen state (P1-24)."""
+    if type(expected_frozen_bound) is not bool:
+        raise ValueError('expected_frozen_bound must be an explicit bool')
     exp_lock = hex_digest(expected_lock_sha256, 'expected_lock_sha256')
     exp_tc = hex_digest(expected_toolchain_sha256, 'expected_toolchain_sha256')
     matches = _LOG_MARKER_RE.findall(log_text)
@@ -326,8 +348,20 @@ def confirm_chip_actions_log(
     if tc_sha != exp_tc:
         raise ValueError(f'Actions log toolchain_sha256 mismatch: {tc_sha} != {exp_tc}')
     frozen_bound = frozen_bound_str == 'True'
-    if expected_frozen_bound is not None and frozen_bound != expected_frozen_bound:
+    if frozen_bound != expected_frozen_bound:
         raise ValueError(f'Actions log frozen_bound mismatch: {frozen_bound} != {expected_frozen_bound}')
+    if step_logs is not None or trusted_step_number is not None:
+        if not isinstance(step_logs, dict) or type(trusted_step_number) is not int or trusted_step_number not in step_logs:
+            raise ValueError('trusted toolchain step log is required for provenance confirmation')
+        trusted_matches: list[tuple[str, str, str]] = []
+        for s_num, (s_name, s_text) in sorted(step_logs.items()):
+            s_hits = _LOG_MARKER_RE.findall(s_text)
+            if s_num == trusted_step_number:
+                trusted_matches = s_hits
+            elif s_hits:
+                raise ValueError(f'unexpected PRISM_CHIP_TOOLCHAIN_OK marker in untrusted step {s_num} ({s_name})')
+        if len(trusted_matches) != 1 or trusted_matches[0] != matches[0]:
+            raise ValueError(f'expected exactly 1 matching marker in trusted step {trusted_step_number}')
     return {
         'lock_sha256': lock_sha,
         'toolchain_sha256': tc_sha,

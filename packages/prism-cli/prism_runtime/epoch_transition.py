@@ -73,6 +73,51 @@ def _extract_formal_obligations(
     return [by_id[k] for k in sorted(by_id)]
 
 
+def resolve_prior_closure_files(
+    root: Path,
+    handoff: dict[str, Any] | None,
+    prior_frozen_files: dict[str, bytes] | None,
+) -> dict[str, bytes] | None:
+    """Reconstruct the exact Epoch 1 design + verifier tree that closed obligations (P1-14)."""
+    if prior_frozen_files is None:
+        return None
+    if not isinstance(handoff, dict) or not handoff.get('prior_closure_commit'):
+        return prior_frozen_files
+    try:
+        from .oracle_tree import ORACLE_PREFIX, oracle_tree_digest
+        cand_commit = commit_sha(str(handoff['prior_closure_commit']))
+        cand_files = Revision.at(root, cand_commit).read_head()
+        baseline = {
+            k: v for k, v in prior_frozen_files.items()
+            if not k.startswith('workspace/')
+        }
+        baseline.update({k: v for k, v in cand_files.items() if k.startswith('workspace/')})
+        frozen_oracle_sha = oracle_tree_digest(prior_frozen_files)
+        frozen_plan_sha = digest(parse_json(prior_frozen_files[PLAN_PATH]))
+        eff_oracle_sha = str(handoff.get('prior_effective_oracle_tree_sha256') or frozen_oracle_sha)
+        eff_plan_sha = str(handoff.get('prior_effective_plan_sha256') or frozen_plan_sha)
+        if eff_oracle_sha != frozen_oracle_sha or eff_plan_sha != frozen_plan_sha:
+            overlay_src = None
+            ver_rel = str(handoff.get('prior_verification_release') or '')
+            if ver_rel:
+                overlay_src = Revision.at(root, commit_sha(ver_rel)).read_head()
+            elif (oracle_tree_digest(cand_files) == eff_oracle_sha
+                  and digest(parse_json(cand_files[PLAN_PATH])) == eff_plan_sha):
+                overlay_src = cand_files
+            if overlay_src is None:
+                return None
+            baseline = {k: v for k, v in baseline.items() if not k.startswith(ORACLE_PREFIX)}
+            baseline.update({k: v for k, v in overlay_src.items() if k.startswith(ORACLE_PREFIX)})
+            if PLAN_PATH in overlay_src:
+                baseline[PLAN_PATH] = overlay_src[PLAN_PATH]
+        if (oracle_tree_digest(baseline) != eff_oracle_sha
+                or digest(parse_json(baseline[PLAN_PATH])) != eff_plan_sha):
+            return None
+        return baseline
+    except (ValueError, KeyError, OSError, TypeError):
+        return None
+
+
 def build_epoch_handoff(
     *,
     repo_id: int,
@@ -84,8 +129,10 @@ def build_epoch_handoff(
     audit: dict[str, Any],
     ballot: dict[str, Any],
     evidence_graph: dict[str, Any] | None = None,
+    ralplan: dict[str, Any] | None = None,
+    prior_files: dict[str, bytes] | None = None,
 ) -> dict[str, Any]:
-    """Assemble the 6-category read-only handoff packet from the 4 authoritative Epoch 1 records."""
+    """Assemble the 6-category read-only handoff packet from the 4 authoritative Epoch 1 records (P1-14/P1-16)."""
     ballot_sha = digest(ballot)
     manifest_sha = str(ballot.get('subject', {}).get('hg2_manifest_sha256') or '')
     raw_dc = prior_plan.get('design_contract')
@@ -98,14 +145,55 @@ def build_epoch_handoff(
         | {str(w) for w in (layer0.get('stage_waiver_ids') or []) if str(w)}
     )
 
+    # P1-16: Reconstruct HG1 review_dissent and owner_assumptions verbatim & verify against manifest digests.
+    dissent_src = hg1_manifest.get('review_dissent')
+    owners_src = hg1_manifest.get('owner_assumptions')
+    if isinstance(evidence_graph, dict):
+        eg_review = (evidence_graph.get('meta') or {}).get('review')
+        if isinstance(eg_review, dict):
+            if dissent_src is None and 'review_dissent' in eg_review:
+                dissent_src = eg_review['review_dissent']
+            if owners_src is None and 'owner_assumptions' in eg_review:
+                owners_src = eg_review['owner_assumptions']
+    if ralplan is not None:
+        from prism_core.review_facts import owner_assumptions as _rp_owners, review_dissent as _rp_dissent
+        if dissent_src is None:
+            dissent_src = _rp_dissent(ralplan, False)
+        if owners_src is None:
+            owners_src = _rp_owners(ralplan)
+    if 'review_dissent_sha256' in hg1_manifest:
+        exp_d_sha = hg1_manifest['review_dissent_sha256']
+        exp_d_cnt = int(hg1_manifest.get('review_dissent_count') or 0)
+        if dissent_src is None:
+            if exp_d_sha == digest([]) and exp_d_cnt == 0:
+                dissent_src = []
+            else:
+                raise ValueError('hg1_manifest binds non-empty review_dissent_sha256 but review_dissent items are missing')
+        if (not isinstance(dissent_src, list)
+                or digest(dissent_src) != exp_d_sha
+                or sum(isinstance(i, dict) and i.get('state') != 'resolved' for i in dissent_src) != exp_d_cnt):
+            raise ValueError('hg1_manifest review_dissent items do not match review_dissent_sha256')
+    if 'review_acceptance_sha256' in hg1_manifest or int(hg1_manifest.get('owner_assumption_count') or 0) > 0:
+        exp_o_cnt = int(hg1_manifest.get('owner_assumption_count') or 0)
+        exp_a_sha = hg1_manifest.get('review_acceptance_sha256')
+        if (not isinstance(owners_src, list)
+                or len(owners_src) != exp_o_cnt
+                or digest({'review_dissent': dissent_src or [], 'owner_assumptions': owners_src}) != exp_a_sha):
+            raise ValueError('hg1_manifest owner_assumptions items missing or mismatched against review_acceptance_sha256')
+
     major_objections: list[dict[str, Any]] = []
-    for item in hg1_manifest.get('review_dissent') or []:
+    for item in dissent_src or []:
         if isinstance(item, dict):
+            oid = str(item.get('issue_id') or item.get('id') or '')
+            occs = item.get('occurrences') if isinstance(item.get('occurrences'), list) else []
+            last_occ_sum = str((occs[-1] if occs and isinstance(occs[-1], dict) else {}).get('summary') or '')
             major_objections.append({
                 'source': 'epoch1_hg1_review_dissent',
-                'id': str(item.get('id') or ''),
+                'id': oid,
+                'issue_id': oid,
+                'role': str(item.get('role') or ''),
                 'state': str(item.get('state') or ''),
-                'summary': str(item.get('summary') or item.get('category') or ''),
+                'summary': str(item.get('summary') or last_occ_sum or item.get('category') or ''),
             })
     for finding in audit.get('findings') or []:
         if isinstance(finding, dict) and finding.get('severity') in ('P0', 'P1'):
@@ -130,7 +218,7 @@ def build_epoch_handoff(
                     })
 
     owner_assumptions = [
-        dict(x) for x in (hg1_manifest.get('owner_assumptions') or []) if isinstance(x, dict)
+        dict(x) for x in (owners_src or []) if isinstance(x, dict)
     ]
     for blk in layer0.get('hard_blockers') or []:
         btxt = str(blk)
@@ -152,6 +240,32 @@ def build_epoch_handoff(
                 'summary': str(finding.get('summary') or ''),
             })
 
+    # P1-14: Bind the exact candidate commit & effective verifier generation that closed obligations.
+    closure_extra: dict[str, Any] = {}
+    wt_ref = str(layer0.get('worktree_ref') or '')
+    if wt_ref:
+        closure_extra['prior_closure_commit'] = commit_sha(wt_ref)
+    eff_plan_sha = digest(prior_plan)
+    from .oracle_tree import oracle_tree_digest
+    eff_oracle_sha = oracle_tree_digest(prior_files) if prior_files is not None else ''
+    for ch in layer0.get('oracle_amendments') or []:
+        if isinstance(ch, dict):
+            if isinstance(ch.get('new_plan_sha256'), str) and ch['new_plan_sha256']:
+                eff_plan_sha = hex_digest(ch['new_plan_sha256'], 'new_plan_sha256')
+            if isinstance(ch.get('new_oracle_tree_sha256'), str) and ch['new_oracle_tree_sha256']:
+                eff_oracle_sha = hex_digest(ch['new_oracle_tree_sha256'], 'new_oracle_tree_sha256')
+    arch_oracle = ((layer0.get('review_evidence') or {}).get('archive') or {}).get('oracle_tree_sha256')
+    if isinstance(arch_oracle, str) and len(arch_oracle) == 64:
+        if eff_oracle_sha and eff_oracle_sha != arch_oracle:
+            raise ValueError('layer0 archive oracle_tree_sha256 disagrees with prior effective verifier')
+        eff_oracle_sha = arch_oracle
+    closure_extra['prior_effective_plan_sha256'] = eff_plan_sha
+    if eff_oracle_sha:
+        closure_extra['prior_effective_oracle_tree_sha256'] = eff_oracle_sha
+    ver_rel = (layer0.get('review_evidence') or {}).get('verification_release')
+    if isinstance(ver_rel, str) and len(ver_rel) == 40:
+        closure_extra['prior_verification_release'] = commit_sha(ver_rel)
+
     handoff = {
         'schema': EPOCH_HANDOFF_SCHEMA,
         'repository_id': int(repo_id),
@@ -165,6 +279,7 @@ def build_epoch_handoff(
         'prior_contract_sha256': digest(prior_contract),
         'prior_requirements_digest': digest(dc.get('requirements') or {}),
         'prior_pdk': prior_contract.get('pdk'),
+        **closure_extra,
         'formal_obligations': formal_obligations,
         'accepted_waivers': accepted_waivers,
         'major_objections': major_objections,
@@ -224,6 +339,7 @@ def _sign_transition_cert(
     *,
     amendments_folder: Path,
     prior_plan: dict[str, Any],
+    prior_contract: dict[str, Any],
     repo_id: int,
     prior_frozen_commit: str,
     ballot_sha: str,
@@ -246,6 +362,7 @@ def _sign_transition_cert(
         'to_epoch': 2,
         'retired_frozen_commit': commit_sha(prior_frozen_commit),
         'retired_plan_sha256': digest(prior_plan),
+        'retired_contract_sha256': digest(prior_contract),
         'parent_hg2_ballot_sha256': ballot_sha,
         'parent_hg2_manifest_sha256': manifest_sha,
         'issued_at': int(now),
@@ -274,6 +391,7 @@ def run_epoch_transition(
     layer0_path: Path,
     audit_path: Path,
     evidence_graph_path: Path | None = None,
+    ralplan_path: Path | None = None,
     amendments_folder: Path | None = None,
     handoff_out: Path | None = None,
     transition_cert_out: Path | None = None,
@@ -281,25 +399,33 @@ def run_epoch_transition(
 ) -> dict[str, Any]:
     """Commit/resume the Epoch 1 -> 2 transition under the exclusive Personal lock.
 
-    Order guarantees crash-resumability without ever reviving Epoch 1 authority (E2-12, E2-25, E2-30):
+    Order guarantees crash-resumability without ever reviving Epoch 1 authority (P0-02/E2-12/E2-25/E2-30):
     1. Validate signed HG2 NextEpoch/EarlyPivot ballot and Epoch 1 Freeze record.
     2. Persist `epoch-transition-00000002.json` (immutable intent record).
     3. Append `event-<N>.json` (`decision="EpochTransition"`) retiring Epoch 1 Freeze (phase -> clear).
     4. Invalidate exported Worker `freeze-attestation.json` files & update Gate-signed revocation list.
-    5. Export read-only `epoch_handoff.json` and optional owner-signed public `epoch_transition.json`.
+    5. Verify all revocations + formal transition admissibility, then persist `epoch-transition-00000002.completed.json`.
+    6. Export read-only `epoch_handoff.json` and optional owner-signed public `epoch_transition.json`.
     """
     root_path = root.resolve(strict=True)
     for p in (hg1_manifest_path, layer0_path, audit_path):
         require_external(root_path, p)
     if evidence_graph_path is not None:
         require_external(root_path, evidence_graph_path)
+    if ralplan_path is not None:
+        require_external(root_path, ralplan_path)
     if amendments_folder is not None:
         require_external(root_path, amendments_folder)
 
     hg1_manifest = load_json(hg1_manifest_path)
     layer0 = load_json(layer0_path)
     audit = load_json(audit_path)
-    evidence_graph = load_json(evidence_graph_path) if evidence_graph_path is not None else None
+    if evidence_graph_path is not None:
+        evidence_graph = load_json(evidence_graph_path)
+    else:
+        sib_eg = Path(hg1_manifest_path).parent / 'evidence_graph.json'
+        evidence_graph = load_json(sib_eg) if sib_eg.is_file() and not sib_eg.is_symlink() else None
+    ralplan = load_json(ralplan_path) if ralplan_path is not None else None
     now = int(time()) if now_override is None else int(now_override)
 
     with personal.locked(root_path, repo_id, mode='chip') as (folder, owner):
@@ -331,6 +457,7 @@ def run_epoch_transition(
             )
 
         tr_path = safe_path(folder, EPOCH_TRANSITION_FILENAME)
+        comp_path = safe_path(folder, personal.EPOCH_TRANSITION_COMPLETED_FILENAME)
         existing_tr = load_json(tr_path) if tr_path.is_file() else None
         last_hg1, _, phase = personal.history(folder, owner)
         if last_hg1 is None:
@@ -353,28 +480,10 @@ def run_epoch_transition(
             if prior_vote.get('decision') != 'Approve':
                 raise ValueError('cannot transition without an active Epoch 1 Approve record')
 
-        parent_ok = (
-            ballot.get('effect') == 'NextEpoch'
-            and ballot.get('decision') in ('SCRAP_AND_REBUILD', 'ECO_ROLLBACK_TO_HG1')
-        )
-        prior_retired_ok = (
-            prior_vote.get('decision') == 'Approve'
-            or (prior_vote.get('decision') == 'EpochTransition' and prior_vote.get('hg2_ballot_sha256') == ballot_sha)
-        )
-        obligations_ok = isinstance(audit, dict) and isinstance(layer0, dict)
-        dup_flag = existing_tr is not None and not resumed
-        if not chip_epoch_transition_admissible(
-            from_epoch=from_epoch,
-            to_epoch=to_epoch,
-            parent_next_epoch=parent_ok,
-            prior_retired=prior_retired_ok,
-            obligations_accounted=obligations_ok,
-            duplicate_transition=dup_flag,
-        ):
-            raise ValueError('PND-MACRO-EPOCH: transition denied by Epoch policy kernel')
-
         if existing_tr is not None:
             prior_freeze_sha256 = str(existing_tr['retired_freeze_sha256'])
+            retired_decision_sha = existing_tr.get('retired_decision_sha256')
+            retired_subject_sha = existing_tr.get('retired_subject_sha256')
             handoff = dict(existing_tr['handoff'])
             retired_hg1_seq = int(existing_tr['retired_hg1_sequence'])
         else:
@@ -385,6 +494,8 @@ def run_epoch_transition(
             prior_freeze_sha256 = digest(freeze_anchor)
             if prior_freeze_sha256 != subject.get('hg1_freeze_sha256'):
                 raise ValueError('Epoch 1 Freeze record disagrees with signed HG2 ballot subject')
+            retired_decision_sha = str(freeze_anchor.get('decision_sha256') or '')
+            retired_subject_sha = str(freeze_anchor.get('subject_sha256') or '')
             handoff = build_epoch_handoff(
                 repo_id=repo_id,
                 prior_frozen_commit=prior_frozen_commit,
@@ -395,6 +506,8 @@ def run_epoch_transition(
                 audit=audit,
                 ballot=ballot,
                 evidence_graph=evidence_graph,
+                ralplan=ralplan,
+                prior_files=prior_files,
             )
             tr_record = {
                 'schema': EPOCH_TRANSITION_RECORD_SCHEMA,
@@ -407,6 +520,8 @@ def run_epoch_transition(
                 'retired_hg1_sequence': retired_hg1_seq,
                 'retired_frozen_commit': prior_frozen_commit,
                 'retired_freeze_sha256': prior_freeze_sha256,
+                'retired_decision_sha256': retired_decision_sha,
+                'retired_subject_sha256': retired_subject_sha,
                 'transition_recorded_at': int(now),
                 'handoff': handoff,
             }
@@ -428,9 +543,55 @@ def run_epoch_transition(
             ev_seq = int(prior_vote['sequence'])
 
         # Step 4: Idempotently revoke all exported Worker freeze attestations & update Gate-signed revocation list.
-        revoked_paths = approval.invalidate_freeze_attestations(folder)
+        revoked_paths = approval.invalidate_freeze_attestations(folder, signer_owner=owner)
 
-        # Step 5: Export read-only handoff & optional owner-signed public transition certificate.
+        # Step 5 (P0-02/P1-18): Independently verify completed revocation + obligation accounting before committing completion.
+        revocations_ok = approval.verify_prior_attestations_revoked(
+            folder,
+            retired_decision_sha256=retired_decision_sha,
+            retired_subject_sha256=retired_subject_sha,
+        )
+        last_after, _, phase_after = personal.history(folder, owner)
+        vote_after = last_after['response']['signed'] if last_after else {}
+        prior_retired_ok = bool(
+            revocations_ok
+            and phase_after == 'clear'
+            and vote_after.get('decision') == 'EpochTransition'
+            and vote_after.get('hg2_ballot_sha256') == ballot_sha
+        )
+        parent_ok = (
+            ballot.get('effect') == 'NextEpoch'
+            and ballot.get('decision') in ('SCRAP_AND_REBUILD', 'ECO_ROLLBACK_TO_HG1')
+        )
+        obligations_ok = (
+            isinstance(handoff.get('formal_obligations'), list)
+            and isinstance(handoff.get('major_objections'), list)
+            and handoff.get('source_ballot_sha256') == ballot_sha
+            and handoff.get('prior_contract_sha256') == digest(prior_contract)
+        )
+        if not chip_epoch_transition_admissible(
+            from_epoch=from_epoch,
+            to_epoch=to_epoch,
+            parent_next_epoch=parent_ok,
+            prior_retired=prior_retired_ok,
+            obligations_accounted=obligations_ok,
+            duplicate_transition=(existing_tr is not None and not resumed),
+        ):
+            raise ValueError('PND-MACRO-EPOCH: transition denied by Epoch policy kernel after verification')
+        if not comp_path.is_file():
+            personal.store(comp_path, {
+                'schema': personal.EPOCH_TRANSITION_COMPLETED_SCHEMA,
+                'repository_id': int(repo_id),
+                'from_epoch': from_epoch,
+                'to_epoch': to_epoch,
+                'hg2_ballot_sha256': ballot_sha,
+                'retired_freeze_sha256': prior_freeze_sha256,
+                'transition_event_sequence': ev_seq,
+                'revocations_verified': True,
+                'completed_at': int(now),
+            })
+
+        # Step 6: Export read-only handoff & optional owner-signed public transition certificate.
         if handoff_out is not None:
             _write_external_json(root_path, handoff_out, handoff)
         cert_exported = False
@@ -440,6 +601,7 @@ def run_epoch_transition(
             cert_env = _sign_transition_cert(
                 amendments_folder=amendments_folder,
                 prior_plan=prior_plan,
+                prior_contract=prior_contract,
                 repo_id=repo_id,
                 prior_frozen_commit=prior_frozen_commit,
                 ballot_sha=ballot_sha,

@@ -101,6 +101,7 @@ class HG1PolicyTests(unittest.TestCase):
             'personal.store': ['approval.enroll', 'approval.decide_locked', 'approval.decide_locked',
                                'approval.activate_v1_freeze',
                                'epoch_transition.run_epoch_transition', 'epoch_transition.run_epoch_transition',
+                               'epoch_transition.run_epoch_transition',
                                'undine_work.run', 'hg2_chip.prepare_strict_challenge',
                                'hg2_chip.record', 'hg2_chip.record'],
             'hg1.replay': ['personal.history'],

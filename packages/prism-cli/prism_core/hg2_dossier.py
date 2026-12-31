@@ -4,6 +4,7 @@ Pure validation and decision logic only. Never stores approval state inside the 
 and delegates final effect evaluation to the Lean-verified `prism_core.decision.effect` kernel.
 """
 import re
+from typing import Any
 
 from . import assurance, assumptions as assumptions_mod, compute_budget, decision
 from .analysis import text, vendor
@@ -159,10 +160,20 @@ def validate_layer0(layer0):
     seen_nodes = set()
     for row in nodes:
         allowed_node = {'id', 'node_type', 'formal', 'pre_sim', 'drc', 'lvs', 'pex_post_sim', 'can_tapeout'}
-        for opt_n in ('domain', 'covered_works', 'check_bindings'):
+        for opt_n in ('domain', 'covered_works', 'check_bindings', 'execution_outcomes'):
             if isinstance(row, dict) and opt_n in row:
                 allowed_node.add(opt_n)
         fields(row, allowed_node, 'layer0.node')
+        if 'execution_outcomes' in row:
+            eo = row['execution_outcomes']
+            fields(eo, {'oracle_status', 'checks'}, 'layer0.node.execution_outcomes')
+            if eo['oracle_status'] not in ('completed', 'infra_error', 'unmeasured', 'budget_stopped'):
+                raise ValueError('invalid layer0.node.execution_outcomes.oracle_status')
+            if not isinstance(eo['checks'], dict) or any(
+                not isinstance(ck, str) or cv not in ('pass', 'design_fail', 'infra_error', 'unmeasured')
+                for ck, cv in eo['checks'].items()
+            ):
+                raise ValueError('invalid layer0.node.execution_outcomes.checks')
         nid = _check_id(row['id'], 'layer0.node.id')
         if nid in seen_nodes:
             raise ValueError(f'duplicate node in layer0: {nid}')
@@ -762,6 +773,44 @@ def _archived_files(artifact_manifest):
     ]
 
 
+def _classify_execution_outcomes(
+    required_checks: list[str],
+    measured_checks: dict[str, Any],
+    *,
+    is_failed: bool,
+    is_budget_stopped: bool,
+    reasons: list[Any],
+) -> dict[str, Any]:
+    """Emit structured oracle_status and per-check outcome distinct from display strings (P1-11)."""
+    reason_low = ' '.join(str(r) for r in reasons).lower()
+    infra_tokens = ('timeout', 'timed out', 'crash', 'non-converg', 'nonconverg', 'parse_error', 'exception', 'sandbox', 'schema', 'oom', 'killed', 'abort')
+    if is_budget_stopped:
+        oracle_status = 'budget_stopped'
+    elif any(tok in reason_low for tok in infra_tokens) or (is_failed and not measured_checks):
+        oracle_status = 'infra_error'
+    elif not measured_checks:
+        oracle_status = 'unmeasured'
+    else:
+        oracle_status = 'completed'
+    checks_map: dict[str, str] = {}
+    for chk in required_checks:
+        if chk not in measured_checks:
+            checks_map[chk] = 'unmeasured'
+            continue
+        raw = str(measured_checks[chk])
+        rlow = raw.strip().lower()
+        if raw == 'Pass':
+            checks_map[chk] = 'pass'
+        elif rlow in ('missing', 'pending', 'skipped', 'n/a', 'not_run'):
+            checks_map[chk] = 'unmeasured'
+        elif raw == 'Fail' and oracle_status == 'completed':
+            checks_map[chk] = 'design_fail'
+        else:
+            checks_map[chk] = 'infra_error'
+            oracle_status = 'infra_error'
+    return {'oracle_status': oracle_status, 'checks': checks_map}
+
+
 def build_chip_layer0_signoff(
     *,
     dag_report,
@@ -905,10 +954,19 @@ def build_chip_layer0_signoff(
         errors = binding_failures(bindings)
         hard_blockers.extend(f'{wid}:{reason}' for reason in errors)
         can_to = bool(node_valid and not errors and all(stage_status(stages[k]) == 'PASS' for k in stages))
+        w_reasons = (failed_works.get(wid) or {}).get('reasons') or []
+        exec_outcomes = _classify_execution_outcomes(
+            list(gate_cfg['required_checks']),
+            measured_checks,
+            is_failed=(wid in failed_works),
+            is_budget_stopped=(wid in (dag_report.get('budget_stopped_works') or ())),
+            reasons=list(w_reasons),
+        )
         layer0_nodes.append({
             'id': wid,
             'node_type': 'work',
             **({'check_bindings': bindings} if bindings else {}),
+            'execution_outcomes': exec_outcomes,
             'formal': stages['formal'],
             'pre_sim': stages['pre_sim'],
             'drc': stages['drc'],
@@ -1019,10 +1077,19 @@ def build_chip_layer0_signoff(
                     f'missing_top_integration_stage:{iid}.{st} '
                     f'(declare a check with check_stages[{st!r}] or explicit integration_gate.waived_stages[{st!r}])'
                 )
+            i_reasons = (i_res.get('gate') or {}).get('reasons') or d_node.get('reasons') or []
+            i_exec_outcomes = _classify_execution_outcomes(
+                list(ig_cfg['required_checks']),
+                i_checks,
+                is_failed=(not i_ok),
+                is_budget_stopped=(iid in (dag_report.get('budget_stopped_works') or ())),
+                reasons=list(i_reasons),
+            )
             layer0_nodes.append({
                 'id': iid,
                 'node_type': 'integration',
                 **({'check_bindings': bindings} if bindings else {}),
+                'execution_outcomes': i_exec_outcomes,
                 'formal': stages['formal'],
                 'pre_sim': stages['pre_sim'],
                 'drc': stages['drc'],

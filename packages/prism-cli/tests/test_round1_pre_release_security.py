@@ -1667,11 +1667,12 @@ class Round1PreReleaseSecurityTests(unittest.TestCase):
                     forged_l0_p, forged_man_p = base / 'forged_l0.json', base / 'forged_m.json'
                     forged_l0_p.write_bytes(canonical(forged_l0))
                     forged_man_p.write_bytes(canonical(forged_man))
-                    with self.assertRaisesRegex(ValueError, 'does not match fresh Gate oracle-dag verification'):
+                    with self.assertRaisesRegex(ValueError, 'not found among verified archived files|does not match fresh Gate oracle-dag verification'):
                         hg2_chip.inspect_hg2(
                             repo, repo_id, base, engine_sha, ci_sha,
                             layer0_path=forged_l0_p, audit_path=audit_p, models_path=models_p,
-                            hg2_manifest_path=forged_man_p, hg1_manifest_path=hg1_p, verify_fresh=True,
+                            hg2_manifest_path=forged_man_p, artifacts_dir=art_dir,
+                            hg1_manifest_path=hg1_p, verify_fresh=True,
                         )
 
                     # 4. Candidate whose real oracle FAILS + forged self-consistent PASS layer0 MUST fail --verify-fresh
