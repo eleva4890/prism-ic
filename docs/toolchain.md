@@ -77,12 +77,40 @@ Recipes live outside PRISM Core under `toolchains/recipes/` (or any administrato
 
 ## Derived chip CI
 
-Set the protected administrator variables `PRISM_CI_SHA` (trusted reusable workflow commit), `PRISM_EDA_RUNNER` (an ephemeral chip runner) and `PRISM_CI_TIMEOUT_MINUTES`. Use `PRISM_FROZEN=false` only before freeze while the verification branch is absent. Remove the override at freeze. Protect the caller workflow and require the trusted check so a PR cannot substitute a different workflow.
+Set the protected administrator variables `PRISM_CI_SHA` (trusted reusable workflow commit), `PRISM_EDA_RUNNER` (an ephemeral chip runner) and `PRISM_CI_TIMEOUT_MINUTES`. Administrators may set `PRISM_FROZEN=false` only in two states: (1) before the initial freeze while `prism/verification/epoch-1` does not yet exist, or (2) during an authorized Epoch 1 → 2 transition window after `prism epoch-transition` completes (retiring Epoch 1 and verifying revocation of all exported Worker attestations) while `prism/verification/epoch-1` remains protected and `prism/verification/epoch-2` does not yet exist. Setting `PRISM_FROZEN=false` alone never revokes or grants authority. Restore `PRISM_FROZEN=true` (or remove the override) immediately upon Epoch 1 freeze or Epoch 2 freeze/branch publication; if transition is interrupted before completion, stop and resume `prism epoch-transition` rather than toggling the variable. Protect the caller workflow and require the trusted check so a PR cannot substitute a different workflow.
 
 Provision the PDK, tools and libraries in dedicated versioned directories. Verify that the disposable Linux runner supports `bwrap`. Keep credentials, signing keys and ledgers outside the sandbox. If the smoke test and execution resolve different versions, check PATH, installation roots and libraries before retrying.
+
+### Disposable Self-Hosted JIT EDA Runner
+
+To run `prism-chip-gate.yml` on a generic derived chip without exposing persistent credentials or relying on bare hosted runners, compile a lock from the pinned commit, build sealed `proxy` + `eda-runner` container images, and supply a single-use JIT runner per queued PR job:
+
+```bash
+# 1. Compile toolchain.lock.json from the pinned base commit (read-only on chip repo)
+prism toolchain plan --root "$CHIP" --revision "$BASE_SHA" --lock-out "$LOCK_PATH"
+
+# 2. Build hardened disposable images + offline bwrap/read-only probe + runner profile JSON
+bash tools/worker/build-eda-runner.sh --lock "$LOCK_PATH" --downloads "$DOWNLOADS" \
+  --output-profile "$PROFILE_PATH" --engine-sha "$ENGINE_SHA" --ci-sha "$CI_SHA"
+
+# 3. Qualify offline, preflight repo variables, supply one queued PR run, or re-verify logs
+python3 -B ci/chip_runner.py --profile "$PROFILE_PATH" --profile-sha256 "$PROFILE_SHA256" --qualify
+python3 -B ci/chip_runner.py --profile "$PROFILE_PATH" --profile-sha256 "$PROFILE_SHA256" \
+  --repository "$REPO" --repo-id "$REPO_ID" --runner-label "$RUNNER_LABEL" --preflight
+python3 -B ci/chip_runner.py --profile "$PROFILE_PATH" --profile-sha256 "$PROFILE_SHA256" \
+  --repository "$REPO" --repo-id "$REPO_ID" --runner-label "$RUNNER_LABEL" \
+  --pr "$PR" --run "$RUN_ID" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" \
+  --merge-sha "$MERGE_SHA" --workflow-sha "$CI_SHA" --pr-kind "$PR_KIND" \
+  --target-lock-sha256 "$LOCK_SHA256" --supply
+```
+
+- `provision-toolchain.sh` records a root-owned read-only lock stamp under `/opt/prism-tools/.prism-toolchain-locks/<lock_sha256>.json` and optionally stages offline wheels under `/opt/prism-tools/wheels/` (`--stage-ci-wheels` / `--stage-ci-pyyaml`).
+- Before measurement, `prism-chip-gate.yml` runs `prism toolchain ci-check`, binding `governance/toolchain.json` (`base_sha` for frozen `work_pr` / `oracle_amendment_pr`; `merge_sha` with trusted `engine/toolchains/recipes/` for `pre_freeze_l1` / `epoch_transition_pr`), the runner lock stamp, `bwrap` isolation, and HG1 `verification.json` `toolchain_sha256`. It emits `PRISM_CHIP_TOOLCHAIN_OK` and passes `PRISM_EXPECTED_TOOLCHAIN_SHA256` to `oracle-dag --pr-merge` so preflight and execution cannot diverge.
 
 ## Qualifying physical checks
 
 Magic may exit successfully and report clean DRC for nearly empty GDS. Check Tcl errors, top cell, expected layer geometry, pins and devices against a known reference. Netgen can report both Circuits match uniquely and Property errors were found. Reject property errors independently.
 
 Include a partial PEX failure with capacitance but no wire resistance and Nets extracted: 0. Check the expected RC types, devices, pin set and connectivity. Restore port attributes only from existing labels without changing geometry or inventing pins. Keep the original GDS and SHA. A comparison fingerprint ignoring only BGNLIB and BGNSTR timestamps cannot replace the signed original.
+
+When qualifying SPICE PEX extraction, separate pre-`extresist` C-only extraction (`c_only`) from full `rc` extraction (`flatten` + `extresist`) and cross-check R-collapsed active topology and total capacitance conservation via `design_contract.pex_policy` (`reference_netlist`) to catch silent `ResReadNode` ground-capacitance drops and `ResSplitX` / partial `extresist` opens in Magic `< 8.3.713`. Because `ext2spice lvs` resets `cthresh` and `rthresh` to `infinite`, apply threshold commands only after `ext2spice lvs`, and account for `ext2spice short resistor` and `scale off` interactions. Check multi-finger and HBT multiplier (`nx`) consistency and reject unported substrate islands (`unported_substrate_islands`), disconnected ports (`severed_ports`), and single-pin active stubs (`dangling_active_stubs`).

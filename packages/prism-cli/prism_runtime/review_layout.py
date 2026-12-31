@@ -147,35 +147,55 @@ def _diff_table(view):
     )
 
 
-def _issues(items):
+def _issues(items, *, show_waiver: bool = False):
     groups: dict = {}
     for i in items:
         n = i['note']
         groups.setdefault(text(n.get('topic') or i['ref']), []).append(i)
     for title, entries in groups.items():
         yield '### ' + title
-        rows = []
+        rows: list[tuple] = []
         for i in entries:
             n, r = i['note'], i['record']
             answer = r.get('planner_response') or {}
-            rows.append(
-                (
-                    (tr('ui.assumptions') if i['role'] == '前提' else i['role']) + ' · ' + i['ref']
-                    + (' · ' + text(r['waiver_id']) if r.get('waiver_id') else ''),
-                    categories()[i['kind']] if i['active'] else tr('review.resolved'),
-                    r.get('summary') or r.get('description'),
-                    answer.get('explanation'),
-                    r.get('evidence_ref'),
-                    r.get('state') or r.get('severity') or r.get('selected_state'),
+            source = (tr('ui.assumptions') if i['role'] == '前提' else i['role']) + ' · ' + i['ref']
+            if show_waiver:
+                raw_wid = i['waiver_id'] if 'waiver_id' in i else (r.get('waiver_id') if isinstance(r, dict) else None)
+                wid = raw_wid.strip() if isinstance(raw_wid, str) and raw_wid.strip() else None
+                rows.append(
+                    (
+                        source,
+                        text(wid) if wid else '—',
+                        categories()[i['kind']] if i['active'] else tr('review.resolved'),
+                        r.get('summary') or r.get('description'),
+                        answer.get('explanation'),
+                        r.get('evidence_ref'),
+                        r.get('state') or r.get('severity') or r.get('selected_state'),
+                    )
                 )
-            )
+            else:
+                rows.append(
+                    (
+                        source + (' · ' + text(r['waiver_id']) if r.get('waiver_id') else ''),
+                        categories()[i['kind']] if i['active'] else tr('review.resolved'),
+                        r.get('summary') or r.get('description'),
+                        answer.get('explanation'),
+                        r.get('evidence_ref'),
+                        r.get('state') or r.get('severity') or r.get('selected_state'),
+                    )
+                )
         reassessments = [(i['ref'], q.get('disposition'), q.get('reason'), q.get('evidence_ref'))
                          for i in entries if (q := i['record'].get('review_reply'))]
         if reassessments:
             yield table(['ID', tr('contract.state'), tr('review.reassessment'), tr('review.source_record')], reassessments)
         if comments_present := all(i['note'].get('concern') for i in entries):
             yield '<!-- ORIGINAL_ROWS_START -->'
-        yield table([tr('review.source_record'), tr('review.suggested_assignment'), tr('review.original_objection_or_assumption'), tr('review.design_response'), tr('review.evidence_reference'), tr('review.recorded_status')], rows)
+        headers = (
+            [tr('review.source_record'), 'Waiver', tr('review.suggested_assignment'), tr('review.original_objection_or_assumption'), tr('review.design_response'), tr('review.evidence_reference'), tr('review.recorded_status')]
+            if show_waiver
+            else [tr('review.source_record'), tr('review.suggested_assignment'), tr('review.original_objection_or_assumption'), tr('review.design_response'), tr('review.evidence_reference'), tr('review.recorded_status')]
+        )
+        yield table(headers, rows)
         if comments_present:
             yield '<!-- ORIGINAL_ROWS_END -->'
         comments = [
@@ -540,7 +560,7 @@ def _chapters(view, s, m, items, images):
         tr('review.independent_review_label'),
         [
             tr('review.multiple_references_to_one_measurement_still'),
-            *(list(_issues(items)) or [tr('review.no_individual_findings_recorded')]),
+            *(list(_issues(items, show_waiver=not hg1)) or [tr('review.no_individual_findings_recorded')]),
             '<!-- AI_COMMENTARY_START:COLLAPSED -->',
             *[
                 '* ' + text(a['role']) + '　' + text(a['summary'])

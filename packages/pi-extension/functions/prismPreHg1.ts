@@ -168,6 +168,7 @@ function parseOptions(args: Readonly<Fields>) {
     wrapUpSec: num(args.wrap_up_sec),
     priorReviewPath: validateSafeExternalPath(args.prior_review_path, 'prior_review_path'),
     priorGuardsPath: validateSafeExternalPath(args.prior_guards_path, 'prior_guards_path'),
+    epochHandoffPath: validateSafeExternalPath(args.epoch_handoff_path, 'epoch_handoff_path'),
     baseRevision: text(args.base_revision),
     allowRelaxation: args.allow_relaxation === true,
     approvedRelaxations: loadApprovedRelaxations(args.approved_relaxations, validateSafeExternalPath(args.approved_relaxations_path, 'approved_relaxations_path')),

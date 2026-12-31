@@ -35,7 +35,7 @@
      "work_convergence_ok"
     ],
     "required": ["model", "snapshot_sha256", "verdict", "requires_repo_edit", "steelman_summary", "work_convergence_ok", "concerns"],
-    "sha256": "abc4268c4317b177ffc89c30367d2f6a0500a6ad5a94a3b6ef87cd286c48ad9e"
+    "sha256": "0813808d0f5d4b7fb6314f50b2cb0fe8b05f3d287954e46820e9cfac9a2232ce"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -164,7 +164,7 @@
      "verdict"
     ],
     "required": ["model", "snapshot_sha256", "verdict", "requires_repo_edit", "p0_loopholes", "p1_findings", "macro_guards_verified", "rationale"],
-    "sha256": "ee25b5ea8f695ccf113eca2cab4ebde44a4bdd3d5bfc6bfe55178aca25dccc98"
+    "sha256": "3bf53ea49330b2805f05f339ab76190ea1ef9b494530e85207659c222d0eb084"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -384,7 +384,7 @@
    "bound": {
     "properties": ["candidate_id", "findings", "integrity_checks", "integrity_finding_ids", "rationale", "recommendation", "reviewer_model", "schema", "verdict", "waivers"],
     "required": ["schema", "candidate_id", "reviewer_model", "verdict", "integrity_checks", "findings", "waivers", "recommendation", "rationale"],
-    "sha256": "427aa6207363c412245a9b1efba211ca4f0fe37aa201fba667d31177b3f64d0f"
+    "sha256": "e8159db46439c915f2338304f0d73879e5e5c022ebc12c7d2b8700fcda847e12"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -400,8 +400,18 @@
       "items": {
        "additionalProperties": false,
        "properties": {
+        "basis": {
+         "description": "Whether backed by a concrete violation (\"counterexample\") or omitted source/data (\"insufficient_evidence\").",
+         "enum": ["counterexample", "insufficient_evidence"],
+         "type": "string"
+        },
         "category": {"maxLength": 64, "minLength": 1, "type": "string"},
-        "evidence_ref": {"maxLength": 120, "minLength": 1, "type": "string"},
+        "evidence_ref": {
+         "description": "Concrete Layer-0 check, measurement file, or disclosed source supporting this finding.",
+         "maxLength": 120,
+         "minLength": 1,
+         "type": "string"
+        },
         "id": {"maxLength": 32, "minLength": 1, "type": "string"},
         "node": {"maxLength": 64, "minLength": 1, "type": "string"},
         "severity": {
@@ -413,10 +423,11 @@
          "anyOf": [
           {"maxLength": 32, "minLength": 1, "type": "string"},
           {"type": "null"}
-         ]
+         ],
+         "description": "Null when unwaived; otherwise an exact ID declared in waivers[].id (never \"X\" or \"KEEP\")."
         }
        },
-       "required": ["id", "severity", "node", "category", "evidence_ref", "summary", "waiver_id"],
+       "required": ["id", "severity", "basis", "node", "category", "evidence_ref", "summary", "waiver_id"],
        "type": "object"
       },
       "maxItems": 32,
@@ -425,6 +436,7 @@
      },
      "integrity_checks": {
       "additionalProperties": false,
+      "description": "Boolean integrity checks; every false check requires at least one supporting finding ID in integrity_finding_ids.",
       "properties": {
        "hg1_oracle_intact": {
         "type": "boolean"
@@ -444,32 +456,33 @@
      },
      "integrity_finding_ids": {
       "additionalProperties": false,
+      "description": "Map each false integrity check to one or more findings[].id with evidence_ref; true checks may omit the key, use [], or list valid finding IDs.",
       "properties": {
        "hg1_oracle_intact": {
         "items": {"maxLength": 32, "minLength": 1, "type": "string"},
         "maxItems": 32,
-        "minItems": 1,
+        "minItems": 0,
         "type": "array",
         "uniqueItems": true
        },
        "no_margin_cliff": {
         "items": {"maxLength": 32, "minLength": 1, "type": "string"},
         "maxItems": 32,
-        "minItems": 1,
+        "minItems": 0,
         "type": "array",
         "uniqueItems": true
        },
        "physical_sanity_ok": {
         "items": {"maxLength": 32, "minLength": 1, "type": "string"},
         "maxItems": 32,
-        "minItems": 1,
+        "minItems": 0,
         "type": "array",
         "uniqueItems": true
        },
        "test_conditions_valid": {
         "items": {"maxLength": 32, "minLength": 1, "type": "string"},
         "maxItems": 32,
-        "minItems": 1,
+        "minItems": 0,
         "type": "array",
         "uniqueItems": true
        }
@@ -478,6 +491,7 @@
       "type": "object"
      },
      "rationale": {
+      "description": "Concrete engineering rationale for the verdict (never placeholder text).",
       "maxLength": 300,
       "minLength": 1,
       "type": "string"
@@ -500,6 +514,7 @@
       "type": "string"
      },
      "waivers": {
+      "description": "Explicit waiver proposals referenced by findings[].waiver_id; empty array when no waiver is proposed.",
       "items": {
        "additionalProperties": false,
        "properties": {
@@ -524,7 +539,7 @@
     "title": "PRISM Layer-1 HG2 Reviewer Audit",
     "type": "object"
    },
-   "sha256": "48b41d0a4590e57a77a3683966672b850f8fef354645aac87e8f8a99040f3cc6"
+   "sha256": "672c09b62a998fc16e8396588148e9c3beca90a0e59eeeb97a5ea0b171e3244c"
   },
   "intent_spec": {
    "bound": {
@@ -1193,7 +1208,7 @@
    "bound": {
     "properties": ["adversarial_checks_summary", "findings", "model", "rationale", "snapshot_sha256", "verdict", "verify_tree_sha256"],
     "required": ["model", "snapshot_sha256", "verify_tree_sha256", "verdict", "findings", "adversarial_checks_summary", "rationale"],
-    "sha256": "bb27234c32b5c7d03baa0385732e8826b6911dbabfc5a0348004dd22aef09ccf"
+    "sha256": "bc3030c99ca9a599020401b3ff65f7886e891750dcc56d648df42d1d4b378752"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1585,7 +1600,7 @@
    "bound": {
     "properties": ["assertion", "blind_spot", "candidate_commit", "failure_scenarios", "rationale", "reviewer_model", "schema", "verdict", "work"],
     "required": ["schema", "work", "candidate_commit", "reviewer_model", "verdict", "failure_scenarios", "blind_spot", "assertion", "rationale"],
-    "sha256": "aa8d8033f4acc96de09a02db85e1e3bd62b81739857d55c5f5203a9b9c13572b"
+    "sha256": "ad4dbd04c0359bb022bfc9129507f8b87eae139161226900db1bc69edb24e65e"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

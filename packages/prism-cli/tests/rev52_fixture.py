@@ -126,7 +126,7 @@ def install_controller(test, repo, ext, layer, hg1, engine, ci, audit):
     parent = json.loads(hg1.read_bytes())
     files = Revision.at(repo, parent['commit_sha']).read_head()
     models = parse_json(files['prism.json'])['models']
-    req = chip_audit.audit_request(chip_audit._facts(layer, files, files, parent), files, [], models, engine, ci)
+    req = chip_audit.audit_request(chip_audit._facts(layer, files, files, parent, root=repo), files, [], models, engine, ci)
     run = ext/'11111111-1111-4111-8111-111111111111/runs/22222222-2222-4222-8222-222222222222'
     run.mkdir(parents=True)
     raw = encode(records(repo, run, req, audit, models))

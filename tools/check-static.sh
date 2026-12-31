@@ -24,7 +24,7 @@ trap 'rm -rf "$log_dir"' EXIT
 declare -a pids=()
 declare -a names=()
 
-ruff check packages/prism-cli ci/undine ci/uid_handoff.py tools/yubikey tools/hg1_postmerge tools/run_tests_parallel.py formal \
+ruff check packages/prism-cli ci/undine ci/chip_runner.py ci/uid_handoff.py tools/yubikey tools/hg1_postmerge tools/run_tests_parallel.py formal \
   >"$log_dir/ruff.log" 2>&1 &
 pids+=("$!")
 names+=(ruff)
@@ -32,7 +32,7 @@ names+=(ruff)
 (
   cd packages/prism-cli
   python3 -I -m mypy --cache-dir "$log_dir/mypy-main" --check-untyped-defs --ignore-missing-imports --explicit-package-bases \
-    prism_core prism_runtime adapters ../../ci/uid_handoff.py ../../tools/yubikey/*.py ../../tools/hg1_postmerge/build.py ../../tools/run_tests_parallel.py ../../formal/prover.py
+    prism_core prism_runtime adapters ../../ci/chip_runner.py ../../ci/uid_handoff.py ../../tools/yubikey/*.py ../../tools/hg1_postmerge/build.py ../../tools/run_tests_parallel.py ../../formal/prover.py
 ) >"$log_dir/mypy-main.log" 2>&1 &
 pids+=("$!")
 names+=(mypy-main)

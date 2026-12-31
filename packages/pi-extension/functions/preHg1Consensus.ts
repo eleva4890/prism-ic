@@ -437,7 +437,7 @@ async function reconsider(run: PreHg1Run, round: Round, blueprint: Fields, oracl
   await run.save('RalplanRound1.json', JSON.parse(stored));
   requireArchived(run, 'RalplanRound1.json', stored);
   await checkTarget(run);
-  const preliminary = await runRalplanCheck(run.ctx, run.opts.rawIntentPath, first, run.opts.cliMinReservePermille, run.priorGuards);
+  const preliminary = await runRalplanCheck(run.ctx, run.opts.rawIntentPath, first, run.opts.cliMinReservePermille, run.priorGuards, run.opts.epochHandoffPath);
   const issues = rows(preliminary.review_dissent).filter(row => row.state !== 'resolved');
   if (!issues.length) return 'not_needed';
   if (!preliminary.freeze_allowed || round.iteration >= run.maxIterations ||
@@ -507,7 +507,7 @@ async function finishReview(run: PreHg1Run, round: Round, mode: string): Promise
     summary: '機械ゲート ralplan-check で監査実施・モデル独立性・事前制約を照合中',
     durationS: null,
   });
-  const gate = await runRalplanCheck(run.ctx, opts.rawIntentPath, ralplanDoc, opts.cliMinReservePermille, run.priorGuards);
+  const gate = await runRalplanCheck(run.ctx, opts.rawIntentPath, ralplanDoc, opts.cliMinReservePermille, run.priorGuards, opts.epochHandoffPath);
   await checkTarget(run);
   ensureTime(run);
   await run.save('Ralplan.json', ralplanDoc);

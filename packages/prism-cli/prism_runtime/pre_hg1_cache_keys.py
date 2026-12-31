@@ -68,7 +68,12 @@ def _compute_work_control_cache_key(
             relevant[k] = sha256(v).hexdigest()
 
     # Semantic governance slice (top-level prose/comments excluded; other Works' allocations excluded)
+    # Isolate cache entries by repository, Epoch, and design_contract hash (Addition 4.1 / E2-29).
+    plan_dc = plan.get('design_contract') if isinstance(plan.get('design_contract'), dict) else None
     sem_gov: dict[str, Any] = {
+        'epoch': int(plan.get('epoch', 1)),
+        'repository_id': ((plan_dc or {}).get('distribution') or {}).get('repository_id'),
+        'design_contract_sha256': digest(plan_dc) if plan_dc is not None else None,
         'write_scope': list(sub_task.get('write_scope') or []),
         'timeouts': plan.get('timeouts'),
     }

@@ -1,7 +1,7 @@
 {
  "action_columns": ["action", "choices", "const", "default", "dest", "metavar", "nargs", "option_strings", "required", "type"],
  "base_sha": "7cdfa06d2e0953ff59b70226aa94153570207c67",
- "command_count": 53,
+ "command_count": 55,
  "commands": {
   "budget-audit": {
    "allow_abbrev": true,
@@ -21,6 +21,22 @@
     ["_StoreAction", null, null, null, "evidence_sha256", null, null, ["--evidence-sha256"], false, null],
     ["_StoreAction", null, null, null, "gate", null, null, ["--gate"], false, "Path"],
     ["_StoreAction", null, null, null, "exhausted", null, null, ["--exhausted"], false, "Path"]
+   ],
+   "positionals": []
+  },
+  "ci-verifier": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, null, "root", null, null, ["--root"], true, "Path"],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], true, "int"],
+    ["_StoreAction", null, null, null, "base_sha", null, null, ["--base-sha"], true, null],
+    ["_StoreAction", null, null, null, "head_sha", null, null, ["--head-sha"], true, null],
+    ["_StoreAction", null, null, null, "merge_sha", null, null, ["--merge-sha"], true, null],
+    ["_StoreAction", null, null, "false", "prism_frozen", null, null, ["--prism-frozen"], false, null],
+    ["_StoreTrueAction", null, true, true, "json", null, 0, ["--json"], false, null]
    ],
    "positionals": []
   },
@@ -172,6 +188,25 @@
    ],
    "positionals": []
   },
+  "epoch-transition": {
+   "allow_abbrev": true,
+   "defaults": {},
+   "mutually_exclusive_groups": [],
+   "options": [
+    ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
+    ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], true, "int"],
+    ["_StoreAction", null, null, null, "hg1_manifest", null, null, ["--hg1-manifest"], true, "Path"],
+    ["_StoreAction", null, null, null, "layer0", null, null, ["--layer0"], true, "Path"],
+    ["_StoreAction", null, null, null, "audit", null, null, ["--audit"], true, "Path"],
+    ["_StoreAction", null, null, null, "evidence_graph", null, null, ["--evidence-graph"], false, "Path"],
+    ["_StoreAction", null, null, null, "amendments_folder", null, null, ["--amendments-folder"], false, "Path"],
+    ["_StoreAction", null, null, null, "handoff_out", null, null, ["--handoff-out"], false, "Path"],
+    ["_StoreAction", null, null, null, "transition_cert_out", null, null, ["--transition-cert-out"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
+   ],
+   "positionals": []
+  },
   "gate-check": {
    "allow_abbrev": true,
    "defaults": {},
@@ -255,6 +290,7 @@
     ["_StoreAction", null, null, null, "ralplan", null, null, ["--ralplan"], true, "Path"],
     ["_StoreAction", null, null, null, "models", null, null, ["--models"], false, "Path"],
     ["_StoreAction", null, null, null, "prior_guards", null, null, ["--prior-guards"], false, "Path"],
+    ["_StoreAction", null, null, null, "epoch_handoff", null, null, ["--epoch-handoff"], false, "Path"],
     ["_StoreAction", null, null, null, "bayesian_priors", null, null, ["--bayesian-priors"], false, "Path"],
     ["_StoreAction", null, null, null, "visuals_dir", null, null, ["--visuals-dir"], false, "Path"],
     ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
@@ -361,6 +397,7 @@
     ["_StoreAction", null, null, null, "ralplan", null, null, ["--ralplan"], false, "Path"],
     ["_StoreAction", null, null, null, "hg1_manifest", null, null, ["--hg1-manifest"], false, "Path"],
     ["_StoreAction", null, null, null, "intent", null, null, ["--intent"], false, "Path"],
+    ["_StoreAction", null, null, null, "epoch_handoff", null, null, ["--epoch-handoff"], false, "Path"],
     ["_StoreTrueAction", null, true, false, "skip_interview", null, 0, ["--skip-interview"], false, null],
     ["_StoreAction", null, null, null, "root", null, null, ["--root"], true, "Path"],
     ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
@@ -574,6 +611,8 @@
     ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], true, "Path"],
     ["_StoreAction", null, null, null, "engine_sha", null, null, ["--engine-sha"], true, null],
     ["_StoreAction", null, null, null, "ci_sha", null, null, ["--ci-sha"], true, null],
+    ["_StoreAction", null, null, null, "work_review", null, null, ["--work-review"], false, "Path"],
+    ["_StoreTrueAction", null, true, false, "dry_run", null, 0, ["--dry-run"], false, null],
     ["_StoreAction", ["ja", "en"], null, "ja", "lang", null, null, ["--lang"], false, null]
    ],
    "positionals": [["_StoreAction", null, null, null, "pi_args", null, "...", [], true, null]]
@@ -717,6 +756,7 @@
     ["_StoreAction", null, null, null, "ralplan", null, null, ["--ralplan"], true, "Path"],
     ["_StoreAction", null, null, null, "models", null, null, ["--models"], false, "Path"],
     ["_StoreAction", null, null, null, "prior_guards", null, null, ["--prior-guards"], false, "Path"],
+    ["_StoreAction", null, null, null, "epoch_handoff", null, null, ["--epoch-handoff"], false, "Path"],
     ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
     ["_StoreAction", null, null, null, "max_ambiguity_permille", null, null, ["--max-ambiguity-permille"], false, "int"],
     ["_StoreAction", null, null, null, "min_dimension_clarity_permille", null, null, ["--min-dimension-clarity-permille"], false, "int"],
@@ -901,13 +941,23 @@
    "options": [
     ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
     ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
     ["_StoreAction", null, null, null, "recipes_dir", null, null, ["--recipes-dir"], false, "Path"],
     ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], false, "Path"],
     ["_StoreAction", null, null, null, "lock_out", null, null, ["--lock-out"], false, "Path"],
     ["_StoreTrueAction", null, true, false, "no_smoke", null, 0, ["--no-smoke"], false, null],
+    ["_StoreAction", ["pre_freeze_l1", "work_pr", "oracle_amendment_pr", "epoch_transition_pr"], null, null, "pr_kind", null, null, ["--pr-kind"], false, null],
+    ["_StoreAction", null, null, null, "base_sha", null, null, ["--base-sha"], false, null],
+    ["_StoreAction", null, null, null, "merge_sha", null, null, ["--merge-sha"], false, null],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], false, "int"],
+    ["_StoreAction", null, null, "", "verifier_tip", null, null, ["--verifier-tip"], false, null],
+    ["_StoreAction", null, null, "", "runner_environment", null, null, ["--runner-environment"], false, null],
+    ["_StoreAction", null, null, "", "runner_label", null, null, ["--runner-label"], false, null],
+    ["_StoreTrueAction", null, true, false, "require_runner_lock", null, 0, ["--require-runner-lock"], false, null],
+    ["_StoreTrueAction", null, true, false, "no_bwrap_check", null, 0, ["--no-bwrap-check"], false, null],
     ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
    ],
-   "positionals": [["_StoreAction", ["plan", "check"], null, null, "action", null, null, [], true, null]]
+   "positionals": [["_StoreAction", ["plan", "check", "ci-check"], null, null, "action", null, null, [], true, null]]
   },
   "try-design": {
    "allow_abbrev": true,

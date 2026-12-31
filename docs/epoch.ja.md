@@ -52,3 +52,14 @@ python3 -IB -m prism_runtime.epoch "$HISTORY" "$PIN"
 | 知識あり | 4 × 2、2 × 2 | 2/2 | +41 ps | 108 | 0 USD | 21.12 秒 |
 
 既知の違反を探索から除外できることを確認した。過去に測定した候補を使う比較 1 組であり、未知の回路に対する改善や時間短縮は未実証。自動回帰ではこの実験を再実行しない。
+
+## 汎用チップの Epoch 1 → 2 移行
+
+> **設計保証原則**: Epoch を変更しても、過去に判明した事実と検証責任は消えない。一方、過去の設計判断や検証方法が新しい設計にも適用できるとは限らない。機械は証拠の出所、変更内容、権限の境界を保証し、人間は過去の経験を踏まえて新しい設計契約を承認する。
+
+汎用 `chip` モードでは、署名済み Epoch 1 HG2（`NextEpoch` / `EarlyPivot`）に束縛された **Epoch 1 → 2** の移行のみ正式解放します（Epoch 3 以降は保留を維持）。
+
+1. **EarlyPivot 反例検証**（[chip_epoch.py](../packages/prism-cli/prism_core/chip_epoch.py)）：凍結整合のもと、有効測定（`valid=True`）に基づく契約違反・検証器正常完了の `'Fail'`・物理予算超過・実測仮定違反を必須とします。ツール異常終了・未収束・未測定・試行上限到達のみは不適格です。
+2. **一貫かつ再開可能な世代交代**（`prism epoch-transition`）：通常の `Revoke` と区別される `EpochTransition` イベントを記録し、Worker 用 `freeze-attestation` を失効させ、Epoch 1 の原本・署名を完全保存したうえで `epoch_handoff.json` と任意の本人署名付き公開移行証書 `epoch_transition.json` を出力します。
+3. **6 区分の検証義務・指摘の層別**：正式な検証義務は `plan.epoch_lineage.obligation_dispositions` で全件を `carried` / `redefined` / `verified_unchanged` / `not_applicable` に分類します（対象回路・条件・PDK が変わった義務は `verified_unchanged` 不可）。旧 Waiver は自動継承せず、重大異議は原文再提示にとどめ、AI の参考提案は必須義務へ自動昇格させません。
+4. **検証器・キャッシュ・受領証・CI の世代分離**：`prism/verification/epoch-2` は orphan Gen-0 から開始し、Pre-HG1 キャッシュ・Work 受領証・試行台帳は `epoch` 単位で厳密隔離します。`.github/workflows/prism-chip-gate.yml` は `prism_runtime ci-verifier` により通常 Work PR・Oracle Amendment・署名付き Epoch 移行 PR を分類します。`prism epoch-transition` 完了（旧 Worker 証明書失効確認済み）後から `epoch-2` 公開までの移行期間に限り、管理者は署名付き移行 PR を通すため `PRISM_FROZEN=false` を設定し、`epoch-2` 公開時に `PRISM_FROZEN=true` へ戻します（詳細は [toolchain.ja.md](toolchain.ja.md#派生チップの-ci)）。

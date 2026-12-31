@@ -14,7 +14,7 @@ from prism_core.dag import Node, compile_dag
 from prism_core.graph_compiler import (
     compile_execution_graph,
 )
-from prism_core.plan import PLAN_PATH, require_chip_release_epoch, validate_plan
+from prism_core.plan import PLAN_PATH, validate_plan
 from prism_core.work_contract import evaluate_work_gate, validate_oracle_path
 from . import approval
 from .documents import file_hashes, parse_dag, parse_json, parse_quantities
@@ -45,36 +45,23 @@ from .oracle_sandbox import (
 from .oracle_tree import ORACLE_PREFIX as ORACLE_PREFIX, oracle_tree_digest as oracle_tree_digest
 from .progress import ProgressEmitter
 from .work_ledger import exclusive_work_ledgers
-from .toolchain_runner import resolve_oracle_toolchain_env
+from .toolchain_runner import compile_snapshot_toolchain_lock, resolve_oracle_toolchain_env
 
 def _verify_hg1_freeze(
     root_path: Path | str, *, repo_id: int | None, freeze_attestation: Path | str | None, allow_unfrozen_dry_run: bool,
     frozen_commit: str, work_ids: list[str], frozen_files: dict[str, bytes],
     status_only: bool = False, context_label: str = 'Work',
+    release: dict[str, Any] | None = None, loaded_receipts: list[dict[str, Any]] | None = None,
+    check_verifier_sync: bool = False,
 ) -> bool:
-    """Enforce HG1 freeze attestation or oracle freeze verification unless dry-run / status-only."""
-    eff_attestation: Path | str | None = freeze_attestation or (
-        os.environ.get('PRISM_FREEZE_ATTESTATION', '').strip() or None if repo_id is not None else None
+    """Delegate independent authority checks to `approval.verify_epoch_work_authority` (P1-17/P1-18)."""
+    return approval.verify_epoch_work_authority(
+        root_path, repo_id=repo_id, freeze_attestation=freeze_attestation,
+        allow_unfrozen_dry_run=allow_unfrozen_dry_run, status_only=status_only,
+        frozen_commit=frozen_commit, work_ids=work_ids, frozen_files=frozen_files,
+        release=release, loaded_receipts=loaded_receipts, check_verifier_sync=check_verifier_sync,
+        context_label=context_label,
     )
-    if repo_id is not None:
-        if allow_unfrozen_dry_run:
-            raise ValueError('cannot combine --repo-id with --dry-run-unfrozen')
-        require_chip_release_epoch(parse_json(frozen_files[PLAN_PATH])['epoch'])
-        root_dir = Path(root_path)
-        for wid in work_ids:
-            if eff_attestation is not None:
-                approval.verify_freeze_attestation(
-                    root_dir, eff_attestation, repo_id=repo_id, merged=frozen_commit, work_id=wid, frozen_files=frozen_files,
-                )
-            else:
-                approval.verify_oracle_freeze(root_dir, repo_id, frozen_commit, wid)
-        return True
-    if not allow_unfrozen_dry_run and not status_only:
-        raise ValueError(
-            f'HG1 Freeze required before {context_label} execution: pass --repo-id '
-            '(and --freeze-attestation when running as prism-worker) or --dry-run-unfrozen for non-authoritative local diagnostics'
-        )
-    return False
 
 def _load_frozen_governance(
     frozen_files: dict[str, bytes], *, timeout: int | None, include_models: bool = False,
@@ -212,6 +199,14 @@ def run_work_oracle(
         if release:
             check_current(release)
             out.update(verification_release=release['head'], effective_plan_sha256=digest(plan))
+        with approval.hold_epoch_work_authority(
+            root_path, repo_id=repo_id, freeze_attestation=freeze_attestation,
+            allow_unfrozen_dry_run=not freeze_verified, frozen_commit=frozen_commit, work_ids=[work_id],
+            frozen_files=original_files, release=release, check_verifier_sync=bool(release),
+        ) as (still_ok, revoked_err):
+            if freeze_verified and not still_ok:
+                out.update(freeze_verified=False, work_released=False,
+                           authority_revoked_during_run=True, authority_revoked_reason=revoked_err)
         return out
 
 
@@ -273,6 +268,7 @@ def run_chip_dag(
     if scheduler not in ('frontier', 'wave'):
         raise ValueError("scheduler must be 'frontier' or 'wave'")
     frozen_files = Revision.at(root_path, frozen_commit).read_head()
+    original_frozen_files = frozen_files
     candidate_files = Revision.at(root_path, candidate_commit).read_head()
     nodes, budget, plan, eff_timeout, compiled_graph = _load_frozen_governance(
         frozen_files, timeout=timeout, include_models=True, duration_hints_ms=duration_hints_ms,
@@ -292,9 +288,15 @@ def run_chip_dag(
     tc_env = resolve_oracle_toolchain_env(frozen_files)
     if freeze_verified and 'design_contract' in plan:
         budget_ledger = epoch_usage.ledger(root_path, budget_ledger, plan)
+    active_epoch = int(plan['epoch'])
+    contract_sha_bound = digest(parse_json(frozen_files['governance/contract.json'])) if 'governance/contract.json' in frozen_files else ''
+    reuse_bound = (
+        (frozen_commit, int(repo_id or 0), active_epoch, contract_sha_bound, plan_sha)
+        if freeze_verified and 'design_contract' in plan else None
+    )
     with exclusive_work_ledgers(root_path, budget_ledger, trial_ledger, receipts_in, receipts_out, read_only=status_only or final_meter.get() is not None) as session:
         active_receipts, active_integration_receipts, receipt_archived_artifacts = load_receipt_bundle(
-            root_path, receipts_in, bound=(frozen_commit, int(repo_id or 0)) if freeze_verified and 'design_contract' in plan else None)
+            root_path, receipts_in, bound=reuse_bound, expected_epoch=active_epoch)
         (applied_amendments, amended_stale_nodes, acceptable_prior_oracles, release, frozen_files,
             oracle_sha, nodes, budget, plan, eff_timeout, compiled_graph) = _dag_verification(
             root_path, frozen_files, frozen_commit, plan, repo_id, ci_verification, amendments_folder,
@@ -412,13 +414,25 @@ def run_chip_dag(
             work_ids=work_ids, failed_works=ctx.failed_works, active_receipts=active_receipts,
         ) if meso_propose and ctx.failed_works else []
         check_current(release)
-        write_receipt_bundle(
-            bound=(frozen_commit, int(repo_id or 0)) if release and freeze_verified else None,
-            root_path=root_path, receipts_out=receipts_out, epoch=plan['epoch'], oracle_tree_sha256=oracle_sha,
-            active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
-            work_results=ctx.work_results, integration_results=integration_results, final_dag=final_dag,
-            receipt_archived_artifacts=receipt_archived_artifacts,
-        )
+        revoked_err: str | None = None
+        with approval.hold_epoch_work_authority(
+            root_path, repo_id=repo_id, freeze_attestation=freeze_attestation,
+            allow_unfrozen_dry_run=(not freeze_verified or status_only), frozen_commit=frozen_commit,
+            work_ids=work_ids, frozen_files=original_frozen_files, release=release,
+            loaded_receipts=[*active_receipts.values(), *active_integration_receipts.values()],
+            check_verifier_sync=bool(release), context_label='DAG Work',
+        ) as (still_ok, auth_err):
+            if freeze_verified and not status_only and not still_ok:
+                freeze_verified = False
+                revoked_err = auth_err
+            elif revoked_err is None:
+                write_receipt_bundle(
+                    bound=reuse_bound if release and freeze_verified else None,
+                    root_path=root_path, receipts_out=receipts_out, epoch=plan['epoch'], oracle_tree_sha256=oracle_sha,
+                    active_receipts=active_receipts, active_integration_receipts=active_integration_receipts,
+                    work_results=ctx.work_results, integration_results=integration_results, final_dag=final_dag,
+                    receipt_archived_artifacts=receipt_archived_artifacts,
+                )
         final_budget_status = accountant.finalize_dag(has_stopped_works=bool(ctx.budget_stopped_works))
         if emitter is not None:
             emitter.finish_dag(final_dag=final_dag, meso_count=len(meso_proposals),
@@ -445,9 +459,14 @@ def run_chip_dag(
         if applied_amendments:
             out_report.update(applied_amendments=applied_amendments, amended_stale_nodes=amended_stale_nodes,
                               effective_plan_sha256=digest(plan))
+        if tc_env is not None:
+            out_report['toolchain_sha256'] = digest(tc_env['provenance'])
+            out_report['toolchain_lock_sha256'] = compile_snapshot_toolchain_lock(None, files=frozen_files)['lock_sha256']
         if release:
             check_current(release)
             out_report.update(verification_release=release['head'], repository_id=release['record']['repository_id'])
+        if revoked_err is not None:
+            out_report.update(authority_revoked_during_run=True, authority_revoked_reason=revoked_err)
         return out_report
 
 def run_chip_pr_ci(
@@ -477,32 +496,46 @@ def run_chip_pr_ci(
     if touches_protected and touches_workspace:
         raise ValueError('PR cannot mix governance/verify edits with post-HG1 workspace/cells edits')
 
+    is_amd_sync, dag_target = False, merge_sha
     if os.environ.get('PRISM_VERIFICATION_HEAD') and (touches_protected or
             'design_contract' not in parse_json(base_files[PLAN_PATH])):
-        raise ValueError('frozen chip PR requires Work-only changes and the protected verification release')
-    if touches_protected:
+        from .verification_release import is_authenticated_amendment_sync_pr
+        if is_authenticated_amendment_sync_pr(root_path, base_files, merge_files, base_sha, changed):
+            is_amd_sync, dag_target = True, base_sha
+        if not is_amd_sync:
+            raise ValueError('frozen chip PR requires Work-only changes and the protected verification release')
+    if touches_protected and not is_amd_sync:
         nodes, budget, plan = compile_dag(parse_dag(merge_files['governance/dag.yaml'])), parse_quantities(merge_files['governance/budget.yaml']), parse_json(merge_files[PLAN_PATH])
         plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
         cmd = plan.get('design_contract', {}).get('qualification_cmd', 'verify/run_l1.py')
         l1 = run_l1_oracle(root_path, merge_sha, oracle_cmd=cmd, timeout=timeout)
-        out_l1: dict[str, Any] = {
+        out: dict[str, Any] = {
             'schema': 'prism.chip-ci/v1', 'phase': 'pre_hg1_l1', 'base_sha': base_sha, 'head_sha': head_sha,
             'merge_sha': merge_sha, 'changed_files': changed, 'plan_sha256': plan_sha, 'oracle_tree_sha256': l1['oracle_tree_sha256'],
             'result': 'Pass' if len(l1['measurement']['blockers']) == 0 else 'Fail', 'l1': l1, 'can_promote': False, 'can_tapeout': False,
         }
-        canonical(out_l1)
-        return out_l1
-
-    pr_nodes = compile_dag(parse_dag(base_files['governance/dag.yaml']))
-    dag_run = run_chip_dag(root_path, base_sha, merge_sha, allow_unfrozen_dry_run=True, ci_verification=True, max_workers=max_workers, timeout=timeout, scheduler=scheduler)
-    passed, ci_extra = evaluate_pr_ci_work_verdict(dag_run, dag_nodes_def=pr_nodes)
-    out_work: dict[str, Any] = {
-        'schema': 'prism.chip-ci/v1', 'phase': 'post_hg1_work_dag', 'base_sha': base_sha, 'head_sha': head_sha,
-        'merge_sha': merge_sha, 'changed_files': changed, 'plan_sha256': dag_run['plan_sha256'], 'oracle_tree_sha256': dag_run['oracle_tree_sha256'],
-        'executed_works': dag_run['executed_works'], 'failed_works': dag_run['failed_works'], 'meso_proposals': dag_run['meso_proposals'],
-        'verification_release': dag_run.get('verification_release'),
-        'ci_compute_usage': dag_run.get('compute_budget_status', {}).get('usage'),
-        **ci_extra, 'result': 'Pass' if passed else 'Fail', 'can_promote': False, 'can_tapeout': False,
-    }
-    canonical(out_work)
-    return out_work
+        if 'governance/toolchain.json' in merge_files:
+            out['toolchain_lock_sha256'] = compile_snapshot_toolchain_lock(None, files=merge_files)['lock_sha256']
+            if 'toolchain_provenance' in l1:
+                out['toolchain_sha256'] = digest(l1['toolchain_provenance'])
+    else:
+        pr_nodes = compile_dag(parse_dag(base_files['governance/dag.yaml']))
+        dag_run = run_chip_dag(root_path, base_sha, dag_target, allow_unfrozen_dry_run=True, ci_verification=True, max_workers=max_workers, timeout=timeout, scheduler=scheduler)
+        passed, ci_extra = evaluate_pr_ci_work_verdict(dag_run, dag_nodes_def=pr_nodes)
+        out = {
+            'schema': 'prism.chip-ci/v1', 'phase': 'post_hg1_work_dag', 'base_sha': base_sha, 'head_sha': head_sha,
+            'merge_sha': merge_sha, 'changed_files': changed, 'plan_sha256': dag_run['plan_sha256'], 'oracle_tree_sha256': dag_run['oracle_tree_sha256'],
+            'executed_works': dag_run['executed_works'], 'failed_works': dag_run['failed_works'], 'meso_proposals': dag_run['meso_proposals'],
+            'verification_release': dag_run.get('verification_release'),
+            'ci_compute_usage': dag_run.get('compute_budget_status', {}).get('usage'),
+            **({'oracle_amendment_sync': True} if is_amd_sync else {}),
+            **ci_extra, 'result': 'Pass' if passed else 'Fail', 'can_promote': False, 'can_tapeout': False,
+        }
+        for key in ('toolchain_lock_sha256', 'toolchain_sha256'):
+            if dag_run.get(key):
+                out[key] = dag_run[key]
+    exp_tc_sha = os.environ.get('PRISM_EXPECTED_TOOLCHAIN_SHA256', '').strip()
+    if exp_tc_sha and out.get('toolchain_sha256') != hex_digest(exp_tc_sha, 'PRISM_EXPECTED_TOOLCHAIN_SHA256'):
+        raise ValueError(f"CI toolchain_sha256 drift between preflight and {out['phase']}: {out.get('toolchain_sha256')} != {exp_tc_sha}")
+    canonical(out)
+    return out

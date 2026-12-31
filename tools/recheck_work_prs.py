@@ -26,9 +26,12 @@ def page_items(route, key=None):
         page += 1
 
 
-def scan(repo, tip, rerun=False, *, ci_sha=None):
+def scan(repo, tip, rerun=False, *, ci_sha=None, epoch=1):
+    if type(epoch) is not int or epoch < 1:
+        raise ValueError('invalid epoch')
     base = f'repositories/{repo}'
-    branch = base + '/branches/' + quote('prism/verification/epoch-1', safe='')
+    branch_name = f'prism/verification/epoch-{epoch}'
+    branch = base + '/branches/' + quote(branch_name, safe='')
 
     def require_current():
         head = api(branch)
@@ -36,6 +39,15 @@ def scan(repo, tip, rerun=False, *, ci_sha=None):
             raise ValueError('verification branch changed or not protected')
 
     require_current()
+    frozen_commit = None
+    try:
+        rec = api(f'{base}/contents/verification.json?ref={tip}')
+        if isinstance(rec, dict) and isinstance(rec.get('content'), str):
+            import base64
+            env_doc = json.loads(base64.b64decode(rec['content']).decode('utf-8'))
+            frozen_commit = (env_doc.get('record') or {}).get('frozen_commit')
+    except (subprocess.CalledProcessError, ValueError, KeyError):
+        frozen_commit = None
     if ci_sha is None:
         ci_sha = api(base + '/actions/variables/PRISM_CI_SHA')['value']
     if not re.fullmatch('[0-9a-f]{40}', ci_sha):
@@ -55,6 +67,14 @@ def scan(repo, tip, rerun=False, *, ci_sha=None):
                for path in (row['filename'], row.get('previous_filename', row['filename']))):
             results[number] = 'not a Work-only PR'
             continue
+        if frozen_commit and pr.get('base', {}).get('sha') and re.fullmatch('[0-9a-f]{40}', pr['base']['sha']):
+            try:
+                cmp_res = api(f'{base}/compare/{frozen_commit}...{pr["base"]["sha"]}')
+                if cmp_res.get('status') in ('behind', 'diverged'):
+                    results[number] = 'stale prior-epoch PR'
+                    continue
+            except subprocess.CalledProcessError:
+                pass
         results[number] = 'refresh PR against current base'
         if not pr['head']['repo'] or pr['head']['repo']['id'] != repo:
             continue
@@ -97,10 +117,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('repository_id', type=int)
     parser.add_argument('release', help='protected commit SHA after local verification')
+    parser.add_argument('--epoch', type=int, default=1, help='active design Epoch (default: 1)')
     parser.add_argument('--rerun', action='store_true', help='request reruns of stale PR checks using operator credentials')
     options = parser.parse_args()
     if options.repository_id <= 0 or not re.fullmatch('[0-9a-f]{40}', options.release):
         parser.error('expected a repository ID and full protected commit')
-    result = scan(options.repository_id, options.release, options.rerun)
+    result = scan(options.repository_id, options.release, options.rerun, epoch=options.epoch)
     print(json.dumps(result, indent=2))
     raise SystemExit(int(any(state != 'current' for state in result.values())))

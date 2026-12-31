@@ -433,12 +433,197 @@ def _launch_failure(report):
     return '\n'.join(lines)
 
 
-def launch(root, engine, engine_sha, ci_sha, args, *, mode):
+def preflight_work_review_launch(
+    root: Path,
+    engine_sha: str,
+    ci_sha: str,
+    pi_args: list[str],
+    *,
+    mode: str,
+    work_review_path: Path | None = None,
+    home: Path | None = None,
+    username: str | None = None,
+    gate_chips: Path | None = None,
+    worker_chips: Path | None = None,
+) -> dict:
+    """Validate all HG2 audit intake preconditions BEFORE launching Pi or calling AI (Proposal 2 / K-117)."""
+    import hashlib
+    import pwd
+    import stat
+    from prism_core.canonical import canonical, digest
+    from . import intake
+    from .git_snapshot import require_external
+
+    if mode not in ('chip', 'undine'):
+        raise ValueError(f'HG2 audit preflight failed [mode]: expected chip or undine, actual {mode!r}')
+
+    eff_home = Path(home) if home is not None else Path(os.environ.get('HOME') or Path.home())
+    eff_user = username if username is not None else pwd.getpwuid(os.geteuid()).pw_name
+    eff_gate = gate_chips if gate_chips is not None else intake.GATE_CHIPS
+    eff_worker = worker_chips if worker_chips is not None else intake.WORKER_CHIPS
+
+    # 1. Foreground tools MUST be restricted to workflow only (`--tools workflow`).
+    tool_vals: list[str] = []
+    i = 0
+    while i < len(pi_args):
+        tok = pi_args[i]
+        if tok == '--tools' and i + 1 < len(pi_args):
+            tool_vals.append(pi_args[i + 1])
+            i += 2
+            continue
+        if tok.startswith('--tools='):
+            tool_vals.append(tok.split('=', 1)[1])
+        i += 1
+    if tool_vals != ['workflow']:
+        raise ValueError(
+            f'HG2 audit preflight failed [foreground_tools]: expected --tools workflow, '
+            f'actual {tool_vals or "unspecified (default read/bash/edit/write tools enabled)"}'
+        )
+
+    # 2. Isolated HOME format + real filesystem checks required by handoff.py when running as prism-worker (or strict mode).
+    strict_paths = eff_user == intake.CONTROLLER or os.environ.get('PRISM_AUDIT_PREFLIGHT_STRICT') == '1'
+    if strict_paths:
+        if eff_home.parent != Path('/var/tmp') or not re.fullmatch(r'prism-pi\.[a-zA-Z0-9_]{8}', eff_home.name):
+            raise ValueError(
+                f'HG2 audit preflight failed [isolated_home]: expected HOME=/var/tmp/prism-pi.<8-chars> '
+                f'(mktemp -d /var/tmp/prism-pi.XXXXXXXX), actual {eff_home}'
+            )
+        try:
+            st_home = eff_home.lstat()
+        except OSError as exc:
+            raise ValueError(f'HG2 audit preflight failed [isolated_home]: directory does not exist ({eff_home})') from exc
+        eff_uid = os.geteuid() if username is None else st_home.st_uid if eff_user != pwd.getpwuid(os.geteuid()).pw_name else os.geteuid()
+        if (
+            not stat.S_ISDIR(st_home.st_mode)
+            or eff_home.resolve(strict=True) != eff_home
+            or st_home.st_uid != eff_uid
+            or (st_home.st_mode & 0o027) != 0
+        ):
+            raise ValueError(
+                f'HG2 audit preflight failed [isolated_home]: expected real controller-owned dir '
+                f'with mode & 0o027 == 0 (actual mode={oct(st_home.st_mode & 0o777)}, path={eff_home})'
+            )
+        # 3. Matching chip checkout path under ~/prism-chips/<same-name>.
+        resolved_root = root.resolve()
+        if resolved_root.parent != eff_worker:
+            raise ValueError(
+                f'HG2 audit preflight failed [controller_checkout]: expected {eff_worker}/<chip-name> '
+                f'matching {eff_gate}/<chip-name>, actual {resolved_root}'
+            )
+        try:
+            gate_readable = eff_gate.is_dir()
+            gate_chip_ok = (eff_gate / resolved_root.name).is_dir() if gate_readable else True
+        except PermissionError:
+            gate_readable = False
+            gate_chip_ok = True
+        if gate_readable and not gate_chip_ok:
+            raise ValueError(
+                f'HG2 audit preflight failed [controller_checkout]: matching Gatekeeper checkout missing at '
+                f'{eff_gate / resolved_root.name}'
+            )
+
+    raw_max_repairs = os.environ.get('PRISM_HG2_MAX_REPAIRS')
+    if mode == 'chip' and raw_max_repairs is not None and not re.fullmatch(r'[012]', raw_max_repairs.strip()):
+        raise ValueError(
+            f'HG2 audit preflight failed [max_repairs]: PRISM_HG2_MAX_REPAIRS must be 0, 1, or 2, actual {raw_max_repairs!r}'
+        )
+
+    summary: dict = {
+        'status': 'preflight_ok',
+        'foreground_tools': 'workflow',
+        'home': str(eff_home),
+        'cwd': str(root.resolve()),
+        'can_promote': False,
+        'can_tapeout': False,
+    }
+    if work_review_path is not None:
+        wr = Path(os.path.abspath(work_review_path))
+        if wr.is_symlink() or not wr.exists() or not wr.is_file() or wr.resolve(strict=True) != wr:
+            raise ValueError(f'HG2 audit preflight failed [work_review_request]: missing or symlink {wr}')
+        require_external(root.resolve(), wr)
+        st = wr.lstat()
+        if st.st_nlink != 1 or st.st_size > 262144 or (st.st_mode & 0o027):
+            raise ValueError(
+                f'HG2 audit preflight failed [work_review_request]: expected regular nlink=1 file <= 262144 B '
+                f'with mode & 0o027 == 0 (actual size={st.st_size}, nlink={st.st_nlink}, mode={oct(st.st_mode & 0o777)})'
+            )
+        raw = wr.read_bytes()
+        req = parse_json(raw)
+        if not isinstance(req, dict) or raw != canonical(req):
+            raise ValueError('HG2 audit preflight failed [work_review_request]: request is not canonical JSON')
+        exp_schema = 'prism.chip-review-request/v1' if mode == 'chip' else 'prism.work-review-request/v1'
+        exp_facts = 'prism.chip-review-facts/v1' if mode == 'chip' else 'prism.work-review-facts/v1'
+        if req.get('schema') != exp_schema:
+            raise ValueError(
+                f'HG2 audit preflight failed [work_review_request]: expected schema={exp_schema}, actual {req.get("schema")!r}'
+            )
+        if req.get('engine_sha') != engine_sha or req.get('ci_sha') != ci_sha:
+            raise ValueError('HG2 audit preflight failed [work_review_request]: engine_sha or ci_sha mismatch')
+        facts = req.get('facts')
+        if not isinstance(facts, dict) or facts.get('schema') != exp_facts or digest(facts) != req.get('facts_sha256'):
+            raise ValueError('HG2 audit preflight failed [work_review_request]: facts_sha256 mismatch')
+        if not isinstance(req.get('instruction'), str) or not req['instruction'].strip():
+            raise ValueError('HG2 audit preflight failed [work_review_request]: missing instruction')
+        if mode == 'chip':
+            l0 = facts.get('layer0')
+            if (
+                not isinstance(l0, dict)
+                or not l0.get('hg1_freeze_intact')
+                or type(l0.get('all_can_tapeout')) is not bool
+                or digest(l0) != facts.get('layer0_sha256')
+            ):
+                raise ValueError('HG2 audit preflight failed [work_review_request]: unbound HG2 candidate')
+            aud_s = req.get('audit_schema')
+            if (
+                not isinstance(aud_s, dict)
+                or aud_s.get('type') != 'object'
+                or not isinstance(aud_s.get('properties'), dict)
+                or not aud_s['properties']
+                or aud_s.get('additionalProperties') is not False
+            ):
+                raise ValueError('HG2 audit preflight failed [work_review_request]: invalid or empty audit_schema')
+            rev_model = facts.get('reviewer_model')
+            if not isinstance(rev_model, str) or not (1 <= len(rev_model.strip()) <= 120):
+                raise ValueError('HG2 audit preflight failed [work_review_request]: invalid or overlong reviewer_model')
+        pin = hashlib.sha256(raw).hexdigest()
+        env_pin = os.environ.get('PRISM_WORK_REVIEW_SHA256')
+        if env_pin is not None and env_pin != pin:
+            raise ValueError(
+                f'HG2 audit preflight failed [work_review_request]: PRISM_WORK_REVIEW_SHA256 mismatch '
+                f'(env={env_pin}, file={pin})'
+            )
+        summary.update(work_review_file=str(wr), work_review_sha256=pin, facts_sha256=req['facts_sha256'])
+    return summary
+
+
+def launch(root, engine, engine_sha, ci_sha, args, *, mode, work_review=None, dry_run=False):
     """Keep the exact offline RPC probe tree alive for the interactive child."""
     if mode not in SUPPORTED_MODES:
         raise ValueError('explicit PRISM mode required')
     if any(arg.startswith(('-e', '--extension')) for arg in args):
         raise ValueError('additional Pi extensions are not permitted')
+    # W1-P1-08: Always preflight inherited PRISM_WORK_REVIEW_* environment variables, never bypass via env.
+    env_wr = os.environ.get('PRISM_WORK_REVIEW_FILE')
+    env_pin = os.environ.get('PRISM_WORK_REVIEW_SHA256')
+    if work_review is not None and env_wr is not None:
+        if os.path.abspath(work_review) != os.path.abspath(env_wr):
+            raise ValueError(
+                'HG2 audit preflight failed [work_review_request]: --work-review and PRISM_WORK_REVIEW_FILE disagree'
+            )
+    if work_review is None and env_wr is None and env_pin is not None:
+        raise ValueError(
+            'HG2 audit preflight failed [work_review_request]: PRISM_WORK_REVIEW_SHA256 set without request file'
+        )
+    effective_wr = work_review if work_review is not None else (Path(env_wr) if env_wr is not None else None)
+    wr_summary = None
+    if effective_wr is not None or dry_run:
+        wr_summary = preflight_work_review_launch(
+            root, engine_sha, ci_sha, list(args), mode=mode, work_review_path=effective_wr,
+        )
+        if dry_run:
+            from prism_core.canonical import canonical
+            print(canonical({**wr_summary, 'status': 'dry_run_ok', 'mode': mode}).decode('utf-8'))
+            return 0
     with TemporaryDirectory(prefix='prism-pi-deps-') as folder:
         report, paths = _diagnose(root, Path(folder), mode=mode, strict=True, expected_ci=ci_sha,
                                   engine=engine, engine_sha=engine_sha,
@@ -451,6 +636,12 @@ def launch(root, engine, engine_sha, ci_sha, args, *, mode):
         env = dict(os.environ, PRISM_CLI=str(executable), PRISM_ENGINE_SHA=engine_sha, PRISM_CI_SHA=ci_sha,
                    PRISM_ENGINE_ROOT=str(engine.resolve()), PRISM_MODE=mode,
                    PRISM_DISPLAY_LANG=language())
+        if wr_summary and 'work_review_sha256' in wr_summary:
+            env['PRISM_WORK_REVIEW_FILE'] = wr_summary['work_review_file']
+            env['PRISM_WORK_REVIEW_SHA256'] = wr_summary['work_review_sha256']
+        else:
+            for key in ('PRISM_WORK_REVIEW_FILE', 'PRISM_WORK_REVIEW_SHA256', 'PRISM_CHIP_REVIEW_PIN'):
+                env.pop(key, None)
         # Only the pinned, offline-tested extension may launch a Worker. Do not give
         # the probe model credentials or inherit project-specific Node options.
         if reason := _worker_check(paths):

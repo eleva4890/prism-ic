@@ -23,6 +23,8 @@ jobs:
     outputs:
       phase: ${{ steps.verify.outputs.phase }}
       result: ${{ steps.verify.outputs.result }}
+      toolchain_lock_sha256: ${{ steps.toolchain.outputs.lock_sha256 }}
+      toolchain_sha256: ${{ steps.toolchain.outputs.toolchain_sha256 }}
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -66,7 +68,16 @@ jobs:
         run: |
           /usr/bin/python3.12 -I -m venv "$RUNNER_TEMP/prism-env"
           printf '%s\n' 'PyYAML==6.0.5 --hash=sha256:16aa9de7f6e3f71936a4bd131b00fe968a35c5964ae7a2af6395c69686860426' > "$RUNNER_TEMP/prism-wheel.txt"
-          "$RUNNER_TEMP/prism-env/bin/python" -I -m pip --isolated install --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/prism-wheel.txt"
+          wheels=()
+          if [[ -d /opt/prism-tools/wheels ]]; then
+            wheels=(--no-index --find-links /opt/prism-tools/wheels)
+          elif [[ "${{ runner.environment }}" = self-hosted && -d /opt/prism/wheels ]]; then
+            wheels=(--no-index --find-links /opt/prism/wheels)
+          elif [[ "${{ runner.environment }}" = self-hosted ]]; then
+            echo "::error::Missing offline wheel directory on self-hosted runner." >&2
+            exit 1
+          fi
+          "$RUNNER_TEMP/prism-env/bin/python" -I -m pip --isolated install "${wheels[@]}" --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/prism-wheel.txt"
       - name: Check out chip test merge as untrusted data only
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -114,29 +125,82 @@ jobs:
       - name: Resolve protected verifier for Work changes
         id: verifier
         if: steps.scope.outputs.template != 'true'
+        working-directory: engine/packages/prism-cli
         env:
           GH_TOKEN: ${{ github.token }}
           PRISM_FROZEN: ${{ vars.PRISM_FROZEN }}
         run: |
-          branch="repositories/$GITHUB_REPOSITORY_ID/branches/prism%2Fverification%2Fepoch-1"
-          status=$(gh api -i "$branch" > "$RUNNER_TEMP/prism-branch" && echo ok || echo failed)
-          if [[ "$status" != ok ]]; then
-            # Only an explicit 404 on a pre-freeze, non-Work change permits L1.
-            head -1 "$RUNNER_TEMP/prism-branch" | grep -Eq '^HTTP/[^ ]+ 404( |$)'
-            git -C chip diff --quiet "$BASE_SHA" "$MERGE_SHA" -- workspace/cells
-            test "${PRISM_FROZEN:-}" = false
-            exit 0
+          unset PYTHONPATH PYTHONHOME
+          py="$RUNNER_TEMP/prism-env/bin/python"
+          verdict=$("$py" -m prism_runtime ci-verifier \
+            --root "$GITHUB_WORKSPACE/chip" \
+            --repo-id "$GITHUB_REPOSITORY_ID" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --merge-sha "$MERGE_SHA" \
+            --prism-frozen "${PRISM_FROZEN:-false}" \
+            --json)
+          printf '%s\n' "$verdict" | "$py" -I -c '
+          import json, os, sys
+          d = json.load(sys.stdin)
+          if not isinstance(d, dict) or d.get("pr_kind") not in ("pre_freeze_l1", "work_pr", "oracle_amendment_pr", "epoch_transition_pr"):
+              sys.exit("Invalid ci-verifier verdict")
+          pr_kind = d["pr_kind"]
+          epoch = d["epoch"]
+          branch_encoded = d["branch_encoded"]
+          tip = d.get("tip", "")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+              stream.write(f"pr_kind={pr_kind}\nepoch={epoch}\nbranch_encoded={branch_encoded}\ntip={tip}\n")
+          '
+      - name: Prepare bubblewrap userns isolation on GitHub-hosted fallback
+        if: steps.scope.outputs.template != 'true' && runner.environment == 'github-hosted'
+        run: bash engine/tools/ci-bubblewrap.sh
+      - name: Verify locked EDA toolchain and runner provenance
+        id: toolchain
+        if: steps.scope.outputs.template != 'true'
+        working-directory: engine/packages/prism-cli
+        env:
+          PR_KIND: ${{ steps.verifier.outputs.pr_kind }}
+          VERIFIER_TIP: ${{ steps.verifier.outputs.tip }}
+          RUNNER_ENV: ${{ runner.environment }}
+          RUNNER_LABEL: ${{ vars.PRISM_EDA_RUNNER || 'ubuntu-24.04' }}
+        run: |
+          unset PYTHONPATH PYTHONHOME
+          py="$RUNNER_TEMP/prism-env/bin/python"
+          tc_args=(
+            -m prism_runtime toolchain ci-check
+            --root "$GITHUB_WORKSPACE/chip"
+            --engine-root "$GITHUB_WORKSPACE/engine"
+            --pr-kind "$PR_KIND"
+            --base-sha "$BASE_SHA"
+            --merge-sha "$MERGE_SHA"
+            --repo-id "$GITHUB_REPOSITORY_ID"
+            --runner-environment "$RUNNER_ENV"
+            --runner-label "$RUNNER_LABEL"
+            --json
+          )
+          if [[ -n "$VERIFIER_TIP" ]]; then
+            tc_args+=(--verifier-tip "$VERIFIER_TIP")
           fi
-          tip=$(gh api "$branch" --jq 'select(.protected == true) | .commit.sha')
-          git -C chip diff --quiet "$BASE_SHA" "$MERGE_SHA" -- . ':(exclude)workspace/cells/**'
-          git -C chip show "$BASE_SHA:governance/plan.json" | jq -e 'has("design_contract")' >/dev/null
-          [[ "$tip" =~ ^[0-9a-f]{40}$ ]]
-          git -C chip cat-file -e "$tip^{commit}"
-          echo "tip=$tip" >> "$GITHUB_OUTPUT"
+          report=$("$py" "${tc_args[@]}")
+          printf '%s\n' "$report" | "$py" -I -c '
+          import json, os, sys
+          d = json.load(sys.stdin)
+          if not isinstance(d, dict) or d.get("ok") is not True:
+              sys.exit("Invalid toolchain ci-check report")
+          lock_sha = d["lock_sha256"]
+          tc_sha = d["toolchain_sha256"]
+          frozen_bound = bool(d.get("frozen_provenance_bound"))
+          print(f"PRISM_CHIP_TOOLCHAIN_OK lock_sha256={lock_sha} toolchain_sha256={tc_sha} frozen_bound={frozen_bound}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+              stream.write(f"lock_sha256={lock_sha}\n")
+              stream.write(f"toolchain_sha256={tc_sha}\n")
+          '
       - name: Run deterministic PRISM chip gate (Pre-HG1 L1 or Post-HG1 Work DAG)
         id: verify
         env:
           PRISM_VERIFICATION_HEAD: ${{ steps.verifier.outputs.tip }}
+          PRISM_EXPECTED_TOOLCHAIN_SHA256: ${{ steps.toolchain.outputs.toolchain_sha256 }}
         if: steps.scope.outputs.template != 'true'
         working-directory: engine/packages/prism-cli
         run: |
@@ -153,7 +217,8 @@ jobs:
               sys.exit("Expected a chip gate report")
           phase, result = d.get("phase"), d.get("result")
           keys = ("phase", "result", "error", "stop_reasons", "violations", "budget_stopped_works",
-                  "unverified_works", "unverified_integrations", "failed_works", "verification_release", "ci_compute_usage")
+                  "unverified_works", "unverified_integrations", "failed_works", "verification_release",
+                  "ci_compute_usage", "toolchain_lock_sha256", "toolchain_sha256")
           summary = {k: d[k] for k in keys if k in d}
           if isinstance(d.get("l1"), dict) and isinstance(d["l1"].get("measurement"), dict):
               summary["blockers"] = d["l1"]["measurement"].get("blockers")
@@ -170,5 +235,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INITIAL: ${{ steps.verifier.outputs.tip }}
+          BRANCH_ENCODED: ${{ steps.verifier.outputs.branch_encoded }}
         run: |
-          test "$INITIAL" = "$(gh api "repositories/$GITHUB_REPOSITORY_ID/branches/prism%2Fverification%2Fepoch-1" --jq 'select(.protected == true) | .commit.sha')"
+          test "$INITIAL" = "$(gh api "repositories/$GITHUB_REPOSITORY_ID/branches/$BRANCH_ENCODED" --jq 'select(.protected == true) | .commit.sha')"

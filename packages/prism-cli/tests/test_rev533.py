@@ -275,3 +275,305 @@ class ProjectionTests(TestCase):
             self.assertFalse(doc['pre_hg1_summary']['freeze_allowed'])
             self.assertTrue(s['freeze_allowed'])
             self.assertEqual(digest(m), before)
+
+
+class Rev6Bf4Tests(TestCase):
+    def _multi_axis_layer(self, conditions, values, *, domain=None):
+        layer, _ = sample()
+        ev = layer['review_evidence']
+        rule = ev['design_contract']['requirements']['INL_MAX']
+        del ev['design_contract']['requirements']['INL_MIN']
+        if domain is None:
+            domain = {}
+            for pt in conditions.values():
+                for k, v in pt.items():
+                    vals = domain.setdefault(k, [])
+                    if v not in vals:
+                        vals.append(v)
+        rule['conditions'] = conditions
+        rule['domain'] = domain
+        ev['design_contract_sha256'] = digest(ev['design_contract'])
+        ev['documents']['W_analog']['requirements'] = {
+            'INL_MAX': {
+                cid: dict(
+                    valid=True,
+                    point=pt,
+                    file='sweep.csv',
+                    value=values[cid],
+                    contract_sha256=digest(rule),
+                    idealizations=[],
+                    sha256='d' * 64,
+                )
+                for cid, pt in conditions.items()
+            }
+        }
+        return layer
+
+    def test_multiaxis_case_normalization_and_grid_deduplication(self):
+        # Case 1: Multi-axis PVT condition IDs differing only in case.
+        conds = {
+            'tt_27_1v8': {'corner': 'TT', 'temp_c': 27, 'vdd_mv': 1800},
+            'ss_m40_1v62': {'corner': 'SS', 'temp_c': -40, 'vdd_mv': 1620},
+        }
+        layer = self._multi_axis_layer(conds, {'tt_27_1v8': 13, 'ss_m40_1v62': 20})
+        spec = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['TT_27_1V8', 'SS_M40_1V62'],
+        )
+        layer['review_evidence']['plots'] = [dict(spec=spec, condition='SS_M40_1V62', worst='2', status='pass')]
+        self.assertEqual(len(display_scorecard(layer, [{}])), 1)
+
+        # Case 2: Multi-axis PVT 1-to-1 corner alias differing in case.
+        spec['conditions'] = ['tt', 'ss']
+        layer['review_evidence']['plots'] = [dict(spec=spec, condition='ss', worst='2', status='pass')]
+        self.assertEqual(len(display_scorecard(layer, [{}])), 1)
+
+        # Case 3: Multi-axis 2D grid (corner x x_axis) product sweep with fixed vdd_mv.
+        grid_conds = {
+            'tt_cold': {'corner': 'TT', 'temp_c': -40, 'vdd_mv': 1800},
+            'tt_hot': {'corner': 'TT', 'temp_c': 125, 'vdd_mv': 1800},
+            'ss_cold': {'corner': 'SS', 'temp_c': -40, 'vdd_mv': 1800},
+            'ss_hot': {'corner': 'SS', 'temp_c': 125, 'vdd_mv': 1800},
+        }
+        grid_vals = {'tt_cold': 10, 'tt_hot': 12, 'ss_cold': 15, 'ss_hot': 20}
+        layer_grid = self._multi_axis_layer(grid_conds, grid_vals)
+        grid_spec = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['tt', 'ss'], x_axis='temp_c', x_points=['-40', '125'],
+        )
+        layer_grid['review_evidence']['plots'] = [
+            dict(spec=grid_spec, condition='ss', x='125', worst='2', status='pass'),
+        ]
+        self.assertEqual(len(display_scorecard(layer_grid, [{}])), 1)
+
+    def test_deduplication_negative_controls(self):
+        # Negative 1: Distinct case-colliding IDs must never collapse.
+        colliding = {
+            'tt': {'corner': 'TT', 'temp_c': 27},
+            'TT': {'corner': 'TT', 'temp_c': 85},
+        }
+        layer = self._multi_axis_layer(colliding, {'tt': 13, 'TT': 20})
+        spec = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['tt', 'tt_other'],
+        )
+        layer['review_evidence']['plots'] = [dict(spec=spec, condition='tt', worst='2', status='pass')]
+        self.assertEqual(len(display_scorecard(layer, [{}])), 2)
+
+        # Negative 2: Repeated corner across temperatures against a non-temperature x_axis.
+        repeated = {
+            'tt_cold': {'corner': 'TT', 'temp_c': -40},
+            'tt_hot': {'corner': 'TT', 'temp_c': 125},
+        }
+        layer_rep = self._multi_axis_layer(repeated, {'tt_cold': 13, 'tt_hot': 20})
+        rep_spec = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['tt'], x_axis='code', x_points=['0', '255'],
+        )
+        layer_rep['review_evidence']['plots'] = [
+            dict(spec=rep_spec, condition='tt', x='255', worst='2', status='pass'),
+        ]
+        self.assertEqual(len(display_scorecard(layer_rep, [{}])), 2)
+
+        # Negative 3: Subset sweep must not deduplicate.
+        conds = {
+            'tt_27': {'corner': 'TT', 'temp_c': 27},
+            'ss_85': {'corner': 'SS', 'temp_c': 85},
+        }
+        layer_sub = self._multi_axis_layer(conds, {'tt_27': 13, 'ss_85': 20})
+        sub_spec = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['ss'],
+        )
+        layer_sub['review_evidence']['plots'] = [dict(spec=sub_spec, condition='ss', worst='2', status='pass')]
+        self.assertEqual(len(display_scorecard(layer_sub, [{}])), 2)
+
+        # Negative 4: Bogus worst condition attribution (plot claims 'tt' which was 13, worst 'ss' was 20).
+        bad_spec = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['tt', 'ss'],
+        )
+        layer_sub['review_evidence']['plots'] = [dict(spec=bad_spec, condition='tt', worst='2', status='pass')]
+        self.assertEqual(len(display_scorecard(layer_sub, [{}])), 2)
+
+        # Negative 5 (BF4-01): Multi-axis contract with temp_c must not collapse via 1D alias_axis against incompatible x_points.
+        mismatch_2d_spec = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['tt', 'ss'], x_axis='temp_c', x_points=['-40', '125'],
+        )
+        layer_sub['review_evidence']['plots'] = [
+            dict(spec=mismatch_2d_spec, condition='ss', x='125', worst='2', status='pass'),
+        ]
+        self.assertEqual(len(display_scorecard(layer_sub, [{}])), 2)
+
+        # Negative 6 (BF4-03): Python bool False vs int 0 must not be treated as equal fixed axis values on a 2D grid.
+        bool_int_conds = {
+            'tt_cold': {'corner': 'TT', 'temp_c': -40, 'flag': False},
+            'tt_hot': {'corner': 'TT', 'temp_c': 125, 'flag': False},
+            'ss_cold': {'corner': 'SS', 'temp_c': -40, 'flag': 0},
+            'ss_hot': {'corner': 'SS', 'temp_c': 125, 'flag': 0},
+        }
+        layer_bi = self._multi_axis_layer(
+            bool_int_conds, {'tt_cold': 10, 'tt_hot': 12, 'ss_cold': 15, 'ss_hot': 20},
+        )
+        bi_spec = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['tt', 'ss'], x_axis='temp_c', x_points=['-40', '125'],
+        )
+        layer_bi['review_evidence']['plots'] = [
+            dict(spec=bi_spec, condition='ss', x='125', worst='2', status='pass'),
+        ]
+        self.assertEqual(len(display_scorecard(layer_bi, [{}])), 2)
+
+    def test_bf4_02_whitespace_waiver_renders_dash(self):
+        layer, _ = sample()
+        findings = [
+            {'id': 'F-01', 'severity': 'P1', 'basis': 'counterexample', 'node': 'W_analog', 'category': 'Margin / PVT',
+             'evidence_ref': 'ci_signoff.json#C-01', 'summary': 'Thin margin', 'waiver_id': 'W-01'},
+        ]
+        waivers = [
+            {'id': 'W-01', 'source': 'F-01', 'rule': 'Blank id',
+             'impact': 'No functional impact observed', 'reviewer_assessment': 'ACCEPTABLE_WITH_CAUTION'},
+        ]
+        audit = _audit(verdict='ESCALATE_WITH_WAIVERS', findings=findings, waivers=waivers)
+        manifest = build_manifest(layer, audit, MODELS)
+        ssot = evaluate_signoff_ssot(manifest, audit)
+        raw_audit = {
+            **audit,
+            'findings': [{**findings[0], 'waiver_id': '   '}],
+            'waivers': [{**waivers[0], 'id': '   ', 'source': '   '}],
+        }
+        with display_language('en'):
+            md = compose(ssot, manifest, '', {}, audit=raw_audit)
+        self.assertIn('| Reviewer · F-01 | — |', md)
+        self.assertNotIn('| Reviewer · F-01 | W-01 |', md)
+
+    def test_hg2_chapter7_waiver_column_and_manifest_immutability(self):
+        layer, _ = sample()
+        findings = [
+            {'id': 'F-01', 'severity': 'P1', 'basis': 'counterexample', 'node': 'W_analog', 'category': 'Margin / PVT',
+             'evidence_ref': 'ci_signoff.json#C-01', 'summary': 'Thin headroom margin', 'waiver_id': 'W-01'},
+            {'id': 'F-02', 'severity': 'P2', 'basis': 'insufficient_evidence', 'node': 'W_analog', 'category': 'Docs',
+             'evidence_ref': 'ci_signoff.json#C-02', 'summary': 'Advisory note', 'waiver_id': None},
+        ]
+        waivers = [
+            {'id': 'W-01', 'source': 'F-01', 'rule': 'Headroom near bound',
+             'impact': 'Slight compression', 'reviewer_assessment': 'ACCEPTABLE_WITH_CAUTION'},
+        ]
+        audit = _audit(verdict='ESCALATE_WITH_WAIVERS', findings=findings, waivers=waivers)
+        manifest = build_manifest(layer, audit, MODELS)
+        before_manifest = digest(manifest)
+        before_audit = digest(audit)
+
+        for lang, src_header in [('ja', '原記録'), ('en', 'Source record')]:
+            with self.subTest(lang=lang), display_language(lang):
+                ssot = evaluate_signoff_ssot(manifest, audit)
+                md = compose(ssot, manifest, '', {}, audit=audit)
+                html = compile_review_html('Review', md, {}, manifest, ssot=ssot)
+                dissent_md = md.split('<a id="sec-dissent"></a>')[1].split('<a id="sec-decision"></a>')[0]
+                self.assertIn(f'| {src_header} | Waiver |', dissent_md)
+                self.assertIn('| Reviewer · F-01 | W-01 |', dissent_md)
+                self.assertIn('| Reviewer · F-02 | — |', dissent_md)
+                self.assertIn('<th>Waiver</th>', html)
+                self.assertIn('<td>W-01</td>', html)
+
+        self.assertEqual(digest(manifest), before_manifest)
+        self.assertEqual(digest(audit), before_audit)
+
+    def test_hg1_dissent_table_omits_waiver_column(self):
+        from test_rev53 import sample as hg1_sample
+        from tests.test_pre_hg1 import _init_chip_repo
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'chip'
+            _init_chip_repo(root)
+            bundle = hg1_sample(root)
+            ssot = dict(bundle['ssot'], review_dissent=[
+                dict(issue_id='D-01', role='critic', state='unresolved', summary='Open objection'),
+            ])
+            md = compose(ssot, bundle['manifest'], '', {})
+            dissent_md = md.split('<a id="sec-dissent"></a>')[1].split('<a id="sec-decision"></a>')[0]
+            self.assertNotIn('| Waiver |', dissent_md)
+
+    def test_p2_01_exact_id_still_verifies_contract_2d_sweep_grid(self):
+        # RR-23: In _multi_axis_layer (scale=10), raw value 20 equals scaled worst='2', so pre-fix 1D shortcut
+        # WOULD falsely collapse mismatched x='99' into 1 row!
+        conds = {
+            'NOM_25C': {'corner': 'TT', 'temp_c': 25},
+            'SS_HOT': {'corner': 'SS', 'temp_c': 125},
+        }
+        base_layer = self._multi_axis_layer(conds, {'NOM_25C': 10, 'SS_HOT': 20})
+        spec_2d = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['NOM_25C', 'SS_HOT'], x_axis='temp_c', x_points=['-40', '25', '125'],
+        )
+        # Exact same condition ID (`SS_HOT`) & matching scaled worst (`2`) with mismatched x-axis value (`99`)
+        # MUST NOT collapse into the contract row!
+        layer_mismatch = {**base_layer, 'review_evidence': {**base_layer['review_evidence'], 'plots': [
+            dict(spec=spec_2d, condition='SS_HOT', x='99', worst='2', status='pass'),
+        ]}}
+        self.assertEqual(len(display_scorecard(layer_mismatch, [{}])), 2)
+
+        # Case-folded exact ID with mismatched 2D x-axis value also stays 2 rows.
+        layer_cf_mismatch = {**base_layer, 'review_evidence': {**base_layer['review_evidence'], 'plots': [
+            dict(spec=spec_2d, condition='ss_hot', x='99', worst='2', status='pass'),
+        ]}}
+        self.assertEqual(len(display_scorecard(layer_cf_mismatch, [{}])), 2)
+
+        # Positive control: complete 2x3 2D product grid matching spec['conditions'] x spec['x_points']
+        # genuinely collapses to 1 row!
+        conds_2d = {
+            f'{c}_{t}': {'corner': c, 'temp_c': int(t)}
+            for c in ('TT', 'SS')
+            for t in ('-40', '25', '125')
+        }
+        vals_2d = {k: (20 if k == 'SS_125' else 10) for k in conds_2d}
+        full_2d_base = self._multi_axis_layer(conds_2d, vals_2d)
+        spec_2d_full = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['TT', 'SS'], x_axis='temp_c', x_points=['-40', '25', '125'],
+        )
+        full_2d_match = {**full_2d_base, 'review_evidence': {**full_2d_base['review_evidence'], 'plots': [
+            dict(spec=spec_2d_full, condition='SS', x='125', worst='2', status='pass'),
+        ]}}
+        self.assertEqual(len(display_scorecard(full_2d_match, [{}])), 1)
+
+        # 1D PVT spec with matching condition ID collapses cleanly to 1 row.
+        conds_1d = {'tt': {'corner': 'TT'}, 'ss': {'corner': 'SS'}}
+        layer_1d_base = self._multi_axis_layer(conds_1d, {'tt': 10, 'ss': 20})
+        spec_1d = dict(
+            node='W_analog', check='inl', metric='INL', unit='LSB', limit='2', required=True,
+            direction='max', conditions=['tt', 'ss'],
+        )
+        layer_1d = {**layer_1d_base, 'review_evidence': {**layer_1d_base['review_evidence'], 'plots': [
+            dict(spec=spec_1d, condition='ss', worst='2', status='pass'),
+        ]}}
+        self.assertEqual(len(display_scorecard(layer_1d, [{}])), 1)
+
+    def test_p2_02_unassigned_waiver_id_never_backfilled_from_candidates(self):
+        layer, _ = sample()
+        findings = [
+            {'id': 'F-01', 'severity': 'P2', 'basis': 'counterexample', 'node': 'W_analog', 'category': 'Margin / PVT',
+             'evidence_ref': 'ci_signoff.json#C-01', 'summary': 'Unassigned waiver finding', 'waiver_id': None},
+        ]
+        waivers = [
+            {'id': 'W-01', 'source': 'F-01', 'rule': 'Candidate waiver citing F-01',
+             'impact': 'No functional impact observed', 'reviewer_assessment': 'ACCEPTABLE_WITH_CAUTION'},
+        ]
+        audit = _audit(verdict='ESCALATE_WITH_WAIVERS', findings=findings, waivers=waivers)
+        manifest = build_manifest(layer, audit, MODELS)
+        before_manifest = digest(manifest)
+        before_audit = digest(audit)
+
+        for lang, src_header in [('ja', '原記録'), ('en', 'Source record')]:
+            with self.subTest(lang=lang), display_language(lang):
+                ssot = evaluate_signoff_ssot(manifest, audit)
+                md = compose(ssot, manifest, '', {}, audit=audit)
+                html = compile_review_html('Review', md, {}, manifest, ssot=ssot)
+                dissent_md = md.split('<a id="sec-dissent"></a>')[1].split('<a id="sec-decision"></a>')[0]
+                self.assertIn(f'| {src_header} | Waiver |', dissent_md)
+                self.assertIn('| Reviewer · F-01 | — |', dissent_md)
+                self.assertNotIn('| Reviewer · F-01 | W-01 |', dissent_md)
+                self.assertIn('<td>—</td>', html)
+
+        self.assertEqual(digest(manifest), before_manifest)
+        self.assertEqual(digest(audit), before_audit)

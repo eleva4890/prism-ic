@@ -123,6 +123,11 @@ def evaluate_pre_hg1_gate(
     models: dict[str, str] | None = None,
     expected_snapshot_sha256: str | None = None,
     prior_guards: dict[str, Any] | None = None,
+    epoch_handoff: dict[str, Any] | None = None,
+    prior_files: dict[str, bytes] | None = None,
+    current_files: dict[str, bytes] | None = None,
+    prior_dag_nodes: tuple[Any, ...] | None = None,
+    current_dag_nodes: tuple[Any, ...] | None = None,
     spec_traceability: dict[str, Any] | None = None,
     max_ambiguity_permille: int | None = None,
     min_dimension_clarity_permille: int | None = None,
@@ -147,6 +152,11 @@ def evaluate_pre_hg1_gate(
         expected_intent_sha256=iv['intent_sha256'],
         expected_snapshot_sha256=expected_snapshot_sha256,
         prior_guards=prior_guards,
+        epoch_handoff=epoch_handoff,
+        prior_files=prior_files,
+        current_files=current_files,
+        prior_dag_nodes=prior_dag_nodes,
+        current_dag_nodes=current_dag_nodes,
         min_reserve_permille=min_reserve_permille,
         expected_interview_policy_sha256=iv['interview_policy_sha256'],
     )
@@ -253,6 +263,8 @@ def evaluate_pre_hg1_gate(
         'interview': iv,
         'ralplan': rp,
         **({'owner_assumptions': rp['owner_assumptions']} if rp.get('owner_assumptions') else {}),
+        **({'epoch_lineage_result': rp['epoch_lineage_result']} if rp.get('epoch_lineage_result') is not None else {}),
+        **({'epoch_comparison': rp['epoch_comparison']} if rp.get('epoch_comparison') is not None else {}),
         'review_status': {
             'mechanical': 'failed' if hard_blockers else ('pending' if pending_checks else 'passed'),
             'independent': 'complete' if rp['status'] == 'REVIEW_COMPLETE' and not any(

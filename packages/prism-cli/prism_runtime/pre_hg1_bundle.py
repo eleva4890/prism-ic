@@ -428,6 +428,7 @@ def compile_hg1_pdr_bundle(
     revision: str | None = None,
     models: dict[str, str] | None = None,
     prior_guards: dict[str, Any] | None = None,
+    epoch_handoff: dict[str, Any] | None = None,
     bayesian_priors: dict[str, Any] | None = None,
     extra_visuals: dict[str, str] | None = None,
     max_ambiguity_permille: int | None = None,
@@ -436,6 +437,8 @@ def compile_hg1_pdr_bundle(
     skip_interview: bool = False,
     progress_out: Path | None = None,
     review_notes: Path | None = None,
+    pre_verified_notes: dict[str, Any] | None = None,
+    strict_review_notes: bool = False,
     previous_dossier: Path | None = None,
     condition_diff: Path | None = None,
 ) -> dict[str, Any]:
@@ -486,6 +489,22 @@ def compile_hg1_pdr_bundle(
         else None
     )
 
+    prior_files = None
+    if isinstance(plan, dict) and plan.get('epoch') == 2 and isinstance(plan.get('epoch_lineage'), dict):
+        p_commit = plan['epoch_lineage'].get('prior_frozen_commit')
+        if isinstance(p_commit, str) and len(p_commit) == 40:
+            prior_frozen_files = Revision.at(root_path, p_commit).read_head()
+            from .epoch_transition import resolve_prior_closure_files
+            prior_files = resolve_prior_closure_files(root_path, epoch_handoff, prior_frozen_files)
+
+    prior_dag_nodes = (
+        compile_dag(parse_dag(prior_files['governance/dag.yaml']))
+        if prior_files is not None and 'governance/dag.yaml' in prior_files else None
+    )
+    current_dag_nodes = (
+        compile_dag(parse_dag(files['governance/dag.yaml']))
+        if prior_files is not None and 'governance/dag.yaml' in files else None
+    )
     ssot = evaluate_hg1_ssot(
         intent_spec=intent_spec,
         ralplan=ralplan,
@@ -495,6 +514,11 @@ def compile_hg1_pdr_bundle(
         models=eff_models,
         expected_snapshot_sha256=snap_sha,
         prior_guards=prior_guards,
+        epoch_handoff=epoch_handoff,
+        prior_files=prior_files,
+        current_files=files if prior_files is not None else None,
+        prior_dag_nodes=prior_dag_nodes,
+        current_dag_nodes=current_dag_nodes,
         spec_traceability=spec_traceability,
         bayesian_priors=bayesian_priors,
         compiled_graph=compiled_graph,
@@ -581,11 +605,20 @@ def compile_hg1_pdr_bundle(
         'interview_skipped': bool(ssot.get('interview_skipped')),
         'interview_scored_by': ssot.get('interview_scored_by') or {'role': 'unspecified', 'agent': 'unspecified', 'independent': False},
         **({'hg2_closure_items': hg2_closure_items} if hg2_closure_items else {}),
+        **({'epoch_comparison': ssot['epoch_comparison']} if ssot.get('epoch_comparison') is not None else {}),
+        **({'epoch_lineage_result': ssot['epoch_lineage_result']} if ssot.get('epoch_lineage_result') is not None else {}),
         'approval_authority': 'external_hg1_hardware_or_trustful_ledger',
         'can_promote': False,
         'can_approve_from_file': False,
     }
     canonical(manifest)
+    verified_notes = None
+    if pre_verified_notes is not None:
+        from .review_links import verify_review_notes_cli
+        verified_notes = verify_review_notes_cli(pre_verified_notes, manifest)
+    elif strict_review_notes and review_notes is not None:
+        from .review_links import verify_review_notes_cli
+        verified_notes = verify_review_notes_cli(Path(review_notes), manifest)
 
     kickoff_card_md = _build_kickoff_card(intent_spec, plan, last_iter, hg2_closure_items)
     comparison = kickoff_comparison(plan, compiled_graph, contract, intent_spec)
@@ -604,7 +637,9 @@ def compile_hg1_pdr_bundle(
     review_md = assemble_hg1_review(draft, ralplan, comparison, kickoff_card_md, svg_map)
     ssot['visual_names'] = draft['visual_names']
     from .review_layout import compose
-    review_md = compose(ssot, manifest, review_md, svg_map, review_notes=review_notes,
+    review_md = compose(ssot, manifest, review_md, svg_map,
+                        review_notes=None if verified_notes is not None else review_notes,
+                        verified_review_notes=verified_notes,
                         previous_dossier=previous_dossier, condition_diff=condition_diff)
     ssot['visuals'] = svg_map
     review_html = compile_review_html(

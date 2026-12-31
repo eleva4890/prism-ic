@@ -27,8 +27,12 @@ def decision_window(root, bound):
     current = bound['publication']
     row = current['record']
     path, expected = bound['accounting']
+    usage_plan = {
+        **bound['layer0']['review_evidence'],
+        'epoch': int(bound['layer0']['parent_hg1']['epoch']),
+    }
     with locked_snapshot(root, path, row['repository_id'], row['frozen_commit'],
-                         bound['layer0']['review_evidence']) as actual:
+                         usage_plan) as actual:
         if actual != expected:
             raise ValueError('compute_budget_unverified: usage changed during HG2 review')
         check_current(current)

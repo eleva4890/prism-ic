@@ -632,6 +632,7 @@ export async function runRalplanCheck(
   ralplanDoc: Record<string, JsonValue>,
   minReservePermille: number | null,
   priorGuards: Record<string, JsonValue> | null = null,
+  epochHandoffPath: string | null = null,
 ): Promise<Record<string, JsonValue>> {
   const tmpDir = mkdtempSync(join(tmpdir(), 'prism-ralplan-'));
   const payloadFile = join(tmpDir, 'ralplan.json');
@@ -651,6 +652,10 @@ export async function runRalplanCheck(
       env.PRISM_PRIOR_GUARDS = join(tmpDir, 'prior-guards.json');
       writeFileSync(env.PRISM_PRIOR_GUARDS, canonical(priorGuards), { flag: 'wx', mode: 0o600 });
       cmd += ' --prior-guards "$PRISM_PRIOR_GUARDS"';
+    }
+    if (epochHandoffPath) {
+      env.PRISM_EPOCH_HANDOFF = epochHandoffPath;
+      cmd += ' --epoch-handoff "$PRISM_EPOCH_HANDOFF"';
     }
     if (minReservePermille !== null) {
       env.PRISM_MIN_RESERVE_PERMILLE = String(minReservePermille);

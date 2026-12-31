@@ -183,6 +183,34 @@ def validate_revocation(decision, prior, now):
         raise ValueError('invalid Personal revocation')
 
 
+def validate_epoch_transition_vote(decision, prior, now):
+    """An EpochTransition retires a prior Epoch approval using a signed HG2 NextEpoch ballot.
+
+    Kept distinct from Revoke so planned generational turnover is never conflated with approval cancellation.
+    """
+    fields(
+        decision,
+        {
+            'schema', 'decision', 'issued_at', 'sequence', 'previous', 'repository_id',
+            'from_epoch', 'to_epoch', 'hg2_sequence', 'hg2_ballot_sha256', 'retired_freeze_sha256',
+        },
+        'epoch transition',
+    )
+    issued = decision['issued_at']
+    prior_epoch = int((prior.get('subject', {}).get('hg1') or {}).get('epoch', 1)) if isinstance(prior, dict) else 0
+    if (prior is None or prior['decision'] != 'Approve' or decision['decision'] != 'EpochTransition'
+            or decision['schema'] != PERSONAL or decision['previous'] != digest(prior)
+            or positive_id(decision['sequence']) != prior['sequence'] + 1
+            or positive_id(decision['repository_id']) != prior['subject']['ci']['repository_id']
+            or type(decision['from_epoch']) is not int or type(decision['to_epoch']) is not int
+            or decision['from_epoch'] != prior_epoch or decision['from_epoch'] != 1 or decision['to_epoch'] != 2
+            or positive_id(decision['hg2_sequence']) < 1
+            or type(issued) is not int or not prior['issued_at'] <= issued <= now):
+        raise ValueError('invalid Personal EpochTransition record')
+    hex_digest(decision['hg2_ballot_sha256'], 'hg2_ballot_sha256')
+    hex_digest(decision['retired_freeze_sha256'], 'retired_freeze_sha256')
+
+
 def webauthn_challenge(owner, vote, binding):
     if owner['schema'] != YUBIKEY:
         raise ValueError('Strict YubiKey registration required')

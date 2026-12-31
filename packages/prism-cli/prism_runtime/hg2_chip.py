@@ -28,7 +28,9 @@ from prism_core.hg2_dossier import (
     compare_must_checks_with_tolerance,
     evaluate_human_decision,
 )
+from prism_core.pex_netlist import inspect_pex_netlist, is_spice_pex_filename, verify_bound_pex_diagnostics
 from prism_core.plan import PLAN_PATH, validate_plan
+from prism_core.review_comparison import is_equivalent_layer0_pex
 
 from . import approval, personal, release, webauthn
 from .documents import load_json, parse_dag, parse_json, parse_quantities, safe_path
@@ -64,6 +66,7 @@ def verify_archived_artifacts(
     expected_oracle_tree_sha256: str | None = None,
     expected_node_artifacts: dict[str, dict[str, str]] | None = None,
     expected_required_shas: dict[str, str] | None = None,
+    expected_pex_top: str | None = None,
 ) -> dict[str, Any]:
     """Independently re-hash every file in `artifact_manifest.json` and bind to DAG/measurement evidence (P0-02)."""
     art_dir = artifacts_dir.resolve(strict=True)
@@ -98,6 +101,7 @@ def verify_archived_artifacts(
         raise ValueError('artifact_manifest plan_sha256 mismatch')
 
     review_documents = {}
+    pex_inspections: dict[str, dict[str, dict[str, Any]]] = {}
     verified_count = 0
     verified_shas: set[str] = set()
     verified_by_node: dict[str, dict[str, str]] = {}
@@ -134,6 +138,16 @@ def verify_archived_artifacts(
                             and doc.get('node') == nid and doc.get('candidate_commit') == expected_candidate_commit
                             and doc.get('frozen_commit') == expected_frozen_commit):
                         review_documents[nid] = doc
+            elif is_spice_pex_filename(rel) and relpath == f'{nid}/{rel}':
+                try:
+                    pex_text = raw.decode('utf-8')
+                except UnicodeDecodeError:
+                    pex_inspections.setdefault(nid, {})[rel] = inspect_pex_netlist('')
+                    pex_inspections[nid][rel]['parse_errors'] = ['invalid utf-8']
+                else:
+                    pex_inspections.setdefault(nid, {})[rel] = inspect_pex_netlist(
+                        pex_text, expected_top=expected_pex_top,
+                    )
             verified_count += 1
             verified_shas.add(actual_sha)
             node_map[rel] = actual_sha
@@ -167,6 +181,7 @@ def verify_archived_artifacts(
         'manifest_sha256': actual_manifest_sha,
         'verified_files': verified_count,
         'review_documents': review_documents,
+        'pex_inspections': pex_inspections,
     }
 
 
@@ -288,6 +303,8 @@ def build_layer0_from_dag(
     art_verified = None
     archive_err = None
     if artifacts_dir is not None:
+        pex_pol = ((effective_plan or plan).get('design_contract') or {}).get('pex_policy') or {}
+        exp_pex_top = pex_pol.get('top_subckt') if isinstance(pex_pol, dict) else None
         art_info = verify_archived_artifacts(
             artifacts_dir,
             chip_root=root_path,
@@ -297,6 +314,7 @@ def build_layer0_from_dag(
             expected_manifest_sha256=str(dag_art_manifest_sha) if dag_art_manifest_sha else None,
             expected_oracle_tree_sha256=str(dag_report.get('oracle_tree_sha256') or '') or None,
             expected_node_artifacts=expected_node_arts,
+            expected_pex_top=exp_pex_top if isinstance(exp_pex_top, str) and exp_pex_top else None,
         )
         art_manifest = art_info['manifest']
         if 'design_contract' in plan and not allow_reused_receipts and dag_report.get('freeze_verified'):
@@ -357,6 +375,7 @@ def build_layer0_from_dag(
         official_ci_run_id=eff_run_id,
         artifact_manifest=art_manifest,
         review_documents=art_info['review_documents'] if art_manifest is not None else None,
+        pex_inspections=art_info['pex_inspections'] if art_manifest is not None else None,
         artifact_manifest_sha256=art_manifest_sha or (str(dag_art_manifest_sha) if dag_art_manifest_sha else None),
         archive_verification_error=archive_err,
         contract=contract,
@@ -475,9 +494,11 @@ def _assert_fresh_layer0_matches(
         raise ValueError('layer0.integration_policy does not match fresh Gate oracle-dag verification')
     l0_arts = layer0.get('tapeout_artifacts') or {}
     f_arts = fresh_l0.get('tapeout_artifacts') or {}
-    for akey in ('final_gds_sha256', 'extracted_netlist_sha256'):
-        if l0_arts.get(akey) != f_arts.get(akey):
-            raise ValueError(f'layer0.tapeout_artifacts.{akey} does not match fresh Gate oracle-dag verification')
+    if l0_arts.get('final_gds_sha256') != f_arts.get('final_gds_sha256'):
+        raise ValueError('layer0.tapeout_artifacts.final_gds_sha256 does not match fresh Gate oracle-dag verification')
+    if l0_arts.get('extracted_netlist_sha256') != f_arts.get('extracted_netlist_sha256'):
+        if not (contract and is_equivalent_layer0_pex(layer0, fresh_l0)):
+            raise ValueError('layer0.tapeout_artifacts.extracted_netlist_sha256 does not match fresh Gate oracle-dag verification')
     # RB3-03: Enforce presence AND value equality for artifact_manifest_sha256 (stripping it cannot skip archive verification).
     if not contract and fresh_l0.get('artifact_manifest_sha256') != layer0.get('artifact_manifest_sha256'):
         raise ValueError('layer0.artifact_manifest_sha256 does not match fresh Gate oracle-dag verification')
@@ -758,6 +779,44 @@ def _rebuild_and_bind(
     eff_cand_commit = commit_sha(str(layer0['worktree_ref']))
     eff_eng_sha = commit_sha(engine_sha)
 
+    # P0-01 / P1-08: Independently re-hash archived artifacts and bind adopted/reference SPICE
+    # diagnostics BEFORE any fresh verification, comparison, or fresh-receipt issuance!
+    art_manifest_sha: str | None = None
+    verified_artifacts = 0
+    expected_art_sha = layer0.get('artifact_manifest_sha256')
+    if artifacts_dir is not None:
+        eff_plan_obj = parse_json(published['files'][PLAN_PATH]) if published is not None and PLAN_PATH in published['files'] else frozen_plan
+        pex_pol = ((eff_plan_obj.get('design_contract') or {}).get('pex_policy') or {})
+        exp_pex_top = pex_pol.get('top_subckt') if isinstance(pex_pol, dict) else None
+        l0_arts = layer0.get('tapeout_artifacts') or {}
+        art_info = verify_archived_artifacts(
+            artifacts_dir,
+            chip_root=root,
+            expected_frozen_commit=eff_hg1_commit,
+            expected_candidate_commit=str(layer0['worktree_ref']),
+            expected_plan_sha256=str(layer0['parent_hg1']['plan_sha256']),
+            expected_manifest_sha256=str(expected_art_sha) if expected_art_sha else None,
+            expected_required_shas={
+                key: str(l0_arts.get(key + '_sha256') or '')
+                for key in ('final_gds', 'extracted_netlist')
+                if layer0['all_can_tapeout'] or l0_arts.get(key + '_sha256') != 'MISSING'
+            },
+            expected_pex_top=exp_pex_top if isinstance(exp_pex_top, str) and exp_pex_top else None,
+        )
+        art_manifest_sha = art_info['manifest_sha256']
+        verified_artifacts = art_info['verified_files']
+        verify_bound_pex_diagnostics(layer0, art_info['pex_inspections'], effective_plan=eff_plan_obj)
+        if 'design_contract' in frozen_plan:
+            if digest(art_info['review_documents']) != digest(layer0['review_evidence']['documents']):
+                raise ValueError('signed review does not reproduce archived measurements')
+            from .inspection_format import verify_view
+            if layer0['all_can_tapeout']:
+                verify_view(artifacts_dir, frozen_plan, art_info['manifest'])
+    elif expected_art_sha or ((layer0.get('review_evidence') or {}).get('pex_diagnostics') is not None):
+        raise ValueError(
+            'layer0 binds artifact_manifest_sha256; pass --artifacts-dir so archived files are independently re-hashed'
+        )
+
     if fresh_receipt_path is not None:
         # RA2-02 / RB2-06: Require explicit external signer fingerprint pin when consuming --fresh-receipt
         if not expected_signer_fingerprint or not expected_signer_fingerprint.strip():
@@ -825,37 +884,6 @@ def _rebuild_and_bind(
             )
             write_fresh_receipt_path.parent.mkdir(parents=True, exist_ok=True)
             write_fresh_receipt_path.write_bytes(canonical(issued_rec) + b'\n')
-
-    art_manifest_sha: str | None = None
-    verified_artifacts = 0
-    expected_art_sha = layer0.get('artifact_manifest_sha256')
-    if artifacts_dir is not None:
-        l0_arts = layer0.get('tapeout_artifacts') or {}
-        art_info = verify_archived_artifacts(
-            artifacts_dir,
-            chip_root=root,
-            expected_frozen_commit=eff_hg1_commit,
-            expected_candidate_commit=str(layer0['worktree_ref']),
-            expected_plan_sha256=str(layer0['parent_hg1']['plan_sha256']),
-            expected_manifest_sha256=str(expected_art_sha) if expected_art_sha else None,
-            expected_required_shas={
-                key: str(l0_arts.get(key + '_sha256') or '')
-                for key in ('final_gds', 'extracted_netlist')
-                if layer0['all_can_tapeout'] or l0_arts.get(key + '_sha256') != 'MISSING'
-            },
-        )
-        art_manifest_sha = art_info['manifest_sha256']
-        verified_artifacts = art_info['verified_files']
-        if 'design_contract' in frozen_plan:
-            if digest(art_info['review_documents']) != digest(layer0['review_evidence']['documents']):
-                raise ValueError('signed review does not reproduce archived measurements')
-            from .inspection_format import verify_view
-            if layer0['all_can_tapeout']:
-                verify_view(artifacts_dir, frozen_plan, art_info['manifest'])
-    elif expected_art_sha:
-        raise ValueError(
-            'layer0 binds artifact_manifest_sha256; pass --artifacts-dir so archived files are independently re-hashed'
-        )
 
     subject = {
         'schema': CHIP_HG2_SUBJECT_SCHEMA,
@@ -1106,6 +1134,9 @@ def prepare_strict_challenge(
             'accepted_waiver_ids': eval_res['accepted_waiver_ids'],
             'override_recorded': eval_res['override_recorded'],
             'override_sha256': eval_res['override_sha256'],
+            **({'pivot_evidence_sha256': eval_res['pivot_evidence_sha256'],
+                'pivot_witnesses': eval_res['pivot_witnesses']}
+               if eval_res['lean_choice'] == 'EarlyPivot' else {}),
             'subject_sha256': bound['subject_sha256'],
             'subject': bound['subject'],
         }
@@ -1285,6 +1316,9 @@ def record(
                     'accepted_waiver_ids': eval_res['accepted_waiver_ids'],
                     'override_recorded': eval_res['override_recorded'],
                     'override_sha256': eval_res['override_sha256'],
+                    **({'pivot_evidence_sha256': eval_res['pivot_evidence_sha256'],
+                        'pivot_witnesses': eval_res['pivot_witnesses']}
+                       if eval_res['lean_choice'] == 'EarlyPivot' else {}),
                     'subject_sha256': bound['subject_sha256'],
                     'subject': bound['subject'],
                 }
@@ -1368,13 +1402,18 @@ def verify_preship(
             raise ValueError('recorded HG2 decision subject disagrees with current manifest/freeze/artifacts')
 
         is_strict_hw = latest['auth_mode'] == 'strict' and owner['schema'] == personal.YUBIKEY
+        from prism_core.chip_epoch import extract_chip_pivot_witnesses
+        pivot_ok = (
+            ballot['decision'] == 'ECO_ROLLBACK_TO_HG1'
+            and extract_chip_pivot_witnesses(bound['hg2_manifest'])['eligible']
+        )
         eval_hw = evaluate_human_decision(
             bound['hg2_manifest'],
             ballot['decision'],
             accepted_waiver_ids=ballot['accepted_waiver_ids'],
             override_reviewer_block=bool(ballot.get('override_recorded')),
             override_reason='recorded-override' if ballot.get('override_recorded') else '',
-            pivot_counterexample=(ballot['decision'] == 'ECO_ROLLBACK_TO_HG1'),
+            pivot_counterexample=pivot_ok,
             verified_hardware_signature=is_strict_hw,
         )
         eval_rehearsal = evaluate_human_decision(
@@ -1383,7 +1422,7 @@ def verify_preship(
             accepted_waiver_ids=ballot['accepted_waiver_ids'],
             override_reviewer_block=bool(ballot.get('override_recorded')),
             override_reason='recorded-override' if ballot.get('override_recorded') else '',
-            pivot_counterexample=(ballot['decision'] == 'ECO_ROLLBACK_TO_HG1'),
+            pivot_counterexample=pivot_ok,
             verified_hardware_signature=True,
         )
         from .usage_snapshot import decision_window

@@ -77,12 +77,40 @@ prism toolchain check --root "$CHIP"
 
 ## 派生チップの CI
 
-管理者は保護された設定に `PRISM_CI_SHA`（信頼する共通ワークフローのコミット）、`PRISM_EDA_RUNNER`（チップ専用の一時ランナー）、`PRISM_CI_TIMEOUT_MINUTES` を登録する。凍結前で検証器配布ブランチが存在しない期間に限り `PRISM_FROZEN=false` を使える。凍結時に解除する。呼出元ワークフローと必須チェックを管理側で保護し、PR の変更で別のチェックに置き換えられないようにする。
+管理者は保護された設定に `PRISM_CI_SHA`（信頼する共通ワークフローのコミット）、`PRISM_EDA_RUNNER`（チップ専用の一時ランナー）、`PRISM_CI_TIMEOUT_MINUTES` を登録する。管理者が `PRISM_FROZEN=false` を設定できるのは次の 2 期間に限られる。(1) 初回凍結前で検証器配布ブランチ `prism/verification/epoch-1` が未作成の期間、(2) `prism epoch-transition` が完了（Epoch 1 の引退と全 Worker 証明書の失効確認済み）した後の Epoch 1 → 2 移行期間（`prism/verification/epoch-1` は保護維持、`prism/verification/epoch-2` は未作成）。`PRISM_FROZEN=false` への変更自体に権限解除・付与の効果はない。Epoch 1 凍結時および Epoch 2 凍結・ブランチ公開時に直ちに `PRISM_FROZEN=true` へ復帰（または上書き削除）する。移行が途中で中断した場合は変数を切り替えず、`prism epoch-transition` の再開で完了を確認する。呼出元ワークフローと必須チェックを管理側で保護し、PR の変更で別のチェックに置き換えられないようにする。
 
 PDK、ツール、共有ライブラリをチップ管理側で用意し、専用の版別ディレクトリに固定する。ホストの資格情報、管理者鍵、台帳を公開しない。使い捨ての Linux 環境で `bwrap` が動くことを確認する。動作確認と実行で異なる版が選ばれる場合は PATH、導入先、依存ライブラリを揃えて再確認する。
+
+### 使い捨て Self-hosted JIT EDA Runner の供給
+
+永続資格情報や EDA/PDK 不在の標準ホストランナーに依存せず汎用チップの `prism-chip-gate.yml` を実行するには、固定コミットから lock を作成し、隔離 `proxy` + `eda-runner` イメージを構築して、PR ジョブごとに単回 JIT ランナーを供給する。
+
+```bash
+# 1. 固定コミットから toolchain.lock.json を作成（チップ内は読取専用）
+prism toolchain plan --root "$CHIP" --revision "$BASE_SHA" --lock-out "$LOCK_PATH"
+
+# 2. 隔離イメージ構築＋オフライン bwrap/読取専用プローブ＋プロファイル JSON 出力
+bash tools/worker/build-eda-runner.sh --lock "$LOCK_PATH" --downloads "$DOWNLOADS" \
+  --output-profile "$PROFILE_PATH" --engine-sha "$ENGINE_SHA" --ci-sha "$CI_SHA"
+
+# 3. オフライン資格確認・設定照合・単回 PR 供給
+python3 -B ci/chip_runner.py --profile "$PROFILE_PATH" --profile-sha256 "$PROFILE_SHA256" --qualify
+python3 -B ci/chip_runner.py --profile "$PROFILE_PATH" --profile-sha256 "$PROFILE_SHA256" \
+  --repository "$REPO" --repo-id "$REPO_ID" --runner-label "$RUNNER_LABEL" --preflight
+python3 -B ci/chip_runner.py --profile "$PROFILE_PATH" --profile-sha256 "$PROFILE_SHA256" \
+  --repository "$REPO" --repo-id "$REPO_ID" --runner-label "$RUNNER_LABEL" \
+  --pr "$PR" --run "$RUN_ID" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" \
+  --merge-sha "$MERGE_SHA" --workflow-sha "$CI_SHA" --pr-kind "$PR_KIND" \
+  --target-lock-sha256 "$LOCK_SHA256" --supply
+```
+
+- `provision-toolchain.sh` はスモーク合格後に `/opt/prism-tools/.prism-toolchain-locks/<lock_sha256>.json`（root 所有・読取専用）を記録し、`--stage-ci-wheels` / `--stage-ci-pyyaml` でオフライン wheel を `/opt/prism-tools/wheels/` に配置する。
+- `prism-chip-gate.yml` は測定前に `prism toolchain ci-check` を実行し、`governance/toolchain.json`（凍結済み `work_pr` / `oracle_amendment_pr` は `base_sha`、`pre_freeze_l1` / `epoch_transition_pr` は信頼レシピのみを使う `merge_sha`）、ランナー lock スタンプ、`bwrap`、HG1 `verification.json` の `toolchain_sha256` を照合して `PRISM_CHIP_TOOLCHAIN_OK` を出力し、`PRISM_EXPECTED_TOOLCHAIN_SHA256` を `oracle-dag --pr-merge` へ引き渡す。
 
 ## 物理検証器の校正
 
 Magic の終了値や DRC 違反ゼロだけでは空に近い GDS を見逃します。Tcl エラー、トップセル、対象層の形状、端子とデバイスの数を小規模な既知回路と照合します。Netgen では Circuits match uniquely と Property errors were found が併記される場合があります。属性不一致は独立して検出してください。
 
 PEX の負例には、容量が出ても Nets extracted: 0 で配線抵抗が欠けた結果を含めます。期待する RC の種類、デバイス、ピン集合、接続を照合します。既存ラベルからポート属性を復元する場合も形状を変更したりピンを推測で追加したりしません。GDS の原本と SHA は保存します。BGNLIB / BGNSTR の時刻だけを除いた比較用指紋を署名対象の SHA の代わりには使えません。
+
+SPICE PEX の校正では、`extresist` 前の C のみ抽出（`c_only`）と `flatten` + `extresist` を伴う `rc` 抽出を分離し、`design_contract.pex_policy`（`reference_netlist`）で R 縮約後のアクティブ接続と総容量の保存を照合して、Magic `< 8.3.713` における `ResReadNode` の対地容量欠落や `ResSplitX`・部分的 `extresist` 断線を検出します。`ext2spice lvs` は `cthresh` / `rthresh` を `infinite` に戻すため、しきい値指定は `ext2spice lvs` の後に置き、`ext2spice short resistor` や `scale off` との相互作用に注意してください。マルチフィンガーや HBT の `nx` 倍率整合性も確認し、未端子化の基板アイランド（`unported_substrate_islands`）・断線ポート（`severed_ports`）・1 ピンのアクティブスタブ（`dangling_active_stubs`）を拒否します。

@@ -75,3 +75,14 @@ def main : IO Unit := do
       for bits in vectors 4 do
         let ok := freshGeneration c o bits[0]! bits[1]! bits[2]! bits[3]!
         IO.println s!"epoch {c} {o} {bits[0]!} {bits[1]!} {bits[2]!} {bits[3]!} {ok}"
+  for fe in [1, 2, 3] do
+    for te in [1, 2, 3] do
+      for bits in vectors 4 do
+        let ok := chipEpochTransitionAdmissible fe te bits[0]! bits[1]! bits[2]! bits[3]!
+        IO.println s!"chip_tr {fe} {te} {bits[0]!} {bits[1]!} {bits[2]!} {bits[3]!} {ok}"
+  for ae in [1, 2, 3] do
+    for re in [1, 2, 3] do
+      for ve in [1, 2, 3] do
+        for bits in vectors 4 do
+          let ok := chipEpochWorkAdmissible ae re ve bits[0]! bits[1]! bits[2]! bits[3]!
+          IO.println s!"chip_wk {ae} {re} {ve} {bits[0]!} {bits[1]!} {bits[2]!} {bits[3]!} {ok}"

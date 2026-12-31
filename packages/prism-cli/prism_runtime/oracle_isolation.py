@@ -4,6 +4,8 @@ from pathlib import Path
 import shutil
 import sys
 
+SANDBOX_ROOT = '/tmp/prism-sandbox'
+
 
 def isolate(cmd, scratch, tc):
     tool = shutil.which('bwrap')
@@ -39,8 +41,16 @@ def isolate(cmd, scratch, tc):
                 or path == home or path in home.parents or path.is_relative_to(home/'.prism')):
             raise ValueError('verification tools need a dedicated installation directory')
         args += ['--ro-bind', str(path), raw]
-    args += ['--ro-bind', str(scratch), str(scratch)]
+    scratch_str = str(scratch)
+    args += ['--ro-bind', scratch_str, SANDBOX_ROOT]
     out = scratch / '.prism_artifacts'
     if out.is_dir() and not out.is_symlink():
-        args += ['--bind', str(out), str(out)]
-    return [*args, '--chdir', str(scratch), '--', *cmd]
+        args += ['--bind', str(out), f'{SANDBOX_ROOT}/.prism_artifacts']
+    prefix = scratch_str.rstrip('/') + '/'
+    mapped_cmd = [
+        SANDBOX_ROOT if arg == scratch_str else (
+            f'{SANDBOX_ROOT}/{arg[len(prefix):]}' if arg.startswith(prefix) else arg
+        )
+        for arg in cmd
+    ]
+    return [*args, '--chdir', SANDBOX_ROOT, '--', *mapped_cmd]

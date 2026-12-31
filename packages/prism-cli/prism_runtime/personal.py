@@ -18,6 +18,7 @@ from prism_core.attestation import (
     positive_id,
     signature_challenge,
     validate_decision,
+    validate_epoch_transition_vote,
     validate_revocation,
 )
 from prism_core.canonical import canonical, commit_sha, digest, fields, hex_digest
@@ -28,6 +29,11 @@ from .github import diagnose_origin, require_origin
 
 NAMESPACE = 'prism-personal-hg1-v1'
 TRUSTFUL_NAMESPACE = 'prism-trustful-hg1-v1'
+TRUSTFUL_HG2_NAMESPACE = 'prism-trustful-hg2-v1'
+EPOCH_TRANSITION_RECORD_SCHEMA = 'prism.epoch-transition-record/v1'
+EPOCH_TRANSITION_FILENAME = 'epoch-transition-00000002.json'
+EPOCH_TRANSITION_COMPLETED_SCHEMA = 'prism.epoch-transition-completed/v1'
+EPOCH_TRANSITION_COMPLETED_FILENAME = 'epoch-transition-00000002.completed.json'
 YUBIKEY = hg1.YUBIKEY
 TRUSTFUL = hg1.TRUSTFUL
 LEGACY = 'prism.personal-owner/v1'
@@ -271,10 +277,15 @@ def signed_ballot(owner, bundle):
     if owner['schema'] == YUBIKEY:
         from .webauthn import verify
         check_yubikey(owner)
+        if isinstance(bundle, dict) and isinstance(bundle.get('signed'), dict) and bundle['signed'].get('decision') == 'EpochTransition':
+            return _verify_epoch_transition_bundle(owner, bundle)
         return verify(owner, bundle)
     software = owner['schema'] == TRUSTFUL
     if software:
         check_trustful(owner)
+    if (isinstance(bundle, dict) and isinstance(bundle.get('signed'), dict)
+            and bundle['signed'].get('decision') == 'EpochTransition'):
+        return _verify_epoch_transition_bundle(owner, bundle)
     fields(bundle, {'signed', 'signature', 'binding'} if software else {'signed', 'signature'}, 'Personal signed response')
     vote, sig = bundle['signed'], bundle['signature']
     if not isinstance(vote, dict) or not isinstance(sig, str) or not sig:
@@ -282,6 +293,149 @@ def signed_ballot(owner, bundle):
     payload = signature_challenge(owner, vote, bundle['binding']) if software else canonical(vote)
     _signature(owner, payload, sig.encode('ascii'))
     return vote
+
+
+def _verify_epoch_transition_bundle(owner, bundle):
+    from prism_core.hg2_dossier import chip_hg2_challenge_sha256
+    fields(bundle, {'signed', 'binding'}, 'EpochTransition bundle')
+    vote, binding = bundle['signed'], bundle['binding']
+    fields(
+        binding,
+        {'schema', 'owner_sha256', 'nonce', 'checkpoint_sha256', 'brief_sha256',
+         'display_sha256', 'hg2_auth_mode', 'hg2_ballot', 'hg2_proof'},
+        'EpochTransition binding',
+    )
+    if (binding['schema'] != 'prism.hg2-epoch-transition/v1'
+            or binding['owner_sha256'] != digest(owner)
+            or binding['checkpoint_sha256'] is not None
+            or binding['brief_sha256'] is not None):
+        raise ValueError('invalid EpochTransition binding')
+    ballot = binding['hg2_ballot']
+    ballot_sha = digest(ballot)
+    if (not isinstance(ballot, dict)
+            or not isinstance(ballot.get('subject'), dict)
+            or ballot_sha != vote.get('hg2_ballot_sha256')
+            or ballot_sha != binding['display_sha256']
+            or ballot.get('effect') != 'NextEpoch'
+            or ballot.get('decision') not in ('SCRAP_AND_REBUILD', 'ECO_ROLLBACK_TO_HG1')
+            or ballot['subject'].get('hg1_freeze_sha256') != vote.get('retired_freeze_sha256')
+            or ballot.get('sequence') != vote.get('hg2_sequence')
+            or ballot['subject'].get('repository_id') != vote.get('repository_id')
+            or vote.get('repository_id') != owner['repo_id']):
+        raise ValueError('EpochTransition does not match signed HG2 NextEpoch ballot')
+    challenge_hex = chip_hg2_challenge_sha256(owner, ballot)
+    if owner['schema'] == YUBIKEY:
+        from . import webauthn
+        if binding['hg2_auth_mode'] != 'strict':
+            raise ValueError('strict owner requires strict HG2 proof for EpochTransition')
+        webauthn.verify_chip_hg2(owner, bytes.fromhex(challenge_hex), binding['hg2_proof'])
+    elif owner['schema'] == TRUSTFUL:
+        if binding['hg2_auth_mode'] != 'trustful':
+            raise ValueError('trustful owner requires trustful HG2 proof for EpochTransition')
+        _verify_trustful_hg2_sig(owner, challenge_hex.encode('ascii'), binding['hg2_proof'])
+    else:
+        raise ValueError('legacy owner cannot execute EpochTransition')
+    return vote
+
+
+def _verify_trustful_hg2_sig(owner, payload, signature):
+    check_trustful(owner)
+    principal, pub_key = owner['approver'], owner['public_key']
+    if not isinstance(signature, str) or not 0 < len(signature) <= 4096:
+        raise ValueError('invalid trustful HG2 signature')
+    with TemporaryDirectory(prefix='prism-hg2-sig-', dir='/tmp') as scratch:
+        td = Path(scratch)
+        (td / 'signers').write_text(
+            f'{principal} namespaces="{TRUSTFUL_HG2_NAMESPACE}" {pub_key}\n', encoding='ascii',
+        )
+        (td / 'signature').write_bytes(signature.encode('ascii'))
+        proc = subprocess.run(
+            [KEYGEN, '-Y', 'verify', '-f', 'signers', '-I', principal,
+             '-n', TRUSTFUL_HG2_NAMESPACE, '-s', 'signature'],
+            input=payload, cwd=td, capture_output=True, env=KEY_ENV, timeout=10,
+        )
+    if proc.returncode:
+        raise ValueError('invalid trustful HG2 signature')
+
+
+def minimum_permitted_epoch(folder: Path) -> int:
+    """Return the minimum HG1 Epoch still permitted for this repository (P0-02/P1-13)."""
+    min_ep = 1
+    for fname in (EPOCH_TRANSITION_FILENAME, EPOCH_TRANSITION_COMPLETED_FILENAME):
+        if safe_path(folder, fname).exists():
+            min_ep = max(min_ep, 2)
+    for i, path in enumerate(sorted(folder.glob('event-*.json')), start=1):
+        if path != safe_path(folder, f'event-{i:08d}.json'):
+            raise ValueError('Personal sequence gap')
+        rec = load_json(path)
+        vote = rec['response']['signed']
+        if vote.get('decision') == 'EpochTransition':
+            min_ep = max(min_ep, int(vote.get('to_epoch', 2)))
+        elif vote.get('decision') in ('Approve', 'Reject'):
+            subj = vote.get('subject') or {}
+            if subj.get('ci', {}).get('gate') == 'prism.v1-hg1/v1':
+                min_ep = max(min_ep, int((subj.get('hg1') or {}).get('epoch', 1)))
+    return min_ep
+
+
+def load_active_epoch_transition(folder: Path, *, to_epoch: int = 2, require_completed: bool = True) -> dict:
+    """Load the committed Epoch transition record; by default require durable completion (P0-02)."""
+    if to_epoch != 2:
+        raise ValueError(f'PND-MACRO-EPOCH: no released transition record for Epoch {to_epoch}')
+    path = safe_path(folder, EPOCH_TRANSITION_FILENAME)
+    if not path.is_file() or path.is_symlink():
+        raise ValueError('missing committed Epoch 1 -> 2 transition record; run prism epoch-transition first')
+    rec = load_json(path)
+    if not isinstance(rec, dict) or rec.get('schema') != EPOCH_TRANSITION_RECORD_SCHEMA:
+        raise ValueError('corrupted Epoch transition record schema')
+    if require_completed:
+        comp_path = safe_path(folder, EPOCH_TRANSITION_COMPLETED_FILENAME)
+        if not comp_path.is_file() or comp_path.is_symlink():
+            raise ValueError(
+                'Epoch 1 -> 2 transition is incomplete (prior Worker revocations not yet finalized); '
+                'resume prism epoch-transition before approving Epoch 2'
+            )
+        comp = load_json(comp_path)
+        if (not isinstance(comp, dict)
+                or comp.get('schema') != EPOCH_TRANSITION_COMPLETED_SCHEMA
+                or comp.get('repository_id') != rec.get('repository_id')
+                or comp.get('from_epoch') != rec.get('from_epoch')
+                or comp.get('to_epoch') != int(to_epoch)
+                or comp.get('hg2_ballot_sha256') != rec.get('hg2_ballot_sha256')
+                or comp.get('retired_freeze_sha256') != rec.get('retired_freeze_sha256')
+                or type(comp.get('transition_event_sequence')) is not int
+                or comp['transition_event_sequence'] < 2
+                or comp.get('revocations_verified') is not True):
+            raise ValueError('corrupted or mismatched Epoch 1 -> 2 transition completion record')
+    return rec
+
+
+def has_active_epoch_transition_vote(folder: Path, owner: dict, *, hg2_ballot_sha256: str) -> bool:
+    """Return True iff the transition is durably completed and latest non-Reject decision matches."""
+    last, _, phase = history(folder, owner)
+    if last is None or phase != 'clear':
+        return False
+    comp_path = safe_path(folder, EPOCH_TRANSITION_COMPLETED_FILENAME)
+    if not comp_path.is_file() or comp_path.is_symlink():
+        return False
+    comp = load_json(comp_path)
+    if (not isinstance(comp, dict)
+            or comp.get('schema') != EPOCH_TRANSITION_COMPLETED_SCHEMA
+            or comp.get('hg2_ballot_sha256') != hg2_ballot_sha256):
+        return False
+    last_non_reject = None
+    for i, path in enumerate(sorted(folder.glob('event-*.json')), start=1):
+        if path != safe_path(folder, f'event-{i:08d}.json'):
+            raise ValueError('Personal sequence gap')
+        rec = load_json(path)
+        vote = rec['response']['signed']
+        if vote.get('decision') != 'Reject':
+            last_non_reject = vote
+    return (
+        isinstance(last_non_reject, dict)
+        and last_non_reject.get('decision') == 'EpochTransition'
+        and last_non_reject.get('hg2_ballot_sha256') == hg2_ballot_sha256
+    )
 
 
 def check_owner(owner, vote):
@@ -321,6 +475,10 @@ def history(folder, owner, *, candidate=None):
             validate_revocation(vote, prior, recorded)
             if last['checkpoint'] is not None:
                 raise ValueError('unexpected checkpoint for revocation')
+        elif vote['decision'] == 'EpochTransition':
+            validate_epoch_transition_vote(vote, prior, recorded)
+            if last['checkpoint'] is not None:
+                raise ValueError('unexpected checkpoint for EpochTransition')
         else:
             base = check_owner(owner, vote)
             proof = last['checkpoint']

@@ -5,8 +5,8 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-22c55e"></a>
-  <a href="https://github.com/eleva4890/prism-ic/releases/tag/v5.3.3"><img alt="PRISM Rev.5.3.3 Alpha" src="https://img.shields.io/badge/release-Rev.5.3.3%20Alpha-b45309"></a>
-  <img alt="Generic chip flow: Epoch 1" src="https://img.shields.io/badge/chip-Epoch%201-306895">
+  <a href="https://github.com/eleva4890/prism-ic/releases/tag/v5.4.0"><img alt="PRISM Rev.5.4 Alpha" src="https://img.shields.io/badge/release-Rev.5.4%20Alpha-b45309"></a>
+  <img alt="Generic chip flow: Epoch 1–2" src="https://img.shields.io/badge/chip-Epoch%201%E2%80%932-306895">
   <img alt="Isolation: Rootless Docker" src="https://img.shields.io/badge/isolation-rootless%20docker-0ea5e9">
   <img alt="Formal Proofs: Lean 4" src="https://img.shields.io/badge/formal%20proofs-Lean%204%20(HG1%20%C2%B7%20HG2%20%C2%B7%20Budget%20%C2%B7%20DAG)-2dd4bf">
   <img alt="Strict signing: YubiKey WebAuthn" src="https://img.shields.io/badge/Strict-YubiKey%20WebAuthn-f59e0b">
@@ -27,7 +27,7 @@
   <a href="CONTRIBUTING.ja.md">Contributing</a>
 </p>
 
-**Rev.5.3.3 はアルファ版（評価用）です。** 合成例で設計探索と HG1・HG2 の審査手順を試せます。実チップの設計開始から製造提出までの一連の運用は未実証です。[確認済みの範囲](#現行版の到達点)
+**Rev.5.4 はアルファ版（評価用）です。** 合成例で設計探索と HG1・HG2 の審査手順を試せます。実チップの設計開始から製造提出までの一連の運用は未実証です。[確認済みの範囲](#現行版の到達点)
 
 [![PRISMのダッシュボード。W_frontendは合格、チップ全体の物理予算チェックは保留、製造提出は不可](docs/images/dashboard-ja.png)](docs/images/dashboard-ja.png)
 
@@ -74,7 +74,7 @@ Mixed-Signal IC 設計に AI エージェントを導入すると、開発現場
 5. **Walking Skeleton（`G1`）と物理予算・試行上限による手戻り抑止**:
    全 `Work` の解放経路を `G1_walking_skeleton`（最小の実行可能な機能モデルと接続、PDK/EDA 実行経路、検証器の良品・不良品対照、物理成立性の確認）の支配下に置き、環境や境界不整合による序盤の手戻りを防ぎます。物理予算（厳密整数の線形 `Sum` / 二乗和平方根 `RSS`）は既定で 15% の予備枠を保護し（別設定は `reserve_policy` に根拠を凍結）、探索は認証付き台帳による Work ごとの試行上限と撤退条件で管理します（CPU 時間は参考値として記録）。
 6. **DAG 上の明示的な 3 ループ（ベイズ不確実性低減と期待後悔最小化）**:
-   外側 DAG の非巡回性を保ったまま、**Micro ループ**（単一 Work 内のサイジング・回路↔PEX 反復と外部ハッシュ連鎖台帳への失敗蓄積）、**Meso ループ**（下流 `Stale` 再検証コストを考慮した Work 間 Level-1 余剰バジェット移譲）、**Macro ループ**（世代間トポロジ転換・EDV 反証ガード昇格・キラーコーナー事前分布較正）を定義します。各ループの継続・終了・上位昇格は、共役ベイズ学習による不確実性低減と **期待後悔最小化（$\Delta \mathfrak{R} = \text{EVI} - c$）** で統一制御します（現行アルファ版では、汎用 `chip` の正式凍結は Epoch 1 を対象とし、世代をまたぐ Macro 遷移は固定参照設計・Mock での実証範囲です）。
+   外側 DAG の非巡回性を保ったまま、**Micro ループ**（単一 Work 内のサイジング・回路↔PEX 反復と外部ハッシュ連鎖台帳への失敗蓄積）、**Meso ループ**（下流 `Stale` 再検証コストを考慮した Work 間 Level-1 余剰バジェット移譲）、**Macro ループ**（世代間トポロジ転換・EDV 反証ガード昇格・キラーコーナー事前分布較正）を定義します。各ループの継続・終了・上位昇格は、共役ベイズ学習による不確実性低減と **期待後悔最小化（$\Delta \mathfrak{R} = \text{EVI} - c$）** で統一制御します（現行アルファ版では、汎用 `chip` の正式凍結は Epoch 1 および署名済み Epoch 1 → 2 移行を対象とし、Epoch 3 以降は保留です）。
 7. **サブエージェントの明確な権限分離**:
    **Architect**（読取専用の戦略・計画・ドナー候補提案のみ、編集・承認不可）、**Builder**（無権限の使い捨て Worker 上で担当 `workspace/cells/<WorkID>/` の `write_scope` のみ編集可）、**Reviewer**（Builder/Architect と **異種モデルベンダー必須**・読取専用・`BLOCK` / `ESCALATE` および異議記録のみで承認権なし）、**Verifier / CI**（非 LLM の決定論的計測と照合）の権限を厳格に分離します。
 
@@ -137,7 +137,7 @@ flowchart LR
 ## 基本的な使い方
 
 1. **ローカルで最小デモを動かす**: 下記「[最初に試す](#最初に試す)」のコマンドで、チップ・Pi・EDA・モデル認証なしに Atomic Gate の予算超過検出〜修正後の再測定を体験します。
-2. **チップリポジトリを作成する**: [エージェント導入ガイド](docs/agent-onboarding.ja.md)に沿って[チップテンプレート](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.3.3)から専用リポジトリを作成し、チップ固有の PDK・検証オラクル（`verify/`）・設計契約（`governance/`）・設計対象（`workspace/cells/<WorkID>/`）をチップ側へ配置して PRISM 本体をチップ非依存に保ちます（[Bootstrap](BOOTSTRAP.ja.md) は Mock と固定参照設計 `undine` 専用です）。
+2. **チップリポジトリを作成する**: [エージェント導入ガイド](docs/agent-onboarding.ja.md)に沿って[チップテンプレート](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.4.0)から専用リポジトリを作成し、チップ固有の PDK・検証オラクル（`verify/`）・設計契約（`governance/`）・設計対象（`workspace/cells/<WorkID>/`）をチップ側へ配置して PRISM 本体をチップ非依存に保ちます（[Bootstrap](BOOTSTRAP.ja.md) は Mock と固定参照設計 `undine` 専用です）。
 3. **設計契約を審査して凍結する（HG1）**: `prism interview-check` で要求を明確化し、`prism hg1-precheck` で対照試験や契約の不足を診断します。`prism ralplan-evidence` による機械検査と異種ベンダー独立審議を終えたら、`prism hg1-dossier` で審査資料を生成します。反対意見が残っていても審査へ進めますが、着工には重大異議と未確定前提の明示受容および外部台帳での署名承認が必要です。
 4. **自律探索し、最終候補を審査する（HG2）**: 有効化と[署名済み検証器の配布](docs/rev51-design-contract.ja.md)後、Builder は `write_scope` 内のみを探索し、隔離実行される凍結オラクルで Atomic Gate と[物理予算・Level 1 ECO](packages/prism-cli/examples/atomic/BUDGET.ja.md) を判定します。[HG2](docs/hg2.ja.md) では最終候補の一次証拠と検証義務の履行を照合し、独立監査と人間の最終判断を行います。
 
@@ -210,26 +210,27 @@ SS コーナー、負荷電流 1 mA での位相余裕は **38.5°**。下限の
 
 ## 現行版の到達点
 
-### 汎用チップの適用範囲（Epoch 1）
+### 汎用チップの適用範囲（Epoch 1 → 2）
 
-汎用 `chip` モードで正式に設計契約を凍結し、Work を解放できるのは **Epoch 1** です（Epoch 2 以降は調査・計画・参考審査資料の作成まで利用可能。Interview と事前診断は契約完成前でも実施できます）。新規凍結には[設計契約と署名済み検証器の配布設定](docs/rev51-design-contract.ja.md)が必要です。既に凍結済みの案件は当時の固定 Engine で継続してください。
+汎用 `chip` モードで正式に設計契約を凍結し、Work を解放できるのは **Epoch 1**、および署名済み Epoch 1 HG2 `NextEpoch` / `EarlyPivot` 決定に束縛された **Epoch 1 → 2** 移行（`prism epoch-transition`・`epoch_lineage`・`prism/verification/epoch-2`）です。Epoch 3 以降は保留を維持します。新規凍結には[設計契約と署名済み検証器の配布設定](docs/rev51-design-contract.ja.md)が必要です。汎用 CI ランナー供給では、`prism toolchain ci-check`・`tools/worker/build-eda-runner.sh`・`ci/chip_runner.py` が凍結 `governance/toolchain.json` ロックを使い捨て Self-hosted JIT ランナーと `prism-chip-gate.yml` の provenance 照合へ接続します（派生チップ上での実 GitHub Actions 実行には外部でのランナー構築が必要です）。既に凍結済みの案件は当時の固定 Engine で継続してください。
 
 | 審査ゲート | 審査へ進める条件 | 未確認事項・リスクの扱い |
 |---|---|---|
 | **HG1**（設計契約凍結審査） | 必須の機械検査に合格し独立審議が完了すれば、反対意見が残っていても人間が審査できます。 | 着工には重大異議と未確定前提の明示受容が必要です。監査役の提案は契約に採用したものだけが検証義務になります。 |
 | **HG2**（テープアウト審査） | 最終候補に対し、凍結した全条件の測定結果と各検証義務の解消条件を満たす一次証拠を照合します。 | 必須証拠が不足していれば製造提出できません。関連する検査の合格だけでは個別の検証義務は解消しません。 |
 
-### Rev.5.3.3 の保証範囲
+### Rev.5.4 の保証範囲
 
-**HG2 の再測定では、最終 GDS・抽出ネットリスト・通常の測定原本をバイト単位で照合します。** 数値が同じでもファイル内のタイムスタンプ等が異なれば不一致として扱います。数値許容差を適用できるのは凍結時に指定した測定量に限られ、許容差内でも合否が逆転すれば不一致となります。
+**HG2 の再測定では、最終 GDS と通常の測定原本をバイト単位で照合します。同一 GDS から再抽出され独立 LVS に合格した SPICE PEX ネットリストは、`pex_policy` の厳格なゼロドリフト電気的等価性を満たす場合に限り調停します。** 数値許容差を適用できるのは凍結時に指定した測定量に限られ、許容差内でも合否が逆転すれば不一致となります。
 
 - **合否と物理余裕**: 判断画面では確認済みの規格違反と「合格・余裕なし」（測定値が規格限界値と一致した状態）を優先表示します。同一単位・測定区間・算出方法の上下限は共通倍率で比較します。
 - **未測定条件の併記**: 一部条件で違反が判明した場合も、残る未測定範囲を隠さず併記します。失効した結果や検証器の認定が未確認の結果は参考値にとどめます。
 - **4 種類の網羅性指標の分離**: 検査実行率・有効測定率・必須仕様合格率・HG1 追跡率は、それぞれ「検査条件数・測定条件数・必須要求数・追跡対象の HG1 要求数」を個別の分母とし、原票と照合できない比率は `算出不能` とします。Evidence Graph の主張数と設計契約の要求数も混同せず別々に集計します。
+- **監査パイプラインと審査表示の強化**: 多軸／2D スイープ重複排除によりスコアカードの二重表示を防ぎ、HG2 第 7 章で割当済み `Waiver` ID を併記します。推論前に `prism launch --work-review --dry-run` / `handoff --dry-run` で隔離・取込条件を事前検査し、HG2 監査指摘には `basis`（`counterexample` / `insufficient_evidence`）と包含整合リンクを必須化しました。Gatekeeper 独立診断再計算を伴う最大 2 回の書式／参照修復、256 KiB 上限 fail-closed 抜粋（`governance/`、`:Lstart-Lend`、`#symbol`）、および正規 `--review-notes` 検証を備えます。
 
 新規導入および旧版からの更新は、隔離した WSL 環境で `sync` と一時承認（`--approve`）による Pi のオフライン起動を確認済みです（永続的な信頼設定は変更しません）。なお本体の回帰試験やテンプレートの配布整合性検査は、派生チップ上での実測や実機 YubiKey 署名を代替するものではありません。
 
-[Rev.5.3.3 の配布 SHA](https://github.com/eleva4890/prism-ic/releases/tag/v5.3.3) · [チップテンプレート](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.3.3) · [再開時の比較基準と移行手順](docs/rev53-release.ja.md)
+[Rev.5.4 の配布 SHA](https://github.com/eleva4890/prism-ic/releases/tag/v5.4.0) · [チップテンプレート](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.4.0) · [再開時の比較基準と移行手順](docs/rev53-release.ja.md)
 
 ### Rev.5.3.2 で確認した範囲
 

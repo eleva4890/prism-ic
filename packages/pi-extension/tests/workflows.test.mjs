@@ -2,9 +2,10 @@ import './worker-fixture.mjs';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 const { prismSkeletonGate } = await import('../functions/prismSkeletonGate.ts');
-const { prismTapeoutGate } = await import('../functions/prismTapeoutGate.ts');
+const { prismTapeoutGate, setActiveToolsReader } = await import('../functions/prismTapeoutGate.ts');
 const { prismDistillEpoch } = await import('../functions/prismDistillEpoch.ts');
 
 const { canonical } = await import('../functions/analysis.ts');
@@ -103,9 +104,10 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
   process.env.PRISM_MODE = 'chip';
   const layer0 = { candidate_id: 'C01', hg1_freeze_intact: true, all_can_tapeout: false };
   const input = { schema: 'prism.chip-review-facts/v1', layer0, reviewer_model: 'test-reviewer' };
+  const validChipSchema = { type: 'object', properties: { schema: { type: 'string' } }, additionalProperties: false };
   const assign = () => {
     const body = canonical({ ...request, schema: 'prism.chip-review-request/v1', facts: input,
-      instruction: 'Inspect the final evidence', audit_schema: {type: 'object', properties: {}, additionalProperties: false},
+      instruction: 'Inspect the final evidence', audit_schema: validChipSchema,
       facts_sha256: sha(canonical(input)) });
     writeFileSync(file, body);
     process.env.PRISM_WORK_REVIEW_SHA256 = sha(body);
@@ -121,11 +123,384 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
   const response = { schema: 'prism.hg2-reviewer-audit/v1', reviewer_model: input.reviewer_model, candidate_id: 'C01',
     verdict: 'BLOCK', integrity_checks: {hg1_oracle_intact: true, test_conditions_valid: true,
       physical_sanity_ok: false, no_margin_cliff: true},
-    findings: [{id: 'F-008', node:'I_top', category:'layout', severity:'P1', summary:'Confirm extraction',
+    findings: [{id: 'F-008', basis: 'counterexample', node:'I_top', category:'layout', severity:'P1', summary:'Confirm extraction',
       evidence_ref:'PEX', waiver_id:null}], waivers:[], recommendation:'ITERATE', rationale:'Blocked' };
   await assert.rejects(prismTapeoutGate.run(assign(), { ...bridge, agent: async () => ({
     ...response, verdict: 'ESCALATE_WITH_WAIVERS' }) }));
 
+  // Proposal 2 (K-117): Standard tools enabled stops with 0 agent calls and mentions --tools workflow.
+  setActiveToolsReader(() => ['read', 'bash', 'edit', 'write', 'workflow']);
+  t.after(() => setActiveToolsReader(null));
+  let toolBlockedCalls = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), { ...bridge, agent: async () => { toolBlockedCalls++; return response; } }),
+    /--tools workflow/,
+  );
+  assert.equal(toolBlockedCalls, 0);
+  setActiveToolsReader(() => ['workflow']);
+
+  // Proposal 2 (K-117): dry_run conforms to WorkflowFunction.output ({report, archive}) with 0 agent calls.
+  let dryCalls = 0;
+  const dryRes = await prismTapeoutGate.run(
+    { ...assign(), dry_run: true },
+    { ...bridge, agent: async () => { dryCalls++; return response; } },
+  );
+  assert.deepEqual(Object.keys(dryRes).sort(), ['archive', 'report']);
+  assert.equal(dryRes.report.schema, 'prism.work-review-dry-run/v1');
+  assert.equal(dryRes.report.status, 'dry_run_ok');
+  assert.deepEqual(dryRes.archive, {});
+  assert.equal(dryCalls, 0);
+
+  // Proposal 1 (K-115): Repair invalid waiver_id 'X' -> null in 2 attempts while preserving prior_attempts.
+  const badWaiverResp = {
+    ...response,
+    findings: [{ ...response.findings[0], waiver_id: 'X' }],
+  };
+  let repairCall = 0;
+  const repaired = await prismTapeoutGate.run(assign(), {
+    ...bridge,
+    agent: async (_prompt, config) => {
+      repairCall++;
+      if (repairCall === 1) {
+        assert.equal(config.label, 'work_review');
+        return badWaiverResp;
+      }
+      assert.equal(config.label, 'work_review_repair_1');
+      return response;
+    },
+  });
+  assert.equal(repairCall, 2);
+  assert.equal(repaired.report.attempts_used, 2);
+  assert.equal(repaired.report.prior_attempts.length, 1);
+  assert.deepEqual(repaired.report.audit, response);
+
+  // Proposal 1 (K-115): Changing severity P1 -> P2 during repair MUST abort with DecisionChanged.
+  let dcCall = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async () => {
+        dcCall++;
+        if (dcCall === 1) return badWaiverResp;
+        return { ...response, findings: [{ ...response.findings[0], severity: 'P2', waiver_id: null }] };
+      },
+    }),
+    /DecisionChanged/,
+  );
+
+  // W1-P1-01 & P1-03: Fabricating a waiver or deleting basis during repair aborts with DecisionChanged.
+  let fabCall = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async () => {
+        fabCall++;
+        if (fabCall === 1) return badWaiverResp;
+        return {
+          ...response,
+          waivers: [{ id: 'W-01', source: 'F-008', rule: 'r', impact: 'i', reviewer_assessment: 'ACCEPTABLE' }],
+          findings: [{ ...response.findings[0], waiver_id: 'W-01' }],
+        };
+      },
+    }),
+    /DecisionChanged/,
+  );
+  let basisCall = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async () => {
+        basisCall++;
+        if (basisCall === 1) return badWaiverResp;
+        const fCopy = { ...response.findings[0] };
+        delete fCopy.basis;
+        return { ...response, findings: [fCopy] };
+      },
+    }),
+    /DecisionChanged/,
+  );
+
+  // R2-P1-02: Mismatched reviewer_model MUST abort immediately with 1 agent call (not enter repair).
+  let modelCall = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async () => {
+        modelCall++;
+        return { ...response, reviewer_model: 'wrong-alias' };
+      },
+    }),
+    /HG2 reviewer audit failure/,
+  );
+  assert.equal(modelCall, 1);
+
+  // W1-P2-03.1: Placeholder finding summary aborts immediately without wasting repair retries.
+  let phCalls = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async () => {
+        phCalls++;
+        return { ...response, findings: [{ ...response.findings[0], summary: 'TBD' }] };
+      },
+    }),
+    /HG2 reviewer audit failure/,
+  );
+  assert.equal(phCalls, 1);
+
+  // W1-P3-01: PRISM_HG2_MAX_REPAIRS rejects empty string and non-integers.
+  const prevMaxRep = process.env.PRISM_HG2_MAX_REPAIRS;
+  for (const badVal of ['', '1.5', '3', '-1']) {
+    process.env.PRISM_HG2_MAX_REPAIRS = badVal;
+    await assert.rejects(
+      prismTapeoutGate.run(assign(), { ...bridge, agent: async () => response }),
+      /PRISM_HG2_MAX_REPAIRS must be an integer in \[0, 2\]/,
+    );
+  }
+  // Proposal 1.5: Final validation failure surfaces concrete error and saved_response path.
+  process.env.PRISM_HG2_MAX_REPAIRS = '0';
+  try {
+    await assert.rejects(
+      prismTapeoutGate.run(assign(), { ...bridge, agent: async () => badWaiverResp }),
+      /saved_response=/,
+    );
+  } finally {
+    if (prevMaxRep === undefined) delete process.env.PRISM_HG2_MAX_REPAIRS;
+    else process.env.PRISM_HG2_MAX_REPAIRS = prevMaxRep;
+  }
+
+  // W1-P3-02 (Round 2): Update 178 KiB test assertions cleanly; also verify all Wave 1 Round 2 TS invariants.
+  // Shared fixture verification (W1-P1-01..03, W1-P1-04, W1-P1-02, W1-P1-08, W1-P2-02, W1-P2-03, W1-P2-05).
+  const sharedCases = JSON.parse(readFileSync(new URL('../../prism-cli/tests/fixtures/hg2_audit_wave1_cases.json', import.meta.url), 'utf8'));
+  const remapModel = (obj, keepModel = false) => (!keepModel && obj && typeof obj === 'object' && !Array.isArray(obj) && Object.hasOwn(obj, 'reviewer_model')
+    ? { ...obj, reviewer_model: input.reviewer_model }
+    : obj);
+  const w1ValidBlock = remapModel(sharedCases.valid_block);
+  const w1BadWid = remapModel(sharedCases.repairable_bad_waiver_id);
+
+  // Use a passing Layer-0 assignment for empty_block so all_can_tapeout=true triggers audit_failure.
+  const assignPass = () => {
+    const l0Pass = { candidate_id: 'C01', hg1_freeze_intact: true, all_can_tapeout: true };
+    const inPass = { schema: 'prism.chip-review-facts/v1', layer0: l0Pass, layer0_sha256: sha(canonical(l0Pass)), reviewer_model: input.reviewer_model };
+    const body = canonical({ ...request, schema: 'prism.chip-review-request/v1', facts: inPass,
+      instruction: 'Inspect the final evidence', audit_schema: validChipSchema,
+      facts_sha256: sha(canonical(inPass)) });
+    writeFileSync(file, body);
+    process.env.PRISM_WORK_REVIEW_SHA256 = sha(body);
+    return { work_review_sha256: sha(body) };
+  };
+
+  // W1-P1-03, W1-P1-01, R2-P1-02, R2-P1-04: Every unrepairable/incomplete/placeholder case terminates after EXACTLY 1 agent() call.
+  for (const uc of sharedCases.unrepairable_cases) {
+    let uCalls = 0;
+    const expectedErr = uc.name === 'null_response'
+      ? /Invalid or interrupted Worker transaction|HG2 reviewer audit failure/
+      : /HG2 reviewer audit failure/;
+    const reqArgs = uc.name === 'empty_block' ? assignPass() : assign();
+    await assert.rejects(
+      prismTapeoutGate.run(reqArgs, { ...bridge, agent: async () => { uCalls++; return remapModel(uc.payload, uc.keep_model === true); } }),
+      expectedErr,
+      `expected immediate audit failure for ${uc.name}`,
+    );
+    assert.equal(uCalls, 1, `expected 1 agent call for ${uc.name}`);
+  }
+
+  // R2-P1-01: Dotted/array-like/nested unknown property names MUST NOT leak into repair prompt banner!
+  for (const ucase of sharedCases.unknown_property_cases) {
+    let uCall = 0;
+    let repairPrompt = '';
+    const badObj = ucase.parent === 'root'
+      ? { ...w1ValidBlock, [ucase.key]: 1 }
+      : { ...w1ValidBlock, findings: [{ ...w1ValidBlock.findings[0], [ucase.key]: 1 }] };
+    const repairedU = await prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async (p) => {
+        uCall++;
+        if (uCall === 2) repairPrompt = p;
+        return uCall === 1 ? badObj : w1ValidBlock;
+      },
+    });
+    assert.equal(uCall, 2);
+    assert.deepEqual(repairedU.report.audit, w1ValidBlock);
+    assert.ok(repairPrompt.includes(`- ${ucase.expected_path} [unexpected_property]`), `missing safe path for ${ucase.name}`);
+    const bannerPart = repairPrompt.slice(0, repairPrompt.lastIndexOf('\n'));
+    for (const tok of ucase.forbidden_tokens) {
+      assert.ok(!bannerPart.includes(tok), `forbidden token ${tok} leaked into banner for ${ucase.name}`);
+    }
+  }
+
+  // R2-P2-07: Non-BMP Unicode rationale (152 code points) repairs cleanly in 2 calls; 301 code points fails immediately!
+  const u152 = sharedCases.unicode_rationale_cases.valid_152_cp;
+  let u152Calls = 0;
+  const u152Res = await prismTapeoutGate.run(assign(), {
+    ...bridge,
+    agent: async () => {
+      u152Calls++;
+      return u152Calls === 1 ? { ...w1BadWid, rationale: u152 } : { ...w1ValidBlock, rationale: u152 };
+    },
+  });
+  assert.equal(u152Calls, 2);
+  assert.equal(u152Res.report.audit.rationale, u152);
+  let u301Calls = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), {
+      ...bridge,
+      agent: async () => { u301Calls++; return { ...w1BadWid, rationale: '🔍'.repeat(301) }; },
+    }),
+    /HG2 reviewer audit failure/,
+  );
+  assert.equal(u301Calls, 1);
+
+  // W1-P1-04 & R2-P1-05: Validator CLI failures AND contradictory envelopes abort with 0 extra LLM calls.
+  const savedCli = process.env.PRISM_CLI;
+  const envBase = (obj) => `#!/bin/sh\ncat <<'EOF'\n${JSON.stringify(obj)}\nEOF\n`;
+  for (const [label, scriptBody] of [
+    ['exit2', '#!/bin/sh\necho "diagnosis unavailable" >&2\nexit 2\n'],
+    ['malformed_json', '#!/bin/sh\necho "NOT-JSON"\nexit 0\n'],
+    ['exit1_valid_true', `${envBase({ schema: 'prism.structured-validation/v1', target_schema: 'hg2_reviewer_audit', valid: true, error_count: 1, payload_sha256: '', errors: [{ path: '$', code: 'x', message: 'm' }] })}exit 1\n`],
+    ['wrong_target_schema', `${envBase({ schema: 'prism.structured-validation/v1', target_schema: 'work_audit', valid: false, error_count: 1, payload_sha256: '', errors: [{ path: '$', code: 'invalid_hg2_audit', message: 'm' }] })}exit 1\n`],
+    ['bad_payload_sha', `${envBase({ schema: 'prism.structured-validation/v1', target_schema: 'hg2_reviewer_audit', valid: true, error_count: 0, payload_sha256: '0'.repeat(64), errors: [] })}exit 0\n`],
+    ['missing_envelope_fields', `${envBase({ schema: 'prism.structured-validation/v1', valid: true, errors: [] })}exit 0\n`],
+  ]) {
+    const badCli = join(temp, `bad-cli-${label}`);
+    writeFileSync(badCli, scriptBody, { mode: 0o700 });
+    process.env.PRISM_CLI = badCli;
+    let cCalls = 0;
+    const promptsSeen = [];
+    await assert.rejects(
+      prismTapeoutGate.run(assign(), { ...bridge, agent: async (p) => { cCalls++; promptsSeen.push(p); return w1ValidBlock; } }),
+      /validator CLI/,
+      `expected CLI abort for ${label}`,
+    );
+    assert.equal(cCalls, 1, `CLI failure ${label} must not trigger extra LLM calls`);
+    assert.ok(!promptsSeen.join('\n').includes('diagnosis unavailable'));
+  }
+  process.env.PRISM_CLI = join(temp, 'does-not-exist-cli');
+  let enoentCalls = 0;
+  await assert.rejects(
+    prismTapeoutGate.run(assign(), { ...bridge, agent: async () => { enoentCalls++; return w1ValidBlock; } }),
+    /validator CLI/,
+  );
+  assert.equal(enoentCalls, 1);
+  process.env.PRISM_CLI = savedCli;
+
+  // W1-P1-02: Swapping evidence_ref, rationale, or valid integrity_finding_ids during repair aborts with DecisionChanged.
+  const fExtra = { id: 'F-009', severity: 'P2', basis: 'insufficient_evidence', node: 'I_top', category: 'docs', evidence_ref: 'DOC', summary: 'Other note', waiver_id: null };
+  const badWidTwo = { ...w1BadWid, findings: [...w1BadWid.findings, fExtra] };
+  const fixedTwo = { ...w1ValidBlock, findings: [...w1ValidBlock.findings, fExtra] };
+  for (const [mutName, mutate] of [
+    ['evidence_ref', obj => ({ ...obj, findings: [{ ...obj.findings[0], evidence_ref: 'OTHER' }, obj.findings[1]] })],
+    ['rationale', obj => ({ ...obj, rationale: 'Rewritten rationale.' })],
+    ['integrity_finding_ids', obj => ({ ...obj, integrity_finding_ids: { physical_sanity_ok: ['F-009'] } })],
+  ]) {
+    let mCalls = 0;
+    await assert.rejects(
+      prismTapeoutGate.run(assign(), {
+        ...bridge,
+        agent: async () => { mCalls++; return mCalls === 1 ? badWidTwo : mutate(fixedTwo); },
+      }),
+      /DecisionChanged/,
+      `expected DecisionChanged for ${mutName}`,
+    );
+  }
+
+  // W1-P2-02: Explicit dry_run: false MUST be rejected!
+  await assert.rejects(
+    prismTapeoutGate.run({ ...assign(), dry_run: false }, bridge),
+    /dry_run/,
+  );
+
+  // W1-P2-03 & R2-P2-02: dry_run: true rejects missing/whitespace instruction, missing/empty audit_schema, and bad PRISM_HG2_MAX_REPAIRS!
+  const assignCustom = (overrides = {}, removeKeys = []) => {
+    const obj = {
+      ...request, schema: 'prism.chip-review-request/v1', facts: input,
+      instruction: 'Inspect the final evidence', audit_schema: validChipSchema,
+      facts_sha256: sha(canonical(input)),
+      ...overrides,
+    };
+    for (const k of removeKeys) delete obj[k];
+    const body = canonical(obj);
+    writeFileSync(file, body);
+    process.env.PRISM_WORK_REVIEW_SHA256 = sha(body);
+    return { work_review_sha256: sha(body) };
+  };
+  await assert.rejects(prismTapeoutGate.run({ ...assignCustom({}, ['instruction']), dry_run: true }, bridge), /instruction/);
+  await assert.rejects(prismTapeoutGate.run({ ...assignCustom({ instruction: '   ' }), dry_run: true }, bridge), /instruction/);
+  await assert.rejects(prismTapeoutGate.run({ ...assignCustom({}, ['audit_schema']), dry_run: true }, bridge), /audit_schema/);
+  await assert.rejects(prismTapeoutGate.run({ ...assignCustom({ audit_schema: {} }), dry_run: true }, bridge), /Missing CLI schema: audit|audit_schema/);
+  await assert.rejects(prismTapeoutGate.run({ ...assignCustom({ audit_schema: { type: 'object', properties: {}, additionalProperties: false } }), dry_run: true }, bridge), /audit_schema/);
+  process.env.PRISM_HG2_MAX_REPAIRS = '3';
+  await assert.rejects(prismTapeoutGate.run({ ...assign(), dry_run: true }, bridge), /PRISM_HG2_MAX_REPAIRS/);
+  delete process.env.PRISM_HG2_MAX_REPAIRS;
+
+  // W1-P1-08: Request file inside chip checkout, linked worktree, or .git admin dir MUST be rejected in Pi with 0 agent calls!
+  const savedCwd = process.cwd();
+  const fakeChip = join(temp, 'fake-chip-repo');
+  const fakeLinkedWt = join(temp, 'fake-linked-wt');
+  mkdirSync(fakeChip);
+  execFileSync('git', ['init', '-q', fakeChip]);
+  writeFileSync(join(fakeChip, 'README.md'), 'x\n');
+  execFileSync('git', ['-C', fakeChip, 'add', 'README.md']);
+  execFileSync('git', ['-C', fakeChip, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-q', '-m', 'init']);
+  execFileSync('git', ['-C', fakeChip, 'worktree', 'add', '-q', '-b', 'wt1', fakeLinkedWt]);
+  // R2-P2-04: Poisoned inherited GIT_DIR/GIT_WORK_TREE MUST NOT bypass linked-worktree rejection!
+  const poisonRepo = join(temp, 'poison-repo');
+  mkdirSync(poisonRepo);
+  execFileSync('git', ['init', '-q', poisonRepo]);
+  const validReqBytes = canonical({
+    ...request, schema: 'prism.chip-review-request/v1', facts: input,
+    instruction: 'Inspect the final evidence', audit_schema: validChipSchema,
+    facts_sha256: sha(canonical(input)),
+  });
+  const prevWrFile = process.env.PRISM_WORK_REVIEW_FILE;
+  const prevWrPin = process.env.PRISM_WORK_REVIEW_SHA256;
+  const prevGitDir = process.env.GIT_DIR;
+  const prevGitWt = process.env.GIT_WORK_TREE;
+  process.chdir(fakeChip);
+  process.env.GIT_DIR = join(poisonRepo, '.git');
+  process.env.GIT_WORK_TREE = poisonRepo;
+  try {
+    for (const badPath of [join(fakeChip, 'req.json'), join(fakeLinkedWt, 'req.json'), join(fakeChip, '.git', 'req.json')]) {
+      writeFileSync(badPath, validReqBytes, { mode: 0o600 });
+      process.env.PRISM_WORK_REVIEW_FILE = badPath;
+      process.env.PRISM_WORK_REVIEW_SHA256 = sha(validReqBytes);
+      let irCalls = 0;
+      await assert.rejects(
+        prismTapeoutGate.run({ work_review_sha256: sha(validReqBytes) }, { ...bridge, agent: async () => { irCalls++; return w1ValidBlock; } }),
+        /outside all chip worktrees/,
+      );
+      assert.equal(irCalls, 0);
+    }
+  } finally {
+    process.chdir(savedCwd);
+    process.env.PRISM_WORK_REVIEW_FILE = prevWrFile;
+    process.env.PRISM_WORK_REVIEW_SHA256 = prevWrPin;
+    if (prevGitDir === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = prevGitDir;
+    if (prevGitWt === undefined) delete process.env.GIT_WORK_TREE;
+    else process.env.GIT_WORK_TREE = prevGitWt;
+  }
+
+  // W1-P2-05: Strict isolated HOME rejects non-existent and world-writable directories with 0 agent calls!
+  const prevStrict = process.env.PRISM_AUDIT_PREFLIGHT_STRICT;
+  const prevHome = process.env.HOME;
+  process.env.PRISM_AUDIT_PREFLIGHT_STRICT = '1';
+  process.env.HOME = '/var/tmp/prism-pi.ZZZZZZZZ';
+  try {
+    let hCalls = 0;
+    await assert.rejects(
+      prismTapeoutGate.run(assign(), { ...bridge, agent: async () => { hCalls++; return w1ValidBlock; } }),
+      /isolated_home/,
+    );
+    assert.equal(hCalls, 0);
+  } finally {
+    if (prevStrict === undefined) delete process.env.PRISM_AUDIT_PREFLIGHT_STRICT;
+    else process.env.PRISM_AUDIT_PREFLIGHT_STRICT = prevStrict;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+  }
+
+  // Normal single-attempt pass preserves exact 4-key report shape.
   const result = await prismTapeoutGate.run(assign(), { ...bridge, agent: async (prompt, config) => {
     assert.deepEqual(config.tools, ['!*']);
     assert.deepEqual(config.contextFiles, []);
@@ -135,6 +510,7 @@ undineTest('Work audit refuses unassigned, foreign or changed requests before in
     return response;
   } });
   assert.deepEqual(result.report.audit, response);
+  assert.equal(Object.hasOwn(result.report, 'prior_attempts'), false);
   assert.deepEqual(result.archive, {});
 });
 

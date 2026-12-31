@@ -178,7 +178,7 @@ def _resolve_cache_hmac_key() -> bytes:
 def _compute_cache_hmac(body: dict[str, Any]) -> str:
     return compute_runtime_hmac(b'prism-work-cache-v2:', body)
 
-def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str) -> dict[str, Any] | None:
+def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str, *, expected_epoch: int | None = None) -> dict[str, Any] | None:
     if cache_dir is None:
         return None
     p = cache_dir / f'{wid}-{cache_key[:24]}.json'
@@ -186,7 +186,10 @@ def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str) -> dict[s
         return None
     try:
         doc = json.loads(p.read_text(encoding='utf-8'))
+        # Require cache key, work ID, and epoch match (E2-29).
         if not isinstance(doc, dict) or doc.get('cache_key') != cache_key or doc.get('work') != wid:
+            return None
+        if expected_epoch is not None and doc.get('epoch') != int(expected_epoch):
             return None
         entry_hmac = doc.get('entry_hmac_sha256')
         body = {k: v for k, v in doc.items() if k != 'entry_hmac_sha256'}
@@ -196,26 +199,21 @@ def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str) -> dict[s
     except (OSError, ValueError):
         return None
 
-def _cached_control(cache_dir: Path | None, wid: str, key: str, inputs: str) -> dict[str, Any] | None:
-    entry = _read_work_cache(cache_dir, wid, key)
-    if entry and entry.get('input_digest') == inputs and entry.get('control_passed') is True and isinstance(entry.get('control_result'), dict):
-        return entry
-    return None
+def _cached_control(cache_dir: Path | None, wid: str, key: str, inputs: str, *, expected_epoch: int | None = None) -> dict[str, Any] | None:
+    entry = _read_work_cache(cache_dir, wid, key, expected_epoch=expected_epoch)
+    return entry if (entry and entry.get('input_digest') == inputs and entry.get('control_passed') is True and isinstance(entry.get('control_result'), dict)) else None
 
 def has_cached_probe(entry: dict[str, Any] | None) -> bool:
     return bool(entry and 'real_probe_passed' in entry and isinstance(entry.get('real_probe_detail'), str))
-
 
 def _write_work_cache(cache_dir: Path | None, wid: str, cache_key: str, entry: dict[str, Any]) -> None:
     if cache_dir is None:
         return
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        p = cache_dir / f'{wid}-{cache_key[:24]}.json'
-        tmp = cache_dir / f'.{wid}-{cache_key[:24]}.tmp.{os.getpid()}'
+        p, tmp = cache_dir / f'{wid}-{cache_key[:24]}.json', cache_dir / f'.{wid}-{cache_key[:24]}.tmp.{os.getpid()}'
         body = {'work': wid, 'cache_key': cache_key, **entry}
-        doc = {**body, 'entry_hmac_sha256': _compute_cache_hmac(body)}
-        tmp.write_text(json.dumps(doc, sort_keys=True), encoding='utf-8')
+        tmp.write_text(json.dumps({**body, 'entry_hmac_sha256': _compute_cache_hmac(body)}, sort_keys=True), encoding='utf-8')
         tmp.replace(p)
     except OSError:
         return
@@ -295,7 +293,7 @@ def _load_fixtures(run: _Controls, wid: str, *, cache_dir: Path | None, use_cach
     ck = _compute_work_control_cache_key(wid, run.files, run.plan, run.compiled_graph, check_mode=run.check_mode)
     run.cache_keys[wid] = ck
     if use_cache and cache_dir is not None:
-        cached = _cached_control(cache_dir, wid, ck, run.input_digest)
+        cached = _cached_control(cache_dir, wid, ck, run.input_digest, expected_epoch=int(run.plan.get('epoch', 1)))
         if cached:
             run.results[wid] = dict(cached['control_result'])
             if is_neg_only:
@@ -817,6 +815,7 @@ def probe_work_oracle_controls(
         for wid in work_ids:
             if wid not in run.failures and wid not in run.cache_hits and wid in run.cache_keys and wid in run.results:
                 _write_work_cache(cache_dir, wid, run.cache_keys[wid], {
+                    'epoch': int(run.plan.get('epoch', 1)),
                     'input_digest': run.input_digest, 'control_passed': True,
                     'control_result': run.results[wid],
                 })

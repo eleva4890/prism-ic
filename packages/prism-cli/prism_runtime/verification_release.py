@@ -6,7 +6,9 @@ import subprocess
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from prism_core.canonical import canonical, commit_sha, digest, hex_digest
+from prism_core.chip_epoch import validate_epoch_transition_cert
 from prism_core.oracle_amendment import validate_amendment_plan_diff
+from prism_core.plan import require_chip_release_epoch
 from .documents import parse_json, parse_dag
 from .git_snapshot import git
 from prism_core.dag import compile_dag
@@ -20,6 +22,17 @@ from .oracle_tree import GenerationChanged, oracle_tree_digest
 BRANCH = 'prism/verification/epoch-1'
 PLAN = 'governance/plan.json'
 RECORD = 'verification.json'
+TRANSITION_CERT = 'governance/epoch_transition.json'
+
+
+def branch_for_epoch(epoch: int) -> str:
+    if type(epoch) is not int or epoch < 1:
+        raise ValueError(f'invalid verification epoch: {epoch!r}')
+    return f'prism/verification/epoch-{epoch}'
+
+
+def _encoded_branch(epoch: int) -> str:
+    return branch_for_epoch(epoch).replace('/', '%2F')
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -38,15 +51,16 @@ def _public_branch(endpoint):
         return raw
 
 
-def remote_head(repo, *, ci=False):
+def remote_head(repo, *, epoch=1, ci=False):
     if type(repo) is not int or repo <= 0:
         raise ValueError('invalid verification repository ID')
+    branch_name = branch_for_epoch(int(epoch))
     if ci:
         if str(repo) != os.environ.get('GITHUB_REPOSITORY_ID'):
             raise ValueError('wrong Work PR repository')
         return commit_sha(os.environ.get('PRISM_VERIFICATION_HEAD', ''))
     # Resolve a numeric repository, never a PR-supplied remote or shell command.
-    endpoint = f'repositories/{repo}/branches/prism%2Fverification%2Fepoch-1'
+    endpoint = f'repositories/{repo}/branches/{_encoded_branch(int(epoch))}'
     try:
         raw = subprocess.run(['gh', 'api', '--hostname', 'github.com', endpoint],
                              capture_output=True, timeout=30, check=True).stdout
@@ -58,13 +72,13 @@ def remote_head(repo, *, ci=False):
         except OSError as error:
             raise ValueError('public lookup unavailable; private projects require repository Contents read access') from error
     payload = parse_json(raw)
-    if (not isinstance(payload, dict) or payload.get('protected') is not True or payload.get('name') != BRANCH
+    if (not isinstance(payload, dict) or payload.get('protected') is not True or payload.get('name') != branch_name
             or not isinstance(payload.get('commit'), dict) or not isinstance(payload['commit'].get('sha'), str)):
         raise ValueError('protected verification branch unavailable')
     return commit_sha(payload['commit']['sha'])
 
 
-def _verify(root, head, repo, signer, frozen=None):
+def _verify(root, head, repo, signer, frozen=None, *, expected_epoch=1):
     files = Revision.at(root, head).read_head()
     if RECORD not in files or any(k not in (RECORD, PLAN) and not k.startswith('verify/') for k in files):
         raise ValueError('invalid verification distribution tree')
@@ -74,7 +88,7 @@ def _verify(root, head, repo, signer, frozen=None):
         raise ValueError('verification signer differs from HG1')
     _verify_bytes(public, canonical(row), envelope['signature'])
     if (row['schema'] != 'prism.verification-release/v1' or row['repository_id'] != repo
-            or row['epoch'] != 1 or (frozen and row['frozen_commit'] != frozen)
+            or row['epoch'] != int(expected_epoch) or (frozen and row['frozen_commit'] != frozen)
             or row['oracle_tree_sha256'] != oracle_tree_digest(files)
             or row['plan_sha256'] != digest(parse_json(files[PLAN]))
             or row['generation'] != len(row['amendments']) or row['generation'] > 5):
@@ -106,37 +120,95 @@ def _transition(before, after, record, dag):
         raise ValueError('amendment did not invalidate all affected nodes')
 
 
+def _verified_generation_chain(root, head, repo, signer, expected_epoch, source=None):
+    """Verify the entire signed release chain from Gen-N back to Gen-0 and return per-generation snapshots (P1-19)."""
+    row, published = _verify(root, head, repo, signer, source, expected_epoch=expected_epoch)
+    frozen_src = commit_sha(row['frozen_commit'])
+    original = Revision.at(root, frozen_src).read_head()
+    orig_plan = parse_json(original[PLAN])
+    chain_entries = [(row, published)]
+    current, next_files = row, published
+    while current['generation']:
+        parent, prior_files = _verify(root, commit_sha(current['previous']), repo, signer, frozen_src, expected_epoch=expected_epoch)
+        record = current['amendments'][-1]
+        if (parent['toolchain_sha256'] != current['toolchain_sha256']
+                or parent['hg1_manifest_sha256'] != current['hg1_manifest_sha256']
+                or parent['amendments'] != current['amendments'][:-1] or record['epoch'] != expected_epoch
+                or record['frozen_commit'] != frozen_src or record['base_oracle_tree_sha256'] != parent['oracle_tree_sha256']
+                or record['new_oracle_tree_sha256'] != current['oracle_tree_sha256']
+                or record.get('new_plan_sha256', parent['plan_sha256']) != current['plan_sha256']):
+            raise ValueError('verification history does not extend approved generation')
+        _transition(prior_files, next_files, record, compile_dag(parse_dag(original['governance/dag.yaml'])))
+        chain_entries.append((parent, prior_files))
+        current, next_files = parent, prior_files
+    if (current['plan_sha256'] != digest(orig_plan) or current['oracle_tree_sha256'] != oracle_tree_digest(original)
+            or len(row['amendments']) > orig_plan.get('max_oracle_amendments', 3)):
+        raise ValueError('verification history not anchored in HG1')
+    chain_entries.reverse()
+    snapshots: list[dict[str, bytes]] = []
+    for _ent_row, ent_pub in chain_entries:
+        snap = {k: v for k, v in original.items() if not k.startswith('verify/')}
+        snap.update({k: v for k, v in ent_pub.items() if k != RECORD})
+        snapshots.append(snap)
+    return row, published, original, chain_entries[0][0], snapshots
+
+
+def _matching_synced_generation(files: dict[str, bytes], snapshots: list[dict[str, bytes]]) -> int | None:
+    """Return generation index iff every governance/ and verify/ file matches that signed generation."""
+    for idx in range(len(snapshots) - 1, -1, -1):
+        snap = snapshots[idx]
+        if all(
+            files.get(k) == snap.get(k)
+            for k in (set(files) | set(snap))
+            if k.startswith(('governance/', 'verify/'))
+        ):
+            return idx
+    return None
+
+
+def is_authenticated_amendment_sync_pr(root, base_files, merge_files, base_sha, changed) -> bool:
+    """Return True iff the PR syncs main cleanly to the signed tip verification release (P1-19)."""
+    if any(p.startswith('workspace/cells/') for p in changed):
+        return False
+    if 'design_contract' not in parse_json(base_files[PLAN]):
+        return False
+    base_plan = parse_json(base_files[PLAN])
+    epoch = int(base_plan['epoch'])
+    repo, signer = anchor(base_plan, None)
+    head = remote_head(repo, epoch=epoch, ci=True)
+    row, _pub, _orig, _gen0, snapshots = _verified_generation_chain(root, head, repo, signer, epoch)
+    if row['generation'] < 1:
+        return False
+    g_base = _matching_synced_generation(base_files, snapshots)
+    if g_base is None or g_base >= row['generation']:
+        return False
+    g_merge = _matching_synced_generation(merge_files, [snapshots[-1]])
+    if g_merge != 0:
+        return False
+    non_gov_ver_changed = [
+        k for k in changed if not k.startswith(('governance/', 'verify/'))
+    ]
+    return not non_gov_ver_changed
+
+
 def resolve(root, files, frozen, repository=None, *, ci=False, folder=None, fingerprint=None, revision=None, for_amendment=False):
     plan = parse_json(files[PLAN])
+    epoch = int(plan['epoch'])
+    require_chip_release_epoch(epoch, plan)
     repo, signer = anchor(plan, repository)
-    head = remote_head(repo, ci=ci)
-    row, published = _verify(root, head, repo, signer, None if ci else frozen)
+    head = remote_head(repo, epoch=epoch, ci=ci)
+    row, published, original, gen0, snapshots = _verified_generation_chain(
+        root, head, repo, signer, epoch, None if ci else frozen,
+    )
     if row.get('qualified') is not True and not (for_amendment and not ci):
         raise ValueError('verification release failed qualification; a signed correction is required')
     source = commit_sha(row['frozen_commit'])
     if ci:
         git(root, 'merge-base', '--is-ancestor', source, frozen)
-        original = Revision.at(root, source).read_head()
-        if any(files.get(k) != original.get(k) for k in set(files) | set(original)
-               if k.startswith(('governance/', 'verify/'))):
+        if _matching_synced_generation(files, snapshots) is None:
             raise ValueError('Work PR base differs from HG1 governance')
         files = original
-    current, next_files = row, published
-    while current['generation']:
-        parent, prior_files = _verify(root, commit_sha(current['previous']), repo, signer, source)
-        record = current['amendments'][-1]
-        if (parent['toolchain_sha256'] != current['toolchain_sha256']
-                or parent['hg1_manifest_sha256'] != current['hg1_manifest_sha256']
-                or parent['amendments'] != current['amendments'][:-1] or record['epoch'] != 1
-                or record['frozen_commit'] != source or record['base_oracle_tree_sha256'] != parent['oracle_tree_sha256']
-                or record['new_oracle_tree_sha256'] != current['oracle_tree_sha256']
-                or record.get('new_plan_sha256', parent['plan_sha256']) != current['plan_sha256']):
-            raise ValueError('verification history does not extend approved generation')
-        _transition(prior_files, next_files, record, compile_dag(parse_dag(files['governance/dag.yaml'])))
-        current, next_files = parent, prior_files
-    if (current['plan_sha256'] != digest(plan) or current['oracle_tree_sha256'] != oracle_tree_digest(files)
-            or len(row['amendments']) > plan.get('max_oracle_amendments', 3)):
-        raise ValueError('verification history not anchored in HG1')
+        plan = parse_json(original[PLAN])
     if not ci:
         local = os.environ.get('PRISM_AMENDMENTS_FOLDER')
         if not local:
@@ -147,7 +219,7 @@ def resolve(root, files, frozen, repository=None, *, ci=False, folder=None, fing
             raise ValueError('unavailable or alternate verification ledger')
         if fingerprint and fingerprint != signer:
             raise ValueError('signer override not allowed')
-        approved = load_verified_amendments(path, frozen_commit=source, epoch=1, expected_signer_fingerprint=signer)
+        approved = load_verified_amendments(path, frozen_commit=source, epoch=epoch, expected_signer_fingerprint=signer)
         if approved != row['amendments']:
             raise ValueError('verification synchronization pending')
     if revision and revision != head:
@@ -157,7 +229,7 @@ def resolve(root, files, frozen, repository=None, *, ci=False, folder=None, fing
     selected = {k: v for k, v in files.items() if not k.startswith('verify/')}
     selected.update({k: v for k, v in published.items() if k != RECORD})
     check_toolchain(row, selected)
-    return dict(head=head, record=row, files=selected, ci=ci, initial_cert=current["qualification_sha256"])
+    return dict(head=head, record=row, files=selected, ci=ci, initial_cert=gen0["qualification_sha256"])
 
 
 def check_toolchain(row, files, env=None):
@@ -178,13 +250,13 @@ def check_current(release):
 def _recheck(release):
     if release:
         check_toolchain(release['record'], release['files'])
-    if release and not release['ci'] and remote_head(release['record']['repository_id']) != release['head']:
+    if release and not release['ci'] and remote_head(release['record']['repository_id'], epoch=int(release['record']['epoch'])) != release['head']:
         raise GenerationChanged('verification generation changed during execution')
     if release and not release['ci']:
         row = release['record']
         signer = anchor(parse_json(release['files'][PLAN]))[1]
         if load_verified_amendments(Path(os.environ['PRISM_AMENDMENTS_FOLDER']), frozen_commit=row['frozen_commit'],
-                                    epoch=1, expected_signer_fingerprint=signer) != row['amendments']:
+                                    epoch=int(row['epoch']), expected_signer_fingerprint=signer) != row['amendments']:
             raise GenerationChanged('amendment approved during execution')
 
 
@@ -197,19 +269,21 @@ def cancel_pending(root, folder, frozen, target, reason):
     if not reason or not reason.strip() or Path(os.environ.get('PRISM_AMENDMENTS_FOLDER') or '/').resolve() != folder.resolve():
         raise ValueError('cancel requires a reason and the configured amendments folder')
     plan = parse_json(Revision.at(root, commit_sha(frozen)).read_head()[PLAN])
+    epoch = int(plan['epoch'])
+    require_chip_release_epoch(epoch, plan)
     repo, signer = anchor(plan)
-    head = remote_head(repo)
-    published, _ = _verify(root, head, repo, signer, frozen)
+    head = remote_head(repo, epoch=epoch)
+    published, _ = _verify(root, head, repo, signer, frozen, expected_epoch=epoch)
     history = load_verified_amendments(folder, expected_signer_fingerprint=signer, history=True)
-    active = [r for r in _effective_history(history) if r['frozen_commit'] == frozen and r['epoch'] == 1]
+    active = [r for r in _effective_history(history) if r['frozen_commit'] == frozen and r['epoch'] == epoch]
     if (not active or published['amendments'] != active[:-1] or
             digest(active[-1]) != hex_digest(target, 'pending amendment') or
             active[-1]['base_oracle_tree_sha256'] != published['oracle_tree_sha256']):
         raise ValueError('target must be the single unpublished amendment after the current release')
-    record = dict(schema=CANCEL_SCHEMA, frozen_commit=frozen, epoch=1, cancelled_sha256=target,
+    record = dict(schema=CANCEL_SCHEMA, frozen_commit=frozen, epoch=epoch, cancelled_sha256=target,
                   reason=reason, previous_release=head, cancelled_at=int(time()), ledger_seq=len(history) + 1,
                   prev_entry_sha256=digest(history[-1]))
-    if head != remote_head(repo):
+    if head != remote_head(repo, epoch=epoch):
         raise ValueError('verification release changed during cancellation')
     return _append_signed(folder, record, signer)
 
@@ -223,18 +297,20 @@ def export(root, frozen, revision, folder, output, qualification, previous=None,
     original = Revision.at(root, commit_sha(frozen)).read_head()
     files = Revision.at(root, commit_sha(revision)).read_head()
     plan = parse_json(original[PLAN])
+    epoch = int(plan['epoch'])
+    require_chip_release_epoch(epoch, plan)
     repo, signer = anchor(plan)
     from .approval import verify_oracle_freeze
     approved_subject = verify_oracle_freeze(root, repo, frozen)
     if approved_subject.get('hg1_manifest_sha256') != digest(hg1_manifest):
         raise ValueError('publication requires the active HG1 manifest')
-    approved = load_verified_amendments(folder, frozen_commit=frozen, epoch=1, expected_signer_fingerprint=signer)
+    approved = load_verified_amendments(folder, frozen_commit=frozen, epoch=epoch, expected_signer_fingerprint=signer)
     expected = digest(plan)
     tree = oracle_tree_digest(original)
     if approved:
-        if remote_head(repo) != previous:
+        if remote_head(repo, epoch=epoch) != previous:
             raise ValueError('previous verification release is no longer current')
-        last, prior = _verify(root, commit_sha(previous), repo, signer, frozen)
+        last, prior = _verify(root, commit_sha(previous), repo, signer, frozen, expected_epoch=epoch)
         if last['hg1_manifest_sha256'] != digest(hg1_manifest) or last['amendments'] != approved[:-1]:
             raise ValueError('wrong previous release')
         _transition(prior, files, approved[-1], compile_dag(parse_dag(original['governance/dag.yaml'])))
@@ -269,7 +345,7 @@ def export(root, frozen, revision, folder, output, qualification, previous=None,
     if not approved:
         from .release_qualification import initialize
         initialize(root, frozen, repo, plan)
-    row = dict(qualified=qualified, toolchain_sha256=pin, schema='prism.verification-release/v1', repository_id=repo, epoch=1, frozen_commit=frozen,
+    row = dict(qualified=qualified, toolchain_sha256=pin, schema='prism.verification-release/v1', repository_id=repo, epoch=epoch, frozen_commit=frozen,
                generation=len(approved), previous=previous, plan_sha256=expected, hg1_manifest_sha256=digest(hg1_manifest),
                oracle_tree_sha256=tree, qualification_sha256=cert, amendments=approved)
     public = ' '.join((folder/'oracle-amendment-signer.pub').read_text().split()[:2])
@@ -285,3 +361,151 @@ def export(root, frozen, revision, folder, output, qualification, previous=None,
             dst.write_bytes(data)
     (output/RECORD).write_bytes(canonical(dict(record=row, public_key=public, signature=signature)))
     return row
+
+
+def classify_ci_pr(
+    root: Path,
+    *,
+    base_sha: str,
+    head_sha: str,
+    merge_sha: str,
+    repo_id: int,
+    prism_frozen: bool,
+    branch_lookup,
+) -> dict:
+    """Classify a GitHub PR with 6-way binding into Work, Oracle Amendment, or signed Epoch transition (Fix 3.4).
+
+    `branch_lookup(epoch: int) -> dict | None` returns GitHub protected branch metadata or None on HTTP 404.
+    Never trusts the PR head to select its own Epoch or verification signer key.
+    """
+    base_rev = commit_sha(base_sha)
+    commit_sha(head_sha)
+    merge_rev = commit_sha(merge_sha)
+    base_files = Revision.at(root, base_rev).read_head()
+    merge_files = Revision.at(root, merge_rev).read_head()
+    if PLAN not in base_files:
+        raise ValueError('missing governance/plan.json on protected base commit')
+    base_plan = parse_json(base_files[PLAN])
+    base_epoch = int(base_plan.get('epoch', 1))
+    require_chip_release_epoch(base_epoch, base_plan)
+
+    changed = sorted(
+        k for k in (set(base_files) | set(merge_files))
+        if base_files.get(k) != merge_files.get(k)
+    )
+    non_work_changes = [k for k in changed if not k.startswith('workspace/cells/')]
+    work_changes = [k for k in changed if k.startswith('workspace/cells/')]
+
+    active_branch = branch_lookup(base_epoch)
+    if active_branch is None:
+        # Pre-freeze L1 on base_epoch (must not touch workspace/cells/).
+        if work_changes:
+            raise ValueError(f'pre-freeze PR cannot modify workspace/cells/ before {branch_for_epoch(base_epoch)} exists')
+        if prism_frozen:
+            raise ValueError(f'PRISM_FROZEN=true but protected {branch_for_epoch(base_epoch)} is missing')
+        return {
+            'pr_kind': 'pre_freeze_l1',
+            'epoch': base_epoch,
+            'branch': branch_for_epoch(base_epoch),
+            'branch_encoded': _encoded_branch(base_epoch),
+            'tip': '',
+        }
+
+    if active_branch.get('protected') is not True or active_branch.get('name') != branch_for_epoch(base_epoch):
+        raise ValueError(f'verification branch {branch_for_epoch(base_epoch)} is not protected')
+    tip = commit_sha((active_branch.get('commit') or {}).get('sha', ''))
+    repo, signer = anchor(base_plan, repo_id)
+    row, _published, retired_frozen_files, _gen0, gen_snapshots = _verified_generation_chain(
+        root, tip, repo, signer, base_epoch,
+    )
+
+    # Case 3: Signed Epoch 1 -> 2 transition / preparation PR (E2-27 allowed, E2-28 spoof blocked, P1-20 all 5 digests).
+    if TRANSITION_CERT in merge_files and base_epoch == 1:
+        next_epoch = 2
+        if work_changes:
+            raise ValueError('Epoch transition PR cannot modify workspace/cells/ before Epoch 2 freeze')
+        if branch_lookup(next_epoch) is not None:
+            raise ValueError('epoch-2 verification branch already exists; transition PR cannot bypass frozen verifier')
+        if prism_frozen:
+            raise ValueError('Epoch transition PR requires PRISM_FROZEN=false after Epoch 1 retirement')
+        envelope = parse_json(merge_files[TRANSITION_CERT])
+        pub_key = envelope.get('public_key')
+        cert = envelope.get('record')
+        sig = envelope.get('signature')
+        # Signer MUST match the PINNED signer on protected BASE_SHA, never a key supplied by the PR.
+        if not isinstance(pub_key, str) or _pub_fingerprint(pub_key) != signer:
+            raise ValueError('epoch transition certificate signer differs from protected base pin')
+        _verify_bytes(pub_key, canonical(cert), sig)
+        if _matching_synced_generation(base_files, gen_snapshots) is None:
+            raise ValueError('protected base governance/plan.json disagrees with active Epoch 1 verification release')
+        retired_frozen_plan = parse_json(retired_frozen_files[PLAN])
+        if 'governance/contract.json' not in retired_frozen_files:
+            raise ValueError('retired Epoch 1 frozen commit missing governance/contract.json')
+        retired_frozen_contract = parse_json(retired_frozen_files['governance/contract.json'])
+        retired_contract_sha = digest(retired_frozen_contract)
+        from prism_core.chip_epoch import verify_epoch_lineage_bindings
+        validate_epoch_transition_cert(
+            cert,
+            expected_repo_id=repo,
+            expected_from_epoch=1,
+            expected_to_epoch=2,
+            expected_frozen_commit=row['frozen_commit'],
+            expected_plan_sha256=digest(retired_frozen_plan),
+            expected_contract_sha256=retired_contract_sha,
+        )
+        # Ensure base_SHA actually descends from the retired Epoch 1 frozen commit.
+        git(root, 'merge-base', '--is-ancestor', row['frozen_commit'], base_rev)
+        merge_plan = parse_json(merge_files[PLAN]) if PLAN in merge_files else {}
+        if merge_plan.get('epoch') != 2:
+            raise ValueError('Epoch transition PR must target governance/plan.json epoch=2')
+        require_chip_release_epoch(2, merge_plan)
+        verify_epoch_lineage_bindings(
+            merge_plan['epoch_lineage'],
+            parent_hg2_ballot_sha256=cert['parent_hg2_ballot_sha256'],
+            parent_hg2_manifest_sha256=cert['parent_hg2_manifest_sha256'],
+            prior_frozen_commit=cert['retired_frozen_commit'],
+            prior_plan_sha256=cert['retired_plan_sha256'],
+            prior_contract_sha256=retired_contract_sha,
+        )
+        return {
+            'pr_kind': 'epoch_transition_pr',
+            'epoch': 2,
+            'from_epoch': 1,
+            'branch': branch_for_epoch(2),
+            'branch_encoded': _encoded_branch(2),
+            'tip': '',
+            'retired_tip': tip,
+            'retired_frozen_commit': row['frozen_commit'],
+        }
+
+    # Case 2: Oracle Amendment PR (must match exact tip signed generation over synced base; P1-19).
+    if non_work_changes and not work_changes and row['generation'] >= 1:
+        g_base = _matching_synced_generation(base_files, gen_snapshots)
+        g_merge = _matching_synced_generation(merge_files, [gen_snapshots[-1]])
+        if (g_base is not None and g_base < row['generation'] and g_merge == 0
+                and all(k.startswith(('governance/', 'verify/')) for k in non_work_changes)):
+            return {
+                'pr_kind': 'oracle_amendment_pr',
+                'epoch': base_epoch,
+                'branch': branch_for_epoch(base_epoch),
+                'branch_encoded': _encoded_branch(base_epoch),
+                'tip': tip,
+            }
+
+    # Case 1: Normal Work PR (workspace/cells/** only, protected base matches any signed generation; P1-19).
+    if non_work_changes:
+        raise ValueError(
+            f'non-Work files changed on protected {branch_for_epoch(base_epoch)}: {non_work_changes[:5]}'
+        )
+    if 'design_contract' not in base_plan:
+        raise ValueError('protected base governance/plan.json missing design_contract')
+    if _matching_synced_generation(base_files, gen_snapshots) is None:
+        raise ValueError('Work PR base differs from HG1 governance')
+    git(root, 'merge-base', '--is-ancestor', row['frozen_commit'], base_rev)
+    return {
+        'pr_kind': 'work_pr',
+        'epoch': base_epoch,
+        'branch': branch_for_epoch(base_epoch),
+        'branch_encoded': _encoded_branch(base_epoch),
+        'tip': tip,
+    }

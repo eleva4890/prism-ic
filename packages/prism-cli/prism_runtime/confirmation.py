@@ -126,13 +126,17 @@ def _v1_subject(
     ralplan_path: Path,
     hg1_manifest_path: Path,
     intent_path: Path | None = None,
+    epoch_handoff_path: Path | None = None,
     skip_interview: bool = False,
     review_card: dict | None = None,
     approving: bool = False,
+    ledger_folder: Path | None = None,
+    prior_vote: dict | None = None,
 ):
     from prism_core.pre_hg1 import evaluate_pre_hg1_gate, synthesize_skipped_intent
     from prism_core.review_facts import manifest_review
     from .pre_hg1_runner import compute_pre_hg1_snapshot_sha256
+    from .git_snapshot import Revision
 
     release.verify_local(root, engine, revision, ci)
     require_external(root, l1_report_path)
@@ -140,10 +144,13 @@ def _v1_subject(
     require_external(root, hg1_manifest_path)
     if intent_path is not None:
         require_external(root, intent_path)
+    if epoch_handoff_path is not None:
+        require_external(root, epoch_handoff_path)
 
     l1 = load_json(l1_report_path)
     ralplan = load_json(ralplan_path)
     hg1_manifest = load_json(hg1_manifest_path)
+    epoch_handoff = load_json(epoch_handoff_path) if epoch_handoff_path is not None else None
 
     source = Source.current(root)
     head = source.head
@@ -158,7 +165,51 @@ def _v1_subject(
     nodes = compile_dag(parse_dag(files['governance/dag.yaml']))
     budget = parse_quantities(files['governance/budget.yaml'])
     raw_plan = parse_json(files['governance/plan.json'])
-    plan_sha = validate_plan(raw_plan, nodes, budget)
+    plan_epoch = int(raw_plan.get('epoch', 1))
+    plan_sha = validate_plan(raw_plan, nodes, budget, epoch=plan_epoch)
+    prior_files = None
+    prior_dag_nodes = None
+    current_dag_nodes = None
+    parent_hg2_ballot_sha = None
+    if ledger_folder is not None:
+        min_ep = personal.minimum_permitted_epoch(ledger_folder)
+        if plan_epoch < min_ep:
+            raise ValueError(
+                f'PND-MACRO-EPOCH: Epoch {plan_epoch} authority is retired (minimum permitted Epoch is {min_ep})'
+            )
+    if plan_epoch == 2:
+        from prism_core.plan import require_chip_release_epoch
+        require_chip_release_epoch(2, raw_plan)
+        if ledger_folder is not None:
+            tr = personal.load_active_epoch_transition(ledger_folder, to_epoch=2, require_completed=True)
+            parent_hg2_ballot_sha = str(tr['hg2_ballot_sha256'])
+            if raw_plan['epoch_lineage']['parent_hg2_ballot_sha256'] != parent_hg2_ballot_sha:
+                raise ValueError('Epoch 2 plan.epoch_lineage disagrees with committed Epoch transition record')
+            if not personal.has_active_epoch_transition_vote(
+                ledger_folder, owner, hg2_ballot_sha256=parent_hg2_ballot_sha,
+            ):
+                raise ValueError('Epoch 2 HG1 requires prior EpochTransition event in Personal ledger')
+            if not approval.verify_prior_attestations_revoked(
+                ledger_folder,
+                retired_decision_sha256=tr.get('retired_decision_sha256'),
+                retired_subject_sha256=tr.get('retired_subject_sha256'),
+                prior_max_epoch=1,
+            ):
+                raise ValueError('PND-MACRO-EPOCH: prior Epoch 1 Worker attestations are not fully revoked')
+            if epoch_handoff is None:
+                epoch_handoff = dict(tr['handoff'])
+            elif digest(epoch_handoff) != digest(tr['handoff']):
+                raise ValueError('provided epoch_handoff.json disagrees with committed Epoch transition record')
+        prior_commit = raw_plan['epoch_lineage']['prior_frozen_commit']
+        prior_frozen_files = Revision.at(root, prior_commit).read_head()
+        from .epoch_transition import resolve_prior_closure_files
+        prior_files = resolve_prior_closure_files(root, epoch_handoff, prior_frozen_files)
+        if prior_files is not None and 'governance/dag.yaml' in prior_files:
+            prior_dag_nodes = compile_dag(parse_dag(prior_files['governance/dag.yaml']))
+        current_dag_nodes = nodes
+    elif plan_epoch > 2:
+        from prism_core.plan import require_chip_release_epoch
+        require_chip_release_epoch(plan_epoch, raw_plan)
     if approving and 'design_contract' not in raw_plan:
         raise ValueError('HG1 freeze requires governance/plan.json design_contract; run preparation before approval')
     if 'design_contract' in raw_plan:
@@ -237,6 +288,11 @@ def _v1_subject(
         contract=contract,
         models=models,
         expected_snapshot_sha256=snap_sha,
+        epoch_handoff=epoch_handoff,
+        prior_files=prior_files,
+        current_files=files if prior_files is not None else None,
+        prior_dag_nodes=prior_dag_nodes,
+        current_dag_nodes=current_dag_nodes,
         spec_traceability=spec_traceability,
         interview_skipped=eff_skip,
     )
@@ -285,6 +341,7 @@ def _v1_subject(
         'schema': 'prism.personal-hg1-subject/v1', 'domain': 'undine', 'ci': ci_ref,
         'hg1': {
             'gate_type': 'hg1_skeleton', 'epoch': int(raw_plan.get('epoch', 1)),
+            **({'parent_hg2_ballot_sha256': parent_hg2_ballot_sha} if parent_hg2_ballot_sha else {}),
             'contract_sha256': digest(contract), 'plan_sha256': plan_sha,
             'oracle_tree_sha256': l1['oracle_tree_sha256'],
             'l1_measurement_sha256': l1['measurement_sha256'],
@@ -316,6 +373,7 @@ def inspect_v1_subject(
     ralplan_path: Path,
     hg1_manifest_path: Path,
     intent_path: Path | None = None,
+    epoch_handoff_path: Path | None = None,
     skip_interview: bool = False,
     decision: str = 'Approve',
     method: str | None = None,
@@ -328,6 +386,7 @@ def inspect_v1_subject(
     ralplan_path = ralplan_path.resolve(strict=True)
     hg1_manifest_path = hg1_manifest_path.resolve(strict=True)
     eff_intent = intent_path.resolve(strict=True) if intent_path is not None else None
+    eff_handoff = epoch_handoff_path.resolve(strict=True) if epoch_handoff_path is not None else None
     with personal.locked(root, repo_id, mode='chip') as (folder, owner):
         if method is not None:
             _require_method(owner, method)
@@ -338,7 +397,8 @@ def inspect_v1_subject(
             owner, root, engine, revision, ci, l1_report_path,
             ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
             review_card=review_card,
-            intent_path=eff_intent, skip_interview=skip_interview,
+            intent_path=eff_intent, epoch_handoff_path=eff_handoff,
+            skip_interview=skip_interview, ledger_folder=folder, prior_vote=prior,
         )
         seq = prior['sequence'] + 1 if prior else 1
         sub_sha = digest(subject)
@@ -396,6 +456,7 @@ def _confirm_v1_impl(
     ralplan_path: Path,
     hg1_manifest_path: Path,
     intent_path: Path | None = None,
+    epoch_handoff_path: Path | None = None,
     skip_interview: bool = False,
     prompt,
     authenticate,
@@ -408,6 +469,7 @@ def _confirm_v1_impl(
     ralplan_path = ralplan_path.resolve(strict=True)
     hg1_manifest_path = hg1_manifest_path.resolve(strict=True)
     eff_intent = intent_path.resolve(strict=True) if intent_path is not None else None
+    eff_handoff = epoch_handoff_path.resolve(strict=True) if epoch_handoff_path is not None else None
     with personal.locked(root, repo_id, mode='chip') as (folder, owner):
         _require_method(owner, method)
         last, seen, _ = personal.history(folder, owner)
@@ -419,7 +481,9 @@ def _confirm_v1_impl(
             owner, root, engine, revision, ci, l1_report_path,
             ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
             review_card=review_card,
-            intent_path=eff_intent, skip_interview=skip_interview, approving=decision == "Approve",
+            intent_path=eff_intent, epoch_handoff_path=eff_handoff,
+            skip_interview=skip_interview, approving=decision == "Approve",
+            ledger_folder=folder, prior_vote=prior,
         )
         if subject['ci']['base_sha'] in seen:
             raise ValueError('HG1 already decided on this base')
@@ -443,10 +507,14 @@ def _confirm_v1_impl(
     bundle = _authenticate(owner, ballot, card, proof, manifest_sha, authenticate)
     with personal.locked(root, repo_id, mode='chip') as (folder, current):
         _require_method(current, method)
+        cur_last, _, _ = personal.history(folder, current)
+        cur_prior = cur_last['response']['signed'] if cur_last else None
         cur_subject, _, _, _ = _v1_subject(
             current, root, engine, revision, ci, l1_report_path,
             ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
-            intent_path=eff_intent, skip_interview=skip_interview, approving=decision == "Approve",
+            intent_path=eff_intent, epoch_handoff_path=eff_handoff,
+            skip_interview=skip_interview, approving=decision == "Approve",
+            ledger_folder=folder, prior_vote=cur_prior,
         )
         if canonical(cur_subject) != canonical(subject):
             raise ValueError('HG1 changed during confirmation')
@@ -467,6 +535,7 @@ def confirm_v1_strict(
     ralplan_path: Path,
     hg1_manifest_path: Path,
     intent_path: Path | None = None,
+    epoch_handoff_path: Path | None = None,
     skip_interview: bool = False,
     prompt,
     authenticate,
@@ -475,7 +544,8 @@ def confirm_v1_strict(
     return _confirm_v1_impl(
         root, repo_id, engine, revision, ci, l1_report_path, decision,
         ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
-        intent_path=intent_path, skip_interview=skip_interview,
+        intent_path=intent_path, epoch_handoff_path=epoch_handoff_path,
+        skip_interview=skip_interview,
         prompt=prompt, authenticate=authenticate, method=hg1.YUBIKEY,
     )
 
@@ -492,6 +562,7 @@ def confirm_v1_trustful(
     ralplan_path: Path,
     hg1_manifest_path: Path,
     intent_path: Path | None = None,
+    epoch_handoff_path: Path | None = None,
     skip_interview: bool = False,
     prompt,
     authenticate,
@@ -500,7 +571,8 @@ def confirm_v1_trustful(
     return _confirm_v1_impl(
         root, repo_id, engine, revision, ci, l1_report_path, decision,
         ralplan_path=ralplan_path, hg1_manifest_path=hg1_manifest_path,
-        intent_path=intent_path, skip_interview=skip_interview,
+        intent_path=intent_path, epoch_handoff_path=epoch_handoff_path,
+        skip_interview=skip_interview,
         prompt=prompt, authenticate=authenticate, method=hg1.TRUSTFUL,
     )
 

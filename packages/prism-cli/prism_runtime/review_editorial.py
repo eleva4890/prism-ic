@@ -68,7 +68,10 @@ def tasks(view, ssot, manifest, audit):
             kind = 'unknown'
         if active:
             counts[kind] += 1
-        items.append(dict(ref=ref, role=role, active=active, kind=kind, record=r, note=n))
+        # P2-02: Never backfill an unassigned finding from unlinked candidate waivers.
+        raw_wid = r.get('waiver_id') if isinstance(r, dict) else None
+        wid = raw_wid.strip() if isinstance(raw_wid, str) and raw_wid.strip() else None
+        items.append(dict(ref=ref, role=role, active=active, kind=kind, record=r, note=n, waiver_id=wid))
     return items, counts
 
 

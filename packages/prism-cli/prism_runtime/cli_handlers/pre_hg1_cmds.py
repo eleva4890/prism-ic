@@ -280,6 +280,70 @@ def _prior_guards(args: Any):
         return None
 
 
+def _epoch_handoff(args: Any):
+    from ..git_snapshot import require_external
+    path = getattr(args, 'epoch_handoff', None)
+    if path is None:
+        return None
+    require_external(args.root, path)
+    return load_json(path)
+
+
+def _epoch_transition(args: Any) -> int:
+    from ..epoch_transition import run_epoch_transition
+    res = run_epoch_transition(
+        args.root,
+        args.repo_id,
+        hg1_manifest_path=args.hg1_manifest,
+        layer0_path=args.layer0,
+        audit_path=args.audit,
+        evidence_graph_path=args.evidence_graph,
+        amendments_folder=args.amendments_folder,
+        handoff_out=args.handoff_out,
+        transition_cert_out=args.transition_cert_out,
+    )
+    if args.json:
+        print(canonical(res).decode('utf-8'))
+    else:
+        print(
+            f'EPOCH TRANSITION · {res["from_epoch"]} -> {res["to_epoch"]} · {res["status"]} '
+            f'· phase={res["ledger_phase"]} · revoked={res["revoked_attestations"]}'
+        )
+    return 0
+
+
+def _ci_verifier(args: Any) -> int:
+    import json
+    import subprocess
+    from ..verification_release import branch_for_epoch, classify_ci_pr
+
+    def lookup_branch(epoch: int):
+        encoded = branch_for_epoch(epoch).replace('/', '%2F')
+        route = f'repositories/{args.repo_id}/branches/{encoded}'
+        proc = subprocess.run(
+            ['gh', 'api', '--hostname', 'github.com', '-i', route],
+            capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode != 0:
+            if '404' in (proc.stdout.splitlines()[:1] + [''])[0] or 'HTTP 404' in proc.stderr:
+                return None
+            raise ValueError(f'cannot resolve protected branch {branch_for_epoch(epoch)}')
+        body = proc.stdout.split('\r\n\r\n', 1)[-1].split('\n\n', 1)[-1]
+        return json.loads(body)
+
+    res = classify_ci_pr(
+        args.root,
+        base_sha=args.base_sha,
+        head_sha=args.head_sha,
+        merge_sha=args.merge_sha,
+        repo_id=args.repo_id,
+        prism_frozen=(str(args.prism_frozen).lower() == 'true'),
+        branch_lookup=lookup_branch,
+    )
+    print(canonical(res).decode('utf-8'))
+    return 0
+
+
 def _ralplan_check(args: Any) -> int:
     from prism_core.dag import compile_dag
     from prism_core.plan import PLAN_PATH, validate_plan
@@ -308,6 +372,12 @@ def _ralplan_check(args: Any) -> int:
             models = prism_cfg['models']
 
     prior_guards = _prior_guards(args)
+    epoch_handoff = _epoch_handoff(args)
+    prior_files = None
+    if isinstance(plan, dict) and plan.get('epoch') == 2 and isinstance(plan.get('epoch_lineage'), dict):
+        p_commit = plan['epoch_lineage'].get('prior_frozen_commit')
+        if isinstance(p_commit, str) and len(p_commit) == 40:
+            prior_files = Revision.at(args.root, p_commit).read_head()
     if str(args.ralplan) == '-':
         raw_ralplan = sys.stdin.buffer.read(4 * 1024 * 1024 + 1)
         if len(raw_ralplan) > 4 * 1024 * 1024:
@@ -350,6 +420,9 @@ def _ralplan_check(args: Any) -> int:
         models=models,
         expected_snapshot_sha256=snap_sha,
         prior_guards=prior_guards,
+        epoch_handoff=epoch_handoff,
+        prior_files=prior_files,
+        current_files=files if prior_files is not None else None,
         spec_traceability=spec_traceability,
         max_ambiguity_permille=args.max_ambiguity_permille,
         min_dimension_clarity_permille=args.min_dimension_clarity_permille,
@@ -385,33 +458,49 @@ def _hg1_dossier(args: Any) -> int:
         m_doc = load_json(args.models)
         models = m_doc['models'] if isinstance(m_doc, dict) and 'models' in m_doc else m_doc
     prior_guards = _prior_guards(args)
+    epoch_handoff = _epoch_handoff(args)
     priors = load_json(args.bayesian_priors) if args.bayesian_priors is not None else None
     extra_vis: dict[str, str] = {}
     if args.visuals_dir is not None and args.visuals_dir.is_dir():
         for svg_file in sorted(args.visuals_dir.glob('*.svg')):
             extra_vis[svg_file.name] = svg_file.read_text(encoding='utf-8')
-    bundle = compile_hg1_pdr_bundle(
-        root=args.root,
-        intent_spec=intent,
-        ralplan=ralplan,
-        output_dir=args.output,
-        revision=args.revision,
-        models=models,
-        prior_guards=prior_guards,
-        bayesian_priors=priors,
-        extra_visuals=extra_vis,
-        review_notes=getattr(args, 'review_notes', None),
-        condition_diff=getattr(args, 'condition_diff', None),
-        previous_dossier=getattr(args, 'previous_dossier', None),
-        max_ambiguity_permille=args.max_ambiguity_permille,
-        min_dimension_clarity_permille=args.min_dimension_clarity_permille,
-        min_reserve_permille=args.min_reserve_permille,
-        skip_interview=bool(args.skip_interview),
-        progress_out=args.progress_out,
-    )
+    rn_arg = getattr(args, 'review_notes', None)
+    pre_verified_notes = None
+    if rn_arg is not None:
+        from ..review_links import read_canonical_review_notes_file
+        try:
+            pre_verified_notes = read_canonical_review_notes_file(Path(rn_arg))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f'[--review-notes] {exc}') from exc
+    try:
+        bundle = compile_hg1_pdr_bundle(
+            root=args.root,
+            intent_spec=intent,
+            ralplan=ralplan,
+            output_dir=args.output,
+            revision=args.revision,
+            models=models,
+            prior_guards=prior_guards,
+            epoch_handoff=epoch_handoff,
+            bayesian_priors=priors,
+            extra_visuals=extra_vis,
+            review_notes=None,
+            pre_verified_notes=pre_verified_notes,
+            strict_review_notes=(rn_arg is not None),
+            condition_diff=getattr(args, 'condition_diff', None),
+            previous_dossier=getattr(args, 'previous_dossier', None),
+            max_ambiguity_permille=args.max_ambiguity_permille,
+            min_dimension_clarity_permille=args.min_dimension_clarity_permille,
+            min_reserve_permille=args.min_reserve_permille,
+            skip_interview=bool(args.skip_interview),
+            progress_out=args.progress_out,
+        )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if rn_arg is not None and 'review-notes' in str(exc):
+            raise ValueError(f'[--review-notes] {exc}') from exc
+        raise
     missing = [flag for flag, value in (('--review-notes', args.review_notes), ('--visuals-dir', args.visuals_dir)) if value is None]
     if missing:
-        import sys
         from ..i18n import tr as translate
         print(translate('cli.edit_tip', options=', '.join(missing)), file=sys.stderr)
     ssot = bundle['ssot']
@@ -598,7 +687,7 @@ def _schema_cmd(args: Any) -> int:
         args.validate,
         instance,
         plan=plan,
-        models=models,
+        models=None if chip_review is not None else models,
         work_id=args.work,
         eligible_donors=donors,
         review_context=load_json(args.review_context) if args.review_context is not None and args.validate in ('critic_review', 'challenger_review') else None,
@@ -758,6 +847,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     rp_chk.add_argument('--ralplan', type=Path, required=True, help='Ralplan record JSON (prism.ralplan/v2)')
     rp_chk.add_argument('--models', type=Path, help='optional prism.json or models JSON')
     rp_chk.add_argument('--prior-guards', type=Path, help='optional prior Epoch macro_compiled_guards.json')
+    rp_chk.add_argument('--epoch-handoff', type=Path, help='optional authenticated Epoch 1 -> 2 handoff JSON from prism epoch-transition')
     rp_chk.add_argument('--revision', help='Git commit SHA (default: HEAD)')
     rp_chk.add_argument('--max-ambiguity-permille', type=int, default=None)
     rp_chk.add_argument('--min-dimension-clarity-permille', type=int, default=None)
@@ -784,6 +874,7 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h1_doc.add_argument('--ralplan', type=Path, required=True, help='Ralplan record JSON (prism.ralplan/v2)')
     h1_doc.add_argument('--models', type=Path, help='optional prism.json or models JSON')
     h1_doc.add_argument('--prior-guards', type=Path, help='optional prior Epoch macro_compiled_guards.json')
+    h1_doc.add_argument('--epoch-handoff', type=Path, help='optional authenticated Epoch 1 -> 2 handoff JSON from prism epoch-transition')
     h1_doc.add_argument('--bayesian-priors', type=Path, help='optional prior Epoch bayesian_priors.json')
     h1_doc.add_argument('--visuals-dir', type=Path, help='optional directory of custom SVG diagrams')
     h1_doc.add_argument('--revision', help='Git commit SHA (default: HEAD)')
@@ -870,3 +961,26 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     rp_collect.add_argument('--out-dir', type=Path, default=None)
     rp_collect.add_argument('--json', action='store_true')
     rp_collect.set_defaults(handler=_ralplan_cmd)
+
+    et_cmd = parsers['epoch-transition']
+    et_cmd.add_argument('--root', type=Path, default=Path.cwd())
+    et_cmd.add_argument('--repo-id', type=int, required=True)
+    et_cmd.add_argument('--hg1-manifest', type=Path, required=True)
+    et_cmd.add_argument('--layer0', type=Path, required=True)
+    et_cmd.add_argument('--audit', type=Path, required=True)
+    et_cmd.add_argument('--evidence-graph', type=Path, default=None)
+    et_cmd.add_argument('--amendments-folder', type=Path, default=None)
+    et_cmd.add_argument('--handoff-out', type=Path, default=None)
+    et_cmd.add_argument('--transition-cert-out', type=Path, default=None)
+    et_cmd.add_argument('--json', action='store_true')
+    et_cmd.set_defaults(handler=_epoch_transition)
+
+    cv_cmd = parsers['ci-verifier']
+    cv_cmd.add_argument('--root', type=Path, required=True)
+    cv_cmd.add_argument('--repo-id', type=int, required=True)
+    cv_cmd.add_argument('--base-sha', required=True)
+    cv_cmd.add_argument('--head-sha', required=True)
+    cv_cmd.add_argument('--merge-sha', required=True)
+    cv_cmd.add_argument('--prism-frozen', default='false')
+    cv_cmd.add_argument('--json', action='store_true', default=True)
+    cv_cmd.set_defaults(handler=_ci_verifier)
