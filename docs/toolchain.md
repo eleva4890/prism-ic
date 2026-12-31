@@ -81,6 +81,32 @@ Set the protected administrator variables `PRISM_CI_SHA` (trusted reusable workf
 
 Provision the PDK, tools and libraries in dedicated versioned directories. Verify that the disposable Linux runner supports `bwrap`. Keep credentials, signing keys and ledgers outside the sandbox. If the smoke test and execution resolve different versions, check PATH, installation roots and libraries before retrying.
 
+### Disposable Self-Hosted JIT EDA Runner
+
+To run `prism-chip-gate.yml` on a generic derived chip without exposing persistent credentials or relying on bare hosted runners, compile a lock from the pinned commit, build sealed `proxy` + `eda-runner` container images, and supply a single-use JIT runner per queued PR job:
+
+```bash
+# 1. Compile toolchain.lock.json from the pinned base commit (read-only on chip repo)
+prism toolchain plan --root "$CHIP" --revision "$BASE_SHA" --lock-out "$LOCK_PATH"
+
+# 2. Build hardened disposable images + offline bwrap/read-only probe + runner profile JSON
+bash tools/worker/build-eda-runner.sh --lock "$LOCK_PATH" --downloads "$DOWNLOADS" \
+  --output-profile "$PROFILE_PATH" --engine-sha "$ENGINE_SHA" --ci-sha "$CI_SHA"
+
+# 3. Qualify offline, preflight repo variables, supply one queued PR run, or re-verify logs
+python3 -B ci/chip_runner.py --profile "$PROFILE_PATH" --profile-sha256 "$PROFILE_SHA256" --qualify
+python3 -B ci/chip_runner.py --profile "$PROFILE_PATH" --profile-sha256 "$PROFILE_SHA256" \
+  --repository "$REPO" --repo-id "$REPO_ID" --runner-label "$RUNNER_LABEL" --preflight
+python3 -B ci/chip_runner.py --profile "$PROFILE_PATH" --profile-sha256 "$PROFILE_SHA256" \
+  --repository "$REPO" --repo-id "$REPO_ID" --runner-label "$RUNNER_LABEL" \
+  --pr "$PR" --run "$RUN_ID" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" \
+  --merge-sha "$MERGE_SHA" --workflow-sha "$CI_SHA" --pr-kind "$PR_KIND" \
+  --target-lock-sha256 "$LOCK_SHA256" --supply
+```
+
+- `provision-toolchain.sh` records a root-owned read-only lock stamp under `/opt/prism-tools/.prism-toolchain-locks/<lock_sha256>.json` and optionally stages offline wheels under `/opt/prism-tools/wheels/` (`--stage-ci-wheels` / `--stage-ci-pyyaml`).
+- Before measurement, `prism-chip-gate.yml` runs `prism toolchain ci-check`, binding `governance/toolchain.json` (`base_sha` for frozen `work_pr` / `oracle_amendment_pr`; `merge_sha` with trusted `engine/toolchains/recipes/` for `pre_freeze_l1` / `epoch_transition_pr`), the runner lock stamp, `bwrap` isolation, and HG1 `verification.json` `toolchain_sha256`. It emits `PRISM_CHIP_TOOLCHAIN_OK` and passes `PRISM_EXPECTED_TOOLCHAIN_SHA256` to `oracle-dag --pr-merge` so preflight and execution cannot diverge.
+
 ## Qualifying physical checks
 
 Magic may exit successfully and report clean DRC for nearly empty GDS. Check Tcl errors, top cell, expected layer geometry, pins and devices against a known reference. Netgen can report both Circuits match uniquely and Property errors were found. Reject property errors independently.

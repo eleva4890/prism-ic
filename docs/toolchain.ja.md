@@ -81,6 +81,32 @@ prism toolchain check --root "$CHIP"
 
 PDK、ツール、共有ライブラリをチップ管理側で用意し、専用の版別ディレクトリに固定する。ホストの資格情報、管理者鍵、台帳を公開しない。使い捨ての Linux 環境で `bwrap` が動くことを確認する。動作確認と実行で異なる版が選ばれる場合は PATH、導入先、依存ライブラリを揃えて再確認する。
 
+### 使い捨て Self-hosted JIT EDA Runner の供給
+
+永続資格情報や EDA/PDK 不在の標準ホストランナーに依存せず汎用チップの `prism-chip-gate.yml` を実行するには、固定コミットから lock を作成し、隔離 `proxy` + `eda-runner` イメージを構築して、PR ジョブごとに単回 JIT ランナーを供給する。
+
+```bash
+# 1. 固定コミットから toolchain.lock.json を作成（チップ内は読取専用）
+prism toolchain plan --root "$CHIP" --revision "$BASE_SHA" --lock-out "$LOCK_PATH"
+
+# 2. 隔離イメージ構築＋オフライン bwrap/読取専用プローブ＋プロファイル JSON 出力
+bash tools/worker/build-eda-runner.sh --lock "$LOCK_PATH" --downloads "$DOWNLOADS" \
+  --output-profile "$PROFILE_PATH" --engine-sha "$ENGINE_SHA" --ci-sha "$CI_SHA"
+
+# 3. オフライン資格確認・設定照合・単回 PR 供給
+python3 -B ci/chip_runner.py --profile "$PROFILE_PATH" --profile-sha256 "$PROFILE_SHA256" --qualify
+python3 -B ci/chip_runner.py --profile "$PROFILE_PATH" --profile-sha256 "$PROFILE_SHA256" \
+  --repository "$REPO" --repo-id "$REPO_ID" --runner-label "$RUNNER_LABEL" --preflight
+python3 -B ci/chip_runner.py --profile "$PROFILE_PATH" --profile-sha256 "$PROFILE_SHA256" \
+  --repository "$REPO" --repo-id "$REPO_ID" --runner-label "$RUNNER_LABEL" \
+  --pr "$PR" --run "$RUN_ID" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" \
+  --merge-sha "$MERGE_SHA" --workflow-sha "$CI_SHA" --pr-kind "$PR_KIND" \
+  --target-lock-sha256 "$LOCK_SHA256" --supply
+```
+
+- `provision-toolchain.sh` はスモーク合格後に `/opt/prism-tools/.prism-toolchain-locks/<lock_sha256>.json`（root 所有・読取専用）を記録し、`--stage-ci-wheels` / `--stage-ci-pyyaml` でオフライン wheel を `/opt/prism-tools/wheels/` に配置する。
+- `prism-chip-gate.yml` は測定前に `prism toolchain ci-check` を実行し、`governance/toolchain.json`（凍結済み `work_pr` / `oracle_amendment_pr` は `base_sha`、`pre_freeze_l1` / `epoch_transition_pr` は信頼レシピのみを使う `merge_sha`）、ランナー lock スタンプ、`bwrap`、HG1 `verification.json` の `toolchain_sha256` を照合して `PRISM_CHIP_TOOLCHAIN_OK` を出力し、`PRISM_EXPECTED_TOOLCHAIN_SHA256` を `oracle-dag --pr-merge` へ引き渡す。
+
 ## 物理検証器の校正
 
 Magic の終了値や DRC 違反ゼロだけでは空に近い GDS を見逃します。Tcl エラー、トップセル、対象層の形状、端子とデバイスの数を小規模な既知回路と照合します。Netgen では Circuits match uniquely と Property errors were found が併記される場合があります。属性不一致は独立して検出してください。

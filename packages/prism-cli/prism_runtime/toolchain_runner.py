@@ -14,17 +14,18 @@ import sys
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from prism_core.canonical import canonical
+from prism_core.canonical import canonical, commit_sha
 from prism_core.toolchain import (
     TOOLCHAIN_PATH,
     compile_toolchain_lock,
     parse_version,
     validate_recipe,
     validate_toolchain_declaration,
+    validate_toolchain_lock_stamp,
     version_satisfies,
 )
 from .documents import load_json, parse_json
-from .git_snapshot import require_external
+from .git_snapshot import Revision, require_external
 from .progress import default_progress_path
 
 _SYSTEM_FALLBACK_BIN = '/usr/local/bin:/usr/bin:/bin'
@@ -816,9 +817,50 @@ def render_spiceinit(pdk_recipe: dict[str, Any], pdk_id: str, pdk_root: str) -> 
     return ('\n'.join(rendered) + '\n') if rendered else ''
 
 
+def compile_snapshot_toolchain_lock(
+    root: Path | str | None,
+    *,
+    revision: str | None = None,
+    files: dict[str, bytes] | None = None,
+    intent_spec: dict[str, Any] | None = None,
+    recipes_dir: Path | str | None = None,
+    engine_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Compile `prism.toolchain-lock/v1` from a pinned Git snapshot or file map using trusted recipes only."""
+    eff_files = files
+    if eff_files is None and revision is not None:
+        if root is None:
+            raise ValueError('root required when compiling toolchain lock from revision')
+        eff_files = Revision.at(Path(root), commit_sha(revision)).read_head()
+    decl = _load_declaration_and_contract(
+        None if eff_files is not None else root,
+        files=eff_files,
+        intent_spec=intent_spec,
+    )
+    recipes = load_recipes(recipes_dir, engine_root=engine_root)
+    return compile_toolchain_lock(decl, recipes)
+
+
+def read_runner_lock_stamp(
+    lock_sha256: str,
+    *,
+    tools_base: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Read and validate an administrator-installed runner lock stamp if present."""
+    t_base = _effective_tools_base(tools_base)
+    stamp_path = t_base / '.prism-toolchain-locks' / f'{lock_sha256}.json'
+    if not stamp_path.is_file():
+        return None
+    if stamp_path.is_symlink():
+        raise ValueError(f'runner lock stamp must not be a symlink: {stamp_path}')
+    doc = load_json(stamp_path)
+    return validate_toolchain_lock_stamp(doc, expected_lock_sha256=lock_sha256)
+
+
 def check_toolchain(
     root: Path | str | None,
     *,
+    revision: str | None = None,
     files: dict[str, bytes] | None = None,
     intent_spec: dict[str, Any] | None = None,
     recipes_dir: Path | str | None = None,
@@ -830,9 +872,14 @@ def check_toolchain(
     skip_contract_crosscheck: bool = False,
 ) -> dict[str, Any]:
     """Verify declared PDK, tools, optional tools, and containers against the current environment."""
+    eff_files = files
+    if eff_files is None and revision is not None:
+        if root is None:
+            raise ValueError('root required when checking toolchain at revision')
+        eff_files = Revision.at(Path(root), commit_sha(revision)).read_head()
     decl = _load_declaration_and_contract(
-        root,
-        files=files,
+        None if eff_files is not None else root,
+        files=eff_files,
         intent_spec=intent_spec,
         skip_contract_crosscheck=skip_contract_crosscheck,
     )
@@ -960,6 +1007,7 @@ def check_toolchain(
 def plan_toolchain(
     root: Path | str,
     *,
+    revision: str | None = None,
     recipes_dir: Path | str | None = None,
     engine_root: Path | str | None = None,
     lock_out: Path | str | None = None,
@@ -969,11 +1017,17 @@ def plan_toolchain(
 ) -> dict[str, Any]:
     """Compute a pinned `toolchain.lock.json` and human-readable install plan without mutating the system."""
     root_path = Path(root).resolve()
-    decl = _load_declaration_and_contract(root_path)
+    rev_sha = commit_sha(revision) if revision is not None else None
+    snap_files = Revision.at(root_path, rev_sha).read_head() if rev_sha is not None else None
+    decl = _load_declaration_and_contract(
+        None if snap_files is not None else root_path,
+        files=snap_files,
+    )
     recipes = load_recipes(recipes_dir, engine_root=engine_root)
     lock = compile_toolchain_lock(decl, recipes)
     chk = check_toolchain(
-        root_path,
+        None if snap_files is not None else root_path,
+        files=snap_files,
         recipes_dir=recipes_dir,
         engine_root=engine_root,
         run_smoke=False,
@@ -1049,7 +1103,7 @@ def plan_toolchain(
     lines.append('sudo なし環境: ~/.local/bin・~/.ciel（ciel enable）・PRISM_PDK_BASE / PRISM_TOOLS_BASE の既存導入も自動検出します')
     lines.append(f'導入後の確認（prism-worker）: prism toolchain check --root "{root_path}"')
 
-    return {
+    out: dict[str, Any] = {
         'schema': 'prism.toolchain-plan/v1',
         'lock_path': str(lock_path),
         'lock_sha256': lock['lock_sha256'],
@@ -1059,6 +1113,9 @@ def plan_toolchain(
         'check': {k: v for k, v in chk.items() if k != 'pdk_recipe'},
         'formatted_text': '\n'.join(lines),
     }
+    if rev_sha is not None:
+        out['revision'] = rev_sha
+    return out
 
 
 def resolve_oracle_toolchain_env(
@@ -1068,6 +1125,7 @@ def resolve_oracle_toolchain_env(
     engine_root: Path | str | None = None,
     tools_base: Path | str | None = None,
     pdk_base: Path | str | None = None,
+    search_path: str | None = None,
 ) -> dict[str, Any] | None:
     """Resolve strict PDK/tool environment, clean PATH, `.spiceinit`, and provenance for `_exec_oracle` (G-06)."""
     if TOOLCHAIN_PATH not in files:
@@ -1080,6 +1138,7 @@ def resolve_oracle_toolchain_env(
         run_smoke=False,
         tools_base=tools_base,
         pdk_base=pdk_base,
+        search_path=search_path,
     )
     if not chk['ok']:
         raise ValueError('declared toolchain check failed before oracle execution:\n' + chk['formatted_text'])

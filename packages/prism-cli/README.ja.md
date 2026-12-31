@@ -74,7 +74,7 @@
 | `pre-hg1-diff` | — | 任意 | 2 コミット間の `governance/`・`verify/` の上限・コーナー・検証定数の差分を機械抽出し緩和を検知（`prism.pre-hg1-diff/v1`） | 読取専用。`--fail-on-relaxation` 指定時は緩和検知で終了コード 2 |
 | `spice-check` | — | 任意 | 回路ファイル（`.spice`/`.cdl`）のドット命令注入・負値・非許可素子を検査（`prism.spice-guard/v1`） | 読取専用。適合で 0、違反で 1 |
 | `schema` | — | 任意 | 全 12 種 AI 出力の構造化 JSON Schema 一覧（`--list`）・出力（`--name`）・二段階検疫（`--validate`） | `--root`/`--work` 指定時は `plan.json` の `write_scope` や割当モデルを動的 `enum` 束縛。`--validate` は合格 0、違反時は修復指示付きで 1 |
-| `toolchain` | — | 任意 | チップ宣言の PDK・EDA 版に対する導入計画（`plan`：`toolchain.lock.json` 生成）および実環境・最小動作検証（`check`）（[ツール導入ガイド](../../docs/toolchain.ja.md)） | チップ内は読取専用。`plan` はチップ外へ lock を出力。`check` は全一致で 0、不足・版不一致で 1 |
+| `toolchain` | — | 任意 | チップ宣言の PDK・EDA 版に対する導入計画（`plan`、`--revision` 指定可）、実環境・最小動作検証（`check`）、CI 事前検証・provenance 束縛（`ci-check`）（[ツール導入ガイド](../../docs/toolchain.ja.md)） | チップ内は読取専用。`plan` はチップ外へ lock を出力。`check` / `ci-check` は全一致で 0、不足・版不一致・provenance 相違で 1/2 |
 | `oracle-amend` | — | 任意 | HG1 凍結後のオーナー署名付き Oracle 修正（`approve` / `list`、Epoch あたり上限内での `verify/*` バグ修正、H-3） | チップ外の署名・ハッシュ連鎖台帳に記録。仕様・予算・契約の変更は拒否 |
 
 Undine の `review` は Epoch 1 の `hg1_skeleton` のみ。`--dac-numerics` は DAC 限定で `--json` が必要。`hg1-request` と `ci-verify` の追加引数は各モードの手順に従う。DAC Work の外部照合は `undine-work --receipt` を使う。

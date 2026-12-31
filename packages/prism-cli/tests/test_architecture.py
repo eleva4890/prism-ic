@@ -201,6 +201,7 @@ class ArchitectureTests(unittest.TestCase):
             PACKAGE / 'prism_core/graph_compiler.py',
             PACKAGE / 'prism_core/work_contract.py',
             PACKAGE / 'prism_runtime/toolchain_runner.py',
+            PACKAGE / 'prism_runtime/chip_eda_runner.py',
             PACKAGE / 'prism_runtime/oracle_runner.py',
             PACKAGE / 'prism_runtime/pre_hg1_runner.py',
             PACKAGE / 'prism_runtime/pre_hg1_controls.py',

@@ -214,7 +214,7 @@ The engineering view expands the vertical axis to show the worst point below the
 
 ### Generic chip projects (Epoch 1 → 2)
 
-Formal HG1 design-contract freeze and Work release in generic `chip` mode cover **Epoch 1** and a signed **Epoch 1 → 2** transition bound to an Epoch 1 HG2 `NextEpoch` / `EarlyPivot` ballot (`prism epoch-transition`, `epoch_lineage`, and `prism/verification/epoch-2`). Epoch 3 and beyond remain held pending dedicated transition verification. New freezes require a [design contract and signed verifier distribution settings](docs/rev51-design-contract.md). Keep existing frozen projects on their original pinned engine.
+Formal HG1 design-contract freeze and Work release in generic `chip` mode cover **Epoch 1** and a signed **Epoch 1 → 2** transition bound to an Epoch 1 HG2 `NextEpoch` / `EarlyPivot` ballot (`prism epoch-transition`, `epoch_lineage`, and `prism/verification/epoch-2`). Epoch 3 and beyond remain held pending dedicated transition verification. New freezes require a [design contract and signed verifier distribution settings](docs/rev51-design-contract.md). For generic CI runner supply, `prism toolchain ci-check`, `tools/worker/build-eda-runner.sh`, and `ci/chip_runner.py` bind a frozen `governance/toolchain.json` lock to disposable self-hosted JIT runners and `prism-chip-gate.yml` provenance verification (live GitHub Actions execution on derived chips requires provisioning the runner externally). Keep existing frozen projects on their original pinned engine.
 
 | Review Gate | Condition to Enter Review | Handling of Uncertainties & Open Risks |
 |---|---|---|

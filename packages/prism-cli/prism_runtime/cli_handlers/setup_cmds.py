@@ -11,10 +11,40 @@ from ..scaffold import MODELS, initialize, sync
 
 
 def _toolchain_cmd(args: Any) -> int:
+    if args.action == 'ci-check':
+        from ..chip_eda_runner import verify_ci_toolchain
+        if not args.pr_kind or not args.base_sha or not args.merge_sha:
+            raise ValueError('toolchain ci-check requires --pr-kind, --base-sha, and --merge-sha')
+        report = verify_ci_toolchain(
+            args.root,
+            pr_kind=args.pr_kind,
+            base_sha=args.base_sha,
+            merge_sha=args.merge_sha,
+            repo_id=args.repo_id,
+            verifier_tip=args.verifier_tip,
+            engine_root=args.engine_root,
+            recipes_dir=args.recipes_dir,
+            runner_environment=args.runner_environment,
+            runner_label=args.runner_label,
+            require_runner_lock=args.require_runner_lock,
+            run_smoke=not args.no_smoke,
+            check_bwrap=not args.no_bwrap_check,
+        )
+        if args.json:
+            print(canonical(report).decode('utf-8'))
+        else:
+            print(
+                f'TOOLCHAIN CI-CHECK · OK · pr_kind={report["pr_kind"]} '
+                f'lock_sha256={report["lock_sha256"][:12]} '
+                f'toolchain_sha256={report["toolchain_sha256"][:12]} '
+                f'frozen_bound={report["frozen_provenance_bound"]}'
+            )
+        return 0
     from ..toolchain_runner import check_toolchain, plan_toolchain
     if args.action == 'plan':
         report = plan_toolchain(
             args.root,
+            revision=args.revision,
             recipes_dir=args.recipes_dir,
             engine_root=args.engine_root,
             lock_out=args.lock_out,
@@ -27,6 +57,7 @@ def _toolchain_cmd(args: Any) -> int:
         return 0
     report = check_toolchain(
         args.root,
+        revision=args.revision,
         recipes_dir=args.recipes_dir,
         engine_root=args.engine_root,
         run_smoke=not args.no_smoke,
@@ -167,11 +198,29 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     launch_p.set_defaults(handler=_launch, json=False)
 
     tc_cmd = parsers['toolchain']
-    tc_cmd.add_argument('action', choices=['plan', 'check'], help='plan (emit toolchain.lock.json) or check installed versions')
+    tc_cmd.add_argument(
+        'action',
+        choices=['plan', 'check', 'ci-check'],
+        help='plan (emit toolchain.lock.json), check installed versions, or ci-check runner provenance',
+    )
     tc_cmd.add_argument('--root', type=Path, default=Path.cwd(), help='chip repository root containing governance/toolchain.json')
+    tc_cmd.add_argument('--revision', help='optional pinned Git commit SHA to read governance/toolchain.json from (plan/check)')
     tc_cmd.add_argument('--recipes-dir', type=Path, help='optional external directory of trusted recipe JSON files')
     tc_cmd.add_argument('--engine-root', type=Path, help='pinned PRISM engine root to resolve toolchains/recipes')
     tc_cmd.add_argument('--lock-out', type=Path, help='external output path for toolchain.lock.json (plan only)')
-    tc_cmd.add_argument('--no-smoke', action='store_true', help='skip minimal tool/PDK smoke probes (check only)')
+    tc_cmd.add_argument('--no-smoke', action='store_true', help='skip minimal tool/PDK smoke probes (check/ci-check)')
+    tc_cmd.add_argument(
+        '--pr-kind',
+        choices=['pre_freeze_l1', 'work_pr', 'oracle_amendment_pr', 'epoch_transition_pr'],
+        help='classified PR kind from ci-verifier (ci-check only)',
+    )
+    tc_cmd.add_argument('--base-sha', help='protected base commit SHA (ci-check only)')
+    tc_cmd.add_argument('--merge-sha', help='PR test merge commit SHA (ci-check only)')
+    tc_cmd.add_argument('--repo-id', type=int, help='numeric GitHub repository ID (ci-check only)')
+    tc_cmd.add_argument('--verifier-tip', default='', help='signed verification branch tip SHA (ci-check only)')
+    tc_cmd.add_argument('--runner-environment', default='', help='runner.environment value (ci-check diagnostics)')
+    tc_cmd.add_argument('--runner-label', default='', help='selected runner label (ci-check diagnostics)')
+    tc_cmd.add_argument('--require-runner-lock', action='store_true', help='require root-provisioned runner lock stamp (ci-check)')
+    tc_cmd.add_argument('--no-bwrap-check', action='store_true', help='skip bubblewrap probe (ci-check only)')
     tc_cmd.add_argument('--json', action='store_true')
     tc_cmd.set_defaults(handler=_toolchain_cmd)

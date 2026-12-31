@@ -939,13 +939,23 @@
    "options": [
     ["_HelpAction", null, null, "==SUPPRESS==", "help", null, 0, ["-h", "--help"], false, null],
     ["_StoreAction", null, null, "<cwd>", "root", null, null, ["--root"], false, "Path"],
+    ["_StoreAction", null, null, null, "revision", null, null, ["--revision"], false, null],
     ["_StoreAction", null, null, null, "recipes_dir", null, null, ["--recipes-dir"], false, "Path"],
     ["_StoreAction", null, null, null, "engine_root", null, null, ["--engine-root"], false, "Path"],
     ["_StoreAction", null, null, null, "lock_out", null, null, ["--lock-out"], false, "Path"],
     ["_StoreTrueAction", null, true, false, "no_smoke", null, 0, ["--no-smoke"], false, null],
+    ["_StoreAction", ["pre_freeze_l1", "work_pr", "oracle_amendment_pr", "epoch_transition_pr"], null, null, "pr_kind", null, null, ["--pr-kind"], false, null],
+    ["_StoreAction", null, null, null, "base_sha", null, null, ["--base-sha"], false, null],
+    ["_StoreAction", null, null, null, "merge_sha", null, null, ["--merge-sha"], false, null],
+    ["_StoreAction", null, null, null, "repo_id", null, null, ["--repo-id"], false, "int"],
+    ["_StoreAction", null, null, "", "verifier_tip", null, null, ["--verifier-tip"], false, null],
+    ["_StoreAction", null, null, "", "runner_environment", null, null, ["--runner-environment"], false, null],
+    ["_StoreAction", null, null, "", "runner_label", null, null, ["--runner-label"], false, null],
+    ["_StoreTrueAction", null, true, false, "require_runner_lock", null, 0, ["--require-runner-lock"], false, null],
+    ["_StoreTrueAction", null, true, false, "no_bwrap_check", null, 0, ["--no-bwrap-check"], false, null],
     ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
    ],
-   "positionals": [["_StoreAction", ["plan", "check"], null, null, "action", null, null, [], true, null]]
+   "positionals": [["_StoreAction", ["plan", "check", "ci-check"], null, null, "action", null, null, [], true, null]]
   },
   "try-design": {
    "allow_abbrev": true,

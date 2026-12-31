@@ -10,8 +10,17 @@ from .canonical import digest
 
 TOOLCHAIN_SCHEMA = 'prism.toolchain/v1'
 TOOLCHAIN_LOCK_SCHEMA = 'prism.toolchain-lock/v1'
+TOOLCHAIN_LOCK_STAMP_SCHEMA = 'prism.toolchain-lock-stamp/v1'
+EDA_RUNNER_PROFILE_SCHEMA = 'prism.eda-runner-profile/v1'
+CI_TOOLCHAIN_CHECK_SCHEMA = 'prism.toolchain-ci-check/v1'
 RECIPE_SCHEMA = 'prism.toolchain-recipe/v1'
 TOOLCHAIN_PATH = 'governance/toolchain.json'
+PINNED_ACTIONS_RUNNER_VERSION = '2.339.1'
+PINNED_ACTIONS_RUNNER_SHA256 = '54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f'
+VALID_CI_PR_KINDS = ('pre_freeze_l1', 'work_pr', 'oracle_amendment_pr', 'epoch_transition_pr')
+
+_REPO_FULL_NAME_RE = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
+_RUNNER_LABEL_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
 
 _ID_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,47}$')
 _PDK_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
@@ -637,4 +646,271 @@ def compile_toolchain_lock(
     return {
         **body,
         'lock_sha256': digest(body),
+    }
+
+
+def _check_hex64(value: Any, field: str) -> str:
+    _require(isinstance(value, str) and bool(_SHA256_RE.fullmatch(value)), f'{field} must be 64-hex SHA-256')
+    return value
+
+
+def _check_hex40(value: Any, field: str) -> str:
+    _require(isinstance(value, str) and bool(_COMMIT_RE.fullmatch(value)), f'{field} must be 40-hex commit SHA')
+    return value
+
+
+def _check_image_id(value: Any, field: str) -> str:
+    _require(isinstance(value, str) and bool(_DIGEST_RE.fullmatch(value)), f'{field} must be sha256:<64-hex> image ID')
+    return value
+
+
+def select_ci_toolchain_revision(pr_kind: str, *, base_sha: str, merge_sha: str) -> tuple[str, bool]:
+    """Select the trusted revision for CI toolchain resolution and whether frozen provenance binding is required."""
+    _require(pr_kind in VALID_CI_PR_KINDS, f'invalid pr_kind: {pr_kind!r}')
+    base = _check_hex40(base_sha, 'base_sha')
+    merge = _check_hex40(merge_sha, 'merge_sha')
+    if pr_kind in ('work_pr', 'oracle_amendment_pr'):
+        return base, True
+    return merge, False
+
+
+def validate_toolchain_lock_stamp(doc: Any, *, expected_lock_sha256: str | None = None) -> dict[str, Any]:
+    """Validate a root-provisioned runner lock stamp (`prism.toolchain-lock-stamp/v1`)."""
+    _require(isinstance(doc, dict), 'toolchain lock stamp must be a JSON object')
+    _require(doc.get('schema') == TOOLCHAIN_LOCK_STAMP_SCHEMA,
+             f'expected lock stamp schema {TOOLCHAIN_LOCK_STAMP_SCHEMA}')
+    lock_sha = _check_hex64(doc.get('lock_sha256'), 'lock_sha256')
+    decl_sha = _check_hex64(doc.get('declaration_sha256'), 'declaration_sha256')
+    if expected_lock_sha256 is not None:
+        exp = _check_hex64(expected_lock_sha256, 'expected_lock_sha256')
+        _require(lock_sha == exp, f'runner lock stamp mismatch: {lock_sha} != {exp}')
+
+    pdk = doc.get('pdk')
+    _require(isinstance(pdk, dict), 'lock stamp pdk must be an object')
+    pdk_id = _check_safe_token(pdk.get('id'), _PDK_ID_RE, 'lock_stamp.pdk.id')
+    pdk_rev = _check_hex40(pdk.get('revision'), 'lock_stamp.pdk.revision')
+    pdk_target = pdk.get('target_dir')
+    _require(isinstance(pdk_target, str) and pdk_target.startswith('/') and '..' not in pdk_target,
+             'lock_stamp.pdk.target_dir must be an absolute path without ..')
+
+    raw_tools = doc.get('tools')
+    _require(isinstance(raw_tools, list) and len(raw_tools) <= 64, 'lock_stamp.tools must be a list')
+    tools: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(raw_tools):
+        _require(isinstance(item, dict), f'lock_stamp.tools[{idx}] must be an object')
+        tid = _check_safe_token(item.get('id'), _ID_RE, f'lock_stamp.tools[{idx}].id')
+        _require(tid not in seen, f'duplicate tool in lock stamp: {tid}')
+        seen.add(tid)
+        ver = item.get('version')
+        _require(isinstance(ver, str), f'lock_stamp.tools[{idx}].version must be a string')
+        parse_version(ver)
+        tsha = _check_hex64(item.get('sha256'), f'lock_stamp.tools[{idx}].sha256')
+        tdir = item.get('target_dir')
+        _require(isinstance(tdir, str) and tdir.startswith('/') and '..' not in tdir,
+                 f'lock_stamp.tools[{idx}].target_dir must be an absolute path without ..')
+        tools.append({'id': tid, 'version': ver, 'sha256': tsha, 'target_dir': tdir})
+
+    return {
+        'schema': TOOLCHAIN_LOCK_STAMP_SCHEMA,
+        'lock_sha256': lock_sha,
+        'declaration_sha256': decl_sha,
+        'pdk': {'id': pdk_id, 'revision': pdk_rev, 'target_dir': pdk_target},
+        'tools': tools,
+    }
+
+
+def validate_eda_runner_profile(doc: Any) -> dict[str, Any]:
+    """Validate an external disposable self-hosted EDA runner profile (`prism.eda-runner-profile/v1`)."""
+    _require(isinstance(doc, dict), 'EDA runner profile must be a JSON object')
+    _require(doc.get('schema') == EDA_RUNNER_PROFILE_SCHEMA,
+             f'expected EDA runner profile schema {EDA_RUNNER_PROFILE_SCHEMA}')
+    lock_sha = _check_hex64(doc.get('lock_sha256'), 'lock_sha256')
+    decl_sha = _check_hex64(doc.get('declaration_sha256'), 'declaration_sha256')
+    tc_sha = _check_hex64(doc.get('toolchain_sha256'), 'toolchain_sha256')
+    runner_image = _check_image_id(doc.get('runner_image'), 'runner_image')
+    proxy_image = _check_image_id(doc.get('proxy_image'), 'proxy_image')
+    _require(runner_image != proxy_image, 'runner_image and proxy_image must be distinct')
+    engine_sha = _check_hex40(doc.get('engine_sha'), 'engine_sha')
+    ci_sha = _check_hex40(doc.get('ci_sha'), 'ci_sha')
+    _require(engine_sha != ci_sha, 'engine_sha and ci_sha must be distinct')
+    _require(doc.get('runner_version') == PINNED_ACTIONS_RUNNER_VERSION,
+             f'runner_version must be {PINNED_ACTIONS_RUNNER_VERSION}')
+    _require(doc.get('runner_archive_sha256') == PINNED_ACTIONS_RUNNER_SHA256,
+             f'runner_archive_sha256 must be {PINNED_ACTIONS_RUNNER_SHA256}')
+    pyyaml_sha = _check_hex64(doc.get('pyyaml_wheel_sha256'), 'pyyaml_wheel_sha256')
+
+    pdk = doc.get('pdk')
+    _require(isinstance(pdk, dict), 'runner profile pdk must be an object')
+    pdk_id = _check_safe_token(pdk.get('id'), _PDK_ID_RE, 'runner_profile.pdk.id')
+    pdk_recipe = _check_safe_token(pdk.get('recipe'), _ID_RE, 'runner_profile.pdk.recipe')
+    pdk_rev = _check_hex40(pdk.get('revision'), 'runner_profile.pdk.revision')
+
+    raw_tools = doc.get('tools')
+    _require(isinstance(raw_tools, list) and len(raw_tools) <= 64, 'runner_profile.tools must be a list')
+    tools: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(raw_tools):
+        _require(isinstance(item, dict), f'runner_profile.tools[{idx}] must be an object')
+        tid = _check_safe_token(item.get('id'), _ID_RE, f'runner_profile.tools[{idx}].id')
+        _require(tid not in seen, f'duplicate tool in runner profile: {tid}')
+        seen.add(tid)
+        ver = item.get('version')
+        _require(isinstance(ver, str), f'runner_profile.tools[{idx}].version must be a string')
+        parse_version(ver)
+        tsha = _check_hex64(item.get('sha256'), f'runner_profile.tools[{idx}].sha256')
+        tools.append({'id': tid, 'version': ver, 'sha256': tsha})
+
+    _require(doc.get('bwrap_verified') is True, 'runner profile requires bwrap_verified=true')
+    _require(doc.get('readonly_mounts_verified') is True, 'runner profile requires readonly_mounts_verified=true')
+
+    normalized: dict[str, Any] = {
+        'schema': EDA_RUNNER_PROFILE_SCHEMA,
+        'lock_sha256': lock_sha,
+        'declaration_sha256': decl_sha,
+        'toolchain_sha256': tc_sha,
+        'runner_image': runner_image,
+        'proxy_image': proxy_image,
+        'engine_sha': engine_sha,
+        'ci_sha': ci_sha,
+        'runner_version': PINNED_ACTIONS_RUNNER_VERSION,
+        'runner_archive_sha256': PINNED_ACTIONS_RUNNER_SHA256,
+        'pyyaml_wheel_sha256': pyyaml_sha,
+        'pdk': {'id': pdk_id, 'recipe': pdk_recipe, 'revision': pdk_rev},
+        'tools': tools,
+        'bwrap_verified': True,
+        'readonly_mounts_verified': True,
+    }
+    return {
+        **normalized,
+        'profile_sha256': digest(normalized),
+    }
+
+
+def validate_ci_toolchain_provenance(
+    *,
+    lock: dict[str, Any],
+    provenance: dict[str, Any],
+    actual_toolchain_sha256: str,
+    expected_toolchain_sha256: str | None = None,
+    runner_lock_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Bind compiled toolchain lock, runner lock stamp, runtime files, and optional HG1 frozen provenance."""
+    _require(isinstance(lock, dict) and lock.get('schema') == TOOLCHAIN_LOCK_SCHEMA,
+             f'expected lock schema {TOOLCHAIN_LOCK_SCHEMA}')
+    lock_sha = _check_hex64(lock.get('lock_sha256'), 'lock.lock_sha256')
+    recomputed = digest({k: v for k, v in lock.items() if k != 'lock_sha256'})
+    _require(lock_sha == recomputed, f'toolchain lock digest mismatch: {lock_sha} != {recomputed}')
+
+    _require(isinstance(provenance, dict), 'toolchain provenance must be an object')
+    actual_tc = _check_hex64(actual_toolchain_sha256, 'actual_toolchain_sha256')
+    _check_hex64(provenance.get('runtime_files_sha256'), 'provenance.runtime_files_sha256')
+
+    _require(provenance.get('declaration_sha256') == lock['declaration_sha256'],
+             'provenance declaration_sha256 mismatch against toolchain lock')
+    _require(provenance.get('pdk_id') == lock['pdk']['id'],
+             f'provenance pdk_id mismatch: {provenance.get("pdk_id")} != {lock["pdk"]["id"]}')
+    _require(provenance.get('pdk_revision') == lock['pdk']['revision'],
+             f'provenance pdk_revision mismatch: {provenance.get("pdk_revision")} != {lock["pdk"]["revision"]}')
+
+    prov_tools = provenance.get('tools')
+    _require(isinstance(prov_tools, dict), 'provenance.tools must be an object')
+    assert isinstance(prov_tools, dict)
+    if runner_lock_sha256 is not None:
+        stamp_sha = _check_hex64(runner_lock_sha256, 'runner_lock_sha256')
+        _require(stamp_sha == lock_sha, f'runner lock stamp mismatch: {stamp_sha} != {lock_sha}')
+
+    for t in lock.get('tools') or []:
+        tid = t['id']
+        _require(tid in prov_tools and isinstance(prov_tools[tid], dict),
+                 f'provenance missing required tool: {tid}')
+        detected = prov_tools[tid].get('version')
+        _require(isinstance(detected, str) and bool(detected.strip()),
+                 f'provenance missing version for required tool: {tid}')
+        _require(version_satisfies(detected, t['required_spec']),
+                 f'provenance version for {tid} ({detected}) does not satisfy {t["required_spec"]}')
+        if t.get('python_module'):
+            _require(prov_tools[tid].get('python_module_ok') is True,
+                     f'provenance python_module_ok must be true for tool: {tid}')
+        if runner_lock_sha256 is not None:
+            _require(detected == t['version'],
+                     f'runner lock version mismatch for {tid}: detected {detected} != locked {t["version"]}')
+
+    if expected_toolchain_sha256 is not None:
+        exp_tc = _check_hex64(expected_toolchain_sha256, 'expected_toolchain_sha256')
+        _require(actual_tc == exp_tc,
+                 f'CI toolchain provenance mismatch against HG1 qualification: {actual_tc} != {exp_tc}')
+
+    return {
+        'ok': True,
+        'lock_sha256': lock_sha,
+        'declaration_sha256': lock['declaration_sha256'],
+        'toolchain_sha256': actual_tc,
+        'frozen_provenance_bound': expected_toolchain_sha256 is not None,
+        'runner_lock_bound': runner_lock_sha256 is not None,
+    }
+
+
+def validate_chip_jit_admission(
+    *,
+    profile: dict[str, Any],
+    repo_id: int,
+    repository: str,
+    pr_number: int,
+    run_id: int,
+    attempt: int,
+    base_sha: str,
+    head_sha: str,
+    merge_sha: str,
+    workflow_sha: str,
+    runner_label: str,
+    pr_kind: str,
+    target_lock_sha256: str,
+    expected_toolchain_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Validate single-use disposable JIT runner supply admission for a queued generic chip PR job."""
+    clean_profile = validate_eda_runner_profile({k: v for k, v in profile.items() if k != 'profile_sha256'})
+    _require(type(repo_id) is int and repo_id > 0, 'repo_id must be a positive integer')
+    _require(type(pr_number) is int and pr_number > 0, 'pr_number must be a positive integer')
+    _require(type(run_id) is int and run_id > 0, 'run_id must be a positive integer')
+    _require(type(attempt) is int and attempt == 1, 'attempt must be 1 for single-use JIT runner supply')
+    _require(isinstance(repository, str) and bool(_REPO_FULL_NAME_RE.fullmatch(repository)),
+             f'invalid repository name: {repository!r}')
+    base = _check_hex40(base_sha, 'base_sha')
+    head = _check_hex40(head_sha, 'head_sha')
+    merge = _check_hex40(merge_sha, 'merge_sha')
+    _require(len({base, head, merge}) == 3, 'base_sha, head_sha, and merge_sha must be distinct')
+    wf_sha = _check_hex40(workflow_sha, 'workflow_sha')
+    _require(wf_sha == clean_profile['ci_sha'],
+             f'workflow_sha mismatch against runner profile: {wf_sha} != {clean_profile["ci_sha"]}')
+    _require(
+        isinstance(runner_label, str)
+        and bool(_RUNNER_LABEL_RE.fullmatch(runner_label))
+        and runner_label not in ('self-hosted', 'ubuntu-24.04', 'ubuntu-latest'),
+        f'runner_label must be a dedicated non-generic ephemeral label: {runner_label!r}',
+    )
+    target_rev, requires_frozen = select_ci_toolchain_revision(pr_kind, base_sha=base, merge_sha=merge)
+    target_lock = _check_hex64(target_lock_sha256, 'target_lock_sha256')
+    _require(target_lock == clean_profile['lock_sha256'],
+             f'target toolchain lock mismatch against runner profile: {target_lock} != {clean_profile["lock_sha256"]}')
+    if expected_toolchain_sha256 is not None:
+        exp_tc = _check_hex64(expected_toolchain_sha256, 'expected_toolchain_sha256')
+        _require(exp_tc == clean_profile['toolchain_sha256'],
+                 f'expected frozen toolchain_sha256 mismatch against runner profile: {exp_tc} != {clean_profile["toolchain_sha256"]}')
+    return {
+        'admissible': True,
+        'repository': repository,
+        'repo_id': repo_id,
+        'pr_number': pr_number,
+        'run_id': run_id,
+        'pr_kind': pr_kind,
+        'runner_label': runner_label,
+        'target_revision': target_rev,
+        'requires_frozen_provenance': requires_frozen,
+        'lock_sha256': clean_profile['lock_sha256'],
+        'toolchain_sha256': clean_profile['toolchain_sha256'],
+        'profile_sha256': clean_profile['profile_sha256'],
+        'can_promote': False,
+        'can_approve_from_file': False,
+        'can_tapeout': False,
     }

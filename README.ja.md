@@ -212,7 +212,7 @@ SS コーナー、負荷電流 1 mA での位相余裕は **38.5°**。下限の
 
 ### 汎用チップの適用範囲（Epoch 1 → 2）
 
-汎用 `chip` モードで正式に設計契約を凍結し、Work を解放できるのは **Epoch 1**、および署名済み Epoch 1 HG2 `NextEpoch` / `EarlyPivot` 決定に束縛された **Epoch 1 → 2** 移行（`prism epoch-transition`・`epoch_lineage`・`prism/verification/epoch-2`）です。Epoch 3 以降は保留を維持します。新規凍結には[設計契約と署名済み検証器の配布設定](docs/rev51-design-contract.ja.md)が必要です。既に凍結済みの案件は当時の固定 Engine で継続してください。
+汎用 `chip` モードで正式に設計契約を凍結し、Work を解放できるのは **Epoch 1**、および署名済み Epoch 1 HG2 `NextEpoch` / `EarlyPivot` 決定に束縛された **Epoch 1 → 2** 移行（`prism epoch-transition`・`epoch_lineage`・`prism/verification/epoch-2`）です。Epoch 3 以降は保留を維持します。新規凍結には[設計契約と署名済み検証器の配布設定](docs/rev51-design-contract.ja.md)が必要です。汎用 CI ランナー供給では、`prism toolchain ci-check`・`tools/worker/build-eda-runner.sh`・`ci/chip_runner.py` が凍結 `governance/toolchain.json` ロックを使い捨て Self-hosted JIT ランナーと `prism-chip-gate.yml` の provenance 照合へ接続します（派生チップ上での実 GitHub Actions 実行には外部でのランナー構築が必要です）。既に凍結済みの案件は当時の固定 Engine で継続してください。
 
 | 審査ゲート | 審査へ進める条件 | 未確認事項・リスクの扱い |
 |---|---|---|

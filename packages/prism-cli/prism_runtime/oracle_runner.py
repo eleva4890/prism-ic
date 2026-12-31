@@ -45,7 +45,7 @@ from .oracle_sandbox import (
 from .oracle_tree import ORACLE_PREFIX as ORACLE_PREFIX, oracle_tree_digest as oracle_tree_digest
 from .progress import ProgressEmitter
 from .work_ledger import exclusive_work_ledgers
-from .toolchain_runner import resolve_oracle_toolchain_env
+from .toolchain_runner import compile_snapshot_toolchain_lock, resolve_oracle_toolchain_env
 
 def _verify_hg1_freeze(
     root_path: Path | str, *, repo_id: int | None, freeze_attestation: Path | str | None, allow_unfrozen_dry_run: bool,
@@ -452,6 +452,9 @@ def run_chip_dag(
         if applied_amendments:
             out_report.update(applied_amendments=applied_amendments, amended_stale_nodes=amended_stale_nodes,
                               effective_plan_sha256=digest(plan))
+        if tc_env is not None:
+            out_report['toolchain_sha256'] = digest(tc_env['provenance'])
+            out_report['toolchain_lock_sha256'] = compile_snapshot_toolchain_lock(None, files=frozen_files)['lock_sha256']
         if release:
             check_current(release)
             out_report.update(verification_release=release['head'], repository_id=release['record']['repository_id'])
@@ -497,6 +500,16 @@ def run_chip_pr_ci(
             'merge_sha': merge_sha, 'changed_files': changed, 'plan_sha256': plan_sha, 'oracle_tree_sha256': l1['oracle_tree_sha256'],
             'result': 'Pass' if len(l1['measurement']['blockers']) == 0 else 'Fail', 'l1': l1, 'can_promote': False, 'can_tapeout': False,
         }
+        if 'governance/toolchain.json' in merge_files:
+            tc_lock = compile_snapshot_toolchain_lock(None, files=merge_files)
+            out_l1['toolchain_lock_sha256'] = tc_lock['lock_sha256']
+            if 'toolchain_provenance' in l1:
+                out_l1['toolchain_sha256'] = digest(l1['toolchain_provenance'])
+        exp_tc_sha = os.environ.get('PRISM_EXPECTED_TOOLCHAIN_SHA256', '').strip()
+        if exp_tc_sha:
+            actual_tc_sha = out_l1.get('toolchain_sha256')
+            if actual_tc_sha != hex_digest(exp_tc_sha, 'PRISM_EXPECTED_TOOLCHAIN_SHA256'):
+                raise ValueError(f'CI toolchain_sha256 drift between preflight and L1 oracle: {actual_tc_sha} != {exp_tc_sha}')
         canonical(out_l1)
         return out_l1
 
@@ -511,5 +524,14 @@ def run_chip_pr_ci(
         'ci_compute_usage': dag_run.get('compute_budget_status', {}).get('usage'),
         **ci_extra, 'result': 'Pass' if passed else 'Fail', 'can_promote': False, 'can_tapeout': False,
     }
+    if dag_run.get('toolchain_lock_sha256'):
+        out_work['toolchain_lock_sha256'] = dag_run['toolchain_lock_sha256']
+    if dag_run.get('toolchain_sha256'):
+        out_work['toolchain_sha256'] = dag_run['toolchain_sha256']
+    exp_tc_sha = os.environ.get('PRISM_EXPECTED_TOOLCHAIN_SHA256', '').strip()
+    if exp_tc_sha:
+        actual_tc_sha = out_work.get('toolchain_sha256')
+        if actual_tc_sha != hex_digest(exp_tc_sha, 'PRISM_EXPECTED_TOOLCHAIN_SHA256'):
+            raise ValueError(f'CI toolchain_sha256 drift between preflight and Work DAG: {actual_tc_sha} != {exp_tc_sha}')
     canonical(out_work)
     return out_work

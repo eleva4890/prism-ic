@@ -17,6 +17,8 @@ Usage: sudo bash tools/worker/provision-toolchain.sh \
   [--offline-cache <dir>] \
   [--tools-base /opt/prism-tools] \
   [--pdk-base /opt/prism-pdk] \
+  [--stage-ci-wheels <dir>] \
+  [--stage-ci-pyyaml] \
   [--install-deps] \
   [--install-boot-mount]
 EOF
@@ -28,6 +30,8 @@ WORKER_USER="prism-worker"
 OFFLINE_CACHE=""
 TOOLS_BASE="/opt/prism-tools"
 PDK_BASE="/opt/prism-pdk"
+STAGE_CI_WHEELS=""
+STAGE_CI_PYYAML=0
 INSTALL_DEPS=0
 INSTALL_BOOT_MOUNT=0
 
@@ -38,6 +42,8 @@ while [[ $# -gt 0 ]]; do
     --offline-cache) OFFLINE_CACHE="$2"; shift 2 ;;
     --tools-base) TOOLS_BASE="$2"; shift 2 ;;
     --pdk-base) PDK_BASE="$2"; shift 2 ;;
+    --stage-ci-wheels) STAGE_CI_WHEELS="$2"; shift 2 ;;
+    --stage-ci-pyyaml) STAGE_CI_PYYAML=1; shift ;;
     --install-deps) INSTALL_DEPS=1; shift ;;
     --install-boot-mount) INSTALL_BOOT_MOUNT=1; shift ;;
     -h|--help) usage ;;
@@ -52,17 +58,23 @@ if [[ -n "$OFFLINE_CACHE" && ! -d "$OFFLINE_CACHE" ]]; then
   echo "Offline cache directory does not exist: $OFFLINE_CACHE" >&2
   exit 2
 fi
+if [[ -n "$STAGE_CI_WHEELS" && ! -d "$STAGE_CI_WHEELS" ]]; then
+  echo "CI wheels directory does not exist: $STAGE_CI_WHEELS" >&2
+  exit 2
+fi
 
 WORK_TMP=$(mktemp -d /tmp/prism-tc-prov.XXXXXX)
 trap 'rm -rf "$WORK_TMP"' EXIT
 
 # Step 1: Strictly validate lock schema, lock_sha256, safe identifiers, and emit manifest files.
-python3 - "$LOCK_FILE" "$WORK_TMP" <<'PYEOF'
+python3 - "$LOCK_FILE" "$WORK_TMP" "$TOOLS_BASE" "$PDK_BASE" <<'PYEOF'
 import hashlib, json, re, sys
 from pathlib import Path
 
 lock_path = Path(sys.argv[1])
 out_dir = Path(sys.argv[2])
+tools_base = sys.argv[3].rstrip('/')
+pdk_base = sys.argv[4].rstrip('/')
 doc = json.loads(lock_path.read_text(encoding='utf-8'))
 if not isinstance(doc, dict) or doc.get('schema') != 'prism.toolchain-lock/v1':
     raise SystemExit('Unsupported lock schema; expected prism.toolchain-lock/v1')
@@ -155,6 +167,31 @@ for c in doc.get('containers', []):
         raise SystemExit(f"Invalid container entry in lockfile: {c.get('id')}")
     cont_lines.append(f"{c['id']}\t{c['image_ref']}\n")
 (out_dir / 'containers.tsv').write_text(''.join(cont_lines), encoding='utf-8')
+
+stamp = {
+    'schema': 'prism.toolchain-lock-stamp/v1',
+    'lock_sha256': actual_sha,
+    'declaration_sha256': doc['declaration_sha256'],
+    'pdk': {
+        'id': pdk['id'],
+        'revision': pdk['revision'],
+        'target_dir': f"{pdk_base}/{pdk['id']}/{pdk['revision']}",
+    },
+    'tools': [
+        {
+            'id': t['id'],
+            'version': t['version'],
+            'sha256': t['sha256'],
+            'target_dir': f"{tools_base}/{t['id']}/{t['version']}",
+        }
+        for t in doc.get('tools', [])
+    ],
+}
+(out_dir / 'lock_stamp.json').write_text(
+    json.dumps(stamp, sort_keys=True, separators=(',', ':'), ensure_ascii=False) + '\n',
+    encoding='utf-8',
+)
+(out_dir / 'lock_sha256.txt').write_text(actual_sha + '\n', encoding='utf-8')
 PYEOF
 
 # Preflight system package check (H-03: fail early with exact apt-get command instead of failing mid-build).
@@ -630,6 +667,57 @@ if ! run_as_worker "python3 '${PDK_SMOKE_SCRIPT}' '${LOCK_FOR_WORKER}' '${PDK_TA
   echo "POST-INSTALL PDK SMOKE FAILED (OSDI / PDK compatibility error); aborting." >&2
   exit 1
 fi
+
+# Step 4.6: Optionally stage verified CI wheels for offline egress-restricted JIT runners.
+PYYAML_WHEEL_NAME="PyYAML-6.0.5-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+PYYAML_WHEEL_SHA256="16aa9de7f6e3f71936a4bd131b00fe968a35c5964ae7a2af6395c69686860426"
+if [[ -n "$STAGE_CI_WHEELS" || "$STAGE_CI_PYYAML" -eq 1 ]]; then
+  WHEELS_DIR="${TOOLS_BASE}/wheels"
+  mkdir -p "$WHEELS_DIR"
+  if [[ -n "$STAGE_CI_WHEELS" ]]; then
+    for wf in "${STAGE_CI_WHEELS}"/*.whl; do
+      [[ -f "$wf" ]] || continue
+      cp "$wf" "${WHEELS_DIR}/$(basename "$wf")"
+    done
+  fi
+  if [[ "$STAGE_CI_PYYAML" -eq 1 && ! -f "${WHEELS_DIR}/${PYYAML_WHEEL_NAME}" ]]; then
+    PYYAML_URL="https://files.pythonhosted.org/packages/d1/c0/870f9e5aa6b3054f2f2b7137010f5f7ea09d150c57f3761f9a2d54325dc5/${PYYAML_WHEEL_NAME}"
+    if [[ -n "$OFFLINE_CACHE" && -f "${OFFLINE_CACHE}/${PYYAML_WHEEL_NAME}" ]]; then
+      cp "${OFFLINE_CACHE}/${PYYAML_WHEEL_NAME}" "${WHEELS_DIR}/${PYYAML_WHEEL_NAME}"
+    elif [[ -n "$OFFLINE_CACHE" && -f "${OFFLINE_CACHE}/${PYYAML_WHEEL_SHA256}" ]]; then
+      cp "${OFFLINE_CACHE}/${PYYAML_WHEEL_SHA256}" "${WHEELS_DIR}/${PYYAML_WHEEL_NAME}"
+    else
+      curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "${WHEELS_DIR}/${PYYAML_WHEEL_NAME}" "$PYYAML_URL"
+    fi
+  fi
+  if [[ -f "${WHEELS_DIR}/${PYYAML_WHEEL_NAME}" ]]; then
+    ACTUAL_PYYAML_SHA=$(sha256sum "${WHEELS_DIR}/${PYYAML_WHEEL_NAME}" | awk '{print $1}')
+    if [[ "$ACTUAL_PYYAML_SHA" != "$PYYAML_WHEEL_SHA256" ]]; then
+      rm -f "${WHEELS_DIR}/${PYYAML_WHEEL_NAME}"
+      echo "SHA-256 mismatch for ${PYYAML_WHEEL_NAME}: expected ${PYYAML_WHEEL_SHA256}, got ${ACTUAL_PYYAML_SHA}" >&2
+      exit 1
+    fi
+  fi
+  chown -R root:root "$WHEELS_DIR"
+  chmod 0755 "$WHEELS_DIR"
+  chmod 0644 "${WHEELS_DIR}"/*.whl 2>/dev/null || true
+  assert_worker_readonly "$WHEELS_DIR"
+  echo "[WHEELS] Staged read-only CI wheels at ${WHEELS_DIR}"
+fi
+
+# Step 4.7: Atomically record root-owned runner lock stamp after all smoke checks pass.
+LOCK_SHA256="$(<"${WORK_TMP}/lock_sha256.txt")"
+STAMPS_DIR="${TOOLS_BASE}/.prism-toolchain-locks"
+STAMP_TARGET="${STAMPS_DIR}/${LOCK_SHA256}.json"
+STAMP_STAGE="${STAMPS_DIR}/.${LOCK_SHA256}.staging.$$"
+mkdir -p "$STAMPS_DIR"
+cp "${WORK_TMP}/lock_stamp.json" "$STAMP_STAGE"
+chown root:root "$STAMPS_DIR" "$STAMP_STAGE"
+chmod 0755 "$STAMPS_DIR"
+chmod 0644 "$STAMP_STAGE"
+mv "$STAMP_STAGE" "$STAMP_TARGET"
+assert_worker_readonly "$STAMPS_DIR"
+echo "[STAMP] Recorded runner lock stamp: ${STAMP_TARGET}"
 
 # Step 5: Optional boot-time remount helper registration for WSL restarts.
 if [[ "$INSTALL_BOOT_MOUNT" -eq 1 ]]; then
