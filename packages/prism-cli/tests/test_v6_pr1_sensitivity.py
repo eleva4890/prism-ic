@@ -12,7 +12,13 @@ import unittest
 from prism_core.canonical import canonical, digest
 from prism_core.design_contract import validate_domain
 from prism_runtime import chip_audit
-from prism_runtime.pre_hg1_controls import probe_work_oracle_controls
+from prism_runtime.control_sensitivity import fixture_stimulus_diff
+from prism_runtime.pre_hg1_controls import (
+    _compute_cache_hmac,
+    _write_work_cache,
+    probe_integration_oracle_controls,
+    probe_work_oracle_controls,
+)
 
 
 MODELS = {
@@ -125,7 +131,7 @@ class V6Pr1ExclusionValidationTests(unittest.TestCase):
                 'reason': 'hot worst',
             }],
         )
-        with self.assertRaisesRegex(ValueError, 'easier corner'):
+        with self.assertRaisesRegex(ValueError, 'easier than excluded corner'):
             validate_domain(req_opp, strict_v2=True)
 
         # 2. Valid same-direction corner: lower temp (-40) is worse (direction=min, increasing).
@@ -188,7 +194,7 @@ class V6Pr1ExclusionValidationTests(unittest.TestCase):
                 'scope': scope_all,
             }],
         )
-        with self.assertRaisesRegex(ValueError, 'analytic_bound_scaled'):
+        with self.assertRaisesRegex(ValueError, 'positive integer scale'):
             validate_domain(req_no_bound, strict_v2=True)
 
         # Looser bound (1139 / 1000 < 114 / 100 for direction=min) rejected.
@@ -241,6 +247,166 @@ class V6Pr1ExclusionValidationTests(unittest.TestCase):
             }],
         )
         validate_domain(req_disc, strict_v2=True)
+
+    def test_v2_closes_monotonicity_contradiction_range_and_unhashable_bypasses(self):
+        scope_all = {'temp': {'min': -40, 'max': 85}, 'corner': ['tt', 'ss', 'ff']}
+        # PR1-P1-01: Interior point alone with justification=monotonicity cannot exclude boundary corners.
+        req_mono_bypass = _base_requirement(
+            conditions={'c_mid': {'temp': 25, 'corner': 'tt'}},
+            exclusions=[
+                {
+                    'point': {'temp': t, 'corner': c},
+                    'justification': 'monotonicity',
+                    'monotonic_axis': 'temp',
+                    'monotonic_direction': 'increasing',
+                    'scope': scope_all,
+                    'backing_evidence': 'meas:sweep',
+                    'reason': 'unbacked mono',
+                }
+                for t in (-40, 85) for c in ('tt', 'ss', 'ff')
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, 'measured covering condition'):
+            validate_domain(req_mono_bypass, strict_v2=True)
+
+        # PR1-P1-01: Valid monotonicity with worse-side measured point in scope passes.
+        conds_no_hot_ss = {k: v for k, v in _base_requirement()['conditions'].items() if k != 'c_hot_ss'}
+        req_mono_ok = _base_requirement(
+            conditions=conds_no_hot_ss,
+            exclusions=[{
+                'point': {'temp': 85, 'corner': 'ss'},
+                'justification': 'monotonicity',
+                'monotonic_axis': 'temp',
+                'monotonic_direction': 'increasing',
+                'scope': scope_all,
+                'backing_evidence': 'meas:cold_worst',
+                'reason': 'cold worst',
+            }],
+        )
+        validate_domain(req_mono_ok, strict_v2=True)
+
+        # PR1-P1-01: direction=enum rejects monotonicity.
+        req_enum_mono = _base_requirement(
+            direction='enum',
+            allowed_values=['OK', 'WARN'],
+            conditions=conds_no_hot_ss,
+            exclusions=[{
+                'point': {'temp': 85, 'corner': 'ss'},
+                'justification': 'monotonicity',
+                'monotonic_axis': 'temp',
+                'monotonic_direction': 'increasing',
+                'scope': scope_all,
+                'backing_evidence': 'meas:enum',
+                'reason': 'enum mono',
+            }],
+        )
+        with self.assertRaisesRegex(ValueError, 'unsupported for direction=enum'):
+            validate_domain(req_enum_mono, strict_v2=True)
+
+        # PR1-P1-02: Contradictory monotonic_direction on same axis rejected.
+        req_contra = _base_requirement(
+            domain={'temp': {'min': -40, 'max': 85, 'unit': 'C'}},
+            conditions={'c_mid': {'temp': 25}},
+            exclusions=[
+                {
+                    'point': {'temp': -40}, 'justification': 'covered_by', 'by': 'c_mid',
+                    'monotonic_axis': 'temp', 'monotonic_direction': 'decreasing',
+                    'scope': {'temp': {'min': -40, 'max': 85}},
+                    'backing_evidence': 'meas:a', 'reason': 'low',
+                },
+                {
+                    'point': {'temp': 85}, 'justification': 'covered_by', 'by': 'c_mid',
+                    'monotonic_axis': 'temp', 'monotonic_direction': 'increasing',
+                    'scope': {'temp': {'min': -40, 'max': 85}},
+                    'backing_evidence': 'meas:b', 'reason': 'high',
+                },
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, 'contradictory monotonic_direction'):
+            validate_domain(req_contra, strict_v2=True)
+
+        # PR1-P1-02: Covering point outside exclusion scope rejected.
+        req_out_scope = _base_requirement(
+            domain={'temp': {'min': -40, 'max': 85, 'unit': 'C'}},
+            conditions={'c_cold': {'temp': -40}},
+            exclusions=[{
+                'point': {'temp': 85}, 'justification': 'covered_by', 'by': 'c_cold',
+                'monotonic_axis': 'temp', 'monotonic_direction': 'increasing',
+                'scope': {'temp': {'min': 0, 'max': 85}},
+                'backing_evidence': 'meas:a', 'reason': 'scope excludes by_point',
+            }],
+        )
+        with self.assertRaisesRegex(ValueError, 'out of range'):
+            validate_domain(req_out_scope, strict_v2=True)
+
+        # PR1-P1-03: range rejects single-sided covered_by and single-scalar analytic_bound.
+        req_range_cov = _base_requirement(
+            direction='range', limit_scaled=100, min_scaled=100, max_scaled=120,
+            conditions=conds_no_hot_ss,
+            exclusions=[{
+                'point': {'temp': 85, 'corner': 'ss'},
+                'justification': 'covered_by', 'by': 'c_cold_ss',
+                'monotonic_axis': 'temp', 'monotonic_direction': 'increasing',
+                'monotonic_bound_side': 'min',
+                'scope': scope_all, 'backing_evidence': 'meas:a', 'reason': 'one-sided',
+            }],
+        )
+        with self.assertRaisesRegex(ValueError, 'two-sided proof'):
+            validate_domain(req_range_cov, strict_v2=True)
+
+        req_range_scalar = _base_requirement(
+            direction='range', limit_scaled=100, min_scaled=100, max_scaled=120,
+            conditions=conds_no_hot_ss,
+            exclusions=[{
+                'point': {'temp': 85, 'corner': 'ss'},
+                'justification': 'analytic_bound',
+                'analytic_bound_scaled': 110, 'scale': 100, 'unit': 'V',
+                'formula_ref': 'doc:eq1', 'scope': scope_all, 'reason': 'single scalar',
+            }],
+        )
+        with self.assertRaisesRegex(ValueError, 'analytic_min_scaled'):
+            validate_domain(req_range_scalar, strict_v2=True)
+
+        req_range_ok = _base_requirement(
+            direction='range', limit_scaled=100, min_scaled=100, max_scaled=120,
+            conditions=conds_no_hot_ss,
+            exclusions=[{
+                'point': {'temp': 85, 'corner': 'ss'},
+                'justification': 'analytic_bound',
+                'analytic_min_scaled': 102, 'analytic_max_scaled': 118, 'scale': 100, 'unit': 'V',
+                'formula_ref': 'doc:eq1', 'scope': scope_all, 'reason': 'two-sided bound',
+            }],
+        )
+        validate_domain(req_range_ok, strict_v2=True)
+
+        # PR1-P3-01: unhashable element and bool in worst_order raise ValueError (never TypeError).
+        conds_no_ff = {k: v for k, v in _base_requirement()['conditions'].items() if k != 'c_cold_ff'}
+        req_unhash = _base_requirement(
+            conditions=conds_no_ff,
+            exclusions=[{
+                'point': {'temp': -40, 'corner': 'ff'},
+                'justification': 'covered_by', 'by': 'c_cold_ss',
+                'monotonic_axis': 'corner', 'monotonic_direction': 'increasing',
+                'worst_order': ['ff', 'tt', []],
+                'scope': scope_all, 'backing_evidence': 'meas:a', 'reason': 'unhashable',
+            }],
+        )
+        with self.assertRaisesRegex(ValueError, 'int or str'):
+            validate_domain(req_unhash, strict_v2=True)
+
+        req_bool = _base_requirement(
+            domain={'mode': [0, 1]},
+            conditions={'m1': {'mode': 1}},
+            exclusions=[{
+                'point': {'mode': 0},
+                'justification': 'covered_by', 'by': 'm1',
+                'monotonic_axis': 'mode', 'monotonic_direction': 'increasing',
+                'worst_order': [False, True],
+                'scope': {'mode': [0, 1]}, 'backing_evidence': 'meas:a', 'reason': 'bool',
+            }],
+        )
+        with self.assertRaisesRegex(ValueError, 'int or str'):
+            validate_domain(req_bool, strict_v2=True)
 
 
 class V6Pr1CausalControlsTests(unittest.TestCase):
@@ -307,6 +473,111 @@ class V6Pr1CausalControlsTests(unittest.TestCase):
         res4 = probe_work_oracle_controls(files4, plan4, budget4, compiled4, 'a' * 40, ['W_one'], max_workers=1, timeout=15, include_sensitivity=True)
         self.assertFalse(res4['passed'])
 
+        # 5. PR1-P1-04: JSON whitespace/formatting-only diff is treated as NO fault stimulus.
+        ws_diff = fixture_stimulus_diff(
+            {'design.json': b'{"gain":10,"bias":5}'},
+            {'design.json': b'{\n  "bias": 5,\n  "gain": 10\n}\n'},
+        )
+        self.assertEqual(ws_diff['changed_files'], [])
+        self.assertEqual(ws_diff['changed_json_keys'], {})
+
+        # 6. PR1-P2-01: Cache written with include_sensitivity=False STILL satisfies include_sensitivity=True,
+        #    and stale v2-HMAC cache is rejected (domain bumped to v3).
+        with TemporaryDirectory() as td:
+            cdir = Path(td)
+            res_cold = probe_work_oracle_controls(
+                files3, plan3, budget3, compiled3, 'a' * 40, ['W_one'],
+                max_workers=1, timeout=15, cache_dir=cdir, use_cache=True, include_sensitivity=False,
+            )
+            self.assertTrue(res_cold['passed'])
+            self.assertNotIn('sensitivity_summary', res_cold)
+            res_warm = probe_work_oracle_controls(
+                files3, plan3, budget3, compiled3, 'a' * 40, ['W_one'],
+                max_workers=1, timeout=15, cache_dir=cdir, use_cache=True, include_sensitivity=True,
+            )
+            self.assertTrue(res_warm['passed'])
+            self.assertEqual(res_warm['cache_hits'], ['W_one'])
+            self.assertEqual(len(res_warm['sensitivity_summary']), 1)
+
+            # Corrupt an entry to have no sensitivity_summary but valid v3 HMAC -> must miss cache.
+            ck = res_cold['cache_keys']['W_one']
+            _write_work_cache(cdir, 'W_one', ck, {
+                'epoch': 1, 'input_digest': 'x', 'control_passed': True, 'control_result': {'mode': 'whole_work'},
+            })
+            self.assertIsNotNone(_compute_cache_hmac({'k': 1}))
+            res_remiss = probe_work_oracle_controls(
+                files3, plan3, budget3, compiled3, 'a' * 40, ['W_one'],
+                max_workers=1, timeout=15, cache_dir=cdir, use_cache=True, include_sensitivity=True,
+            )
+            self.assertTrue(res_remiss['passed'])
+            self.assertEqual(res_remiss['cache_hits'], [])
+
+    def test_negative_only_fault_keys_and_integration_controls_scoping(self):
+        # PR1-P2-04: negative_only compares bad fixture against committed workspace baseline.
+        files, plan, budget, compiled = _make_whole_work_fixture(
+            schema='prism.design-contract/v2',
+            good_payload={'gain': 10, 'bias': 5},
+            bad_payload={'gain': 1, 'bias': 5},
+            expected_fail_doc={
+                'expected_fail_checks': ['gain'],
+                'fault_files': ['workspace/cells/W_one/design.json'],
+                'fault_keys': {'workspace/cells/W_one/design.json': ['gain']},
+            },
+        )
+        plan['atomic_gates']['W_one'].update(
+            pre_hg1_control_mode='negative_only',
+            pre_hg1_negative_only_reason='positive deferred',
+        )
+        files = {k: v for k, v in files.items() if '/good/' not in k}
+        files['governance/plan.json'] = canonical(plan)
+        res_neg = probe_work_oracle_controls(files, plan, budget, compiled, 'a' * 40, ['W_one'], max_workers=1, timeout=15, include_sensitivity=True)
+        self.assertTrue(res_neg['passed'], res_neg)
+
+        # PR1-P2-05: Integration controls reject whitespace-only JSON diff / good == bad.
+        integ_oracle = (
+            'import json, pathlib\n'
+            'd = json.loads(pathlib.Path("top.json").read_text())\n'
+            'ok = d.get("v", 0) >= 5\n'
+            'print(json.dumps({"schema": "prism.integration-measurement/v1", "node": "I_top", '
+            '"recipe": "ri", "corners": ["tt"], "checks": {"top_ok": "Pass" if ok else "Fail"}, '
+            '"metrics": {}, "artifacts": {"top": "3" * 64}}))\n'
+        )
+        integ_plan = {
+            'schema': 'prism.development-plan/v1', 'epoch': 1,
+            'design_contract': {'schema': 'prism.design-contract/v2'},
+            'dag': {'integration_nodes': ['I_top']},
+            'atomic_gates': {},
+            'integration_gate': {
+                'node': 'I_top', 'recipe': 'ri', 'oracle_cmd': 'verify/run_integ.py',
+                'corners': ['tt'], 'required_checks': ['top_ok'], 'budget_axes': [],
+            },
+            'subagent_tasks': {},
+        }
+        integ_files = {
+            'governance/plan.json': canonical(integ_plan),
+            'verify/run_integ.py': integ_oracle.encode('utf-8'),
+            'verify/fixtures/I_top/good/top.json': canonical({'v': 10}),
+            'verify/fixtures/I_top/bad/top.json': canonical({'v': 1}),
+            'verify/fixtures/I_top/expected-fail.json': canonical({
+                'expected_fail_checks': ['top_ok'],
+                'fault_files': ['top.json'],
+                'fault_keys': {'top.json': ['v']},
+            }),
+        }
+        res_integ_ok = probe_integration_oracle_controls(integ_files, integ_plan, 'a' * 40, timeout=15)
+        self.assertTrue(res_integ_ok['passed'], res_integ_ok)
+
+        integ_files_bad = {
+            **integ_files,
+            'verify/fixtures/I_top/expected-fail.json': canonical({
+                'expected_fail_checks': ['top_ok'],
+                'fault_keys': {'top.json': ['other_key']},
+            }),
+        }
+        res_integ_bad = probe_integration_oracle_controls(integ_files_bad, integ_plan, 'a' * 40, timeout=15)
+        self.assertFalse(res_integ_bad['passed'])
+        self.assertIn('undeclared JSON key', res_integ_bad['detail'])
+
     def test_chip_audit_facts_surfaces_control_sensitivity_summary(self):
         plan = {'schema': 'prism.development-plan/v1', 'epoch': 1, 'atomic_gates': {}, 'subagent_tasks': {}}
         contract = {'schema': 'prism.design-contract/v2'}
@@ -315,15 +586,35 @@ class V6Pr1CausalControlsTests(unittest.TestCase):
         layer = {
             'candidate_id': 'c1',
             'parent_hg1': {'manifest_sha256': digest(manifest), 'plan_sha256': digest(plan)},
-            'review_evidence': {'control_sensitivity_summary': sens},
+            'review_evidence': {'control_sensitivity_summary': sens, 'control_sensitivity_sha256': digest(sens)},
         }
         files = {
             'governance/plan.json': canonical(plan),
             'governance/contract.json': canonical(contract),
             'verify/run_work.py': b'print("{}")\n',
         }
+        # PR1-P2-05: No duplicate top-level copy when already inside review_evidence.
         facts = chip_audit._facts(layer, files, files, manifest)
-        self.assertEqual(facts['control_sensitivity_summary'], sens)
+        self.assertEqual(facts['layer0']['review_evidence']['control_sensitivity_summary'], sens)
+        self.assertNotIn('control_sensitivity_summary', facts)
+
+        # Tampered control_sensitivity_sha256 fails closed.
+        layer_bad = {
+            **layer,
+            'review_evidence': {'control_sensitivity_summary': sens, 'control_sensitivity_sha256': '1' * 64},
+        }
+        with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+            chip_audit._facts(layer_bad, files, files, manifest)
+
+        # Top-level summary without review_evidence copy is surfaced cleanly.
+        layer_top = {
+            'candidate_id': 'c1',
+            'parent_hg1': {'manifest_sha256': digest(manifest), 'plan_sha256': digest(plan)},
+            'control_sensitivity_summary': sens,
+            'control_sensitivity_sha256': digest(sens),
+        }
+        facts_top = chip_audit._facts(layer_top, files, files, manifest)
+        self.assertEqual(facts_top['control_sensitivity_summary'], sens)
 
 
 class V6Pr1PriorityPackingTests(unittest.TestCase):
@@ -380,10 +671,79 @@ class V6Pr1PriorityPackingTests(unittest.TestCase):
         self.assertIn('verify/amended.py', chunks[0]['facts']['sources'])
         self.assertIn('verify/aaa_pad.py', chunks[1]['facts']['sources'])
 
+        # PR1-P1-05: verify_audit_chunk_bundle validates completeness and rejects missing/tampered chunks.
+        verified = chip_audit.verify_audit_chunk_bundle(chunks, expected_layer0_sha256=facts['layer0_sha256'])
+        self.assertEqual(verified['chunk_total'], 2)
+        self.assertEqual(set(verified['sources']), {'verify/extraction.py', 'verify/amended.py', 'verify/aaa_pad.py'})
+        with self.assertRaisesRegex(ValueError, 'at least 2'):
+            chip_audit.verify_audit_chunk_bundle(chunks[:1], expected_layer0_sha256=facts['layer0_sha256'])
+        with self.assertRaisesRegex(ValueError, 'mismatch'):
+            chip_audit.verify_audit_chunk_bundle(chunks, expected_layer0_sha256='f' * 64)
+
         # Single oversized source fails closed even in chunked mode.
         huge_files = {**files, 'verify/huge.py': b'#' + (b'x' * 270000)}
         with self.assertRaisesRegex(ValueError, 'exceeds'):
             chip_audit.audit_request_chunks(facts, huge_files, ['verify/huge.py'], MODELS, 'b' * 40, 'c' * 40)
+
+    def test_prioritize_design_contract_obligations_tier3_and_many_source_chunking(self):
+        # PR1-P2-03: design_contract.obligations -> Tier 1; raw negative margin -> Tier 3.
+        plan = {
+            'schema': 'prism.development-plan/v1', 'epoch': 1,
+            'atomic_gates': {
+                'W_obl': {'oracle_cmd': 'verify/obl.py'},
+                'W_tight': {'oracle_cmd': 'verify/tight.py'},
+                'W_aux': {'oracle_cmd': 'verify/aux.py'},
+            },
+            'subagent_tasks': {},
+            'design_contract': {
+                'qualification_cmd': 'verify/run_l1.py',
+                'obligations': [{'id': 'O_dc', 'node': 'W_obl', 'check': 'c1'}],
+                'requirements': {
+                    'R_tight': {
+                        'node': 'W_tight', 'direction': 'min', 'limit_scaled': 100,
+                        'conditions': {'0': {'temp': 25}},
+                    },
+                },
+            },
+        }
+        layer = {
+            'candidate_id': 'c1',
+            'review_evidence': {
+                'documents': {
+                    'W_tight': {'requirements': {'R_tight': {'0': {'valid': True, 'value': 90}}}},
+                },
+            },
+        }
+        facts = {
+            'layer0': layer,
+            'layer0_sha256': digest(layer),
+            'frozen_plan': plan,
+            'obligations': [{'id': 'O_hg1', 'node': 'W_other', 'check': 'c0'}],
+        }
+        files = {
+            'verify/obl.py': b'def o(): return 1\n',
+            'verify/tight.py': b'def t(): return 2\n',
+            'verify/aux.py': b'def a(): return 3\n',
+        }
+        ranked = chip_audit.prioritize_audit_sources(
+            facts, files, explicit_sources=['verify/aux.py', 'verify/tight.py', 'verify/obl.py'],
+        )
+        self.assertEqual([r['selector'] for r in ranked], ['verify/obl.py', 'verify/tight.py', 'verify/aux.py'])
+        self.assertEqual([r['tier'] for r in ranked], [1, 3, 4])
+
+        # PR1-P2-02: Packing 15+ sources measures actual chunk_manifest size (no +512 overflow).
+        many_files = {f'verify/src_{i:02d}_long_name.py': (f'# {i}\n' + ('x' * 5000)).encode() for i in range(16)}
+        many_sources = sorted(many_files)
+        many_chunks = chip_audit.audit_request_chunks(
+            {'layer0': {'candidate_id': 'c1'}, 'layer0_sha256': digest({'candidate_id': 'c1'}), 'frozen_plan': plan},
+            many_files, many_sources, MODELS, 'b' * 40, 'c' * 40,
+            max_bytes=55000,
+        )
+        self.assertGreaterEqual(len(many_chunks), 2)
+        for ch in many_chunks:
+            self.assertLessEqual(len(canonical(ch)), 55000)
+        bundle = chip_audit.verify_audit_chunk_bundle(many_chunks, expected_layer0_sha256=digest({'candidate_id': 'c1'}))
+        self.assertEqual(set(bundle['sources']), set(many_sources))
 
 
 if __name__ == '__main__':

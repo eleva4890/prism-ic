@@ -47,8 +47,13 @@ def _changed_json_keys(good_raw: bytes, bad_raw: bytes) -> list[str] | None:
     return sorted(keys)
 
 
-def fixture_stimulus_diff(good_overlay: Files | None, bad_overlay: Files) -> dict[str, Any]:
-    """Build deterministic stimulus diff between good and bad control overlays."""
+def fixture_stimulus_diff(
+    good_overlay: Files | None,
+    bad_overlay: Files,
+    *,
+    has_good_baseline: bool | None = None,
+) -> dict[str, Any]:
+    """Build deterministic semantic stimulus diff between good/baseline and bad control overlays."""
     good_map = good_overlay or {}
     all_paths = sorted(set(good_map) | set(bad_overlay))
     changed_files: list[str] = []
@@ -59,20 +64,26 @@ def fixture_stimulus_diff(good_overlay: Files | None, bad_overlay: Files) -> dic
         b_raw = bad_overlay.get(rel)
         if g_raw == b_raw:
             continue
-        changed_files.append(rel)
         if g_raw is None:
+            changed_files.append(rel)
             preview_lines.append(f'+{rel} ({len(b_raw or b"")} B)')
         elif b_raw is None:
+            changed_files.append(rel)
             preview_lines.append(f'-{rel} ({len(g_raw)} B)')
         else:
             jkeys = _changed_json_keys(g_raw, b_raw) if rel.endswith('.json') else None
             if jkeys is not None:
+                if not jkeys:
+                    # Formatting/whitespace-only JSON change is NOT a real fault stimulus.
+                    continue
+                changed_files.append(rel)
                 changed_json[rel] = jkeys
                 preview_lines.append(f'~{rel}: keys={",".join(jkeys[:16])}')
             else:
+                changed_files.append(rel)
                 preview_lines.append(f'~{rel} ({len(g_raw)}->{len(b_raw)} B)')
     return {
-        'has_good_baseline': good_overlay is not None,
+        'has_good_baseline': (good_overlay is not None) if has_good_baseline is None else has_good_baseline,
         'changed_files': changed_files,
         'changed_json_keys': changed_json,
         'diff_preview': '\n'.join(preview_lines)[:1024],
@@ -121,6 +132,46 @@ def check_v2_whole_work_expected(plan: dict[str, Any], wid: str, expected: set[s
     return None
 
 
+def _read_expected_fail_checks(files: Files, iid: str) -> set[str] | None:
+    path = f'{FIXTURES_PREFIX}{iid}/expected-fail.json'
+    if path not in files:
+        return None
+    doc = parse_json(files[path])
+    if not isinstance(doc, dict):
+        raise ValueError(f'{path} must be a JSON object')
+    raw = doc.get('expected_fail_checks')
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw or not all(isinstance(x, str) and x.strip() for x in raw):
+        raise ValueError(f'{path} expected_fail_checks must be a non-empty list of check IDs')
+    return {str(x) for x in raw}
+
+
+def _check_fault_scoping(
+    label: str,
+    diff: dict[str, Any],
+    *,
+    has_good: bool,
+    fault_files: list[str] | None,
+    fault_keys: dict[str, list[str]] | None,
+) -> str | None:
+    if has_good and not diff['changed_files']:
+        return f'{label}: bad fixture is identical to good fixture (no fault stimulus)'
+    if fault_files is not None:
+        extra_files = sorted(set(diff['changed_files']) - set(fault_files))
+        if extra_files:
+            return f'{label}: bad fixture modified undeclared file(s) {extra_files} (declared fault_files={fault_files})'
+    if fault_keys is not None:
+        for rel_p, allowed_ks in sorted(fault_keys.items()):
+            observed_ks = diff['changed_json_keys'].get(rel_p)
+            if not observed_ks:
+                return f'{label}: declared fault_keys[{rel_p!r}] not reflected in JSON diff'
+            extra_ks = sorted(set(observed_ks) - set(allowed_ks))
+            if extra_ks:
+                return f'{label}: bad fixture modified undeclared JSON key(s) {extra_ks} in {rel_p} (declared fault_keys={allowed_ks})'
+    return None
+
+
 def verify_and_collect_sensitivity(
     run: Any,
     jobs: list[Any],
@@ -134,7 +185,12 @@ def verify_and_collect_sensitivity(
         (k, j) for k, j in jobs_by_key.items() if k[2] == 'bad'
     ):
         good_job = jobs_by_key.get((wid, check_id, 'good'))
-        diff = fixture_stimulus_diff(good_job.fixture if good_job else None, bad_job.fixture)
+        if good_job is not None:
+            diff = fixture_stimulus_diff(good_job.fixture, bad_job.fixture, has_good_baseline=True)
+        else:
+            # For negative_only works, diff bad fixture against committed workspace baseline.
+            baseline = {rel: run.files[rel] for rel in bad_job.fixture if rel in run.files}
+            diff = fixture_stimulus_diff(baseline, bad_job.fixture, has_good_baseline=False)
         try:
             expected_set, _ = expected_fn(run, wid, check_id)
             fault_files, fault_keys = read_fault_spec(run.files, wid, check_id)
@@ -148,25 +204,16 @@ def verify_and_collect_sensitivity(
             else list(run.results[wid].get('bad_failed_checks') or [])
         )
         label = f'{wid}/{check_id or "whole_work"}'
-        if good_job is not None and not diff['changed_files'] and wid not in run.failures:
-            run.results[wid]['bad'] = 'Mismatch'
-            run.add_failure(wid, f'{label}: bad fixture is identical to good fixture (no fault stimulus)')
-        if fault_files is not None and wid not in run.failures:
-            extra_files = sorted(set(diff['changed_files']) - set(fault_files))
-            if extra_files:
+        if wid not in run.failures:
+            scoping_err = _check_fault_scoping(
+                label, diff,
+                has_good=(good_job is not None),
+                fault_files=fault_files,
+                fault_keys=fault_keys,
+            )
+            if scoping_err:
                 run.results[wid]['bad'] = 'Mismatch'
-                run.add_failure(wid, f'{label}: bad fixture modified undeclared file(s) {extra_files} (declared fault_files={fault_files})')
-        if fault_keys is not None and wid not in run.failures:
-            for rel_p, allowed_ks in sorted(fault_keys.items()):
-                if rel_p not in diff['changed_json_keys']:
-                    run.results[wid]['bad'] = 'Mismatch'
-                    run.add_failure(wid, f'{label}: declared fault_keys[{rel_p!r}] not reflected in JSON diff')
-                    break
-                extra_ks = sorted(set(diff['changed_json_keys'][rel_p]) - set(allowed_ks))
-                if extra_ks:
-                    run.results[wid]['bad'] = 'Mismatch'
-                    run.add_failure(wid, f'{label}: bad fixture modified undeclared JSON key(s) {extra_ks} in {rel_p} (declared fault_keys={allowed_ks})')
-                    break
+                run.add_failure(wid, scoping_err)
         sensitivity.append({
             'work': wid,
             'check_id': check_id or '',
@@ -181,6 +228,43 @@ def verify_and_collect_sensitivity(
             'diff_preview': diff['diff_preview'],
         })
     return sensitivity
+
+
+def verify_integration_sensitivity(
+    files: Files,
+    plan: dict[str, Any],
+    iid: str,
+    good_overlay: Files | None,
+    bad_overlay: Files,
+    observed_failed: list[str],
+) -> str | None:
+    """Enforce causal stimulus diff and expected_fail_checks for integration controls."""
+    if good_overlay is not None:
+        diff = fixture_stimulus_diff(good_overlay, bad_overlay, has_good_baseline=True)
+    else:
+        baseline = {rel: files[rel] for rel in bad_overlay if rel in files}
+        diff = fixture_stimulus_diff(baseline, bad_overlay, has_good_baseline=False)
+    try:
+        fault_files, fault_keys = read_fault_spec(files, iid, None)
+        expected = _read_expected_fail_checks(files, iid)
+    except ValueError as exc:
+        return str(exc)
+    ig = plan.get('integration_gate') or {}
+    req_checks = set(ig.get('required_checks') or [])
+    if is_v2_contract(plan):
+        if not expected:
+            return f'v2 integration bad fixture requires non-empty expected_fail_checks for {iid}'
+        unknown = sorted(expected - req_checks)
+        if unknown:
+            return f'v2 integration expected_fail_checks references undeclared checks {unknown} for {iid}'
+    if expected is not None and not expected.issubset(set(observed_failed)):
+        return f'integration {iid} bad fixture missing expected_fail_checks {sorted(expected - set(observed_failed))}'
+    return _check_fault_scoping(
+        f'{iid}/whole_integration', diff,
+        has_good=(good_overlay is not None),
+        fault_files=fault_files,
+        fault_keys=fault_keys,
+    )
 
 
 def merge_cached_sensitivity(
@@ -232,7 +316,7 @@ def store_work_caches(
                 'input_digest': run.input_digest,
                 'control_passed': True,
                 'control_result': run.results[wid],
+                # Always persist sensitivity_summary so include_sensitivity=True cache hits never return empty.
+                'sensitivity_summary': [r for r in sensitivity if r.get('work') == wid],
             }
-            if include_sensitivity:
-                entry['sensitivity_summary'] = [r for r in sensitivity if r.get('work') == wid]
             write_cache_fn(cache_dir, wid, run.cache_keys[wid], entry)
