@@ -397,6 +397,10 @@ def exercise_p1_01_freeze_attestation(base_dir: Path):
         act = approval.activate_v1_freeze(gate_chip, repo_id, frozen_sha, freeze_attestation_out=att_path)
         assert act['status'] == 'frozen' and act['work_released'] is True
         assert att_path.is_file() and (att_path.stat().st_mode & 0o777) == 0o644
+        sib_rev = att_path.parent / approval.FREEZE_REVOCATION_FILENAME
+        sib_lock = approval._revocation_lock_path(sib_rev)
+        assert sib_rev.is_file() and (sib_rev.stat().st_mode & 0o777) == 0o644
+        assert sib_lock.is_file() and (sib_lock.stat().st_mode & 0o777) == 0o644
 
     wait(child(gate, gate_setup, home_dir=gate_home))
     frozen_sha = frozen_sha_file.read_text(encoding='ascii').strip()

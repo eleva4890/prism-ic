@@ -2328,3 +2328,124 @@ class ChipEpoch2Tests(unittest.TestCase):
                 doc, err = _strict_json_object(raw, 'test')
                 self.assertIsNone(doc)
                 self.assertTrue(err)
+
+    def test_revocation_lock_mode_survives_restrictive_umask_077(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tpath = Path(tmp.name)
+        repo = tpath / 'repo'
+        repo.mkdir()
+        home = tpath / 'home'
+        home.mkdir(mode=0o700)
+        ext = tpath / 'ext'
+        ext.mkdir(mode=0o755)
+        _git(repo, 'init', '-b', 'main')
+        _git(repo, 'remote', 'add', 'origin', 'local/umask-chip')
+        dag_b = (
+            b'schema: prism.dag/v1\n'
+            b'nodes:\n'
+            b'  - {id: C_if, kind: Contract, ports: [spec]}\n'
+            b'  - {id: C_budget, kind: Contract, ports: [W_core, total]}\n'
+            b'  - {id: C_floorplan, kind: Contract, ports: [regions]}\n'
+            b'  - {id: G1_walking_skeleton, kind: Integration, ports: [status]}\n'
+            b'  - {id: W_core, kind: Work, level: L3, ports: [budget], write_scope: [workspace/cells/W_core/d.txt]}\n'
+            b'  - {id: A_budget_check, kind: Check, ports: []}\n'
+            b'edges:\n'
+            b'  - {kind: bind, from: C_if, port: spec, to: G1_walking_skeleton}\n'
+            b'  - {kind: bind, from: C_floorplan, port: regions, to: G1_walking_skeleton}\n'
+            b'  - {kind: bind, from: C_budget, port: total, to: G1_walking_skeleton}\n'
+            b'  - {kind: unlock, from: G1_walking_skeleton, requires: Frozen, to: W_core}\n'
+            b'  - {kind: bind, from: C_budget, port: W_core, to: W_core}\n'
+            b'  - {kind: bind, from: C_budget, port: total, to: A_budget_check}\n'
+            b'  - {kind: bind, from: W_core, port: budget, to: A_budget_check}\n'
+        )
+        budget_b = b'schema: prism.budget/v1\naxes: [power]\nchip_budget: {power: 100}\nallocations: {W_core: {power: 100}}\n'
+        contract = {'schema': 'prism.contract/v1', 'pdk': {'id': 'g', 'rev': '1'}}
+        plan = {
+            'schema': 'prism.plan/v1', 'epoch': 1,
+            'atomic_gates': {'W_core': {'recipe': 'r1', 'required_checks': ['c1'], 'budget_axes': ['power'], 'corners': ['tt'], 'oracle_cmd': 'verify/w.py'}},
+            'integration_gate': {'node': 'G1_walking_skeleton', 'recipe': 'r1', 'required_checks': ['c1'], 'budget_axes': ['power'], 'corners': ['tt'], 'oracle_cmd': 'verify/w.py'},
+            'subagent_tasks': {'W_core': {'write_scope': ['workspace/cells/W_core/d.txt'], 'max_attempts': 2}},
+            'dag': {'integration_nodes': ['G1_walking_skeleton']},
+            'budget_split': {'W_core': {'power': 100}},
+        }
+        e1_sha = _commit_files(repo, {
+            'governance/dag.yaml': dag_b,
+            'governance/budget.yaml': budget_b,
+            'governance/contract.json': canonical(contract),
+            'governance/plan.json': canonical(plan),
+            'verify/w.py': b'print("ok")\n',
+            'workspace/cells/W_core/d.txt': b'v1\n',
+        }, 'e1')
+        repo_id = 91099
+        old_umask = os.umask(0o077)
+        try:
+            with patch.dict(os.environ, {'HOME': str(home)}):
+                odir = home / '.local/state/prism/personal-v1' / str(repo_id)
+                odir.mkdir(parents=True, mode=0o700)
+                _, pub = _gen_ed25519(odir, 'signer')
+                owner = {
+                    'schema': personal.TRUSTFUL, 'repo': 'local/umask-chip', 'repo_id': repo_id,
+                    'approver': 'alice', 'public_key': pub, 'fingerprint': personal._fingerprint(pub),
+                }
+                personal.store(odir / 'owner.json', owner)
+                now = int(time.time())
+                subj = {
+                    'schema': 'prism.personal-hg1-subject/v1', 'domain': 'undine',
+                    'ci': {'schema': 'prism.ci-subject/v1', 'domain': 'undine', 'repository': owner['repo'],
+                           'repository_id': repo_id, 'pr': 1, 'base_sha': e1_sha, 'head_sha': e1_sha, 'merge_sha': e1_sha,
+                           'engine_sha': e1_sha, 'ci_sha': e1_sha, 'run_id': 1, 'attempt': 1, 'gate': 'prism.v1-hg1/v1',
+                           'node': 'hg1_skeleton', 'result_sha256': '1' * 64},
+                    'hg1': {'gate_type': 'hg1_skeleton', 'epoch': 1, 'contract_sha256': digest(contract),
+                            'plan_sha256': digest(plan), 'ralplan_sha256': '2' * 64, 'hg1_manifest_sha256': '3' * 64},
+                    'fingerprint': owner['fingerprint'], 'pi_run_id': '00000000-0000-0000-0000-000000000001',
+                    'approver': 'alice', 'verdict': 'PASS', 'work': ['W_core'], 'watchlist': [],
+                }
+                vote = {'schema': 'prism.personal-hg1/v1', 'issued_at': now, 'approver': 'alice', 'subject': subj,
+                        'subject_sha256': digest(subj), 'sequence': 1, 'previous': None, 'decision': 'Approve',
+                        'checkpoint_run_id': '00000000-0000-0000-0000-000000000002'}
+                proof = {'journal_sha256': '3' * 64, 'vote': vote}
+                binding = {'schema': hg1.BINDINGS[personal.TRUSTFUL], 'owner_sha256': digest(owner),
+                           'nonce': '4' * 64, 'checkpoint_sha256': digest(proof)}
+                personal.store(odir / 'event-00000001.json', {'recorded_at': now, 'checkpoint': proof, 'response': {'signed': vote, 'binding': binding}})
+                anc = approval._anchor(repo_id, {'response': {'signed': vote}}, e1_sha)
+                personal.store(odir / 'freeze-00000001.json', anc)
+                out_att = ext / 'worker-att.json'
+                with patch.object(approval, 'verify_oracle_freeze_locked', return_value=anc), \
+                     patch.object(personal, 'history', return_value=({'response': {'signed': vote}}, [], 'frozen')), \
+                     patch.object(approval, 'validate_plan', return_value=digest(plan)):
+                    approval.export_freeze_attestation_locked(odir, owner, repo, e1_sha, out_att, issued_at=now)
+                sib_rev = ext / approval.FREEZE_REVOCATION_FILENAME
+                sib_lock = approval._revocation_lock_path(sib_rev)
+                self.assertEqual(out_att.stat().st_mode & 0o777, 0o644)
+                self.assertEqual(sib_rev.stat().st_mode & 0o777, 0o644)
+                self.assertEqual(sib_lock.stat().st_mode & 0o777, 0o644)
+
+                # hold_epoch_work_authority passes on 0o644 lock, rejects group/world-writable 0o666 lock.
+                frozen_files = approval.Revision.at(repo, e1_sha).read_head()
+                with patch.object(approval, 'validate_plan', return_value=digest(plan)):
+                    with approval.hold_epoch_work_authority(
+                        repo, repo_id=repo_id, freeze_attestation=out_att,
+                        allow_unfrozen_dry_run=False, frozen_commit=e1_sha, work_ids=['W_core'],
+                        frozen_files=frozen_files,
+                    ) as (ok, err):
+                        self.assertTrue(ok, err)
+                        self.assertIsNone(err)
+                    sib_lock.chmod(0o666)
+                    with approval.hold_epoch_work_authority(
+                        repo, repo_id=repo_id, freeze_attestation=out_att,
+                        allow_unfrozen_dry_run=False, frozen_commit=e1_sha, work_ids=['W_core'],
+                        frozen_files=frozen_files,
+                    ) as (ok, err):
+                        self.assertFalse(ok)
+                        self.assertIn('permissions', err or '')
+
+                # Re-running invalidation restores 0o644 on public lock while private Personal lock stays 0o600.
+                approval.invalidate_freeze_attestations(odir)
+                priv_rev = odir / 'revoked-attestations.json'
+                priv_lock = approval._revocation_lock_path(priv_rev)
+                self.assertEqual(sib_lock.stat().st_mode & 0o777, 0o644)
+                self.assertEqual(priv_rev.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(priv_lock.stat().st_mode & 0o777, 0o600)
+        finally:
+            os.umask(old_umask)
