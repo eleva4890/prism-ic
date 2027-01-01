@@ -5,7 +5,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-22c55e"></a>
-  <a href="https://github.com/eleva4890/prism-ic/releases/tag/v5.4.0"><img alt="PRISM Rev.5.4 Alpha" src="https://img.shields.io/badge/release-Rev.5.4%20Alpha-b45309"></a>
+  <a href="https://github.com/eleva4890/prism-ic/releases/tag/v5.4.1"><img alt="PRISM Rev.5.4.1 Alpha" src="https://img.shields.io/badge/release-Rev.5.4.1%20Alpha-b45309"></a>
   <img alt="Generic chip flow: Epoch 1–2" src="https://img.shields.io/badge/chip-Epoch%201%E2%80%932-306895">
   <img alt="Isolation: Rootless Docker" src="https://img.shields.io/badge/isolation-rootless%20docker-0ea5e9">
   <img alt="Formal Proofs: Lean 4" src="https://img.shields.io/badge/formal%20proofs-Lean%204%20(HG1%20%C2%B7%20HG2%20%C2%B7%20Budget%20%C2%B7%20DAG)-2dd4bf">
@@ -27,7 +27,7 @@
   <a href="CONTRIBUTING.ja.md">Contributing</a>
 </p>
 
-**Rev.5.4 はアルファ版（評価用）です。** 合成例で設計探索と HG1・HG2 の審査手順を試せます。実チップの設計開始から製造提出までの一連の運用は未実証です。[確認済みの範囲](#現行版の到達点)
+**Rev.5.4.1 はアルファ版（評価用）です。** 合成例で設計探索と HG1・HG2 の審査手順を試せます。実チップの設計開始から製造提出までの一連の運用は未実証です。[確認済みの範囲](#現行版の到達点)
 
 [![PRISMのダッシュボード。W_frontendは合格、チップ全体の物理予算チェックは保留、製造提出は不可](docs/images/dashboard-ja.png)](docs/images/dashboard-ja.png)
 
@@ -219,7 +219,7 @@ SS コーナー、負荷電流 1 mA での位相余裕は **38.5°**。下限の
 | **HG1**（設計契約凍結審査） | 必須の機械検査に合格し独立審議が完了すれば、反対意見が残っていても人間が審査できます。 | 着工には重大異議と未確定前提の明示受容が必要です。監査役の提案は契約に採用したものだけが検証義務になります。 |
 | **HG2**（テープアウト審査） | 最終候補に対し、凍結した全条件の測定結果と各検証義務の解消条件を満たす一次証拠を照合します。 | 必須証拠が不足していれば製造提出できません。関連する検査の合格だけでは個別の検証義務は解消しません。 |
 
-### Rev.5.4 の保証範囲
+### Rev.5.4.1 の保証範囲
 
 **HG2 の再測定では、最終 GDS と通常の測定原本をバイト単位で照合します。同一 GDS から再抽出され独立 LVS に合格した SPICE PEX ネットリストは、`pex_policy` の厳格なゼロドリフト電気的等価性を満たす場合に限り調停します。** 数値許容差を適用できるのは凍結時に指定した測定量に限られ、許容差内でも合否が逆転すれば不一致となります。
 
@@ -230,7 +230,7 @@ SS コーナー、負荷電流 1 mA での位相余裕は **38.5°**。下限の
 
 新規導入および旧版からの更新は、隔離した WSL 環境で `sync` と一時承認（`--approve`）による Pi のオフライン起動を確認済みです（永続的な信頼設定は変更しません）。なお本体の回帰試験やテンプレートの配布整合性検査は、派生チップ上での実測や実機 YubiKey 署名を代替するものではありません。
 
-[Rev.5.4 の配布 SHA](https://github.com/eleva4890/prism-ic/releases/tag/v5.4.0) · [チップテンプレート](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.4.0) · [再開時の比較基準と移行手順](docs/rev53-release.ja.md)
+[Rev.5.4.1 の配布 SHA](https://github.com/eleva4890/prism-ic/releases/tag/v5.4.1) · [チップテンプレート](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.4.0) · [再開時の比較基準と移行手順](docs/rev53-release.ja.md)
 
 ### Rev.5.3.2 で確認した範囲
 

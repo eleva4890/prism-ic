@@ -589,3 +589,27 @@ class ScaffoldTests(unittest.TestCase):
         with patch('prism_runtime.git_snapshot.git', return_value=oid + b' blob 0\n\nextra'):
             with self.assertRaisesRegex(ValueError, 'trailing'):
                 read_blobs(repo, [oid])
+
+    def test_pi_rpc_excludes_classifier_and_image_model_types(self):
+        replies = [
+            ('get_commands', {'commands': [{'name': 'workflow'}, {'name': 'agents'}]}),
+            ('get_available_models', {'models': [
+                {'provider': 'openai-codex', 'id': 'gpt-6.2-sol'},
+                {'provider': 'anthropic', 'id': 'claude-opus-5-6', 'type': 'chat'},
+                {'provider': 'google', 'id': 'mod-filter', 'type': 'classifier'},
+                {'provider': 'openai', 'id': 'img-gen', 'type': 'image'},
+            ]}),
+        ]
+        with patch('prism_runtime.doctor.subprocess.run') as call:
+            call.return_value.returncode = 0
+            call.return_value.stderr = ''
+            call.return_value.stdout = ''.join(
+                json.dumps({'type': 'response', 'id': key, 'success': True, 'data': data}) + '\n'
+                for key, data in replies
+            )
+            result = _pi_rpc([])
+            self.assertIsInstance(result, tuple)
+            self.assertEqual(len(result), 2)
+            models, registered = result
+            self.assertEqual(models, {'openai-codex/gpt-6.2-sol', 'anthropic/claude-opus-5-6'})
+            self.assertEqual(registered, set())

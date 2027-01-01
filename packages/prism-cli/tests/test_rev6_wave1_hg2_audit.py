@@ -727,6 +727,48 @@ class Wave1Hg2AuditTests(unittest.TestCase):
                         work_review_path=ext_req, username='tester',
                     )
 
+    def test_preflight_rejects_reused_isolated_home_with_prior_pi_history(self):
+        import shutil
+        iso_home = _mk_real_isolated_home()
+        self.addCleanup(lambda: shutil.rmtree(iso_home, ignore_errors=True))
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            chip = base / 'prism-chips' / 'mychip'
+            chip.mkdir(parents=True)
+            # Pre-staged auth.json inside isolated HOME is allowed.
+            agent_dir = iso_home / '.pi' / 'agent'
+            agent_dir.mkdir(parents=True, mode=0o700)
+            auth_file = agent_dir / 'auth.json'
+            auth_file.write_text('{}', encoding='utf-8')
+            auth_file.chmod(0o600)
+            ok = doctor.preflight_work_review_launch(
+                chip, 'b' * 40, 'c' * 40, ['--tools', 'workflow'], mode='chip',
+                home=iso_home, username='prism-worker',
+                worker_chips=base / 'prism-chips', gate_chips=base / 'gate-chips',
+            )
+            self.assertEqual(ok['status'], 'preflight_ok')
+
+            # Prior workflow history dir fails closed.
+            wf_dir = iso_home / '.pi' / 'workflows'
+            wf_dir.mkdir(parents=True, mode=0o700)
+            with self.assertRaisesRegex(ValueError, r'\[isolated_home\].*prior Pi session or workflow history'):
+                doctor.preflight_work_review_launch(
+                    chip, 'b' * 40, 'c' * 40, ['--tools', 'workflow'], mode='chip',
+                    home=iso_home, username='prism-worker',
+                    worker_chips=base / 'prism-chips', gate_chips=base / 'gate-chips',
+                )
+            wf_dir.rmdir()
+
+            # Prior agent sessions symlink also fails closed (dangling or valid).
+            sess_link = agent_dir / 'sessions'
+            sess_link.symlink_to(base / 'elsewhere')
+            with self.assertRaisesRegex(ValueError, r'\[isolated_home\].*prior Pi session or workflow history'):
+                doctor.preflight_work_review_launch(
+                    chip, 'b' * 40, 'c' * 40, ['--tools', 'workflow'], mode='chip',
+                    home=iso_home, username='prism-worker',
+                    worker_chips=base / 'prism-chips', gate_chips=base / 'gate-chips',
+                )
+
     # --- Proposal 3 (K-113 / K-116): fail-closed sizing, excerpts, dedup, governance/, precheck warning ---
 
     def test_proposal3_oversized_fails_closed_excerpt_dedup_and_precheck_warning(self):

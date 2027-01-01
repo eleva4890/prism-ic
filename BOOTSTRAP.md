@@ -16,13 +16,13 @@ git --no-replace-objects show "$RUNBOOK_SHA:BOOTSTRAP.md"
 - `PRISM_ENGINE_TOKEN` is for GitHub Actions only—never prompt, display, or store it locally.
 - Tokenized URLs, `curl | sh`, reading credential files, and exfiltrating transcripts are forbidden.
 ```bash
-export PRISM_ENGINE_SHA=633fff1a62fdd0402979956f2861e975a3880e2c
-export PRISM_CI_SHA=e0f389f8a0a5a85b493ca4f7df297fa39d68ef10
+export PRISM_ENGINE_SHA=8419939584616b1b9f9a421fbc6546c17d1ac104
+export PRISM_CI_SHA=cd632f6a36e6479c0184b15e8fea5a817d6446b3
 ```
 
 ## 1 Check Environment
 1. Check `uname -s` and `--version` for git, uv, python3, node, npm, pi. If any is missing, report only the missing names and stop.
-2. Linux / WSL2, Python 3.11+, uv >=0.10.12 <0.11, Node 22.19.0+, Pi 1.10.0 pinned (1.11.0 compatible; verified on Ubuntu 24.04). Also check [pinned Node for Worker builds](docs/worker-isolation.md#personal-environment-setup).
+2. Linux / WSL2, Python 3.11+, uv >=0.10.12 <0.11, Node 22.19.0+, Pi 1.12.0 pinned (verified on Ubuntu 24.04). Also check [pinned Node for Worker builds](docs/worker-isolation.md#personal-environment-setup).
 3. `CHIP` must be an empty dedicated directory on a native Linux filesystem (no `/mnt/c`, symlinks, or existing Git repo).
 4. Stop if non-empty, `.git` exists, or purpose is unclear. Never clear it by deleting, moving, or resetting.
 5. Run all remaining steps in Bash outside the chip. Across shells, re-apply `set -euo pipefail`, pinned SHAs, and paths. Stop on any failure.

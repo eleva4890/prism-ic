@@ -5,7 +5,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-22c55e"></a>
-  <a href="https://github.com/eleva4890/prism-ic/releases/tag/v5.4.0"><img alt="PRISM Rev.5.4 Alpha" src="https://img.shields.io/badge/release-Rev.5.4%20Alpha-b45309"></a>
+  <a href="https://github.com/eleva4890/prism-ic/releases/tag/v5.4.1"><img alt="PRISM Rev.5.4.1 Alpha" src="https://img.shields.io/badge/release-Rev.5.4.1%20Alpha-b45309"></a>
   <img alt="Generic chip flow: Epoch 1–2" src="https://img.shields.io/badge/chip-Epoch%201%E2%80%932-306895">
   <img alt="Isolation: Rootless Docker" src="https://img.shields.io/badge/isolation-rootless%20docker-0ea5e9">
   <img alt="Formal Proofs: Lean 4" src="https://img.shields.io/badge/formal%20proofs-Lean%204%20(HG1%20%C2%B7%20HG2%20%C2%B7%20Budget%20%C2%B7%20DAG)-2dd4bf">
@@ -27,7 +27,7 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-**Rev.5.4 is an alpha release for evaluation.** Use the synthetic examples to explore designs and try the HG1 and HG2 reviews. The full workflow from design kickoff to fabrication submission has yet to be demonstrated on a real chip. [What has been tested](#current-scope)
+**Rev.5.4.1 is an alpha release for evaluation.** Use the synthetic examples to explore designs and try the HG1 and HG2 reviews. The full workflow from design kickoff to fabrication submission has yet to be demonstrated on a real chip. [What has been tested](#current-scope)
 
 [![PRISM dashboard showing W_frontend passing, the physical budget check on hold and submission blocked](docs/images/dashboard-en.png)](docs/images/dashboard-en.png)
 
@@ -221,7 +221,7 @@ Formal HG1 design-contract freeze and Work release in generic `chip` mode cover 
 | **HG1** · Design Contract Freeze | Mandatory automated checks pass and independent deliberation finishes—even when reviewer dissent remains open. | Kickoff requires explicit owner acceptance of serious objections and unresolved assumptions. Only proposals adopted into the contract become verification obligations. |
 | **HG2** · Tapeout Readiness | Cross-checks measurements across every frozen condition and primary evidence satisfying each obligation's closure criteria on the final candidate. | Missing mandatory evidence blocks submission. Passing a related check alone never closes an individual obligation. |
 
-### Rev.5.4 assurance scope
+### Rev.5.4.1 assurance scope
 
 **HG2 remeasurement verifies byte-identical final GDS and ordinary measurement source files, while SPICE PEX netlists re-extracted from an identical GDS with passing independent LVS are reconciled only under strict zero-drift electrical equivalence (`pex_policy`).** Numeric tolerances apply only to quantities frozen in the contract, and any flip in pass/fail outcome remains a mismatch even within tolerance.
 
@@ -232,7 +232,7 @@ Formal HG1 design-contract freeze and Work release in generic `chip` mode cover 
 
 Fresh installation and upgrade checks in isolated WSL environments verified synchronization and offline Pi startup with one-time approval (`--approve`) without altering persistent trust settings. Framework regression tests and template integrity checks do not substitute for physical EDA measurements or hardware signing on a derived chip.
 
-[Rev.5.4 distribution pins](https://github.com/eleva4890/prism-ic/releases/tag/v5.4.0) · [Chip template](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.4.0) · [Resume baselines and migration](docs/rev53-release.md)
+[Rev.5.4.1 distribution pins](https://github.com/eleva4890/prism-ic/releases/tag/v5.4.1) · [Chip template](https://github.com/eleva4890/prism-chip-template-public/releases/tag/v5.4.0) · [Resume baselines and migration](docs/rev53-release.md)
 
 ### Checks performed on Rev.5.3.2
 
