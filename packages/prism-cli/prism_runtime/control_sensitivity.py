@@ -18,14 +18,29 @@ def is_v2_contract(plan: dict[str, Any]) -> bool:
     return isinstance(dc, dict) and dc.get('schema') == 'prism.design-contract/v2'
 
 
-def _changed_json_keys(good_raw: bytes, bad_raw: bytes) -> list[str] | None:
-    """Return sorted dotted leaf key paths that differ between two JSON objects, or None if non-object/invalid."""
+def _load_json_strict(raw: bytes) -> Any | None:
+    """Parse JSON rejecting duplicate object keys; return None if invalid."""
+    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f'duplicate JSON key: {k}')
+            obj[k] = v
+        return obj
+
     try:
-        g_obj = json.loads(good_raw.decode('utf-8'))
-        b_obj = json.loads(bad_raw.decode('utf-8'))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=_no_dups)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None
-    if not isinstance(g_obj, dict) or not isinstance(b_obj, dict):
+
+
+def _changed_json_keys(good_raw: bytes, bad_raw: bytes) -> list[str] | None:
+    """Return sorted leaf key paths differing between two JSON objects/arrays (strict types, no dup keys)."""
+    g_obj = _load_json_strict(good_raw)
+    b_obj = _load_json_strict(bad_raw)
+    if g_obj is None or b_obj is None:
+        return None
+    if not isinstance(g_obj, (dict, list)) or not isinstance(b_obj, (dict, list)):
         return None
     keys: set[str] = set()
 
@@ -40,6 +55,13 @@ def _changed_json_keys(good_raw: bytes, bad_raw: bytes) -> list[str] | None:
                     keys.add(sub)
                 else:
                     _walk(a[k], b[k], sub)
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                keys.add(prefix or '<root>')
+                return
+            for idx, (av, bv) in enumerate(zip(a, b)):
+                sub = f'{prefix}[{idx}]' if prefix else f'[{idx}]'
+                _walk(av, bv, sub)
         elif a != b:
             keys.add(prefix or '<root>')
 
@@ -151,16 +173,22 @@ def _check_fault_scoping(
     label: str,
     diff: dict[str, Any],
     *,
-    has_good: bool,
+    has_baseline: bool,
     fault_files: list[str] | None,
     fault_keys: dict[str, list[str]] | None,
 ) -> str | None:
-    if has_good and not diff['changed_files']:
-        return f'{label}: bad fixture is identical to good fixture (no fault stimulus)'
-    if fault_files is not None:
-        extra_files = sorted(set(diff['changed_files']) - set(fault_files))
+    if has_baseline and not diff['changed_files']:
+        return f'{label}: bad fixture is identical to baseline/good fixture (no fault stimulus)'
+    effective_fault_files = fault_files
+    if effective_fault_files is None and fault_keys is not None:
+        # PR20-6(a): When fault_keys alone is declared, reject modifications to any other file.
+        effective_fault_files = sorted(fault_keys.keys())
+    if effective_fault_files is not None:
+        if not diff['changed_files']:
+            return f'{label}: bad fixture is identical to baseline/good fixture (no fault stimulus)'
+        extra_files = sorted(set(diff['changed_files']) - set(effective_fault_files))
         if extra_files:
-            return f'{label}: bad fixture modified undeclared file(s) {extra_files} (declared fault_files={fault_files})'
+            return f'{label}: bad fixture modified undeclared file(s) {extra_files} (declared fault_files={effective_fault_files})'
     if fault_keys is not None:
         for rel_p, allowed_ks in sorted(fault_keys.items()):
             observed_ks = diff['changed_json_keys'].get(rel_p)
@@ -187,10 +215,12 @@ def verify_and_collect_sensitivity(
         good_job = jobs_by_key.get((wid, check_id, 'good'))
         if good_job is not None:
             diff = fixture_stimulus_diff(good_job.fixture, bad_job.fixture, has_good_baseline=True)
+            baseline_nonempty = True
         else:
             # For negative_only works, diff bad fixture against committed workspace baseline.
             baseline = {rel: run.files[rel] for rel in bad_job.fixture if rel in run.files}
             diff = fixture_stimulus_diff(baseline, bad_job.fixture, has_good_baseline=False)
+            baseline_nonempty = bool(baseline)
         try:
             expected_set, _ = expected_fn(run, wid, check_id)
             fault_files, fault_keys = read_fault_spec(run.files, wid, check_id)
@@ -204,10 +234,13 @@ def verify_and_collect_sensitivity(
             else list(run.results[wid].get('bad_failed_checks') or [])
         )
         label = f'{wid}/{check_id or "whole_work"}'
+        has_baseline = (good_job is not None) or (
+            baseline_nonempty and (is_v2_contract(run.plan) or fault_files is not None or fault_keys is not None)
+        )
         if wid not in run.failures:
             scoping_err = _check_fault_scoping(
                 label, diff,
-                has_good=(good_job is not None),
+                has_baseline=has_baseline,
                 fault_files=fault_files,
                 fault_keys=fault_keys,
             )
@@ -241,9 +274,11 @@ def verify_integration_sensitivity(
     """Enforce causal stimulus diff and expected_fail_checks for integration controls."""
     if good_overlay is not None:
         diff = fixture_stimulus_diff(good_overlay, bad_overlay, has_good_baseline=True)
+        baseline_nonempty = True
     else:
         baseline = {rel: files[rel] for rel in bad_overlay if rel in files}
         diff = fixture_stimulus_diff(baseline, bad_overlay, has_good_baseline=False)
+        baseline_nonempty = bool(baseline)
     try:
         fault_files, fault_keys = read_fault_spec(files, iid, None)
         expected = _read_expected_fail_checks(files, iid)
@@ -257,11 +292,18 @@ def verify_integration_sensitivity(
         unknown = sorted(expected - req_checks)
         if unknown:
             return f'v2 integration expected_fail_checks references undeclared checks {unknown} for {iid}'
-    if expected is not None and not expected.issubset(set(observed_failed)):
-        return f'integration {iid} bad fixture missing expected_fail_checks {sorted(expected - set(observed_failed))}'
+    if expected is not None:
+        obs_set = set(observed_failed)
+        missing = sorted(expected - obs_set)
+        unexpected = sorted(obs_set - expected)
+        if missing or unexpected:
+            return f'integration {iid} bad fixture failed checks mismatch (missing={missing}, unexpected={unexpected})'
+    has_baseline = (good_overlay is not None) or (
+        baseline_nonempty and (is_v2_contract(plan) or fault_files is not None or fault_keys is not None)
+    )
     return _check_fault_scoping(
         f'{iid}/whole_integration', diff,
-        has_good=(good_overlay is not None),
+        has_baseline=has_baseline,
         fault_files=fault_files,
         fault_keys=fault_keys,
     )

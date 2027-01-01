@@ -6,7 +6,7 @@ import re
 
 from prism_core.assurance import independent_reviewer
 from prism_core.canonical import canonical, commit_sha, digest, hex_digest
-from prism_core.design_contract import _margin
+from prism_core.design_contract import _margin, statistics
 from prism_core.schemas import export_json_schema
 from .documents import parse_json, parse_metadata
 from .git_snapshot import Revision
@@ -330,7 +330,6 @@ def _compact_control_summary(cal: dict, *, baseline_controls: list[dict] | None 
 def compact_facts(facts):
     """Preserve the full original in the bound archive, transmit compact non-redundant summaries."""
     from copy import deepcopy
-    from prism_core.design_contract import _margin
     layer = facts.get('layer0', {})
     evidence = layer.get('review_evidence', {})
     contract = evidence.get('design_contract')
@@ -494,14 +493,23 @@ def _collect_plan_oracle_paths(plan: dict | None, *, target_nodes: set[str] | No
     return paths
 
 
+def _normalize_selector(selector: str) -> str:
+    m_sym = _SYMBOL_SEL_RE.fullmatch(selector)
+    if m_sym:
+        return selector
+    m_rng = _LINE_RANGE_RE.fullmatch(selector)
+    if m_rng:
+        return f'{m_rng.group(1)}:L{int(m_rng.group(2))}-L{int(m_rng.group(3))}'
+    return selector
+
+
 def prioritize_audit_sources(
     facts: dict,
     files: dict[str, bytes],
     *,
     explicit_sources: list[str] | None = None,
-    amended_paths: set[str] | None = None,
 ) -> list[dict]:
-    """Rank audit source selectors by obligation/amendment/tight-margin priority (never pure alpha order)."""
+    """Rank normalized audit source selectors by obligation/amendment/tight-margin priority."""
     eff_raw = facts.get('effective_plan')
     froz_raw = facts.get('frozen_plan')
     plan_raw = eff_raw if isinstance(eff_raw, dict) else froz_raw
@@ -528,10 +536,11 @@ def prioritize_audit_sources(
     tier1_paths.update({'governance/contract.json', 'governance/plan.json'})
     tier1_paths.update(_collect_plan_oracle_paths(plan, target_nodes=set()))
 
-    tier2_paths = set(amended_paths or ())
+    # PR20-3 & PR20-4: Derive Tier 2 strictly from signed oracle_amendments[].changed_files.
+    tier2_paths: set[str] = set()
     for amend in layer.get('oracle_amendments') or ():
         if isinstance(amend, dict):
-            for p in amend.get('changed_paths') or ():
+            for p in amend.get('changed_files') or ():
                 if isinstance(p, str) and p.startswith('verify/'):
                     tier2_paths.add(p)
 
@@ -573,7 +582,16 @@ def prioritize_audit_sources(
                 if not isinstance(row, dict) or row.get('valid') is not True:
                     tight_nodes.add(r_node)
                     break
-                if 'mc' not in r_obj and 'value' in row:
+                if 'mc' in r_obj:
+                    # PR20-14: MC violation margin <= 0 also triggers Tier 3.
+                    try:
+                        if statistics(r_obj, row.get('samples')) <= 0:
+                            tight_nodes.add(r_node)
+                            break
+                    except (KeyError, TypeError, ValueError):
+                        tight_nodes.add(r_node)
+                        break
+                elif 'value' in row:
                     try:
                         if _margin(r_obj, row['value']) <= 0:
                             tight_nodes.add(r_node)
@@ -583,8 +601,10 @@ def prioritize_audit_sources(
                         break
     tier3_paths = _collect_plan_oracle_paths(plan, target_nodes=tight_nodes) if tight_nodes else set()
 
-    candidates = sorted(set(explicit_sources)) if explicit_sources is not None else sorted(
-        p for p in files if _is_disclosable_source(p)
+    candidates = (
+        sorted({_normalize_selector(s) for s in explicit_sources})
+        if explicit_sources is not None
+        else sorted(p for p in files if _is_disclosable_source(p))
     )
     ranked: list[dict] = []
     for sel in candidates:
@@ -688,10 +708,9 @@ def audit_request_chunks(
     ci: str,
     *,
     max_bytes: int = _MAX_REQUEST_BYTES,
-    amended_paths: set[str] | None = None,
 ) -> list[dict]:
-    """Pack priority-ranked sources into 1+ canonical requests <= max_bytes bound to identical layer0_sha256."""
-    ranked = prioritize_audit_sources(facts, files, explicit_sources=sources, amended_paths=amended_paths)
+    """Pack priority-ranked normalized sources into 1+ canonical requests <= max_bytes."""
+    ranked = prioritize_audit_sources(facts, files, explicit_sources=sources)
     ordered = [r['selector'] for r in ranked]
     if not ordered:
         return [audit_request(facts, files, [], models, engine, ci)]
@@ -878,7 +897,10 @@ def _facts(layer, files, oracle, manifest, *, root=None):
             rev_ev.get('control_sensitivity_sha256')
             if in_rev_ev else layer.get('control_sensitivity_sha256')
         )
-        if expected_sens_sha is not None and digest(ctrl_sens) != hex_digest(expected_sens_sha, 'control_sensitivity_sha256'):
+        # PR20-12: Require control_sensitivity_sha256 whenever control_sensitivity_summary is present.
+        if expected_sens_sha is None:
+            raise ValueError('control_sensitivity_summary requires control_sensitivity_sha256')
+        if digest(ctrl_sens) != hex_digest(expected_sens_sha, 'control_sensitivity_sha256'):
             raise ValueError('control_sensitivity_summary SHA-256 mismatch')
         if not in_rev_ev:
             out['control_sensitivity_summary'] = ctrl_sens
@@ -886,30 +908,14 @@ def _facts(layer, files, oracle, manifest, *, root=None):
 
 
 def _rebuild_verified_request(built_facts: dict, bound_sources: dict[str, bytes], prompt_facts: dict, layer: dict, models: dict, engine: str, ci: str) -> dict:
+    # PR20-1: Reject chunked audit requests on single-run Gatekeeper until full multi-chunk verification is wired.
+    if 'chunk_manifest' in prompt_facts:
+        raise ValueError(
+            'chunked audit requests require full multi-chunk bundle verification '
+            'and are not accepted by single-run verified_chip_run'
+        )
     selected_sources = list(prompt_facts['sources'])
-    request = audit_request(built_facts, bound_sources, selected_sources, models, engine, ci)
-    if 'chunk_manifest' not in prompt_facts:
-        return request
-    cm = prompt_facts['chunk_manifest']
-    if not isinstance(cm, dict) or set(cm) != _CHUNK_MANIFEST_KEYS:
-        raise ValueError('malformed chunk_manifest in foreground prompt')
-    bundle_sha = hex_digest(cm['bundle_sha256'], 'chunk_manifest.bundle_sha256')
-    orig_layer0_sha = digest(layer)
-    if cm['original_layer0_sha256'] != orig_layer0_sha:
-        raise ValueError('chunk_manifest original_layer0_sha256 mismatch')
-    idx, total = cm['chunk_index'], cm['chunk_total']
-    if type(idx) is not int or type(total) is not int or total < 2 or not (1 <= idx <= total):
-        raise ValueError('invalid chunk_index/chunk_total in chunk_manifest')
-    ranked = prioritize_audit_sources(built_facts, bound_sources, explicit_sources=selected_sources)
-    tier_map = {r['selector']: r['tier'] for r in ranked}
-    # Never trust prompt-claimed priority_tiers; recompute deterministically from bound facts.
-    req_chunk = _with_chunk_manifest(
-        request, bundle_sha=bundle_sha, orig_layer0_sha=orig_layer0_sha,
-        chunk_index=idx, chunk_total=total, tier_map=tier_map, ch_sels=selected_sources,
-    )
-    if len(canonical(req_chunk)) > _MAX_REQUEST_BYTES:
-        raise ValueError('reconstructed chunk request exceeds 256 KiB')
-    return req_chunk
+    return audit_request(built_facts, bound_sources, selected_sources, models, engine, ci)
 
 
 def verified_chip_run(root, run, layer, manifest, frozen, revision, engine, ci, models):
