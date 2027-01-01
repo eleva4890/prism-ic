@@ -476,6 +476,127 @@ class NoNewFindingInvariantTests(unittest.TestCase):
             args[idx] = False
             self.assertFalse(obligation_predicate_closed(*args))
 
+        # PR2-P2-02: Strict bool enforcement and valid status set.
+        self.assertFalse(obligation_predicate_closed('false', True, True, True, True, True, True))
+        self.assertFalse(obligation_predicate_closed(1, True, True, True, True, True, True))
+        with self.assertRaisesRegex(ValueError, 'strict bool'):
+            no_new_finding_preserves_pending(True, False, 'false')
+        with self.assertRaisesRegex(ValueError, 'invalid closure_result'):
+            apply_audit_finding_to_hold('hold', new_finding_present=False, closure_result='Pass')
+        with self.assertRaisesRegex(ValueError, 'invalid prior_status'):
+            apply_audit_finding_to_hold('pending', new_finding_present=False, closure_result='unverified')
+        with self.assertRaisesRegex(ValueError, 'strict bool'):
+            apply_audit_finding_to_hold('hold', new_finding_present='no', closure_result='closed')
+
+    def test_independent_method_float_crash_order_invariance_and_effective_plan(self) -> None:
+        # PR2-P1-01: independent_method missing -> unverified; violation/disagreement -> failed; valid -> closed.
+        ind_rule = _vref_rule(
+            independent_method='ind_dc_checker',
+            independent_cmd='verify/ind_check.py',
+        )
+        ind_plan = _make_contract_plan(ind_rule)
+        validate_contract(ind_plan)
+        item, report, docs, archive, _, _, _ = _build_bundle(
+            ind_plan, values={'0': 11420, '1': 11410, '2': 11400, '3': 11405},
+        )
+        self.assertEqual(
+            closure_status(item, report=report, documents=docs, archive=archive, archive_sha=digest(archive), contract=ind_plan['design_contract']),
+            'unverified',
+        )
+        worst_row = docs['W_bgr']['requirements']['R_VREF']['2']
+        ind_entry = {
+            'method': 'ind_dc_checker',
+            'valid': True,
+            'point': worst_row['point'],
+            'contract_sha256': digest(ind_rule),
+            'idealizations': [],
+            'command': 'verify/ind_check.py',
+            'input_sha256': worst_row['sha256'],
+            'file': worst_row['file'],
+            'sha256': worst_row['sha256'],
+            'value': 11400,
+        }
+        docs_ind_ok = deepcopy(docs)
+        docs_ind_ok['W_bgr']['requirements']['R_VREF']['2']['independent'] = ind_entry
+        self.assertEqual(
+            closure_status(item, report=report, documents=docs_ind_ok, archive=archive, archive_sha=digest(archive), contract=ind_plan['design_contract']),
+            'closed',
+        )
+        docs_ind_bad = deepcopy(docs_ind_ok)
+        docs_ind_bad['W_bgr']['requirements']['R_VREF']['2']['independent']['value'] = 11380
+        self.assertEqual(
+            closure_status(item, report=report, documents=docs_ind_bad, archive=archive, archive_sha=digest(archive), contract=ind_plan['design_contract']),
+            'failed',
+        )
+
+        # max and eq directions.
+        for direction, limit, ok_val, bad_val in (('max', 500, 499, 501), ('eq', 1000, 1000, 1001)):
+            d_rule = _vref_rule(direction=direction, limit_scaled=limit)
+            d_plan = _make_contract_plan(d_rule)
+            d_item, d_rep, d_docs, d_arch, _, _, _ = _build_bundle(
+                d_plan, values={k: ok_val for k in ('0', '1', '2', '3')},
+            )
+            self.assertEqual(
+                closure_status(d_item, report=d_rep, documents=d_docs, archive=d_arch, archive_sha=digest(d_arch), contract=d_plan['design_contract']),
+                'closed',
+            )
+            d_item, d_rep, d_docs, d_arch, _, _, _ = _build_bundle(
+                d_plan, values={'0': ok_val, '1': bad_val, '2': ok_val, '3': ok_val},
+            )
+            self.assertEqual(
+                closure_status(d_item, report=d_rep, documents=d_docs, archive=d_arch, archive_sha=digest(d_arch), contract=d_plan['design_contract']),
+                'failed',
+            )
+
+        # PR2-P1-04: Float inside condition-values/v1 and inside row['point'] -> unverified (no crash).
+        cv_rule = _vref_rule(evidence='vref.values.json', evidence_format='condition-values/v1')
+        cv_plan = _make_contract_plan(cv_rule)
+        cv_item, cv_rep, cv_docs, cv_arch, _, _, _ = _build_bundle(
+            cv_plan, values={'0': 11420, '1': 11410, '2': 11400, '3': 11405},
+        )
+        cv_float = deepcopy(cv_docs)
+        cv_float['W_bgr']['requirements']['R_VREF']['0']['value'] = 11420.5
+        self.assertEqual(
+            closure_status(cv_item, report=cv_rep, documents=cv_float, archive=cv_arch, archive_sha=digest(cv_arch), contract=cv_plan['design_contract']),
+            'unverified',
+        )
+        pt_float = deepcopy(cv_docs)
+        pt_float['W_bgr']['requirements']['R_VREF']['0']['point']['temp'] = -40.0
+        self.assertEqual(
+            closure_status(cv_item, report=cv_rep, documents=pt_float, archive=cv_arch, archive_sha=digest(cv_arch), contract=cv_plan['design_contract']),
+            'unverified',
+        )
+
+        # PR2-P1-04: Condition ID order invariance (stale beats failed regardless of key order).
+        plan_ord = _make_contract_plan()
+        item_o, rep_o, docs_o, arch_o, _, _, _ = _build_bundle(
+            plan_ord, values={'0': 11388, '1': 11450, '2': 11450, '3': 11450},
+        )
+        docs_a = deepcopy(docs_o)
+        docs_a['W_bgr']['requirements']['R_VREF']['1']['contract_sha256'] = '1' * 64
+        res_a = closure_status(item_o, report=rep_o, documents=docs_a, archive=arch_o, archive_sha=digest(arch_o), contract=plan_ord['design_contract'])
+        docs_b = deepcopy(docs_o)
+        docs_b['W_bgr']['requirements']['R_VREF']['0']['value'] = 11450
+        docs_b['W_bgr']['requirements']['R_VREF']['0']['contract_sha256'] = '1' * 64
+        docs_b['W_bgr']['requirements']['R_VREF']['1']['value'] = 11388
+        res_b = closure_status(item_o, report=rep_o, documents=docs_b, archive=arch_o, archive_sha=digest(arch_o), contract=plan_ord['design_contract'])
+        self.assertEqual(res_a, 'stale')
+        self.assertEqual(res_b, 'stale')
+
+        # PR2-P2-01: effective_plan_sha256=None never matches missing plan_sha256.
+        rep_none = {**rep_o, 'effective_plan_sha256': None}
+        docs_no_plan = deepcopy(docs_o)
+        docs_no_plan['W_bgr'].pop('plan_sha256')
+        self.assertEqual(
+            closure_status(item_o, report=rep_none, documents=docs_no_plan, archive=arch_o, archive_sha=digest(arch_o), contract=plan_ord['design_contract']),
+            'stale',
+        )
+
+        # PR2-P3-01: prism_review.json forbidden as requirement/obligation evidence.
+        bad_ev_plan = _make_contract_plan(_vref_rule(evidence='prism_review.json'))
+        with self.assertRaisesRegex(ValueError, 'prism_review.json'):
+            validate_contract(bad_ev_plan)
+
 
 class EvidenceReacquisitionTests(unittest.TestCase):
     def test_reacquire_external_archive_closes_or_fails_without_mutating_governance(self) -> None:
@@ -544,6 +665,24 @@ class EvidenceReacquisitionTests(unittest.TestCase):
                     pass_dir, report=bad_report, items=[item], contract=contract, chip_root=chip,
                 )
 
+            # PR2-P1-03: Reject symlink inside chip_root pointing to external archive.
+            link_inside = chip / 'linked_archive'
+            link_inside.symlink_to(pass_dir)
+            with self.assertRaisesRegex(ValueError, 'external artifact'):
+                reacquire_and_evaluate_obligations(
+                    link_inside, report=report, items=[item], contract=contract, chip_root=chip,
+                )
+
+            # PR2-P2-01: Reject empty items and effective_plan_sha256=None.
+            with self.assertRaisesRegex(ValueError, 'non-empty list'):
+                reacquire_and_evaluate_obligations(
+                    pass_dir, report=report, items=[], contract=contract, chip_root=chip,
+                )
+            with self.assertRaisesRegex(ValueError, 'effective_plan_sha256'):
+                reacquire_and_evaluate_obligations(
+                    pass_dir, report={**report, 'effective_plan_sha256': None}, items=[item], contract=contract, chip_root=chip,
+                )
+
 
 class ContinuousAxisWarningTests(unittest.TestCase):
     def test_zero_and_negative_ranges_warn_without_blocking_and_suppress_when_justified(self) -> None:
@@ -573,7 +712,42 @@ class ContinuousAxisWarningTests(unittest.TestCase):
         warnings_mid = continuous_endpoint_warnings(_make_contract_plan(rule_mid))
         self.assertEqual([w['axis'] for w in warnings_mid], ['temp'])
 
-        # Full-range analytic_bound on temp + monotonicity on iload_ua suppress both warnings.
+        # PR2-P1-02: Partial-scope covered_by, single-axis analytic_bound, and bare v1 monotonicity do NOT suppress!
+        rule_partial = deepcopy(rule)
+        rule_partial['exclusions'] = [
+            {
+                'point': {'temp': -40, 'iload_ua': 0},
+                'reason': 'single point only',
+                'justification': 'covered_by',
+                'monotonic_axis': 'iload_ua',
+                'monotonic_direction': 'increasing',
+                'backing_evidence': 'meas:one_pt',
+                'scope': {'temp': {'min': -40, 'max': -40}, 'iload_ua': {'min': 0, 'max': 3500}},
+            },
+            {
+                'point': {'temp': 85, 'iload_ua': 0},
+                'reason': 'missing iload_ua axis in scope',
+                'justification': 'analytic_bound',
+                'formula_ref': 'doc:eq1',
+                'analytic_bound_scaled': 11500,
+                'scale': 10000,
+                'scope': {'temp': {'min': -40, 'max': 85}, 'iload_ua': {'min': 0, 'max': 1000}},
+            },
+            {
+                'point': {'temp': -40, 'iload_ua': 3500},
+                'reason': 'bare v1 mono',
+                'justification': 'monotonicity',
+                'monotonic_axis': 'temp',
+            },
+        ]
+        self.assertEqual([w['axis'] for w in continuous_endpoint_warnings(_make_contract_plan(rule_partial))], ['iload_ua', 'temp'])
+
+        # min == max degenerate axis does not warn.
+        rule_degen = _vref_rule(domain={'temp': {'min': 25, 'max': 25, 'unit': 'C'}}, conditions={'0': {'temp': 25}})
+        self.assertEqual(continuous_endpoint_warnings(_make_contract_plan(rule_degen)), [])
+
+        # Full-domain scope + evidence suppresses both warnings.
+        scope_full = {'temp': {'min': -40, 'max': 85}, 'iload_ua': {'min': 0, 'max': 3500}}
         rule_just = deepcopy(rule)
         rule_just['exclusions'] = [
             {
@@ -581,17 +755,23 @@ class ContinuousAxisWarningTests(unittest.TestCase):
                 'reason': 'monotonic load curve',
                 'justification': 'monotonicity',
                 'monotonic_axis': 'iload_ua',
+                'monotonic_direction': 'increasing',
+                'backing_evidence': 'meas:load_sweep',
+                'scope': scope_full,
             },
             {
                 'point': {'temp': 85, 'iload_ua': 0},
                 'reason': 'closed-form bound',
                 'justification': 'analytic_bound',
-                'scope': {'temp': {'min': -40, 'max': 85}, 'iload_ua': {'min': 0, 'max': 3500}},
+                'formula_ref': 'doc:eq2',
+                'analytic_bound_scaled': 11500,
+                'scale': 10000,
+                'scope': scope_full,
             },
         ]
         self.assertEqual(continuous_endpoint_warnings(_make_contract_plan(rule_just)), [])
 
-    def test_hg1_precheck_surfaces_domain_warnings(self) -> None:
+    def test_hg1_precheck_surfaces_domain_warnings_and_handles_nonlist_exclusions(self) -> None:
         rule = _vref_rule(
             domain={'iload_ua': {'min': 0, 'max': 3500, 'unit': 'uA'}},
             conditions={'0': {'iload_ua': 0}, '1': {'iload_ua': 3500}},
@@ -617,6 +797,16 @@ class ContinuousAxisWarningTests(unittest.TestCase):
             self.assertIn('domain_warnings', diag)
             self.assertEqual([w['axis'] for w in diag['domain_warnings']], ['iload_ua'])
             self.assertFalse(diag['can_promote'])
+
+            # PR2-P2-03: Draft plan with non-list exclusions does not crash diagnose().
+            bad_plan = deepcopy(plan)
+            bad_plan['design_contract']['requirements']['R_VREF']['exclusions'] = 123
+            (repo / 'governance/plan.json').write_text(json.dumps(bad_plan), encoding='utf-8')
+            _git(repo, 'add', 'governance/plan.json')
+            _git(repo, 'commit', '-m', 'bad exclusions')
+            diag_bad = diagnose(repo)
+            self.assertEqual(diag_bad['contract']['structure'], 'incomplete')
+            self.assertEqual([w['axis'] for w in diag_bad['domain_warnings']], ['iload_ua'])
 
 
 if __name__ == '__main__':

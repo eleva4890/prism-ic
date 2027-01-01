@@ -69,9 +69,10 @@ def verify_archived_artifacts(
     expected_pex_top: str | None = None,
 ) -> dict[str, Any]:
     """Independently re-hash every file in `artifact_manifest.json` and bind to DAG/measurement evidence (P0-02)."""
-    art_dir = artifacts_dir.resolve(strict=True)
     if chip_root is not None:
-        require_external(chip_root, art_dir)
+        # Check symlink boundaries BEFORE resolve() so repo-internal links pointing outside are rejected.
+        require_external(chip_root, artifacts_dir)
+    art_dir = artifacts_dir.resolve(strict=True)
     manifest_path = safe_path(art_dir, 'artifact_manifest.json')
     if not manifest_path.is_file():
         raise ValueError(f'missing artifact_manifest.json in {art_dir}')

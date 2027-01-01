@@ -23,12 +23,31 @@ def contract_items(contract):
     return [dict(item, obligation_id='contract:' + item['id']) for item in contract.get('obligations', [])]
 
 
+VALID_OBLIGATION_STATUSES = ('closed', 'failed', 'hold', 'stale', 'unverified')
+
+
+def _expected_plan_sha(report):
+    if not isinstance(report, dict):
+        return None
+    val = report.get('effective_plan_sha256') if 'effective_plan_sha256' in report else report.get('plan_sha256')
+    return val if isinstance(val, str) and len(val) == 64 else None
+
+
+def _safe_digest(value):
+    try:
+        return digest(value)
+    except (ValueError, TypeError):
+        return None
+
+
 def document_matches(doc, node, report):
+    expected_plan = _expected_plan_sha(report)
     return (isinstance(doc, dict) and doc.get('schema') == 'prism.review-measurements/v1'
             and doc.get('node') == node
+            and expected_plan is not None
             and all(report.get(k) and doc.get(k) == report[k]
                     for k in ('candidate_commit', 'frozen_commit', 'oracle_tree_sha256'))
-            and doc.get('plan_sha256') == report.get('effective_plan_sha256', report['plan_sha256']))
+            and doc.get('plan_sha256') == expected_plan)
 
 
 def _require_limit(ok, label):
@@ -64,8 +83,8 @@ def requirement_mc_margin(rule, samples):
     return mc['max_violations'] - violations
 
 
-def _contract_requirement_status(rule, doc, node, measurement, archive):
-    """Evaluate a bound requirement strictly from frozen design_contract limits (never AI formulas)."""
+def _contract_requirement_status(rule, doc, node, measurement, archive, tolerances=None):
+    """Evaluate a bound requirement strictly from frozen design_contract limits (order-independent)."""
     reqs = doc.get('requirements')
     rid = rule.get('__rid__')
     if not isinstance(reqs, dict) or rid not in reqs:
@@ -77,40 +96,123 @@ def _contract_requirement_status(rule, doc, node, measurement, archive):
     rows = reqs[rid]
     if not isinstance(rows, dict) or set(rows) != set(conditions):
         return 'unverified'
-    rule_digest = digest(rule_clean)
+    rule_digest = _safe_digest(rule_clean)
+    if rule_digest is None:
+        return 'unverified'
     vector_sha = None
     if rule_clean.get('evidence_format') == 'condition-values/v1':
         if not all(isinstance(rows.get(k), dict) and 'value' in rows[k] for k in conditions):
             return 'unverified'
-        vector_sha = digest({
+        vector_sha = _safe_digest({
             'schema': 'prism.condition-values/v1',
             'contract_sha256': rule_digest,
             'values': {k: rows[k]['value'] for k in conditions},
         })
+        if vector_sha is None:
+            return 'unverified'
+
+    has_stale = False
+    has_unverified = False
+    has_failed = False
+    margins: dict[str, int] = {}
     for cid, point in sorted(conditions.items()):
         row = rows[cid]
         if not isinstance(row, dict):
-            return 'unverified'
+            has_unverified = True
+            continue
         if row.get('contract_sha256') != rule_digest:
-            return 'stale'
-        if row.get('valid') is not True or digest(row.get('point')) != digest(point):
-            return 'unverified'
+            has_stale = True
+            continue
+        point_sha = _safe_digest(point)
+        row_point_sha = _safe_digest(row.get('point'))
+        if row.get('valid') is not True or point_sha is None or row_point_sha != point_sha:
+            has_unverified = True
+            continue
         used = row.get('idealizations')
         if not isinstance(used, list) or not all(i in rule_clean.get('idealizations', ()) for i in used):
-            return 'unverified'
-        if row.get('file') != rule_clean.get('evidence'):
-            return 'unverified'
-        if not measured_file(node, row['file'], row.get('sha256'), measurement, archive):
-            return 'unverified'
+            has_unverified = True
+            continue
+        ev_file = row.get('file')
+        if (ev_file != rule_clean.get('evidence') or not isinstance(ev_file, str)
+                or ev_file == 'prism_review.json'
+                or not measured_file(node, ev_file, row.get('sha256'), measurement, archive)):
+            has_unverified = True
+            continue
         if vector_sha is not None and row.get('sha256') != vector_sha:
-            return 'unverified'
+            has_unverified = True
+            continue
         try:
             margin = (requirement_mc_margin(rule_clean, row.get('samples'))
                       if 'mc' in rule_clean else requirement_margin(rule_clean, row.get('value')))
         except (ValueError, KeyError, TypeError):
-            return 'unverified'
+            has_unverified = True
+            continue
+        margins[cid] = margin
         if margin < 0:
-            return 'failed'
+            has_failed = True
+
+    # Enforce independent verification on the worst condition when declared by the contract.
+    if 'independent_method' in rule_clean and not has_stale and not has_unverified and len(margins) == len(conditions):
+        worst_cid = min(margins, key=lambda k: (margins[k], k))
+        worst_row = rows[worst_cid]
+        node_files = archive.get('nodes', {}).get(node, {}).get('files', {})
+        input_name = rule_clean.get('independent_input', worst_row.get('file'))
+        if 'independent_input' in rule_clean:
+            in_meta = node_files.get(rule_clean['independent_input'], {})
+            prim_meta = node_files.get(rule_clean['evidence'], {})
+            if (not isinstance(in_meta, dict) or not in_meta.get('sha256')
+                    or not isinstance(prim_meta, dict)
+                    or in_meta['sha256'] == prim_meta.get('sha256')
+                    or in_meta['sha256'] == worst_row.get('sha256')
+                    or (vector_sha is not None and in_meta['sha256'] == vector_sha)):
+                has_unverified = True
+        second = worst_row.get('independent')
+        if not isinstance(second, dict):
+            has_unverified = True
+        elif second.get('contract_sha256') != rule_digest:
+            has_stale = True
+        else:
+            sec_pt_sha = _safe_digest(second.get('point'))
+            row_pt_sha = _safe_digest(worst_row.get('point'))
+            sec_ideal = second.get('idealizations')
+            sec_file = second.get('file')
+            expected_in_sha = node_files.get(input_name, {}).get('sha256') if isinstance(node_files.get(input_name), dict) else None
+            if (second.get('method') != rule_clean['independent_method']
+                    or second.get('valid') is not True
+                    or sec_pt_sha is None or sec_pt_sha != row_pt_sha
+                    or not isinstance(sec_ideal, list)
+                    or not all(i in rule_clean.get('idealizations', ()) for i in sec_ideal)
+                    or second.get('command') != rule_clean.get('independent_cmd')
+                    or not expected_in_sha or second.get('input_sha256') != expected_in_sha
+                    or not isinstance(sec_file, str) or sec_file == 'prism_review.json'
+                    or not measured_file(node, sec_file, second.get('sha256'), measurement, archive)):
+                has_unverified = True
+            else:
+                try:
+                    other = (requirement_mc_margin(rule_clean, second.get('samples'))
+                             if 'mc' in rule_clean else requirement_margin(rule_clean, second.get('value')))
+                    tol = (tolerances or {}).get(f"{node}.{rule_clean['metric']}", 0)
+                    if type(tol) is not int or tol < 0:
+                        has_unverified = True
+                    elif 'mc' in rule_clean:
+                        if other < 0 or abs(other - margins[worst_cid]) > 0:
+                            has_failed = True
+                    elif rule_clean['direction'] == 'enum':
+                        if other < 0 or second.get('value') != worst_row.get('value'):
+                            has_failed = True
+                    else:
+                        if other < 0 or abs(second['value'] - worst_row['value']) > tol:
+                            has_failed = True
+                except (ValueError, KeyError, TypeError):
+                    has_unverified = True
+
+    # Fixed precedence independent of condition ID ordering.
+    if has_stale:
+        return 'stale'
+    if has_failed:
+        return 'failed'
+    if has_unverified:
+        return 'unverified'
     return 'closed'
 
 
@@ -123,15 +225,18 @@ def obligation_predicate_closed(
     all_conditions_measured: bool,
     all_conditions_within_limit: bool,
 ) -> bool:
-    """Pure Boolean closure kernel mirrored in formal/hg2/HG2.lean."""
-    return bool(
-        oracle_obligation_pass
-        and check_pass
-        and archive_bound
-        and scope_bound
-        and contract_intact
-        and all_conditions_measured
-        and all_conditions_within_limit
+    """Pure strict-bool closure kernel mirrored in formal/hg2/HG2.lean."""
+    return all(
+        arg is True
+        for arg in (
+            oracle_obligation_pass,
+            check_pass,
+            archive_bound,
+            scope_bound,
+            contract_intact,
+            all_conditions_measured,
+            all_conditions_within_limit,
+        )
     )
 
 
@@ -141,6 +246,8 @@ def no_new_finding_preserves_pending(
     mechanical_closure: bool,
 ) -> bool:
     """NO_NEW_FINDING alone never clears an existing pending/hold state (mirrored in HG2.lean)."""
+    if not all(type(x) is bool for x in (prior_pending, new_finding, mechanical_closure)):
+        raise ValueError('no_new_finding_preserves_pending requires strict bool arguments')
     return bool(new_finding or (prior_pending and not mechanical_closure))
 
 
@@ -151,16 +258,23 @@ def apply_audit_finding_to_hold(
     closure_result: str,
 ) -> str:
     """Transition an obligation/hold status without allowing NO_NEW_FINDING to clear it."""
+    if prior_status not in VALID_OBLIGATION_STATUSES:
+        raise ValueError(f'invalid prior_status: {prior_status!r}')
+    if closure_result not in VALID_OBLIGATION_STATUSES:
+        raise ValueError(f'invalid closure_result: {closure_result!r}')
+    if type(new_finding_present) is not bool:
+        raise ValueError('new_finding_present must be a strict bool')
     if closure_result == 'failed':
         return 'failed'
-    if new_finding_present:
-        return 'hold'
-    if closure_result == 'closed':
+    still_pending = no_new_finding_preserves_pending(
+        prior_status != 'closed', new_finding_present, closure_result == 'closed',
+    )
+    if not still_pending:
         return 'closed'
-    return 'hold' if prior_status == 'hold' else closure_result
+    return 'hold' if (new_finding_present or prior_status == 'hold') else closure_result
 
 
-def closure_status(item, *, report, documents, archive, archive_sha, contract=None):
+def closure_status(item, *, report, documents, archive, archive_sha, contract=None, tolerances=None):
     """Only consume documents re-hashed from the node's measured archive by Runtime."""
     node, check = item['node'], item['check']
     key = item.get('obligation_id')
@@ -178,8 +292,10 @@ def closure_status(item, *, report, documents, archive, archive_sha, contract=No
     if len(matches) != 1:
         return 'unverified'
     row = matches[0]
-    if (row.get('obligation_sha256') != digest(item) or row.get('check') != check
-            or row.get('plan_sha256') != report.get('effective_plan_sha256', report['plan_sha256'])
+    expected_plan = _expected_plan_sha(report)
+    if (expected_plan is None
+            or row.get('obligation_sha256') != digest(item) or row.get('check') != check
+            or row.get('plan_sha256') != expected_plan
             or row.get('oracle_tree_sha256') != report['oracle_tree_sha256']):
         return 'stale'
     name = row.get('evidence')
@@ -192,9 +308,12 @@ def closure_status(item, *, report, documents, archive, archive_sha, contract=No
     specific = measurement.get('checks', {}).get('closure:' + digest(item))
     if specific == 'Fail' or row.get('result') == 'Fail':
         return 'failed'
-    if not (specific == 'Pass' and row.get('result') == 'Pass' and measurement['checks'].get(check) == 'Pass'):
+    oracle_ok = (specific == 'Pass' and row.get('result') == 'Pass')
+    check_ok = (measurement['checks'].get(check) == 'Pass')
+    if not (oracle_ok and check_ok):
         return 'unverified'
     # Numeric contract closure runs only AFTER all structural/oracle/binding checks pass.
+    contract_status = 'closed'
     if 'requirement_id' in item and item['requirement_id'] is not None:
         rid = item['requirement_id']
         if not isinstance(rid, str) or not rid.strip() or not isinstance(contract, dict):
@@ -202,5 +321,13 @@ def closure_status(item, *, report, documents, archive, archive_sha, contract=No
         rule = (contract.get('requirements') or {}).get(rid)
         if not isinstance(rule, dict) or rule.get('node') != node or rule.get('check') != check:
             return 'unverified'
-        return _contract_requirement_status({**rule, '__rid__': rid}, doc, node, measurement, archive)
-    return 'closed'
+        contract_status = _contract_requirement_status(
+            {**rule, '__rid__': rid}, doc, node, measurement, archive, tolerances=tolerances,
+        )
+        if contract_status != 'closed':
+            return contract_status
+    closed = obligation_predicate_closed(
+        oracle_ok, check_ok, True, True, contract_status == 'closed',
+        contract_status == 'closed', contract_status == 'closed',
+    )
+    return 'closed' if closed else 'unverified'

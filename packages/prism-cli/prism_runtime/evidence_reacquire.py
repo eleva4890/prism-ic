@@ -4,18 +4,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from prism_core.canonical import commit_sha, hex_digest
 from prism_core.obligations import closure_status
 
+from .git_snapshot import require_external
 from .hg2_chip import verify_archived_artifacts
 
 OBLIGATION_REACQUISITION_SCHEMA = 'prism.obligation-reacquisition/v1'
-_REQUIRED_REPORT_KEYS = (
-    'frozen_commit',
-    'candidate_commit',
-    'plan_sha256',
-    'artifact_manifest_sha256',
-    'oracle_tree_sha256',
-)
 
 
 def _expected_node_artifacts(report: dict[str, Any]) -> dict[str, dict[str, str]]:
@@ -25,7 +20,8 @@ def _expected_node_artifacts(report: dict[str, Any]) -> dict[str, dict[str, str]
         if not isinstance(section, dict):
             continue
         for nid, node_res in sorted(section.items()):
-            arts = (node_res.get('measurement') or {}).get('artifacts') if isinstance(node_res, dict) else None
+            meas = node_res.get('measurement') if isinstance(node_res, dict) else None
+            arts = meas.get('artifacts') if isinstance(meas, dict) else None
             if isinstance(arts, dict):
                 expected[str(nid)] = {str(k): str(v) for k, v in arts.items()}
     return expected
@@ -36,30 +32,38 @@ def reacquire_and_evaluate_obligations(
     *,
     report: dict[str, Any],
     items: list[dict[str, Any]],
+    chip_root: Path,
     contract: dict[str, Any] | None = None,
-    chip_root: Path | None = None,
+    tolerances: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Re-hash registered external archive bytes and run contract-derived closure_status.
 
-    Never reads from or mutates frozen `governance/`. Raises ValueError if the archive
-    is inside `chip_root`, lacks required report bindings, or fails SHA-256 verification.
+    Never reads from or mutates frozen `governance/`. Requires `chip_root` and rejects
+    symlinks/paths inside any chip worktree before resolving `artifacts_dir`.
     """
     if not isinstance(report, dict):
         raise ValueError('report must be a mapping')
-    missing = [k for k in _REQUIRED_REPORT_KEYS if not isinstance(report.get(k), str) or not report[k]]
-    if missing:
-        raise ValueError(f'report missing required binding key(s): {", ".join(missing)}')
-    if not isinstance(items, list):
-        raise ValueError('items must be a list of obligation dictionaries')
+    frozen = commit_sha(report.get('frozen_commit'))
+    candidate = commit_sha(report.get('candidate_commit'))
+    plan_sha = hex_digest(report.get('plan_sha256'), 'report.plan_sha256')
+    manifest_sha = hex_digest(report.get('artifact_manifest_sha256'), 'report.artifact_manifest_sha256')
+    oracle_sha = hex_digest(report.get('oracle_tree_sha256'), 'report.oracle_tree_sha256')
+    effective_plan_sha: str | None = None
+    if 'effective_plan_sha256' in report:
+        effective_plan_sha = hex_digest(report['effective_plan_sha256'], 'report.effective_plan_sha256')
+    if not isinstance(items, list) or not items:
+        raise ValueError('items must be a non-empty list of obligation dictionaries')
 
+    # Check unresolved path against chip_root BEFORE verify_archived_artifacts resolves symlinks.
+    require_external(chip_root, artifacts_dir)
     art_info = verify_archived_artifacts(
         artifacts_dir,
         chip_root=chip_root,
-        expected_frozen_commit=report['frozen_commit'],
-        expected_candidate_commit=report['candidate_commit'],
-        expected_plan_sha256=report['plan_sha256'],
-        expected_manifest_sha256=report['artifact_manifest_sha256'],
-        expected_oracle_tree_sha256=report['oracle_tree_sha256'],
+        expected_frozen_commit=frozen,
+        expected_candidate_commit=candidate,
+        expected_plan_sha256=plan_sha,
+        expected_manifest_sha256=manifest_sha,
+        expected_oracle_tree_sha256=oracle_sha,
         expected_node_artifacts=_expected_node_artifacts(report),
     )
 
@@ -75,6 +79,10 @@ def reacquire_and_evaluate_obligations(
         oid = item.get('obligation_id')
         if not isinstance(oid, str) or not oid.strip():
             raise ValueError('obligation item missing non-empty obligation_id')
+        for req_key in ('node', 'check'):
+            val = item.get(req_key)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f'obligation item {oid!r} missing non-empty {req_key}')
         if oid in seen:
             raise ValueError(f'duplicate obligation_id: {oid}')
         seen.add(oid)
@@ -85,6 +93,7 @@ def reacquire_and_evaluate_obligations(
             archive=art_info['manifest'],
             archive_sha=art_info['manifest_sha256'],
             contract=contract,
+            tolerances=tolerances,
         )
         results[oid] = status
         if status == 'closed':
@@ -96,12 +105,12 @@ def reacquire_and_evaluate_obligations(
         else:
             unverified_ids.append(oid)
 
-    return {
+    out: dict[str, Any] = {
         'schema': OBLIGATION_REACQUISITION_SCHEMA,
-        'frozen_commit': report['frozen_commit'],
-        'candidate_commit': report['candidate_commit'],
-        'plan_sha256': report['plan_sha256'],
-        'oracle_tree_sha256': report['oracle_tree_sha256'],
+        'frozen_commit': frozen,
+        'candidate_commit': candidate,
+        'plan_sha256': plan_sha,
+        'oracle_tree_sha256': oracle_sha,
         'archive_manifest_sha256': art_info['manifest_sha256'],
         'verified_files': art_info['verified_files'],
         'results': results,
@@ -112,3 +121,6 @@ def reacquire_and_evaluate_obligations(
         'all_closed': len(closed_ids) == len(items),
         'governance_mutated': False,
     }
+    if effective_plan_sha is not None:
+        out['effective_plan_sha256'] = effective_plan_sha
+    return out

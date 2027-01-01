@@ -335,6 +335,7 @@ def validate_contract(plan, intent=None):
     for rid, rule in requirements.items():
         text(rid, 'requirement ID')
         _texts(rule, 'node check metric owner stimulus window calculation rounding invalid_policy evidence')
+        _require(rule['evidence'] != 'prism_review.json', f'{rid}: prism_review.json cannot be measurement evidence')
         _require(rule['check'] in allowed.get(rule['node'], {}).get('required_checks', []),
                  f'{rid}: undeclared required check')
         _require(rule.get('direction') in ('min', 'max', 'eq', 'range', 'enum') and type(rule.get('limit_scaled')) is int
@@ -417,6 +418,7 @@ def validate_contract(plan, intent=None):
     seen = set()
     for item in obligations:
         _texts(item, 'id node check summary source owner evidence criterion scope')
+        _require(item['evidence'] != 'prism_review.json', 'prism_review.json cannot be obligation evidence')
         _require(item['check'] in allowed.get(item['node'], {}).get('required_checks', [])
                  and item['id'] not in seen, 'duplicate or unbound obligation')
         if 'requirement_id' in item:
@@ -533,8 +535,35 @@ def verified_calibration(plan, measurement):
     return sha
 
 
+def _scope_covers_full_domain(scope, axes):
+    """Return True iff scope explicitly covers every level/bound of every axis in axes."""
+    if not isinstance(scope, dict) or set(scope) != set(axes):
+        return False
+    for ax_name, ax_def in axes.items():
+        s_val = scope.get(ax_name)
+        if isinstance(ax_def, list):
+            if not isinstance(s_val, list) or not all(type(v) in (int, str) for v in s_val):
+                return False
+            ax_typed = {(type(v).__name__, v) for v in ax_def}
+            s_typed = {(type(v).__name__, v) for v in s_val}
+            if not ax_typed <= s_typed:
+                return False
+        elif isinstance(ax_def, dict):
+            if not isinstance(s_val, dict):
+                return False
+            s_lo, s_hi = s_val.get('min'), s_val.get('max')
+            a_lo, a_hi = ax_def.get('min'), ax_def.get('max')
+            if not (type(s_lo) is int and type(s_hi) is int and type(a_lo) is int and type(a_hi) is int):
+                return False
+            if s_lo > a_lo or s_hi < a_hi:
+                return False
+        else:
+            return False
+    return True
+
+
 def continuous_endpoint_warnings(plan):
-    """Warn (never block) when a continuous domain axis samples <= 2 points without justification."""
+    """Warn (never block) when a continuous domain axis samples <= 2 points without full-domain justification."""
     contract = (plan or {}).get('design_contract')
     if not isinstance(contract, dict):
         return []
@@ -548,7 +577,8 @@ def continuous_endpoint_warnings(plan):
             continue
         axes = rule.get('domain')
         conditions = rule.get('conditions')
-        exclusions = rule.get('exclusions') or []
+        raw_ex = rule.get('exclusions')
+        exclusions = raw_ex if isinstance(raw_ex, list) else []
         if not isinstance(axes, dict) or not isinstance(conditions, dict):
             continue
         for ax, axis in sorted(axes.items()):
@@ -559,7 +589,7 @@ def continuous_endpoint_warnings(plan):
                 continue
             sampled = sorted({
                 pt[ax] for pt in conditions.values()
-                if isinstance(pt, dict) and type(pt.get(ax)) is int
+                if isinstance(pt, dict) and type(pt.get(ax)) is int and lo <= pt[ax] <= hi
             })
             if len(sampled) > 2:
                 continue
@@ -567,18 +597,26 @@ def continuous_endpoint_warnings(plan):
             for ex in exclusions:
                 if not isinstance(ex, dict):
                     continue
+                if not _scope_covers_full_domain(ex.get('scope'), axes):
+                    continue
                 just = ex.get('justification')
-                if just in ('monotonicity', 'covered_by') and ex.get('monotonic_axis') == ax:
-                    justified = True
-                    break
-                if just == 'analytic_bound':
-                    scope = ex.get('scope')
-                    s_ax = scope.get(ax) if isinstance(scope, dict) else None
-                    if isinstance(s_ax, dict):
-                        s_lo, s_hi = s_ax.get('min'), s_ax.get('max')
-                        if type(s_lo) is int and type(s_hi) is int and s_lo <= lo and s_hi >= hi:
-                            justified = True
-                            break
+                if just in ('monotonicity', 'covered_by'):
+                    backing = ex.get('backing_evidence')
+                    if (ex.get('monotonic_axis') == ax
+                            and ex.get('monotonic_direction') in ('increasing', 'decreasing')
+                            and isinstance(backing, str) and backing.strip()):
+                        justified = True
+                        break
+                elif just == 'analytic_bound':
+                    fref = ex.get('formula_ref')
+                    b_scale = ex.get('scale')
+                    has_bound = (type(ex.get('analytic_bound_scaled')) is int) or (
+                        type(ex.get('analytic_min_scaled')) is int and type(ex.get('analytic_max_scaled')) is int
+                    )
+                    if (isinstance(fref, str) and fref.strip()
+                            and type(b_scale) is int and b_scale > 0 and has_bound):
+                        justified = True
+                        break
             if not justified:
                 unit = axis.get('unit', '')
                 warnings.append({

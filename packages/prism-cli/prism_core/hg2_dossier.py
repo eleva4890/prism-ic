@@ -1655,7 +1655,8 @@ def build_chip_layer0_signoff(
                         seen_obligations.add(key)
                         status = closure_status(item, report=dag_report, documents=review_documents,
                                                 archive=artifact_manifest, archive_sha=artifact_manifest_sha256,
-                                                contract=plan.get('design_contract'))
+                                                contract=plan.get('design_contract'),
+                                                tolerances=plan.get('measurement_tolerances'))
                     if isinstance(key, str):
                         obligation_results[key] = status
                     if status != 'closed':
