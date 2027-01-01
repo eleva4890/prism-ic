@@ -201,7 +201,11 @@ def _pi_rpc(paths):
             replies[key] = data
     try:
         commands = {x['name']: x.get('description', '') for x in replies['get_commands']['commands']}
-        models = {f'{m["provider"]}/{m["id"]}' for m in replies['get_available_models']['models']}
+        models = {
+            f'{m["provider"]}/{m["id"]}'
+            for m in replies['get_available_models']['models']
+            if m.get('type') not in ('classifier', 'image')
+        }
     except (TypeError, KeyError) as exc:
         raise ValueError('incomplete Pi RPC response') from exc
     if paths and not {'workflow', 'agents'} <= commands.keys():
@@ -502,6 +506,11 @@ def preflight_work_review_launch(
             raise ValueError(
                 f'HG2 audit preflight failed [isolated_home]: expected real controller-owned dir '
                 f'with mode & 0o027 == 0 (actual mode={oct(st_home.st_mode & 0o777)}, path={eff_home})'
+            )
+        if any(os.path.lexists(eff_home / rel) for rel in ('.pi/workflows', '.pi/agent/sessions')):
+            raise ValueError(
+                f'HG2 audit preflight failed [isolated_home]: isolated HOME already contains prior Pi '
+                f'session or workflow history ({eff_home}); create a fresh mktemp -d /var/tmp/prism-pi.XXXXXXXX'
             )
         # 3. Matching chip checkout path under ~/prism-chips/<same-name>.
         resolved_root = root.resolve()

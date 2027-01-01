@@ -24,7 +24,7 @@ export PRISM_CI_SHA=e0f389f8a0a5a85b493ca4f7df297fa39d68ef10
 
 ## 1 環境を確認する
 1. `uname -s` と git、uv、python3、node、npm、pi の `--version` を確認。不足なら不足名だけ報告し停止。
-2. Linux / WSL2、Python 3.11+、uv 0.10.12 以上 0.11 未満、Node 22.19.0+、Pi 1.10.0 固定（1.11.0 互換、検証環境 Ubuntu 24.04）。[Worker 構築時の Node 固定値](docs/worker-isolation.ja.md#個人環境の準備)も確認する。
+2. Linux / WSL2、Python 3.11+、uv 0.10.12 以上 0.11 未満、Node 22.19.0+、Pi 1.12.0 固定（検証環境 Ubuntu 24.04）。[Worker 構築時の Node 固定値](docs/worker-isolation.ja.md#個人環境の準備)も確認する。
 3. `CHIP` は通常の Linux ファイルシステム上の空の専用ディレクトリ。`/mnt/c`、リンク、既存 Git 内は禁止。
 4. 空でない、`.git` がある、用途不明なら停止。削除・退避・リセットで空にしない。
 5. 以降はチップ外の Bash で実行。シェルをまたぐ場合は `set -euo pipefail` と確定値・パスを再設定する。失敗時は停止。

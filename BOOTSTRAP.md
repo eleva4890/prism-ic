@@ -22,7 +22,7 @@ export PRISM_CI_SHA=e0f389f8a0a5a85b493ca4f7df297fa39d68ef10
 
 ## 1 Check Environment
 1. Check `uname -s` and `--version` for git, uv, python3, node, npm, pi. If any is missing, report only the missing names and stop.
-2. Linux / WSL2, Python 3.11+, uv >=0.10.12 <0.11, Node 22.19.0+, Pi 1.10.0 pinned (1.11.0 compatible; verified on Ubuntu 24.04). Also check [pinned Node for Worker builds](docs/worker-isolation.md#personal-environment-setup).
+2. Linux / WSL2, Python 3.11+, uv >=0.10.12 <0.11, Node 22.19.0+, Pi 1.12.0 pinned (verified on Ubuntu 24.04). Also check [pinned Node for Worker builds](docs/worker-isolation.md#personal-environment-setup).
 3. `CHIP` must be an empty dedicated directory on a native Linux filesystem (no `/mnt/c`, symlinks, or existing Git repo).
 4. Stop if non-empty, `.git` exists, or purpose is unclear. Never clear it by deleting, moving, or resetting.
 5. Run all remaining steps in Bash outside the chip. Across shells, re-apply `set -euo pipefail`, pinned SHAs, and paths. Stop on any failure.

@@ -1,8 +1,8 @@
 **English** · [日本語](rev53-release.ja.md)
 
-# PRISM Rev.5.4 alpha scope and migration
+# PRISM Rev.5.4.1 alpha scope and migration
 
-Rev.5.4 (package version 0.3.1, tag `v5.4.0`) is an alpha release for evaluating the design and verification workflow for generic chips (`chip`) across Epoch 1 and signed Epoch 1 → 2 transitions. The full workflow through fabrication submission has yet to be demonstrated on a real chip.
+Rev.5.4.1 (package version 0.3.1, tag `v5.4.1`) is an alpha release for evaluating the design and verification workflow for generic chips (`chip`) across Epoch 1 and signed Epoch 1 → 2 transitions. The full workflow through fabrication submission has yet to be demonstrated on a real chip.
 
 Operational acceptance requires independent deliberation, personal approval, Work PR checks, an HG2 review and pre-ship verification on a derived project. A fixed reference design (`undine`) or the official template's distribution checks alone cannot exercise these paths.
 
@@ -17,6 +17,10 @@ Resume checks checkpoints in both `cache_dir` and `resume_dir`. A surviving base
 The HG2 dossier reads condition measurements reconciled by Layer 0. A zero physical margin denotes a pass exactly at the limit. Check execution, measurement validity, mandatory requirements and HG1 traceability have distinct denominators. Unmatched rates are unavailable. Display changes leave the signed decision unchanged.
 
 The generic synthetic DAC4 exercise covers local diagnostics with a real PDK. Repeat extraction from identical GDS has produced different resistor networks and waveforms. Replaying a fixed extracted model does not demonstrate re-extraction. This exercise does not establish independent deliberation, a new owner-approved HG1, a formal DAG, HG2 audit, Gatekeeper remeasurement or hardware-backed Strict signing.
+
+## Changes in Rev.5.4.1
+
+- **Pinned Pi 1.10.0 → 1.12.0 upgrade**: Updates `ci/pi` and `packages/pi-extension` peer pins to Pi `1.12.0` (`semver 7.8.6` ReDoS fix), excludes non-chat `classifier` / `image` model entries in `prism doctor` RPC model discovery, and rejects reused isolated `HOME` directories containing prior `.pi/workflows` or `.pi/agent/sessions` history before foreground HG2 audit launch.
 
 ## Changes in Rev.5.4
 
