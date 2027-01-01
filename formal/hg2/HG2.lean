@@ -304,4 +304,37 @@ theorem cross_epoch_receipt_or_verifier_denied (activeEpoch receiptEpoch verifie
   · exact hr parts.2.1
   · exact hv parts.2.2.1
 
+-- Contract-derived mechanical obligation closure (distinct from Choice.Hold).
+-- Numeric predicates alone can never override oracle, check, archive, scope, or contract failures.
+def obligationPredicateClosed (oracleObligationPass checkPass archiveBound scopeBound
+    contractIntact allConditionsMeasured allConditionsWithinLimit : Bool) : Bool :=
+  oracleObligationPass && checkPass && archiveBound && scopeBound &&
+    contractIntact && allConditionsMeasured && allConditionsWithinLimit
+
+theorem obligation_predicate_closed_iff (o k a s c m w : Bool) :
+    obligationPredicateClosed o k a s c m w = true ↔
+      o = true ∧ k = true ∧ a = true ∧ s = true ∧ c = true ∧ m = true ∧ w = true := by
+  simp [obligationPredicateClosed, and_assoc]
+
+theorem numeric_alone_cannot_override_oracle_or_binding (o k a s c m w : Bool)
+    (h : o = false ∨ k = false ∨ a = false ∨ s = false ∨ c = false) :
+    obligationPredicateClosed o k a s c m w = false := by
+  rcases h with h | h | h | h | h <;> simp [obligationPredicateClosed, h]
+
+theorem contract_limit_violation_denies_closure (o k a s c m : Bool) :
+    obligationPredicateClosed o k a s c m false = false := by
+  simp [obligationPredicateClosed]
+
+-- NO_NEW_FINDING alone cannot clear an existing pending/hold state.
+def noNewFindingPreservesPending (priorPending newFinding mechanicalClosure : Bool) : Bool :=
+  newFinding || (priorPending && !mechanicalClosure)
+
+theorem no_new_finding_cannot_clear_pending (newFinding : Bool) :
+    noNewFindingPreservesPending true newFinding false = true := by
+  cases newFinding <;> decide
+
+theorem mechanical_closure_clears_pending_when_no_new_finding :
+    noNewFindingPreservesPending true false true = false := by
+  decide
+
 end HG2

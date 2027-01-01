@@ -33,3 +33,8 @@ import HG2
 #print axioms HG2.unaccounted_obligations_denied
 #print axioms HG2.chip_epoch_work_iff
 #print axioms HG2.cross_epoch_receipt_or_verifier_denied
+#print axioms HG2.obligation_predicate_closed_iff
+#print axioms HG2.numeric_alone_cannot_override_oracle_or_binding
+#print axioms HG2.contract_limit_violation_denies_closure
+#print axioms HG2.no_new_finding_cannot_clear_pending
+#print axioms HG2.mechanical_closure_clears_pending_when_no_new_finding

@@ -1,7 +1,7 @@
 """Diagnostic projections of committed inputs. No gate, cache, approval or execution receipt."""
 from pathlib import Path
 
-from prism_core.design_contract import validate_contract
+from prism_core.design_contract import continuous_endpoint_warnings, validate_contract
 from prism_core.plan import PLAN_PATH
 from prism_core.review_plots import plot_fields
 from prism_core.work_contract import resolve_top_integration_node
@@ -153,6 +153,7 @@ def diagnose(root: Path, *, revision=None, intent=None, evidence=None, work=None
     return {**report, 'status': 'DIAGNOSTIC_ONLY', 'contract': prep,
             'control_summary': _control_summary(checks), 'signoff_plots': _plot_inventory(plan),
             'audit_context_budget': _audit_context_budget(files),
+            'domain_warnings': continuous_endpoint_warnings(plan),
             'remeasurement_guidance': {
                 'byte_identical': ['final_gds', 'extracted_netlist', 'ordinary_measurement_sources'],
                 'numeric_tolerance': 'frozen condition-values/v1 only, same verdict',

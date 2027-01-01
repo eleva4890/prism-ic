@@ -3,7 +3,13 @@ from math import prod
 
 from .analysis import text
 from .canonical import digest, fields, hex_digest
-from .obligations import archive_matches, document_matches, measured_file
+from .obligations import (
+    archive_matches,
+    document_matches,
+    measured_file,
+    requirement_margin,
+    requirement_mc_margin,
+)
 from .review_facts import gates
 
 
@@ -365,6 +371,12 @@ def validate_contract(plan, intent=None):
         _texts(item, 'id node check summary source owner evidence criterion scope')
         _require(item['check'] in allowed.get(item['node'], {}).get('required_checks', [])
                  and item['id'] not in seen, 'duplicate or unbound obligation')
+        if 'requirement_id' in item:
+            rid = item['requirement_id']
+            _require(isinstance(rid, str) and rid in requirements
+                     and requirements[rid]['node'] == item['node']
+                     and requirements[rid]['check'] == item['check'],
+                     'obligation requirement_id must reference a matching requirement')
         seen.add(item['id'])
     view = contract.get('inspection')
     _texts(view, 'node schematic gds')
@@ -473,31 +485,81 @@ def verified_calibration(plan, measurement):
     return sha
 
 
+def continuous_endpoint_warnings(plan):
+    """Warn (never block) when a continuous domain axis samples <= 2 points without justification."""
+    contract = (plan or {}).get('design_contract')
+    if not isinstance(contract, dict):
+        return []
+    requirements = contract.get('requirements')
+    if not isinstance(requirements, dict):
+        return []
+    warnings = []
+    for rid in sorted(requirements):
+        rule = requirements[rid]
+        if not isinstance(rule, dict):
+            continue
+        axes = rule.get('domain')
+        conditions = rule.get('conditions')
+        exclusions = rule.get('exclusions') or []
+        if not isinstance(axes, dict) or not isinstance(conditions, dict):
+            continue
+        for ax, axis in sorted(axes.items()):
+            if not isinstance(axis, dict):
+                continue
+            lo, hi = axis.get('min'), axis.get('max')
+            if not (type(lo) is int and type(hi) is int and lo < hi):
+                continue
+            sampled = sorted({
+                pt[ax] for pt in conditions.values()
+                if isinstance(pt, dict) and type(pt.get(ax)) is int
+            })
+            if len(sampled) > 2:
+                continue
+            justified = False
+            for ex in exclusions:
+                if not isinstance(ex, dict):
+                    continue
+                just = ex.get('justification')
+                if just in ('monotonicity', 'covered_by') and ex.get('monotonic_axis') == ax:
+                    justified = True
+                    break
+                if just == 'analytic_bound':
+                    scope = ex.get('scope')
+                    s_ax = scope.get(ax) if isinstance(scope, dict) else None
+                    if isinstance(s_ax, dict):
+                        s_lo, s_hi = s_ax.get('min'), s_ax.get('max')
+                        if type(s_lo) is int and type(s_hi) is int and s_lo <= lo and s_hi >= hi:
+                            justified = True
+                            break
+            if not justified:
+                unit = axis.get('unit', '')
+                warnings.append({
+                    'code': 'continuous_axis_endpoint_only',
+                    'severity': 'warning',
+                    'requires_hg1_disposition': True,
+                    'requirement_id': rid,
+                    'node': rule.get('node', ''),
+                    'axis': ax,
+                    'unit': unit,
+                    'domain_min': lo,
+                    'domain_max': hi,
+                    'sampled_values': sampled,
+                    'message': (
+                        f"{rid}: continuous axis '{ax}' ({lo}..{hi} {unit}) samples only "
+                        f"{len(sampled)} point(s) {sampled} without monotonicity or full-range "
+                        "analytic_bound justification; record an HG1 disposition."
+                    ),
+                })
+    return warnings
+
+
 def _margin(rule, value):
-    if rule['direction'] == 'enum':
-        _require(type(value) in (int, str), 'unverified measurement')
-        return 0 if value in rule['allowed_values'] else -1
-    _require(type(value) is int, 'unverified measurement')
-    if rule['direction'] == 'range':
-        return min(value - rule.get('min_scaled', rule['limit_scaled']), rule['max_scaled'] - value)
-    delta = value - rule['limit_scaled']
-    return {'max': -delta, 'min': delta, 'eq': -abs(delta)}[rule['direction']]
+    return requirement_margin(rule, value)
 
 
 def statistics(rule, samples):
     """Fixed seed cohort, including failed trials. No post-selection or implicit yield claim."""
-    mc = rule['mc']
-    _require(isinstance(samples, list) and len(samples) == mc['samples'], 'incomplete sample count')
-    seen = set()
-    violations = 0
-    for sample in samples:
-        _require(isinstance(sample, dict) and sample.get('valid') is True, 'invalid or unconverged MC sample')
-        seed = sample.get('seed')
-        _require(type(seed) is int and 0 <= seed - mc['first_seed'] < mc['samples']
-                 and seed not in seen, 'replaced or duplicate MC seed')
-        seen.add(seed)
-        violations += _margin(rule, sample.get('value')) < 0
-    return mc['max_violations'] - violations
+    return requirement_mc_margin(rule, samples)
 
 
 def _raw(entry, node, measurement, archive):

@@ -86,3 +86,9 @@ def main : IO Unit := do
         for bits in vectors 4 do
           let ok := chipEpochWorkAdmissible ae re ve bits[0]! bits[1]! bits[2]! bits[3]!
           IO.println s!"chip_wk {ae} {re} {ve} {bits[0]!} {bits[1]!} {bits[2]!} {bits[3]!} {ok}"
+  for bits in vectors 7 do
+    let ok := obligationPredicateClosed bits[0]! bits[1]! bits[2]! bits[3]! bits[4]! bits[5]! bits[6]!
+    IO.println s!"obl_pred {bits[0]!} {bits[1]!} {bits[2]!} {bits[3]!} {bits[4]!} {bits[5]!} {bits[6]!} {ok}"
+  for bits in vectors 3 do
+    let ok := noNewFindingPreservesPending bits[0]! bits[1]! bits[2]!
+    IO.println s!"nnf_hold {bits[0]!} {bits[1]!} {bits[2]!} {ok}"
