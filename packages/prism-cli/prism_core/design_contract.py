@@ -81,7 +81,52 @@ def _scope_covers(scope, point, axes):
             )
 
 
-def _validate_v2_exclusion(row, requirement, axes, selected):
+def _validate_discrete_worst_order(worst_order, axis_levels, ax):
+    _require(isinstance(worst_order, list), f'discrete exclusion on {ax} requires worst_order list')
+    _require(
+        all(type(v) in (int, str) for v in worst_order),
+        f'discrete worst_order on {ax} must contain only int or str values',
+    )
+    order_typed = [(type(v).__name__, v) for v in worst_order]
+    axis_typed = {(type(v).__name__, v) for v in axis_levels}
+    _require(
+        len(order_typed) == len(axis_levels) and set(order_typed) == axis_typed,
+        f'discrete exclusion on {ax} requires worst_order permutation (best-to-worst)',
+    )
+    return tuple(order_typed)
+
+
+def _check_monotonic_pair(ex_point, by_point, ax, axes, mdir, direction, worst_order, scope):
+    _scope_covers(scope, by_point, axes)
+    for other in axes:
+        if other != ax:
+            _require(
+                ex_point[other] == by_point[other],
+                f'exclusion cannot jump across unproved axis {other}',
+            )
+    _require(by_point[ax] != ex_point[ax], 'covering point must differ along monotonic_axis')
+    if isinstance(axes[ax], dict):
+        lower_is_worse = (direction == 'min' and mdir == 'increasing') or (
+            direction == 'max' and mdir == 'decreasing'
+        )
+        if lower_is_worse:
+            _require(
+                by_point[ax] <= ex_point[ax],
+                f'covering point is easier than excluded corner on {ax} (need covering <= excluded)',
+            )
+        else:
+            _require(
+                by_point[ax] >= ex_point[ax],
+                f'covering point is easier than excluded corner on {ax} (need covering >= excluded)',
+            )
+    else:
+        _require(
+            worst_order.index(by_point[ax]) >= worst_order.index(ex_point[ax]),
+            f'covering point is easier discrete level on {ax}',
+        )
+
+
+def _validate_v2_exclusion(row, requirement, axes, selected, *, axis_directions=None, axis_orders=None):
     _scope_covers(row.get('scope'), row['point'], axes)
     just = row['justification']
     direction = requirement.get('direction')
@@ -91,68 +136,66 @@ def _validate_v2_exclusion(row, requirement, axes, selected):
         mdir = row.get('monotonic_direction')
         _require(mdir in ('increasing', 'decreasing'), 'v2 exclusion requires monotonic_direction (increasing/decreasing)')
         text(row.get('backing_evidence'), 'backing_evidence')
-        if just == 'covered_by':
-            by_point = selected[row['by']]
-            ex_point = row['point']
-            for other in axes:
-                if other != ax:
-                    _require(
-                        ex_point[other] == by_point[other],
-                        f'covered_by cannot jump across unproved axis {other}',
-                    )
-            _require(by_point[ax] != ex_point[ax], 'covered_by must differ along monotonic_axis')
-            if direction in ('min', 'max'):
-                bound_side = direction
-            elif direction == 'range':
-                bound_side = row.get('monotonic_bound_side')
-                _require(bound_side in ('min', 'max'), 'range covered_by requires monotonic_bound_side (min/max)')
-            else:
-                _require(False, f'monotonic covered_by unsupported for direction={direction}')
-            if isinstance(axes[ax], dict):
-                lower_is_worse = (bound_side == 'min' and mdir == 'increasing') or (
-                    bound_side == 'max' and mdir == 'decreasing'
-                )
-                if lower_is_worse:
-                    _require(
-                        by_point[ax] <= ex_point[ax],
-                        f'covered_by points to easier corner on {ax} (need covering <= excluded)',
-                    )
-                else:
-                    _require(
-                        by_point[ax] >= ex_point[ax],
-                        f'covered_by points to easier corner on {ax} (need covering >= excluded)',
-                    )
-            else:
-                worst_order = row.get('worst_order')
+        _require(
+            direction in ('min', 'max'),
+            f'single-sided {just} unsupported for direction={direction} (range requires two-sided proof)',
+        )
+        if axis_directions is not None:
+            _require(
+                axis_directions.setdefault(ax, mdir) == mdir,
+                f'contradictory monotonic_direction on {ax}',
+            )
+        worst_order = None
+        if isinstance(axes[ax], list):
+            worst_order = row.get('worst_order')
+            order_key = _validate_discrete_worst_order(worst_order, axes[ax], ax)
+            if axis_orders is not None:
                 _require(
-                    isinstance(worst_order, list) and len(worst_order) == len(axes[ax])
-                    and set(worst_order) == set(axes[ax]),
-                    f'discrete covered_by on {ax} requires worst_order permutation (best-to-worst)',
+                    axis_orders.setdefault(ax, order_key) == order_key,
+                    f'contradictory worst_order on {ax}',
                 )
-                _require(
-                    worst_order.index(by_point[ax]) >= worst_order.index(ex_point[ax]),
-                    f'covered_by points to easier discrete level on {ax}',
-                )
+        ex_point = row['point']
+        if just == 'covered_by' or 'by' in row:
+            _require(row.get('by') in selected, 'missing covering condition')
+            _check_monotonic_pair(ex_point, selected[row['by']], ax, axes, mdir, direction, worst_order, row.get('scope'))
+        else:
+            matched = False
+            for cand_pt in selected.values():
+                try:
+                    _check_monotonic_pair(ex_point, cand_pt, ax, axes, mdir, direction, worst_order, row.get('scope'))
+                except ValueError:
+                    continue
+                matched = True
+                break
+            _require(matched, f'v2 monotonicity on {ax} requires a measured covering condition on the worse side within scope')
     elif just == 'analytic_bound':
-        b_val = row.get('analytic_bound_scaled')
         b_scale = row.get('scale')
-        _require(type(b_val) is int and type(b_scale) is int and b_scale > 0,
-                 'v2 analytic_bound requires integer analytic_bound_scaled and positive scale')
+        _require(type(b_scale) is int and b_scale > 0, 'v2 analytic_bound requires positive integer scale')
         _require(isinstance(row.get('unit'), str) and row.get('unit') == requirement.get('unit'),
                  'v2 analytic_bound unit must match requirement unit')
         text(row.get('formula_ref'), 'formula_ref')
         req_scale = requirement.get('scale')
         _require(type(req_scale) is int and req_scale > 0, 'requirement scale')
         if direction == 'max':
+            b_val = row.get('analytic_bound_scaled')
+            _require(type(b_val) is int, 'v2 analytic_bound requires integer analytic_bound_scaled')
             _require(b_val * req_scale <= requirement['limit_scaled'] * b_scale,
                      'analytic_bound exceeds max requirement limit')
         elif direction == 'min':
+            b_val = row.get('analytic_bound_scaled')
+            _require(type(b_val) is int, 'v2 analytic_bound requires integer analytic_bound_scaled')
             _require(b_val * req_scale >= requirement['limit_scaled'] * b_scale,
                      'analytic_bound falls below min requirement limit')
         elif direction == 'range':
+            b_min = row.get('analytic_min_scaled')
+            b_max = row.get('analytic_max_scaled')
+            _require(
+                type(b_min) is int and type(b_max) is int and b_min <= b_max,
+                'v2 range analytic_bound requires integer analytic_min_scaled <= analytic_max_scaled',
+            )
             low = requirement.get('min_scaled', requirement['limit_scaled'])
             high = requirement['max_scaled']
-            _require(low * b_scale <= b_val * req_scale <= high * b_scale,
+            _require(low * b_scale <= b_min * req_scale and b_max * req_scale <= high * b_scale,
                      'analytic_bound outside range requirement limits')
         else:
             _require(False, f'analytic_bound unsupported for direction={direction}')
@@ -186,6 +229,8 @@ def validate_domain(requirement, *, strict_v2=False):
     covered = {p for p in seen if all(v in ends for v, ends in zip(p, edges))}
     exceptions = requirement.get('exclusions', [])
     _require(isinstance(exceptions, list), 'invalid boundary exclusions')
+    axis_directions: dict[str, str] = {}
+    axis_orders: dict[str, tuple] = {}
     for row in exceptions:
         _texts(row, 'reason justification')
         _require(row['justification'] in ('inapplicable', 'analytic_bound', 'monotonicity', 'covered_by'),
@@ -196,7 +241,10 @@ def validate_domain(requirement, *, strict_v2=False):
         _require(coords not in covered and all(v in ends for v, ends in zip(coords, edges)),
                  'duplicate or non-boundary exclusion')
         if strict_v2:
-            _validate_v2_exclusion(row, requirement, axes, selected)
+            _validate_v2_exclusion(
+                row, requirement, axes, selected,
+                axis_directions=axis_directions, axis_orders=axis_orders,
+            )
         covered.add(coords)
     count = prod(map(len, edges)) - len(covered)
     if count:

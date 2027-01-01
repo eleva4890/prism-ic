@@ -18,22 +18,10 @@ from time import monotonic
 from typing import Any, Callable, NamedTuple
 
 from prism_core.canonical import digest
-from prism_core.work_contract import (
-    evaluate_integration_gate,
-    evaluate_work_gate,
-    resolve_top_integration_node,
-    validate_l1_measurement,
-    validate_oracle_path,
-)
+from prism_core.work_contract import evaluate_integration_gate, evaluate_work_gate, resolve_top_integration_node, validate_l1_measurement, validate_oracle_path
 
 from .documents import parse_json
-from .control_sensitivity import (
-    attach_sensitivity_output,
-    check_v2_whole_work_expected,
-    merge_cached_sensitivity,
-    store_work_caches,
-    verify_and_collect_sensitivity,
-)
+from .control_sensitivity import attach_sensitivity_output, check_v2_whole_work_expected, merge_cached_sensitivity, store_work_caches, verify_and_collect_sensitivity, verify_integration_sensitivity
 from contextlib import nullcontext
 from .oracle_cpu import Charge, Samples, charging, observe
 from .pre_hg1_cache_keys import _compute_work_control_cache_key
@@ -183,7 +171,7 @@ def _resolve_cache_hmac_key() -> bytes:
     return resolve_runtime_hmac_key()
 
 def _compute_cache_hmac(body: dict[str, Any]) -> str:
-    return compute_runtime_hmac(b'prism-work-cache-v2:', body)
+    return compute_runtime_hmac(b'prism-work-cache-v3:', body)
 
 def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str, *, expected_epoch: int | None = None) -> dict[str, Any] | None:
     if cache_dir is None:
@@ -206,9 +194,13 @@ def _read_work_cache(cache_dir: Path | None, wid: str, cache_key: str, *, expect
     except (OSError, ValueError):
         return None
 
-def _cached_control(cache_dir: Path | None, wid: str, key: str, inputs: str, *, expected_epoch: int | None = None) -> dict[str, Any] | None:
+def _cached_control(cache_dir: Path | None, wid: str, key: str, inputs: str, *, expected_epoch: int | None = None, require_sensitivity: bool = False) -> dict[str, Any] | None:
     entry = _read_work_cache(cache_dir, wid, key, expected_epoch=expected_epoch)
-    return entry if (entry and entry.get('input_digest') == inputs and entry.get('control_passed') is True and isinstance(entry.get('control_result'), dict)) else None
+    if not (entry and entry.get('input_digest') == inputs and entry.get('control_passed') is True and isinstance(entry.get('control_result'), dict)):
+        return None
+    if require_sensitivity and not isinstance(entry.get('sensitivity_summary'), list):
+        return None
+    return entry
 
 def has_cached_probe(entry: dict[str, Any] | None) -> bool:
     return bool(entry and 'real_probe_passed' in entry and isinstance(entry.get('real_probe_detail'), str))
@@ -283,7 +275,7 @@ class _Controls:
         self.results[wid]['detail'] = f'{self.results[wid]["detail"]}; {detail}'.lstrip('; ')
 
 
-def _load_fixtures(run: _Controls, wid: str, *, cache_dir: Path | None, use_cache: bool) -> None:
+def _load_fixtures(run: _Controls, wid: str, *, cache_dir: Path | None, use_cache: bool, require_sensitivity: bool = False) -> None:
     """Resolve the fixtures of one Work, or its cached result. Incomplete fixtures fail the Work here."""
     gate = run.plan['atomic_gates'][wid]
     neg_reason = str(gate.get('pre_hg1_negative_only_reason') or '').strip()
@@ -300,7 +292,7 @@ def _load_fixtures(run: _Controls, wid: str, *, cache_dir: Path | None, use_cach
     ck = _compute_work_control_cache_key(wid, run.files, run.plan, run.compiled_graph, check_mode=run.check_mode)
     run.cache_keys[wid] = ck
     if use_cache and cache_dir is not None:
-        cached = _cached_control(cache_dir, wid, ck, run.input_digest, expected_epoch=int(run.plan.get('epoch', 1)))
+        cached = _cached_control(cache_dir, wid, ck, run.input_digest, expected_epoch=int(run.plan.get('epoch', 1)), require_sensitivity=require_sensitivity)
         if cached:
             run.results[wid] = dict(cached['control_result'])
             if is_neg_only:
@@ -666,7 +658,7 @@ def probe_work_oracle_controls(
     run.input_digest = _input_digest(files, timeout, commit)
     spot_wid = _spot_work(files, work_ids, use_cache)
     for wid in work_ids:
-        _load_fixtures(run, wid, cache_dir=cache_dir, use_cache=(use_cache and wid != spot_wid))
+        _load_fixtures(run, wid, cache_dir=cache_dir, use_cache=(use_cache and wid != spot_wid), require_sensitivity=include_sensitivity)
     # Invalidate a previous success before a forced or sampled measurement, even on interruption.
     if cache_dir is not None:
         for wid, key in run.cache_keys.items():
@@ -940,6 +932,7 @@ def probe_integration_oracle_controls(
         'good': 'Deferred (negative_only)' if is_neg_only else 'Unrun',
         'bad': 'Unrun',
     }
+    bad_failed: list[str] = []
     for variant in variants:
         if check_cpu:
             check_cpu()
@@ -962,6 +955,8 @@ def probe_integration_oracle_controls(
             )
             gate = evaluate_integration_gate(plan, meas)
             observed[variant] = str(gate['result'])
+            if variant == 'bad':
+                bad_failed = sorted(k for k, v in (meas.get('checks') or {}).items() if str(v) == 'Fail')
             if gate['result'] != expected:
                 reasons = ', '.join(str(r) for r in (gate.get('reasons') or []))
                 return _fail(
@@ -976,6 +971,9 @@ def probe_integration_oracle_controls(
                 good=observed['good'],
                 bad=observed['bad'],
             )
+    sens_err = verify_integration_sensitivity(files, plan, iid, overlays.get('good'), overlays['bad'], bad_failed)
+    if sens_err:
+        return _fail(sens_err, good=observed['good'], bad='Mismatch')
 
     return {
         'configured': True,
