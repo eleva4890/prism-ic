@@ -92,3 +92,6 @@ def main : IO Unit := do
   for bits in vectors 3 do
     let ok := noNewFindingPreservesPending bits[0]! bits[1]! bits[2]!
     IO.println s!"nnf_hold {bits[0]!} {bits[1]!} {bits[2]!} {ok}"
+  for bits in vectors 2 do
+    let ok := obligationNextOpen bits[0]! bits[1]!
+    IO.println s!"obl_open {bits[0]!} {bits[1]!} {ok}"

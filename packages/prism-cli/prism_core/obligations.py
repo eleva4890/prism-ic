@@ -251,13 +251,23 @@ def no_new_finding_preserves_pending(
     return bool(new_finding or (prior_pending and not mechanical_closure))
 
 
+def obligation_next_open(
+    new_finding: bool,
+    mechanical_closure: bool,
+) -> bool:
+    """An obligation remains open unless there is no new finding AND mechanical closure holds (HG2.lean)."""
+    if not all(type(x) is bool for x in (new_finding, mechanical_closure)):
+        raise ValueError('obligation_next_open requires strict bool arguments')
+    return bool(new_finding or not mechanical_closure)
+
+
 def apply_audit_finding_to_hold(
     prior_status: str,
     *,
     new_finding_present: bool,
     closure_result: str,
 ) -> str:
-    """Transition an obligation/hold status without allowing NO_NEW_FINDING to clear it."""
+    """Transition an obligation/hold status without allowing NO_NEW_FINDING or loss of closure to yield closed."""
     if prior_status not in VALID_OBLIGATION_STATUSES:
         raise ValueError(f'invalid prior_status: {prior_status!r}')
     if closure_result not in VALID_OBLIGATION_STATUSES:
@@ -266,10 +276,8 @@ def apply_audit_finding_to_hold(
         raise ValueError('new_finding_present must be a strict bool')
     if closure_result == 'failed':
         return 'failed'
-    still_pending = no_new_finding_preserves_pending(
-        prior_status != 'closed', new_finding_present, closure_result == 'closed',
-    )
-    if not still_pending:
+    remains_open = obligation_next_open(new_finding_present, closure_result == 'closed')
+    if not remains_open:
         return 'closed'
     return 'hold' if (new_finding_present or prior_status == 'hold') else closure_result
 
@@ -278,12 +286,14 @@ def closure_status(item, *, report, documents, archive, archive_sha, contract=No
     """Only consume documents re-hashed from the node's measured archive by Runtime."""
     node, check = item['node'], item['check']
     key = item.get('obligation_id')
-    if not key or not archive_matches(archive, report, archive_sha):
+    archive_ok = bool(key and archive_matches(archive, report, archive_sha))
+    if not archive_ok:
         return 'unverified'
     source = 'work_results' if node in report.get('work_results', {}) else 'integration_results'
     measurement = report.get(source, {}).get(node, {}).get('measurement', {})
     doc = (documents or {}).get(node, {})
-    if not document_matches(doc, node, report):
+    doc_ok = document_matches(doc, node, report)
+    if not doc_ok:
         return 'stale' if doc else 'unverified'
     entries = doc.get('closures')
     if not isinstance(entries, list):
@@ -293,15 +303,17 @@ def closure_status(item, *, report, documents, archive, archive_sha, contract=No
         return 'unverified'
     row = matches[0]
     expected_plan = _expected_plan_sha(report)
-    if (expected_plan is None
-            or row.get('obligation_sha256') != digest(item) or row.get('check') != check
-            or row.get('plan_sha256') != expected_plan
-            or row.get('oracle_tree_sha256') != report['oracle_tree_sha256']):
+    row_ok = (expected_plan is not None
+              and row.get('obligation_sha256') == digest(item) and row.get('check') == check
+              and row.get('plan_sha256') == expected_plan
+              and row.get('oracle_tree_sha256') == report['oracle_tree_sha256'])
+    if not row_ok:
         return 'stale'
     name = row.get('evidence')
-    if (not isinstance(name, str) or name == 'prism_review.json'
-            or ('evidence' in item and name != item['evidence'])
-            or not measured_file(node, name, row.get('sha256'), measurement, archive)):
+    evidence_ok = (isinstance(name, str) and name != 'prism_review.json'
+                   and ('evidence' not in item or name == item['evidence'])
+                   and measured_file(node, name, row.get('sha256'), measurement, archive))
+    if not evidence_ok:
         return 'unverified'
     # The frozen oracle has to evaluate the specific criterion, too. A
     # Reviewer or host cannot mark an item complete in a free-text report.
@@ -313,7 +325,9 @@ def closure_status(item, *, report, documents, archive, archive_sha, contract=No
     if not (oracle_ok and check_ok):
         return 'unverified'
     # Numeric contract closure runs only AFTER all structural/oracle/binding checks pass.
-    contract_status = 'closed'
+    contract_intact = True
+    all_measured = True
+    all_within_limit = True
     if 'requirement_id' in item and item['requirement_id'] is not None:
         rid = item['requirement_id']
         if not isinstance(rid, str) or not rid.strip() or not isinstance(contract, dict):
@@ -324,10 +338,18 @@ def closure_status(item, *, report, documents, archive, archive_sha, contract=No
         contract_status = _contract_requirement_status(
             {**rule, '__rid__': rid}, doc, node, measurement, archive, tolerances=tolerances,
         )
+        contract_intact = (contract_status != 'stale')
+        all_measured = (contract_status not in ('stale', 'unverified'))
+        all_within_limit = (contract_status == 'closed')
         if contract_status != 'closed':
             return contract_status
     closed = obligation_predicate_closed(
-        oracle_ok, check_ok, True, True, contract_status == 'closed',
-        contract_status == 'closed', contract_status == 'closed',
+        oracle_ok,
+        check_ok,
+        archive_ok and evidence_ok,
+        doc_ok and row_ok,
+        contract_intact,
+        all_measured,
+        all_within_limit,
     )
     return 'closed' if closed else 'unverified'

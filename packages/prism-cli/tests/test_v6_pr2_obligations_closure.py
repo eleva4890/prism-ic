@@ -17,6 +17,7 @@ from prism_core.obligations import (
     closure_status,
     contract_items,
     no_new_finding_preserves_pending,
+    obligation_next_open,
     obligation_predicate_closed,
     requirement_margin,
 )
@@ -121,13 +122,14 @@ def _build_bundle(
     idealizations_override: list[str] | None = None,
     mc_samples: dict[str, list[dict]] | None = None,
     omit_conditions: tuple[str, ...] = (),
+    frozen_commit: str = 'a' * 40,
 ) -> tuple[dict, dict, dict, dict, dict, bytes, bytes]:
     contract = plan['design_contract']
     rule = contract['requirements']['R_VREF']
     item = contract_items(contract)[0]
     node, check = item['node'], item['check']
     keys = {
-        'frozen_commit': 'a' * 40,
+        'frozen_commit': frozen_commit,
         'candidate_commit': 'b' * 40,
         'plan_sha256': digest(plan),
         'oracle_tree_sha256': 'd' * 64,
@@ -450,6 +452,19 @@ class NoNewFindingInvariantTests(unittest.TestCase):
         self.assertTrue(no_new_finding_preserves_pending(False, True, True))
         self.assertFalse(no_new_finding_preserves_pending(False, False, False))
 
+        # PR21-1: Even prior='closed' NEVER stays 'closed' when mechanical closure is lost.
+        self.assertTrue(obligation_next_open(False, False))
+        self.assertTrue(obligation_next_open(True, False))
+        self.assertTrue(obligation_next_open(True, True))
+        self.assertFalse(obligation_next_open(False, True))
+        with self.assertRaisesRegex(ValueError, 'strict bool'):
+            obligation_next_open(False, 'true')
+        for degraded in ('stale', 'unverified', 'hold'):
+            self.assertEqual(
+                apply_audit_finding_to_hold('closed', new_finding_present=False, closure_result=degraded),
+                degraded,
+            )
+
         self.assertEqual(
             apply_audit_finding_to_hold('hold', new_finding_present=False, closure_result='unverified'),
             'hold',
@@ -599,9 +614,20 @@ class NoNewFindingInvariantTests(unittest.TestCase):
 
 
 class EvidenceReacquisitionTests(unittest.TestCase):
-    def test_reacquire_external_archive_closes_or_fails_without_mutating_governance(self) -> None:
+    def test_reacquire_external_archive_binds_to_frozen_commit_plan(self) -> None:
         plan = _make_contract_plan()
-        contract = plan['design_contract']
+        extra_plan = deepcopy(plan)
+        extra_plan['design_contract']['obligations'].append({
+            'id': 'OBL_SECOND',
+            'node': 'W_bgr',
+            'check': 'vref_min',
+            'summary': 'second frozen obligation',
+            'source': 'spec',
+            'owner': 'analog_owner',
+            'evidence': 'vref.dat',
+            'criterion': 'must also close',
+            'scope': 'W_bgr',
+        })
         with TemporaryDirectory() as td:
             root = Path(td)
             chip = root / 'chip'
@@ -612,42 +638,63 @@ class EvidenceReacquisitionTests(unittest.TestCase):
             _git(chip, 'config', 'user.email', 'test@prism.invalid')
             gov_plan = gov / 'plan.json'
             gov_plan.write_text(json.dumps(plan), encoding='utf-8')
-            gov_before = sha256(gov_plan.read_bytes()).hexdigest()
+            _git(chip, 'add', 'governance/plan.json')
+            _git(chip, 'commit', '-m', 'freeze plan')
+            frozen_sha = _git(chip, 'rev-parse', 'HEAD')
 
-            # Passing archive -> unverified transitions mechanically to closed.
+            # Passing archive -> derived directly from frozen_commit (items=None).
             pass_dir = root / 'arch_pass'
             item, report, _, archive, _, ev_bytes, doc_bytes = _build_bundle(
-                plan, values={'0': 11420, '1': 11410, '2': 11400, '3': 11405},
+                plan, values={'0': 11420, '1': 11410, '2': 11400, '3': 11405}, frozen_commit=frozen_sha,
             )
             _write_archive(pass_dir, 'W_bgr', 'vref.dat', ev_bytes, doc_bytes, archive)
             res_pass = reacquire_and_evaluate_obligations(
-                pass_dir, report=report, items=[item], contract=contract, chip_root=chip,
+                pass_dir, report=report, chip_root=chip,
             )
             self.assertEqual(res_pass['schema'], OBLIGATION_REACQUISITION_SCHEMA)
             self.assertEqual(res_pass['results'][item['obligation_id']], 'closed')
             self.assertTrue(res_pass['all_closed'])
-            self.assertFalse(res_pass['governance_mutated'])
-            self.assertEqual(sha256(gov_plan.read_bytes()).hexdigest(), gov_before)
+            # PR21-2: Hardcoded governance_mutated claim removed.
+            self.assertNotIn('governance_mutated', res_pass)
 
             # Violating archive -> mechanically transitions to failed.
             fail_dir = root / 'arch_fail'
             item_f, report_f, _, archive_f, _, ev_f, doc_f = _build_bundle(
-                plan, values={'0': 11420, '1': 11410, '2': 11388, '3': 11405},
+                plan, values={'0': 11420, '1': 11410, '2': 11388, '3': 11405}, frozen_commit=frozen_sha,
             )
             _write_archive(fail_dir, 'W_bgr', 'vref.dat', ev_f, doc_f, archive_f)
             res_fail = reacquire_and_evaluate_obligations(
-                fail_dir, report=report_f, items=[item_f], contract=contract, chip_root=chip,
+                fail_dir, report=report_f, items=[item_f], chip_root=chip,
             )
             self.assertEqual(res_fail['results'][item_f['obligation_id']], 'failed')
             self.assertFalse(res_fail['all_closed'])
             self.assertEqual(res_fail['failed_ids'], [item_f['obligation_id']])
+
+            # PR21-2: plan_sha256 mismatch against frozen commit rejected.
+            with self.assertRaisesRegex(ValueError, 'disagrees with frozen commit'):
+                reacquire_and_evaluate_obligations(
+                    pass_dir, report={**report, 'plan_sha256': '1' * 64}, chip_root=chip,
+                )
+
+            # PR21-2: Partial items omitting a frozen contract obligation rejected.
+            other_item = {**item, 'obligation_id': 'critic:EXTRA_ONLY'}
+            with self.assertRaisesRegex(ValueError, 'missing frozen contract obligation'):
+                reacquire_and_evaluate_obligations(
+                    pass_dir, report=report, items=[other_item], chip_root=chip,
+                )
+
+            # PR21-2: Caller cannot pass forged tolerances or contract override kwargs.
+            with self.assertRaises(TypeError):
+                reacquire_and_evaluate_obligations(
+                    pass_dir, report=report, chip_root=chip, tolerances={'W_bgr.vref_uv': 10**9},
+                )
 
             # Reject archive located inside chip_root.
             inside = chip / 'embedded_archive'
             _write_archive(inside, 'W_bgr', 'vref.dat', ev_bytes, doc_bytes, archive)
             with self.assertRaises(ValueError):
                 reacquire_and_evaluate_obligations(
-                    inside, report=report, items=[item], contract=contract, chip_root=chip,
+                    inside, report=report, items=[item], chip_root=chip,
                 )
 
             # Reject tampered archived evidence bytes.
@@ -655,14 +702,14 @@ class EvidenceReacquisitionTests(unittest.TestCase):
             _write_archive(tampered_dir, 'W_bgr', 'vref.dat', b'TAMPERED', doc_bytes, archive)
             with self.assertRaisesRegex(ValueError, 'tampered'):
                 reacquire_and_evaluate_obligations(
-                    tampered_dir, report=report, items=[item], contract=contract, chip_root=chip,
+                    tampered_dir, report=report, items=[item], chip_root=chip,
                 )
 
             # Reject foreign candidate_commit.
             bad_report = {**report, 'candidate_commit': 'e' * 40}
             with self.assertRaisesRegex(ValueError, 'candidate_commit'):
                 reacquire_and_evaluate_obligations(
-                    pass_dir, report=bad_report, items=[item], contract=contract, chip_root=chip,
+                    pass_dir, report=bad_report, items=[item], chip_root=chip,
                 )
 
             # PR2-P1-03: Reject symlink inside chip_root pointing to external archive.
@@ -670,22 +717,22 @@ class EvidenceReacquisitionTests(unittest.TestCase):
             link_inside.symlink_to(pass_dir)
             with self.assertRaisesRegex(ValueError, 'external artifact'):
                 reacquire_and_evaluate_obligations(
-                    link_inside, report=report, items=[item], contract=contract, chip_root=chip,
+                    link_inside, report=report, items=[item], chip_root=chip,
                 )
 
             # PR2-P2-01: Reject empty items and effective_plan_sha256=None.
             with self.assertRaisesRegex(ValueError, 'non-empty list'):
                 reacquire_and_evaluate_obligations(
-                    pass_dir, report=report, items=[], contract=contract, chip_root=chip,
+                    pass_dir, report=report, items=[], chip_root=chip,
                 )
             with self.assertRaisesRegex(ValueError, 'effective_plan_sha256'):
                 reacquire_and_evaluate_obligations(
-                    pass_dir, report={**report, 'effective_plan_sha256': None}, items=[item], contract=contract, chip_root=chip,
+                    pass_dir, report={**report, 'effective_plan_sha256': None}, items=[item], chip_root=chip,
                 )
 
 
 class ContinuousAxisWarningTests(unittest.TestCase):
-    def test_zero_and_negative_ranges_warn_without_blocking_and_suppress_when_justified(self) -> None:
+    def test_zero_and_negative_ranges_warn_without_blocking_and_suppress_via_axis_justifications(self) -> None:
         # Both negative min (-40..85) and zero min (0..3500) must warn cleanly without ZeroDivisionError.
         rule = _vref_rule(
             domain={
@@ -712,64 +759,73 @@ class ContinuousAxisWarningTests(unittest.TestCase):
         warnings_mid = continuous_endpoint_warnings(_make_contract_plan(rule_mid))
         self.assertEqual([w['axis'] for w in warnings_mid], ['temp'])
 
-        # PR2-P1-02: Partial-scope covered_by, single-axis analytic_bound, and bare v1 monotonicity do NOT suppress!
-        rule_partial = deepcopy(rule)
-        rule_partial['exclusions'] = [
-            {
-                'point': {'temp': -40, 'iload_ua': 0},
-                'reason': 'single point only',
-                'justification': 'covered_by',
-                'monotonic_axis': 'iload_ua',
-                'monotonic_direction': 'increasing',
-                'backing_evidence': 'meas:one_pt',
-                'scope': {'temp': {'min': -40, 'max': -40}, 'iload_ua': {'min': 0, 'max': 3500}},
+        # A/B Discovery 3: TT interior point MUST NOT hide SS endpoint-only slice!
+        rule_corner = _vref_rule(
+            domain={'temp': {'min': -40, 'max': 85, 'unit': 'C'}, 'corner': ['tt', 'ss']},
+            conditions={
+                '0': {'temp': -40, 'corner': 'tt'},
+                '1': {'temp': 25, 'corner': 'tt'},
+                '2': {'temp': 85, 'corner': 'tt'},
+                '3': {'temp': -40, 'corner': 'ss'},
+                '4': {'temp': 85, 'corner': 'ss'},
             },
-            {
-                'point': {'temp': 85, 'iload_ua': 0},
-                'reason': 'missing iload_ua axis in scope',
+        )
+        validate_contract(_make_contract_plan(rule_corner))
+        corner_warns = continuous_endpoint_warnings(_make_contract_plan(rule_corner))
+        self.assertEqual(len(corner_warns), 1)
+        self.assertEqual(corner_warns[0]['slice'], {'corner': 'ss'})
+
+        # Adding interior point to SS clears all warnings.
+        rule_corner['conditions']['5'] = {'temp': 25, 'corner': 'ss'}
+        validate_contract(_make_contract_plan(rule_corner))
+        self.assertEqual(continuous_endpoint_warnings(_make_contract_plan(rule_corner)), [])
+
+        # PR21-6: Limit-breaking analytic_bound in axis_justifications is rejected by validate_contract
+        # (even on v1) AND does not suppress warnings!
+        scope_full = {'temp': {'min': -40, 'max': 85}, 'iload_ua': {'min': 0, 'max': 3500}}
+        rule_bad_bound = deepcopy(rule)
+        rule_bad_bound['axis_justifications'] = {
+            'temp': {
+                'reason': 'bad bound below min limit',
                 'justification': 'analytic_bound',
-                'formula_ref': 'doc:eq1',
-                'analytic_bound_scaled': 11500,
+                'formula_ref': 'doc:eq2',
+                'analytic_bound_scaled': 11000,
                 'scale': 10000,
-                'scope': {'temp': {'min': -40, 'max': 85}, 'iload_ua': {'min': 0, 'max': 1000}},
+                'unit': 'V',
+                'scope': scope_full,
             },
-            {
-                'point': {'temp': -40, 'iload_ua': 3500},
-                'reason': 'bare v1 mono',
-                'justification': 'monotonicity',
-                'monotonic_axis': 'temp',
-            },
-        ]
-        self.assertEqual([w['axis'] for w in continuous_endpoint_warnings(_make_contract_plan(rule_partial))], ['iload_ua', 'temp'])
+        }
+        with self.assertRaisesRegex(ValueError, 'falls below min'):
+            validate_contract(_make_contract_plan(rule_bad_bound))
+        self.assertEqual([w['axis'] for w in continuous_endpoint_warnings(_make_contract_plan(rule_bad_bound))], ['iload_ua', 'temp'])
 
         # min == max degenerate axis does not warn.
         rule_degen = _vref_rule(domain={'temp': {'min': 25, 'max': 25, 'unit': 'C'}}, conditions={'0': {'temp': 25}})
         self.assertEqual(continuous_endpoint_warnings(_make_contract_plan(rule_degen)), [])
 
-        # Full-domain scope + evidence suppresses both warnings.
-        scope_full = {'temp': {'min': -40, 'max': 85}, 'iload_ua': {'min': 0, 'max': 3500}}
+        # PR21-3: Measuring BOTH endpoints + axis_justifications passes validate_contract() AND clears warnings!
         rule_just = deepcopy(rule)
-        rule_just['exclusions'] = [
-            {
-                'point': {'temp': -40, 'iload_ua': 0},
+        rule_just['axis_justifications'] = {
+            'iload_ua': {
                 'reason': 'monotonic load curve',
                 'justification': 'monotonicity',
-                'monotonic_axis': 'iload_ua',
                 'monotonic_direction': 'increasing',
                 'backing_evidence': 'meas:load_sweep',
                 'scope': scope_full,
             },
-            {
-                'point': {'temp': 85, 'iload_ua': 0},
+            'temp': {
                 'reason': 'closed-form bound',
                 'justification': 'analytic_bound',
                 'formula_ref': 'doc:eq2',
                 'analytic_bound_scaled': 11500,
                 'scale': 10000,
+                'unit': 'V',
                 'scope': scope_full,
             },
-        ]
-        self.assertEqual(continuous_endpoint_warnings(_make_contract_plan(rule_just)), [])
+        }
+        just_plan = _make_contract_plan(rule_just)
+        validate_contract(just_plan)
+        self.assertEqual(continuous_endpoint_warnings(just_plan), [])
 
     def test_hg1_precheck_surfaces_domain_warnings_and_handles_nonlist_exclusions(self) -> None:
         rule = _vref_rule(

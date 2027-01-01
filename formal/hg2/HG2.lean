@@ -337,4 +337,16 @@ theorem mechanical_closure_clears_pending_when_no_new_finding :
     noNewFindingPreservesPending true false true = false := by
   decide
 
+-- PR21-1: No obligation (even previously closed) can stay/become closed without mechanical closure.
+def obligationNextOpen (newFinding mechanicalClosure : Bool) : Bool :=
+  newFinding || !mechanicalClosure
+
+theorem no_closed_without_mechanical_closure (newFinding : Bool) :
+    obligationNextOpen newFinding false = true := by
+  cases newFinding <;> decide
+
+theorem obligation_next_open_false_iff (n m : Bool) :
+    obligationNextOpen n m = false ↔ n = false ∧ m = true := by
+  cases n <;> cases m <;> decide
+
 end HG2

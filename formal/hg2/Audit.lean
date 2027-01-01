@@ -38,3 +38,5 @@ import HG2
 #print axioms HG2.contract_limit_violation_denies_closure
 #print axioms HG2.no_new_finding_cannot_clear_pending
 #print axioms HG2.mechanical_closure_clears_pending_when_no_new_finding
+#print axioms HG2.no_closed_without_mechanical_closure
+#print axioms HG2.obligation_next_open_false_iff

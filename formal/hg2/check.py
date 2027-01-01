@@ -11,7 +11,7 @@ from prism_core.canonical import digest
 from prover import build, check
 
 HERE = Path(__file__).resolve().parent
-THEOREMS = 'ship_iff no_unsigned pivot_iff violation_iff measured_pivot_iff pivot_only blocked all_artifacts_iff release_iff stale_or_changed node_valid_iff valid_chain no_partial no_budget submission_iff ci_fresh_iff no_self_release no_unassigned_release production_iff no_reference_release clearance_iff release_requires_coverage veto_stops_release same_scope_iff release_requires_scope scope_change_stops_release fresh_generation_iff old_receipt_denied chip_epoch_transition_iff epoch3_transition_denied duplicate_transition_denied unaccounted_obligations_denied chip_epoch_work_iff cross_epoch_receipt_or_verifier_denied obligation_predicate_closed_iff numeric_alone_cannot_override_oracle_or_binding contract_limit_violation_denies_closure no_new_finding_cannot_clear_pending mechanical_closure_clears_pending_when_no_new_finding'.split()
+THEOREMS = 'ship_iff no_unsigned pivot_iff violation_iff measured_pivot_iff pivot_only blocked all_artifacts_iff release_iff stale_or_changed node_valid_iff valid_chain no_partial no_budget submission_iff ci_fresh_iff no_self_release no_unassigned_release production_iff no_reference_release clearance_iff release_requires_coverage veto_stops_release same_scope_iff release_requires_scope scope_change_stops_release fresh_generation_iff old_receipt_denied chip_epoch_transition_iff epoch3_transition_denied duplicate_transition_denied unaccounted_obligations_denied chip_epoch_work_iff cross_epoch_receipt_or_verifier_denied obligation_predicate_closed_iff numeric_alone_cannot_override_oracle_or_binding contract_limit_violation_denies_closure no_new_finding_cannot_clear_pending mechanical_closure_clears_pending_when_no_new_finding no_closed_without_mechanical_closure obligation_next_open_false_iff'.split()
 
 
 def compare(exe):
@@ -92,8 +92,11 @@ def compare(exe):
     for bits in product((False, True), repeat=3):
         ok = obligations.no_new_finding_preserves_pending(*bits)
         expected.append('nnf_hold ' + ' '.join(str(b).lower() for b in (*bits, ok)))
-    check(len(expected) == 144 + 432 + 144 + 252 + 48 + 768 + 32 + 2032 + 128 + 32 + 50 + 32768 + 128 + 8 and table == expected, 'HG2 policy or enumeration differs')
-    print('HG2 Lean/Core agreement on 252 dependency/artifact vectors, 48 decisions, 768 preflights, 32 DAC gate, 2032 coverage, 128 CI, 32 shuttle, 50 counterexample, 32768 scope, 144 reference generation, 144 chip transition, 432 chip work, 128 obligation predicate and 8 NO_NEW_FINDING combinations')
+    for bits in product((False, True), repeat=2):
+        ok = obligations.obligation_next_open(*bits)
+        expected.append('obl_open ' + ' '.join(str(b).lower() for b in (*bits, ok)))
+    check(len(expected) == 144 + 432 + 144 + 252 + 48 + 768 + 32 + 2032 + 128 + 32 + 50 + 32768 + 128 + 8 + 4 and table == expected, 'HG2 policy or enumeration differs')
+    print('HG2 Lean/Core agreement on 252 dependency/artifact vectors, 48 decisions, 768 preflights, 32 DAC gate, 2032 coverage, 128 CI, 32 shuttle, 50 counterexample, 32768 scope, 144 reference generation, 144 chip transition, 432 chip work, 128 obligation predicate, 8 NO_NEW_FINDING and 4 obligation_next_open combinations')
 
 
 if __name__ == '__main__':

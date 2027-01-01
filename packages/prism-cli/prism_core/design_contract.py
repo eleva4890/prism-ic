@@ -368,7 +368,7 @@ def validate_contract(plan, intent=None):
                      and all(type(v) in (int, str) for v in allowed_values), f'{rid}: invalid enumeration')
         allowed_fields = set('requirement_id node check metric owner stimulus window calculation rounding invalid_policy '
                              'evidence direction limit_scaled scale unit min_scaled max_scaled allowed_values domain '
-                             'conditions exclusions idealizations assumption_ids mode mc corner_axis qualification_id '
+                             'conditions exclusions axis_justifications idealizations assumption_ids mode mc corner_axis qualification_id '
                              'independent_method independent_cmd independent_input description evidence_format'.split())
         _require(set(rule) <= allowed_fields, f'{rid}: unknown measurement setting {set(rule)-allowed_fields}')
         mode = rule.get('mode')
@@ -380,6 +380,11 @@ def validate_contract(plan, intent=None):
                      and sum(r.get('node') == rule['node'] and r.get('evidence') == rule['evidence']
                              for r in requirements.values()) == 1, f'{rid}: ambiguous measurement file format')
         validate_domain(rule, strict_v2=strict_v2)
+        if 'axis_justifications' in rule:
+            aj_map = rule['axis_justifications']
+            _require(isinstance(aj_map, dict), f'{rid}: axis_justifications must be an object')
+            for ax_name, aj_entry in sorted(aj_map.items()):
+                _validate_axis_justification(ax_name, aj_entry, rule, rule['domain'])
         if 'mc' in rule:
             mc = rule['mc']
             fields(mc, set('model variation outliers statistic invalid first_seed samples max_violations'.split()), 'mc')
@@ -580,8 +585,59 @@ def _scope_covers_full_domain(scope, axes):
     return True
 
 
+def _validate_axis_justification(ax, entry, rule, axes):
+    """Validate an axis-level justification independent of boundary exclusions (PR21-3 / PR21-6)."""
+    _require(isinstance(ax, str) and ax in axes and isinstance(axes[ax], dict),
+             f'axis_justifications[{ax!r}] must target a continuous range axis')
+    ax_def = axes[ax]
+    _require(type(ax_def.get('min')) is int and type(ax_def.get('max')) is int and ax_def['min'] < ax_def['max'],
+             f'axis_justifications[{ax!r}] must target a non-degenerate continuous axis')
+    _require(isinstance(entry, dict), f'axis_justifications[{ax!r}] must be an object')
+    _texts(entry, 'reason justification')
+    just = entry['justification']
+    _require(just in ('monotonicity', 'analytic_bound'),
+             f'axis_justifications[{ax!r}]: unsupported justification {just!r}')
+    _require(_scope_covers_full_domain(entry.get('scope'), axes),
+             f'axis_justifications[{ax!r}]: scope must cover the full domain across all axes')
+    direction = rule.get('direction')
+    if just == 'monotonicity':
+        _require(direction in ('min', 'max'),
+                 f'axis_justifications[{ax!r}]: monotonicity unsupported for direction={direction}')
+        _require(entry.get('monotonic_direction') in ('increasing', 'decreasing'),
+                 f'axis_justifications[{ax!r}]: requires monotonic_direction (increasing/decreasing)')
+        text(entry.get('backing_evidence'), 'backing_evidence')
+    else:
+        text(entry.get('formula_ref'), 'formula_ref')
+        b_scale = entry.get('scale')
+        req_scale = rule.get('scale')
+        _require(type(b_scale) is int and b_scale > 0,
+                 f'axis_justifications[{ax!r}]: analytic_bound requires positive integer scale')
+        _require(type(req_scale) is int and req_scale > 0, 'requirement scale')
+        _require(isinstance(entry.get('unit'), str) and entry.get('unit') == rule.get('unit'),
+                 f'axis_justifications[{ax!r}]: analytic_bound unit must match requirement unit')
+        if direction == 'max':
+            b_val = entry.get('analytic_bound_scaled')
+            _require(type(b_val) is int and b_val * req_scale <= rule['limit_scaled'] * b_scale,
+                     f'axis_justifications[{ax!r}]: analytic_bound exceeds max requirement limit')
+        elif direction == 'min':
+            b_val = entry.get('analytic_bound_scaled')
+            _require(type(b_val) is int and b_val * req_scale >= rule['limit_scaled'] * b_scale,
+                     f'axis_justifications[{ax!r}]: analytic_bound falls below min requirement limit')
+        elif direction == 'range':
+            b_min = entry.get('analytic_min_scaled')
+            b_max = entry.get('analytic_max_scaled')
+            _require(type(b_min) is int and type(b_max) is int and b_min <= b_max,
+                     f'axis_justifications[{ax!r}]: range analytic_bound requires analytic_min_scaled <= analytic_max_scaled')
+            low = rule.get('min_scaled', rule['limit_scaled'])
+            high = rule['max_scaled']
+            _require(low * b_scale <= b_min * req_scale and b_max * req_scale <= high * b_scale,
+                     f'axis_justifications[{ax!r}]: analytic_bound outside range requirement limits')
+        else:
+            _require(False, f'axis_justifications[{ax!r}]: analytic_bound unsupported for direction={direction}')
+
+
 def continuous_endpoint_warnings(plan):
-    """Warn (never block) when a continuous domain axis samples <= 2 points without full-domain justification."""
+    """Warn per discrete-axis slice when a continuous axis samples <= 2 points without axis_justifications."""
     contract = (plan or {}).get('design_contract')
     if not isinstance(contract, dict):
         return []
@@ -595,49 +651,51 @@ def continuous_endpoint_warnings(plan):
             continue
         axes = rule.get('domain')
         conditions = rule.get('conditions')
-        raw_ex = rule.get('exclusions')
-        exclusions = raw_ex if isinstance(raw_ex, list) else []
         if not isinstance(axes, dict) or not isinstance(conditions, dict):
             continue
-        for ax, axis in sorted(axes.items()):
-            if not isinstance(axis, dict):
+        raw_aj = rule.get('axis_justifications')
+        aj_map = raw_aj if isinstance(raw_aj, dict) else {}
+        discrete_axes = sorted(k for k, v in axes.items() if isinstance(v, list))
+        continuous_axes = sorted(
+            k for k, v in axes.items()
+            if isinstance(v, dict) and type(v.get('min')) is int and type(v.get('max')) is int and v['min'] < v['max']
+        )
+        # Group conditions by discrete-axis slices so TT interior points cannot mask SS endpoint-only slices.
+        slices: dict[tuple, list[dict]] = {}
+        for pt in conditions.values():
+            if not isinstance(pt, dict):
                 continue
-            lo, hi = axis.get('min'), axis.get('max')
-            if not (type(lo) is int and type(hi) is int and lo < hi):
-                continue
-            sampled = sorted({
-                pt[ax] for pt in conditions.values()
-                if isinstance(pt, dict) and type(pt.get(ax)) is int and lo <= pt[ax] <= hi
-            })
-            if len(sampled) > 2:
-                continue
+            key = tuple(pt.get(d) for d in discrete_axes)
+            slices.setdefault(key, []).append(pt)
+        if not slices:
+            slices[()] = []
+        slice_items = sorted(
+            slices.items(),
+            key=lambda kv: tuple((type(v).__name__, str(v)) for v in kv[0]),
+        )
+        for ax in continuous_axes:
+            axis = axes[ax]
+            lo, hi = axis['min'], axis['max']
             justified = False
-            for ex in exclusions:
-                if not isinstance(ex, dict):
+            if ax in aj_map:
+                try:
+                    _validate_axis_justification(ax, aj_map[ax], rule, axes)
+                    justified = True
+                except (KeyError, TypeError, ValueError):
+                    justified = False
+            if justified:
+                continue
+            unit = axis.get('unit', '')
+            for slice_key, slice_pts in slice_items:
+                sampled = sorted({
+                    pt[ax] for pt in slice_pts
+                    if type(pt.get(ax)) is int and lo <= pt[ax] <= hi
+                })
+                if len(sampled) > 2:
                     continue
-                if not _scope_covers_full_domain(ex.get('scope'), axes):
-                    continue
-                just = ex.get('justification')
-                if just in ('monotonicity', 'covered_by'):
-                    backing = ex.get('backing_evidence')
-                    if (ex.get('monotonic_axis') == ax
-                            and ex.get('monotonic_direction') in ('increasing', 'decreasing')
-                            and isinstance(backing, str) and backing.strip()):
-                        justified = True
-                        break
-                elif just == 'analytic_bound':
-                    fref = ex.get('formula_ref')
-                    b_scale = ex.get('scale')
-                    has_bound = (type(ex.get('analytic_bound_scaled')) is int) or (
-                        type(ex.get('analytic_min_scaled')) is int and type(ex.get('analytic_max_scaled')) is int
-                    )
-                    if (isinstance(fref, str) and fref.strip()
-                            and type(b_scale) is int and b_scale > 0 and has_bound):
-                        justified = True
-                        break
-            if not justified:
-                unit = axis.get('unit', '')
-                warnings.append({
+                slice_dict = dict(zip(discrete_axes, slice_key)) if discrete_axes else {}
+                slice_desc = f' on {slice_dict}' if slice_dict else ''
+                warn = {
                     'code': 'continuous_axis_endpoint_only',
                     'severity': 'warning',
                     'requires_hg1_disposition': True,
@@ -649,11 +707,14 @@ def continuous_endpoint_warnings(plan):
                     'domain_max': hi,
                     'sampled_values': sampled,
                     'message': (
-                        f"{rid}: continuous axis '{ax}' ({lo}..{hi} {unit}) samples only "
-                        f"{len(sampled)} point(s) {sampled} without monotonicity or full-range "
-                        "analytic_bound justification; record an HG1 disposition."
+                        f"{rid}: continuous axis '{ax}' ({lo}..{hi} {unit}){slice_desc} samples only "
+                        f"{len(sampled)} point(s) {sampled} without valid axis_justifications; "
+                        "record an HG1 disposition."
                     ),
-                })
+                }
+                if slice_dict:
+                    warn['slice'] = slice_dict
+                warnings.append(warn)
     return warnings
 
 
