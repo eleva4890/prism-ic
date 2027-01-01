@@ -907,8 +907,14 @@ class ChipEdaRunnerTests(unittest.TestCase):
                         ],
                         capture_output=True, text=True, env=env,
                     )
-                    self.assertNotEqual(proc.returncode, 0, f'{label} must fail closed')
-                    self.assertTrue(capture.is_file() and capture.stat().st_size > 100, f'{label} must reach docker run -i probe')
+                    self.assertEqual(
+                        proc.returncode, 1,
+                        f'{label} must fail closed at probe check (rc={proc.returncode}, stderr={proc.stderr})',
+                    )
+                    self.assertTrue(
+                        capture.is_file() and capture.stat().st_size > 100,
+                        f'{label} must reach docker run -i probe (rc={proc.returncode}, stderr={proc.stderr})',
+                    )
                     self.assertFalse(prof_out.exists())
             # Valid probe JSON succeeds EVEN when original $LOCK_FILE is mutated mid-build (RR-16)!
             valid_probe = json.dumps({

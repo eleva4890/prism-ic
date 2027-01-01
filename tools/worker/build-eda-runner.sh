@@ -79,8 +79,11 @@ PYYAML_WHL="${DOWNLOADS_DIR}/${PYYAML_NAME}"
   echo "Expected runner.tar.gz and ${PYYAML_NAME} inside ${DOWNLOADS_DIR}." >&2
   exit 2
 }
-echo "${RUNNER_SHA256}  ${RUNNER_TGZ}" | sha256sum -c -
-echo "${PYYAML_SHA256}  ${PYYAML_WHL}" | sha256sum -c -
+# Use a heredoc instead of `echo ... | sha256sum` to avoid pipefail SIGPIPE (rc=141).
+sha256sum -c - <<EOF
+${RUNNER_SHA256}  ${RUNNER_TGZ}
+${PYYAML_SHA256}  ${PYYAML_WHL}
+EOF
 
 cp "${REPO_ROOT}/tools/worker/provision-toolchain.sh" "${CTX}/provision-toolchain.sh"
 cp "${REPO_ROOT}/tools/worker/eda-runner.Dockerfile" "${CTX}/Dockerfile"
