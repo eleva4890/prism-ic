@@ -105,22 +105,80 @@ export async function readHeadFile(ctx: Context, rel: string, required: boolean)
 
 const BINARY_VERIFY_EXTS = /\.(gds2?|oas|oasis|png|jpe?g|webp|pdf|zip|tar|gz|bin|db|so|dylib|o|a|raw|vcd|fst)$/i;
 
+const VERIFY_SCRIPT_EXT_RE = /\.(py|sh|sp|spice|cir|sv|v|va|tcl)$/i;
+const DEFAULT_PRIORITY_VERIFY = new Set([
+  'verify/run_work.py',
+  'verify/run_l1.py',
+  'verify/run_feasibility.py',
+]);
+
+function verifySourcePriority(rel: string, prioritySet: Set<string>): number {
+  if (prioritySet.has(rel) || DEFAULT_PRIORITY_VERIFY.has(rel)) return 1;
+  if (VERIFY_SCRIPT_EXT_RE.test(rel)) return 2;
+  return 3;
+}
+
+export function collectPlanPriorityVerifyPaths(chipContext: JsonValue): string[] {
+  const priorityPaths: string[] = [];
+  const gov = record(chipContext) && record(chipContext.governance) ? chipContext.governance : null;
+  const planObj = gov && record(gov['governance/plan.json']) ? gov['governance/plan.json'] : null;
+  if (!planObj) return priorityPaths;
+  if (record(planObj.atomic_gates)) {
+    for (const g of Object.values(planObj.atomic_gates)) {
+      if (record(g) && typeof g.oracle_cmd === 'string') priorityPaths.push(g.oracle_cmd);
+    }
+  }
+  if (record(planObj.integration_gate) && typeof planObj.integration_gate.oracle_cmd === 'string') {
+    priorityPaths.push(planObj.integration_gate.oracle_cmd);
+  }
+  if (record(planObj.design_contract)) {
+    const dc = planObj.design_contract;
+    if (typeof dc.qualification_cmd === 'string') priorityPaths.push(dc.qualification_cmd);
+    if (record(dc.requirements)) {
+      for (const req of Object.values(dc.requirements)) {
+        if (record(req) && typeof req.independent_cmd === 'string') priorityPaths.push(req.independent_cmd);
+      }
+    }
+  }
+  return priorityPaths;
+}
+
 export async function readCommittedVerifySources(
   ctx: Context,
-): Promise<{ sources: Record<string, JsonValue>; truncated_files: string[]; unreadable_files: string[] }> {
-  // K-47 / RC3-02 / F3-04: Read committed verify/ scripts with JSON-encoded transport budget
-  // (<= 768 KiB total JSON so the full Worker request fits cleanly inside worker.ts's 1 MiB frame),
-  // hash binary files instead of UTF-8 text, and record any unreadable files fail-closed.
+  priorityPaths: readonly string[] = [],
+): Promise<{
+  sources: Record<string, JsonValue>;
+  truncated_files: string[];
+  unreadable_files: string[];
+  truncated_priority_files: string[];
+}> {
+  // K-47 / RC3-02 / F3-04 / PR 1: Read committed verify/ scripts in priority order
+  // (explicit obligation/oracle commands first, then executable scripts, then auxiliary files)
+  // within the 768 KiB total JSON budget so large alphabetically-earlier files never evict mandatory verifiers.
   const ls = await ctx.shell('git ls-tree -r --name-only HEAD verify', { timeoutMs: 15_000 });
-  if (ls.exitCode !== 0) return { sources: {}, truncated_files: [], unreadable_files: ['verify/'] };
-  const paths = ls.stdout.split('\n').map(s => s.trim()).filter(p => p && !p.startsWith('verify/fixtures/'));
+  if (ls.exitCode !== 0) {
+    return { sources: {}, truncated_files: [], unreadable_files: ['verify/'], truncated_priority_files: [] };
+  }
+  const prioritySet = new Set(priorityPaths.filter(p => typeof p === 'string' && p.startsWith('verify/')));
+  const paths = ls.stdout
+    .split('\n')
+    .map(s => s.trim())
+    .filter(p => p && !p.startsWith('verify/fixtures/'));
+  paths.sort((a, b) => {
+    const pa = verifySourcePriority(a, prioritySet);
+    const pb = verifySourcePriority(b, prioritySet);
+    if (pa !== pb) return pa - pb;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
   const sources: Record<string, JsonValue> = {};
   const truncated_files: string[] = [];
+  const truncated_priority_files: string[] = [];
   const unreadable_files: string[] = [];
   let totalJsonBytes = 2;
   const MAX_FILE_JSON = 524_288;
   const MAX_TOTAL_JSON = 786_432;
-  for (const rel of paths.sort()) {
+  for (const rel of paths) {
+    const isPriority = verifySourcePriority(rel, prioritySet) === 1;
     if (BINARY_VERIFY_EXTS.test(rel)) {
       const h = await ctx.shell('git rev-parse "HEAD:$PRISM_HEAD_FILE"', { timeoutMs: 10_000, env: { PRISM_HEAD_FILE: rel } });
       if (h.exitCode !== 0) {
@@ -131,6 +189,7 @@ export async function readCommittedVerifySources(
       const jSz = Buffer.byteLength(JSON.stringify(rel) + ':' + JSON.stringify(meta) + ',', 'utf8');
       if (totalJsonBytes + jSz > MAX_TOTAL_JSON) {
         truncated_files.push(rel);
+        if (isPriority) truncated_priority_files.push(rel);
         continue;
       }
       sources[rel] = meta;
@@ -148,6 +207,7 @@ export async function readCommittedVerifySources(
       const jSz = Buffer.byteLength(JSON.stringify(rel) + ':' + JSON.stringify(meta) + ',', 'utf8');
       if (totalJsonBytes + jSz > MAX_TOTAL_JSON) {
         truncated_files.push(rel);
+        if (isPriority) truncated_priority_files.push(rel);
         continue;
       }
       sources[rel] = meta;
@@ -157,12 +217,13 @@ export async function readCommittedVerifySources(
     const jSz = Buffer.byteLength(JSON.stringify(rel) + ':' + JSON.stringify(res.stdout) + ',', 'utf8');
     if (sz > MAX_FILE_JSON || jSz > MAX_FILE_JSON || totalJsonBytes + jSz > MAX_TOTAL_JSON) {
       truncated_files.push(rel);
+      if (isPriority) truncated_priority_files.push(rel);
       continue;
     }
     sources[rel] = res.stdout;
     totalJsonBytes += jSz;
   }
-  return { sources, truncated_files, unreadable_files };
+  return { sources, truncated_files, unreadable_files, truncated_priority_files };
 }
 
 export async function readCommittedChipContext(ctx: Context, intentPath: string | null): Promise<Record<string, JsonValue>> {

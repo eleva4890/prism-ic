@@ -765,6 +765,26 @@ test('RB3-02 / K-47 / RC3-02: audit_oracles pre-validates verify/ before Planner
   assert.equal(readRes.sources['verify/raw.dat'].kind, 'binary');
   assert.ok(typeof readRes.sources['verify/raw.dat'].sha256 === 'string');
 
+  // PR 1: Priority verifier paths are packed before large alphabetically-earlier auxiliary files.
+  const prioBig = '# pad\n' + 'z'.repeat(450 * 1024);
+  const prioCtx = {
+    async shell(cmd, opts) {
+      if (cmd.includes('git ls-tree')) {
+        return { exitCode: 0, stdout: 'verify/aaa_dump.txt\nverify/bbb_dump.txt\nverify/zzz_extract.py\n', stderr: '' };
+      }
+      if (cmd.includes('git show')) {
+        const f = opts.env.PRISM_HEAD_FILE;
+        if (f === 'verify/zzz_extract.py') return { exitCode: 0, stdout: 'def extract(): return 42\n', stderr: '' };
+        return { exitCode: 0, stdout: prioBig, stderr: '' };
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unexpected' };
+    },
+  };
+  const prioRes = await readCommittedVerifySources(prioCtx, ['verify/zzz_extract.py']);
+  assert.equal(typeof prioRes.sources['verify/zzz_extract.py'], 'string');
+  assert.deepEqual(prioRes.truncated_priority_files, []);
+  assert.ok(prioRes.truncated_files.includes('verify/bbb_dump.txt'));
+
   // RB3-02: audit_oracles=true attaches oracle_audit_review directly on iteration 1
   const auditReply = {
     model: 'echoed/by-llm',

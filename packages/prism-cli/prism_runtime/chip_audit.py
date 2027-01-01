@@ -440,6 +440,219 @@ def compact_facts(facts):
     return packet
 
 
+_PRIORITY_TIER_NAMES = {
+    1: 'mandatory_obligation',
+    2: 'amended_verifier',
+    3: 'tight_margin_or_violation',
+    4: 'auxiliary',
+}
+
+
+def _selector_base_path(selector: str) -> str:
+    m_sym = _SYMBOL_SEL_RE.fullmatch(selector)
+    if m_sym:
+        return m_sym.group(1)
+    m_rng = _LINE_RANGE_RE.fullmatch(selector)
+    if m_rng:
+        return m_rng.group(1)
+    return selector
+
+
+def _collect_plan_oracle_paths(plan: dict | None, *, target_nodes: set[str] | None = None) -> set[str]:
+    paths: set[str] = set()
+    if not isinstance(plan, dict):
+        return paths
+    dc_raw = plan.get('design_contract')
+    dc: dict = dc_raw if isinstance(dc_raw, dict) else {}
+    q_cmd = dc.get('qualification_cmd')
+    if isinstance(q_cmd, str) and q_cmd.startswith('verify/'):
+        paths.add(q_cmd)
+    for node_id, gate in (plan.get('atomic_gates') or {}).items():
+        if not isinstance(gate, dict):
+            continue
+        if target_nodes is not None and node_id not in target_nodes:
+            continue
+        oc = gate.get('oracle_cmd')
+        if isinstance(oc, str) and oc.startswith('verify/'):
+            paths.add(oc)
+    ig = plan.get('integration_gate')
+    if isinstance(ig, dict):
+        ig_node = str(ig.get('node') or '')
+        if target_nodes is None or ig_node in target_nodes:
+            oc = ig.get('oracle_cmd')
+            if isinstance(oc, str) and oc.startswith('verify/'):
+                paths.add(oc)
+    for rule in (dc.get('requirements') or {}).values():
+        if not isinstance(rule, dict):
+            continue
+        if target_nodes is not None and rule.get('node') not in target_nodes:
+            continue
+        ic = rule.get('independent_cmd')
+        if isinstance(ic, str) and ic.startswith('verify/'):
+            paths.add(ic)
+    return paths
+
+
+def prioritize_audit_sources(
+    facts: dict,
+    files: dict[str, bytes],
+    *,
+    explicit_sources: list[str] | None = None,
+    amended_paths: set[str] | None = None,
+) -> list[dict]:
+    """Rank audit source selectors by obligation/amendment/tight-margin priority (never pure alpha order)."""
+    eff_raw = facts.get('effective_plan')
+    froz_raw = facts.get('frozen_plan')
+    plan_raw = eff_raw if isinstance(eff_raw, dict) else froz_raw
+    plan: dict = plan_raw if isinstance(plan_raw, dict) else {}
+    layer_raw = facts.get('layer0')
+    layer: dict = layer_raw if isinstance(layer_raw, dict) else {}
+    rev_raw = layer.get('review_evidence')
+    rev_ev: dict = rev_raw if isinstance(rev_raw, dict) else {}
+
+    obligation_nodes = {
+        str(item['node'])
+        for item in (facts.get('obligations') or ())
+        if isinstance(item, dict) and item.get('node')
+    }
+    tier1_paths = _collect_plan_oracle_paths(plan, target_nodes=obligation_nodes if obligation_nodes else None)
+    # Always treat frozen contract & qualification/L1 oracle as Tier 1 when present.
+    tier1_paths.update({'governance/contract.json', 'governance/plan.json'})
+    tier1_paths.update(_collect_plan_oracle_paths(plan, target_nodes=set()))
+
+    tier2_paths = set(amended_paths or ())
+    for amend in layer.get('oracle_amendments') or ():
+        if isinstance(amend, dict):
+            for p in amend.get('changed_paths') or ():
+                if isinstance(p, str) and p.startswith('verify/'):
+                    tier2_paths.add(p)
+
+    tight_nodes: set[str] = set()
+    dc_raw = plan.get('design_contract')
+    dc: dict = dc_raw if isinstance(dc_raw, dict) else {}
+    reqs_raw = dc.get('requirements')
+    reqs: dict = reqs_raw if isinstance(reqs_raw, dict) else {}
+    cov_raw = rev_ev.get('coverage')
+    coverage: dict = cov_raw if isinstance(cov_raw, dict) else {}
+    for rid, info in coverage.items():
+        if not isinstance(info, dict):
+            continue
+        margin = info.get('margin')
+        missing = info.get('missing')
+        if (isinstance(margin, int) and margin <= 0) or (isinstance(missing, list) and missing):
+            r_obj = reqs.get(rid)
+            r_node = r_obj.get('node') if isinstance(r_obj, dict) else None
+            if r_node:
+                tight_nodes.add(str(r_node))
+    tier3_paths = _collect_plan_oracle_paths(plan, target_nodes=tight_nodes) if tight_nodes else set()
+
+    candidates = sorted(set(explicit_sources)) if explicit_sources is not None else sorted(
+        p for p in files if _is_disclosable_source(p)
+    )
+    ranked: list[dict] = []
+    for sel in candidates:
+        base = _selector_base_path(sel)
+        if base in tier1_paths:
+            tier = 1
+        elif base in tier2_paths:
+            tier = 2
+        elif base in tier3_paths:
+            tier = 3
+        else:
+            tier = 4
+        ranked.append({
+            'selector': sel,
+            'base_path': base,
+            'tier': tier,
+            'tier_name': _PRIORITY_TIER_NAMES[tier],
+        })
+    ranked.sort(key=lambda r: (r['tier'], r['base_path'], r['selector']))
+    return ranked
+
+
+def audit_request_chunks(
+    facts: dict,
+    files: dict[str, bytes],
+    sources: list[str],
+    models: dict,
+    engine: str,
+    ci: str,
+    *,
+    max_bytes: int = _MAX_REQUEST_BYTES,
+    amended_paths: set[str] | None = None,
+) -> list[dict]:
+    """Pack priority-ranked sources into 1+ canonical requests <= max_bytes bound to identical layer0_sha256."""
+    ranked = prioritize_audit_sources(facts, files, explicit_sources=sources, amended_paths=amended_paths)
+    ordered = [r['selector'] for r in ranked]
+    if not ordered:
+        return [audit_request(facts, files, [], models, engine, ci)]
+    try:
+        single = audit_request(facts, files, ordered, models, engine, ci)
+        if len(canonical(single)) <= max_bytes:
+            return [single]
+    except ValueError as exc:
+        if 'exceeds 256 KiB' not in str(exc):
+            raise
+
+    tier_map = {r['selector']: r['tier'] for r in ranked}
+    orig_layer0_sha = str(facts.get('layer0_sha256') or '')
+    chunks_selectors: list[list[str]] = []
+    current: list[str] = []
+    for sel in ordered:
+        # Validate that `sel` alone can fit within `max_bytes` (reserve room for chunk_manifest metadata).
+        try:
+            solo = audit_request(facts, files, [sel], models, engine, ci)
+        except ValueError as exc:
+            raise ValueError(
+                f'single audit source {sel!r} exceeds {max_bytes} bytes; use path#symbol or path:Lstart-Lend excerpt'
+            ) from exc
+        if len(canonical(solo)) + 512 > max_bytes:
+            raise ValueError(
+                f'single audit source {sel!r} exceeds {max_bytes} bytes including chunk metadata; '
+                'use path#symbol or path:Lstart-Lend excerpt'
+            )
+        trial = [*current, sel]
+        fits = False
+        try:
+            cand = audit_request(facts, files, trial, models, engine, ci)
+            fits = len(canonical(cand)) + 512 <= max_bytes
+        except ValueError as exc:
+            if 'exceeds 256 KiB' not in str(exc):
+                raise
+        if fits:
+            current = trial
+        else:
+            if current:
+                chunks_selectors.append(current)
+            current = [sel]
+    if current:
+        chunks_selectors.append(current)
+
+    bundle_sha = digest({
+        'original_layer0_sha256': orig_layer0_sha,
+        'chunks': chunks_selectors,
+    })
+    total = len(chunks_selectors)
+    out: list[dict] = []
+    for idx, ch_sels in enumerate(chunks_selectors, 1):
+        req = audit_request(facts, files, ch_sels, models, engine, ci)
+        packet = dict(req['facts'])
+        packet['chunk_manifest'] = {
+            'bundle_sha256': bundle_sha,
+            'original_layer0_sha256': orig_layer0_sha,
+            'chunk_index': idx,
+            'chunk_total': total,
+            'priority_tiers': {s: tier_map[s] for s in ch_sels},
+        }
+        req_chunk = dict(req, facts=packet, facts_sha256=digest(packet))
+        if len(canonical(req_chunk)) > max_bytes:
+            raise ValueError(
+                f'chunk {idx}/{total} exceeds {max_bytes} bytes after attaching chunk_manifest'
+            )
+        out.append(req_chunk)
+    return out
+
+
 def audit_request(facts, files, sources, models, engine, ci):
     """Only explicitly selected frozen text files or excerpts may leave the source tree (fail-closed on size)."""
     reviewer = independent_reviewer(models)
@@ -542,6 +755,10 @@ def _facts(layer, files, oracle, manifest, *, root=None):
     cand_digests = _candidate_file_digests(root, layer, effective or plan)
     if cand_digests:
         out['candidate_files_sha256'] = cand_digests
+    rev_ev = layer.get('review_evidence') if isinstance(layer.get('review_evidence'), dict) else {}
+    ctrl_sens = rev_ev.get('control_sensitivity_summary') or layer.get('control_sensitivity_summary')
+    if ctrl_sens:
+        out['control_sensitivity_summary'] = ctrl_sens
     return out
 
 

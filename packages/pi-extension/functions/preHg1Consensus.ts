@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { JsonSchema, JsonValue } from 'pi-extensible-workflows/types';
 import { canonical, record } from './analysis.ts';
-import { checkCleanWorktree, resolveHeadCommitSha, fetchPrismSchema, readCommittedVerifySources, runRalplanCheck } from './preHg1Cli.ts';
+import { checkCleanWorktree, collectPlanPriorityVerifyPaths, resolveHeadCommitSha, fetchPrismSchema, readCommittedVerifySources, runRalplanCheck } from './preHg1Cli.ts';
 import {
   type IterationView, ROLE_TIMEOUT_MS,
   summarizeChallengerForDashboard, summarizeCriticForDashboard, summarizePlannerForDashboard,
@@ -563,7 +563,7 @@ async function runRound(run: PreHg1Run, round: Round): Promise<StepOutcome> {
   if (run.opts.auditOracles) {
     const ws = record(run.evidence.walking_skeleton_evidence) ? run.evidence.walking_skeleton_evidence : null;
     const oSha = ws && typeof ws.oracle_tree_sha256 === 'string' ? ws.oracle_tree_sha256 : '';
-    const { sources, truncated_files, unreadable_files } = await readCommittedVerifySources(run.ctx);
+    const { sources, truncated_files, unreadable_files } = await readCommittedVerifySources(run.ctx, collectPlanPriorityVerifyPaths(run.chipContext));
     if (!oSha || Object.keys(sources).length === 0 || truncated_files.length > 0 || unreadable_files.length > 0) {
       throw new Error(
         `Oracle Audit blocked before inference (fail-closed): missing oracle_tree_sha256 or empty/truncated/unreadable verify/ sources ` +

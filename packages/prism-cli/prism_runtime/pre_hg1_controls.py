@@ -27,6 +27,13 @@ from prism_core.work_contract import (
 )
 
 from .documents import parse_json
+from .control_sensitivity import (
+    attach_sensitivity_output,
+    check_v2_whole_work_expected,
+    merge_cached_sensitivity,
+    store_work_caches,
+    verify_and_collect_sensitivity,
+)
 from contextlib import nullcontext
 from .oracle_cpu import Charge, Samples, charging, observe
 from .pre_hg1_cache_keys import _compute_work_control_cache_key
@@ -492,6 +499,9 @@ def _judge(run: _Controls, job: _Job, meas: dict[str, Any]) -> _Outcome:
         return _Outcome(gate['result'], False, msg, failed)
     if variant == 'bad':
         expected, allow_extra = _expected_fail_spec(run, wid, None)
+        v2_err = check_v2_whole_work_expected(run.plan, wid, expected)
+        if v2_err:
+            return _Outcome('Mismatch', False, v2_err, failed)
         missing = sorted(expected - set(failed)) if expected is not None else []
         unexpected = sorted(set(failed) - expected) if expected is not None and not allow_extra else []
         parts = [f'missing expected fails: {missing}'] if missing else []
@@ -636,6 +646,7 @@ def probe_work_oracle_controls(
     cpu_samples: Samples | None = None,
     progress_emitter: Any = None,
     diagnostic_check: str | None = None,
+    include_sensitivity: bool = False,
 ) -> dict[str, Any]:
     """Check whole-Work/per-check fixtures, including downstream negative_only and sampled cache hits."""
     work_prefixes = tuple(f'{FIXTURES_PREFIX}{wid}/' for wid in work_ids)
@@ -669,6 +680,7 @@ def probe_work_oracle_controls(
 
     total_jobs = len(jobs)
     unique_runs = 0
+    sensitivity: list[dict[str, Any]] = []
     if jobs:
         # C-4 (K-26/K-28): Deduplicate identical (work, oracle_cmd, upstream_good, fixture, check_mode) runs.
         sig_to_rep: dict[str, _Job] = {}
@@ -810,33 +822,21 @@ def probe_work_oracle_controls(
                 failed[job.wid, job.check_id, job.variant] = set(outcome.failed_checks)
             _record_outcome(run, job, outcome)
         _check_coupled_failures(run, failed)
-
-    if cache_dir is not None:
-        for wid in work_ids:
-            if wid not in run.failures and wid not in run.cache_hits and wid in run.cache_keys and wid in run.results:
-                _write_work_cache(cache_dir, wid, run.cache_keys[wid], {
-                    'epoch': int(run.plan.get('epoch', 1)),
-                    'input_digest': run.input_digest, 'control_passed': True,
-                    'control_result': run.results[wid],
-                })
-
-    return {
-        'present': True,
-        'passed': len(run.failures) == 0,
-        'results': run.results,
-        'failures': sorted(run.failures),
-        'negative_only_works': run.negative_only,
-        'cache_hits': sorted(run.cache_hits),
-        'cache_keys': run.cache_keys,
+        sensitivity = verify_and_collect_sensitivity(run, jobs, failed, _expected_fail_spec)
+    merge_cached_sensitivity(sensitivity, run, cache_dir, _read_work_cache)
+    store_work_caches(cache_dir, work_ids, run, sensitivity, _write_work_cache, include_sensitivity=include_sensitivity)
+    out: dict[str, Any] = {
+        'present': True, 'passed': len(run.failures) == 0, 'results': run.results,
+        'failures': sorted(run.failures), 'negative_only_works': run.negative_only,
+        'cache_hits': sorted(run.cache_hits), 'cache_keys': run.cache_keys,
         **({'spot_checked_work': spot_wid} if spot_wid else {}),
         'execution_stats': {
-            'total_jobs': total_jobs,
-            'unique_oracle_runs': unique_runs,
+            'total_jobs': total_jobs, 'unique_oracle_runs': unique_runs,
             'deduplicated_runs': max(0, total_jobs - unique_runs),
-            'cache_hits': len(run.cache_hits),
-            'estimated_max_sec': unique_runs * run.timeout,
+            'cache_hits': len(run.cache_hits), 'estimated_max_sec': unique_runs * run.timeout,
         },
     }
+    return attach_sensitivity_output(out, sensitivity, include_sensitivity=include_sensitivity)
 
 
 def probe_integration_oracle_controls(
