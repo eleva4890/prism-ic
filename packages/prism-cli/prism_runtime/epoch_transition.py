@@ -387,6 +387,7 @@ def _write_external_json(root: Path, out_path: Path, payload: dict[str, Any]) ->
         stream.write(canonical(payload) + b'\n')
         stream.flush()
         os.fsync(stream.fileno())
+    os.chmod(tmp, 0o644)
     os.replace(tmp, out_path)
 
 

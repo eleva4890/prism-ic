@@ -4,6 +4,7 @@ import fcntl
 import os
 from pathlib import Path
 import pwd
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
 from time import time
@@ -608,9 +609,23 @@ def hold_epoch_work_authority(
                 if lp.is_symlink():
                     yield False, f'untrusted revocation lock symlink: {lp}'
                     return
-                if lp.is_file():
-                    fd = os.open(lp, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                if lp.exists():
+                    try:
+                        fd = os.open(
+                            lp,
+                            os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0),
+                        )
+                    except OSError as exc:
+                        yield False, f'unreadable freeze revocation lock {lp}: {exc}'
+                        return
                     stack.callback(os.close, fd)
+                    st_lp = os.fstat(fd)
+                    if not stat.S_ISREG(st_lp.st_mode) or (st_lp.st_mode & 0o022) != 0:
+                        yield False, f'untrusted freeze revocation lock permissions: {lp}'
+                        return
+                    if pwd.getpwuid(os.geteuid()).pw_name == 'prism-worker' and st_lp.st_uid == os.geteuid():
+                        yield False, f'prism-worker cannot own freeze revocation lock: {lp}'
+                        return
                     fcntl.flock(fd, fcntl.LOCK_SH)
         else:
             locked_personal = stack.enter_context(personal.locked(root_dir, repo_id, mode='chip'))
@@ -810,7 +825,13 @@ def _merge_revocation_list(
     """Atomically and fail-closed update a Gate-signed freeze revocation list under an exclusive file lock (RC-08/RB2-03/RC3-02)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = _revocation_lock_path(path)
-    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR, mode), 'r+b') as lock_fd:
+    if lock_path.is_symlink():
+        raise ValueError(f'untrusted freeze revocation lock symlink: {lock_path}')
+    with os.fdopen(
+        os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), mode),
+        'r+b',
+    ) as lock_fd:
+        os.fchmod(lock_fd.fileno(), mode)
         fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
         existing_p: set[str] = set()
         existing_d: set[str] = set()
