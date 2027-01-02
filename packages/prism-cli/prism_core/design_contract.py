@@ -1,14 +1,20 @@
 """Design Contract Freeze Review. Pure comparisons on explicitly selected engineering claims."""
 from math import prod
+from typing import Any
 
 from .analysis import text
 from .canonical import digest, fields, hex_digest
 from .obligations import (
+    NON_NUMERIC_OBLIGATION_KINDS,
     archive_matches,
+    canonical_observation_window,
     document_matches,
     measured_file,
+    normalize_evidence_ref,
+    observation_window_matches,
     requirement_margin,
     requirement_mc_margin,
+    validate_observation_window,
 )
 from .review_facts import gates
 
@@ -366,11 +372,18 @@ def validate_contract(plan, intent=None):
             allowed_values = rule.get('allowed_values')
             _require(isinstance(allowed_values, list) and allowed_values
                      and all(type(v) in (int, str) for v in allowed_values), f'{rid}: invalid enumeration')
-        allowed_fields = set('requirement_id node check metric owner stimulus window calculation rounding invalid_policy '
+        allowed_fields = set('requirement_id node check metric owner stimulus window observation_window calculation rounding invalid_policy '
                              'evidence direction limit_scaled scale unit min_scaled max_scaled allowed_values domain '
                              'conditions exclusions axis_justifications idealizations assumption_ids mode mc corner_axis qualification_id '
                              'independent_method independent_cmd independent_input description evidence_format'.split())
         _require(set(rule) <= allowed_fields, f'{rid}: unknown measurement setting {set(rule)-allowed_fields}')
+        if 'observation_window' in rule:
+            try:
+                validate_observation_window(rule['observation_window'])
+            except ValueError as exc:
+                raise ValueError(f'design_contract: {rid}: {exc}') from exc
+        if strict_v2:
+            _require('observation_window' in rule, f'{rid}: v2 requirement requires explicit observation_window')
         mode = rule.get('mode')
         _require(mode in ('deterministic', 'mc') and ('mc' in rule) == (mode == 'mc'),
                  f'{rid}: choose deterministic or fixed-seed mc')
@@ -438,18 +451,45 @@ def validate_contract(plan, intent=None):
                          f'{rid}: missing explicit check or corner {vb}')
     obligations = contract.get('obligations', [])
     _require(isinstance(obligations, list), 'invalid obligations')
+    base_obl_keys = {'id', 'node', 'check', 'summary', 'source', 'owner', 'evidence', 'criterion', 'scope'}
+    allowed_obl_keys = base_obl_keys | {'requirement_id', 'non_numeric_kind', 'non_numeric_reason'}
     seen = set()
     for item in obligations:
         _texts(item, 'id node check summary source owner evidence criterion scope')
-        _require(item['evidence'] != 'prism_review.json', 'prism_review.json cannot be obligation evidence')
+        if strict_v2:
+            extra_obl = sorted(set(item) - allowed_obl_keys)
+            _require(not extra_obl, f'unknown obligation fields: {extra_obl}')
+        _require(normalize_evidence_ref(item['evidence']) != 'prism_review.json',
+                 'prism_review.json cannot be obligation evidence')
         _require(item['check'] in allowed.get(item['node'], {}).get('required_checks', [])
                  and item['id'] not in seen, 'duplicate or unbound obligation')
-        if 'requirement_id' in item:
+        has_rid = 'requirement_id' in item
+        has_nn = 'non_numeric_kind' in item or 'non_numeric_reason' in item
+        _require(not (has_rid and has_nn),
+                 'obligation cannot declare both requirement_id and non_numeric_kind')
+        if has_rid:
             rid = item['requirement_id']
             _require(isinstance(rid, str) and rid in requirements
                      and requirements[rid]['node'] == item['node']
                      and requirements[rid]['check'] == item['check'],
                      'obligation requirement_id must reference a matching requirement')
+        if has_nn:
+            _require(item.get('non_numeric_kind') in NON_NUMERIC_OBLIGATION_KINDS,
+                     f"{item['id']}: invalid obligation non_numeric_kind")
+            text(item.get('non_numeric_reason'), 'non_numeric_reason')
+            item_ev = normalize_evidence_ref(item['evidence'])
+            _require(
+                not any(
+                    r['node'] == item['node'] and normalize_evidence_ref(r['evidence']) == item_ev
+                    for r in requirements.values()
+                ),
+                f"{item['id']}: non_numeric_kind obligation cannot share measurement evidence with a registered requirement; bind requirement_id instead",
+            )
+        if strict_v2:
+            _require(
+                has_rid or 'non_numeric_kind' in item,
+                f"{item['id']}: v2 obligation requires requirement_id or explicit non_numeric_kind + non_numeric_reason",
+            )
         seen.add(item['id'])
     view = contract.get('inspection')
     _texts(view, 'node schematic gds')
@@ -718,6 +758,110 @@ def continuous_endpoint_warnings(plan):
     return warnings
 
 
+def unlinked_obligation_warnings(plan):
+    """Report obligations missing requirement_id or non_numeric_kind+reason (error on v2, warning on v1)."""
+    contract = (plan or {}).get('design_contract')
+    if not isinstance(contract, dict):
+        return []
+    obligations = contract.get('obligations')
+    if not isinstance(obligations, list):
+        return []
+    strict_v2 = contract.get('schema') == 'prism.design-contract/v2'
+    raw_reqs = contract.get('requirements')
+    requirements = raw_reqs if isinstance(raw_reqs, dict) else {}
+    warnings = []
+    for item in obligations:
+        if not isinstance(item, dict):
+            continue
+        oid = str(item.get('id') or '')
+        node = str(item.get('node') or '')
+        check = str(item.get('check') or '')
+        candidates = sorted(
+            rid for rid, r in requirements.items()
+            if isinstance(r, dict) and r.get('node') == node and r.get('check') == check
+        )
+        has_rid_key = 'requirement_id' in item
+        has_nn_key = 'non_numeric_kind' in item or 'non_numeric_reason' in item
+        if has_rid_key and has_nn_key:
+            warnings.append({
+                'code': 'obligation_conflicting_linkage',
+                'severity': 'error',
+                'requires_hg1_disposition': True,
+                'obligation_id': oid,
+                'node': node,
+                'check': check,
+                'candidate_requirement_ids': candidates,
+                'message': (
+                    f"{oid} ({node}.{check}): obligation cannot declare both requirement_id "
+                    "and non_numeric_kind/non_numeric_reason."
+                ),
+            })
+            continue
+        rid = item.get('requirement_id')
+        has_valid_rid = (
+            isinstance(rid, str)
+            and rid in requirements
+            and isinstance(requirements[rid], dict)
+            and requirements[rid].get('node') == node
+            and requirements[rid].get('check') == check
+        )
+        nn_kind = item.get('non_numeric_kind')
+        nn_reason = item.get('non_numeric_reason')
+        item_ev = normalize_evidence_ref(item.get('evidence'))
+        shares_req_evidence = any(
+            isinstance(r, dict)
+            and r.get('node') == node
+            and normalize_evidence_ref(r.get('evidence')) == item_ev
+            for r in requirements.values()
+        )
+        has_valid_nn = (
+            nn_kind in NON_NUMERIC_OBLIGATION_KINDS
+            and isinstance(nn_reason, str)
+            and bool(nn_reason.strip())
+            and not shares_req_evidence
+        )
+        if not has_valid_rid and not has_valid_nn:
+            if has_rid_key:
+                msg = (
+                    f"{oid} ({node}.{check}): obligation requirement_id {rid!r} does not "
+                    "reference a matching registered requirement."
+                )
+            else:
+                msg = (
+                    f"{oid} ({node}.{check}): obligation lacks requirement_id or valid "
+                    "non_numeric_kind + non_numeric_reason."
+                )
+            warn_entry: dict[str, Any] = {
+                'code': 'obligation_missing_requirement_id',
+                'severity': 'error' if strict_v2 else 'warning',
+                'requires_hg1_disposition': True,
+                'obligation_id': oid,
+                'node': node,
+                'check': check,
+                'candidate_requirement_ids': candidates,
+                'message': msg,
+            }
+            if has_rid_key:
+                warn_entry['requirement_id'] = rid
+            warnings.append(warn_entry)
+        elif has_valid_nn and candidates:
+            warnings.append({
+                'code': 'obligation_non_numeric_on_numeric_check',
+                'severity': 'advisory',
+                'requires_hg1_disposition': False,
+                'obligation_id': oid,
+                'node': node,
+                'check': check,
+                'non_numeric_kind': nn_kind,
+                'candidate_requirement_ids': candidates,
+                'message': (
+                    f"{oid} ({node}.{check}): structural obligation ({nn_kind}) shares check with "
+                    f"registered requirement(s) {candidates}; confirm no numeric check is bypassed."
+                ),
+            })
+    return warnings
+
+
 def _margin(rule, value):
     return requirement_margin(rule, value)
 
@@ -757,8 +901,13 @@ def check_aggregates(rules, records, metrics):
     for rid, rule in rules.items():
         metric = rule['metric']
         rows = records[rid]
-        signature = digest({k: rule.get(k) for k in
-                            ('node', 'check', 'metric', 'unit', 'calculation', 'window', 'stimulus', 'mode')})
+        sig_fields: dict[str, Any] = {
+            k: rule.get(k) for k in
+            ('node', 'check', 'metric', 'unit', 'calculation', 'window', 'stimulus', 'mode')
+        }
+        if 'observation_window' in rule:
+            sig_fields['observation_window'] = canonical_observation_window(rule['observation_window'])
+        signature = digest(sig_fields)
         scores = {}
         for cid, row in rows.items():
             key = (signature, digest(row['point']))
@@ -799,6 +948,8 @@ def verify_results(rule, rows, node, measurement, archive, tolerances, *, groupe
         _raw(row, node, measurement, archive)
         if rule.get('evidence_format') == 'condition-values/v1':
             _require(row['sha256'] == vector_sha, f'{cid}: raw value mismatch')
+        _require(observation_window_matches(rule.get('observation_window'), row.get('observed_window')),
+                 f'{cid}: missing or mismatched observed_window')
         margins[cid] = statistics(rule, row.get('samples')) if 'mc' in rule else _margin(rule, row.get('value'))
         _require(margins[cid] >= 0, f'{cid}: limit violated')
     worst = min(margins, key=lambda k: (margins[k], k))
@@ -824,7 +975,9 @@ def verify_results(rule, rows, node, measurement, archive, tolerances, *, groupe
                  and all(i in rule['idealizations'] for i in second['idealizations'])
                  and second.get('command') == rule['independent_cmd']
                  and second.get('input_sha256') == archive['nodes'][node]['files'][
-                     rule.get('independent_input', row['file'])]['sha256'], f'{cid}: independent verification missing')
+                     rule.get('independent_input', row['file'])]['sha256']
+                 and observation_window_matches(rule.get('observation_window'), second.get('observed_window')),
+                 f'{cid}: independent verification missing')
         _raw(second, node, measurement, archive)
         other = statistics(rule, second.get('samples')) if 'mc' in rule else _margin(rule, second.get('value'))
         tolerance = tolerances.get(f"{node}.{rule['metric']}", 0)
@@ -887,6 +1040,8 @@ def signoff_blockers(plan, report, documents, archive, archive_sha, gds, *, pex_
         source = 'work_results' if node in plan['atomic_gates'] else 'integration_results'
         meas = report.get(source, {}).get(node, {}).get('measurement', {})
         try:
+            if contract.get('schema') == 'prism.design-contract/v2' and 'observation_window' not in rule:
+                raise ValueError('v2 requirement requires explicit observation_window')
             _require(document_matches(doc, node, report) and meas.get('checks', {}).get(rule['check']) == 'Pass',
                      'unbound or missing measurement')
             verify_results(rule, doc['requirements'][sid], node, meas, archive, plan.get('measurement_tolerances', {}),

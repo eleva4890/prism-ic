@@ -118,13 +118,17 @@ def export_json_schema(
     work_or_top_enum = sorted(set(nodes) | {'Top'}) if nodes else None
 
     if schema_name in ('challenger_review', 'critic_review'):
-        hg2_item = _obj({
-            'id': _str(1, 48),
-            'node': _str(1, 64),
-            'check': _str(1, 64),
-            'summary': _str(1, 240),
-            'rationale': _str(1, 240),
-        })
+        hg2_item = _obj(
+            {
+                'id': _str(1, 48),
+                'node': _str(1, 64),
+                'check': _str(1, 64),
+                'summary': _str(1, 240),
+                'rationale': _str(1, 240),
+                'requirement_id': _str(1, 48),
+            },
+            required=['id', 'node', 'check', 'summary', 'rationale'],
+        )
         if nodes:
             checks = {name: gate.get('required_checks', []) for name, gate in sorted(nodes.items())}
             hg2_item['description'] = f'Required checks by node (project data only): {checks!r}. Other proposals are advisory.'

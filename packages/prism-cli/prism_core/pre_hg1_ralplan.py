@@ -6,6 +6,7 @@ from typing import Any
 
 from .assurance import independent_reviewer
 from .canonical import canonical, commit_sha, digest, fields, hex_digest
+from .design_contract import unlinked_obligation_warnings
 from .plan import chip_epoch_hold
 from .review_facts import closure_items, gates, negative_coverage, owner_assumptions, resolve_reference, review_dissent
 from .pre_hg1_feasibility import (
@@ -254,6 +255,8 @@ def _validate_hg2_closure_items(items: Any, label: str) -> None:
         c_allowed = {'id', 'node', 'check', 'summary', 'rationale'}
         if isinstance(c_item, dict) and 'rationale' in c_item:
             c_allowed.add('rationale')
+        if isinstance(c_item, dict) and 'requirement_id' in c_item:
+            c_allowed.add('requirement_id')
         fields(c_item, c_allowed, 'hg2_closure_item')
         _clean_line(c_item['id'], 'hg2_closure_item.id', 48)
         _clean_line(c_item['node'], 'hg2_closure_item.node', 64)
@@ -261,6 +264,8 @@ def _validate_hg2_closure_items(items: Any, label: str) -> None:
         _clean_line(c_item['summary'], 'hg2_closure_item.summary', 240)
         if 'rationale' in c_item:
             _clean_line(c_item['rationale'], 'hg2_closure_item.rationale', 240)
+        if 'requirement_id' in c_item:
+            _clean_line(c_item['requirement_id'], 'hg2_closure_item.requirement_id', 48)
 
 
 def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
@@ -845,6 +850,31 @@ def validate_ralplan_record(
         notes.extend(closures)
         from .obligations import contract_items
         closures = contract_items(plan['design_contract'])
+        all_obl_warns = unlinked_obligation_warnings(plan)
+        obl_warns = [w for w in all_obl_warns if w['code'] in ('obligation_missing_requirement_id', 'obligation_conflicting_linkage')]
+        if obl_warns:
+            sample = ', '.join(w['obligation_id'] for w in obl_warns[:5])
+            risks['advisories'].append({
+                'code': 'ADV-UNLINKED-OBLIGATION',
+                'scope': 'Verification',
+                'category': 'Unlinked Numeric Obligation (P0-1)',
+                'summary': (
+                    f'requirement_id または非数値根拠が未設定・競合している義務が {len(obl_warns)} 件あります ({sample})。'
+                    'v2 契約では必須です。'
+                ),
+            })
+        nn_on_num = [w for w in all_obl_warns if w['code'] == 'obligation_non_numeric_on_numeric_check']
+        if nn_on_num:
+            sample_nn = ', '.join(w['obligation_id'] for w in nn_on_num[:5])
+            risks['advisories'].append({
+                'code': 'ADV-NON-NUMERIC-ON-NUMERIC-CHECK',
+                'scope': 'Verification',
+                'category': 'Non-Numeric Obligation Sharing Numeric Check (P0-1)',
+                'summary': (
+                    f'数値要求と同じ check に非数値義務が {len(nn_on_num)} 件宣言されています ({sample_nn})。'
+                    '数値検査の迂回がないか確認してください。'
+                ),
+            })
     controls = last.get('measured', {}).get('oracle_controls', {})
     negative_rows = negative_coverage(plan, controls)
     dissent = review_dissent(ralplan, macro, negative_rows if plan and 'measured' in last else None)

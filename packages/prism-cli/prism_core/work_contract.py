@@ -3,6 +3,7 @@ import re
 
 from .analysis import text
 from .canonical import canonical, digest, fields, hex_digest
+from .obligations import validate_observation_window
 
 L1_SCHEMA = 'prism.l1-measurement/v1'
 WORK_SCHEMA = 'prism.work-measurement/v1'
@@ -121,10 +122,21 @@ def binding_failures(bindings):
     return reasons
 
 
+def _validate_observed_windows(raw, prefix):
+    if not isinstance(raw, dict):
+        raise ValueError(f'{prefix}.observed_windows must be an object')
+    for key, win in raw.items():
+        text(key, f'{prefix}.observed_windows_key')
+        try:
+            validate_observation_window(win, allow_static=True)
+        except ValueError as exc:
+            raise ValueError(f'{prefix}.observed_windows[{key!r}]: {exc}') from exc
+
+
 def validate_work_measurement(data):
     """Validate chip-agnostic Work Atomic Gate output (prism.work-measurement/v1)."""
     allowed = {'schema', 'work', 'recipe', 'corners', 'checks', 'metrics', 'budget_usage', 'artifacts'}
-    for opt in ('check_bindings', 'assumptions', 'published_ports', 'toolchain_provenance'):
+    for opt in ('check_bindings', 'assumptions', 'published_ports', 'toolchain_provenance', 'observed_windows'):
         if isinstance(data, dict) and opt in data:
             allowed.add(opt)
     fields(data, allowed, 'work measurement')
@@ -188,6 +200,9 @@ def validate_work_measurement(data):
     if 'toolchain_provenance' in data:
         _validate_toolchain_provenance(data['toolchain_provenance'], 'work')
 
+    if 'observed_windows' in data:
+        _validate_observed_windows(data['observed_windows'], 'work')
+
     return digest(data)
 
 
@@ -244,7 +259,7 @@ def evaluate_work_gate(plan, budget, measurement):
 def validate_integration_measurement(data):
     """Validate chip-agnostic Top Integration Gate output (prism.integration-measurement/v1) (F-21)."""
     allowed = {'schema', 'node', 'recipe', 'corners', 'checks', 'metrics', 'artifacts'}
-    for opt in ('check_bindings', 'assumptions', 'toolchain_provenance'):
+    for opt in ('check_bindings', 'assumptions', 'toolchain_provenance', 'observed_windows'):
         if isinstance(data, dict) and opt in data:
             allowed.add(opt)
     fields(data, allowed, 'integration measurement')
@@ -293,6 +308,9 @@ def validate_integration_measurement(data):
 
     if 'toolchain_provenance' in data:
         _validate_toolchain_provenance(data['toolchain_provenance'], 'integration')
+
+    if 'observed_windows' in data:
+        _validate_observed_windows(data['observed_windows'], 'integration')
 
     return digest(data)
 
