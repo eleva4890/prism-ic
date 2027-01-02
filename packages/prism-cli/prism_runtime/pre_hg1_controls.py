@@ -814,7 +814,7 @@ def probe_work_oracle_controls(
                 failed[job.wid, job.check_id, job.variant] = set(outcome.failed_checks)
             _record_outcome(run, job, outcome)
         _check_coupled_failures(run, failed)
-        sensitivity = verify_and_collect_sensitivity(run, jobs, failed, _expected_fail_spec)
+        sensitivity = verify_and_collect_sensitivity(run, jobs, failed, _expected_fail_spec, meas_by_sig=meas_by_sig, job_sigs=job_sigs)
     merge_cached_sensitivity(sensitivity, run, cache_dir, _read_work_cache)
     store_work_caches(cache_dir, work_ids, run, sensitivity, _write_work_cache, include_sensitivity=include_sensitivity)
     out: dict[str, Any] = {
@@ -828,7 +828,7 @@ def probe_work_oracle_controls(
             'cache_hits': len(run.cache_hits), 'estimated_max_sec': unique_runs * run.timeout,
         },
     }
-    return attach_sensitivity_output(out, sensitivity, include_sensitivity=include_sensitivity)
+    return attach_sensitivity_output(out, sensitivity, include_sensitivity=include_sensitivity, plan=plan, tested_nodes=set(work_ids))
 
 
 def probe_integration_oracle_controls(
@@ -932,7 +932,7 @@ def probe_integration_oracle_controls(
         'good': 'Deferred (negative_only)' if is_neg_only else 'Unrun',
         'bad': 'Unrun',
     }
-    bad_failed: list[str] = []
+    meas_by_variant: dict[str, dict[str, Any]] = {}
     for variant in variants:
         if check_cpu:
             check_cpu()
@@ -955,8 +955,7 @@ def probe_integration_oracle_controls(
             )
             gate = evaluate_integration_gate(plan, meas)
             observed[variant] = str(gate['result'])
-            if variant == 'bad':
-                bad_failed = sorted(k for k, v in (meas.get('checks') or {}).items() if str(v) == 'Fail')
+            meas_by_variant[variant] = meas
             if gate['result'] != expected:
                 reasons = ', '.join(str(r) for r in (gate.get('reasons') or []))
                 return _fail(
@@ -971,7 +970,7 @@ def probe_integration_oracle_controls(
                 good=observed['good'],
                 bad=observed['bad'],
             )
-    sens_err = verify_integration_sensitivity(files, plan, iid, overlays.get('good'), overlays['bad'], bad_failed)
+    sens_err = verify_integration_sensitivity(files, plan, iid, overlays.get('good'), overlays['bad'], sorted(k for k, v in (meas_by_variant.get('bad', {}).get('checks') or {}).items() if str(v) != 'Pass'), meas_by_variant=meas_by_variant)
     if sens_err:
         return _fail(sens_err, good=observed['good'], bad='Mismatch')
 

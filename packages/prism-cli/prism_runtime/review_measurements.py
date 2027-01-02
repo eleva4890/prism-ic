@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from prism_core.canonical import digest, hex_digest
 from prism_core.design_contract import _margin, condition_values, statistics
-from prism_core.obligations import document_matches
+from prism_core.obligations import document_matches, observation_window_matches
 from prism_core.review_plots import number as plot_number
 from .i18n import tr
 
@@ -37,7 +37,8 @@ def _limit(rule):
 
 def _point(rule, point, record, files, vector):
     if (not isinstance(record, dict) or record.get('contract_sha256') != digest(rule)
-            or digest(record.get('point')) != digest(point) or record.get('file') != rule['evidence']):
+            or digest(record.get('point')) != digest(point) or record.get('file') != rule['evidence']
+            or not observation_window_matches(rule.get('observation_window'), record.get('observed_window'))):
         return 'unmatched', None, '—', '—'
     if record.get('valid') is not True:
         return ('invalid' if record.get('valid') is False else 'unmatched'), None, '—', '—'

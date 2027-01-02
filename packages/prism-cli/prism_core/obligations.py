@@ -1,6 +1,216 @@
 """Deferred checks are individual commitments, not aliases of their parent gate."""
 
-from .canonical import digest
+from math import gcd
+from .canonical import digest, fields
+
+OBSERVATION_WINDOW_KINDS = ('interval', 'instant', 'static')
+NON_NUMERIC_OBLIGATION_KINDS = (
+    'structural_drc',
+    'structural_lvs',
+    'connectivity',
+    'protocol_assertion',
+    'artifact_presence',
+)
+
+
+def _unit_text(value):
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and value == value.strip()
+        and len(value) <= 32
+        and value.isprintable()
+        and '\n' not in value
+        and '\r' not in value
+    )
+
+
+def validate_observation_window(window, *, allow_static=True, require_static_reason=False):
+    """Validate integer-only observation_window / observed_window specification."""
+    if not isinstance(window, dict):
+        raise ValueError('observation_window must be an object')
+    kind = window.get('window_kind')
+    if kind not in OBSERVATION_WINDOW_KINDS:
+        raise ValueError(f'observation_window.window_kind must be one of {OBSERVATION_WINDOW_KINDS}')
+    if not allow_static and kind == 'static':
+        raise ValueError('observation_window.window_kind static is not allowed here')
+    if kind == 'static':
+        allowed_static = {'window_kind', 'reason'} if 'reason' in window else {'window_kind'}
+        fields(window, allowed_static, 'observation_window')
+        if 'reason' in window:
+            reason = window['reason']
+            if (
+                not isinstance(reason, str)
+                or reason != reason.strip()
+                or not (4 <= len(reason) <= 240)
+                or not reason.isprintable()
+                or '\n' in reason
+                or '\r' in reason
+            ):
+                raise ValueError('static observation_window.reason must be a printable string (4..240 chars)')
+        elif require_static_reason:
+            raise ValueError('v2 static observation_window requires explicit reason')
+        return window
+    if kind == 'interval':
+        fields(window, {'window_kind', 'start_scaled', 'end_scaled', 'scale', 'unit'}, 'observation_window')
+        start, end, scale = window['start_scaled'], window['end_scaled'], window['scale']
+        if type(start) is not int or type(end) is not int or type(scale) is not int:
+            raise ValueError('interval observation_window requires integer start_scaled, end_scaled, and scale')
+        if scale <= 0 or start >= end:
+            raise ValueError('interval observation_window requires scale > 0 and start_scaled < end_scaled')
+        if not _unit_text(window['unit']):
+            raise ValueError('interval observation_window requires a valid unit string')
+        return window
+    fields(window, {'window_kind', 'at_scaled', 'scale', 'unit'}, 'observation_window')
+    at, scale = window['at_scaled'], window['scale']
+    if type(at) is not int or type(scale) is not int:
+        raise ValueError('instant observation_window requires integer at_scaled and scale')
+    if scale <= 0:
+        raise ValueError('instant observation_window requires scale > 0')
+    if not _unit_text(window['unit']):
+        raise ValueError('instant observation_window requires a valid unit string')
+    return window
+
+
+def normalize_evidence_ref(name) -> str:
+    """Canonicalize an evidence identifier for collision checks (no stdlib path I/O)."""
+    if not isinstance(name, str):
+        return ''
+    parts = [p for p in name.strip().replace('\\', '/').split('/') if p and p != '.']
+    return '/'.join(parts).casefold()
+
+
+def canonical_observation_window(window):
+    """Return a gcd-reduced canonical observation_window dict for scale-invariant hashing."""
+    validated = validate_observation_window(window, allow_static=True)
+    kind = validated['window_kind']
+    if kind == 'static':
+        return {'window_kind': 'static'}
+    if kind == 'interval':
+        g = gcd(gcd(abs(validated['start_scaled']), abs(validated['end_scaled'])), validated['scale'])
+        return {
+            'window_kind': 'interval',
+            'start_scaled': validated['start_scaled'] // g,
+            'end_scaled': validated['end_scaled'] // g,
+            'scale': validated['scale'] // g,
+            'unit': validated['unit'],
+        }
+    g = gcd(abs(validated['at_scaled']), validated['scale'])
+    return {
+        'window_kind': 'instant',
+        'at_scaled': validated['at_scaled'] // g,
+        'scale': validated['scale'] // g,
+        'unit': validated['unit'],
+    }
+
+
+def observation_window_matches(declared, observed) -> bool:
+    """Compare declared and observed windows by exact integer cross-multiplication."""
+    if declared is None:
+        return True
+    try:
+        validate_observation_window(declared, allow_static=True)
+    except ValueError:
+        return False
+    kind = declared['window_kind']
+    if kind == 'static':
+        if observed is None:
+            return True
+        try:
+            validate_observation_window(observed, allow_static=True)
+        except ValueError:
+            return False
+        return observed['window_kind'] == 'static'
+    if observed is None:
+        return False
+    try:
+        validate_observation_window(observed, allow_static=False)
+    except ValueError:
+        return False
+    if observed['window_kind'] != kind or observed['unit'] != declared['unit']:
+        return False
+    if kind == 'interval':
+        return bool(
+            observed['start_scaled'] * declared['scale'] == declared['start_scaled'] * observed['scale']
+            and observed['end_scaled'] * declared['scale'] == declared['end_scaled'] * observed['scale']
+        )
+    return bool(observed['at_scaled'] * declared['scale'] == declared['at_scaled'] * observed['scale'])
+
+
+def sibling_check_counts(requirements):
+    """Count requirements sharing each (node, check) pair for disambiguating observed_windows."""
+    counts: dict[tuple[str, str], int] = {}
+    if not isinstance(requirements, dict):
+        return counts
+    for r_obj in requirements.values():
+        if not isinstance(r_obj, dict):
+            continue
+        key = (str(r_obj.get('node') or ''), str(r_obj.get('check') or ''))
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def measurement_window_consistent(
+    rule,
+    rid,
+    measurement,
+    *,
+    sibling_count=1,
+    row_observed_window=None,
+    check_row=False,
+) -> bool:
+    """Verify measurement['observed_windows'] agrees with rule declaration and review row window."""
+    if not isinstance(measurement, dict) or 'observed_windows' not in measurement:
+        return True
+    obs_map = measurement['observed_windows']
+    if obs_map is None:
+        return True
+    if not isinstance(obs_map, dict):
+        return False
+    decl_win = rule.get('observation_window') if isinstance(rule, dict) else None
+    ck = rule.get('check') if isinstance(rule, dict) else None
+    m_win = None
+    has_m_win = False
+    if isinstance(rid, str) and rid in obs_map:
+        m_win = obs_map[rid]
+        has_m_win = True
+        try:
+            m_canon = canonical_observation_window(m_win)
+        except ValueError:
+            return False
+        if decl_win is not None and not observation_window_matches(decl_win, m_win):
+            return False
+        if sibling_count == 1 and isinstance(ck, str) and ck in obs_map:
+            try:
+                ck_canon = canonical_observation_window(obs_map[ck])
+            except ValueError:
+                return False
+            if ck_canon != m_canon:
+                return False
+    elif isinstance(ck, str) and ck in obs_map:
+        if sibling_count > 1 and isinstance(decl_win, dict) and decl_win.get('window_kind') != 'static':
+            return False
+        m_win = obs_map[ck]
+        has_m_win = True
+        try:
+            m_canon = canonical_observation_window(m_win)
+        except ValueError:
+            return False
+        if decl_win is not None and not observation_window_matches(decl_win, m_win):
+            return False
+    else:
+        return True
+    if check_row and has_m_win:
+        if row_observed_window is not None:
+            try:
+                r_canon = canonical_observation_window(row_observed_window)
+            except ValueError:
+                return False
+            if m_canon != r_canon:
+                return False
+        elif isinstance(decl_win, dict) and decl_win.get('window_kind') == 'static' and m_canon != {'window_kind': 'static'}:
+            return False
+    return True
 
 
 def archive_matches(archive, report, archive_sha):
@@ -83,7 +293,7 @@ def requirement_mc_margin(rule, samples):
     return mc['max_violations'] - violations
 
 
-def _contract_requirement_status(rule, doc, node, measurement, archive, tolerances=None):
+def _contract_requirement_status(rule, doc, node, measurement, archive, tolerances=None, *, sibling_count=1):
     """Evaluate a bound requirement strictly from frozen design_contract limits (order-independent)."""
     reqs = doc.get('requirements')
     rid = rule.get('__rid__')
@@ -114,6 +324,8 @@ def _contract_requirement_status(rule, doc, node, measurement, archive, toleranc
     has_stale = False
     has_unverified = False
     has_failed = False
+    if not measurement_window_consistent(rule_clean, rid, measurement, sibling_count=sibling_count):
+        has_unverified = True
     margins: dict[str, int] = {}
     for cid, point in sorted(conditions.items()):
         row = rows[cid]
@@ -139,6 +351,15 @@ def _contract_requirement_status(rule, doc, node, measurement, archive, toleranc
             has_unverified = True
             continue
         if vector_sha is not None and row.get('sha256') != vector_sha:
+            has_unverified = True
+            continue
+        if (not observation_window_matches(rule_clean.get('observation_window'), row.get('observed_window'))
+                or not measurement_window_consistent(
+                    rule_clean, rid, measurement,
+                    sibling_count=sibling_count,
+                    row_observed_window=row.get('observed_window'),
+                    check_row=True,
+                )):
             has_unverified = True
             continue
         try:
@@ -185,7 +406,8 @@ def _contract_requirement_status(rule, doc, node, measurement, archive, toleranc
                     or second.get('command') != rule_clean.get('independent_cmd')
                     or not expected_in_sha or second.get('input_sha256') != expected_in_sha
                     or not isinstance(sec_file, str) or sec_file == 'prism_review.json'
-                    or not measured_file(node, sec_file, second.get('sha256'), measurement, archive)):
+                    or not measured_file(node, sec_file, second.get('sha256'), measurement, archive)
+                    or not observation_window_matches(rule_clean.get('observation_window'), second.get('observed_window'))):
                 has_unverified = True
             else:
                 try:
@@ -328,15 +550,30 @@ def closure_status(item, *, report, documents, archive, archive_sha, contract=No
     contract_intact = True
     all_measured = True
     all_within_limit = True
-    if 'requirement_id' in item and item['requirement_id'] is not None:
+    has_rid = 'requirement_id' in item and item['requirement_id'] is not None
+    if isinstance(contract, dict) and contract.get('schema') == 'prism.design-contract/v2':
+        has_nn_any = 'non_numeric_kind' in item or 'non_numeric_reason' in item
+        has_valid_nn = (
+            item.get('non_numeric_kind') in NON_NUMERIC_OBLIGATION_KINDS
+            and isinstance(item.get('non_numeric_reason'), str)
+            and bool(item['non_numeric_reason'].strip())
+        )
+        if (has_rid and has_nn_any) or (not has_rid and not has_valid_nn):
+            return 'unverified'
+    if has_rid:
         rid = item['requirement_id']
         if not isinstance(rid, str) or not rid.strip() or not isinstance(contract, dict):
             return 'unverified'
         rule = (contract.get('requirements') or {}).get(rid)
         if not isinstance(rule, dict) or rule.get('node') != node or rule.get('check') != check:
             return 'unverified'
+        if contract.get('schema') == 'prism.design-contract/v2' and 'observation_window' not in rule:
+            return 'unverified'
+        sib_counts = sibling_check_counts(contract.get('requirements'))
         contract_status = _contract_requirement_status(
-            {**rule, '__rid__': rid}, doc, node, measurement, archive, tolerances=tolerances,
+            {**rule, '__rid__': rid}, doc, node, measurement, archive,
+            tolerances=tolerances,
+            sibling_count=sib_counts.get((node, check), 1),
         )
         contract_intact = (contract_status != 'stale')
         all_measured = (contract_status not in ('stale', 'unverified'))

@@ -106,8 +106,13 @@ def _compute_work_control_cache_key(
         except ValueError:
             relevant['governance/budget.yaml'] = sha256(files['governance/budget.yaml']).hexdigest()
 
+    cache_schema = (
+        'prism.pre-hg1-work-cache-key/v3'
+        if (plan_dc is not None and plan_dc.get('schema') == 'prism.design-contract/v2')
+        else 'prism.pre-hg1-work-cache-key/v2'
+    )
     return digest({
-        'schema': 'prism.pre-hg1-work-cache-key/v2',
+        'schema': cache_schema,
         'work': wid,
         'check_mode': check_mode,
         'gate': _strip_top_prose_keys(gate_cfg),

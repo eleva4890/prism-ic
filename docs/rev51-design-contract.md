@@ -58,6 +58,19 @@ This fragment includes the simultaneous high-voltage and high-temperature endpoi
 
 `conditions` must be nonempty. Account for every boundary combination of discrete levels and continuous endpoints. For each unmeasured boundary, record `point, reason, justification` in `exclusions`. Choose `inapplicable`, `analytic_bound`, `monotonicity` or `covered_by`. The last requires `by` referencing a measured condition ID. Engineers and reviewers assess missing axes, interior extrema and the justification for exclusions.
 
+#### Design contract v2 (`prism.design-contract/v2`)
+
+New v2 contracts tighten obligation linkage, observation windows, and fault-control scoping:
+
+- **Obligation linkage**: Each entry in `obligations` must declare either `requirement_id` (matching a requirement on the same `node` and `check`) or both `non_numeric_kind` (`structural_drc`, `structural_lvs`, `connectivity`, `protocol_assertion`, or `artifact_presence`) and `non_numeric_reason`. Combining both or adding unknown fields is rejected. Non-numeric obligations cannot share measurement evidence with a registered requirement.
+- **Observation windows**: Every v2 requirement must declare `observation_window`:
+  - `{"window_kind": "interval", "start_scaled": <int>, "end_scaled": <int>, "scale": <int> > 0, "unit": "<unit>"}`
+  - `{"window_kind": "instant", "at_scaled": <int>, "scale": <int> > 0, "unit": "<unit>"}`
+  - `{"window_kind": "static", "reason": "<4..240 printable chars>"}`
+  Runtime `prism_review.json` rows (both primary and `independent`) must emit matching `observed_window` (checked by exact integer cross-multiplication across scales). When a measurement emits `observed_windows` (keyed by requirement ID when multiple requirements share `(node, check)`), it must agree with both the contract and `prism_review.json`.
+- **Control fixture scoping**: In `verify/fixtures/<node>/[checks/<check>/]expected-fail.json`, v2 requires non-empty `expected_fail_checks` (exact inversion; `allow_additional_failures: true` is forbidden) and `fault_files` / `fault_keys` scoping every modified JSON leaf key path (escape literal `\`, `.`, `[`, `]` with `\`). Control measurements must report valid `observed_windows` on both good and bad runs. Non-exercised windowed requirements are surfaced in `unverified_window_requirements`.
+- **Pre-HG1 review items**: `hg2_closure_items[].requirement_id` is only permitted in Challenger/Critic schemas and records when `governance/plan.json` defines `design_contract`.
+
 Monte Carlo support is limited to counting violations for fixed seeds. Specify `model, variation, outliers, first_seed, samples, max_violations`, `statistic="violations"` and `invalid="reject"`. Each condition needs the entire consecutive seed sequence. Missing, unconverged, duplicate or substituted samples invalidate the evidence. Zero observed violations do not establish a production defect rate. Other statistics and confidence intervals are outside this flow.
 
 ### Assumptions and verifier qualification

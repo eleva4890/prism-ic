@@ -6,6 +6,7 @@ from typing import Any
 
 from .assurance import independent_reviewer
 from .canonical import canonical, commit_sha, digest, fields, hex_digest
+from .design_contract import unlinked_obligation_warnings
 from .plan import chip_epoch_hold
 from .review_facts import closure_items, gates, negative_coverage, owner_assumptions, resolve_reference, review_dissent
 from .pre_hg1_feasibility import (
@@ -246,14 +247,18 @@ def _validate_header(ralplan: dict[str, Any]) -> None:
             raise ValueError('ralplan.interview_scored_by.independent must be bool')
 
 
-def _validate_hg2_closure_items(items: Any, label: str) -> None:
+def _validate_hg2_closure_items(items: Any, label: str, *, plan: dict[str, Any] | None = None) -> None:
     """RB1-02 / RB2-03 / H-4 / K-59: Validate structured HG2 closure items matching schemas.py."""
     if not isinstance(items, list) or len(items) > 32:
         raise ValueError(f'{label}.hg2_closure_items must be a list')
+    dc = plan.get('design_contract') if isinstance(plan, dict) else None
+    reqs = dc.get('requirements') if isinstance(dc, dict) and isinstance(dc.get('requirements'), dict) else None
     for c_item in items:
         c_allowed = {'id', 'node', 'check', 'summary', 'rationale'}
         if isinstance(c_item, dict) and 'rationale' in c_item:
             c_allowed.add('rationale')
+        if isinstance(c_item, dict) and 'requirement_id' in c_item:
+            c_allowed.add('requirement_id')
         fields(c_item, c_allowed, 'hg2_closure_item')
         _clean_line(c_item['id'], 'hg2_closure_item.id', 48)
         _clean_line(c_item['node'], 'hg2_closure_item.node', 64)
@@ -261,9 +266,24 @@ def _validate_hg2_closure_items(items: Any, label: str) -> None:
         _clean_line(c_item['summary'], 'hg2_closure_item.summary', 240)
         if 'rationale' in c_item:
             _clean_line(c_item['rationale'], 'hg2_closure_item.rationale', 240)
+        if 'requirement_id' in c_item:
+            rid = _clean_line(c_item['requirement_id'], 'hg2_closure_item.requirement_id', 48)
+            if plan is not None:
+                if not isinstance(dc, dict):
+                    raise ValueError('hg2_closure_item.requirement_id requires plan.design_contract')
+                rule = reqs.get(rid) if isinstance(reqs, dict) else None
+                if (
+                    not isinstance(rule, dict)
+                    or rule.get('node') != c_item['node']
+                    or rule.get('check') != c_item['check']
+                ):
+                    raise ValueError(
+                        f"hg2_closure_item.requirement_id {rid!r} does not match a requirement "
+                        f"for ({c_item['node']}, {c_item['check']})"
+                    )
 
 
-def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
+def _validate_reviews(it: dict[str, Any], idx: int, snap: str, *, plan: dict[str, Any] | None = None) -> None:
     """Both reviews must bind to the iteration snapshot, and an approval cannot carry a P0 loophole."""
     ch = it['challenger_review']
     ch_allowed = {'requires_repo_edit', 'model', 'snapshot_sha256', 'verdict', 'steelman_summary', 'work_convergence_ok', 'concerns'}
@@ -292,7 +312,7 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
     if 'blueprint_revisions' in ch:
         review_strings(ch['blueprint_revisions'], 'challenger.blueprint_revisions', max_items=16)
     if 'hg2_closure_items' in ch:
-        _validate_hg2_closure_items(ch['hg2_closure_items'], 'challenger')
+        _validate_hg2_closure_items(ch['hg2_closure_items'], 'challenger', plan=plan)
 
     cr = it['critic_review']
     cr_allowed = {
@@ -311,7 +331,7 @@ def _validate_reviews(it: dict[str, Any], idx: int, snap: str) -> None:
     if 'requires_repo_edit' in cr and type(cr['requires_repo_edit']) is not bool:
         raise ValueError('critic.requires_repo_edit must be bool')
     if 'hg2_closure_items' in cr:
-        _validate_hg2_closure_items(cr['hg2_closure_items'], 'critic')
+        _validate_hg2_closure_items(cr['hg2_closure_items'], 'critic', plan=plan)
     review_line(cr['model'], 'critic.model', 120)
     if hex_digest(cr['snapshot_sha256'], 'critic.snapshot_sha256') != snap:
         raise ValueError(f'iterations[{idx}].critic_review snapshot_sha256 mismatch')
@@ -373,7 +393,13 @@ def validate_prior_issue_reviews(critic: dict[str, Any], prior_ids: list[str], c
             raise ValueError('missing current evidence for prior P0')
 
 
-def _validate_iteration(it: dict[str, Any], idx: int, policy: dict[str, Any]) -> dict[str, Any]:
+def _validate_iteration(
+    it: dict[str, Any],
+    idx: int,
+    policy: dict[str, Any],
+    *,
+    plan: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     allowed_it = {
         'iteration', 'snapshot_sha256', 'planner_blueprint', 'feasibility_evidence',
         'walking_skeleton_evidence', 'challenger_review', 'critic_review',
@@ -396,7 +422,7 @@ def _validate_iteration(it: dict[str, Any], idx: int, policy: dict[str, Any]) ->
     snap = hex_digest(it['snapshot_sha256'], f'iterations[{idx}].snapshot_sha256')
     _validate_planner_blueprint(it['planner_blueprint'], idx)
     fe_eval = validate_iteration_evidence(it, idx, snap, policy)
-    _validate_reviews(it, idx, snap)
+    _validate_reviews(it, idx, snap, plan=plan)
     if 'oracle_audit_review' in it:
         oa = it['oracle_audit_review']
         if not isinstance(oa, dict):
@@ -741,10 +767,15 @@ def validate_ralplan_record(
         if 'challenger_review' in part:
             if part['challenger_review'].get('model') != iters[0]['challenger_review'].get('model'):
                 raise ValueError('interrupted Challenger model changed')
-            _validate_reviews({**iters[0], 'challenger_review': part['challenger_review']}, 2, part['snapshot_sha256'])
+            _validate_reviews(
+                {**iters[0], 'challenger_review': part['challenger_review']},
+                2,
+                part['snapshot_sha256'],
+                plan=plan,
+            )
     held = False
     for idx, it in enumerate(iters, 1):
-        fe_eval = _validate_iteration(it, idx, policy)
+        fe_eval = _validate_iteration(it, idx, policy, plan=plan)
         critic = it['critic_review']
         if ('oracle_audit_review' in it) != oracle:
             raise ValueError('Oracle audit request and completed ballots differ')
@@ -845,6 +876,31 @@ def validate_ralplan_record(
         notes.extend(closures)
         from .obligations import contract_items
         closures = contract_items(plan['design_contract'])
+        all_obl_warns = unlinked_obligation_warnings(plan)
+        obl_warns = [w for w in all_obl_warns if w['code'] in ('obligation_missing_requirement_id', 'obligation_conflicting_linkage')]
+        if obl_warns:
+            sample = ', '.join(w['obligation_id'] for w in obl_warns[:5])
+            risks['advisories'].append({
+                'code': 'ADV-UNLINKED-OBLIGATION',
+                'scope': 'Verification',
+                'category': 'Unlinked Numeric Obligation (P0-1)',
+                'summary': (
+                    f'requirement_id または非数値根拠が未設定・競合している義務が {len(obl_warns)} 件あります ({sample})。'
+                    'v2 契約では必須です。'
+                ),
+            })
+        nn_on_num = [w for w in all_obl_warns if w['code'] == 'obligation_non_numeric_on_numeric_check']
+        if nn_on_num:
+            sample_nn = ', '.join(w['obligation_id'] for w in nn_on_num[:5])
+            risks['advisories'].append({
+                'code': 'ADV-NON-NUMERIC-ON-NUMERIC-CHECK',
+                'scope': 'Verification',
+                'category': 'Non-Numeric Obligation Sharing Numeric Check (P0-1)',
+                'summary': (
+                    f'数値要求と同じ check に非数値義務が {len(nn_on_num)} 件宣言されています ({sample_nn})。'
+                    '数値検査の迂回がないか確認してください。'
+                ),
+            })
     controls = last.get('measured', {}).get('oracle_controls', {})
     negative_rows = negative_coverage(plan, controls)
     dissent = review_dissent(ralplan, macro, negative_rows if plan and 'measured' in last else None)

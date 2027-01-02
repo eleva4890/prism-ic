@@ -118,13 +118,24 @@ def export_json_schema(
     work_or_top_enum = sorted(set(nodes) | {'Top'}) if nodes else None
 
     if schema_name in ('challenger_review', 'critic_review'):
-        hg2_item = _obj({
+        dc = plan.get('design_contract') if isinstance(plan, dict) else None
+        hg2_props: dict[str, Any] = {
             'id': _str(1, 48),
             'node': _str(1, 64),
             'check': _str(1, 64),
             'summary': _str(1, 240),
             'rationale': _str(1, 240),
-        })
+        }
+        if isinstance(dc, dict):
+            dc_reqs = dc.get('requirements')
+            if isinstance(dc_reqs, dict) and dc_reqs:
+                hg2_props['requirement_id'] = {'type': 'string', 'enum': sorted(dc_reqs.keys())}
+            else:
+                hg2_props['requirement_id'] = _str(1, 48)
+        hg2_item = _obj(
+            hg2_props,
+            required=['id', 'node', 'check', 'summary', 'rationale'],
+        )
         if nodes:
             checks = {name: gate.get('required_checks', []) for name, gate in sorted(nodes.items())}
             hg2_item['description'] = f'Required checks by node (project data only): {checks!r}. Other proposals are advisory.'
