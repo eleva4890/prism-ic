@@ -28,6 +28,7 @@ from prism_runtime.evidence_reacquire import (
     OBLIGATION_REACQUISITION_SCHEMA,
     PRIOR_HOLDS_ENVELOPE_SCHEMA,
     attach_layer0_reacquisition,
+    parse_prior_hold_context,
     parse_prior_hold_input,
     reacquire_and_evaluate_obligations,
 )
@@ -225,18 +226,26 @@ class DeterministicHoldReacquisitionTests(unittest.TestCase):
         self.assertEqual(p2, {'contract:OBL_VREF': 'closed'})
         self.assertEqual(f2, {'contract:OBL_VREF'})
 
-        # Previous reacquisition output chains next_results (preferred) or results
-        p3, f3 = parse_prior_hold_input({
+        # Previous reacquisition output chains next_results (preferred) or results with provenance (PR23-5).
+        reacq_base = {
             'schema': OBLIGATION_REACQUISITION_SCHEMA,
+            'frozen_commit': 'a' * 40,
+            'candidate_commit': 'b' * 40,
+            'plan_sha256': 'c' * 64,
+            'archive_manifest_sha256': 'd' * 64,
+        }
+        p3, f3 = parse_prior_hold_input({
+            **reacq_base,
             'results': {'contract:OBL_VREF': 'closed'},
             'next_results': {'contract:OBL_VREF': 'hold'},
-        })
+            'unresolved_finding_ids': ['contract:OBL_VREF'],
+        }, expected_frozen_commit='a' * 40, expected_plan_sha256='c' * 64)
         self.assertEqual(p3, {'contract:OBL_VREF': 'hold'})
-        self.assertEqual(f3, set())
+        self.assertEqual(f3, {'contract:OBL_VREF'})
         p4, _ = parse_prior_hold_input({
-            'schema': OBLIGATION_REACQUISITION_SCHEMA,
+            **reacq_base,
             'results': {'contract:OBL_VREF': 'failed'},
-        })
+        }, expected_frozen_commit='a' * 40, expected_plan_sha256='c' * 64)
         self.assertEqual(p4, {'contract:OBL_VREF': 'failed'})
 
         # Envelope with matching schema passes; wrong schema fails closed (P2-1).
@@ -244,29 +253,48 @@ class DeterministicHoldReacquisitionTests(unittest.TestCase):
             'schema': PRIOR_HOLDS_ENVELOPE_SCHEMA,
             'prior_statuses': {'contract:OBL_VREF': 'hold'},
             'new_finding_ids': [],
+            'resolved_finding_ids': ['contract:OBL_VREF'],
         })
         self.assertEqual(p2s, {'contract:OBL_VREF': 'hold'})
         self.assertEqual(f2s, set())
 
-        # Fail-closed rejections
+        # Fail-closed rejections (including PR23-5 provenance and key-set mismatches).
         for bad in (
             ['contract:OBL_VREF'],
             {'contract:OBL_VREF': 'pending'},
             {'prior_statuses': {'contract:OBL_VREF': 'hold'}, 'new_finding_ids': 'contract:OBL_VREF'},
             {'prior_statuses': {'contract:OBL_VREF': 'hold'}, 'new_finding_ids': ['a', 'a']},
+            {'prior_statuses': {'contract:OBL_VREF': 'hold'}, 'new_finding_ids': ['a'], 'resolved_finding_ids': ['a']},
             {'new_finding_ids': ['contract:OBL_VREF']},
             {'prior_statuses': {}, 'extra': 1},
             {'schema': 'wrong/v99', 'prior_statuses': {'contract:OBL_VREF': 'hold'}},
             {'schema': OBLIGATION_REACQUISITION_SCHEMA},
             {
-                'schema': OBLIGATION_REACQUISITION_SCHEMA,
+                **reacq_base,
                 'results': {'contract:OBL_VREF': 'closed'},
                 'prior_statuses': {'contract:OBL_VREF': 'hold'},
                 'new_finding_ids': ['contract:OBL_VREF'],
             },
+            {
+                **reacq_base,
+                'results': {'contract:OBL_VREF': 'closed', 'contract:OBL_2': 'closed'},
+                'next_results': {'contract:OBL_VREF': 'hold'},
+            },
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse_prior_hold_input(bad)
+        with self.assertRaisesRegex(ValueError, 'frozen_commit disagrees'):
+            parse_prior_hold_input(
+                {**reacq_base, 'results': {'contract:OBL_VREF': 'hold'}},
+                expected_frozen_commit='e' * 40,
+                expected_plan_sha256='c' * 64,
+            )
+        with self.assertRaisesRegex(ValueError, 'plan_sha256 disagrees'):
+            parse_prior_hold_input(
+                {**reacq_base, 'results': {'contract:OBL_VREF': 'hold'}},
+                expected_frozen_commit='a' * 40,
+                expected_plan_sha256='f' * 64,
+            )
 
     def test_hold_release_violation_degradation_and_unknown_ids(self) -> None:
         plan = _make_contract_plan()
@@ -275,27 +303,28 @@ class DeterministicHoldReacquisitionTests(unittest.TestCase):
             chip = root / 'chip'
             frozen_sha = _init_git_repo(chip, {'governance/plan.json': canonical(plan)})
 
-            # 1) Passing evidence releases hold deterministically with zero AI re-judgment.
+            # 1) Passing evidence with unfrozen report (freeze_verified=False) must NOT release holds (PR23-6).
             pass_dir = root / 'arch_pass'
             item, report, _, archive, _, ev_bytes, doc_bytes = _build_bundle(
                 plan, values={'0': 11420, '1': 11410, '2': 11400, '3': 11405}, frozen_commit=frozen_sha,
             )
             _write_archive(pass_dir, 'W_bgr', 'vref.dat', ev_bytes, doc_bytes, archive)
             oid = item['obligation_id']
-            released = reacquire_and_evaluate_obligations(
+            unfrozen_hold = reacquire_and_evaluate_obligations(
                 pass_dir,
                 report=report,
                 chip_root=chip,
                 prior_statuses={oid: 'hold'},
                 new_finding_ids=[],
             )
-            self.assertEqual(released['results'][oid], 'closed')
-            self.assertEqual(released['next_results'][oid], 'closed')
-            self.assertEqual(released['released_hold_ids'], [oid])
-            self.assertEqual(released['remaining_open_ids'], [])
-            self.assertTrue(released['all_next_closed'])
+            self.assertFalse(unfrozen_hold['freeze_verified'])
+            self.assertEqual(unfrozen_hold['results'][oid], 'closed')
+            self.assertEqual(unfrozen_hold['next_results'][oid], 'hold')
+            self.assertEqual(unfrozen_hold['released_hold_ids'], [])
+            self.assertTrue(unfrozen_hold['hold_release_blocked_unfrozen'])
+            self.assertFalse(unfrozen_hold['all_next_closed'])
 
-            # 2) New Reviewer finding keeps a closed obligation on hold.
+            # 2) New Reviewer finding keeps a closed obligation on hold and records unresolved_finding_ids (PR23-1).
             reheld = reacquire_and_evaluate_obligations(
                 pass_dir,
                 report=report,
@@ -304,14 +333,32 @@ class DeterministicHoldReacquisitionTests(unittest.TestCase):
                 new_finding_ids=[oid],
             )
             self.assertEqual(reheld['next_results'][oid], 'hold')
+            self.assertEqual(reheld['unresolved_finding_ids'], [oid])
             self.assertEqual(reheld['released_hold_ids'], [])
             self.assertEqual(reheld['remaining_open_ids'], [oid])
             self.assertFalse(reheld['all_next_closed'])
 
-            # 3) Chain previous reacquisition output back in via parse_prior_hold_input.
-            chained_prior, chained_findings = parse_prior_hold_input(reheld)
-            self.assertEqual(chained_prior, {oid: 'hold'})
-            self.assertEqual(chained_findings, set())
+            # 3) Chain reheld output back into the SAME archive: hold MUST stay held (PR23-1).
+            ctx = parse_prior_hold_context(
+                reheld,
+                expected_frozen_commit=report['frozen_commit'],
+                expected_plan_sha256=report['plan_sha256'],
+            )
+            self.assertEqual(ctx['prior_statuses'], {oid: 'hold'})
+            self.assertEqual(ctx['prior_unresolved_finding_ids'], {oid})
+            re_same = reacquire_and_evaluate_obligations(
+                pass_dir,
+                report=report,
+                chip_root=chip,
+                prior_statuses=ctx['prior_statuses'],
+                new_finding_ids=ctx['new_finding_ids'],
+                prior_unresolved_finding_ids=ctx['prior_unresolved_finding_ids'],
+                prior_archive_manifest_sha256=ctx['prior_archive_manifest_sha256'],
+            )
+            self.assertEqual(re_same['next_results'][oid], 'hold')
+            self.assertEqual(re_same['unresolved_finding_ids'], [oid])
+            self.assertEqual(re_same['released_hold_ids'], [])
+            self.assertFalse(re_same['all_next_closed'])
 
             # 4) Numeric violation (11388 < 11400) overrides oracle Pass and transitions hold/closed -> failed.
             fail_dir = root / 'arch_fail'
@@ -551,6 +598,15 @@ class DeterministicHoldReacquisitionTests(unittest.TestCase):
                     amendments_folder=amd_dir,
                     expected_signer_fingerprint='0' * 64,
                     amended_oracle_revision=amended_rev,
+                )
+            with self.assertRaisesRegex(ValueError, 'oracle revision tree differs'):
+                reacquire_and_evaluate_obligations(
+                    amd_arch_dir,
+                    report=a_rep,
+                    chip_root=chip,
+                    amendments_folder=amd_dir,
+                    expected_signer_fingerprint=signer_fp,
+                    amended_oracle_revision=frozen_sha,
                 )
 
             # P1-1: build_layer0_from_dag + attach_layer0_reacquisition plumb amended_oracle_revision consistently.
@@ -867,13 +923,49 @@ if art_dir:
             # layer0 itself must be byte-identical with or without --reacquire-out.
             self.assertEqual(canonical(payload['layer0']), canonical(base_out['layer0']))
             self.assertEqual(payload['layer0_sha256'], base_out['layer0_sha256'])
-            self.assertEqual(sorted(payload['released_hold_ids']), ['contract:Q0', 'contract:Q1'])
+            # PR23-6: Unfrozen dry-run never releases holds.
+            self.assertEqual(payload['released_hold_ids'], [])
             self.assertEqual(payload['verification_boundary']['schema'], VERIFICATION_BOUNDARY_SCHEMA)
             reacq_disk = json.loads(reacq_p.read_text(encoding='utf-8'))
             self.assertEqual(reacq_disk['schema'], OBLIGATION_REACQUISITION_SCHEMA)
-            self.assertTrue(reacq_disk['all_next_closed'])
+            self.assertFalse(reacq_disk['freeze_verified'])
+            self.assertFalse(reacq_disk['all_next_closed'])
+            self.assertTrue(reacq_disk['hold_release_blocked_unfrozen'])
 
-            # Negative runtime guards via attach_layer0_reacquisition (including P1-3 key-set mismatch).
+            # PR23-3: Reject overwriting inputs, archive files, and hardlink aliases.
+            orig_hg1_bytes = hg1_p.read_bytes()
+            orig_dag_bytes = dag_p.read_bytes()
+            orig_prior_bytes = prior_p.read_bytes()
+            orig_sweep_bytes = (base / 'art' / 'I_top' / 'sweep.csv').read_bytes()
+            for bad_out in (hg1_p, dag_p, prior_p, base / 'art' / 'I_top' / 'sweep.csv'):
+                with self.assertRaisesRegex(ValueError, 'overwrite|protected directory|aliases'):
+                    attach_layer0_reacquisition(
+                        deepcopy(base_out), root=root, dag_report_path=dag_p, hg1_manifest_path=hg1_p,
+                        artifacts_dir=base / 'art', prior_holds_path=prior_p, reacquire_out=bad_out,
+                    )
+            hardlink_p = base / 'hardlink_reacq.json'
+            os.link(hg1_p, hardlink_p)
+            with self.assertRaisesRegex(ValueError, 'aliases|hardlink|external artifact'):
+                attach_layer0_reacquisition(
+                    deepcopy(base_out), root=root, dag_report_path=dag_p, hg1_manifest_path=hg1_p,
+                    artifacts_dir=base / 'art', reacquire_out=hardlink_p,
+                )
+            hardlink_p.unlink()
+            self.assertEqual(hg1_p.read_bytes(), orig_hg1_bytes)
+            self.assertEqual(dag_p.read_bytes(), orig_dag_bytes)
+            self.assertEqual(prior_p.read_bytes(), orig_prior_bytes)
+            self.assertEqual((base / 'art' / 'I_top' / 'sweep.csv').read_bytes(), orig_sweep_bytes)
+
+            # PR23-4: Passing a FIFO to --prior-holds fails immediately without blocking.
+            fifo_p = base / 'fifo_prior.json'
+            os.mkfifo(fifo_p)
+            with self.assertRaisesRegex(ValueError, 'regular file'):
+                attach_layer0_reacquisition(
+                    deepcopy(base_out), root=root, dag_report_path=dag_p, hg1_manifest_path=hg1_p,
+                    artifacts_dir=base / 'art', prior_holds_path=fifo_p, reacquire_out=base / 'fifo_out.json',
+                )
+
+            # Negative runtime guards via attach_layer0_reacquisition (including P1-3 key-set mismatch & PR23-8).
             with self.assertRaisesRegex(ValueError, 'requires --artifacts-dir'):
                 attach_layer0_reacquisition(
                     deepcopy(base_out), root=root, dag_report_path=dag_p, hg1_manifest_path=hg1_p,
@@ -908,6 +1000,257 @@ if art_dir:
                     tampered_l0, root=root, dag_report_path=dag_p, hg1_manifest_path=hg1_p,
                     artifacts_dir=base / 'art', reacquire_out=base / 'bad2.json',
                 )
+            # PR23-8(1): Single obligation status disagreement AND archive blocker fail closed.
+            tampered_val = deepcopy(base_out)
+            tampered_val['layer0']['review_evidence']['obligation_results']['contract:Q0'] = 'unverified'
+            with self.assertRaisesRegex(ValueError, 'disagrees with Layer-0'):
+                attach_layer0_reacquisition(
+                    tampered_val, root=root, dag_report_path=dag_p, hg1_manifest_path=hg1_p,
+                    artifacts_dir=base / 'art', reacquire_out=base / 'bad3.json',
+                )
+            for arch_blk in ('unverified_archived_artifacts: missing', 'unverified_inspection: bad'):
+                tampered_blk = deepcopy(base_out)
+                tampered_blk['layer0']['hard_blockers'] = [arch_blk]
+                with self.assertRaisesRegex(ValueError, 'archive verification failed'):
+                    attach_layer0_reacquisition(
+                        tampered_blk, root=root, dag_report_path=dag_p, hg1_manifest_path=hg1_p,
+                        artifacts_dir=base / 'art', reacquire_out=base / 'bad4.json',
+                    )
+
+    def test_pr23_signed_release_amendment_regressions_and_mutations(self) -> None:
+        from prism_core.oracle_amendment import AMENDMENT_SCHEMA
+        from prism_runtime import verification_release as vr
+
+        # PR23-2(a): build_layer0_from_dag with amendments_folder + amended_oracle_revision + budget_ledger
+        # (non-verification_release path) must NOT raise UnboundLocalError.
+        from tests.test_adversarial_p0_budget import _make_chip_repo
+        with TemporaryDirectory(dir='/tmp') as td:
+            root = Path(td)
+            chip = root / 'chip'
+            chip.mkdir()
+            amd_dir = root / 'amd'
+            ledger = root / 'ledger.json'
+            _make_chip_repo(chip, emit_artifacts=False)
+            frozen_sha = _git(chip, 'rev-parse', 'HEAD')
+            plan = json.loads((chip / 'governance/plan.json').read_bytes())
+            v1_oracle_map = {
+                p.relative_to(chip).as_posix(): p.read_bytes()
+                for p in (chip / 'verify').rglob('*')
+                if p.is_file()
+            }
+            v2_py = b'print("v2")\n'
+            new_plan = deepcopy(plan)
+            new_plan['atomic_gates']['W_digital']['oracle_cmd'] = 'verify/run_work_v2.py'
+            (chip / 'verify/run_work_v2.py').write_bytes(v2_py)
+            (chip / 'governance/plan.json').write_bytes(canonical(new_plan))
+            _git(chip, 'add', 'verify/run_work_v2.py', 'governance/plan.json')
+            _git(chip, 'commit', '-qm', 'amend verify and oracle_cmd')
+            amd_rev = _git(chip, 'rev-parse', 'HEAD')
+            new_oracle_map = {**v1_oracle_map, 'verify/run_work_v2.py': v2_py}
+            proposal = {
+                'schema': AMENDMENT_SCHEMA,
+                'epoch': 1,
+                'amendment_id': 'a1',
+                'frozen_commit': frozen_sha,
+                'changed_files': ['governance/plan.json', 'verify/run_work_v2.py'],
+                'affected_works': ['W_digital'],
+                'base_oracle_tree_sha256': oracle_tree_digest(v1_oracle_map),
+                'new_oracle_tree_sha256': oracle_tree_digest(new_oracle_map),
+                'estimated_reverify_cpu_minutes': 1,
+                'direction': 'bugfix',
+                'reason': 'regression test',
+            }
+            fp = amendment_signer_fingerprint(amd_dir)
+            approved = approve_oracle_amendment(
+                amd_dir, proposal, base_plan=plan, new_plan=new_plan,
+            )
+            plan_sha = digest(plan)
+            dag_rep = {
+                'schema': 'prism.dag-report/v1',
+                'frozen_commit': frozen_sha,
+                'candidate_commit': frozen_sha,
+                'plan_sha256': plan_sha,
+                'effective_plan_sha256': digest(new_plan),
+                'oracle_tree_sha256': oracle_tree_digest(new_oracle_map),
+                'applied_amendments': [approved],
+                'freeze_verified': False,
+                'executed_works': ['W_digital'],
+                'work_results': {'W_digital': {'measurement': {'checks': {'func_tb': 'Pass'}, 'budget_usage': {'area_um2': 10}, 'artifacts': {}}}},
+                'integration_results': {},
+                'compute_budget_status': {'attempts_used': 1, 'max_attempts': 3, 'hard_stop': False, 'usage_verified': True},
+            }
+            hg1_m = {
+                'schema': 'prism.hg1-manifest/v1', 'project': 'demo', 'epoch': 1,
+                'commit_sha': frozen_sha, 'plan_sha256': plan_sha, 'hg2_closure_items': [],
+            }
+            from prism_core.compute_budget import build_accounting_document
+            ledger.write_bytes(canonical(build_accounting_document(
+                epoch=1, attempts_used=1, attempts_by_work={'W_digital': 1},
+            )))
+            dag_p, hg1_p = root / 'dag.json', root / 'hg1.json'
+            dag_p.write_bytes(canonical(dag_rep))
+            hg1_p.write_bytes(canonical(hg1_m))
+            # PR23-2(b): Non-contract amended plan succeeds even without amended_oracle_revision.
+            out_no_rev = hg2_chip.build_layer0_from_dag(
+                chip, dag_p, hg1_p, budget_ledger=ledger,
+                amendments_folder=amd_dir, expected_signer_fingerprint=fp,
+            )
+            self.assertEqual(len(out_no_rev['layer0']['oracle_amendments']), 1)
+            # PR23-2(a): With amended_oracle_revision AND budget_ledger, no UnboundLocalError.
+            out_with_rev = hg2_chip.build_layer0_from_dag(
+                chip, dag_p, hg1_p, budget_ledger=ledger,
+                amendments_folder=amd_dir, expected_signer_fingerprint=fp,
+                amended_oracle_revision=amd_rev,
+            )
+            self.assertEqual(len(out_with_rev['layer0']['oracle_amendments']), 1)
+            # PR23-8(3): Wrong oracle tree in amended_oracle_revision is rejected by build_layer0_from_dag.
+            with self.assertRaisesRegex(ValueError, 'oracle revision tree differs'):
+                hg2_chip.build_layer0_from_dag(
+                    chip, dag_p, hg1_p, budget_ledger=ledger,
+                    amendments_folder=amd_dir, expected_signer_fingerprint=fp,
+                    amended_oracle_revision=frozen_sha,
+                )
+
+        # PR23-8(2) & PR23-1/6: Real signed verification_release end-to-end hold release + single-fault mutations.
+        with TemporaryDirectory(dir='/tmp') as td:
+            root = Path(td)
+            chip = root / 'chip'
+            amd_dir = root / 'owner'
+            ledger = root / 'epoch.json'
+            fp = amendment_signer_fingerprint(amd_dir)
+            dist_plan = _make_contract_plan()
+            dist_plan['design_contract']['distribution'] = {
+                'repository_id': 77,
+                'signer_sha256': fp,
+                'ledger_path_sha256': sha256(os.fsencode(ledger.resolve())).hexdigest(),
+            }
+            ctrl_in = b'{"ok":true}\n'
+            ctrl_cmd = b'print("ok")\n'
+            frozen_sha = _init_git_repo(chip, {
+                'governance/plan.json': canonical(dist_plan),
+                'verify/run_work.py': ctrl_cmd,
+                'verify/fixtures/in.json': ctrl_in,
+            })
+            g1_meas = {
+                'schema': 'prism.l1-measurement/v1',
+                'blockers': [],
+                'observed_controls': [{
+                    'id': 'c1',
+                    'toolchain_sha256': '1' * 64,
+                    'command': 'verify/run_work.py',
+                    'command_sha256': sha256(ctrl_cmd).hexdigest(),
+                    'input': 'verify/fixtures/in.json',
+                    'input_sha256': sha256(ctrl_in).hexdigest(),
+                }],
+            }
+            item, rep_base, _, arch_base, _, ev_b, doc_b = _build_bundle(
+                dist_plan, values={'0': 11420, '1': 11410, '2': 11400, '3': 11405}, frozen_commit=frozen_sha,
+            )
+            hg1_manifest = {
+                'schema': 'prism.hg1-manifest/v1', 'project': 'demo', 'epoch': 1,
+                'commit_sha': frozen_sha, 'plan_sha256': digest(dist_plan),
+                'design_contract': dist_plan['design_contract'],
+                'design_contract_sha256': digest(dist_plan['design_contract']),
+                'hg2_closure_items': contract_items(dist_plan['design_contract']),
+                'g1_measurement': g1_meas,
+            }
+            rel_out = root / 'release'
+            with patch('prism_runtime.approval.verify_oracle_freeze', return_value={'hg1_manifest_sha256': digest(hg1_manifest)}), \
+                    patch('prism_core.design_contract.verified_calibration', return_value=digest(g1_meas)), \
+                    patch('prism_runtime.release_qualification.initialize', return_value=None), \
+                    patch.object(vr, 'check_toolchain', return_value=None):
+                vr.export(
+                    chip, frozen_sha, frozen_sha, amd_dir, rel_out,
+                    g1_meas, hg1_manifest=hg1_manifest,
+                )
+            with patch.dict(os.environ, {'GIT_INDEX_FILE': str(root / 'rel-index')}):
+                _git(chip, f'--work-tree={rel_out}', 'add', '--all', '--', '.')
+                rel_tree = _git(chip, 'write-tree')
+                rel_tip = _git(chip, 'commit-tree', rel_tree, '-m', 'signed release 0')
+            ctrl_oracle_sha = oracle_tree_digest({'verify/run_work.py': ctrl_cmd, 'verify/fixtures/in.json': ctrl_in})
+
+            def _rebind_oracle(rep_d: dict, arch_d: dict, raw_doc: bytes) -> tuple[dict, dict, bytes]:
+                d_obj = json.loads(raw_doc.decode())
+                d_obj['oracle_tree_sha256'] = ctrl_oracle_sha
+                d_obj['closures'][0]['oracle_tree_sha256'] = ctrl_oracle_sha
+                new_doc_b = canonical(d_obj)
+                new_doc_sha = sha256(new_doc_b).hexdigest()
+                arch_out = deepcopy(arch_d)
+                arch_out['oracle_tree_sha256'] = ctrl_oracle_sha
+                arch_out['nodes']['W_bgr']['files']['prism_review.json']['sha256'] = new_doc_sha
+                arch_out['nodes']['W_bgr']['files']['prism_review.json']['bytes'] = len(new_doc_b)
+                rep_out = deepcopy(rep_d)
+                rep_out['oracle_tree_sha256'] = ctrl_oracle_sha
+                rep_out['work_results']['W_bgr']['measurement']['artifacts']['prism_review.json'] = new_doc_sha
+                rep_out['artifact_manifest_sha256'] = digest(arch_out)
+                return rep_out, arch_out, new_doc_b
+
+            rep_base, arch_base, doc_b = _rebind_oracle(rep_base, arch_base, doc_b)
+            pass_dir = root / 'arch_rel'
+            _write_archive(pass_dir, 'W_bgr', 'vref.dat', ev_b, doc_b, arch_base)
+            rep_rel = {**rep_base, 'freeze_verified': True, 'verification_release': rel_tip, 'repository_id': 77}
+            oid = item['obligation_id']
+            with patch.dict(os.environ, {'PRISM_AMENDMENTS_FOLDER': str(amd_dir)}), \
+                    patch.object(vr, 'remote_head', return_value=rel_tip), \
+                    patch.object(vr, 'check_toolchain', return_value=None):
+                released = reacquire_and_evaluate_obligations(
+                    pass_dir, report=rep_rel, chip_root=chip,
+                    hg1_manifest=hg1_manifest,
+                    amendments_folder=amd_dir,
+                    expected_signer_fingerprint=fp,
+                    prior_statuses={oid: 'hold'},
+                    new_finding_ids=[],
+                )
+                self.assertTrue(released['freeze_verified'])
+                self.assertEqual(released['released_hold_ids'], [oid])
+                self.assertTrue(released['all_next_closed'])
+
+                # New archive releases a prior finding-backed hold deterministically (PR23-1).
+                new_dir = root / 'arch_rel_new'
+                _, rep_new_b, _, arch_new, _, ev_new, doc_new = _build_bundle(
+                    dist_plan, values={'0': 11430, '1': 11420, '2': 11410, '3': 11415}, frozen_commit=frozen_sha,
+                )
+                rep_new_b, arch_new, doc_new = _rebind_oracle(rep_new_b, arch_new, doc_new)
+                _write_archive(new_dir, 'W_bgr', 'vref.dat', ev_new, doc_new, arch_new)
+                rep_new = {**rep_new_b, 'freeze_verified': True, 'verification_release': rel_tip, 'repository_id': 77}
+                rel_new = reacquire_and_evaluate_obligations(
+                    new_dir, report=rep_new, chip_root=chip,
+                    hg1_manifest=hg1_manifest,
+                    amendments_folder=amd_dir,
+                    expected_signer_fingerprint=fp,
+                    prior_statuses={oid: 'hold'},
+                    prior_unresolved_finding_ids=[oid],
+                    prior_archive_manifest_sha256=released['archive_manifest_sha256'],
+                )
+                self.assertEqual(rel_new['released_hold_ids'], [oid])
+                self.assertEqual(rel_new['unresolved_finding_ids'], [])
+
+                # Single-fault mutation 1: verification_release head mismatch.
+                with self.assertRaisesRegex(ValueError, 'verification_release disagrees'):
+                    reacquire_and_evaluate_obligations(
+                        pass_dir, report={**rep_rel, 'verification_release': '0' * 40}, chip_root=chip,
+                        hg1_manifest=hg1_manifest, amendments_folder=amd_dir, expected_signer_fingerprint=fp,
+                    )
+                # Single-fault mutation 2: hg1_manifest g1_measurement mismatch.
+                with self.assertRaisesRegex(ValueError, 'initial qualification differs'):
+                    reacquire_and_evaluate_obligations(
+                        pass_dir, report=rep_rel, chip_root=chip,
+                        hg1_manifest={**hg1_manifest, 'g1_measurement': {**g1_meas, 'observed_controls': []}},
+                        amendments_folder=amd_dir, expected_signer_fingerprint=fp,
+                    )
+                # Single-fault mutation 3: missing freeze_verified on distributed design_contract.
+                rep_no_fv = {k: v for k, v in rep_rel.items() if k != 'freeze_verified'}
+                with self.assertRaisesRegex(ValueError, 'requires freeze_verified=True'):
+                    reacquire_and_evaluate_obligations(
+                        pass_dir, report=rep_no_fv, chip_root=chip,
+                        hg1_manifest=hg1_manifest, amendments_folder=amd_dir, expected_signer_fingerprint=fp,
+                    )
+                rep_no_fv_rel = {k: v for k, v in rep_rel.items() if k not in ('freeze_verified', 'verification_release')}
+                with self.assertRaisesRegex(ValueError, 'explicit freeze_verified'):
+                    reacquire_and_evaluate_obligations(
+                        pass_dir, report=rep_no_fv_rel, chip_root=chip,
+                        hg1_manifest=hg1_manifest, amendments_folder=amd_dir, expected_signer_fingerprint=fp,
+                    )
 
 
 class VerificationBoundaryTests(unittest.TestCase):
@@ -942,19 +1285,38 @@ class VerificationBoundaryTests(unittest.TestCase):
                 }
             },
         }
+        doc_raw = canonical(doc)
+        arch_ok = {
+            'schema': ARTIFACT_MANIFEST_SCHEMA,
+            'frozen_commit': 'a' * 40,
+            'candidate_commit': 'b' * 40,
+            'plan_sha256': digest(plan),
+            'oracle_tree_sha256': 'd' * 64,
+            'nodes': {'W_bgr': {
+                'total_bytes': 9 + len(doc_raw),
+                'files': {
+                    'vref.dat': {'sha256': ev_sha, 'bytes': 9, 'relpath': 'W_bgr/vref.dat'},
+                    'prism_review.json': {'sha256': sha256(doc_raw).hexdigest(), 'bytes': len(doc_raw), 'relpath': 'W_bgr/prism_review.json'},
+                },
+            }},
+        }
         layer0 = {
             'parent_hg1': {'manifest_sha256': '', 'plan_sha256': digest(plan)},
             'worktree_ref': 'b' * 40,
             'oracle_amendments': [],
+            'artifact_manifest_sha256': digest(arch_ok),
             'review_evidence': {
+                'frozen_commit': 'a' * 40,
                 'design_contract': dc,
                 'documents': {'W_bgr': doc},
+                'archive': arch_ok,
                 'obligation_results': {'contract:OBL_VREF': 'closed', 'contract:OBL_LVS': 'closed'},
             },
         }
         vb = summarize_verification_boundary(plan, layer0=layer0)
         self.assertEqual(vb['schema'], VERIFICATION_BOUNDARY_SCHEMA)
         self.assertFalse(_has_float(vb))
+        self.assertEqual(vb['counts']['contract_bound_numeric_total'], 1)
         self.assertEqual(vb['counts']['mechanically_verified_total'], 1)
         self.assertEqual(vb['counts']['mechanically_closed'], 1)
         self.assertEqual(vb['counts']['structural_only_obligations'], 1)
@@ -967,6 +1329,7 @@ class VerificationBoundaryTests(unittest.TestCase):
         self.assertEqual(mech['requirement_id'], 'R_VREF')
         self.assertEqual(mech['valid_measured_condition_count'], 4)
         self.assertEqual(mech['worst_condition'], '3')
+        self.assertEqual(mech['margin_kind'], 'scaled_physical')
         self.assertEqual(mech['worst_margin_scaled'], 12)
         self.assertEqual(type(mech['worst_margin_scaled']), int)
         self.assertEqual(vb['unassessed_or_excluded']['per_corner_interior_gaps'][0]['slice'], {'corner': 'ss'})
@@ -974,18 +1337,133 @@ class VerificationBoundaryTests(unittest.TestCase):
         # Empty dict for non-contract plans.
         self.assertEqual(summarize_verification_boundary({'epoch': 1}), {})
 
-        # P1-4: Stale/unverified obligations never report valid measured counts or margins.
+        # PR23-7 & PR23-9: Pending/stale/foreign-header obligations never enter mechanically_verified_obligations
+        # or report valid measured counts/margins.
         stale_vb = summarize_verification_boundary(
             plan,
             layer0=layer0,
             obligation_results={'contract:OBL_VREF': 'stale', 'contract:OBL_LVS': 'closed'},
         )
-        self.assertEqual(stale_vb['mechanically_verified_obligations'][0]['valid_measured_condition_count'], 0)
-        self.assertNotIn('worst_margin_scaled', stale_vb['mechanically_verified_obligations'][0])
+        self.assertEqual(stale_vb['counts']['mechanically_verified_total'], 0)
+        self.assertEqual(stale_vb['counts']['mechanically_open_or_pending'], 1)
+        pending_entry = stale_vb['unassessed_or_excluded']['pending_or_unverified_numeric_obligations'][0]
+        self.assertEqual(pending_entry['valid_measured_condition_count'], 0)
+        self.assertNotIn('worst_margin_scaled', pending_entry)
 
-        # P2-2: Malformed float values in exclusions never crash summarize_verification_boundary.
+        foreign_l0 = deepcopy(layer0)
+        foreign_l0['review_evidence']['documents']['W_bgr']['candidate_commit'] = 'f' * 40
+        foreign_vb = summarize_verification_boundary(
+            plan, layer0=foreign_l0, obligation_results={'contract:OBL_VREF': 'pending', 'contract:OBL_LVS': 'closed'},
+        )
+        self.assertEqual(foreign_vb['counts']['mechanically_verified_total'], 0)
+        self.assertEqual(
+            foreign_vb['unassessed_or_excluded']['pending_or_unverified_numeric_obligations'][0]['valid_measured_condition_count'],
+            0,
+        )
+
+        # PR23-8(4): Archive sha mismatch and wrong observed_window yield 0 valid measured conditions.
+        bad_arch_l0 = deepcopy(layer0)
+        bad_arch_l0['review_evidence']['archive']['nodes']['W_bgr']['files']['vref.dat']['sha256'] = '0' * 64
+        bad_arch_l0['artifact_manifest_sha256'] = digest(bad_arch_l0['review_evidence']['archive'])
+        self.assertEqual(
+            summarize_verification_boundary(plan, layer0=bad_arch_l0)['mechanically_verified_obligations'][0]['valid_measured_condition_count'],
+            0,
+        )
+        bad_win_l0 = deepcopy(layer0)
+        bad_win_l0['review_evidence']['documents']['W_bgr']['requirements']['R_VREF']['0']['observed_window'] = {
+            'window_kind': 'interval', 'start_scaled': 0, 'end_scaled': 1, 'scale': 1000, 'unit': 'us',
+        }
+        self.assertEqual(
+            summarize_verification_boundary(plan, layer0=bad_win_l0)['mechanically_verified_obligations'][0]['valid_measured_condition_count'],
+            3,
+        )
+        # PR23-8(4): condition-values/v1 vector_sha mismatch yields 0 valid measured conditions.
+        cv_plan = deepcopy(plan)
+        cv_rule = cv_plan['design_contract']['requirements']['R_VREF']
+        cv_rule['evidence'] = 'vref.values.json'
+        cv_rule['evidence_format'] = 'condition-values/v1'
+        cv_doc = deepcopy(doc)
+        for cid in cv_rule['conditions']:
+            cv_doc['requirements']['R_VREF'][cid]['file'] = 'vref.values.json'
+            cv_doc['requirements']['R_VREF'][cid]['contract_sha256'] = digest(cv_rule)
+        cv_doc['plan_sha256'] = digest(cv_plan)
+        cv_doc_raw = canonical(cv_doc)
+        cv_arch = deepcopy(arch_ok)
+        cv_arch['plan_sha256'] = digest(cv_plan)
+        cv_arch['nodes']['W_bgr']['files'] = {
+            'vref.values.json': {'sha256': ev_sha, 'bytes': 9, 'relpath': 'W_bgr/vref.values.json'},
+            'prism_review.json': {'sha256': sha256(cv_doc_raw).hexdigest(), 'bytes': len(cv_doc_raw), 'relpath': 'W_bgr/prism_review.json'},
+        }
+        cv_l0 = {
+            'parent_hg1': {'manifest_sha256': '', 'plan_sha256': digest(cv_plan)},
+            'worktree_ref': 'b' * 40,
+            'oracle_amendments': [],
+            'artifact_manifest_sha256': digest(cv_arch),
+            'review_evidence': {
+                'frozen_commit': 'a' * 40,
+                'design_contract': cv_plan['design_contract'],
+                'documents': {'W_bgr': cv_doc},
+                'archive': cv_arch,
+                'obligation_results': {'contract:OBL_VREF': 'closed', 'contract:OBL_LVS': 'closed'},
+            },
+        }
+        self.assertEqual(
+            summarize_verification_boundary(cv_plan, layer0=cv_l0)['mechanically_verified_obligations'][0]['valid_measured_condition_count'],
+            0,
+        )
+
+        # PR23-11: MC requirement reports worst_violation_margin + margin_kind='mc_violation_count'.
+        mc_plan = deepcopy(plan)
+        mc_rule = mc_plan['design_contract']['requirements']['R_VREF']
+        mc_rule['mode'] = 'mc'
+        mc_rule['mc'] = {
+            'model': 'm1', 'variation': 'mismatch', 'outliers': 'keep',
+            'statistic': 'violations', 'invalid': 'reject',
+            'first_seed': 1, 'samples': 2, 'max_violations': 1,
+        }
+        mc_doc = deepcopy(doc)
+        for cid in mc_rule['conditions']:
+            r_mc = mc_doc['requirements']['R_VREF'][cid]
+            r_mc.pop('value', None)
+            r_mc['contract_sha256'] = digest(mc_rule)
+            r_mc['samples'] = [{'seed': 1, 'valid': True, 'value': 11450}, {'seed': 2, 'valid': True, 'value': 11390 if cid == '3' else 11450}]
+        mc_doc_raw = canonical(mc_doc)
+        mc_arch = deepcopy(arch_ok)
+        mc_arch['plan_sha256'] = digest(mc_plan)
+        mc_arch['nodes']['W_bgr']['files']['prism_review.json'] = {
+            'sha256': sha256(mc_doc_raw).hexdigest(), 'bytes': len(mc_doc_raw), 'relpath': 'W_bgr/prism_review.json',
+        }
+        mc_arch['nodes']['W_bgr']['total_bytes'] = 9 + len(mc_doc_raw)
+        mc_doc['plan_sha256'] = digest(mc_plan)
+        mc_doc_raw = canonical(mc_doc)
+        mc_arch['nodes']['W_bgr']['files']['prism_review.json'] = {
+            'sha256': sha256(mc_doc_raw).hexdigest(), 'bytes': len(mc_doc_raw), 'relpath': 'W_bgr/prism_review.json',
+        }
+        mc_arch['nodes']['W_bgr']['total_bytes'] = 9 + len(mc_doc_raw)
+        mc_l0 = {
+            'parent_hg1': {'manifest_sha256': '', 'plan_sha256': digest(mc_plan)},
+            'worktree_ref': 'b' * 40,
+            'oracle_amendments': [],
+            'artifact_manifest_sha256': digest(mc_arch),
+            'review_evidence': {
+                'frozen_commit': 'a' * 40,
+                'design_contract': mc_plan['design_contract'],
+                'documents': {'W_bgr': mc_doc},
+                'archive': mc_arch,
+                'obligation_results': {'contract:OBL_VREF': 'closed', 'contract:OBL_LVS': 'closed'},
+            },
+        }
+        mc_entry = summarize_verification_boundary(mc_plan, layer0=mc_l0)['mechanically_verified_obligations'][0]
+        self.assertEqual(mc_entry['margin_kind'], 'mc_violation_count')
+        self.assertEqual(mc_entry['worst_violation_margin'], 0)
+        self.assertNotIn('worst_margin_scaled', mc_entry)
+
+        # P2-2 & PR23-12: Malformed float values AND non-list exclusions never crash summarize_verification_boundary.
         float_vb = summarize_verification_boundary({
-            'design_contract': {'requirements': {'R1': {'exclusions': [{'point': {'temp': 85.0}}]}}},
+            'design_contract': {'requirements': {
+                'R1': {'exclusions': [{'point': {'temp': 85.0}}]},
+                'R2': {'exclusions': 123},
+            }},
         })
         self.assertEqual(float_vb['counts']['excluded_boundaries'], 1)
 
@@ -1037,7 +1515,8 @@ class VerificationBoundaryTests(unittest.TestCase):
         rebuilt_req = chip_audit._rebuild_verified_request(facts, files, req['facts'], layer0, models, 'e' * 40, 'c' * 40)
         self.assertEqual(canonical(rebuilt_req), canonical(req))
 
-        # Human HG1 & HG2 review sheets render the verification boundary section in both ja and en.
+        # Human HG1 & HG2 review sheets render the verification boundary section in both ja and en
+        # (PR23-10: HG2 explicitly labels obligation status badges).
         for lang in ('ja', 'en'):
             with display_language(lang):
                 for is_hg1 in (True, False):
@@ -1048,6 +1527,56 @@ class VerificationBoundaryTests(unittest.TestCase):
                     self.assertIn('inapplicable', rendered)
                     self.assertIn('analytic_bound', rendered)
                     self.assertIn('ideal_supply_rail', rendered)
+                    if not is_hg1:
+                        self.assertIn('OBL_VREF (CLOSED)', rendered)
+                fail_ev = deepcopy(layer0['review_evidence'])
+                fail_ev['obligation_results']['contract:OBL_VREF'] = 'failed'
+                rendered_fail = '\n'.join(_contract_tables(fail_ev, False, {**layer0, 'review_evidence': fail_ev}, {}))
+                self.assertIn('OBL_VREF (FAILED)', rendered_fail)
+
+        # PR23-13: 42-requirement contract verification_boundary compaction stays well under 6,000 bytes.
+        big_plan = deepcopy(plan)
+        base_r = deepcopy(big_plan['design_contract']['requirements']['R_VREF'])
+        base_q = deepcopy(big_plan['design_contract']['qualification']['R_VREF'])
+        big_plan['design_contract']['requirements'] = {}
+        big_plan['design_contract']['qualification'] = {}
+        big_plan['design_contract']['obligations'] = []
+        big_obl_res: dict[str, str] = {}
+        for i in range(42):
+            rid_i = f'R_{i:02d}'
+            oid_i = f'OBL_{i:02d}'
+            r_copy = deepcopy(base_r)
+            r_copy['evidence'] = f'ev_{i:02d}.dat'
+            big_plan['design_contract']['requirements'][rid_i] = r_copy
+            big_plan['design_contract']['qualification'][rid_i] = deepcopy(base_q)
+            big_plan['design_contract']['obligations'].append({
+                'id': oid_i, 'node': 'W_bgr', 'check': 'vref_min', 'requirement_id': rid_i,
+                'summary': f'obligation {i}', 'source': 'spec', 'owner': 'o', 'evidence': f'ev_{i:02d}.dat',
+                'criterion': 'min', 'scope': 'all',
+            })
+            big_obl_res[f'contract:{oid_i}'] = 'closed'
+        big_l0 = {
+            'parent_hg1': {'manifest_sha256': '', 'plan_sha256': digest(big_plan)},
+            'worktree_ref': 'b' * 40,
+            'oracle_amendments': [],
+            'review_evidence': {
+                'design_contract': big_plan['design_contract'],
+                'documents': {},
+                'obligation_results': big_obl_res,
+            },
+        }
+        big_manifest = {'schema': 'prism.hg1-manifest/v1', 'commit_sha': 'a' * 40, 'plan_sha256': digest(big_plan), 'hg2_closure_items': []}
+        big_l0['parent_hg1']['manifest_sha256'] = digest(big_manifest)
+        big_files = {
+            'governance/plan.json': canonical(big_plan),
+            'governance/contract.json': canonical({'schema': 'prism.contract/v1'}),
+            'verify/run_work.py': b'print("ok")\n',
+        }
+        big_facts = chip_audit._facts(big_l0, big_files, big_files, big_manifest)
+        big_compacted = chip_audit.compact_facts(big_facts)
+        self.assertEqual(big_compacted['verification_boundary']['counts']['mechanically_verified_total'], 42)
+        vb_bytes = len(canonical(big_compacted['verification_boundary']))
+        self.assertLess(vb_bytes, 6000, f'expected compacted 42-req verification_boundary < 6000 B, got {vb_bytes}')
 
         # compare_review invariance: no extra fields injected into layer0['review_evidence']!
         left_ev = deepcopy(layer0)

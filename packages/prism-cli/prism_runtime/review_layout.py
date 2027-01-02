@@ -669,6 +669,8 @@ def _contract_tables(summary, hg1, layer=None, measurements=None):
         counts = vb['counts']
         unassessed = vb['unassessed_or_excluded']
         mech_items = vb['mechanically_verified_obligations']
+        pending_items = unassessed.get('pending_or_unverified_numeric_obligations', [])
+        all_bound = [*mech_items, *pending_items]
         mech_label = (
             tr('contract.boundary_mech_hg1')
             if hg1
@@ -680,8 +682,13 @@ def _contract_tables(summary, hg1, layer=None, measurements=None):
             )
         )
         mech_targets = ', '.join(
-            f"{text(r['id'])} -> {text(r['requirement_id'])} ({text(r['node'])}.{text(r['check'])})"
-            for r in mech_items
+            (
+                f"{text(r['id'])} -> {text(r['requirement_id'])} ({text(r['node'])}.{text(r['check'])})"
+                if hg1
+                else f"{text(r['id'])} ({text(str(r.get('status', 'pending')).upper())}) -> "
+                     f"{text(r['requirement_id'])} ({text(r['node'])}.{text(r['check'])})"
+            )
+            for r in all_bound
         ) or '—'
         gap_targets = ', '.join(
             (
@@ -703,7 +710,7 @@ def _contract_tables(summary, hg1, layer=None, measurements=None):
             for i in unassessed['active_idealizations']
         ) or '—'
         boundary_rows = [
-            [mech_label, str(counts['mechanically_verified_total']), mech_targets],
+            [mech_label, str(counts.get('contract_bound_numeric_total', counts['mechanically_verified_total'])), mech_targets],
             [tr('contract.boundary_interior_gaps'), str(counts['per_corner_interior_gaps']), gap_targets],
             [tr('contract.boundary_excluded'), str(counts['excluded_boundaries']), excl_targets],
             [tr('contract.boundary_axis_just'), str(counts['endpoint_only_justified_axes']), ax_targets],

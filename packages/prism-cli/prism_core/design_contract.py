@@ -1106,9 +1106,10 @@ def signoff_blockers(plan, report, documents, archive, archive_sha, gds, *, pex_
 
 VERIFICATION_BOUNDARY_SCHEMA = 'prism.verification-boundary/v1'
 VERIFICATION_BOUNDARY_AUTHORITY_RULE = (
-    'mechanically_verified_obligations carry deterministic integer/hash verdicts on their '
-    'planned conditions; AI reviewers must not override closed or failed numeric verdicts on '
-    'those measured points and must focus scrutiny on unassessed_or_excluded, verifier source '
+    'mechanically_verified_obligations carry only completed deterministic integer/hash verdicts '
+    '(status closed or failed) on their planned conditions; AI reviewers must not override closed '
+    'or failed numeric verdicts on those measured points and must focus scrutiny on '
+    'unassessed_or_excluded (including pending_or_unverified_numeric_obligations), verifier source '
     'blind spots, and unmodeled physical hazards.'
 )
 
@@ -1122,6 +1123,75 @@ def _safe_sort_digest(value: Any) -> str:
 
 def _is_hex64_lower(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+
+
+def _is_hex40_lower(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 40 and all(c in '0123456789abcdef' for c in value)
+
+
+def _build_boundary_pseudo_report(
+    plan: dict[str, Any],
+    layer0: dict[str, Any] | None,
+    rev_ev: dict[str, Any],
+    archive: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Validate archive provenance headers against layer0/plan and return pseudo_report for document_matches."""
+    if not isinstance(archive, dict):
+        return None
+    arch_sha = _safe_sort_digest(archive)
+    if not _is_hex64_lower(arch_sha):
+        return None
+    if isinstance(layer0, dict) and layer0.get('artifact_manifest_sha256'):
+        if layer0['artifact_manifest_sha256'] != arch_sha:
+            return None
+    arch_frozen = archive.get('frozen_commit')
+    arch_cand = archive.get('candidate_commit')
+    arch_plan = archive.get('plan_sha256')
+    arch_oracle = archive.get('oracle_tree_sha256')
+    if not (_is_hex40_lower(arch_frozen) and _is_hex40_lower(arch_cand)
+            and _is_hex64_lower(arch_plan) and _is_hex64_lower(arch_oracle)):
+        return None
+    if _is_hex40_lower(rev_ev.get('frozen_commit')) and rev_ev['frozen_commit'] != arch_frozen:
+        return None
+    if isinstance(layer0, dict):
+        wt_ref = str(layer0.get('worktree_ref') or '').strip()
+        cand_tail = wt_ref.rsplit('@', 1)[-1].strip() if '@' in wt_ref else wt_ref
+        if _is_hex40_lower(cand_tail) and cand_tail != arch_cand:
+            return None
+        parent_hg1 = layer0.get('parent_hg1')
+        parent_plan = parent_hg1.get('plan_sha256') if isinstance(parent_hg1, dict) else None
+        if _is_hex64_lower(parent_plan) and parent_plan != arch_plan:
+            return None
+    oracle_amendments = layer0.get('oracle_amendments') if isinstance(layer0, dict) else None
+    eff_plan = arch_plan
+    if isinstance(oracle_amendments, list) and oracle_amendments:
+        for amd in reversed(oracle_amendments):
+            if isinstance(amd, dict) and _is_hex64_lower(amd.get('new_plan_sha256')):
+                eff_plan = amd['new_plan_sha256']
+                break
+        last_amd = oracle_amendments[-1]
+        if isinstance(last_amd, dict) and _is_hex64_lower(last_amd.get('new_oracle_tree_sha256')):
+            if last_amd['new_oracle_tree_sha256'] != arch_oracle:
+                return None
+    elif 'schema' in plan:
+        plan_sha = _safe_sort_digest(plan)
+        if _is_hex64_lower(plan_sha) and plan_sha != arch_plan:
+            return None
+    if _is_hex64_lower(rev_ev.get('effective_plan_sha256')):
+        eff_plan = rev_ev['effective_plan_sha256']
+    if _is_hex64_lower(rev_ev.get('oracle_tree_sha256')) and rev_ev['oracle_tree_sha256'] != arch_oracle:
+        return None
+    pseudo_report = {
+        'frozen_commit': arch_frozen,
+        'candidate_commit': arch_cand,
+        'plan_sha256': arch_plan,
+        'effective_plan_sha256': eff_plan,
+        'oracle_tree_sha256': arch_oracle,
+        'artifact_manifest_sha256': arch_sha,
+    }
+    if not archive_matches(archive, pseudo_report, arch_sha):
+        return None
+    return pseudo_report
 
 
 def summarize_verification_boundary(
@@ -1155,6 +1225,7 @@ def summarize_verification_boundary(
     docs: dict[str, Any] = raw_docs if isinstance(raw_docs, dict) else {}
     raw_archive = rev_ev.get('archive')
     archive: dict[str, Any] | None = raw_archive if isinstance(raw_archive, dict) else None
+    pseudo_report = _build_boundary_pseudo_report(plan, layer0, rev_ev, archive)
 
     unlinked_warnings = unlinked_obligation_warnings(plan)
     flagged_unlinked_ids = {
@@ -1164,6 +1235,7 @@ def summarize_verification_boundary(
     }
 
     mechanically_verified: list[dict[str, Any]] = []
+    pending_numeric: list[dict[str, Any]] = []
     structural_only: list[dict[str, Any]] = []
     seen_obligation_ids: set[str] = set()
 
@@ -1202,6 +1274,7 @@ def summarize_verification_boundary(
                 else None
             )
             status = eff_obl_results.get(oid, 'pending')
+            is_mc = 'mc' in rule
             entry: dict[str, Any] = {
                 'obligation_id': oid,
                 'id': raw_id,
@@ -1220,13 +1293,15 @@ def summarize_verification_boundary(
             }
             doc = docs.get(node)
             if isinstance(doc, dict):
-                if status in ('stale', 'unverified'):
-                    entry['valid_measured_condition_count'] = 0
-                elif (
-                    rule.get('evidence') != 'prism_review.json'
-                    and doc.get('schema') == 'prism.review-measurements/v1'
-                    and doc.get('node') == node
+                if (
+                    status in ('stale', 'unverified')
+                    or pseudo_report is None
+                    or archive is None
+                    or rule.get('evidence') == 'prism_review.json'
+                    or not document_matches(doc, node, pseudo_report)
                 ):
+                    entry['valid_measured_condition_count'] = 0
+                else:
                     raw_doc_reqs = doc.get('requirements')
                     doc_reqs: dict[str, Any] = raw_doc_reqs if isinstance(raw_doc_reqs, dict) else {}
                     raw_rows = doc_reqs.get(rid)
@@ -1242,7 +1317,7 @@ def summarize_verification_boundary(
                         except (KeyError, TypeError, ValueError):
                             vector_sha = None
                     arch_sha: str | None = None
-                    if archive is not None and isinstance(rule.get('evidence'), str):
+                    if isinstance(rule.get('evidence'), str):
                         raw_an = archive.get('nodes')
                         arch_nodes: dict[str, Any] = raw_an if isinstance(raw_an, dict) else {}
                         raw_anode = arch_nodes.get(node)
@@ -1250,7 +1325,13 @@ def summarize_verification_boundary(
                         raw_af = arch_node.get('files')
                         arch_files: dict[str, Any] = raw_af if isinstance(raw_af, dict) else {}
                         arch_meta = arch_files.get(rule['evidence'])
-                        if isinstance(arch_meta, dict) and _is_hex64_lower(arch_meta.get('sha256')):
+                        if (
+                            isinstance(arch_meta, dict)
+                            and arch_meta.get('relpath') == f"{node}/{rule['evidence']}"
+                            and type(arch_meta.get('bytes')) is int
+                            and arch_meta['bytes'] > 0
+                            and _is_hex64_lower(arch_meta.get('sha256'))
+                        ):
                             arch_sha = arch_meta['sha256']
                     approved_ideals = (
                         [i for i in rule['idealizations'] if type(i) is str]
@@ -1259,7 +1340,7 @@ def summarize_verification_boundary(
                     )
                     valid_count = 0
                     margins: dict[str, int] = {}
-                    if rule_sha is not None:
+                    if rule_sha is not None and arch_sha is not None:
                         for cid in sorted(conds):
                             row = rows.get(cid)
                             if not isinstance(row, dict) or row.get('valid') is not True:
@@ -1271,7 +1352,7 @@ def summarize_verification_boundary(
                                 continue
                             if rule.get('evidence_format') == 'condition-values/v1' and row_sha != vector_sha:
                                 continue
-                            if archive is not None and row_sha != arch_sha:
+                            if row_sha != arch_sha:
                                 continue
                             used = row.get('idealizations')
                             if not isinstance(used, list) or not all(
@@ -1287,7 +1368,7 @@ def summarize_verification_boundary(
                                     continue
                                 margin = (
                                     statistics(rule, row.get('samples'))
-                                    if 'mc' in rule
+                                    if is_mc
                                     else _margin(rule, row.get('value'))
                                 )
                             except (KeyError, TypeError, ValueError):
@@ -1299,8 +1380,16 @@ def summarize_verification_boundary(
                     if margins:
                         worst_cid = min(margins, key=lambda k: (margins[k], k))
                         entry['worst_condition'] = worst_cid
-                        entry['worst_margin_scaled'] = margins[worst_cid]
-            mechanically_verified.append(entry)
+                        if is_mc:
+                            entry['margin_kind'] = 'mc_violation_count'
+                            entry['worst_violation_margin'] = margins[worst_cid]
+                        else:
+                            entry['margin_kind'] = 'scaled_physical'
+                            entry['worst_margin_scaled'] = margins[worst_cid]
+            if status in ('closed', 'failed'):
+                mechanically_verified.append(entry)
+            else:
+                pending_numeric.append(entry)
         elif (
             'requirement_id' not in item
             and item.get('non_numeric_kind') in NON_NUMERIC_OBLIGATION_KINDS
@@ -1326,7 +1415,9 @@ def summarize_verification_boundary(
         if not isinstance(rule_obj, dict):
             continue
         r_node = str(rule_obj.get('node') or '')
-        for excl in rule_obj.get('exclusions') or ():
+        raw_excl = rule_obj.get('exclusions')
+        excl_iter = raw_excl if isinstance(raw_excl, list) else ()
+        for excl in excl_iter:
             if not isinstance(excl, dict):
                 continue
             excluded_boundaries.append({
@@ -1364,7 +1455,7 @@ def summarize_verification_boundary(
     per_corner_gaps = continuous_endpoint_warnings(plan)
     mech_closed = sum(1 for r in mechanically_verified if r['status'] == 'closed')
     mech_failed = sum(1 for r in mechanically_verified if r['status'] == 'failed')
-    mech_open = len(mechanically_verified) - mech_closed - mech_failed
+    mech_open = len(pending_numeric)
 
     return {
         'schema': VERIFICATION_BOUNDARY_SCHEMA,
@@ -1372,6 +1463,7 @@ def summarize_verification_boundary(
         'authority_rule': VERIFICATION_BOUNDARY_AUTHORITY_RULE,
         'mechanically_verified_obligations': mechanically_verified,
         'unassessed_or_excluded': {
+            'pending_or_unverified_numeric_obligations': pending_numeric,
             'per_corner_interior_gaps': per_corner_gaps,
             'excluded_boundaries': excluded_boundaries,
             'endpoint_only_justified_axes': endpoint_justified_axes,
@@ -1380,6 +1472,7 @@ def summarize_verification_boundary(
             'unlinked_obligations': unlinked_warnings,
         },
         'counts': {
+            'contract_bound_numeric_total': len(mechanically_verified) + len(pending_numeric),
             'mechanically_verified_total': len(mechanically_verified),
             'mechanically_closed': mech_closed,
             'mechanically_failed': mech_failed,

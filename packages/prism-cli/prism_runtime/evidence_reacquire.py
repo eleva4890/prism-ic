@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import secrets
 import stat
 from typing import Any
 
@@ -24,9 +25,22 @@ from .oracle_tree import oracle_tree_digest
 OBLIGATION_REACQUISITION_SCHEMA = 'prism.obligation-reacquisition/v1'
 PRIOR_HOLDS_ENVELOPE_SCHEMA = 'prism.obligation-hold-input/v1'
 _REACQ_TRANSITION_KEYS = frozenset({
-    'prior_statuses', 'new_finding_ids', 'transitions',
+    'prior_statuses', 'new_finding_ids', 'unresolved_finding_ids', 'transitions',
     'remaining_open_ids', 'released_hold_ids', 'all_next_closed',
 })
+
+
+def _validate_id_list(raw: Any, label: str) -> set[str]:
+    if not isinstance(raw, list):
+        raise ValueError(f'{label} must be a list of non-empty strings')
+    out: set[str] = set()
+    for fid in raw:
+        if not isinstance(fid, str) or not fid.strip():
+            raise ValueError(f'invalid entry in {label}: {fid!r}')
+        if fid in out:
+            raise ValueError(f'duplicate obligation_id in {label}: {fid!r}')
+        out.add(fid)
+    return out
 
 
 def _validate_status_map(raw: Any, label: str, *, allow_empty: bool = False) -> dict[str, str]:
@@ -44,21 +58,58 @@ def _validate_status_map(raw: Any, label: str, *, allow_empty: bool = False) -> 
     return out
 
 
-def parse_prior_hold_input(doc: Any) -> tuple[dict[str, str], set[str]]:
-    """Parse prior obligation/hold statuses (and optional new_finding_ids) fail-closed."""
+def parse_prior_hold_context(
+    doc: Any,
+    *,
+    expected_frozen_commit: str | None = None,
+    expected_plan_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Parse prior obligation/hold statuses, carried findings, and provenance fail-closed."""
     if not isinstance(doc, dict):
         raise ValueError('prior holds input must be a JSON object')
     if doc.get('schema') == OBLIGATION_REACQUISITION_SCHEMA:
+        doc_frozen = commit_sha(doc.get('frozen_commit'))
+        doc_cand = commit_sha(doc.get('candidate_commit'))
+        doc_plan = hex_digest(doc.get('plan_sha256'), 'prior_holds.plan_sha256')
+        doc_arch = hex_digest(doc.get('archive_manifest_sha256'), 'prior_holds.archive_manifest_sha256')
+        if expected_frozen_commit is not None and doc_frozen != expected_frozen_commit:
+            raise ValueError('prior reacquisition frozen_commit disagrees with current report')
+        if expected_plan_sha256 is not None and doc_plan != expected_plan_sha256:
+            raise ValueError('prior reacquisition plan_sha256 disagrees with current report')
+        if 'results' not in doc:
+            raise ValueError(f'{OBLIGATION_REACQUISITION_SCHEMA} missing results')
+        results_map = _validate_status_map(doc['results'], 'results', allow_empty=False)
         if _REACQ_TRANSITION_KEYS.intersection(doc) and 'next_results' not in doc:
             raise ValueError(
                 f'{OBLIGATION_REACQUISITION_SCHEMA} carries hold transition fields without next_results'
             )
-        source_key = 'next_results' if 'next_results' in doc else 'results'
-        if source_key not in doc:
-            raise ValueError(f'{OBLIGATION_REACQUISITION_SCHEMA} missing {source_key}')
-        return _validate_status_map(doc[source_key], source_key, allow_empty=False), set()
-    if 'prior_statuses' in doc or 'new_finding_ids' in doc:
-        extra = set(doc) - {'schema', 'prior_statuses', 'new_finding_ids'}
+        if 'next_results' in doc:
+            next_map = _validate_status_map(doc['next_results'], 'next_results', allow_empty=False)
+            if set(next_map) != set(results_map):
+                raise ValueError('prior reacquisition next_results key set disagrees with results')
+            prior_map = next_map
+        else:
+            prior_map = results_map
+        carried: set[str] = set()
+        if 'unresolved_finding_ids' in doc:
+            carried = _validate_id_list(doc['unresolved_finding_ids'], 'unresolved_finding_ids')
+        elif 'new_finding_ids' in doc:
+            carried = _validate_id_list(doc['new_finding_ids'], 'new_finding_ids')
+        return {
+            'prior_statuses': prior_map,
+            'new_finding_ids': set(),
+            'prior_unresolved_finding_ids': carried,
+            'resolved_finding_ids': set(),
+            'prior_archive_manifest_sha256': doc_arch,
+            'prior_candidate_commit': doc_cand,
+        }
+    envelope_markers = ('prior_statuses', 'new_finding_ids', 'unresolved_finding_ids', 'resolved_finding_ids')
+    if any(k in doc for k in envelope_markers):
+        allowed_env = {
+            'schema', 'prior_statuses', 'new_finding_ids', 'unresolved_finding_ids',
+            'resolved_finding_ids', 'prior_archive_manifest_sha256', 'prior_candidate_commit',
+        }
+        extra = set(doc) - allowed_env
         if extra:
             raise ValueError(f'unexpected keys in prior holds envelope: {sorted(extra)}')
         if 'schema' in doc and doc['schema'] != PRIOR_HOLDS_ENVELOPE_SCHEMA:
@@ -66,19 +117,55 @@ def parse_prior_hold_input(doc: Any) -> tuple[dict[str, str], set[str]]:
         if 'prior_statuses' not in doc:
             raise ValueError('prior holds envelope requires prior_statuses')
         prior_map = _validate_status_map(doc['prior_statuses'], 'prior_statuses', allow_empty=True)
-        findings: set[str] = set()
-        if 'new_finding_ids' in doc:
-            raw_findings = doc['new_finding_ids']
-            if not isinstance(raw_findings, list):
-                raise ValueError('new_finding_ids must be a list of non-empty strings')
-            for fid in raw_findings:
-                if not isinstance(fid, str) or not fid.strip():
-                    raise ValueError(f'invalid entry in new_finding_ids: {fid!r}')
-                if fid in findings:
-                    raise ValueError(f'duplicate obligation_id in new_finding_ids: {fid!r}')
-                findings.add(fid)
-        return prior_map, findings
-    return _validate_status_map(doc, 'prior_holds', allow_empty=True), set()
+        new_findings = _validate_id_list(doc['new_finding_ids'], 'new_finding_ids') if 'new_finding_ids' in doc else set()
+        unresolved = (
+            _validate_id_list(doc['unresolved_finding_ids'], 'unresolved_finding_ids')
+            if 'unresolved_finding_ids' in doc else set()
+        )
+        resolved = (
+            _validate_id_list(doc['resolved_finding_ids'], 'resolved_finding_ids')
+            if 'resolved_finding_ids' in doc else set()
+        )
+        overlap = sorted(resolved & new_findings)
+        if overlap:
+            raise ValueError(f'obligation_id cannot appear in both resolved_finding_ids and new_finding_ids: {overlap}')
+        prior_arch: str | None = None
+        if 'prior_archive_manifest_sha256' in doc:
+            prior_arch = hex_digest(doc['prior_archive_manifest_sha256'], 'prior_archive_manifest_sha256')
+        prior_cand: str | None = None
+        if 'prior_candidate_commit' in doc:
+            prior_cand = commit_sha(doc['prior_candidate_commit'])
+        return {
+            'prior_statuses': prior_map,
+            'new_finding_ids': new_findings,
+            'prior_unresolved_finding_ids': unresolved,
+            'resolved_finding_ids': resolved,
+            'prior_archive_manifest_sha256': prior_arch,
+            'prior_candidate_commit': prior_cand,
+        }
+    return {
+        'prior_statuses': _validate_status_map(doc, 'prior_holds', allow_empty=True),
+        'new_finding_ids': set(),
+        'prior_unresolved_finding_ids': set(),
+        'resolved_finding_ids': set(),
+        'prior_archive_manifest_sha256': None,
+        'prior_candidate_commit': None,
+    }
+
+
+def parse_prior_hold_input(
+    doc: Any,
+    *,
+    expected_frozen_commit: str | None = None,
+    expected_plan_sha256: str | None = None,
+) -> tuple[dict[str, str], set[str]]:
+    """Parse prior obligation/hold statuses (and optional finding IDs) fail-closed."""
+    ctx = parse_prior_hold_context(
+        doc,
+        expected_frozen_commit=expected_frozen_commit,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return ctx['prior_statuses'], set(ctx['new_finding_ids']) | set(ctx['prior_unresolved_finding_ids'])
 
 
 def _expected_node_artifacts(report: dict[str, Any]) -> dict[str, dict[str, str]]:
@@ -306,6 +393,10 @@ def reacquire_and_evaluate_obligations(
     amended_oracle_revision: str | None = None,
     prior_statuses: dict[str, str] | None = None,
     new_finding_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    prior_unresolved_finding_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    resolved_finding_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    prior_archive_manifest_sha256: str | None = None,
+    prior_candidate_commit: str | None = None,
 ) -> dict[str, Any]:
     """Re-hash external archive bytes and evaluate obligations against the frozen/amended plan.
 
@@ -316,8 +407,19 @@ def reacquire_and_evaluate_obligations(
         raise ValueError('report must be a mapping')
     if new_finding_ids is not None and prior_statuses is None:
         raise ValueError('new_finding_ids requires prior_statuses')
-    if new_finding_ids is not None and not isinstance(new_finding_ids, (set, list, tuple)):
-        raise ValueError('new_finding_ids must be a set, list, or tuple of obligation_id strings')
+    if (prior_unresolved_finding_ids is not None or resolved_finding_ids is not None) and prior_statuses is None:
+        raise ValueError('finding IDs require prior_statuses')
+    for lbl, val in (
+        ('new_finding_ids', new_finding_ids),
+        ('prior_unresolved_finding_ids', prior_unresolved_finding_ids),
+        ('resolved_finding_ids', resolved_finding_ids),
+    ):
+        if val is not None and not isinstance(val, (set, list, tuple)):
+            raise ValueError(f'{lbl} must be a set, list, or tuple of obligation_id strings')
+    if prior_archive_manifest_sha256 is not None:
+        prior_archive_manifest_sha256 = hex_digest(prior_archive_manifest_sha256, 'prior_archive_manifest_sha256')
+    if prior_candidate_commit is not None:
+        prior_candidate_commit = commit_sha(prior_candidate_commit)
 
     frozen = commit_sha(report.get('frozen_commit'))
     candidate = commit_sha(report.get('candidate_commit'))
@@ -397,6 +499,7 @@ def reacquire_and_evaluate_obligations(
         else:
             unverified_ids.append(oid)
 
+    freeze_verified = report.get('freeze_verified') is True
     out: dict[str, Any] = {
         'schema': OBLIGATION_REACQUISITION_SCHEMA,
         'frozen_commit': frozen,
@@ -404,6 +507,7 @@ def reacquire_and_evaluate_obligations(
         'plan_sha256': plan_sha,
         'oracle_tree_sha256': oracle_sha,
         'archive_manifest_sha256': art_info['manifest_sha256'],
+        'freeze_verified': freeze_verified,
         'verified_files': art_info['verified_files'],
         'results': results,
         'closed_ids': closed_ids,
@@ -422,35 +526,70 @@ def reacquire_and_evaluate_obligations(
         for oid in sorted(checked_prior):
             if oid not in results:
                 raise ValueError(f'unknown obligation_id in prior_statuses: {oid!r}')
-        finding_set: set[str] = set()
-        if new_finding_ids is not None:
-            for fid in new_finding_ids:
+
+        def _check_ids(raw_ids: set[str] | list[str] | tuple[str, ...] | None, label: str) -> set[str]:
+            parsed: set[str] = set()
+            if raw_ids is None:
+                return parsed
+            for fid in raw_ids:
                 if not isinstance(fid, str) or not fid.strip():
-                    raise ValueError(f'invalid entry in new_finding_ids: {fid!r}')
-                if fid in finding_set:
-                    raise ValueError(f'duplicate obligation_id in new_finding_ids: {fid!r}')
+                    raise ValueError(f'invalid entry in {label}: {fid!r}')
+                if fid in parsed:
+                    raise ValueError(f'duplicate obligation_id in {label}: {fid!r}')
                 if fid not in results:
-                    raise ValueError(f'unknown obligation_id in new_finding_ids: {fid!r}')
-                finding_set.add(fid)
+                    raise ValueError(f'unknown obligation_id in {label}: {fid!r}')
+                parsed.add(fid)
+            return parsed
+
+        finding_set = _check_ids(new_finding_ids, 'new_finding_ids')
+        prior_unresolved_set = _check_ids(prior_unresolved_finding_ids, 'prior_unresolved_finding_ids')
+        resolved_set = _check_ids(resolved_finding_ids, 'resolved_finding_ids')
+        overlap = sorted(resolved_set & finding_set)
+        if overlap:
+            raise ValueError(f'obligation_id cannot appear in both resolved_finding_ids and new_finding_ids: {overlap}')
+
+        archive_changed = (
+            prior_archive_manifest_sha256 is not None
+            and prior_archive_manifest_sha256 != art_info['manifest_sha256']
+        )
+        carried_unresolved = (prior_unresolved_set - resolved_set) if not archive_changed else set()
+
         transitions: dict[str, dict[str, Any]] = {}
         next_results: dict[str, str] = {}
         released_hold_ids: list[str] = []
         remaining_open_ids: list[str] = []
+        unresolved_out: set[str] = set()
+        blocked_unfrozen = False
         for item in eval_items:
             oid = item['obligation_id']
             measured_st = results[oid]
-            has_finding = oid in finding_set
+            has_new_finding = oid in finding_set
+            has_carried_finding = oid in carried_unresolved
+            effective_finding = has_new_finding or has_carried_finding
             prior_st = checked_prior.get(oid)
             base_prior = prior_st if prior_st is not None else measured_st
+            same_archive_locked_hold = (
+                prior_archive_manifest_sha256 is not None
+                and not archive_changed
+                and prior_st == 'hold'
+                and oid not in resolved_set
+            )
             next_st = apply_audit_finding_to_hold(
                 base_prior,
-                new_finding_present=has_finding,
+                new_finding_present=effective_finding,
                 closure_result=measured_st,
             )
+            if same_archive_locked_hold and next_st == 'closed':
+                next_st = 'hold'
+            if not freeze_verified and prior_st == 'hold' and next_st == 'closed':
+                next_st = 'hold'
+                blocked_unfrozen = True
+            if effective_finding and next_st == 'hold':
+                unresolved_out.add(oid)
             transitions[oid] = {
                 'prior_status': prior_st,
                 'measured_status': measured_st,
-                'new_finding_present': has_finding,
+                'new_finding_present': effective_finding,
                 'next_status': next_st,
             }
             next_results[oid] = next_st
@@ -460,6 +599,9 @@ def reacquire_and_evaluate_obligations(
                 remaining_open_ids.append(oid)
         out['prior_statuses'] = checked_prior
         out['new_finding_ids'] = sorted(finding_set)
+        out['unresolved_finding_ids'] = sorted(unresolved_out)
+        if blocked_unfrozen:
+            out['hold_release_blocked_unfrozen'] = True
         out['transitions'] = transitions
         out['next_results'] = next_results
         out['released_hold_ids'] = released_hold_ids
@@ -478,7 +620,7 @@ _ARCHIVE_BLOCKER_PREFIXES = (
 
 def _read_regular_external_json(root_path: Path, path: Path) -> Any:
     require_external(root_path, path)
-    o_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    o_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     try:
         fd = os.open(path, o_flags)
     except OSError as exc:
@@ -494,26 +636,85 @@ def _read_regular_external_json(root_path: Path, path: Path) -> Any:
     return parse_json(raw)
 
 
-def _write_regular_external_json(root_path: Path, path: Path, doc: dict[str, Any]) -> None:
-    require_external(root_path, path)
-    if path.is_symlink():
-        raise ValueError(f'reacquire output path cannot be a symlink: {path}')
-    path.parent.mkdir(parents=True, exist_ok=True)
-    o_flags = (
-        os.O_CREAT | os.O_TRUNC | os.O_WRONLY
-        | getattr(os, 'O_NOFOLLOW', 0)
-        | getattr(os, 'O_NONBLOCK', 0)
+def _validate_reacquire_output_target(
+    root_path: Path,
+    out_path: Path,
+    *,
+    forbidden_files: tuple[Path | None, ...] = (),
+    forbidden_dirs: tuple[Path | None, ...] = (),
+) -> None:
+    require_external(root_path, out_path)
+    if out_path.is_symlink():
+        raise ValueError(f'reacquire output path cannot be a symlink: {out_path}')
+    cand_resolved = out_path.parent.resolve(strict=False) / out_path.name
+    out_resolved = out_path.resolve(strict=False)
+    for inp in forbidden_files:
+        if inp is None:
+            continue
+        inp_res = inp.resolve(strict=False)
+        if cand_resolved == inp_res or out_resolved == inp_res:
+            raise ValueError(f'reacquire output path cannot overwrite input file: {out_path}')
+        if out_path.exists() and inp.exists():
+            try:
+                if os.path.samestat(os.lstat(out_path), os.stat(inp)):
+                    raise ValueError(f'reacquire output path aliases input file: {out_path}')
+            except OSError:
+                pass
+    for d in forbidden_dirs:
+        if d is None:
+            continue
+        d_res = d.resolve(strict=False)
+        if (
+            cand_resolved == d_res
+            or cand_resolved.is_relative_to(d_res)
+            or out_resolved == d_res
+            or out_resolved.is_relative_to(d_res)
+        ):
+            raise ValueError(f'reacquire output path cannot lie inside protected directory: {out_path}')
+    if out_path.exists():
+        st = os.lstat(out_path)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'reacquire output path must be a regular file: {out_path}')
+        if st.st_nlink != 1:
+            raise ValueError(f'reacquire output path cannot be a hardlink alias: {out_path}')
+
+
+def _write_regular_external_json(
+    root_path: Path,
+    path: Path,
+    doc: dict[str, Any],
+    *,
+    forbidden_files: tuple[Path | None, ...] = (),
+    forbidden_dirs: tuple[Path | None, ...] = (),
+) -> None:
+    _validate_reacquire_output_target(
+        root_path, path, forbidden_files=forbidden_files, forbidden_dirs=forbidden_dirs,
     )
-    fd = os.open(path, o_flags, 0o600)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f'.{path.name}.tmp-{secrets.token_hex(8)}'
+    o_flags = (
+        os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        | getattr(os, 'O_NOFOLLOW', 0)
+    )
+    fd = os.open(tmp_path, o_flags, 0o600)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f'reacquire output path must be a regular file: {path}')
+            raise ValueError(f'temporary reacquire output is not a regular file: {tmp_path}')
         os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            fd = -1
+            stream.write(canonical(doc) + b'\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, path)
     except BaseException:
-        os.close(fd)
+        if fd >= 0:
+            os.close(fd)
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
         raise
-    with os.fdopen(fd, 'wb') as stream:
-        stream.write(canonical(doc) + b'\n')
 
 
 def attach_layer0_reacquisition(
@@ -541,6 +742,13 @@ def attach_layer0_reacquisition(
     require_external(root_path, dag_report_path)
     require_external(root_path, hg1_manifest_path)
 
+    forbidden_files = (dag_report_path, hg1_manifest_path, prior_holds_path)
+    forbidden_dirs = (artifacts_dir, amendments_folder)
+    if reacquire_out is not None:
+        _validate_reacquire_output_target(
+            root_path, reacquire_out, forbidden_files=forbidden_files, forbidden_dirs=forbidden_dirs,
+        )
+
     layer0 = layer0_report.get('layer0')
     if not isinstance(layer0, dict):
         raise ValueError('layer0_report missing layer0 mapping')
@@ -548,15 +756,26 @@ def attach_layer0_reacquisition(
         if str(blocker).startswith(_ARCHIVE_BLOCKER_PREFIXES):
             raise ValueError(f'cannot emit obligation reacquisition when archive verification failed: {blocker}')
 
-    prior_statuses: dict[str, str] | None = None
-    new_finding_ids: set[str] | None = None
-    if prior_holds_path is not None:
-        prior_statuses, new_finding_ids = parse_prior_hold_input(
-            _read_regular_external_json(root_path, prior_holds_path),
-        )
-
     dag_report = load_json(dag_report_path)
     hg1_manifest = load_json(hg1_manifest_path)
+
+    hold_ctx: dict[str, Any] = {
+        'prior_statuses': None,
+        'new_finding_ids': None,
+        'prior_unresolved_finding_ids': None,
+        'resolved_finding_ids': None,
+        'prior_archive_manifest_sha256': None,
+        'prior_candidate_commit': None,
+    }
+    if prior_holds_path is not None:
+        frozen = commit_sha(dag_report.get('frozen_commit'))
+        plan_sha = hex_digest(dag_report.get('plan_sha256'), 'report.plan_sha256')
+        hold_ctx = parse_prior_hold_context(
+            _read_regular_external_json(root_path, prior_holds_path),
+            expected_frozen_commit=frozen,
+            expected_plan_sha256=plan_sha,
+        )
+
     reacq_doc = reacquire_and_evaluate_obligations(
         artifacts_dir,
         report=dag_report,
@@ -565,8 +784,12 @@ def attach_layer0_reacquisition(
         amendments_folder=amendments_folder,
         expected_signer_fingerprint=expected_signer_fingerprint,
         amended_oracle_revision=amended_oracle_revision,
-        prior_statuses=prior_statuses,
-        new_finding_ids=new_finding_ids,
+        prior_statuses=hold_ctx['prior_statuses'],
+        new_finding_ids=hold_ctx['new_finding_ids'],
+        prior_unresolved_finding_ids=hold_ctx['prior_unresolved_finding_ids'],
+        resolved_finding_ids=hold_ctx['resolved_finding_ids'],
+        prior_archive_manifest_sha256=hold_ctx['prior_archive_manifest_sha256'],
+        prior_candidate_commit=hold_ctx['prior_candidate_commit'],
     )
 
     rev_ev = layer0.get('review_evidence')
@@ -587,7 +810,10 @@ def attach_layer0_reacquisition(
             )
 
     if reacquire_out is not None:
-        _write_regular_external_json(root_path, reacquire_out, reacq_doc)
+        _write_regular_external_json(
+            root_path, reacquire_out, reacq_doc,
+            forbidden_files=forbidden_files, forbidden_dirs=forbidden_dirs,
+        )
 
     layer0_report['obligation_reacquisition'] = reacq_doc
     layer0_report['obligation_reacquisition_sha256'] = digest(reacq_doc)

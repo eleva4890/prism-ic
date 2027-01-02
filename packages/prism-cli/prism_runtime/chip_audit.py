@@ -3,6 +3,7 @@ import ast
 from collections import Counter
 from hashlib import sha256
 import re
+from typing import Any
 
 from prism_core.assurance import independent_reviewer
 from prism_core.canonical import canonical, commit_sha, digest, hex_digest
@@ -417,15 +418,83 @@ def compact_facts(facts):
                     sha256=digest(traces), counts={k: len(v) for k, v in traces.items()})
     packet = dict(facts, original_layer0_sha256=facts['layer0_sha256'], layer0=summary, omitted_samples=omitted)
     if 'verification_boundary' in facts:
-        slim_vb = deepcopy(facts['verification_boundary'])
-        unassessed = slim_vb.get('unassessed_or_excluded')
-        if isinstance(unassessed, dict):
-            for bucket in ('per_corner_interior_gaps', 'unlinked_obligations'):
-                entries = unassessed.get(bucket)
-                if isinstance(entries, list):
-                    for item in entries:
-                        if isinstance(item, dict):
-                            item.pop('message', None)
+        raw_vb = facts['verification_boundary']
+        raw_un = raw_vb.get('unassessed_or_excluded') if isinstance(raw_vb.get('unassessed_or_excluded'), dict) else {}
+
+        def _compact_obl_list(items: Any) -> dict[str, dict[str, Any]]:
+            out_map: dict[str, dict[str, Any]] = {}
+            if not isinstance(items, list):
+                return out_map
+            for r in items:
+                if not isinstance(r, dict):
+                    continue
+                oid = str(r.get('obligation_id') or r.get('id') or '')
+                entry_c: dict[str, Any] = {
+                    'r': r.get('requirement_id'),
+                    's': r.get('status'),
+                }
+                if 'valid_measured_condition_count' in r:
+                    entry_c['m'] = r['valid_measured_condition_count']
+                if 'worst_condition' in r:
+                    entry_c['wc'] = r['worst_condition']
+                if 'worst_margin_scaled' in r:
+                    entry_c['wm'] = r['worst_margin_scaled']
+                elif 'worst_violation_margin' in r:
+                    entry_c['wvm'] = r['worst_violation_margin']
+                out_map[oid] = entry_c
+            return out_map
+
+        def _group_counts_by_req(items: Any, key_field: str) -> dict[str, Any]:
+            grouped: dict[str, list[str]] = {}
+            if not isinstance(items, list):
+                return {}
+            for r in items:
+                if not isinstance(r, dict):
+                    continue
+                rid_k = str(r.get('requirement_id') or '')
+                val = str(r.get(key_field) or '')
+                if rid_k:
+                    grouped.setdefault(rid_k, []).append(val)
+            return {k: sorted(set(v)) if key_field != 'justification' else len(v) for k, v in sorted(grouped.items())}
+
+        slim_gaps = []
+        for g in raw_un.get('per_corner_interior_gaps') or ():
+            if isinstance(g, dict):
+                slim_gaps.append({k: v for k, v in g.items() if k != 'message'})
+        slim_unlinked = []
+        for u in raw_un.get('unlinked_obligations') or ():
+            if isinstance(u, dict):
+                slim_unlinked.append({k: v for k, v in u.items() if k != 'message'})
+        slim_struct = {
+            str(s.get('obligation_id') or s.get('id') or ''): [s.get('non_numeric_kind'), s.get('status')]
+            for s in (raw_un.get('structural_only_obligations') or ())
+            if isinstance(s, dict)
+        }
+        slim_vb: dict[str, Any] = {
+            'schema': raw_vb.get('schema'),
+            'contract_schema': raw_vb.get('contract_schema'),
+            'authority_rule': raw_vb.get('authority_rule'),
+            'reference': 'layer0.review_evidence.design_contract',
+            'counts': raw_vb.get('counts', {}),
+            'mechanically_verified_obligations': _compact_obl_list(raw_vb.get('mechanically_verified_obligations')),
+            'unassessed_or_excluded': {
+                'pending_or_unverified_numeric_obligations': _compact_obl_list(
+                    raw_un.get('pending_or_unverified_numeric_obligations'),
+                ),
+                'per_corner_interior_gaps': slim_gaps,
+                'excluded_boundary_counts_by_req': _group_counts_by_req(
+                    raw_un.get('excluded_boundaries'), 'justification',
+                ),
+                'endpoint_justified_axes_by_req': _group_counts_by_req(
+                    raw_un.get('endpoint_only_justified_axes'), 'axis',
+                ),
+                'active_idealizations_by_req': _group_counts_by_req(
+                    raw_un.get('active_idealizations'), 'idealization',
+                ),
+                'structural_only_obligations': slim_struct,
+                'unlinked_obligations': slim_unlinked,
+            },
+        }
         packet['original_verification_boundary_sha256'] = facts['verification_boundary_sha256']
         packet['verification_boundary'] = slim_vb
         packet['verification_boundary_sha256'] = digest(slim_vb)
@@ -814,11 +883,12 @@ def audit_request(facts, files, sources, models, engine, ci):
                        'qualification, amendments and individual obligations. Compare domain boundaries, invalid samples, '
                        'controls, model interpretations and actual physical assumptions to the measured coverage. '
                        'When facts.verification_boundary is present, treat mechanically_verified_obligations as '
-                       'deterministic integer/hash verdicts on their planned conditions: do not re-judge closed or '
-                       'failed numeric limits on those measured points; focus audit scrutiny on '
-                       'facts.verification_boundary.unassessed_or_excluded (interior gaps, excluded boundaries, '
-                       'endpoint-justified axes, active idealizations, structural-only and unlinked obligations), '
-                       'verifier source blind spots, and unmodeled physical hazards. '
+                       'completed deterministic integer/hash verdicts (closed or failed only) on their planned '
+                       'conditions: do not re-judge those measured points; focus audit scrutiny on '
+                       'facts.verification_boundary.unassessed_or_excluded (pending_or_unverified_numeric_obligations, '
+                       'interior gaps, excluded boundaries, endpoint-justified axes, active idealizations, '
+                       'structural-only and unlinked obligations), verifier source blind spots, and unmodeled '
+                       'physical hazards. '
                        'Distinguish replay, re-extraction and independent methods. Missing source or evidence is unknown, '
                        'never proof of absence. For every finding set basis to "counterexample" (concrete violation) or '
                        '"insufficient_evidence" (omitted source or data). For unwaived findings set waiver_id to null '
