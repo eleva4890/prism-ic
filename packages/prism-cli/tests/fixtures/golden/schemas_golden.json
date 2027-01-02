@@ -35,7 +35,7 @@
      "work_convergence_ok"
     ],
     "required": ["model", "snapshot_sha256", "verdict", "requires_repo_edit", "steelman_summary", "work_convergence_ok", "concerns"],
-    "sha256": "b8f094aea2569316752fce89f540e1524c85b5b44aab30c9ce64a130b76288c2"
+    "sha256": "0813808d0f5d4b7fb6314f50b2cb0fe8b05f3d287954e46820e9cfac9a2232ce"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -69,7 +69,6 @@
         "id": {"maxLength": 48, "minLength": 1, "type": "string"},
         "node": {"maxLength": 64, "minLength": 1, "type": "string"},
         "rationale": {"maxLength": 240, "minLength": 1, "type": "string"},
-        "requirement_id": {"maxLength": 48, "minLength": 1, "type": "string"},
         "summary": {"maxLength": 240, "minLength": 1, "type": "string"}
        },
        "required": ["id", "node", "check", "summary", "rationale"],
@@ -147,7 +146,7 @@
     "title": "PRISM Stage-2 ChallengerReview",
     "type": "object"
    },
-   "sha256": "de08c7d391bab3c2c59ecac5d1b813c8c59733df3faf99c837888fefaf2a5dda"
+   "sha256": "45542944f9b36b23aa8e66065a364a99139b29fad4355cbe835d2cd760f9a108"
   },
   "critic_review": {
    "bound": {
@@ -165,7 +164,7 @@
      "verdict"
     ],
     "required": ["model", "snapshot_sha256", "verdict", "requires_repo_edit", "p0_loopholes", "p1_findings", "macro_guards_verified", "rationale"],
-    "sha256": "5fc8aa4b1a344b82641287ba098162477aaf1cff73cb2d255548b83582141b0b"
+    "sha256": "3bf53ea49330b2805f05f339ab76190ea1ef9b494530e85207659c222d0eb084"
    },
    "json": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -179,7 +178,6 @@
         "id": {"maxLength": 48, "minLength": 1, "type": "string"},
         "node": {"maxLength": 64, "minLength": 1, "type": "string"},
         "rationale": {"maxLength": 240, "minLength": 1, "type": "string"},
-        "requirement_id": {"maxLength": 48, "minLength": 1, "type": "string"},
         "summary": {"maxLength": 240, "minLength": 1, "type": "string"}
        },
        "required": ["id", "node", "check", "summary", "rationale"],
@@ -283,7 +281,7 @@
     "title": "PRISM Stage-2 Cross-Vendor CriticReview",
     "type": "object"
    },
-   "sha256": "ead057ad22f79f4515b265f6ec39a16970d0775d0b17075cf1dd3443e103f900"
+   "sha256": "36ea14240241c9f247ca931bc310e9ff9bbf3f6008f60355578952b0c652ca17"
   },
   "edv_ballot": {
    "bound": {

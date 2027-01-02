@@ -10,6 +10,11 @@ Pure functional core module (zero I/O, zero floats, 100% chip/PDK-agnostic):
 from typing import Any
 
 from .canonical import canonical, digest
+from .obligations import (
+    measurement_window_consistent,
+    observation_window_matches,
+    sibling_check_counts,
+)
 
 ASSUMPTIONS_SCHEMA = 'prism.assumptions/v1'
 ASSUMPTIONS_REPORT_SCHEMA = 'prism.assumptions-report/v1'
@@ -99,6 +104,7 @@ def evaluate_assumptions_against_measurements(
     work_results: dict[str, Any],
     integration_results: dict[str, Any],
     requirements=None, review_documents=None,
+    contract_schema: str | None = None,
     valid_works: set[str] | frozenset[str] | None = None,
     valid_nodes: set[str] | frozenset[str] | None = None,
     epoch: int | None = None,
@@ -108,6 +114,7 @@ def evaluate_assumptions_against_measurements(
     RB1-03: Unverified (unmeasured or non-integer) assumptions are fail-closed (`ok=False`).
     """
     validated = validate_assumptions(doc, valid_works=valid_works, valid_nodes=valid_nodes, epoch=epoch)
+    counts_by_nc = sibling_check_counts(requirements) if isinstance(requirements, dict) else {}
     stale_works: set[str] = set()
     violations: list[dict[str, Any]] = []
     verified: list[dict[str, Any]] = []
@@ -131,12 +138,26 @@ def evaluate_assumptions_against_measurements(
             values: list[int] = []
             for sid, rule in applicable:
                 rows = ((review_documents or {}).get(v_node) or {}).get('requirements', {}).get(sid, {})
-                if ('mc' in rule or rule['unit'] != item['unit'] or not isinstance(rows, dict)
-                        or set(rows) != set(rule['conditions']) or any(
-                            not isinstance(row, dict) or row.get('valid') is not True
-                            or type(row.get('value')) is not int
-                            or digest(row.get('point')) != digest(rule['conditions'][cid])
-                            or row.get('contract_sha256') != digest(rule) for cid, row in rows.items())):
+                sib_cnt = counts_by_nc.get((v_node, str(rule.get('check') or '')), 1)
+                if (
+                    (contract_schema == 'prism.design-contract/v2' and 'observation_window' not in rule)
+                    or not measurement_window_consistent(rule, sid, meas, sibling_count=sib_cnt)
+                    or 'mc' in rule or rule['unit'] != item['unit'] or not isinstance(rows, dict)
+                    or set(rows) != set(rule['conditions']) or any(
+                        not isinstance(row, dict) or row.get('valid') is not True
+                        or type(row.get('value')) is not int
+                        or digest(row.get('point')) != digest(rule['conditions'][cid])
+                        or row.get('contract_sha256') != digest(rule)
+                        or not observation_window_matches(rule.get('observation_window'), row.get('observed_window'))
+                        or not measurement_window_consistent(
+                            rule, sid, meas,
+                            sibling_count=sib_cnt,
+                            row_observed_window=row.get('observed_window'),
+                            check_row=True,
+                        )
+                        for cid, row in rows.items()
+                    )
+                ):
                     values.clear()
                     break
                 values.extend(row['value'] for row in rows.values())

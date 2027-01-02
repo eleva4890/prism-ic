@@ -19,8 +19,16 @@ def is_v2_contract(plan: dict[str, Any]) -> bool:
     return isinstance(dc, dict) and dc.get('schema') == 'prism.design-contract/v2'
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f'non-standard JSON constant: {token}')
+
+
+def _escape_json_key(key: str) -> str:
+    return key.replace('\\', '\\\\').replace('.', '\\.').replace('[', '\\[').replace(']', '\\]')
+
+
 def _load_json_strict(raw: bytes) -> Any | None:
-    """Parse JSON rejecting duplicate object keys; return None if invalid."""
+    """Parse JSON rejecting duplicate object keys and NaN/Infinity; return None if invalid."""
     def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         obj: dict[str, Any] = {}
         for k, v in pairs:
@@ -30,13 +38,47 @@ def _load_json_strict(raw: bytes) -> Any | None:
         return obj
 
     try:
-        return json.loads(raw.decode('utf-8'), object_pairs_hook=_no_dups)
+        return json.loads(
+            raw.decode('utf-8'),
+            object_pairs_hook=_no_dups,
+            parse_constant=_reject_json_constant,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None
 
 
+def _all_json_leaf_keys(raw: bytes) -> list[str] | None:
+    """Return sorted escaped leaf key paths for a JSON object/array (strict parse)."""
+    obj = _load_json_strict(raw)
+    if obj is None or not isinstance(obj, (dict, list)):
+        return None
+    keys: set[str] = set()
+
+    def _walk(node: Any, prefix: str) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                ek = _escape_json_key(str(k))
+                sub = f'{prefix}.{ek}' if prefix else ek
+                if isinstance(v, (dict, list)) and v:
+                    _walk(v, sub)
+                else:
+                    keys.add(sub)
+        elif isinstance(node, list):
+            for idx, v in enumerate(node):
+                sub = f'{prefix}[{idx}]' if prefix else f'[{idx}]'
+                if isinstance(v, (dict, list)) and v:
+                    _walk(v, sub)
+                else:
+                    keys.add(sub)
+        elif prefix:
+            keys.add(prefix)
+
+    _walk(obj, '')
+    return sorted(keys)
+
+
 def _changed_json_keys(good_raw: bytes, bad_raw: bytes) -> list[str] | None:
-    """Return sorted leaf key paths differing between two JSON objects/arrays (strict types, no dup keys)."""
+    """Return sorted escaped leaf key paths differing between two JSON objects/arrays."""
     g_obj = _load_json_strict(good_raw)
     b_obj = _load_json_strict(bad_raw)
     if g_obj is None or b_obj is None:
@@ -51,7 +93,8 @@ def _changed_json_keys(good_raw: bytes, bad_raw: bytes) -> list[str] | None:
             return
         if isinstance(a, dict):
             for k in set(a) | set(b):
-                sub = f'{prefix}.{k}' if prefix else str(k)
+                ek = _escape_json_key(str(k))
+                sub = f'{prefix}.{ek}' if prefix else ek
                 if k not in a or k not in b:
                     keys.add(sub)
                 else:
@@ -78,6 +121,7 @@ def fixture_stimulus_diff(
 ) -> dict[str, Any]:
     """Build deterministic semantic stimulus diff between good/baseline and bad control overlays."""
     good_map = good_overlay or {}
+    eff_has_good = (good_overlay is not None) if has_good_baseline is None else has_good_baseline
     all_paths = sorted(set(good_map) | set(bad_overlay))
     changed_files: list[str] = []
     changed_json: dict[str, list[str]] = {}
@@ -91,6 +135,17 @@ def fixture_stimulus_diff(
             continue
         is_json = rel.lower().endswith('.json')
         if g_raw is None:
+            if is_json and not eff_has_good:
+                jkeys = _all_json_leaf_keys(b_raw or b'')
+                if jkeys is None:
+                    changed_files.append(rel)
+                    json_parse_failed.append(rel)
+                    preview_lines.append(f'+{rel} (invalid JSON)')
+                elif jkeys:
+                    changed_files.append(rel)
+                    changed_json[rel] = jkeys
+                    preview_lines.append(f'+{rel}: keys={",".join(jkeys[:16])}')
+                continue
             changed_files.append(rel)
             if is_json:
                 added_or_deleted_json.append(rel)
@@ -115,7 +170,7 @@ def fixture_stimulus_diff(
                     json_parse_failed.append(rel)
                 preview_lines.append(f'~{rel} ({len(g_raw)}->{len(b_raw)} B)')
     return {
-        'has_good_baseline': (good_overlay is not None) if has_good_baseline is None else has_good_baseline,
+        'has_good_baseline': eff_has_good,
         'changed_files': changed_files,
         'changed_json_keys': changed_json,
         'json_parse_failed': json_parse_failed,
@@ -359,12 +414,10 @@ def verify_and_collect_sensitivity(
         good_job = jobs_by_key.get((wid, check_id, 'good'))
         if good_job is not None:
             diff = fixture_stimulus_diff(good_job.fixture, bad_job.fixture, has_good_baseline=True)
-            baseline_nonempty = True
         else:
             # For negative_only works, diff bad fixture against committed workspace baseline.
             baseline = {rel: run.files[rel] for rel in bad_job.fixture if rel in run.files}
             diff = fixture_stimulus_diff(baseline, bad_job.fixture, has_good_baseline=False)
-            baseline_nonempty = bool(baseline)
         try:
             expected_set, allow_extra = expected_fn(run, wid, check_id)
             fault_files, fault_keys = read_fault_spec(run.files, wid, check_id)
@@ -378,9 +431,7 @@ def verify_and_collect_sensitivity(
             else list(run.results[wid].get('bad_failed_checks') or [])
         )
         label = f'{wid}/{check_id or "whole_work"}'
-        has_baseline = (good_job is not None) or (
-            baseline_nonempty and (strict_v2 or fault_files is not None or fault_keys is not None)
-        )
+        has_baseline = (good_job is not None) or strict_v2 or fault_files is not None or fault_keys is not None
         verified_rids: list[str] = []
         if wid not in run.failures:
             scoping_err = _check_fault_scoping(
@@ -441,11 +492,9 @@ def verify_integration_sensitivity(
     """Enforce causal stimulus diff and expected_fail_checks for integration controls."""
     if good_overlay is not None:
         diff = fixture_stimulus_diff(good_overlay, bad_overlay, has_good_baseline=True)
-        baseline_nonempty = True
     else:
         baseline = {rel: files[rel] for rel in bad_overlay if rel in files}
         diff = fixture_stimulus_diff(baseline, bad_overlay, has_good_baseline=False)
-        baseline_nonempty = bool(baseline)
     try:
         fault_files, fault_keys = read_fault_spec(files, iid, None)
         expected = _read_expected_fail_checks(files, iid)
@@ -467,9 +516,7 @@ def verify_integration_sensitivity(
         unexpected = sorted(obs_set - expected)
         if missing or unexpected:
             return f'integration {iid} bad fixture failed checks mismatch (missing={missing}, unexpected={unexpected})'
-    has_baseline = (good_overlay is not None) or (
-        baseline_nonempty and (strict_v2 or fault_files is not None or fault_keys is not None)
-    )
+    has_baseline = (good_overlay is not None) or strict_v2 or fault_files is not None or fault_keys is not None
     scoping_err = _check_fault_scoping(
         f'{iid}/whole_integration', diff,
         has_baseline=has_baseline,
@@ -512,15 +559,58 @@ def merge_cached_sensitivity(
     return sensitivity
 
 
+def find_unverified_window_requirements(
+    plan: dict[str, Any],
+    sensitivity: list[dict[str, Any]],
+    *,
+    tested_nodes: set[str] | None = None,
+) -> list[str]:
+    """Return v2 interval/instant requirements on tested nodes never exercised by any fault control."""
+    if not is_v2_contract(plan):
+        return []
+    reqs = (plan.get('design_contract') or {}).get('requirements')
+    if not isinstance(reqs, dict):
+        return []
+    verified: set[str] = set()
+    for row in sensitivity:
+        if not isinstance(row, dict):
+            continue
+        for key in ('verified_window_requirements', 'verified_window_requirements_negative_only'):
+            vals = row.get(key)
+            if isinstance(vals, list):
+                verified.update(str(v) for v in vals if isinstance(v, str))
+    unverified: list[str] = []
+    for rid, rule in sorted(reqs.items()):
+        if not isinstance(rule, dict):
+            continue
+        if tested_nodes is not None and rule.get('node') not in tested_nodes:
+            continue
+        obs_win = rule.get('observation_window')
+        if isinstance(obs_win, dict) and obs_win.get('window_kind') in ('interval', 'instant'):
+            if rid not in verified:
+                unverified.append(str(rid))
+    return sorted(unverified)
+
+
 def attach_sensitivity_output(
     out: dict[str, Any],
     sensitivity: list[dict[str, Any]],
     *,
     include_sensitivity: bool,
+    plan: dict[str, Any] | None = None,
+    tested_nodes: set[str] | None = None,
 ) -> dict[str, Any]:
     if include_sensitivity:
         out['sensitivity_summary'] = sensitivity
         out['sensitivity_sha256'] = digest(sensitivity)
+    if plan is not None:
+        unverified_win = find_unverified_window_requirements(plan, sensitivity, tested_nodes=tested_nodes)
+        if unverified_win:
+            out['unverified_window_requirements'] = unverified_win
+            out['window_coverage_warnings'] = [
+                f'v2 windowed requirement {rid} was not exercised by any fault control target_checks'
+                for rid in unverified_win
+            ]
     return out
 
 

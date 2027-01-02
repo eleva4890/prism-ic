@@ -151,6 +151,11 @@ def _hermetic_env(
         path_parts.append(str(lean_bin))
     # Intentionally omit packages/prism-cli/.venv/bin to match GitHub Actions PATH.
     path_parts.extend(['/usr/local/bin', '/usr/bin', '/bin'])
+    # Force Git to reject implicit passwd/hostname author synthesis (matches ubuntu-24.04 CI runners
+    # where ~/.gitconfig is absent and runner's GECOS full name is empty).
+    gitconfig = tmp_home / '.gitconfig'
+    if not gitconfig.exists():
+        gitconfig.write_text('[user]\n\tuseConfigOnly = true\n', encoding='utf-8')
     real_home = Path.home()
     env: dict[str, str] = {
         'PATH': ':'.join(path_parts),
@@ -160,10 +165,6 @@ def _hermetic_env(
         'LC_ALL': 'C.UTF-8',
         'GIT_TERMINAL_PROMPT': '0',
         'GIT_CONFIG_NOSYSTEM': '1',
-        'GIT_AUTHOR_NAME': 'prism-ci',
-        'GIT_AUTHOR_EMAIL': 'prism-ci@example.invalid',
-        'GIT_COMMITTER_NAME': 'prism-ci',
-        'GIT_COMMITTER_EMAIL': 'prism-ci@example.invalid',
         'TERM': 'dumb',
     }
     # Preserve read-only caches so offline npm/uv checks still resolve cached artifacts.
@@ -366,6 +367,23 @@ def check_structural_hazards(report: Report, cli_python: Path, tmp_home: Path, t
         report.add('PASS', 'hazard:umask-077-probe')
     else:
         report.add('FAIL', 'hazard:umask-077-probe', _tail(probe_proc.stdout + '\n' + probe_proc.stderr))
+
+    herm_env = _hermetic_env(tmp_home, tmp_gh, toolchain_bin)
+    with tempfile.TemporaryDirectory(prefix='prism-git-id-probe-') as git_td:
+        init_proc = _run(['git', 'init', '-q', git_td], env=herm_env, timeout=15)
+        id_proc = (
+            _run(['git', '-C', git_td, 'commit', '--allow-empty', '-m', 'probe'], env=herm_env, timeout=15)
+            if init_proc.returncode == 0
+            else init_proc
+        )
+    if init_proc.returncode == 0 and id_proc.returncode == 128:
+        report.add('PASS', 'hazard:git-identity-hermetic', 'unconfigured git commit fails with rc=128')
+    else:
+        report.add(
+            'FAIL',
+            'hazard:git-identity-hermetic',
+            f'expected rc=128 for unconfigured git commit, got init={init_proc.returncode} commit={id_proc.returncode}: {_tail(id_proc.stderr, 10)}',
+        )
 
     if shutil.which('bwrap'):
         bwrap_proc = _run(

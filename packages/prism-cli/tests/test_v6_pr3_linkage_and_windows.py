@@ -822,16 +822,35 @@ class V6Pr3ObservationWindowAndCausalControlTests(unittest.TestCase):
             fault_files=['design.JSON'], fault_keys=None, strict_v2=True,
         ) or '')
 
-        # P1-4: v2 cache key schema bumped to v3 (distinct from v1 v2 key so pre-PR3 v2 caches miss).
+        # P1-4: v2 cache key schema bumped to v3 (distinct from v1 v2 key even on the EXACT same v2 plan).
         files_k, compiled_k = _sh_droop_control_files(plan), {'works': {'W_sh': {'bind_upstream_works': []}}}
-        k_v2 = _compute_work_control_cache_key('W_sh', files_k[0], plan, compiled_k, check_mode='full')
-        plan_v1_k = _droop_plan(schema='prism.design-contract/v1', include_window=False)
-        k_v1 = _compute_work_control_cache_key('W_sh', files_k[0], plan_v1_k, compiled_k, check_mode='full')
-        self.assertEqual(len(k_v2), 64)
-        self.assertNotEqual(k_v2, k_v1)
+        plan_v2_key = deepcopy(plan)
+        k_schema_v3 = _compute_work_control_cache_key('W_sh', files_k[0], plan_v2_key, compiled_k, check_mode='full')
+        # Mutating only schema v2->v1 produces identical governance_semantic.design_contract_sha256 only if we patch digest;
+        # instead verify the exact dict hashed by _compute_work_control_cache_key uses schema v3 for v2 and v2 for v1.
+        from unittest.mock import patch
+        seen_schemas: list[str] = []
+        import prism_runtime.pre_hg1_cache_keys as _ck_mod
+        _orig_ck_digest = _ck_mod.digest
 
-        # P2-6: Static requirement rejects non-static observed_windows.
-        plan_static = _droop_plan(observation_window={'window_kind': 'static'})
+        def _capture_digest(obj):
+            if isinstance(obj, dict) and str(obj.get('schema', '')).startswith('prism.pre-hg1-work-cache-key/'):
+                seen_schemas.append(obj['schema'])
+            return _orig_ck_digest(obj)
+
+        with patch.object(_ck_mod, 'digest', side_effect=_capture_digest):
+            _compute_work_control_cache_key('W_sh', files_k[0], plan, compiled_k, check_mode='full')
+            plan_v1_k = _droop_plan(schema='prism.design-contract/v1', include_window=False)
+            _compute_work_control_cache_key('W_sh', files_k[0], plan_v1_k, compiled_k, check_mode='full')
+        self.assertEqual(len(k_schema_v3), 64)
+        self.assertEqual(seen_schemas, ['prism.pre-hg1-work-cache-key/v3', 'prism.pre-hg1-work-cache-key/v2'])
+
+        # P2-6: Static requirement rejects non-static observed_windows and requires explicit reason in v2.
+        plan_static_bare = _droop_plan(observation_window={'window_kind': 'static'})
+        with self.assertRaisesRegex(ValueError, 'reason'):
+            validate_contract(plan_static_bare)
+        plan_static = _droop_plan(observation_window={'window_kind': 'static', 'reason': 'DC operating point metric'})
+        validate_contract(plan_static)
         meas_ok = {'checks': {'droop_max': 'Pass', 'offset_ok': 'Pass'}, 'observed_windows': {'R_DROOP': _droop_window()}}
         meas_bad = {'checks': {'droop_max': 'Fail', 'offset_ok': 'Pass'}, 'observed_windows': {'R_DROOP': _droop_window()}}
         err_st, rids_st = _check_v2_target_inversion_and_windows(
@@ -840,6 +859,12 @@ class V6Pr3ObservationWindowAndCausalControlTests(unittest.TestCase):
         )
         self.assertIn('non-static', err_st or '')
         self.assertEqual(rids_st, [])
+
+        # PR22-5(c): v2 obligation rejects unknown fields.
+        plan_extra_obl = deepcopy(plan)
+        plan_extra_obl['design_contract']['obligations'][0]['extra_field'] = 1
+        with self.assertRaisesRegex(ValueError, 'unknown obligation fields'):
+            validate_contract(plan_extra_obl)
 
     def test_v2_controls_enforce_window_fault_keys_no_allow_extra_and_inversion(self):
         plan = _droop_plan()
@@ -913,10 +938,10 @@ class V6Pr3ObservationWindowAndCausalControlTests(unittest.TestCase):
         self.assertFalse(res_inv['passed'])
         self.assertIn('good control fixture failed required check', res_inv['results']['W_sh']['detail'])
 
-        # 7. Two windowed requirements sharing (W_sh, droop_max) cannot rely on check-name key alone.
+        # 7. Two windowed requirements sharing (W_sh, droop_max) with IDENTICAL windows
+        # still cannot rely on check-name key alone (PR22-5b).
         plan_amb = deepcopy(plan)
         r2 = deepcopy(plan_amb['design_contract']['requirements']['R_DROOP'])
-        r2['observation_window'] = _droop_window(2000, 2002000, 1, 'ns')
         plan_amb['design_contract']['requirements']['R_DROOP_2'] = r2
         files_amb, budget, compiled = _sh_droop_control_files(
             plan_amb, expected_fail_doc=ef_ok, window_key='droop_max',
@@ -1045,6 +1070,251 @@ class V6Pr3ObservationWindowAndCausalControlTests(unittest.TestCase):
         res_i_nwin = probe_integration_oracle_controls(integ_files_no_win, integ_plan, 'a' * 40, timeout=15)
         self.assertFalse(res_i_nwin['passed'])
         self.assertIn('observed_windows', res_i_nwin['detail'])
+
+    def test_pr22_review_regressions_pivot_assumptions_consistency_schema_and_sensitivity(self):
+        from prism_core.assumptions import ASSUMPTIONS_SCHEMA, evaluate_assumptions_against_measurements
+        from prism_core.chip_epoch import extract_chip_pivot_witnesses
+        from prism_core.pre_hg1_ralplan import _validate_hg2_closure_items
+        from prism_core.schemas import export_json_schema
+        from prism_runtime.control_sensitivity import _changed_json_keys, _load_json_strict
+
+        # PR22-1: Wrong or missing observed_window must disqualify Epoch EarlyPivot counterexamples
+        # (both primary and independent rows) and mark assumptions UNVERIFIED.
+        plan = _droop_plan()
+        item, report, docs, archive, extra = _droop_bundle(plan)
+        rule = plan['design_contract']['requirements']['R_DROOP']
+        for cid in rule['conditions']:
+            docs['W_sh']['requirements']['R_DROOP'][cid]['value'] = 3000
+        # Also test independent row window mismatch.
+        plan_ind = deepcopy(plan)
+        plan_ind['design_contract']['requirements']['R_DROOP'].update(
+            independent_method='second_solver',
+            independent_cmd='verify/run_ind.py',
+        )
+        item_i, report_i, docs_i, archive_i, _ = _droop_bundle(plan_ind)
+        rule_i = plan_ind['design_contract']['requirements']['R_DROOP']
+        for cid in rule_i['conditions']:
+            docs_i['W_sh']['requirements']['R_DROOP'][cid]['value'] = 3000
+            docs_i['W_sh']['requirements']['R_DROOP'][cid]['contract_sha256'] = digest(rule_i)
+            docs_i['W_sh']['requirements']['R_DROOP'][cid]['independent'] = {
+                'method': 'second_solver',
+                'command': 'verify/run_ind.py',
+                'contract_sha256': digest(rule_i),
+                'point': rule_i['conditions'][cid],
+                'idealizations': [],
+                'valid': True,
+                'value': 3000,
+                'file': 'droop.dat',
+                'sha256': docs_i['W_sh']['requirements']['R_DROOP'][cid]['sha256'],
+                'input_sha256': docs_i['W_sh']['requirements']['R_DROOP'][cid]['sha256'],
+                'observed_window': _droop_window(0, 1000, 1, 'ns'),
+            }
+        # First verify wrong primary window is disqualified.
+        docs_wrong_p = deepcopy(docs)
+        for cid in rule['conditions']:
+            docs_wrong_p['W_sh']['requirements']['R_DROOP'][cid]['observed_window'] = _droop_window(0, 1000, 1, 'ns')
+        l0_wrong = {
+            'layer0_ci': {
+                'hg1_freeze_intact': True,
+                'worktree_ref': 'b' * 40,
+                'artifact_manifest_sha256': report['artifact_manifest_sha256'],
+                'parent_hg1': {'plan_sha256': report['plan_sha256']},
+                'nodes': [{'id': 'W_sh', 'pex_post_sim': 'FAIL (droop_max)'}],
+                'review_evidence': {
+                    'frozen_commit': 'a' * 40,
+                    'design_contract': plan['design_contract'],
+                    'design_contract_sha256': digest(plan['design_contract']),
+                    'documents': docs_wrong_p,
+                    'archive': archive,
+                },
+            },
+        }
+        piv_wrong = extract_chip_pivot_witnesses(l0_wrong)
+        self.assertFalse(piv_wrong['eligible'])
+        self.assertTrue(any('wrong_observation_window' in d for d in piv_wrong['disqualifiers']), piv_wrong)
+
+        l0_ind_wrong = {
+            'layer0_ci': {
+                'hg1_freeze_intact': True,
+                'worktree_ref': 'b' * 40,
+                'artifact_manifest_sha256': report_i['artifact_manifest_sha256'],
+                'parent_hg1': {'plan_sha256': report_i['plan_sha256']},
+                'nodes': [{'id': 'W_sh', 'pex_post_sim': 'FAIL (droop_max)'}],
+                'review_evidence': {
+                    'frozen_commit': 'a' * 40,
+                    'design_contract': plan_ind['design_contract'],
+                    'design_contract_sha256': digest(plan_ind['design_contract']),
+                    'documents': docs_i,
+                    'archive': archive_i,
+                },
+            },
+        }
+        piv_ind_wrong = extract_chip_pivot_witnesses(l0_ind_wrong)
+        self.assertFalse(piv_ind_wrong['eligible'])
+        self.assertTrue(any('invalid_independent_counterexample' in d for d in piv_ind_wrong['disqualifiers']), piv_ind_wrong)
+
+        # Matching window qualifies as EarlyPivot witness.
+        l0_ok_piv = deepcopy(l0_wrong)
+        l0_ok_piv['layer0_ci']['review_evidence']['documents'] = docs
+        piv_ok = extract_chip_pivot_witnesses(l0_ok_piv)
+        self.assertTrue(piv_ok['eligible'], piv_ok)
+
+        # Assumptions evaluation returns UNVERIFIED on wrong observed_window.
+        asm_doc = {
+            'schema': ASSUMPTIONS_SCHEMA,
+            'epoch': 1,
+            'assumptions': [{
+                'id': 'A1', 'work': 'W_sh', 'parameter': 'droop', 'assumed_value': 2,
+                'bound': 'max', 'unit': 'mV', 'verified_by_node': 'W_sh', 'verified_metric': 'droop_uv',
+                'rationale': 'leakage assumption',
+            }],
+        }
+        asm_wrong = evaluate_assumptions_against_measurements(
+            asm_doc,
+            work_results=report['work_results'],
+            integration_results={},
+            requirements=plan['design_contract']['requirements'],
+            review_documents=docs_wrong_p,
+            contract_schema='prism.design-contract/v2',
+        )
+        self.assertEqual(len(asm_wrong['unverified']), 1)
+        self.assertEqual(asm_wrong['verified'], [])
+
+        # PR22-2: Contradictory measurement['observed_windows'] vs prism_review.json row observed_window.
+        item_c, report_c, docs_c, archive_c, extra_c = _droop_bundle(plan)
+        report_c['work_results']['W_sh']['measurement']['observed_windows'] = {
+            'R_DROOP': _droop_window(0, 1000, 1, 'ns'),
+        }
+        self.assertEqual(
+            closure_status(
+                item_c, report=report_c, documents=docs_c, archive=archive_c,
+                archive_sha=report_c['artifact_manifest_sha256'], contract=plan['design_contract'],
+            ),
+            'unverified',
+        )
+        self.assertTrue(any('observed_windows' in b for b in signoff_blockers(
+            plan, report_c, docs_c, archive_c, report_c['artifact_manifest_sha256'], extra_c['gds'],
+        )))
+
+        # PR22-3: Without design_contract, schema omits requirement_id and ralplan validator rejects it.
+        plan_no_dc = {'epoch': 1, 'atomic_gates': {'W_sh': {'required_checks': ['droop_max']}}}
+        cr_schema_no_dc = export_json_schema('critic_review', plan=plan_no_dc)
+        hg2_props_no_dc = cr_schema_no_dc['properties']['hg2_closure_items']['items']['properties']
+        self.assertNotIn('requirement_id', hg2_props_no_dc)
+        cr_schema_dc = export_json_schema('critic_review', plan=plan)
+        self.assertEqual(
+            cr_schema_dc['properties']['hg2_closure_items']['items']['properties']['requirement_id']['enum'],
+            ['R_DROOP'],
+        )
+        bad_item = [{'id': 'C1', 'node': 'W_sh', 'check': 'droop_max', 'summary': 's', 'rationale': 'r', 'requirement_id': 'R_DROOP'}]
+        with self.assertRaisesRegex(ValueError, 'requires plan.design_contract'):
+            _validate_hg2_closure_items(bad_item, 'critic', plan=plan_no_dc)
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            _validate_hg2_closure_items(
+                [{**bad_item[0], 'check': 'offset_ok'}], 'critic', plan=plan,
+            )
+        _validate_hg2_closure_items(bad_item, 'critic', plan=plan)
+        from prism_core.review_facts import closure_items as _closure_items
+        req_no_dc, _ = _closure_items(
+            [{'iteration': 1, 'critic_review': {'hg2_closure_items': bad_item}}],
+            plan_no_dc,
+            {},
+        )
+        self.assertNotIn('requirement_id', req_no_dc[0])
+
+        # PR22-4: negative_only control with uncommitted workspace JSON baseline succeeds when fault_keys matches all leaves.
+        plan_neg = deepcopy(plan)
+        plan_neg['atomic_gates']['W_sh']['pre_hg1_control_mode'] = 'negative_only'
+        plan_neg['atomic_gates']['W_sh']['pre_hg1_negative_only_reason'] = 'uncommitted baseline'
+        files_neg, budget_neg, compiled_neg = _sh_droop_control_files(
+            plan_neg,
+            expected_fail_doc={
+                'expected_fail_checks': ['droop_max'],
+                'fault_files': ['workspace/cells/W_sh/design.json'],
+                'fault_keys': {'workspace/cells/W_sh/design.json': ['leak_pa', 'offset_mv']},
+            },
+        )
+        files_neg = {
+            k: v for k, v in files_neg.items()
+            if k != 'workspace/cells/W_sh/design.json'
+            and not k.startswith('verify/fixtures/W_sh/good/')
+            and not k.startswith('verify/fixtures/W_sh/checks/')
+        }
+        res_neg = probe_work_oracle_controls(
+            files_neg, plan_neg, budget_neg, compiled_neg, 'a' * 40, ['W_sh'],
+            max_workers=1, timeout=15, include_sensitivity=True,
+        )
+        self.assertTrue(res_neg['passed'], res_neg)
+        # Missing a leaf key in fault_keys must still fail closed.
+        files_neg_miss = {
+            **files_neg,
+            'verify/fixtures/W_sh/expected-fail.json': canonical({
+                'expected_fail_checks': ['droop_max'],
+                'fault_files': ['workspace/cells/W_sh/design.json'],
+                'fault_keys': {'workspace/cells/W_sh/design.json': ['leak_pa']},
+            }),
+        }
+        res_neg_miss = probe_work_oracle_controls(
+            files_neg_miss, plan_neg, budget_neg, compiled_neg, 'a' * 40, ['W_sh'],
+            max_workers=1, timeout=15, include_sensitivity=True,
+        )
+        self.assertFalse(res_neg_miss['passed'])
+        self.assertIn('undeclared JSON key', res_neg_miss['results']['W_sh']['detail'])
+        # Empty {} uncommitted JSON has zero stimulus and must fail closed.
+        from prism_runtime.control_sensitivity import _check_fault_scoping, fixture_stimulus_diff
+        diff_empty_neg = fixture_stimulus_diff({}, {'workspace/cells/W_sh/design.json': b'{}'}, has_good_baseline=False)
+        self.assertIn('no fault stimulus', _check_fault_scoping(
+            'W_sh/whole_work', diff_empty_neg, has_baseline=True,
+            fault_files=['workspace/cells/W_sh/design.json'],
+            fault_keys={'workspace/cells/W_sh/design.json': ['leak_pa']},
+            strict_v2=True,
+        ) or '')
+
+        # PR22-6: v2 obligation missing both requirement_id and non_numeric_kind returns 'unverified'.
+        item_u, report_u, docs_u, archive_u, _ = _droop_bundle(plan)
+        item_bare = {k: v for k, v in item_u.items() if k != 'requirement_id'}
+        # Rebuild closure binding for item_bare.
+        from prism_core.obligations import closure_status as _cs
+        bare_sha = digest(item_bare)
+        docs_u['W_sh']['closures'][0]['obligation_sha256'] = bare_sha
+        report_u['work_results']['W_sh']['measurement']['checks']['closure:' + bare_sha] = 'Pass'
+        self.assertEqual(
+            _cs(
+                item_bare, report=report_u, documents=docs_u, archive=archive_u,
+                archive_sha=report_u['artifact_manifest_sha256'], contract=plan['design_contract'],
+            ),
+            'unverified',
+        )
+
+        # PR22-8: Unexercised v2 windowed requirement is surfaced in unverified_window_requirements.
+        plan_w2 = deepcopy(plan)
+        r_off = deepcopy(plan_w2['design_contract']['requirements']['R_DROOP'])
+        r_off['check'] = 'offset_ok'
+        r_off['metric'] = 'offset_uv'
+        plan_w2['design_contract']['requirements']['R_OFFSET'] = r_off
+        files_w2, budget_w2, compiled_w2 = _sh_droop_control_files(
+            plan_w2,
+            expected_fail_doc={
+                'expected_fail_checks': ['droop_max'],
+                'fault_files': ['workspace/cells/W_sh/design.json'],
+                'fault_keys': {'workspace/cells/W_sh/design.json': ['leak_pa']},
+            },
+        )
+        res_w2 = probe_work_oracle_controls(
+            files_w2, plan_w2, budget_w2, compiled_w2, 'a' * 40, ['W_sh'],
+            max_workers=1, timeout=15, include_sensitivity=True,
+        )
+        self.assertTrue(res_w2['passed'], res_w2)
+        self.assertEqual(res_w2.get('unverified_window_requirements'), ['R_OFFSET'])
+
+        # PR22-9: NaN/Infinity rejected by _load_json_strict; literal dotted key escaped distinctly from nested key.
+        self.assertIsNone(_load_json_strict(b'{"x": NaN}'))
+        self.assertIsNone(_load_json_strict(b'{"x": Infinity}'))
+        k_flat = _changed_json_keys(b'{"a.b": 1}', b'{"a.b": 2}')
+        k_nest = _changed_json_keys(b'{"a": {"b": 1}}', b'{"a": {"b": 2}}')
+        self.assertNotEqual(k_flat, k_nest)
+        self.assertEqual(k_flat, ['a\\.b'])
+        self.assertEqual(k_nest, ['a.b'])
 
 
 if __name__ == '__main__':

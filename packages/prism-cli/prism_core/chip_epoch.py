@@ -10,7 +10,13 @@ from .canonical import canonical, commit_sha, digest, fields, hex_digest
 from .contract_changes import classify as classify_contract_changes
 from .dag import Node, compile_dag
 from .design_contract import _margin, condition_values, statistics
-from .obligations import archive_matches, document_matches
+from .obligations import (
+    archive_matches,
+    document_matches,
+    measurement_window_consistent,
+    observation_window_matches,
+    sibling_check_counts,
+)
 from .plan import (
     EPOCH_LINEAGE_SCHEMA as EPOCH_LINEAGE_SCHEMA,
     VALID_OBLIGATION_DISPOSITIONS as VALID_OBLIGATION_DISPOSITIONS,
@@ -259,10 +265,22 @@ def _extract_contract_requirement_witnesses(
         return
     tols_raw = re_ev.get('measurement_tolerances')
     tols: dict[str, Any] = tols_raw if isinstance(tols_raw, dict) else {}
+    is_v2 = contract.get('schema') == 'prism.design-contract/v2'
+    counts_by_nc = sibling_check_counts(reqs)
+    node_measurements_raw = re_ev.get('node_measurements')
+    node_measurements: dict[str, Any] = node_measurements_raw if isinstance(node_measurements_raw, dict) else {}
     for rid, rule in sorted(reqs.items()):
         if not isinstance(rule, dict):
             continue
         node = str(rule.get('node') or '')
+        if is_v2 and 'observation_window' not in rule:
+            disqualifiers.append(f'missing_v2_observation_window:{rid}')
+            continue
+        sib_cnt = counts_by_nc.get((node, str(rule.get('check') or '')), 1)
+        node_meas = node_measurements.get(node) if isinstance(node_measurements.get(node), dict) else None
+        if not measurement_window_consistent(rule, rid, node_meas, sibling_count=sib_cnt):
+            disqualifiers.append(f'wrong_observation_window:{rid}')
+            continue
         doc = docs.get(node)
         if not isinstance(doc, dict):
             unassessed.append(f'requirement:{rid}')
@@ -320,6 +338,15 @@ def _extract_contract_requirement_witnesses(
             if vec_sha is not None and fsha != vec_sha:
                 disqualifiers.append(f'vector_sha_mismatch:{rid}.{cid}')
                 continue
+            if (not observation_window_matches(rule.get('observation_window'), row.get('observed_window'))
+                    or not measurement_window_consistent(
+                        rule, rid, node_meas,
+                        sibling_count=sib_cnt,
+                        row_observed_window=row.get('observed_window'),
+                        check_row=True,
+                    )):
+                disqualifiers.append(f'wrong_observation_window:{rid}.{cid}')
+                continue
             try:
                 margin = statistics(rule, row.get('samples')) if 'mc' in rule else _margin(rule, row.get('value'))
             except (ValueError, KeyError, TypeError):
@@ -339,6 +366,7 @@ def _extract_contract_requirement_witnesses(
                             or any(i not in (rule.get('idealizations') or []) for i in second['idealizations'])
                             or not isinstance(in_meta, dict)
                             or second.get('input_sha256') != in_meta.get('sha256')
+                            or not observation_window_matches(rule.get('observation_window'), second.get('observed_window'))
                             or ('independent_input' in rule and (
                                 not in_meta.get('sha256')
                                 or in_meta.get('sha256') == meta.get('sha256')
