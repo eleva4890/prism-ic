@@ -3,10 +3,11 @@ import ast
 from collections import Counter
 from hashlib import sha256
 import re
+from typing import Any
 
 from prism_core.assurance import independent_reviewer
 from prism_core.canonical import canonical, commit_sha, digest, hex_digest
-from prism_core.design_contract import _margin, statistics
+from prism_core.design_contract import _margin, statistics, summarize_verification_boundary
 from prism_core.schemas import export_json_schema
 from .documents import parse_json, parse_metadata
 from .git_snapshot import Revision
@@ -337,6 +338,11 @@ def compact_facts(facts):
         return facts
     if digest(layer) != facts.get('layer0_sha256'):
         raise ValueError('unbound review facts')
+    if ('verification_boundary' in facts) != ('verification_boundary_sha256' in facts):
+        raise ValueError('unbound verification_boundary in review facts')
+    if 'verification_boundary' in facts:
+        if digest(facts['verification_boundary']) != facts.get('verification_boundary_sha256'):
+            raise ValueError('unbound verification_boundary in review facts')
     summary = deepcopy(layer)
     review = summary['review_evidence']
     if 'archive' in review:
@@ -411,6 +417,87 @@ def compact_facts(facts):
                 plot['omitted_traces'] = dict(reference=f'{node}/prism_review.json',
                     sha256=digest(traces), counts={k: len(v) for k, v in traces.items()})
     packet = dict(facts, original_layer0_sha256=facts['layer0_sha256'], layer0=summary, omitted_samples=omitted)
+    if 'verification_boundary' in facts:
+        raw_vb = facts['verification_boundary']
+        raw_un = raw_vb.get('unassessed_or_excluded') if isinstance(raw_vb.get('unassessed_or_excluded'), dict) else {}
+
+        def _compact_obl_list(items: Any) -> dict[str, dict[str, Any]]:
+            out_map: dict[str, dict[str, Any]] = {}
+            if not isinstance(items, list):
+                return out_map
+            for r in items:
+                if not isinstance(r, dict):
+                    continue
+                oid = str(r.get('obligation_id') or r.get('id') or '')
+                entry_c: dict[str, Any] = {
+                    'r': r.get('requirement_id'),
+                    's': r.get('status'),
+                }
+                if 'valid_measured_condition_count' in r:
+                    entry_c['m'] = r['valid_measured_condition_count']
+                if 'worst_condition' in r:
+                    entry_c['wc'] = r['worst_condition']
+                if 'worst_margin_scaled' in r:
+                    entry_c['wm'] = r['worst_margin_scaled']
+                elif 'worst_violation_margin' in r:
+                    entry_c['wvm'] = r['worst_violation_margin']
+                out_map[oid] = entry_c
+            return out_map
+
+        def _group_counts_by_req(items: Any, key_field: str) -> dict[str, Any]:
+            grouped: dict[str, list[str]] = {}
+            if not isinstance(items, list):
+                return {}
+            for r in items:
+                if not isinstance(r, dict):
+                    continue
+                rid_k = str(r.get('requirement_id') or '')
+                val = str(r.get(key_field) or '')
+                if rid_k:
+                    grouped.setdefault(rid_k, []).append(val)
+            return {k: sorted(set(v)) if key_field != 'justification' else len(v) for k, v in sorted(grouped.items())}
+
+        slim_gaps = []
+        for g in raw_un.get('per_corner_interior_gaps') or ():
+            if isinstance(g, dict):
+                slim_gaps.append({k: v for k, v in g.items() if k != 'message'})
+        slim_unlinked = []
+        for u in raw_un.get('unlinked_obligations') or ():
+            if isinstance(u, dict):
+                slim_unlinked.append({k: v for k, v in u.items() if k != 'message'})
+        slim_struct = {
+            str(s.get('obligation_id') or s.get('id') or ''): [s.get('non_numeric_kind'), s.get('status')]
+            for s in (raw_un.get('structural_only_obligations') or ())
+            if isinstance(s, dict)
+        }
+        slim_vb: dict[str, Any] = {
+            'schema': raw_vb.get('schema'),
+            'contract_schema': raw_vb.get('contract_schema'),
+            'authority_rule': raw_vb.get('authority_rule'),
+            'reference': 'layer0.review_evidence.design_contract',
+            'counts': raw_vb.get('counts', {}),
+            'mechanically_verified_obligations': _compact_obl_list(raw_vb.get('mechanically_verified_obligations')),
+            'unassessed_or_excluded': {
+                'pending_or_unverified_numeric_obligations': _compact_obl_list(
+                    raw_un.get('pending_or_unverified_numeric_obligations'),
+                ),
+                'per_corner_interior_gaps': slim_gaps,
+                'excluded_boundary_counts_by_req': _group_counts_by_req(
+                    raw_un.get('excluded_boundaries'), 'justification',
+                ),
+                'endpoint_justified_axes_by_req': _group_counts_by_req(
+                    raw_un.get('endpoint_only_justified_axes'), 'axis',
+                ),
+                'active_idealizations_by_req': _group_counts_by_req(
+                    raw_un.get('active_idealizations'), 'idealization',
+                ),
+                'structural_only_obligations': slim_struct,
+                'unlinked_obligations': slim_unlinked,
+            },
+        }
+        packet['original_verification_boundary_sha256'] = facts['verification_boundary_sha256']
+        packet['verification_boundary'] = slim_vb
+        packet['verification_boundary_sha256'] = digest(slim_vb)
     # Deduplicate repeated design_contract, signoff_plot_plan, and unchanged effective_plan (type-preserving canonical JSON).
     plot_plan = review.get('signoff_plot_plan')
     frozen_plan_obj = packet.get('frozen_plan')
@@ -795,6 +882,13 @@ def audit_request(facts, files, sources, models, engine, ci):
         'instruction': 'Audit the final candidate against the frozen contract, scope, accepted idealizations, '
                        'qualification, amendments and individual obligations. Compare domain boundaries, invalid samples, '
                        'controls, model interpretations and actual physical assumptions to the measured coverage. '
+                       'When facts.verification_boundary is present, treat mechanically_verified_obligations as '
+                       'completed deterministic integer/hash verdicts (closed or failed only) on their planned '
+                       'conditions: do not re-judge those measured points; focus audit scrutiny on '
+                       'facts.verification_boundary.unassessed_or_excluded (pending_or_unverified_numeric_obligations, '
+                       'interior gaps, excluded boundaries, endpoint-justified axes, active idealizations, '
+                       'structural-only and unlinked obligations), verifier source blind spots, and unmodeled '
+                       'physical hazards. '
                        'Distinguish replay, re-extraction and independent methods. Missing source or evidence is unknown, '
                        'never proof of absence. For every finding set basis to "counterexample" (concrete violation) or '
                        '"insufficient_evidence" (omitted source or data). For unwaived findings set waiver_id to null '
@@ -887,6 +981,11 @@ def _facts(layer, files, oracle, manifest, *, root=None):
     cand_digests = _candidate_file_digests(root, layer, effective or plan)
     if cand_digests:
         out['candidate_files_sha256'] = cand_digests
+    active_plan = effective or plan
+    if isinstance(active_plan, dict) and isinstance(active_plan.get('design_contract'), dict):
+        vb = summarize_verification_boundary(active_plan, layer0=layer)
+        out['verification_boundary'] = vb
+        out['verification_boundary_sha256'] = digest(vb)
     rev_ev = layer.get('review_evidence') if isinstance(layer.get('review_evidence'), dict) else {}
     in_rev_ev = 'control_sensitivity_summary' in rev_ev
     ctrl_sens = rev_ev.get('control_sensitivity_summary') if in_rev_ev else layer.get('control_sensitivity_summary')

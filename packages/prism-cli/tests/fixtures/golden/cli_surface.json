@@ -525,6 +525,8 @@
     ["_StoreAction", null, null, null, "audit_engine_sha", null, null, ["--audit-engine-sha"], false, null],
     ["_StoreAction", null, null, null, "audit_oracle_revision", null, null, ["--audit-oracle-revision"], false, null],
     ["_StoreAction", null, null, null, "inspection_out", null, null, ["--inspection-out"], false, "Path"],
+    ["_StoreAction", null, null, null, "reacquire_out", null, null, ["--reacquire-out"], false, "Path"],
+    ["_StoreAction", null, null, null, "prior_holds", null, null, ["--prior-holds"], false, "Path"],
     ["_StoreAction", null, null, null, "output", null, null, ["--output"], false, "Path"],
     ["_StoreTrueAction", null, true, false, "json", null, 0, ["--json"], false, null]
    ],

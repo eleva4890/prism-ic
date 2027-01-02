@@ -223,3 +223,13 @@ Gatekeeper と確認画面は独立に、検査名、今回の結果、測定ま
 3. **裁定記録**: `prism hg2-decision --mode chip --decision <DECISION> --confirm-subject <subject_sha256> --challenge-sha256 <challenge_sha256> --webauthn-assertion <assertion.json> ... --json` を実行する。期限切れ・再利用（リプレイ）・対象改変はすべて fail-closed で拒否される。
 
 独立監査が BLOCK の場合、Waiver 未設定の P1 を含めて差戻し資料を作成できます。未設定の P1 が残る限り、監査への異議申立てでもテープアウトできません。提出に進む場合は引き続き各 P1 に有効な Waiver が必要です。
+
+## 決定論的義務再取得と検証境界（`verification_boundary`）
+
+`design_contract` 案件では、`prism hg2-layer0` に `--artifacts-dir` と併せて任意の `--prior-holds <file>` および `--reacquire-out <file>` を指定できます（いずれもチップ外の通常ファイル限定。`--reacquire-out` は入力ファイル・ハードリンク・シンボリックリンク・`--artifacts-dir` / `--amendments-folder` 配下への上書きを拒否し、`--prior-holds` は FIFO を非ブロッキングで拒否します）。出力（`prism.obligation-reacquisition/v1`、一時ファイル経由で権限 `0600` の原子的置換）には `freeze_verified`、`results`、および `--prior-holds` 指定時の `transitions`、`next_results`、`unresolved_finding_ids`、`released_hold_ids` が記録されます。
+
+- 過去の `prism.obligation-reacquisition/v1` を連鎖入力する場合、`frozen_commit`・`plan_sha256` の一致と `set(next_results) == set(results)` を必須照合します。
+- 所見に起因する `hold` は `unresolved_finding_ids` として引き継がれ、同一 `archive_manifest_sha256` のまま再実行しても自動解除されません。解除には新しいアーカイブの再測定、または `prism.obligation-hold-input/v1` 封筒での明示的な `resolved_finding_ids` が必要です。
+- 未凍結の dry-run（`freeze_verified: false`）では `released_hold_ids` は常に空です。
+
+また、`hg1-dossier` / `hg2-dossier` の審査書および `chip_audit` 依頼には、ハッシュ束縛付きの `verification_boundary`（`prism.verification-boundary/v1`）が含まれます。これにより、アーカイブおよびヘッダ照合を伴う完了済みの決定論的数値判定（`closed` / `failed`）と、`unassessed_or_excluded`（未完了／未検証の数値義務、コーナー別内点欠落、除外境界、端点正当化軸、有効な理想化、構造限定義務、未紐付け義務）が分離されます。`chip_audit` の `compact_facts` では `layer0.review_evidence.design_contract` を参照する軽量表現に圧縮し、`original_verification_boundary_sha256` を保持します。

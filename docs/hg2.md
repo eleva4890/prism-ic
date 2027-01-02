@@ -93,3 +93,13 @@ In `chip/v1` Strict mode (`hg2-decision --mode chip`), signing uses a single-use
 3. **Record decision**: run `prism hg2-decision --mode chip --decision <DECISION> --confirm-subject <subject_sha256> --challenge-sha256 <challenge_sha256> --webauthn-assertion <assertion.json> ... --json`. Replayed, expired, or modified-subject challenges are rejected fail-closed.
 
 A BLOCK audit may document P1 findings without waivers for rework. These findings prevent tapeout even with a reviewer override. Every P1 still requires a matching waiver to proceed.
+
+## Deterministic Obligation Reacquisition and Verification Boundary
+
+For `design_contract` reviews, `prism hg2-layer0` accepts optional `--prior-holds <file>` and `--reacquire-out <file>` alongside `--artifacts-dir` (all external regular files; `--reacquire-out` cannot alias or overwrite any input file, hardlink, symlink, or path inside `--artifacts-dir` / `--amendments-folder`, and `--prior-holds` rejects FIFOs non-blockingly). The output (`prism.obligation-reacquisition/v1`, written atomically with mode `0600`) records `freeze_verified`, `results`, and—when `--prior-holds` is supplied—`transitions`, `next_results`, `unresolved_finding_ids`, and `released_hold_ids`:
+
+- Chaining a prior `prism.obligation-reacquisition/v1` document verifies matching `frozen_commit`, `plan_sha256`, and `set(next_results) == set(results)`.
+- Finding-backed `hold` states carry forward via `unresolved_finding_ids` and never clear when re-run against the same `archive_manifest_sha256`; clearing requires either a newly measured archive or explicit `resolved_finding_ids` in a `prism.obligation-hold-input/v1` envelope.
+- Unfrozen dry runs (`freeze_verified: false`) never emit `released_hold_ids`.
+
+Both `hg2-dossier` / `hg1-dossier` sheets and `chip_audit` review requests include a digest-bound `verification_boundary` (`prism.verification-boundary/v1`) separating completed deterministic numeric verdicts (`status` in `closed` / `failed`, verified against bound archive headers) from `unassessed_or_excluded` (pending/unverified numeric obligations, per-corner interior gaps, excluded boundaries, endpoint-justified axes, active idealizations, structural-only obligations, and unlinked obligations). In `chip_audit` packets, `compact_facts` projects the boundary by referencing `layer0.review_evidence.design_contract` while preserving `original_verification_boundary_sha256`.

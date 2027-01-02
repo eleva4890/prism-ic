@@ -198,8 +198,24 @@ def _hg2_layer0(args: Any) -> int:
         allow_reused_receipts=bool(args.allow_reused_receipts),
         amendments_folder=args.amendments_folder,
         expected_signer_fingerprint=args.expected_signer_fingerprint,
+        amended_oracle_revision=args.audit_oracle_revision,
         output_path=args.output,
     )
+    if args.reacquire_out is not None or args.prior_holds is not None:
+        from ..evidence_reacquire import attach_layer0_reacquisition
+        attach_layer0_reacquisition(
+            report,
+            root=args.root,
+            dag_report_path=args.dag_report,
+            hg1_manifest_path=args.hg1_manifest,
+            artifacts_dir=args.artifacts_dir,
+            allow_reused_receipts=bool(args.allow_reused_receipts),
+            amendments_folder=args.amendments_folder,
+            expected_signer_fingerprint=args.expected_signer_fingerprint,
+            amended_oracle_revision=args.audit_oracle_revision,
+            reacquire_out=args.reacquire_out,
+            prior_holds_path=args.prior_holds,
+        )
     from ..chip_inspection import package_review
     package_review(args, report)
     if args.json:
@@ -710,6 +726,8 @@ def register(parsers: dict[str, argparse.ArgumentParser]) -> None:
     h2_l0.add_argument('--audit-engine-sha', help='pinned running Engine for the review request')
     h2_l0.add_argument('--audit-oracle-revision', help='approved revision if the verifier was amended')
     h2_l0.add_argument('--inspection-out', type=Path, help='new external directory for read-only schematic and GDS copies')
+    h2_l0.add_argument('--reacquire-out', type=Path, help='optional external JSON path for deterministic obligation reacquisition and hold closure results')
+    h2_l0.add_argument('--prior-holds', type=Path, help='optional external JSON path with prior obligation/hold statuses (and optional new_finding_ids) for deterministic transition')
     h2_l0.add_argument('--output', type=Path, help='optional external output path for Layer-0 JSON')
     h2_l0.add_argument('--json', action='store_true')
     h2_l0.set_defaults(handler=_hg2_layer0)

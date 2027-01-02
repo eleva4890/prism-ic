@@ -221,6 +221,7 @@ def build_layer0_from_dag(
     allow_reused_receipts: bool = False,
     amendments_folder: Path | None = None,
     expected_signer_fingerprint: str | None = None,
+    amended_oracle_revision: str | None = None,
     output_path: Path | None = None,
 ) -> dict[str, Any]:
     """Runtime entry for `prism hg2-layer0` converting `oracle-dag` JSON into validated Layer-0 JSON (F-19/P0-01/P0-02/P1-05)."""
@@ -249,6 +250,7 @@ def build_layer0_from_dag(
     confirm_assumptions(plan, assumptions_doc)
     effective_plan = None
     verified_amendments = None
+    release: dict[str, Any] | None = None
     if 'design_contract' in plan and dag_report.get('freeze_verified'):
         from .verification_release import resolve
         release = resolve(root_path, files, frozen_commit, dag_report.get('repository_id'),
@@ -275,6 +277,25 @@ def build_layer0_from_dag(
             epoch=int(plan['epoch']),
             expected_signer_fingerprint=expected_signer_fingerprint,
         )
+        if verified_amendments:
+            want_plan_sha = next(
+                (a['new_plan_sha256'] for a in reversed(verified_amendments) if 'new_plan_sha256' in a),
+                digest(plan),
+            )
+            if want_plan_sha != digest(plan) or amended_oracle_revision is not None:
+                rev = amended_oracle_revision or dag_report.get('verification_release')
+                if rev:
+                    amd_files = Revision.at(root_path, commit_sha(str(rev))).read_head()
+                    if oracle_tree_digest(amd_files) != verified_amendments[-1]['new_oracle_tree_sha256']:
+                        raise ValueError('amended oracle revision tree differs from latest approved amendment')
+                    if PLAN_PATH not in amd_files:
+                        raise ValueError(f'amended oracle revision missing {PLAN_PATH}')
+                    amd_plan = parse_json(amd_files[PLAN_PATH])
+                    if not isinstance(amd_plan, dict) or digest(amd_plan) != want_plan_sha:
+                        raise ValueError('amended oracle revision plan_sha256 differs from approved amendment')
+                    effective_plan = amd_plan
+                elif 'design_contract' in plan:
+                    raise ValueError('amended plan requires --audit-oracle-revision or verification_release')
     plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
     if dag_report.get('plan_sha256') != plan_sha:
         raise ValueError('dag_report plan_sha256 does not match frozen commit governance/plan.json')
@@ -342,7 +363,8 @@ def build_layer0_from_dag(
         require_external(root_path, trial_ledger)
     if budget_ledger is not None or trial_ledger is not None:
         with exclusive_work_ledgers(root_path, budget_ledger, trial_ledger, read_only=True):
-            if effective_plan is not None:
+            if release is not None:
+                from .epoch_usage import inspect
                 inspect(budget_ledger, frozen_commit, release['record']['repository_id'], plan)
             read_paths, _, _ = _resolve_budget_paths(
                 root_path, budget_ledger=budget_ledger, trial_ledger=trial_ledger,
@@ -401,6 +423,12 @@ def build_layer0_from_dag(
     }
     if art_verified is not None:
         out['verified_archived_artifacts'] = art_verified
+    active_plan = effective_plan or plan
+    if isinstance(active_plan, dict) and isinstance(active_plan.get('design_contract'), dict):
+        from prism_core.design_contract import summarize_verification_boundary
+        vb = summarize_verification_boundary(active_plan, layer0=layer0)
+        out['verification_boundary'] = vb
+        out['verification_boundary_sha256'] = digest(vb)
     return out
 
 
@@ -610,6 +638,7 @@ def _execute_fresh_verification(
             allow_reused_receipts=False,
             amendments_folder=amendments_folder,
             expected_signer_fingerprint=expected_amendment_signer_fingerprint,
+            amended_oracle_revision=amended_oracle_revision,
         )['layer0']
     return {
         'frozen_commit': eff_hg1_commit,
@@ -683,6 +712,7 @@ def _rebuild_and_bind(
             allow_reused_receipts=False,
             amendments_folder=amendments_folder,
             expected_signer_fingerprint=eff_amd_fp,
+            amended_oracle_revision=amended_oracle_revision,
         )['layer0']
         if canonical(rebuilt_l0) != canonical(layer0):
             raise ValueError('layer0.json does not match deterministic rebuild from dag_report + hg1_manifest + artifacts')
