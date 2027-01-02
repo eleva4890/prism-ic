@@ -6,6 +6,7 @@ from .i18n import tr, language
 import json
 
 from prism_core.canonical import digest
+from prism_core.design_contract import summarize_verification_boundary
 
 from .review_editorial import categories, diagram, limits, mapped, table, tasks, text
 from .review_decision import (
@@ -659,6 +660,81 @@ def _contract_tables(summary, hg1, layer=None, measurements=None):
     for entry in contract.get('model_interpretations', []):
         parts.append(tr('contract.model') + ' · ' + ' / '.join(
             text(entry[k]) for k in ('model', 'interpretation', 'scope', 'comparison', 'obligation_id')))
+    vb = summarize_verification_boundary(
+        {'design_contract': contract},
+        layer0=layer if isinstance(layer, dict) else {'review_evidence': summary},
+        obligation_results=summary.get('obligation_results') if isinstance(summary.get('obligation_results'), dict) else None,
+    )
+    if vb:
+        counts = vb['counts']
+        unassessed = vb['unassessed_or_excluded']
+        mech_items = vb['mechanically_verified_obligations']
+        mech_label = (
+            tr('contract.boundary_mech_hg1')
+            if hg1
+            else tr(
+                'contract.boundary_mech_hg2',
+                closed=counts['mechanically_closed'],
+                failed=counts['mechanically_failed'],
+                open=counts['mechanically_open_or_pending'],
+            )
+        )
+        mech_targets = ', '.join(
+            f"{text(r['id'])} -> {text(r['requirement_id'])} ({text(r['node'])}.{text(r['check'])})"
+            for r in mech_items
+        ) or '—'
+        gap_targets = ', '.join(
+            (
+                f"{text(g.get('requirement_id'))}: {text(g.get('axis'))}"
+                + (f" [{text(g['slice'])}]" if g.get('slice') else '')
+            )
+            for g in unassessed['per_corner_interior_gaps']
+        ) or '—'
+        excl_targets = ', '.join(
+            f"{text(x.get('requirement_id'))}: {text(x.get('point'))} ({text(x.get('justification'))})"
+            for x in unassessed['excluded_boundaries']
+        ) or '—'
+        ax_targets = ', '.join(
+            f"{text(a.get('requirement_id'))}: {text(a.get('axis'))} ({text(a.get('justification'))})"
+            for a in unassessed['endpoint_only_justified_axes']
+        ) or '—'
+        ideal_targets = ', '.join(
+            f"{text(i.get('requirement_id'))}: {text(i.get('idealization'))}"
+            for i in unassessed['active_idealizations']
+        ) or '—'
+        boundary_rows = [
+            [mech_label, str(counts['mechanically_verified_total']), mech_targets],
+            [tr('contract.boundary_interior_gaps'), str(counts['per_corner_interior_gaps']), gap_targets],
+            [tr('contract.boundary_excluded'), str(counts['excluded_boundaries']), excl_targets],
+            [tr('contract.boundary_axis_just'), str(counts['endpoint_only_justified_axes']), ax_targets],
+            [tr('contract.boundary_idealizations'), str(counts['active_idealizations']), ideal_targets],
+        ]
+        if counts['structural_only_obligations']:
+            struct_targets = ', '.join(
+                f"{text(s.get('id'))} ({text(s.get('non_numeric_kind'))})"
+                for s in unassessed['structural_only_obligations']
+            )
+            boundary_rows.append([
+                tr('contract.boundary_structural'),
+                str(counts['structural_only_obligations']),
+                struct_targets,
+            ])
+        if counts['unlinked_obligations']:
+            unlinked_targets = ', '.join(
+                f"{text(u.get('obligation_id'))} ({text(u.get('code'))})"
+                for u in unassessed['unlinked_obligations']
+            )
+            boundary_rows.append([
+                tr('contract.boundary_unlinked'),
+                str(counts['unlinked_obligations']),
+                unlinked_targets,
+            ])
+        parts.append(tr('contract.boundary_heading'))
+        parts.append(tr('contract.boundary_note'))
+        parts.append(table(
+            [tr('contract.boundary_category'), tr('contract.boundary_count'), tr('contract.boundary_targets')],
+            boundary_rows,
+        ))
     return parts
 
 

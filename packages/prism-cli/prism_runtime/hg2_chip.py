@@ -221,6 +221,7 @@ def build_layer0_from_dag(
     allow_reused_receipts: bool = False,
     amendments_folder: Path | None = None,
     expected_signer_fingerprint: str | None = None,
+    amended_oracle_revision: str | None = None,
     output_path: Path | None = None,
 ) -> dict[str, Any]:
     """Runtime entry for `prism hg2-layer0` converting `oracle-dag` JSON into validated Layer-0 JSON (F-19/P0-01/P0-02/P1-05)."""
@@ -275,6 +276,24 @@ def build_layer0_from_dag(
             epoch=int(plan['epoch']),
             expected_signer_fingerprint=expected_signer_fingerprint,
         )
+        if verified_amendments:
+            want_plan_sha = next(
+                (a['new_plan_sha256'] for a in reversed(verified_amendments) if 'new_plan_sha256' in a),
+                digest(plan),
+            )
+            if want_plan_sha != digest(plan) or amended_oracle_revision is not None:
+                rev = amended_oracle_revision or dag_report.get('verification_release')
+                if not rev:
+                    raise ValueError('amended plan requires --audit-oracle-revision or verification_release')
+                amd_files = Revision.at(root_path, commit_sha(str(rev))).read_head()
+                if oracle_tree_digest(amd_files) != verified_amendments[-1]['new_oracle_tree_sha256']:
+                    raise ValueError('amended oracle revision tree differs from latest approved amendment')
+                if PLAN_PATH not in amd_files:
+                    raise ValueError(f'amended oracle revision missing {PLAN_PATH}')
+                amd_plan = parse_json(amd_files[PLAN_PATH])
+                if not isinstance(amd_plan, dict) or digest(amd_plan) != want_plan_sha:
+                    raise ValueError('amended oracle revision plan_sha256 differs from approved amendment')
+                effective_plan = amd_plan
     plan_sha = validate_plan(plan, nodes, budget, epoch=plan['epoch'])
     if dag_report.get('plan_sha256') != plan_sha:
         raise ValueError('dag_report plan_sha256 does not match frozen commit governance/plan.json')
@@ -401,6 +420,12 @@ def build_layer0_from_dag(
     }
     if art_verified is not None:
         out['verified_archived_artifacts'] = art_verified
+    active_plan = effective_plan or plan
+    if isinstance(active_plan, dict) and isinstance(active_plan.get('design_contract'), dict):
+        from prism_core.design_contract import summarize_verification_boundary
+        vb = summarize_verification_boundary(active_plan, layer0=layer0)
+        out['verification_boundary'] = vb
+        out['verification_boundary_sha256'] = digest(vb)
     return out
 
 

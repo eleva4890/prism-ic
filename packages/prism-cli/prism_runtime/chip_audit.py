@@ -6,7 +6,7 @@ import re
 
 from prism_core.assurance import independent_reviewer
 from prism_core.canonical import canonical, commit_sha, digest, hex_digest
-from prism_core.design_contract import _margin, statistics
+from prism_core.design_contract import _margin, statistics, summarize_verification_boundary
 from prism_core.schemas import export_json_schema
 from .documents import parse_json, parse_metadata
 from .git_snapshot import Revision
@@ -337,6 +337,11 @@ def compact_facts(facts):
         return facts
     if digest(layer) != facts.get('layer0_sha256'):
         raise ValueError('unbound review facts')
+    if ('verification_boundary' in facts) != ('verification_boundary_sha256' in facts):
+        raise ValueError('unbound verification_boundary in review facts')
+    if 'verification_boundary' in facts:
+        if digest(facts['verification_boundary']) != facts.get('verification_boundary_sha256'):
+            raise ValueError('unbound verification_boundary in review facts')
     summary = deepcopy(layer)
     review = summary['review_evidence']
     if 'archive' in review:
@@ -411,6 +416,19 @@ def compact_facts(facts):
                 plot['omitted_traces'] = dict(reference=f'{node}/prism_review.json',
                     sha256=digest(traces), counts={k: len(v) for k, v in traces.items()})
     packet = dict(facts, original_layer0_sha256=facts['layer0_sha256'], layer0=summary, omitted_samples=omitted)
+    if 'verification_boundary' in facts:
+        slim_vb = deepcopy(facts['verification_boundary'])
+        unassessed = slim_vb.get('unassessed_or_excluded')
+        if isinstance(unassessed, dict):
+            for bucket in ('per_corner_interior_gaps', 'unlinked_obligations'):
+                entries = unassessed.get(bucket)
+                if isinstance(entries, list):
+                    for item in entries:
+                        if isinstance(item, dict):
+                            item.pop('message', None)
+        packet['original_verification_boundary_sha256'] = facts['verification_boundary_sha256']
+        packet['verification_boundary'] = slim_vb
+        packet['verification_boundary_sha256'] = digest(slim_vb)
     # Deduplicate repeated design_contract, signoff_plot_plan, and unchanged effective_plan (type-preserving canonical JSON).
     plot_plan = review.get('signoff_plot_plan')
     frozen_plan_obj = packet.get('frozen_plan')
@@ -795,6 +813,12 @@ def audit_request(facts, files, sources, models, engine, ci):
         'instruction': 'Audit the final candidate against the frozen contract, scope, accepted idealizations, '
                        'qualification, amendments and individual obligations. Compare domain boundaries, invalid samples, '
                        'controls, model interpretations and actual physical assumptions to the measured coverage. '
+                       'When facts.verification_boundary is present, treat mechanically_verified_obligations as '
+                       'deterministic integer/hash verdicts on their planned conditions: do not re-judge closed or '
+                       'failed numeric limits on those measured points; focus audit scrutiny on '
+                       'facts.verification_boundary.unassessed_or_excluded (interior gaps, excluded boundaries, '
+                       'endpoint-justified axes, active idealizations, structural-only and unlinked obligations), '
+                       'verifier source blind spots, and unmodeled physical hazards. '
                        'Distinguish replay, re-extraction and independent methods. Missing source or evidence is unknown, '
                        'never proof of absence. For every finding set basis to "counterexample" (concrete violation) or '
                        '"insufficient_evidence" (omitted source or data). For unwaived findings set waiver_id to null '
@@ -887,6 +911,11 @@ def _facts(layer, files, oracle, manifest, *, root=None):
     cand_digests = _candidate_file_digests(root, layer, effective or plan)
     if cand_digests:
         out['candidate_files_sha256'] = cand_digests
+    active_plan = effective or plan
+    if isinstance(active_plan, dict) and isinstance(active_plan.get('design_contract'), dict):
+        vb = summarize_verification_boundary(active_plan, layer0=layer)
+        out['verification_boundary'] = vb
+        out['verification_boundary_sha256'] = digest(vb)
     rev_ev = layer.get('review_evidence') if isinstance(layer.get('review_evidence'), dict) else {}
     in_rev_ev = 'control_sensitivity_summary' in rev_ev
     ctrl_sens = rev_ev.get('control_sensitivity_summary') if in_rev_ev else layer.get('control_sensitivity_summary')

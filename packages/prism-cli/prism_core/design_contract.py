@@ -1089,3 +1089,293 @@ def signoff_blockers(plan, report, documents, archive, archive_sha, gds, *, pex_
         for err in evaluate_pex_policy(adopted_diag, policy, reference_inspection=ref_insp):
             blockers.append(f'pex_policy: {err}')
     return blockers
+
+
+VERIFICATION_BOUNDARY_SCHEMA = 'prism.verification-boundary/v1'
+VERIFICATION_BOUNDARY_AUTHORITY_RULE = (
+    'mechanically_verified_obligations carry deterministic integer/hash verdicts on their '
+    'planned conditions; AI reviewers must not override closed or failed numeric verdicts on '
+    'those measured points and must focus scrutiny on unassessed_or_excluded, verifier source '
+    'blind spots, and unmodeled physical hazards.'
+)
+
+
+def _safe_sort_digest(value: Any) -> str:
+    try:
+        return digest(value)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _is_hex64_lower(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+
+
+def summarize_verification_boundary(
+    plan: Any,
+    *,
+    layer0: dict[str, Any] | None = None,
+    obligation_results: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Purely separate mechanically verified obligations from unassessed/excluded regions."""
+    if not isinstance(plan, dict) or not isinstance(plan.get('design_contract'), dict):
+        return {}
+    contract: dict[str, Any] = plan['design_contract']
+    contract_schema = str(contract.get('schema') or 'prism.design-contract/v1')
+    raw_reqs = contract.get('requirements')
+    requirements: dict[str, Any] = raw_reqs if isinstance(raw_reqs, dict) else {}
+    raw_obls = contract.get('obligations')
+    obligations: list[Any] = raw_obls if isinstance(raw_obls, list) else []
+
+    raw_rev_ev = layer0.get('review_evidence') if isinstance(layer0, dict) else None
+    rev_ev: dict[str, Any] = raw_rev_ev if isinstance(raw_rev_ev, dict) else {}
+    if isinstance(obligation_results, dict):
+        eff_obl_results = {str(k): str(v) for k, v in obligation_results.items()}
+    else:
+        raw_obl_res = rev_ev.get('obligation_results')
+        eff_obl_results = (
+            {str(k): str(v) for k, v in raw_obl_res.items()}
+            if isinstance(raw_obl_res, dict)
+            else {}
+        )
+    raw_docs = rev_ev.get('documents')
+    docs: dict[str, Any] = raw_docs if isinstance(raw_docs, dict) else {}
+    raw_archive = rev_ev.get('archive')
+    archive: dict[str, Any] | None = raw_archive if isinstance(raw_archive, dict) else None
+
+    unlinked_warnings = unlinked_obligation_warnings(plan)
+    flagged_unlinked_ids = {
+        str(w.get('obligation_id') or '')
+        for w in unlinked_warnings
+        if w.get('severity') in ('error', 'warning')
+    }
+
+    mechanically_verified: list[dict[str, Any]] = []
+    structural_only: list[dict[str, Any]] = []
+    seen_obligation_ids: set[str] = set()
+
+    sorted_obligations = sorted(
+        (item for item in obligations if isinstance(item, dict)),
+        key=lambda item: (str(item.get('id') or ''), str(item.get('node') or ''), str(item.get('check') or '')),
+    )
+    for item in sorted_obligations:
+        raw_id = str(item.get('id') or '')
+        oid = f'contract:{raw_id}'
+        if oid in seen_obligation_ids:
+            continue
+        seen_obligation_ids.add(oid)
+        node = str(item.get('node') or '')
+        check = str(item.get('check') or '')
+        rid = item.get('requirement_id')
+        has_nn_key = 'non_numeric_kind' in item or 'non_numeric_reason' in item
+        has_valid_rid = (
+            not has_nn_key
+            and raw_id not in flagged_unlinked_ids
+            and isinstance(rid, str)
+            and rid in requirements
+            and isinstance(requirements[rid], dict)
+            and requirements[rid].get('node') == node
+            and requirements[rid].get('check') == check
+        )
+        if has_valid_rid:
+            assert isinstance(rid, str)
+            rule: dict[str, Any] = requirements[rid]
+            raw_conds = rule.get('conditions')
+            conds: dict[str, Any] = raw_conds if isinstance(raw_conds, dict) else {}
+            obs_win = rule.get('observation_window')
+            win_kind = (
+                obs_win['window_kind']
+                if isinstance(obs_win, dict) and isinstance(obs_win.get('window_kind'), str)
+                else None
+            )
+            status = eff_obl_results.get(oid, 'pending')
+            entry: dict[str, Any] = {
+                'obligation_id': oid,
+                'id': raw_id,
+                'requirement_id': rid,
+                'node': str(rule.get('node') or ''),
+                'check': str(rule.get('check') or ''),
+                'metric': str(rule.get('metric') or ''),
+                'direction': str(rule.get('direction') or ''),
+                'mode': str(rule.get('mode') or 'deterministic'),
+                'unit': str(rule.get('unit') or ''),
+                'scale': rule['scale'] if type(rule.get('scale')) is int else 1,
+                'planned_condition_count': len(conds),
+                'observation_window_kind': win_kind,
+                'independent_verification_declared': bool(rule.get('independent_method')),
+                'status': status,
+            }
+            doc = docs.get(node)
+            if isinstance(doc, dict):
+                if status in ('stale', 'unverified'):
+                    entry['valid_measured_condition_count'] = 0
+                elif (
+                    rule.get('evidence') != 'prism_review.json'
+                    and doc.get('schema') == 'prism.review-measurements/v1'
+                    and doc.get('node') == node
+                ):
+                    raw_doc_reqs = doc.get('requirements')
+                    doc_reqs: dict[str, Any] = raw_doc_reqs if isinstance(raw_doc_reqs, dict) else {}
+                    raw_rows = doc_reqs.get(rid)
+                    rows: dict[str, Any] = raw_rows if isinstance(raw_rows, dict) else {}
+                    try:
+                        rule_sha: str | None = digest(rule)
+                    except (TypeError, ValueError):
+                        rule_sha = None
+                    vector_sha: str | None = None
+                    if rule.get('evidence_format') == 'condition-values/v1' and set(conds) <= set(rows):
+                        try:
+                            vector_sha = digest(condition_values(rule, rows))
+                        except (KeyError, TypeError, ValueError):
+                            vector_sha = None
+                    arch_sha: str | None = None
+                    if archive is not None and isinstance(rule.get('evidence'), str):
+                        raw_an = archive.get('nodes')
+                        arch_nodes: dict[str, Any] = raw_an if isinstance(raw_an, dict) else {}
+                        raw_anode = arch_nodes.get(node)
+                        arch_node: dict[str, Any] = raw_anode if isinstance(raw_anode, dict) else {}
+                        raw_af = arch_node.get('files')
+                        arch_files: dict[str, Any] = raw_af if isinstance(raw_af, dict) else {}
+                        arch_meta = arch_files.get(rule['evidence'])
+                        if isinstance(arch_meta, dict) and _is_hex64_lower(arch_meta.get('sha256')):
+                            arch_sha = arch_meta['sha256']
+                    approved_ideals = (
+                        [i for i in rule['idealizations'] if type(i) is str]
+                        if isinstance(rule.get('idealizations'), list)
+                        else []
+                    )
+                    valid_count = 0
+                    margins: dict[str, int] = {}
+                    if rule_sha is not None:
+                        for cid in sorted(conds):
+                            row = rows.get(cid)
+                            if not isinstance(row, dict) or row.get('valid') is not True:
+                                continue
+                            if row.get('file') != rule.get('evidence'):
+                                continue
+                            row_sha = row.get('sha256')
+                            if not _is_hex64_lower(row_sha):
+                                continue
+                            if rule.get('evidence_format') == 'condition-values/v1' and row_sha != vector_sha:
+                                continue
+                            if archive is not None and row_sha != arch_sha:
+                                continue
+                            used = row.get('idealizations')
+                            if not isinstance(used, list) or not all(
+                                type(i) is str and i in approved_ideals for i in used
+                            ):
+                                continue
+                            if not observation_window_matches(rule.get('observation_window'), row.get('observed_window')):
+                                continue
+                            try:
+                                if digest(row.get('point')) != digest(conds[cid]):
+                                    continue
+                                if row.get('contract_sha256') != rule_sha:
+                                    continue
+                                margin = (
+                                    statistics(rule, row.get('samples'))
+                                    if 'mc' in rule
+                                    else _margin(rule, row.get('value'))
+                                )
+                            except (KeyError, TypeError, ValueError):
+                                continue
+                            if type(margin) is int:
+                                valid_count += 1
+                                margins[cid] = margin
+                    entry['valid_measured_condition_count'] = valid_count
+                    if margins:
+                        worst_cid = min(margins, key=lambda k: (margins[k], k))
+                        entry['worst_condition'] = worst_cid
+                        entry['worst_margin_scaled'] = margins[worst_cid]
+            mechanically_verified.append(entry)
+        elif (
+            'requirement_id' not in item
+            and item.get('non_numeric_kind') in NON_NUMERIC_OBLIGATION_KINDS
+            and isinstance(item.get('non_numeric_reason'), str)
+            and bool(item['non_numeric_reason'].strip())
+            and raw_id not in flagged_unlinked_ids
+        ):
+            structural_only.append({
+                'obligation_id': oid,
+                'id': raw_id,
+                'node': node,
+                'check': check,
+                'non_numeric_kind': str(item['non_numeric_kind']),
+                'non_numeric_reason': str(item['non_numeric_reason']),
+                'status': eff_obl_results.get(oid, 'pending'),
+            })
+
+    excluded_boundaries: list[dict[str, Any]] = []
+    endpoint_justified_axes: list[dict[str, Any]] = []
+    active_idealizations: list[dict[str, Any]] = []
+    for rid in sorted(requirements):
+        rule_obj = requirements[rid]
+        if not isinstance(rule_obj, dict):
+            continue
+        r_node = str(rule_obj.get('node') or '')
+        for excl in rule_obj.get('exclusions') or ():
+            if not isinstance(excl, dict):
+                continue
+            excluded_boundaries.append({
+                'requirement_id': rid,
+                'node': r_node,
+                'point': excl.get('point'),
+                'justification': str(excl.get('justification') or 'unspecified'),
+                'reason': str(excl.get('reason') or ''),
+            })
+        raw_aj = rule_obj.get('axis_justifications')
+        if isinstance(raw_aj, dict):
+            for ax in sorted(raw_aj):
+                aj_entry = raw_aj[ax]
+                if not isinstance(aj_entry, dict):
+                    continue
+                endpoint_justified_axes.append({
+                    'requirement_id': rid,
+                    'node': r_node,
+                    'axis': str(ax),
+                    'justification': str(aj_entry.get('justification') or ''),
+                    'reason': str(aj_entry.get('reason') or ''),
+                })
+        raw_ideals = rule_obj.get('idealizations')
+        if isinstance(raw_ideals, list):
+            for ideal in sorted({str(i) for i in raw_ideals if isinstance(i, str) and i}):
+                active_idealizations.append({
+                    'requirement_id': rid,
+                    'node': r_node,
+                    'idealization': ideal,
+                })
+
+    excluded_boundaries.sort(
+        key=lambda r: (r['requirement_id'], _safe_sort_digest(r['point']), r['justification'], r['reason'])
+    )
+    per_corner_gaps = continuous_endpoint_warnings(plan)
+    mech_closed = sum(1 for r in mechanically_verified if r['status'] == 'closed')
+    mech_failed = sum(1 for r in mechanically_verified if r['status'] == 'failed')
+    mech_open = len(mechanically_verified) - mech_closed - mech_failed
+
+    return {
+        'schema': VERIFICATION_BOUNDARY_SCHEMA,
+        'contract_schema': contract_schema,
+        'authority_rule': VERIFICATION_BOUNDARY_AUTHORITY_RULE,
+        'mechanically_verified_obligations': mechanically_verified,
+        'unassessed_or_excluded': {
+            'per_corner_interior_gaps': per_corner_gaps,
+            'excluded_boundaries': excluded_boundaries,
+            'endpoint_only_justified_axes': endpoint_justified_axes,
+            'active_idealizations': active_idealizations,
+            'structural_only_obligations': structural_only,
+            'unlinked_obligations': unlinked_warnings,
+        },
+        'counts': {
+            'mechanically_verified_total': len(mechanically_verified),
+            'mechanically_closed': mech_closed,
+            'mechanically_failed': mech_failed,
+            'mechanically_open_or_pending': mech_open,
+            'per_corner_interior_gaps': len(per_corner_gaps),
+            'excluded_boundaries': len(excluded_boundaries),
+            'endpoint_only_justified_axes': len(endpoint_justified_axes),
+            'active_idealizations': len(active_idealizations),
+            'structural_only_obligations': len(structural_only),
+            'unlinked_obligations': len(unlinked_warnings),
+        },
+    }
