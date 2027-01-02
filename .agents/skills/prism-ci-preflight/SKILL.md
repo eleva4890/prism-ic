@@ -43,11 +43,18 @@ claim a skipped check (such as unstaged `.artifacts/yubikey` or root-only
 
 Apply these rules proactively when editing code or tests:
 
-- **Rule A — Unauthenticated CI & Minimal `PATH`**:
+- **Rule A — Unauthenticated CI, Unconfigured Git Identity & Minimal `PATH`**:
   GitHub Actions runs with `persist-credentials: false`, no `~/.config/gh`, no
-  `GH_TOKEN`, and **without** `packages/prism-cli/.venv/bin` on `PATH`. Validate
-  local CLI flags before invoking `gh` or network APIs, and keep tests independent
-  of developer `HOME` and GitHub auth.
+  `GH_TOKEN`, no `~/.gitconfig`, no `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env vars,
+  an empty `/etc/passwd` GECOS full name for `runner`, and **without**
+  `packages/prism-cli/.venv/bin` on `PATH`. Validate local CLI flags before
+  invoking `gh` or network APIs, keep tests independent of developer `HOME` and
+  GitHub auth, and make every test helper invoking `git commit`, `git merge`,
+  `git cherry-pick`, or `git tag -a` on a disposable repo (especially repos
+  created by helpers like `_make_chip_repo` that only pass env identity without
+  writing `.git/config`) pass `-c user.name=... -c user.email=...`, set
+  repo-local `git config user.name`/`user.email`, or pass explicit
+  `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env vars.
 - **Rule B — Cross-UID (`umask(0o077)` → `prism-worker`) File Permissions**:
   `os.open(path, flags, 0o644)` under `prism-gate`'s `umask(0o077)` creates a
   **`0o600`** file! Any file or lock read across UIDs (`0o644` / `0o755`) MUST
@@ -90,10 +97,14 @@ Apply these rules proactively when editing code or tests:
      in the same function.
    - Compiles `ci/uid_handoff.py` (`py_compile`), runs an in-process
      `umask(0o077)` permission probe on `approval._merge_revocation_list` and
-     `epoch_transition._write_external_json`, and probes `bwrap --unshare-all`.
+     `epoch_transition._write_external_json`, verifies unconfigured `git commit`
+     fails with `rc=128` (`hazard:git-identity-hermetic`), and probes
+     `bwrap --unshare-all`.
 3. **Hermetic Unauthenticated 2-vCPU Core Suite + Stress Replay**:
-   - Runs `tools/run_tests_parallel.py --dir tests --workers 4` with empty `HOME`,
-     empty `GH_CONFIG_DIR`, stripped `GH_TOKEN`/`GITHUB_TOKEN`, minimal CI `PATH`
+   - Runs `tools/run_tests_parallel.py --dir tests --workers 4` with empty `HOME`
+     (containing only `[user] useConfigOnly = true` in `.gitconfig` and no
+     `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env vars), empty `GH_CONFIG_DIR`, stripped
+     `GH_TOKEN`/`GITHUB_TOKEN`, minimal CI `PATH`
      (`.toolchain/venv/bin:/usr/bin:/bin`), and `taskset -c 0,1`.
    - Replays any changed `packages/prism-cli/tests/test_*.py` files `--stress-runs`
      times under `taskset -c 0,1` and 4 workers.

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -43,11 +44,18 @@ from prism_runtime.review_layout import _contract_tables
 from test_v6_pr2_obligations_closure import (
     _build_bundle,
     _case,
-    _git,
     _make_contract_plan,
     _vref_rule,
     _write_archive,
 )
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ['git', '-c', 'user.name=PRISM Test', '-c', 'user.email=test@prism.invalid', *args],
+        cwd=cwd,
+        text=True,
+    ).strip()
 
 
 def _v2_obs_window(start: int = 0, end: int = 1000) -> dict:
