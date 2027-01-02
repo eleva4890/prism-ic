@@ -3,7 +3,13 @@ from math import prod
 
 from .analysis import text
 from .canonical import digest, fields, hex_digest
-from .obligations import archive_matches, document_matches, measured_file
+from .obligations import (
+    archive_matches,
+    document_matches,
+    measured_file,
+    requirement_margin,
+    requirement_mc_margin,
+)
 from .review_facts import gates
 
 
@@ -347,6 +353,7 @@ def validate_contract(plan, intent=None):
     for rid, rule in requirements.items():
         text(rid, 'requirement ID')
         _texts(rule, 'node check metric owner stimulus window calculation rounding invalid_policy evidence')
+        _require(rule['evidence'] != 'prism_review.json', f'{rid}: prism_review.json cannot be measurement evidence')
         _require(rule['check'] in allowed.get(rule['node'], {}).get('required_checks', []),
                  f'{rid}: undeclared required check')
         _require(rule.get('direction') in ('min', 'max', 'eq', 'range', 'enum') and type(rule.get('limit_scaled')) is int
@@ -361,7 +368,7 @@ def validate_contract(plan, intent=None):
                      and all(type(v) in (int, str) for v in allowed_values), f'{rid}: invalid enumeration')
         allowed_fields = set('requirement_id node check metric owner stimulus window calculation rounding invalid_policy '
                              'evidence direction limit_scaled scale unit min_scaled max_scaled allowed_values domain '
-                             'conditions exclusions idealizations assumption_ids mode mc corner_axis qualification_id '
+                             'conditions exclusions axis_justifications idealizations assumption_ids mode mc corner_axis qualification_id '
                              'independent_method independent_cmd independent_input description evidence_format'.split())
         _require(set(rule) <= allowed_fields, f'{rid}: unknown measurement setting {set(rule)-allowed_fields}')
         mode = rule.get('mode')
@@ -373,6 +380,11 @@ def validate_contract(plan, intent=None):
                      and sum(r.get('node') == rule['node'] and r.get('evidence') == rule['evidence']
                              for r in requirements.values()) == 1, f'{rid}: ambiguous measurement file format')
         validate_domain(rule, strict_v2=strict_v2)
+        if 'axis_justifications' in rule:
+            aj_map = rule['axis_justifications']
+            _require(isinstance(aj_map, dict), f'{rid}: axis_justifications must be an object')
+            for ax_name, aj_entry in sorted(aj_map.items()):
+                _validate_axis_justification(ax_name, aj_entry, rule, rule['domain'])
         if 'mc' in rule:
             mc = rule['mc']
             fields(mc, set('model variation outliers statistic invalid first_seed samples max_violations'.split()), 'mc')
@@ -429,8 +441,15 @@ def validate_contract(plan, intent=None):
     seen = set()
     for item in obligations:
         _texts(item, 'id node check summary source owner evidence criterion scope')
+        _require(item['evidence'] != 'prism_review.json', 'prism_review.json cannot be obligation evidence')
         _require(item['check'] in allowed.get(item['node'], {}).get('required_checks', [])
                  and item['id'] not in seen, 'duplicate or unbound obligation')
+        if 'requirement_id' in item:
+            rid = item['requirement_id']
+            _require(isinstance(rid, str) and rid in requirements
+                     and requirements[rid]['node'] == item['node']
+                     and requirements[rid]['check'] == item['check'],
+                     'obligation requirement_id must reference a matching requirement')
         seen.add(item['id'])
     view = contract.get('inspection')
     _texts(view, 'node schematic gds')
@@ -539,31 +558,173 @@ def verified_calibration(plan, measurement):
     return sha
 
 
+def _scope_covers_full_domain(scope, axes):
+    """Return True iff scope explicitly covers every level/bound of every axis in axes."""
+    if not isinstance(scope, dict) or set(scope) != set(axes):
+        return False
+    for ax_name, ax_def in axes.items():
+        s_val = scope.get(ax_name)
+        if isinstance(ax_def, list):
+            if not isinstance(s_val, list) or not all(type(v) in (int, str) for v in s_val):
+                return False
+            ax_typed = {(type(v).__name__, v) for v in ax_def}
+            s_typed = {(type(v).__name__, v) for v in s_val}
+            if not ax_typed <= s_typed:
+                return False
+        elif isinstance(ax_def, dict):
+            if not isinstance(s_val, dict):
+                return False
+            s_lo, s_hi = s_val.get('min'), s_val.get('max')
+            a_lo, a_hi = ax_def.get('min'), ax_def.get('max')
+            if not (type(s_lo) is int and type(s_hi) is int and type(a_lo) is int and type(a_hi) is int):
+                return False
+            if s_lo > a_lo or s_hi < a_hi:
+                return False
+        else:
+            return False
+    return True
+
+
+def _validate_axis_justification(ax, entry, rule, axes):
+    """Validate an axis-level justification independent of boundary exclusions (PR21-3 / PR21-6)."""
+    _require(isinstance(ax, str) and ax in axes and isinstance(axes[ax], dict),
+             f'axis_justifications[{ax!r}] must target a continuous range axis')
+    ax_def = axes[ax]
+    _require(type(ax_def.get('min')) is int and type(ax_def.get('max')) is int and ax_def['min'] < ax_def['max'],
+             f'axis_justifications[{ax!r}] must target a non-degenerate continuous axis')
+    _require(isinstance(entry, dict), f'axis_justifications[{ax!r}] must be an object')
+    _texts(entry, 'reason justification')
+    just = entry['justification']
+    _require(just in ('monotonicity', 'analytic_bound'),
+             f'axis_justifications[{ax!r}]: unsupported justification {just!r}')
+    _require(_scope_covers_full_domain(entry.get('scope'), axes),
+             f'axis_justifications[{ax!r}]: scope must cover the full domain across all axes')
+    direction = rule.get('direction')
+    if just == 'monotonicity':
+        _require(direction in ('min', 'max'),
+                 f'axis_justifications[{ax!r}]: monotonicity unsupported for direction={direction}')
+        _require(entry.get('monotonic_direction') in ('increasing', 'decreasing'),
+                 f'axis_justifications[{ax!r}]: requires monotonic_direction (increasing/decreasing)')
+        text(entry.get('backing_evidence'), 'backing_evidence')
+    else:
+        text(entry.get('formula_ref'), 'formula_ref')
+        b_scale = entry.get('scale')
+        req_scale = rule.get('scale')
+        _require(type(b_scale) is int and b_scale > 0,
+                 f'axis_justifications[{ax!r}]: analytic_bound requires positive integer scale')
+        _require(type(req_scale) is int and req_scale > 0, 'requirement scale')
+        _require(isinstance(entry.get('unit'), str) and entry.get('unit') == rule.get('unit'),
+                 f'axis_justifications[{ax!r}]: analytic_bound unit must match requirement unit')
+        if direction == 'max':
+            b_val = entry.get('analytic_bound_scaled')
+            _require(type(b_val) is int and b_val * req_scale <= rule['limit_scaled'] * b_scale,
+                     f'axis_justifications[{ax!r}]: analytic_bound exceeds max requirement limit')
+        elif direction == 'min':
+            b_val = entry.get('analytic_bound_scaled')
+            _require(type(b_val) is int and b_val * req_scale >= rule['limit_scaled'] * b_scale,
+                     f'axis_justifications[{ax!r}]: analytic_bound falls below min requirement limit')
+        elif direction == 'range':
+            b_min = entry.get('analytic_min_scaled')
+            b_max = entry.get('analytic_max_scaled')
+            _require(type(b_min) is int and type(b_max) is int and b_min <= b_max,
+                     f'axis_justifications[{ax!r}]: range analytic_bound requires analytic_min_scaled <= analytic_max_scaled')
+            low = rule.get('min_scaled', rule['limit_scaled'])
+            high = rule['max_scaled']
+            _require(low * b_scale <= b_min * req_scale and b_max * req_scale <= high * b_scale,
+                     f'axis_justifications[{ax!r}]: analytic_bound outside range requirement limits')
+        else:
+            _require(False, f'axis_justifications[{ax!r}]: analytic_bound unsupported for direction={direction}')
+
+
+def continuous_endpoint_warnings(plan):
+    """Warn per discrete-axis slice when a continuous axis samples <= 2 points without axis_justifications."""
+    contract = (plan or {}).get('design_contract')
+    if not isinstance(contract, dict):
+        return []
+    requirements = contract.get('requirements')
+    if not isinstance(requirements, dict):
+        return []
+    warnings = []
+    for rid in sorted(requirements):
+        rule = requirements[rid]
+        if not isinstance(rule, dict):
+            continue
+        axes = rule.get('domain')
+        conditions = rule.get('conditions')
+        if not isinstance(axes, dict) or not isinstance(conditions, dict):
+            continue
+        raw_aj = rule.get('axis_justifications')
+        aj_map = raw_aj if isinstance(raw_aj, dict) else {}
+        discrete_axes = sorted(k for k, v in axes.items() if isinstance(v, list))
+        continuous_axes = sorted(
+            k for k, v in axes.items()
+            if isinstance(v, dict) and type(v.get('min')) is int and type(v.get('max')) is int and v['min'] < v['max']
+        )
+        # Group conditions by discrete-axis slices so TT interior points cannot mask SS endpoint-only slices.
+        slices: dict[tuple, list[dict]] = {}
+        for pt in conditions.values():
+            if not isinstance(pt, dict):
+                continue
+            key = tuple(pt.get(d) for d in discrete_axes)
+            slices.setdefault(key, []).append(pt)
+        if not slices:
+            slices[()] = []
+        slice_items = sorted(
+            slices.items(),
+            key=lambda kv: tuple((type(v).__name__, str(v)) for v in kv[0]),
+        )
+        for ax in continuous_axes:
+            axis = axes[ax]
+            lo, hi = axis['min'], axis['max']
+            justified = False
+            if ax in aj_map:
+                try:
+                    _validate_axis_justification(ax, aj_map[ax], rule, axes)
+                    justified = True
+                except (KeyError, TypeError, ValueError):
+                    justified = False
+            if justified:
+                continue
+            unit = axis.get('unit', '')
+            for slice_key, slice_pts in slice_items:
+                sampled = sorted({
+                    pt[ax] for pt in slice_pts
+                    if type(pt.get(ax)) is int and lo <= pt[ax] <= hi
+                })
+                if len(sampled) > 2:
+                    continue
+                slice_dict = dict(zip(discrete_axes, slice_key)) if discrete_axes else {}
+                slice_desc = f' on {slice_dict}' if slice_dict else ''
+                warn = {
+                    'code': 'continuous_axis_endpoint_only',
+                    'severity': 'warning',
+                    'requires_hg1_disposition': True,
+                    'requirement_id': rid,
+                    'node': rule.get('node', ''),
+                    'axis': ax,
+                    'unit': unit,
+                    'domain_min': lo,
+                    'domain_max': hi,
+                    'sampled_values': sampled,
+                    'message': (
+                        f"{rid}: continuous axis '{ax}' ({lo}..{hi} {unit}){slice_desc} samples only "
+                        f"{len(sampled)} point(s) {sampled} without valid axis_justifications; "
+                        "record an HG1 disposition."
+                    ),
+                }
+                if slice_dict:
+                    warn['slice'] = slice_dict
+                warnings.append(warn)
+    return warnings
+
+
 def _margin(rule, value):
-    if rule['direction'] == 'enum':
-        _require(type(value) in (int, str), 'unverified measurement')
-        return 0 if value in rule['allowed_values'] else -1
-    _require(type(value) is int, 'unverified measurement')
-    if rule['direction'] == 'range':
-        return min(value - rule.get('min_scaled', rule['limit_scaled']), rule['max_scaled'] - value)
-    delta = value - rule['limit_scaled']
-    return {'max': -delta, 'min': delta, 'eq': -abs(delta)}[rule['direction']]
+    return requirement_margin(rule, value)
 
 
 def statistics(rule, samples):
     """Fixed seed cohort, including failed trials. No post-selection or implicit yield claim."""
-    mc = rule['mc']
-    _require(isinstance(samples, list) and len(samples) == mc['samples'], 'incomplete sample count')
-    seen = set()
-    violations = 0
-    for sample in samples:
-        _require(isinstance(sample, dict) and sample.get('valid') is True, 'invalid or unconverged MC sample')
-        seed = sample.get('seed')
-        _require(type(seed) is int and 0 <= seed - mc['first_seed'] < mc['samples']
-                 and seed not in seen, 'replaced or duplicate MC seed')
-        seen.add(seed)
-        violations += _margin(rule, sample.get('value')) < 0
-    return mc['max_violations'] - violations
+    return requirement_mc_margin(rule, samples)
 
 
 def _raw(entry, node, measurement, archive):
