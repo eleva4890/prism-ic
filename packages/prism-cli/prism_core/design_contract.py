@@ -52,7 +52,161 @@ def _coordinate(point, axes):
     return values
 
 
-def validate_domain(requirement):
+DESIGN_CONTRACT_SCHEMAS = ('prism.design-contract/v1', 'prism.design-contract/v2')
+
+
+def _scope_covers(scope, point, axes):
+    _require(isinstance(scope, dict) and set(scope) == set(axes), 'exclusion scope must cover all domain axes')
+    for ax_name, ax_def in axes.items():
+        s_val = scope[ax_name]
+        p_val = point[ax_name]
+        if isinstance(ax_def, list):
+            _require(
+                isinstance(s_val, list) and s_val and all(type(v) in (int, str) and v in ax_def for v in s_val)
+                and p_val in s_val,
+                f'exclusion scope does not cover {ax_name}',
+            )
+        else:
+            fields(s_val, {'min', 'max'}, 'exclusion scope range')
+            _require(
+                type(s_val['min']) is int and type(s_val['max']) is int
+                and ax_def['min'] <= s_val['min'] <= p_val <= s_val['max'] <= ax_def['max'],
+                f'exclusion scope out of range for {ax_name}',
+            )
+
+
+def _validate_discrete_worst_order(worst_order, axis_levels, ax):
+    _require(isinstance(worst_order, list), f'discrete exclusion on {ax} requires worst_order list')
+    _require(
+        all(type(v) in (int, str) for v in worst_order),
+        f'discrete worst_order on {ax} must contain only int or str values',
+    )
+    order_typed = [(type(v).__name__, v) for v in worst_order]
+    axis_typed = {(type(v).__name__, v) for v in axis_levels}
+    _require(
+        len(order_typed) == len(axis_levels) and set(order_typed) == axis_typed,
+        f'discrete exclusion on {ax} requires worst_order permutation (best-to-worst)',
+    )
+    return tuple(order_typed)
+
+
+def _check_monotonic_pair(ex_point, by_point, ax, axes, mdir, direction, worst_order, scope):
+    _scope_covers(scope, by_point, axes)
+    for other in axes:
+        if other != ax:
+            _require(
+                ex_point[other] == by_point[other],
+                f'exclusion cannot jump across unproved axis {other}',
+            )
+    _require(by_point[ax] != ex_point[ax], 'covering point must differ along monotonic_axis')
+    if isinstance(axes[ax], dict):
+        lower_is_worse = (direction == 'min' and mdir == 'increasing') or (
+            direction == 'max' and mdir == 'decreasing'
+        )
+        if lower_is_worse:
+            _require(
+                by_point[ax] <= ex_point[ax],
+                f'covering point is easier than excluded corner on {ax} (need covering <= excluded)',
+            )
+        else:
+            _require(
+                by_point[ax] >= ex_point[ax],
+                f'covering point is easier than excluded corner on {ax} (need covering >= excluded)',
+            )
+    else:
+        _require(
+            worst_order.index(by_point[ax]) >= worst_order.index(ex_point[ax]),
+            f'covering point is easier discrete level on {ax}',
+        )
+
+
+def _validate_v2_exclusion(row, requirement, axes, selected, *, axis_directions=None, axis_orders=None):
+    _scope_covers(row.get('scope'), row['point'], axes)
+    just = row['justification']
+    direction = requirement.get('direction')
+    if just == 'inapplicable':
+        text(row.get('backing_evidence'), 'backing_evidence')
+        return
+    if just in ('covered_by', 'monotonicity'):
+        ax = row.get('monotonic_axis')
+        _require(isinstance(ax, str) and ax in axes, 'v2 exclusion requires valid monotonic_axis')
+        text(row.get('backing_evidence'), 'backing_evidence')
+        _require(
+            direction in ('min', 'max'),
+            f'single-sided {just} unsupported for direction={direction} (range requires two-sided proof)',
+        )
+        mdir = None
+        worst_order = None
+        if isinstance(axes[ax], list):
+            # Discrete axes must use worst_order, never monotonic_direction (PR20-10).
+            _require(
+                'monotonic_direction' not in row,
+                f'discrete exclusion on {ax} must use worst_order, not monotonic_direction',
+            )
+            worst_order = row.get('worst_order')
+            order_key = _validate_discrete_worst_order(worst_order, axes[ax], ax)
+            if axis_orders is not None:
+                _require(
+                    axis_orders.setdefault(ax, order_key) == order_key,
+                    f'contradictory worst_order on {ax}',
+                )
+        else:
+            mdir = row.get('monotonic_direction')
+            _require(mdir in ('increasing', 'decreasing'), 'v2 exclusion requires monotonic_direction (increasing/decreasing)')
+            if axis_directions is not None:
+                _require(
+                    axis_directions.setdefault(ax, mdir) == mdir,
+                    f'contradictory monotonic_direction on {ax}',
+                )
+        ex_point = row['point']
+        if just == 'covered_by' or 'by' in row:
+            by_id = row.get('by')
+            _require(isinstance(by_id, str) and by_id in selected, 'missing covering condition')
+            _check_monotonic_pair(ex_point, selected[by_id], ax, axes, mdir, direction, worst_order, row.get('scope'))
+        else:
+            matched = False
+            for cand_pt in selected.values():
+                try:
+                    _check_monotonic_pair(ex_point, cand_pt, ax, axes, mdir, direction, worst_order, row.get('scope'))
+                except ValueError:
+                    continue
+                matched = True
+                break
+            _require(matched, f'v2 monotonicity on {ax} requires a measured covering condition on the worse side within scope')
+    elif just == 'analytic_bound':
+        b_scale = row.get('scale')
+        _require(type(b_scale) is int and b_scale > 0, 'v2 analytic_bound requires positive integer scale')
+        _require(isinstance(row.get('unit'), str) and row.get('unit') == requirement.get('unit'),
+                 'v2 analytic_bound unit must match requirement unit')
+        text(row.get('formula_ref'), 'formula_ref')
+        req_scale = requirement.get('scale')
+        _require(type(req_scale) is int and req_scale > 0, 'requirement scale')
+        if direction == 'max':
+            b_val = row.get('analytic_bound_scaled')
+            _require(type(b_val) is int, 'v2 analytic_bound requires integer analytic_bound_scaled')
+            _require(b_val * req_scale <= requirement['limit_scaled'] * b_scale,
+                     'analytic_bound exceeds max requirement limit')
+        elif direction == 'min':
+            b_val = row.get('analytic_bound_scaled')
+            _require(type(b_val) is int, 'v2 analytic_bound requires integer analytic_bound_scaled')
+            _require(b_val * req_scale >= requirement['limit_scaled'] * b_scale,
+                     'analytic_bound falls below min requirement limit')
+        elif direction == 'range':
+            b_min = row.get('analytic_min_scaled')
+            b_max = row.get('analytic_max_scaled')
+            _require(
+                type(b_min) is int and type(b_max) is int and b_min <= b_max,
+                'v2 range analytic_bound requires integer analytic_min_scaled <= analytic_max_scaled',
+            )
+            low = requirement.get('min_scaled', requirement['limit_scaled'])
+            high = requirement['max_scaled']
+            _require(low * b_scale <= b_min * req_scale and b_max * req_scale <= high * b_scale,
+                     'analytic_bound outside range requirement limits')
+        else:
+            _require(False, f'analytic_bound unsupported for direction={direction}')
+
+
+def validate_domain(requirement, *, strict_v2=False):
     """Account for boundaries without constructing or scheduling a full sweep."""
     axes = requirement.get('domain')
     _require(isinstance(axes, dict) and axes, 'empty domain')
@@ -78,17 +232,31 @@ def validate_domain(requirement):
         _require(coords not in seen, f'duplicate condition: {cid}')
         seen.add(coords)
     covered = {p for p in seen if all(v in ends for v, ends in zip(p, edges))}
+    measured_boundaries = len(covered)
     exceptions = requirement.get('exclusions', [])
     _require(isinstance(exceptions, list), 'invalid boundary exclusions')
+    if strict_v2 and exceptions:
+        _require(
+            measured_boundaries >= 1,
+            'v2 domain requires at least one measured boundary condition; cannot exclude all boundaries',
+        )
+    axis_directions: dict[str, str] = {}
+    axis_orders: dict[str, tuple] = {}
     for row in exceptions:
         _texts(row, 'reason justification')
         _require(row['justification'] in ('inapplicable', 'analytic_bound', 'monotonicity', 'covered_by'),
                  'unsupported boundary rationale')
         if row['justification'] == 'covered_by':
-            _require(row.get('by') in selected, 'missing covering condition')
+            by_id = row.get('by')
+            _require(isinstance(by_id, str) and by_id in selected, 'missing covering condition')
         coords = _coordinate(row.get('point'), axes)
         _require(coords not in covered and all(v in ends for v, ends in zip(coords, edges)),
                  'duplicate or non-boundary exclusion')
+        if strict_v2:
+            _validate_v2_exclusion(
+                row, requirement, axes, selected,
+                axis_directions=axis_directions, axis_orders=axis_orders,
+            )
         covered.add(coords)
     count = prod(map(len, edges)) - len(covered)
     if count:
@@ -166,7 +334,8 @@ def validate_contract(plan, intent=None):
     if 'design_contract' not in plan:
         return
     contract = plan['design_contract']
-    _require(isinstance(contract, dict) and contract.get('schema') == 'prism.design-contract/v1', 'schema')
+    _require(isinstance(contract, dict) and contract.get('schema') in DESIGN_CONTRACT_SCHEMAS, 'schema')
+    strict_v2 = contract.get('schema') == 'prism.design-contract/v2'
     _require(set(contract) <= {'schema', 'requirements', 'qualification', 'qualification_cmd', 'inspection',
                               'obligations', 'model_interpretations', 'probes', 'distribution',
                               'pex_policy'}, 'unknown contract section')
@@ -203,7 +372,7 @@ def validate_contract(plan, intent=None):
                      and rule['evidence'].endswith('.values.json')
                      and sum(r.get('node') == rule['node'] and r.get('evidence') == rule['evidence']
                              for r in requirements.values()) == 1, f'{rid}: ambiguous measurement file format')
-        validate_domain(rule)
+        validate_domain(rule, strict_v2=strict_v2)
         if 'mc' in rule:
             mc = rule['mc']
             fields(mc, set('model variation outliers statistic invalid first_seed samples max_violations'.split()), 'mc')

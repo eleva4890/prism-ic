@@ -52,6 +52,7 @@ from .pre_hg1_bundle import (
 )
 from .pre_hg1_controls import (
     _cached_control, _input_digest,
+    _read_work_cache,
     _write_work_cache,
     exec_in_sandbox,
     probe_integration_oracle_controls,
@@ -447,13 +448,20 @@ def _probe_real_works(
                 ctx.meter.samples.pop('probes:' + wid, None)
             return False, f'oracle_error: {" ".join(str(exc).split())[:512]}'
         if cache_dir is not None and ck and wid in (controls.get('results') or {}):
-            _write_work_cache(cache_dir, wid, ck, {
+            # PR20-5: Preserve sensitivity_summary written by probe_work_oracle_controls.
+            prior = _read_work_cache(cache_dir, wid, ck, expected_epoch=int(plan.get('epoch', 1)))
+            entry: dict[str, Any] = {
                 'epoch': int(plan.get('epoch', 1)),
                 'input_digest': inputs, 'control_passed': wid not in (controls.get('failures') or []),
                 'control_result': controls['results'][wid],
                 'real_probe_passed': passed,
                 'real_probe_detail': detail,
-            })
+            }
+            if prior and isinstance(prior.get('sensitivity_summary'), list):
+                entry['sensitivity_summary'] = prior['sensitivity_summary']
+            elif isinstance(controls.get('sensitivity_summary'), list):
+                entry['sensitivity_summary'] = [r for r in controls['sensitivity_summary'] if r.get('work') == wid]
+            _write_work_cache(cache_dir, wid, ck, entry)
         return passed, detail
 
     with ThreadPoolExecutor(max_workers=max(1, min(8, int(max_workers)))) as pool:
