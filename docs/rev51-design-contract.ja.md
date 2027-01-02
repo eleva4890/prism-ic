@@ -58,6 +58,19 @@ HG2 で最終 GDS と抽出ネットリストはバイト単位の一致が必�
 
 離散軸は各水準、連続軸は両端を境界とする。`conditions` は空にできない。直接測らない境界の組合せは `exclusions` に `point, reason, justification` を書く。対象外、解析的上界、単調性、別条件による包含の順に `inapplicable, analytic_bound, monotonicity, covered_by` を使う。包含の場合は `by` に実際の測定条件 ID が必要。軸自体の漏れ、内部での極値、除外理由の妥当性は設計者と監査役が確認する。
 
+#### 設計契約 v2（`prism.design-contract/v2`）
+
+v2 契約では、義務の紐付け・観測窓・対照入力の因果範囲を厳密に検査します。
+
+- **義務の紐付け**: `obligations` の各要素には、同一 `node` / `check` の要求を指す `requirement_id`、または非数値の `non_numeric_kind`（`structural_drc`、`structural_lvs`、`connectivity`、`protocol_assertion`、`artifact_presence`）と `non_numeric_reason` の組のいずれか一方のみを必須とします。併用や未知キーは拒否され、非数値義務は数値要求と測定原本を共有できません。
+- **観測窓**: v2 の全要求に `observation_window` が必須です。
+  - `{"window_kind": "interval", "start_scaled": <int>, "end_scaled": <int>, "scale": <int> > 0, "unit": "<単位>"}`
+  - `{"window_kind": "instant", "at_scaled": <int>, "scale": <int> > 0, "unit": "<単位>"}`
+  - `{"window_kind": "static", "reason": "<4〜240 文字の印字可能理由>"}`
+  実行時の `prism_review.json` 各行（一次・`independent` の双方）は一致する `observed_window` を返す必要があります（スケール差は整数クロス乗算で厳密照合）。測定本体が `observed_windows` を持つ場合（同一 `(node, check)` を複数要求で共有するときは要求 ID キーが必須）、契約および `prism_review.json` と一致しなければなりません。
+- **対照入力の範囲限定**: v2 の `verify/fixtures/<node>/[checks/<check>/]expected-fail.json` では、空でない `expected_fail_checks`（厳密な反転一致。`allow_additional_failures: true` は禁止）と、変更した全 JSON 葉キーを限定する `fault_files` / `fault_keys`（キー名中の `\`・`.`・`[`・`]` は `\` でエスケープ）が必須です。良・不良双方の測定が正しい `observed_windows` を返す必要があり、どの対照でも検査されなかった観測窓付き要求は `unverified_window_requirements` に報告されます。
+- **HG1 前の審査項目**: Challenger / Critic の `hg2_closure_items[].requirement_id` は、`governance/plan.json` に `design_contract` がある場合のみスキーマおよび記録で許可されます。
+
 統計検証は現段階では固定シード群の違反数判定を扱う。`mc` に `model, variation, outliers, first_seed, samples, max_violations` と `statistic="violations", invalid="reject"` を記録する。各条件で先頭シードから連続する全標本を照合する。未収束、欠落、重複、差替えを認めない。違反がゼロでも製品の不良率は確定しない。ほかの統計量や信頼区間の自動判定は対象外。
 
 ### 仮定、校正、変更管理

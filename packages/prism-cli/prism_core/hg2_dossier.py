@@ -1671,6 +1671,7 @@ def build_chip_layer0_signoff(
             integration_results=integ_results,
             requirements=(plan.get('design_contract') or {}).get('requirements'),
             review_documents=review_documents,
+            contract_schema=(plan.get('design_contract') or {}).get('schema'),
             valid_works=set(all_work_ids),
             valid_nodes=all_dag_nodes,
             epoch=int(plan['epoch']),

@@ -828,7 +828,7 @@ def probe_work_oracle_controls(
             'cache_hits': len(run.cache_hits), 'estimated_max_sec': unique_runs * run.timeout,
         },
     }
-    return attach_sensitivity_output(out, sensitivity, include_sensitivity=include_sensitivity)
+    return attach_sensitivity_output(out, sensitivity, include_sensitivity=include_sensitivity, plan=plan, tested_nodes=set(work_ids))
 
 
 def probe_integration_oracle_controls(

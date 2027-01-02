@@ -10,10 +10,12 @@ from .obligations import (
     canonical_observation_window,
     document_matches,
     measured_file,
+    measurement_window_consistent,
     normalize_evidence_ref,
     observation_window_matches,
     requirement_margin,
     requirement_mc_margin,
+    sibling_check_counts,
     validate_observation_window,
 )
 from .review_facts import gates
@@ -379,7 +381,7 @@ def validate_contract(plan, intent=None):
         _require(set(rule) <= allowed_fields, f'{rid}: unknown measurement setting {set(rule)-allowed_fields}')
         if 'observation_window' in rule:
             try:
-                validate_observation_window(rule['observation_window'])
+                validate_observation_window(rule['observation_window'], require_static_reason=strict_v2)
             except ValueError as exc:
                 raise ValueError(f'design_contract: {rid}: {exc}') from exc
         if strict_v2:
@@ -933,8 +935,10 @@ def check_aggregates(rules, records, metrics):
                      f'{metric}: aggregate mismatch')
 
 
-def verify_results(rule, rows, node, measurement, archive, tolerances, *, grouped=False):
+def verify_results(rule, rows, node, measurement, archive, tolerances, *, grouped=False, rid=None, sibling_count=1):
     _require(isinstance(rows, dict) and set(rows) == set(rule['conditions']), 'incomplete or unexpected condition set')
+    _require(measurement_window_consistent(rule, rid, measurement, sibling_count=sibling_count),
+             'inconsistent measurement observed_windows')
     vector_sha = digest(condition_values(rule, rows)) if 'evidence_format' in rule else None
     margins = {}
     for cid, point in rule['conditions'].items():
@@ -950,6 +954,12 @@ def verify_results(rule, rows, node, measurement, archive, tolerances, *, groupe
             _require(row['sha256'] == vector_sha, f'{cid}: raw value mismatch')
         _require(observation_window_matches(rule.get('observation_window'), row.get('observed_window')),
                  f'{cid}: missing or mismatched observed_window')
+        _require(measurement_window_consistent(
+            rule, rid, measurement,
+            sibling_count=sibling_count,
+            row_observed_window=row.get('observed_window'),
+            check_row=True,
+        ), f'{cid}: inconsistent measurement observed_windows')
         margins[cid] = statistics(rule, row.get('samples')) if 'mc' in rule else _margin(rule, row.get('value'))
         _require(margins[cid] >= 0, f'{cid}: limit violated')
     worst = min(margins, key=lambda k: (margins[k], k))
@@ -1034,6 +1044,7 @@ def signoff_blockers(plan, report, documents, archive, archive_sha, gds, *, pex_
         return ['design_contract: missing or mismatched measurement archive']
     blockers = []
     checked = set()
+    counts_by_nc = sibling_check_counts(contract['requirements'])
     for sid, rule in contract['requirements'].items():
         node = rule['node']
         doc = (documents or {}).get(node, {})
@@ -1044,8 +1055,10 @@ def signoff_blockers(plan, report, documents, archive, archive_sha, gds, *, pex_
                 raise ValueError('v2 requirement requires explicit observation_window')
             _require(document_matches(doc, node, report) and meas.get('checks', {}).get(rule['check']) == 'Pass',
                      'unbound or missing measurement')
-            verify_results(rule, doc['requirements'][sid], node, meas, archive, plan.get('measurement_tolerances', {}),
-                           grouped=True)
+            verify_results(
+                rule, doc['requirements'][sid], node, meas, archive, plan.get('measurement_tolerances', {}),
+                grouped=True, rid=sid, sibling_count=counts_by_nc.get((node, rule['check']), 1),
+            )
             if node not in checked:
                 siblings = {k: r for k, r in contract['requirements'].items() if r['node'] == node}
                 check_aggregates(siblings, doc['requirements'], meas.get('metrics', {}))

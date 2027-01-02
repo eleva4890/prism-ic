@@ -127,6 +127,7 @@ def resolve_reference(current: Row, ref: str) -> bool:
 
 def closure_items(rounds: list[Row], plan: Row | None, incomplete: Row) -> tuple[list[Row], list[Row]]:
     allowed = gates(plan)
+    has_dc = isinstance(plan, dict) and isinstance(plan.get('design_contract'), dict)
     required, notes = [], []
     for it in rounds + ([incomplete] if incomplete else []):
         for role in ('critic_review', 'challenger_review'):
@@ -137,8 +138,9 @@ def closure_items(rounds: list[Row], plan: Row | None, incomplete: Row) -> tuple
                     notes.append({**item, 'iteration': it['iteration'], 'role': role})
                 else:
                     # A check is a routing address. Distinct concerns can share it.
-                    key = f"{role}:{it['iteration']}:{position}:{item['id']}"
-                    required.append(dict(item, node=node, check=check, obligation_id=key,
+                    clean_item = item if has_dc else {k: v for k, v in item.items() if k != 'requirement_id'}
+                    key = f"{role}:{it['iteration']}:{position}:{clean_item['id']}"
+                    required.append(dict(clean_item, node=node, check=check, obligation_id=key,
                                          iteration=it['iteration'], role=role))
             for note in review.get('unconfirmed_items', []):
                 notes.append(dict(iteration=it['iteration'], role=role, summary=note))
